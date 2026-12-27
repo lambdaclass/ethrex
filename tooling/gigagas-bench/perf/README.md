@@ -53,8 +53,11 @@ backend on this branch. The runner requires EthrexDB and rejects RocksDB depende
   process's percentiles for pipeline, fork choice and their per-block sum. For
   Amsterdam only, use `--compare-sequential` to cross-check BAL and sequential execution.
 - The default build uses the system allocator and the stable dispatcher. Add
-  `--features ethrexdb,jemalloc,nightly-tco` to match the allocator and dispatcher of the
-  default node before attributing a small difference to production.
+  `--features ethrexdb,jemalloc,nightly-tco` for the allocator and dispatcher of the default
+  node. The node also exports its own jemalloc tuning (`MALLOC_CONF_STR` in
+  `cmd/ethrex/ethrex.rs`). On Linux, run with
+  `MALLOC_CONF=background_thread:true,dirty_decay_ms:30000,muzzy_decay_ms:30000,metadata_thp:auto,thp:always`
+  to match it before attributing a small difference to production.
 - The Criterion build_block benchmark measures payload construction. The import-bench
   workflow needs a synchronized database and matching chain.rlp. LEVM contract
   microbenchmarks and node pprof target different boundaries. None is interchangeable
@@ -118,6 +121,7 @@ signed transactions. The workload names describe synthetic blocks.
 | `osaka-jump-static` | 10,000 countdown iterations with PUSH1 + JUMPI | 512 |
 | `osaka-jump-computed` | Same loop with a destination computed by ADD | 512 |
 | `osaka-calls` | 32 CALL and 32 CALLCODE operations into STOP | 512 |
+| `osaka-delegate-once` | One delegated CALL per transaction, distinct authority and code hash per index, checked return word | 512 |
 | `osaka-delegated` | Same 64 calls via a preinstalled EIP-7702 delegation to STOP | 512 |
 | `osaka-nested` | Eight calls into a mapping increment, four reverting after SSTORE | 512 |
 

@@ -191,6 +191,39 @@ pub fn build_benchmark_genesis(
                     },
                 );
             }
+            WorkloadKind::OsakaDelegateOnce => {
+                // A single CALL per transaction. Unique delegate hashes prevent
+                // amortizing first insertion across transactions in a block.
+                for i in 0..txs_per_block {
+                    let (authority, delegate) = crate::workloads::delegate_once_addresses(i);
+                    let mut indicator = ethrex_common::types::EIP7702_DELEGATION_PREFIX.to_vec();
+                    indicator.extend_from_slice(delegate.as_bytes());
+                    // Return the transaction index plus one as a nonzero word.
+                    let [hi, lo] = u16::try_from(i + 1)?.to_be_bytes();
+                    let implementation = vec![0x61, hi, lo, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3];
+                    for (addr, bytes) in [(authority, indicator), (delegate, implementation)] {
+                        genesis.alloc.insert(
+                            addr,
+                            GenesisAccount {
+                                code: Bytes::from(bytes),
+                                storage: BTreeMap::new(),
+                                balance: U256::zero(),
+                                nonce: 1,
+                            },
+                        );
+                    }
+                }
+                // CALL(calldataload(0)), require success and the expected return
+                // word, derived from the low 16 bits of the authority address.
+                code.extend([
+                    0x60, 32, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x35, 0x5a, 0xf1, 0x5f, 0x51, 0x5f,
+                    0x35, 0x61, 0xff, 0xff, 0x16, 0x60, 1, 0x01, 0x14, 0x16,
+                ]);
+                let dest = u16::try_from(code.len() + 5)?;
+                code.push(0x61);
+                code.extend(dest.to_be_bytes());
+                code.extend([0x57, 0xfe, 0x5b]);
+            }
             WorkloadKind::OsakaCalls | WorkloadKind::OsakaDelegated => {
                 let stop = Bytes::from_static(&[0x00]);
                 let target_code = if matches!(workload, WorkloadKind::OsakaDelegated) {

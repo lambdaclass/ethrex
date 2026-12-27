@@ -77,6 +77,11 @@ pub struct HardwareInfo {
     pub storage_engine: String,
     pub parallel_bal_enabled: bool,
     pub crate_nightly_tco_feature: bool,
+    #[serde(default)]
+    pub crate_jemalloc_feature: bool,
+    /// `MALLOC_CONF` of the process, which jemalloc reads at startup.
+    #[serde(default)]
+    pub malloc_conf: Option<String>,
     /// Corpus generation runs in-process and populates ethrex's process-wide ECDSA signer cache,
     /// mirroring mempool-warmed live blocks. Timed runs therefore reflect warm-sender execution.
     pub sender_cache_mode: String,
@@ -243,6 +248,8 @@ pub fn detect_hardware(threads_requested: usize) -> HardwareInfo {
         storage_engine: active_storage_engine_name().to_string(),
         parallel_bal_enabled: cfg!(feature = "rayon"),
         crate_nightly_tco_feature: cfg!(feature = "nightly-tco"),
+        crate_jemalloc_feature: cfg!(feature = "jemalloc"),
+        malloc_conf: std::env::var("MALLOC_CONF").ok(),
         sender_cache_mode: "warm-in-process".to_string(),
         exec_persistence_isolated: true,
     }

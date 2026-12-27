@@ -21,6 +21,15 @@ pub const DEFI_POOL_ADDR: Address = H160([
     0x00, 0x00, 0x00, 0x02,
 ]);
 
+/// One distinct EIP-7702 authority and implementation per transaction index.
+pub(crate) fn delegate_once_addresses(index: usize) -> (Address, Address) {
+    // The probe is capped at 2,048 transactions. Keep both ranges disjoint.
+    (
+        Address::from_low_u64_be(0x10000 + index as u64),
+        Address::from_low_u64_be(0x20000 + index as u64),
+    )
+}
+
 /// Block fee recipient (coinbase) used by generated benchmark blocks.
 pub const FEE_RECIPIENT: Address = Address::repeat_byte(0xfe);
 
@@ -78,6 +87,7 @@ pub enum WorkloadKind {
     OsakaJumpStatic,
     OsakaJumpComputed,
     OsakaDirty,
+    OsakaDelegateOnce,
     OsakaDelegated,
     OsakaCalls,
     OsakaNested,
@@ -93,6 +103,7 @@ impl WorkloadKind {
                 | Self::OsakaJumpStatic
                 | Self::OsakaJumpComputed
                 | Self::OsakaDirty
+                | Self::OsakaDelegateOnce
                 | Self::OsakaDelegated
                 | Self::OsakaCalls
                 | Self::OsakaNested
@@ -116,6 +127,7 @@ impl WorkloadKind {
             Self::OsakaJumpStatic => "osaka-jump-static",
             Self::OsakaJumpComputed => "osaka-jump-computed",
             Self::OsakaDirty => "osaka-dirty",
+            Self::OsakaDelegateOnce => "osaka-delegate-once",
             Self::OsakaDelegated => "osaka-delegated",
             Self::OsakaCalls => "osaka-calls",
             Self::OsakaNested => "osaka-nested",
@@ -133,6 +145,7 @@ impl WorkloadKind {
             | Self::OsakaJumpStatic
             | Self::OsakaJumpComputed
             | Self::OsakaDirty
+            | Self::OsakaDelegateOnce
             | Self::OsakaDelegated
             | Self::OsakaCalls
             | Self::OsakaNested => 0.0,
@@ -151,6 +164,7 @@ impl WorkloadKind {
             | Self::OsakaJumpStatic
             | Self::OsakaJumpComputed
             | Self::OsakaDirty
+            | Self::OsakaDelegateOnce
             | Self::OsakaDelegated
             | Self::OsakaCalls
             | Self::OsakaNested => 400_000,
@@ -170,6 +184,7 @@ impl WorkloadKind {
             | Self::OsakaJumpStatic
             | Self::OsakaJumpComputed
             | Self::OsakaDirty
+            | Self::OsakaDelegateOnce
             | Self::OsakaDelegated
             | Self::OsakaCalls
             | Self::OsakaNested => 2048,
@@ -805,6 +820,7 @@ pub fn build_block_transactions(
             | WorkloadKind::OsakaJumpStatic
             | WorkloadKind::OsakaJumpComputed
             | WorkloadKind::OsakaDirty
+            | WorkloadKind::OsakaDelegateOnce
             | WorkloadKind::OsakaDelegated
             | WorkloadKind::OsakaCalls
             | WorkloadKind::OsakaNested => {
@@ -817,7 +833,13 @@ pub fn build_block_transactions(
                     nonce,
                     to: ERC20_ADDR,
                     value: U256::zero(),
-                    data: Vec::new(),
+                    data: if workload == WorkloadKind::OsakaDelegateOnce {
+                        let mut word = vec![0; 32];
+                        word[12..].copy_from_slice(delegate_once_addresses(tx_idx).0.as_bytes());
+                        word
+                    } else {
+                        Vec::new()
+                    },
                     gas_limit: workload.max_gas_per_tx(),
                 }
             }
