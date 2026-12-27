@@ -93,8 +93,8 @@ fn allowed(name: &str) -> bool {
     })
 }
 
-/// The node's own record of a datadir. Its `full` sync mode bars automatic resets, and a lost
-/// data epoch looks like a storage migration on the next boot, so a copy must keep both.
+/// The node's own record of a datadir. Its `full` sync mode bars automatic resets. Its data epoch
+/// lets an operator's explicit setting be compared, so a copy must keep both.
 #[derive(Deserialize)]
 struct NodeRecord {
     backend: String,
@@ -138,12 +138,28 @@ fn copy_file(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+// Startup moves an old base datadir into its network directory file by file. Until that ends,
+// either side can hold the database without the node's record, or the reverse.
+const MIGRATION_MARKER: &str = ".ethrex_migration_in_progress";
+
 fn check_layout(dir: &Path) -> Result<()> {
+    let resolved = dir.canonicalize()?;
+    if let Some(base) = resolved.parent() {
+        match base.join(MIGRATION_MARKER).symlink_metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+            Ok(_) => anyhow::bail!(
+                "unfinished datadir migration in {}; restart the node to complete it",
+                base.display()
+            ),
+        }
+    }
     for name in [
         "CURRENT",
         // A sequencer journal can hold blocks newer than the history tip.
         "ethrexdb.journal",
         ".ethrex_transition_in_progress",
+        MIGRATION_MARKER,
         "ethrexdb.pivot_manifest",
         "ethrexdb.dat.prev",
     ] {

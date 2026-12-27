@@ -24,9 +24,9 @@ use ethrex_storage::{EngineType, Store};
 use std::{fs, path::Path, process::Command, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-fn cli(cwd: &Path, args: &[&str], success: bool) -> String {
+fn cli(cwd: &Path, args: &[&str]) -> String {
     let out = run(cwd, args);
-    assert_eq!(out.status.success(), success, "{args:?}: {out:?}");
+    assert!(out.status.success(), "{args:?}: {out:?}");
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
@@ -66,8 +66,7 @@ fn protect(dir: &Path, on: bool) {
     for dir in [dir.to_path_buf(), dir.join("chain_history")] {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            // Mounting takes the shared lock through a writable handle.
-            if path.is_file() && !path.ends_with(".ethrex_datadir.lock") {
+            if path.is_file() {
                 let mode = if on { 0o444 } else { 0o600 };
                 fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
             }
@@ -106,7 +105,6 @@ async fn handoff(seal: bool) {
             "import",
             "three.rlp",
         ],
-        true,
     );
     let source = ethrex::cli::compute_effective_datadir_with_genesis(
         &cwd.join("node"),
@@ -142,35 +140,39 @@ async fn handoff(seal: bool) {
     write_storage_meta(&source, &record).unwrap();
     let pack = ["clone", "pack-dir", source.to_str().unwrap(), "objects"];
     // Never publish a mixed layout or archive foreign files from the history tree.
-    for name in [
-        "CURRENT",
-        "LOG",
-        "chain_history/node.key",
-        "ethrexdb.journal",
-        "rollup_store",
+    for (name, reason) in [
+        ("CURRENT", "storage layout: CURRENT"),
+        ("LOG", "LOG"),
+        ("chain_history/node.key", "node.key"),
+        ("ethrexdb.journal", "storage layout: ethrexdb.journal"),
+        ("rollup_store", "unsupported L2 artifact"),
+        (
+            ".ethrex_migration_in_progress",
+            "storage layout: .ethrex_migration",
+        ),
+        (
+            "../.ethrex_migration_in_progress",
+            "unfinished datadir migration",
+        ),
     ] {
         let path = source.join(name);
         fs::write(&path, b"private").unwrap();
-        cli(cwd, &pack, false);
+        rejected(cwd, &pack, reason);
         assert!(!cwd.join("objects").exists());
         fs::remove_file(path).unwrap();
     }
     let history_link = source.join("chain_history/idx-999999.sst");
     fs::hard_link(source.join("node.key"), &history_link).unwrap();
-    cli(cwd, &pack, false);
+    rejected(cwd, &pack, "idx-999999.sst");
     assert!(!cwd.join("objects").exists());
     fs::remove_file(history_link).unwrap();
-    let id = cli(cwd, &pack, true);
+    let id = cli(cwd, &pack);
     assert_eq!(id.len(), 64);
-    assert_eq!(cli(cwd, &pack, true), id);
+    assert_eq!(cli(cwd, &pack), id);
     // Shutdown retains a replayable tail. Select the independent fixture header at
     // the advertised height, never substitute the manifest's hash or root.
-    let info: serde_json::Value = serde_json::from_str(&cli(
-        cwd,
-        &["clone", "inspect", source.to_str().unwrap()],
-        true,
-    ))
-    .unwrap();
+    let info: serde_json::Value =
+        serde_json::from_str(&cli(cwd, &["clone", "inspect", source.to_str().unwrap()])).unwrap();
     let height = info["checkpoint"]["block_number"].as_u64().unwrap();
     if seal {
         assert!(height > 0);
@@ -212,23 +214,23 @@ async fn handoff(seal: bool) {
         &tip_hash,
     ];
     let local = ["clone", "local", source.to_str().unwrap(), "direct"];
-    for marker in [
-        "ethrexdb.journal",
-        "rollup_store.sqlite-wal",
-        "checkpoint_batch_123",
+    for (marker, reason) in [
+        ("ethrexdb.journal", "storage layout: ethrexdb.journal"),
+        ("rollup_store.sqlite-wal", "unsupported L2 artifact"),
+        ("checkpoint_batch_123", "unsupported L2 artifact"),
     ] {
         let path = source.join(marker);
         fs::write(&path, b"sequencer state").unwrap();
-        cli(cwd, &pack, false);
-        cli(cwd, &[local.as_slice(), &anchor].concat(), false);
-        cli(
+        rejected(cwd, &pack, reason);
+        rejected(cwd, &[local.as_slice(), &anchor].concat(), reason);
+        rejected(
             cwd,
             &[
                 &["clone", "verify-dir", source.to_str().unwrap()][..],
                 &anchor,
             ]
             .concat(),
-            false,
+            reason,
         );
         fs::remove_file(path).unwrap();
     }
@@ -239,13 +241,17 @@ async fn handoff(seal: bool) {
     write_storage_meta(&source, &record).unwrap();
     let mut wrong_tip = anchor;
     wrong_tip[13] = &genesis_hash;
-    cli(cwd, &[local.as_slice(), &wrong_tip].concat(), false);
+    rejected(
+        cwd,
+        &[local.as_slice(), &wrong_tip].concat(),
+        "independently trusted --replay-tip-hash",
+    );
     if !seal {
         // A write-protected source must still give a clone that can be rewound and opened.
         protect(&source, true);
         let mut rewind = local;
         rewind[3] = "local-rewound";
-        cli(cwd, &[rewind.as_slice(), &anchor[..12]].concat(), true);
+        cli(cwd, &[rewind.as_slice(), &anchor[..12]].concat());
         protect(&source, false);
     }
     let slab = source.join("ethrexdb.code");
@@ -253,16 +259,17 @@ async fn handoff(seal: bool) {
     assert!(original_slab.len() > 64);
     fs::write(&slab, &original_slab[..64]).unwrap();
     assert!(Store::open_read_only(&source).is_err());
-    cli(cwd, &pack, false);
-    cli(cwd, &[local.as_slice(), &anchor].concat(), false);
-    cli(
+    let reason = "below durable floor";
+    rejected(cwd, &pack, reason);
+    rejected(cwd, &[local.as_slice(), &anchor].concat(), reason);
+    rejected(
         cwd,
         &[
             &["clone", "verify-dir", source.to_str().unwrap()][..],
             &anchor,
         ]
         .concat(),
-        false,
+        reason,
     );
     fs::write(&slab, original_slab).unwrap();
     // Substitute a valid same-sized slab. Ordinary mounts check extent and
@@ -299,31 +306,34 @@ async fn handoff(seal: bool) {
         let err = ordinary.verify_snapshot_code_slab().unwrap_err();
         assert!(err.to_string().contains("digest mismatch"), "{err}");
         drop(ordinary);
-        cli(cwd, &pack, false);
+        rejected(cwd, &pack, "digest mismatch");
         fs::rename(saved, &slab).unwrap();
     }
     assert!(!cwd.join("direct").exists());
-    cli(cwd, &[local.as_slice(), &anchor].concat(), true);
-    cli(cwd, &[local.as_slice(), &anchor].concat(), false);
+    cli(cwd, &[local.as_slice(), &anchor].concat());
+    let exists = "destination already exists";
+    rejected(cwd, &[local.as_slice(), &anchor].concat(), exists);
     cli(
         cwd,
         &[&["clone", "verify-dir", "direct"][..], &anchor].concat(),
-        true,
     );
     let restore = ["clone", "restore-dir", "objects", &id, "restored"];
     let mut wrong = anchor;
     wrong[1] = "999";
-    cli(cwd, &[restore.as_slice(), &wrong].concat(), false);
+    rejected(
+        cwd,
+        &[restore.as_slice(), &wrong].concat(),
+        "trusted checkpoint",
+    );
     let destination = cwd.join("restored");
     if !seal {
         let mut rewind = restore;
         rewind[4] = "restored-rewound";
-        cli(cwd, &[rewind.as_slice(), &anchor[..12]].concat(), true);
+        cli(cwd, &[rewind.as_slice(), &anchor[..12]].concat());
         for path in ["local-rewound", "restored-rewound"] {
             let info: serde_json::Value = serde_json::from_str(&cli(
                 cwd,
                 &[&["clone", "verify-dir", path][..], &anchor[..12]].concat(),
-                true,
             ))
             .unwrap();
             assert_eq!(info["history_tip"]["number"], durable.header.number);
@@ -347,7 +357,11 @@ async fn handoff(seal: bool) {
     .unwrap();
     let mut wrong_config = anchor;
     wrong_config[11] = "other.json";
-    cli(cwd, &[restore.as_slice(), &wrong_config].concat(), false);
+    rejected(
+        cwd,
+        &[restore.as_slice(), &wrong_config].concat(),
+        "trusted genesis or chain configuration mismatch",
+    );
     assert!(!destination.exists());
     let bundle: serde_json::Value =
         serde_json::from_slice(&fs::read(cwd.join("objects").join(&id)).unwrap()).unwrap();
@@ -369,17 +383,20 @@ async fn handoff(seal: bool) {
         let mut original = fs::read(&chunk).unwrap();
         original[0] ^= 1;
         fs::write(&chunk, &original).unwrap();
-        cli(cwd, &[restore.as_slice(), &anchor].concat(), false);
+        rejected(
+            cwd,
+            &[restore.as_slice(), &anchor].concat(),
+            "corrupt object",
+        );
         assert!(!destination.exists());
         original[0] ^= 1;
         fs::write(&chunk, &original).unwrap();
     }
-    cli(cwd, &[restore.as_slice(), &anchor].concat(), true);
-    cli(cwd, &[restore.as_slice(), &anchor].concat(), false);
+    cli(cwd, &[restore.as_slice(), &anchor].concat());
+    rejected(cwd, &[restore.as_slice(), &anchor].concat(), exists);
     cli(
         cwd,
         &[&["clone", "verify-dir", "restored"][..], &anchor].concat(),
-        true,
     );
     for secret in private {
         assert!(!destination.join(secret).exists());
@@ -416,12 +433,12 @@ async fn handoff(seal: bool) {
     }
     // Damage the direct copy independently. The restored copy and source must remain usable.
     fs::remove_file(cwd.join("direct/chain_history/manifest.bin")).unwrap();
-    cli(
+    rejected(
         cwd,
         &[&["clone", "verify-dir", "direct"][..], &anchor].concat(),
-        false,
+        "manifest.bin",
     );
-    assert_eq!(cli(cwd, &pack, true), id);
+    assert_eq!(cli(cwd, &pack), id);
     let pinned = [
         "clone",
         "verify-dir",
@@ -431,7 +448,7 @@ async fn handoff(seal: bool) {
         "--manifest",
         &id,
     ];
-    cli(cwd, &[pinned.as_slice(), &anchor].concat(), true);
+    cli(cwd, &[pinned.as_slice(), &anchor].concat());
     // A semantically identical JSON file can pass schema checks but differs from the capture.
     let metadata = destination.join("metadata.json");
     let mut saved = fs::read(&metadata).unwrap();
@@ -440,9 +457,12 @@ async fn handoff(seal: bool) {
     cli(
         cwd,
         &[&["clone", "verify-dir", "restored"][..], &anchor].concat(),
-        true,
     );
-    cli(cwd, &[pinned.as_slice(), &anchor].concat(), false);
+    rejected(
+        cwd,
+        &[pinned.as_slice(), &anchor].concat(),
+        "manifest length mismatch",
+    );
     saved.pop();
     fs::write(&metadata, saved).unwrap();
     let hub = Arc::new(StreamHub::new(StreamHubConfig::default()));
@@ -482,13 +502,13 @@ async fn handoff(seal: bool) {
     }
 
     assert!(subscriber.try_recv().is_err());
-    cli(cwd, &[pinned.as_slice(), &anchor].concat(), true);
+    cli(cwd, &[pinned.as_slice(), &anchor].concat());
     let mut store = Store::new(&destination, EngineType::EthrexDbPureRust).unwrap();
     store.add_initial_state(genesis.clone()).await.unwrap();
-    cli(
+    rejected(
         cwd,
         &["clone", "pack-dir", "restored", "other-objects"],
-        false,
+        "datadir lock",
     );
     assert!(!cwd.join("other-objects").exists());
     let bc = Arc::new(Blockchain::default_with_store(store.clone()));
@@ -566,12 +586,10 @@ async fn handoff(seal: bool) {
                 &executed[..12],
             ]
             .concat(),
-            true,
         );
         cli(
             cwd,
             &[&["clone", "verify-dir", "executed"][..], &executed[..12]].concat(),
-            true,
         );
     }
     cli(
@@ -580,7 +598,6 @@ async fn handoff(seal: bool) {
             .into_iter()
             .chain(anchor)
             .collect::<Vec<_>>(),
-        true,
     );
     // Inject a valid storage record with the wrong transaction root. The
     // canonical header, anchor, slab, and native file checksums still agree.
@@ -698,7 +715,7 @@ async fn sealed_contract_storage_survives_pack_and_restore() {
         if retain {
             args.extend(["--replay-tip-hash", &tip]);
         }
-        cli(cwd, &args, true);
+        cli(cwd, &args);
         let mut store = Store::new(cwd.join(name), EngineType::EthrexDbPureRust).unwrap();
         store.add_initial_state(genesis.clone()).await.unwrap();
         let bc = Arc::new(Blockchain::default_with_store(store.clone()));
@@ -724,7 +741,7 @@ async fn sealed_contract_storage_survives_pack_and_restore() {
         store.flush_all_cfs().unwrap();
         store.shutdown().await.unwrap();
     }
-    let id = cli(cwd, &["clone", "pack-dir", "replayed", "objects"], true);
+    let id = cli(cwd, &["clone", "pack-dir", "replayed", "objects"]);
     cli(
         cwd,
         &[
@@ -746,7 +763,6 @@ async fn sealed_contract_storage_survives_pack_and_restore() {
             "--state-root",
             &format!("{:#x}", block.header.state_root),
         ],
-        true,
     );
     // An interrupted L2 rewind lives in chain history even when its rollup store is elsewhere.
     {

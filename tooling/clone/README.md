@@ -12,7 +12,8 @@ root. The directory commands support the pure-Rust EthrexDB backend used by
 `ethrex fork --datadir` in this checkout. Point `SOURCE_DIR` at the effective
 network directory containing `ethrexdb.dat`, `metadata.json`, `chain_history/`
 and `.ethrex_datadir.lock`. External code slabs, legacy RocksDB datadirs,
-interrupted transitions and unresolved pivot installations are rejected.
+interrupted transitions or datadir migrations and unresolved pivot
+installations are rejected.
 Use the original hybrid checkout for version 2 bundles. This branch does
 not migrate history between storage backends.
 Directory snapshots support L1 execution stores. A sequencer journal or
@@ -97,9 +98,10 @@ canonical header and parent link back to genesis. For each stored non-genesis
 body it checks the transaction, ommer and withdrawal commitments. All replay
 bodies and those within the retained history range must be present.
 This requires complete canonical headers and can be expensive on long chains.
-A node killed under load, or a snap-synced one whose earliest block was not
-recorded, can fail with incomplete history or a missing body. Start the node
-on the source, let it reconcile, stop it cleanly, then retry.
+A node killed under load can fail with incomplete history. Start it on the
+source, let it reconcile, stop it cleanly, then retry. A snap-synced node whose
+earliest block was recorded wrongly fails with a missing body. It corrects this
+only after reaching the head, so run it with a consensus client until then.
 Clone does not re-execute all historical blocks, compare receipts to their
 roots, authenticate all history metadata, or independently validate every
 stored Merkle anchor. The full slab digest check runs during offline snapshot

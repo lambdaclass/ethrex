@@ -8055,7 +8055,7 @@ impl Store {
                     })?;
                 } else if number > durable.number || number >= earliest {
                     return Err(StoreError::Custom(format!(
-                        "missing snapshot body #{number} (recorded earliest block {earliest}); start the node on this datadir, let it reconcile, then stop it cleanly"
+                        "missing snapshot body #{number} (recorded earliest block {earliest}); if the source was snap-synced, run it with a consensus client until it reaches the head and corrects its earliest block, then stop it cleanly"
                     )));
                 }
             }
