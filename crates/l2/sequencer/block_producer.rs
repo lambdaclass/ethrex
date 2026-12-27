@@ -464,7 +464,7 @@ impl BlockProducer {
             && let Err(err) = self.produce_block().await
         {
             error!("Block Producer Error: {err}");
-            if self.store.l2_recovery_required() {
+            if self.store.l2_publication_stopped().await {
                 ctx.stop();
                 return;
             }
@@ -721,11 +721,11 @@ mod tests {
         store
             .checkpoint_inline_merkle_v2_through(other.hash())
             .unwrap();
-        assert!(
-            change_leader(&store, &sql, &state, node.blockchain.clone(), 0, false)
-                .await
-                .is_err()
-        );
+        let err = change_leader(&store, &sql, &state, node.blockchain.clone(), 0, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("resync"), "{err}");
+        assert!(store.l2_publication_stopped().await);
         assert_eq!(sql.get_batch_number().await.unwrap(), Some(1));
         assert!(store.pending_l2_rewind().unwrap().is_none());
         drop(node);
@@ -739,6 +739,25 @@ mod tests {
             store.get_receipts_for_block(&other.hash()).await.unwrap(),
             receipts
         );
+    }
+
+    #[tokio::test]
+    async fn successful_rewind_does_not_stop_concurrent_publishers() {
+        let h = harness().await;
+        let dir = tempfile::tempdir().unwrap();
+        let node = producer(&h, dir.path()).await;
+        let store = node.store.clone();
+        let guard = store.lock_l2_publication().await.unwrap();
+        store
+            .begin_l2_rewind(0, &store.get_block_header(0).unwrap().unwrap())
+            .unwrap();
+        let other = store.clone();
+        let waiter = tokio::spawn(async move { other.l2_publication_stopped().await });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        store.complete_l2_rewind().unwrap();
+        drop(guard);
+        assert!(!waiter.await.unwrap());
     }
 
     #[tokio::test]

@@ -1243,6 +1243,7 @@ async fn seal_queued_batches(
             };
             (peer_work, msg.clone(), signer)
         };
+        let _chain = storage.lock_l2_publication().await?;
         let batch = msg.batch();
         match check_next_batch(storage, &l2_state.store_rollup, batch, latest_stored_batch).await? {
             NextBatch::MissingBlocks => {

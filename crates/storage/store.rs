@@ -9475,6 +9475,12 @@ impl Store {
         Ok(guard)
     }
 
+    /// A rewind sets the latch while holding publication. Only treat it as
+    /// terminal if the rewind released the lock without clearing the latch.
+    pub async fn l2_publication_stopped(&self) -> bool {
+        self.l2_recovery_required() && self.lock_l2_publication().await.is_err()
+    }
+
     pub fn l2_recovery_required(&self) -> bool {
         self.l2_recovery_required
             .load(std::sync::atomic::Ordering::Acquire)

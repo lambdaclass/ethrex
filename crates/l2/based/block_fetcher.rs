@@ -113,13 +113,7 @@ impl BlockFetcher {
     }
 
     async fn do_fetch(&mut self) -> Result<(), BlockFetcherError> {
-        while !node_is_up_to_date::<BlockFetcherError>(
-            &self.eth_client,
-            self.on_chain_proposer_address,
-            &self.rollup_store,
-        )
-        .await?
-        {
+        while !self.reconcile_sealed_batches().await? {
             info!("Node is not up to date. Syncing via L1");
 
             let last_l2_batch_number_known = self.last_sealed_batch().await?;
@@ -142,6 +136,82 @@ impl BlockFetcher {
 
         info!("Node is up to date");
 
+        Ok(())
+    }
+
+    /// A follower can already have sealed the previous leader's batch N.
+    /// Compare against L1 before filtering logs by number, walking back on a
+    /// single pinned fork until both stores agree on an exact parent.
+    async fn reconcile_sealed_batches(&mut self) -> Result<bool, BlockFetcherError> {
+        if !self.store.l2_journal_enabled() {
+            return node_is_up_to_date::<BlockFetcherError>(
+                &self.eth_client,
+                self.on_chain_proposer_address,
+                &self.rollup_store,
+            )
+            .await;
+        }
+        let Some(_peer) = self.sequencer_state.begin_peer_work() else {
+            return Ok(true);
+        };
+        let _publication = self.store.lock_l2_publication().await?;
+        let (tip, anchor) =
+            ethrex_l2_sdk::committed_batch_tip(&self.eth_client, self.on_chain_proposer_address)
+                .await?;
+        let start = self.last_sealed_batch().await?.min(tip);
+        let mut n = start;
+        loop {
+            let commitment = ethrex_l2_sdk::committed_batch_at(
+                &self.eth_client,
+                self.on_chain_proposer_address,
+                n,
+                anchor,
+            )
+            .await?;
+            if crate::sequencer::utils::matches_commitment::<BlockFetcherError>(
+                &self.store,
+                &self.rollup_store,
+                commitment,
+            )
+            .await?
+            {
+                if n != start {
+                    let number = self
+                        .rollup_store
+                        .get_block_numbers_by_batch(n)
+                        .await?
+                        .and_then(|v| v.last().copied())
+                        .ok_or_else(|| {
+                            BlockFetcherError::RetrievalError("missing common batch".into())
+                        })?;
+                    let parent = self.store.get_block_header(number)?.ok_or_else(|| {
+                        BlockFetcherError::RetrievalError("missing common parent".into())
+                    })?;
+                    self.rewind_follower(n, &parent).await?;
+                    // A previous pass may already have consumed the replacement log.
+                    self.last_l1_block_fetched = U256::zero();
+                }
+                return Ok(n == tip);
+            }
+            n = n.checked_sub(1).ok_or_else(|| {
+                BlockFetcherError::WrongBatchCalldata("no common committed genesis".into())
+            })?;
+        }
+    }
+
+    async fn rewind_follower(
+        &self,
+        previous: u64,
+        parent: &ethrex_common::types::BlockHeader,
+    ) -> Result<(), BlockFetcherError> {
+        let _pause = self.store.pause_inline_merkle_v2_checkpoints().await?;
+        self.store.begin_l2_rewind(previous, parent)?;
+        let number = parent.number;
+        self.store
+            .forkchoice_update(vec![], number, parent.hash(), Some(number), Some(number))
+            .await?;
+        self.rollup_store.revert_to_batch(previous).await?;
+        self.store.complete_l2_rewind()?;
         Ok(())
     }
 
@@ -333,19 +403,7 @@ impl BlockFetcher {
                 .get_canonical_block_hash_sync(block.header.number)?
                 && existing != block.hash()
             {
-                let _pause = self.store.pause_inline_merkle_v2_checkpoints().await?;
-                self.store.begin_l2_rewind(previous, &parent)?;
-                self.store
-                    .forkchoice_update(
-                        vec![],
-                        parent_number,
-                        parent.hash(),
-                        Some(parent_number),
-                        Some(parent_number),
-                    )
-                    .await?;
-                self.rollup_store.revert_to_batch(previous).await?;
-                self.store.complete_l2_rewind()?;
+                self.rewind_follower(previous, &parent).await?;
                 break;
             }
         }
@@ -806,6 +864,7 @@ mod tests {
     /// An L1 node with a transaction in each block that commits a batch, from block 1 on.
     #[derive(Default)]
     struct L1 {
+        genesis: H256,
         transactions: Vec<(Transaction, H256)>,
         /// The transactions from this one on can't be read.
         unavailable_from: Option<usize>,
@@ -825,13 +884,40 @@ mod tests {
             Ok(
                 match request.pointer("/method").unwrap().as_str().unwrap() {
                     "eth_blockNumber" => json!(format!("{count:#x}")),
+                    "eth_getBlockByNumber" => json!(
+                        ethrex_rpc::types::block::RpcBlock::build(
+                            Default::default(),
+                            ethrex_common::types::BlockBody::empty(),
+                            Default::default(),
+                            false
+                        )
+                        .unwrap()
+                    ),
                     "eth_call" => {
-                        let calldata = encode_calldata("lastCommittedBatch()", &[]).unwrap();
-                        assert_eq!(
-                            param("/params/0/input"),
-                            format!("0x{}", hex::encode(calldata))
-                        );
-                        json!(H256::from_low_u64_be(count))
+                        let data = param("/params/0/input");
+                        if data
+                            == format!(
+                                "0x{}",
+                                hex::encode(encode_calldata("lastCommittedBatch()", &[]).unwrap())
+                            )
+                        {
+                            json!(H256::from_low_u64_be(count))
+                        } else {
+                            let n = usize::from_str_radix(data.get(10..).unwrap(), 16).unwrap();
+                            let mut words = [H256::zero(); 7];
+                            if n == 0 {
+                                words[0] = self.genesis;
+                            } else {
+                                let tx = &self.transactions.get(n - 1).unwrap().0;
+                                let batch = decode_batch_from_calldata(tx.data()).unwrap();
+                                words[0] = batch.state_root;
+                                words[4] = batch.blocks.last().unwrap().hash();
+                            }
+                            json!(format!(
+                                "0x{}",
+                                words.iter().map(hex::encode).collect::<String>()
+                            ))
+                        }
                     }
                     "eth_getLogs" => {
                         assert_eq!(param("/params/0/address"), format!("{PROPOSER:#x}"));
@@ -951,7 +1037,10 @@ mod tests {
     }
 
     async fn l1_with(h: &Harness, batches: &[(Batch, Vec<u8>, Vec<Block>)]) -> Arc<Mutex<L1>> {
-        let mut l1 = L1::default();
+        let mut l1 = L1 {
+            genesis: h.header(0).state_root,
+            ..Default::default()
+        };
         for (batch, calldata, _) in batches {
             l1.commit(h, calldata.clone(), batch.state_root).await;
         }
@@ -988,7 +1077,7 @@ mod tests {
     async fn fetched_batch_keeps_the_journal_contiguous_for_the_next_leader() {
         let mut h = harness().await;
         let batches = committed_batches(&mut h, &[3, 1]).await;
-        let l1 = l1_with(&h, &batches).await;
+        let l1 = l1_with(&h, batches.get(..1).unwrap()).await;
         let mut node = new_node(&h, l1, FeeConfig::default()).await;
         let dir = tempfile::tempdir().unwrap();
         let journal = dir.path().join("ethrexdb.journal");
@@ -1012,12 +1101,21 @@ mod tests {
             store.get_canonical_block_hash_sync(2).unwrap(),
             Some(h.header(2).hash())
         );
-        {
-            let _publication = store.lock_l2_publication().await.unwrap();
-            node.reconcile_committed_branch(0, first).await.unwrap();
-        }
-        assert_eq!(store.get_latest_block_number().unwrap(), 0);
-        node.store_batch(first).await.unwrap();
+        let old = peer.last().unwrap();
+        node.rollup_store
+            .seal_batch(Batch {
+                number: 1,
+                first_block: 1,
+                last_block: 2,
+                last_block_hash: None,
+                state_root: old.header.state_root,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        node.last_l1_block_fetched = 1.into();
+        node.do_fetch().await.unwrap();
+        assert_has(&node, batches.get(..1).unwrap()).await;
         node.store_batch(first).await.unwrap();
         let next = batches.last().unwrap().2.last().unwrap();
         node.blockchain

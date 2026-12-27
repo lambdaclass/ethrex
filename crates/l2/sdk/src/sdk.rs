@@ -1275,6 +1275,15 @@ pub async fn get_last_committed_batch_commitment(
     client: &EthClient,
     on_chain_proposer_address: Address,
 ) -> Result<LastCommittedBatch, EthClientError> {
+    let (number, hash) = committed_batch_tip(client, on_chain_proposer_address).await?;
+    committed_batch_at(client, on_chain_proposer_address, number, hash).await
+}
+
+/// Pin a scan of batch commitments to one L1 hash, including the tip number.
+pub async fn committed_batch_tip(
+    client: &EthClient,
+    on_chain_proposer_address: Address,
+) -> Result<(u64, H256), EthClientError> {
     let latest_block = client
         .get_block_by_number(BlockIdentifier::Tag(BlockTag::Latest), false)
         .await?;
@@ -1285,7 +1294,7 @@ pub async fn get_last_committed_batch_commitment(
             on_chain_proposer_address,
             encode_calldata("lastCommittedBatch()", &[])?.into(),
             Overrides {
-                block: Some(block.clone()),
+                block: Some(block),
                 ..Default::default()
             },
         )
@@ -1296,6 +1305,17 @@ pub async fn get_last_committed_batch_commitment(
             EthClientError::Custom(format!("Last committed batch {number} is not a u64"))
         })?;
 
+    Ok((number, latest_block.hash))
+}
+
+/// Read an ancestor commitment from the same L1 view as the tip.
+pub async fn committed_batch_at(
+    client: &EthClient,
+    on_chain_proposer_address: Address,
+    number: u64,
+    hash: H256,
+) -> Result<LastCommittedBatch, EthClientError> {
+    let block = BlockIdentifierOrHash::Hash(hash);
     let commitment =
         call_batch_commitments(client, on_chain_proposer_address, number, Some(block)).await?;
     Ok(LastCommittedBatch {
