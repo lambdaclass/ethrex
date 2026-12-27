@@ -3896,6 +3896,12 @@ mod tests {
             &StorageDatadirMeta::with_identity("ethrexdb-pure", Some("one".into()), Some(&id)),
         )
         .unwrap();
+        let inherited = snap_policy(&dir, None, None, Some(true));
+        assert_eq!(inherited.data_epoch.as_deref(), Some("one"));
+        assert!(matches!(
+            prepare(&lock, &inherited, &id).unwrap(),
+            DatadirPrepareOutcome::Ready
+        ));
         let before = snapshot_files(&dir);
         for policy in [
             snap_policy(&dir, None, Some("two"), Some(false)),
