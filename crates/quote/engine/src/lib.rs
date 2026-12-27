@@ -952,7 +952,7 @@ impl QuoteEngine {
                 State::Fluid(_) | State::Sampled(_) | State::Unknown
             )
         });
-        let same_block = blocks.iter().all(|block| block.logs.is_some());
+        let same_block = blocks.iter().all(|block| block.logs.is_some()) && next.on_time();
         pools.extend(known.probed.settled(view, same_block)?);
         let fluid = known.fluid.load(next, view)?;
         done.moved += fluid.len();
@@ -1187,6 +1187,19 @@ fn names(bloom: &Bloom, item: &[u8]) -> bool {
 fn pinned(store: &Store, header: &BlockHeader) -> Result<StoreVmDatabase, QuoteError> {
     let view = store
         .state_view(header.state_root)?
+        .ok_or(QuoteError::StateUnavailable(header.number))?;
+    Ok(StoreVmDatabase::from_state_view(
+        store.clone(),
+        header.clone(),
+        Arc::new(view),
+    ))
+}
+
+/// As [`pinned`], but not shared with anybody. What is read through the shared one stays in
+/// memory for the RPC methods too, and what a block nobody has proposed reads is not for them.
+fn pinned_apart(store: &Store, header: &BlockHeader) -> Result<StoreVmDatabase, QuoteError> {
+    let view = store
+        .unshared_state_view(header.state_root)?
         .ok_or(QuoteError::StateUnavailable(header.number))?;
     Ok(StoreVmDatabase::from_state_view(
         store.clone(),

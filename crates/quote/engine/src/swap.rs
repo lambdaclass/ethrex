@@ -7,7 +7,7 @@
 
 use crate::{
     Ahead, Exchange, Kind, Pool, QuoteEngine, QuoteError, Snapshot, V4_MANAGER, as_erc20,
-    ask::next_header, hex, pinned,
+    ask::next_header, building::quietly, hex, pinned, pinned_apart,
 };
 use bytes::Bytes;
 use ethrex_blockchain::vm::{
@@ -165,6 +165,13 @@ impl QuoteEngine {
     /// As [`Self::swap`], after the transactions that `ahead` has run. If that is the prices of
     /// market makers, the swap also has a route for blocks without them.
     pub fn swap_after(&self, order: &Order, ahead: &Ahead) -> Result<Swap, SwapError> {
+        if let Some(built) = &ahead.built {
+            return quietly(|| {
+                let snapshot = Arc::clone(&ahead.snapshot);
+                let bench = Bench::in_block(self, &self.header(&snapshot)?, ahead, built)?;
+                self.swap_on(order, snapshot, &bench, built.timestamp)
+            });
+        }
         let snapshot = Arc::clone(&ahead.snapshot);
         let swap = self.swap_from(order, snapshot, ahead.changes.clone(), ahead.time)?;
         let Some(without) = &ahead.without_makers else {
@@ -260,8 +267,19 @@ impl QuoteEngine {
     ) -> Result<Swap, SwapError> {
         let header = self.header(&snapshot)?;
         let bench = Bench::after(self, &header, changes, time)?;
+        self.swap_on(order, snapshot, &bench, header.timestamp)
+    }
+
+    /// `now` is what a swap without a deadline of its own counts from.
+    fn swap_on(
+        &self,
+        order: &Order,
+        snapshot: Arc<Snapshot>,
+        bench: &Bench,
+        now: u64,
+    ) -> Result<Swap, SwapError> {
         let sender = order.sender.unwrap_or(SOMEONE);
-        let deadline = order.deadline.unwrap_or(header.timestamp + PATIENCE);
+        let deadline = order.deadline.unwrap_or(now + PATIENCE);
         let mut left_out = Vec::new();
         let mut reason = String::new();
         let mut tries = 0;
@@ -517,6 +535,25 @@ impl<'a> Bench<'a> {
             state: ReplayedVmDatabase::new(state, changes),
             head: head.number,
             next,
+        })
+    }
+
+    /// In a block that the node has built, after its transactions.
+    fn in_block(
+        engine: &'a QuoteEngine,
+        head: &BlockHeader,
+        ahead: &Ahead,
+        built: &BlockHeader,
+    ) -> Result<Self, QuoteError> {
+        Ok(Self {
+            engine,
+            state: ReplayedVmDatabase::new(
+                pinned_apart(&engine.store, head)?,
+                ahead.changes.clone(),
+            ),
+            head: head.number,
+            next: built.clone(),
+            ahead: true,
         })
     }
 

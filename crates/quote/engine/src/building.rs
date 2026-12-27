@@ -52,10 +52,11 @@ impl BuildingQuotes {
     /// from when there is a later block, or later confirmed pools, until those are worked out,
     /// and once the consensus client has taken the block or its slot is over.
     pub fn latest(&self) -> Option<Arc<Building>> {
+        // The snapshot is read last. Read first, it could be an old one that still fits.
+        let building = self.latest.load_full()?;
         let base = self.engine.snapshot()?;
-        self.latest
-            .load_full()
-            .filter(|building| building.built.is_current() && Arc::ptr_eq(&building.base, &base))
+        let holds = building.built.is_current() && Arc::ptr_eq(&building.base, &base);
+        holds.then_some(building)
     }
 
     /// Follows the builder until cancelled.
@@ -97,23 +98,28 @@ impl BuildingQuotes {
                 return;
             };
             let (engine, block) = (Arc::clone(&self.engine), Arc::clone(block));
+            let stop = cancel.clone();
             let quoted = tokio::task::spawn_blocking(move || {
                 let _work = work;
+                if stop.is_cancelled() || !block.is_current() {
+                    return Ok(None);
+                }
                 let (base, ahead) = engine.ahead_of_block(&block.result)?;
-                Ok::<_, AheadError>(Building {
+                Ok::<_, AheadError>(Some(Building {
                     block: block.result.payload.header.hash(),
                     ahead: Arc::new(ahead),
                     built: block,
                     base,
-                })
+                }))
             });
             match quoted.await {
-                Ok(Ok(building)) => {
+                Ok(_) if cancel.is_cancelled() => return,
+                Ok(Ok(Some(building))) => {
                     done = Some(Arc::clone(&building.base));
                     self.latest.store(Some(Arc::new(building)));
                 }
                 // The next block or the next change tries again.
-                Ok(Err(_)) => {}
+                Ok(Ok(None) | Err(_)) => {}
                 // Says nothing of the block, not even why.
                 Err(_) => warn!("Quoting inside the node failed unexpectedly"),
             }

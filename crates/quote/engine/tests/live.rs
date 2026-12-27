@@ -3211,8 +3211,14 @@ async fn trials_read_through_the_snapshot_of_the_head() {
         .unwrap();
     engine.swap_after(&sell_weth(E18), &ahead).unwrap();
     assert_eq!(opened.take(), 0, "the update already opened the head's");
-    // A block on another parent says nothing about these pools.
+    // What a block being built reads must not stay in memory for others, so it has its own.
     let mut built = chain.build(&head, Vec::new());
+    opened.take();
+    let ahead = engine.after_block(&built).unwrap();
+    assert_eq!(opened.take(), 2, "one for storage and one for contracts");
+    engine.swap_after(&sell_weth(E18), &ahead).unwrap();
+    assert_eq!(opened.take(), 1);
+    // A block on another parent says nothing about these pools.
     built.payload.header.parent_hash = H256::repeat_byte(1);
     assert!(matches!(
         engine.after_block(&built),
@@ -3572,6 +3578,9 @@ async fn only_the_node_sees_the_block_being_built() {
     );
     let latest = eventually("a better block", || with(2)).await;
 
+    // Nobody outside is any the wiser while the node has them.
+    assert_eq!(answers().await, before);
+    assert!(Arc::ptr_eq(&latest, &building.latest().unwrap()));
     let built = chain.blockchain.get_payload(1).await.unwrap();
     assert!(building.latest().is_none(), "nobody builds it any more");
     assert_eq!(latest.block, built.payload.header.hash());
@@ -3591,7 +3600,7 @@ async fn only_the_node_sees_the_block_being_built() {
     assert_eq!(inside.amount_out, inside.route.amount_out);
     assert!(inside.amount_out < engine.swap(&order).unwrap().amount_out);
 
-    // Nobody outside is any the wiser.
+    // Nor after swaps were tried in the block.
     assert!(Arc::ptr_eq(&confirmed, &engine.snapshot().unwrap()));
     assert_eq!(answers().await, before);
     for method in ["quote_building", "quote_afterBlock", "quote_latest"] {

@@ -107,6 +107,7 @@ impl QuoteEngine {
             transactions: 0,
             changes,
             time: Some(prices.time),
+            built: None,
             without_makers: Some(snapshot),
         });
         self.makers.store(Some(Arc::clone(&ahead)));
@@ -149,6 +150,7 @@ impl QuoteEngine {
             )),
             transactions: 0,
             changes: self.allowed(&snapshot, &makers.changes),
+            built: None,
             time: makers.time,
             without_makers: Some(snapshot),
         });

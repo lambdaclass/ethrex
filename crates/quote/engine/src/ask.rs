@@ -39,6 +39,8 @@ pub(crate) fn next_header(head: &BlockHeader) -> BlockHeader {
 pub(crate) struct NextBlock {
     vm: Evm,
     header: BlockHeader,
+    /// It comes a slot after its parent.
+    on_time: bool,
 }
 
 impl NextBlock {
@@ -51,13 +53,20 @@ impl NextBlock {
         Self {
             vm: Evm::new_for_l1(state, Arc::new(NativeCrypto)),
             header: next_header(head),
+            on_time: true,
         }
     }
 
-    /// The same with another time, if that is known.
-    pub fn at(mut self, time: u64) -> Self {
-        self.header.timestamp = time;
+    /// The same as in a block that has been built already.
+    pub fn in_block(mut self, header: &BlockHeader) -> Self {
+        self.on_time = self.header.timestamp == header.timestamp;
+        self.header = header.clone();
         self
+    }
+
+    /// Whether its time is the one that pools were sampled for.
+    pub fn on_time(&self) -> bool {
+        self.on_time
     }
 
     pub fn time(&self) -> u64 {

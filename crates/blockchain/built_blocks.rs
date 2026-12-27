@@ -3,8 +3,9 @@
 //! What is in such a block is nobody else's business until it is proposed. So there is one
 //! follower at most, which the node picks when it starts, and nothing here is served outside.
 //!
-//! The builder never waits for the follower: it leaves the latest block and goes on, without a
-//! lock that the follower could hold. A block that was not picked up by then is dropped. That is
+//! The builder never waits for the work of the follower: it leaves the latest block and goes on.
+//! They share no lock but those inside a cancellation token and a notification, which are held
+//! for a few instructions. A block that was not picked up by then is dropped. That is
 //! on purpose: only the latest block can still be proposed, so with several builds going on, or
 //! a follower that is behind, the others are not worth the work.
 
@@ -117,7 +118,12 @@ impl BuiltBlocks {
     pub(crate) async fn drain(&self, timeout: Duration) -> bool {
         let done = tokio::time::timeout(timeout, self.work.acquire()).await;
         self.work.close();
-        done.is_ok()
+        match done {
+            Ok(Ok(_)) => true,
+            // Closed by an earlier call, which can have given up.
+            Ok(Err(_)) => self.work.available_permits() > 0,
+            Err(_) => false,
+        }
     }
 }
 
@@ -240,8 +246,13 @@ mod tests {
         let feed = blocks.follow().unwrap();
         let work = feed.begin_work().await.unwrap();
         assert!(!blocks.drain(moment).await, "it is still at work");
+        assert!(
+            !blocks.drain(moment).await,
+            "and asking again changes nothing"
+        );
         assert!(feed.begin_work().await.is_none(), "and may start no more");
         drop(work);
+        assert!(blocks.drain(moment).await);
 
         let blocks = BuiltBlocks::default();
         let feed = blocks.follow().unwrap();

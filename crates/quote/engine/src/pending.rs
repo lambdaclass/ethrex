@@ -12,7 +12,8 @@ use crate::{
     Block, Known, Look, QuoteEngine, QuoteError, Snapshot,
     ask::{NextBlock, next_header},
     building::quietly,
-    pinned, view_with,
+    load::View,
+    pinned, pinned_apart,
 };
 use ethrex_blockchain::{
     mempool::{Mempool, PendingTxFilter},
@@ -27,6 +28,7 @@ use ethrex_common::{
     },
 };
 use ethrex_crypto::NativeCrypto;
+use ethrex_storage::StateView;
 use ethrex_vm::Evm;
 use std::{
     collections::{BinaryHeap, HashSet},
@@ -48,6 +50,9 @@ pub struct Ahead {
     pub(crate) changes: Vec<AccountUpdate>,
     /// The time of the next block, if it is known.
     pub(crate) time: Option<u64>,
+    /// The block they are in, if the node has built it. What is tried on top must not show
+    /// outside then.
+    pub(crate) built: Option<BlockHeader>,
     /// The same pools without market makers, if this has any.
     pub(crate) without_makers: Option<Arc<Snapshot>>,
 }
@@ -134,15 +139,18 @@ impl QuoteEngine {
             return Err(AheadError::OtherParent(block.number));
         }
         let head = self.header(&old)?;
-        let state = pinned(&self.store, &head)?;
+        let state = pinned_apart(&self.store, &head)?;
+        let view = self.store.unshared_state_view(head.state_root);
+        let view = view.map_err(QuoteError::from)?;
+        let view = view.ok_or(QuoteError::StateUnavailable(head.number))?;
         let logs = built.receipts.iter().flat_map(|receipt| &receipt.logs);
         let ran = Ran {
             logs: logs.cloned().collect(),
             transactions: built.payload.body.transactions.len(),
             changes: built.account_updates.clone(),
-            time: Some(block.timestamp),
+            built: Some(block.clone()),
         };
-        let ahead = self.settle(&old, &head, state, ran, known)?;
+        let ahead = self.settle(&old, &head, state, view, ran, known)?;
         Ok((old, ahead))
     }
 
@@ -207,9 +215,12 @@ impl QuoteEngine {
             logs,
             transactions: ran,
             changes,
-            time: None,
+            built: None,
         };
-        self.settle(&old, &head, state, ran, known.for_trial())
+        let view = self.store.state_view(head.state_root);
+        let view = view.map_err(QuoteError::from)?;
+        let view = view.ok_or(QuoteError::StateUnavailable(head.number))?;
+        self.settle(&old, &head, state, view, ran, known.for_trial())
     }
 
     /// The pools once transactions have run on the state of `head`, the block of `old`.
@@ -218,6 +229,7 @@ impl QuoteEngine {
         old: &Snapshot,
         head: &BlockHeader,
         state: StoreVmDatabase,
+        view: StateView,
         ran: Ran,
         mut known: Known,
     ) -> Result<Ahead, AheadError> {
@@ -225,7 +237,7 @@ impl QuoteEngine {
             logs,
             transactions,
             changes,
-            time,
+            built,
         } = ran;
         let mut bloom = Bloom::zero();
         for log in &logs {
@@ -239,11 +251,11 @@ impl QuoteEngine {
             bloom,
             logs: Some(logs),
         }];
-        let view = view_with(&self.store, head, &changes)?;
+        let view = View::new(view, &changes);
         let state = ReplayedVmDatabase::new(state, changes.clone());
         let mut asked = NextBlock::over(state, head);
-        if let Some(time) = time {
-            asked = asked.at(time);
+        if let Some(built) = &built {
+            asked = asked.in_block(built);
         }
         let followed = self.follow(&old.pools, &blocks, &view, &mut asked, &mut known);
         let (pools, _) = followed?;
@@ -251,7 +263,8 @@ impl QuoteEngine {
             snapshot: Arc::new(Snapshot::new(old.number, old.hash, pools, &self.core)),
             transactions,
             changes,
-            time,
+            time: None,
+            built,
             without_makers: None,
         })
     }
@@ -262,8 +275,8 @@ struct Ran {
     logs: Vec<Log>,
     transactions: usize,
     changes: Vec<AccountUpdate>,
-    /// The time of their block, if it is known.
-    time: Option<u64>,
+    /// The header of their block, if the node has built it.
+    built: Option<BlockHeader>,
 }
 
 fn next_with_fee(head: &BlockHeader) -> BlockHeader {
