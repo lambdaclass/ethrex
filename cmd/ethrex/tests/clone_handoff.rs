@@ -100,7 +100,13 @@ async fn handoff(seal: bool) {
     }
     let pack = ["clone", "pack-dir", source.to_str().unwrap(), "objects"];
     // Never publish a mixed layout or archive foreign files from the history tree.
-    for name in ["CURRENT", "LOG", "chain_history/node.key"] {
+    for name in [
+        "CURRENT",
+        "LOG",
+        "chain_history/node.key",
+        "ethrexdb.journal",
+        "rollup_store",
+    ] {
         let path = source.join(name);
         fs::write(&path, b"private").unwrap();
         cli(cwd, &pack, false);
@@ -454,6 +460,30 @@ async fn handoff(seal: bool) {
             .collect::<Vec<_>>(),
         true,
     );
+    // Inject a valid storage record with the wrong transaction root. The
+    // canonical header, anchor, slab, and native file checksums still agree.
+    {
+        let writer = Store::new(&source, EngineType::EthrexDbPureRust).unwrap();
+        writer
+            .add_block_body(head.hash(), next.body.clone())
+            .await
+            .unwrap();
+        writer.shutdown().await.unwrap();
+    }
+    cli(
+        cwd,
+        &[
+            &["clone", "verify-dir", source.to_str().unwrap()][..],
+            &anchor,
+        ]
+        .concat(),
+        false,
+    );
+    cli(cwd, &pack, false);
+    let mut corrupt = local;
+    corrupt[3] = "wrong-body";
+    cli(cwd, &[corrupt.as_slice(), &anchor].concat(), false);
+    assert!(!cwd.join("wrong-body").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

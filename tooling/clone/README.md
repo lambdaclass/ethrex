@@ -15,6 +15,9 @@ and `.ethrex_datadir.lock`. External code slabs, legacy RocksDB datadirs,
 interrupted transitions and unresolved pivot installations are rejected.
 Use the original hybrid checkout for version 2 bundles. This branch does
 not migrate history between storage backends.
+Directory snapshots support L1 execution stores. A sequencer journal or
+`rollup_store` can contain additional durable state, so capture rejects those
+layouts instead of silently dropping that state.
 Use an existing parent directory outside the source for all outputs.
 
 Run `ethrex clone inspect "$SOURCE_DIR"` to see the durable checkpoint.
@@ -84,7 +87,9 @@ checks succeed. A failed pack may leave reusable unreferenced objects.
 The execution root authenticates logical state. Clone checks each distinct
 account code hash, the saved slab floor, page structure, native SSTs and
 indexed segment records without the diagnostic 256 MiB cap. It checks every
-canonical header and parent link back to genesis. This requires complete
+canonical header and parent link back to genesis. For each stored non-genesis
+body it checks the transaction, ommer and withdrawal commitments. All replay
+bodies and those within the retained history range must be present. This requires complete
 canonical headers and can be expensive on long chains. It does not re-execute
 all historical bodies or independently validate every stored Merkle anchor.
 

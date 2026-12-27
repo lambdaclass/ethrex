@@ -7986,6 +7986,7 @@ impl Store {
         if tip < durable.number || self.read_flushed_upto_opt()?.is_some_and(|n| n < tip) {
             return Err(StoreError::Custom("incomplete snapshot history".into()));
         }
+        let earliest = self.get_earliest_block_number_sync()?;
         let mut parent = H256::zero();
         for number in 0..=tip {
             let hash = read_canonical_hash_bounded(view.as_ref(), tip, number)?
@@ -7999,11 +8000,30 @@ impl Store {
                 || header.compute_block_hash(&NativeCrypto) != hash
                 || (number != 0 && header.parent_hash != parent)
                 || (number == durable.number && hash != durable.hash())
-                || (number > durable.number && view.get(BODIES, &key)?.is_none())
             {
                 return Err(StoreError::Custom(format!(
                     "invalid canonical snapshot history at #{number}"
                 )));
+            }
+            // Storage checksums cannot catch a validly encoded body filed under
+            // the wrong hash. Check the persisted bytes, including the replay tail
+            // above the read-only head. Historical bodies can be pruned.
+            if number > 0 {
+                if let Some(bytes) = view.get(BODIES, &key)? {
+                    let body = BlockBodyRLP::from_bytes(bytes).to()?;
+                    ethrex_common::types::validate_historical_block_body(
+                        &header,
+                        &body,
+                        &NativeCrypto,
+                    )
+                    .map_err(|err| {
+                        StoreError::Custom(format!("invalid snapshot body #{number}: {err}"))
+                    })?;
+                } else if number > durable.number || number >= earliest {
+                    return Err(StoreError::Custom(format!(
+                        "missing snapshot body #{number}"
+                    )));
+                }
             }
             parent = hash;
         }

@@ -94,14 +94,18 @@ fn allowed(name: &str) -> bool {
 fn check_layout(dir: &Path) -> Result<()> {
     for name in [
         "CURRENT",
+        // A sequencer journal can hold blocks newer than the history tip.
+        "ethrexdb.journal",
+        "rollup_store",
         ".ethrex_transition_in_progress",
         "ethrexdb.pivot_manifest",
         "ethrexdb.dat.prev",
     ] {
-        ensure!(
-            !dir.join(name).try_exists()?,
-            "unsupported or unfinished storage layout: {name}"
-        );
+        match dir.join(name).symlink_metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+            Ok(_) => anyhow::bail!("unsupported or unfinished storage layout: {name}"),
+        }
     }
     for name in [
         DATADIR_LOCK_FILENAME,
