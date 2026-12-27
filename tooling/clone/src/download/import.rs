@@ -1,5 +1,5 @@
 //! Build new databases from the authenticated records of an archive.
-use super::{bad, state::ArchiveState};
+use super::{bad, printable, state::ArchiveState};
 use crate::{open, timed};
 use anyhow::{Context, Result, anyhow, ensure};
 use ethrex_common::{
@@ -208,6 +208,7 @@ async fn blocks(history: &HistoryArchive, store: &Store, target: &Target<'_>) ->
             if number == target.header.number {
                 return Err(bad(format!("block #{number} is incomplete: {why}")));
             }
+            let why = printable(why);
             eprintln!("clone: history starts above block {number}: {why}");
             return Ok(first);
         }

@@ -18,8 +18,8 @@ use std::{
 };
 
 /// Accounts are read by the first two bytes of their hash. Mainnet has about 5,000 in each such
-/// range. Many more means a crafted file.
-const MAX_ACCOUNTS_PER_RANGE: usize = 1 << 17;
+/// range. More than this are read in several steps.
+const ACCOUNTS_PER_BATCH: usize = if cfg!(test) { 2 } else { 1 << 16 };
 /// Slots are read in ranges of at most this many leaf pages.
 const MAX_LEAVES: usize = 64;
 /// Mainnet has about two million distinct contracts.
@@ -63,44 +63,51 @@ impl ArchiveState {
             .unwrap_or_else(|err| err.into_inner())
     }
 
-    fn accounts(&self, prefix: u16) -> Result<Vec<(H256, AccountState)>, StoreError> {
-        let bound = |fill: u8| {
-            let mut hash = [fill; 32];
-            hash[..2].copy_from_slice(&prefix.to_be_bytes());
-            AccountHash(DbHash(hash))
-        };
-        let mut accounts = Vec::new();
-        let mut failure = None;
+    /// Accounts from `low` up to the end of its two-byte range, and where to continue if there
+    /// are more than fit into one batch. Anyone can create accounts with similar hashes, so a
+    /// crowded range is no sign of a bad snapshot.
+    #[allow(clippy::type_complexity)]
+    fn accounts(&self, low: H256) -> Result<(Vec<(H256, AccountState)>, Option<H256>), StoreError> {
+        let mut high = [0xff; 32];
+        high[..2].copy_from_slice(&low.0[..2]);
+        let key = |hash: [u8; 32]| DbKey::flat_account(AccountHash(DbHash(hash)));
+        let mut accounts: Vec<(H256, AccountState)> = Vec::new();
+        let (mut failure, mut next) = (None, None);
         scan_accounts_in_range(
             self.root,
             self.next_id,
-            DbKey::flat_account(bound(0)),
-            DbKey::flat_account(bound(0xff)),
+            key(low.0),
+            key(high),
             self.store.as_ref(),
             &self.cache,
             None,
             |key, value| {
-                if failure.is_some() {
+                if failure.is_some() || next.is_some() {
                     return;
                 }
-                if accounts.len() == MAX_ACCOUNTS_PER_RANGE {
-                    failure = Some(bad("too many accounts in one range"));
+                let row = FlatAccountRow::decode_for_format(value, true);
+                let (Some(hash), Ok((row, _))) = (key.path.prefix_h256(), row) else {
+                    failure = Some(bad("undecodable account"));
                     return;
-                }
-                match (
-                    key.path.prefix_h256(),
-                    FlatAccountRow::decode_for_format(value, true),
-                ) {
-                    (Some(hash), Ok((row, _))) => accounts.push((
-                        H256(hash.0),
+                };
+                let hash = H256(hash.0);
+                if accounts
+                    .last()
+                    .map_or(hash < low, |(last, _)| hash <= *last)
+                {
+                    failure = Some(bad("accounts are repeated or out of order"));
+                } else if accounts.len() == ACCOUNTS_PER_BATCH {
+                    next = Some(hash);
+                } else {
+                    accounts.push((
+                        hash,
                         AccountState {
                             nonce: row.account.nonce,
                             balance: U256::from_big_endian(&row.account.balance.0),
                             storage_root: H256(row.account.storage_root.0),
                             code_hash: H256(row.account.code_hash.0),
                         },
-                    )),
-                    _ => failure = Some(bad("undecodable account")),
+                    ));
                 }
             },
         )
@@ -109,13 +116,49 @@ impl ArchiveState {
             return Err(failure);
         }
         let mut codes = self.codes.lock().map_err(|_| StoreError::LockError)?;
-        for (_, account) in &accounts {
-            codes.insert(account.code_hash);
-        }
+        codes.extend(accounts.iter().map(|(_, account)| account.code_hash));
         if codes.len() > MAX_CODES {
             return Err(bad("too many distinct contracts"));
         }
-        Ok(accounts)
+        Ok((accounts, next))
+    }
+}
+
+/// All accounts whose hash starts with one of `ranges`, in order.
+struct Accounts<'a> {
+    state: &'a ArchiveState,
+    ranges: std::ops::RangeInclusive<u16>,
+    next: Option<H256>,
+    ready: std::vec::IntoIter<(H256, AccountState)>,
+}
+
+impl Iterator for Accounts<'_> {
+    type Item = Result<(H256, AccountState), StoreError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(account) = self.ready.next() {
+                return Some(Ok(account));
+            }
+            let low = match self.next.take() {
+                Some(low) => low,
+                None => {
+                    let mut low = H256::zero();
+                    low.0[..2].copy_from_slice(&self.ranges.next()?.to_be_bytes());
+                    low
+                }
+            };
+            match self.state.accounts(low) {
+                Ok((accounts, next)) => {
+                    self.ready = accounts.into_iter();
+                    self.next = next;
+                }
+                Err(err) => {
+                    self.ranges.by_ref().for_each(drop);
+                    return Some(Err(err));
+                }
+            }
+        }
     }
 }
 
@@ -136,11 +179,12 @@ impl ShardedFlatStateSource for ArchiveState {
         ),
         StoreError,
     > {
-        let ranges = u16::from_be_bytes([low, 0])..=u16::from_be_bytes([high, 0xff]);
-        let accounts = ranges.flat_map(|prefix| match self.accounts(prefix) {
-            Ok(accounts) => accounts.into_iter().map(Ok).collect::<Vec<_>>(),
-            Err(err) => vec![Err(err)],
-        });
+        let accounts = Accounts {
+            state: self,
+            ranges: u16::from_be_bytes([low, 0])..=u16::from_be_bytes([high, 0xff]),
+            next: None,
+            ready: Vec::new().into_iter(),
+        };
         Ok((Box::new(accounts), Box::new(SlotOpener(self))))
     }
 }
@@ -279,11 +323,23 @@ mod tests {
     use ethrexdb::{BulkConfig, Config, PosixFileStore};
     use std::path::Path;
 
-    /// Three plain accounts around a contract whose slots fill many ranges.
+    fn crowded(last: u8) -> H256 {
+        let mut hash = H256::repeat_byte(0x40);
+        hash.0[31] = last;
+        hash
+    }
+
+    /// Accounts of several kinds, among them a contract whose slots fill many ranges.
     fn leaves() -> Vec<(H256, u64, u64)> {
         let hash = |byte| H256::repeat_byte(byte);
         vec![
             (hash(0x00), 1, 0),
+            // More neighbours than one batch holds.
+            (crowded(1), 5, 0),
+            (crowded(2), 6, 3),
+            (crowded(3), 7, 0),
+            (crowded(4), 8, 0),
+            (crowded(5), 9, 0),
             (hash(0x41), 2, 60_000),
             (hash(0x42), 3, 5),
             (hash(0xff), 4, 0),

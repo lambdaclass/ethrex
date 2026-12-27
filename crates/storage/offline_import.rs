@@ -18,8 +18,9 @@ use ethrex_common::{
 };
 use ethrex_crypto::{NativeCrypto, keccak::keccak_hash};
 use ethrex_rlp::{
-    decode::{RLPDecode, decode_bytes},
+    decode::{RLPDecode, decode_bytes, decode_rlp_item},
     encode::RLPEncode,
+    error::RLPDecodeError,
 };
 
 use crate::{
@@ -31,7 +32,7 @@ use crate::{
             RECEIPTS_V2,
         },
     },
-    backend::pure_rust_history::open_history_read_only_view_bounded,
+    backend::pure_rust_history::open_untrusted_history_views,
     error::StoreError,
     rlp::BlockBodyRLP,
     store::{chain_data_key, receipt_key, write_flushed_upto},
@@ -39,13 +40,44 @@ use crate::{
 };
 
 /// Far above any real header, whose only variable field is 32 bytes on Mainnet.
-const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HEADER_BYTES: u32 = 64 * 1024;
 /// Blocks are limited to 10 MiB since Osaka, and gas kept older ones smaller.
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
-/// Logs cost 8 gas per byte, so this is several times what a block can produce.
-const MAX_RECEIPTS_BYTES: usize = 128 * 1024 * 1024;
-/// No single record is larger. Checked before anything is allocated.
-const MAX_VALUE_BYTES: u32 = 64 * 1024 * 1024;
+/// No single body, receipt or bytecode is larger.
+const MAX_VALUE_BYTES: u32 = 32 * 1024 * 1024;
+/// Every transaction costs far more gas than this, today 21,000.
+const MIN_TRANSACTION_GAS: u64 = 1_000;
+const MAX_OMMERS: u64 = 2;
+/// Mainnet allows 16.
+const MAX_WITHDRAWALS: u64 = 1_024;
+
+/// Whether an encoded body has more items than its header allows. Tiny items grow many times over
+/// when decoded, so this runs first.
+fn has_too_many_items(header: &BlockHeader, body: &[u8]) -> Result<bool, RLPDecodeError> {
+    let (_, mut lists, _) = decode_rlp_item(body)?;
+    let transactions = header.gas_used / MIN_TRANSACTION_GAS;
+    for limit in [transactions, MAX_OMMERS, MAX_WITHDRAWALS] {
+        if lists.is_empty() {
+            break;
+        }
+        let (_, mut items, rest) = decode_rlp_item(lists)?;
+        let mut count = 0;
+        while !items.is_empty() {
+            count += 1;
+            if count > limit {
+                return Ok(true);
+            }
+            items = decode_rlp_item(items)?.2;
+        }
+        lists = rest;
+    }
+    Ok(false)
+}
+
+/// Bytes of receipts that a block can produce. Log data costs 8 gas per byte.
+fn max_receipts_bytes(header: &BlockHeader, transactions: usize) -> u64 {
+    header.gas_used / 4 + 1_024 * (transactions as u64 + 1)
+}
 
 fn invalid(what: String) -> StoreError {
     StoreError::Custom(format!("snapshot history: {what}"))
@@ -93,14 +125,17 @@ fn strictly_ordered<'a>(
 
 /// Read-only access to the history files of a datadir that is not trusted.
 pub struct HistoryArchive {
+    /// For headers and hashes, which are small.
+    small: Arc<dyn StorageReadView>,
     view: Arc<dyn StorageReadView>,
 }
 
 impl HistoryArchive {
     pub fn open(datadir: &Path) -> Result<Self, StoreError> {
-        let view = open_history_read_only_view_bounded(datadir, MAX_VALUE_BYTES)?
-            .ok_or_else(|| invalid("missing chain_history".into()))?;
-        Ok(Self { view })
+        let [small, view] =
+            open_untrusted_history_views(datadir, [MAX_HEADER_BYTES, MAX_VALUE_BYTES])?
+                .ok_or_else(|| invalid("missing chain_history".into()))?;
+        Ok(Self { small, view })
     }
 
     /// The hashes that the archive calls canonical, for numbers up to `end` that are `low` modulo
@@ -111,7 +146,7 @@ impl HistoryArchive {
         end: BlockNumber,
     ) -> Result<Vec<(BlockNumber, H256)>, StoreError> {
         // Keys are little-endian, so the lowest byte comes first.
-        let rows = self.view.prefix_iterator(CANONICAL_BLOCK_HASHES, &[low])?;
+        let rows = self.small.prefix_iterator(CANONICAL_BLOCK_HASHES, &[low])?;
         let rows = strictly_ordered(rows).take_while(|row| {
             row.as_ref()
                 .map_or(true, |(key, _)| key.first() == Some(&low))
@@ -143,16 +178,13 @@ impl HistoryArchive {
     ) -> Result<(), StoreError> {
         // Keys are RLP strings of 32 bytes.
         let prefix = [0xa0, first];
-        let rows = self.view.prefix_iterator(HEADERS, &prefix)?;
+        let rows = self.small.prefix_iterator(HEADERS, &prefix)?;
         let rows = strictly_ordered(rows).take_while(|row| {
             row.as_ref()
                 .map_or(true, |(key, _)| key.starts_with(&prefix))
         });
         for row in rows {
             let (key, value) = row?;
-            if value.len() > MAX_HEADER_BYTES {
-                continue;
-            }
             let Ok(header) = BlockHeader::decode(&value) else {
                 continue;
             };
@@ -179,14 +211,13 @@ impl HistoryArchive {
         let mut headers: Vec<BlockHeader> = Vec::new();
         for number in numbers {
             let key = self
-                .view
+                .small
                 .get(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())?
                 .ok_or_else(|| invalid(format!("missing canonical hash #{number}")))?;
             let raw = self
-                .view
+                .small
                 .get(HEADERS, &key)?
-                .filter(|raw| raw.len() <= MAX_HEADER_BYTES)
-                .ok_or_else(|| invalid(format!("missing or oversized header #{number}")))?;
+                .ok_or_else(|| invalid(format!("missing header #{number}")))?;
             let header = BlockHeader::decode(&raw)?;
             if header.number != number
                 || headers.last().is_some_and(|parent| {
@@ -216,6 +247,11 @@ impl HistoryArchive {
         if raw.len() > MAX_BODY_BYTES {
             return Ok(Err("oversized body".into()));
         }
+        match has_too_many_items(header, &raw) {
+            Ok(false) => {}
+            Ok(true) => return Ok(Err("more items than the block's gas allows".into())),
+            Err(err) => return Ok(Err(format!("undecodable body: {err}"))),
+        }
         let mut body = match BlockBodyRLP::from_bytes(raw).to() {
             Ok(body) => body,
             Err(err) => return Ok(Err(format!("undecodable body: {err}"))),
@@ -224,7 +260,7 @@ impl HistoryArchive {
         if let Err(err) = validate_historical_block_body(header, &body, &NativeCrypto) {
             return Ok(Err(format!("body does not match its header: {err}")));
         }
-        let mut size = 0;
+        let (mut size, limit) = (0, max_receipts_bytes(header, body.transactions.len()));
         let mut receipts = Vec::with_capacity(body.transactions.len());
         let keys: Vec<_> = (0..body.transactions.len() as u64)
             .map(|index| receipt_key(&hash, index))
@@ -239,8 +275,8 @@ impl HistoryArchive {
             let Some(raw) = raw? else {
                 return Ok(Err(format!("no receipt {index}")));
             };
-            size += raw.len();
-            if size > MAX_RECEIPTS_BYTES {
+            size += raw.len() as u64;
+            if size > limit {
                 return Ok(Err("oversized receipts".into()));
             }
             match Receipt::decode_storage(&raw) {
@@ -336,5 +372,40 @@ impl Store {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethrex_rlp::encode::encode_length;
+
+    #[test]
+    fn bodies_are_measured_before_they_are_decoded() {
+        let header = BlockHeader {
+            gas_used: 42_000,
+            ..Default::default()
+        };
+        // Empty lists stand for the items. Only their number matters here.
+        let list = |items: usize| vec![Vec::<u8>::new(); items];
+        let body = |transactions, ommers, withdrawals| {
+            let lists =
+                [transactions, ommers, withdrawals].map(|items| list(items).encode_to_vec());
+            let mut body = Vec::new();
+            encode_length(lists.iter().map(Vec::len).sum(), &mut body);
+            body.extend(lists.concat());
+            body
+        };
+        let check = |header: &BlockHeader, body: &[u8]| has_too_many_items(header, body).ok();
+        assert_eq!(check(&header, &body(42, 2, 1_024)), Some(false));
+        assert_eq!(check(&header, &body(43, 0, 0)), Some(true));
+        assert_eq!(check(&header, &body(2, 3, 16)), Some(true));
+        assert_eq!(check(&header, &body(2, 0, 1_025)), Some(true));
+        let empty = BlockHeader::default();
+        assert_eq!(check(&empty, &body(1, 0, 0)), Some(true));
+        assert_eq!(check(&empty, &body(0, 0, 0)), Some(false));
+        // Bodies from before withdrawals have two lists.
+        assert_eq!(check(&empty, &[0xc2, 0xc0, 0xc0]), Some(false));
+        assert_eq!(check(&empty, &[]), None);
     }
 }

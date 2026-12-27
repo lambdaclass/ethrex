@@ -50,9 +50,9 @@ const MAX_ENTRIES: usize = 64;
 const MAX_FILES: usize = 65_536;
 const MAX_JOBS: usize = 64;
 const GB: u64 = 1_000_000_000;
-/// Opening the history replays its write-ahead logs into memory. A stopped node has one or two of
-/// at most 512 MiB.
-const MAX_WAL: u64 = 2 * 1024 * 1024 * 1024;
+/// Opening the history replays its write-ahead logs into memory, where small rows take several
+/// times their size. A node that was stopped cleanly has far less.
+const MAX_WAL: u64 = 512 * 1024 * 1024;
 
 /// A network's genesis and the name of its directory inside a node's `--datadir`.
 pub type Network = (Genesis, Option<String>);
@@ -175,7 +175,7 @@ impl std::error::Error for BadSnapshot {}
 
 /// Mark a failure as the snapshot's fault.
 fn bad(err: impl std::fmt::Display) -> anyhow::Error {
-    BadSnapshot(format!("{err:#}")).into()
+    BadSnapshot(printable(format!("{err:#}"))).into()
 }
 
 /// Text for the terminal that may quote the snapshot host.
@@ -201,7 +201,7 @@ fn check_logs(files: &[Sidecar]) -> Result<()> {
     let logs = files.iter().filter(|file| file.name.starts_with(&prefix));
     ensure!(
         logs.fold(0u64, |sum, file| sum.saturating_add(file.bytes)) <= MAX_WAL,
-        "the snapshot's write-ahead logs are too large"
+        "the snapshot's write-ahead logs are too large. The publisher has to start and stop the node cleanly"
     );
     Ok(())
 }
@@ -454,7 +454,17 @@ fn attempt(
     require_space(&staging.path, rebuilt)?;
 
     let build = staging.join("build");
-    let first = match rebuild(&archive, &build, &target) {
+    let mut result = rebuild(&archive, &build, &target);
+    if let Err(err) = &result
+        && err.downcast_ref::<BadSnapshot>().is_some()
+    {
+        // A passing shortage of memory or file handles looks the same. The snapshot's own faults
+        // come back.
+        eprintln!("clone: rebuilding failed, trying once more: {err:#}");
+        staging.remove("build")?;
+        result = rebuild(&archive, &build, &target);
+    }
+    let first = match result {
         Ok(first) => first,
         Err(err) => return Err(explain(err, staging, &archive, &files, &chosen.manifest)),
     };
@@ -721,6 +731,7 @@ pub(crate) fn add_to_index(
             .collect::<Result<Vec<_>, _>>()?;
         for problem in checked {
             if let Some(why) = problem {
+                let why = printable(why);
                 eprintln!("clone: history starts above block {}: {why}", first - 1);
                 break 'range;
             }
