@@ -52,6 +52,9 @@ backend on this branch. The runner requires EthrexDB and rejects RocksDB depende
   both sets to verify matching inputs and outputs. Add `--per-run` to see each
   process's percentiles for pipeline, fork choice and their per-block sum. For
   Amsterdam only, use `--compare-sequential` to cross-check BAL and sequential execution.
+- The default build uses the system allocator and the stable dispatcher. Add
+  `--features ethrexdb,jemalloc,nightly-tco` to match the allocator and dispatcher of the
+  default node before attributing a small difference to production.
 - The Criterion build_block benchmark measures payload construction. The import-bench
   workflow needs a synchronized database and matching chain.rlp. LEVM contract
   microbenchmarks and node pprof target different boundaries. None is interchangeable
