@@ -63,8 +63,9 @@ use crate::api::{
 };
 use crate::backend::chain_history::ChainHistoryStore;
 use crate::backend::pure_rust_index::{
-    BatchCursor, DEFAULT_SST_BLOCK_CACHE_BYTES, SST_TARGET_FILE_BYTES, SstEntry, SstMergeIter,
-    SstMeta, SstReaderPool, is_key_in_range_deletes, sst_filename, table_last_live_key,
+    BatchCursor, DEFAULT_SST_BLOCK_CACHE_BYTES, SST_TARGET_FILE_BYTES, SstEntry, SstFileIdentity,
+    SstMergeIter, SstMeta, SstReaderPool, SstRun, advance_merge, is_key_in_range_deletes,
+    level_for_rows, next_merge, runs_from_v3, sst_filename, table_last_live_key, validate_runs,
     verify_sst_file_footer, write_chunked_ssts,
 };
 use crate::error::StoreError;
@@ -92,7 +93,12 @@ const WAL_MAGIC: [u8; 4] = *b"WAL1";
 const WAL_FRAME_HEADER_LEN: usize = 12; // magic(4) + payload_len(4) + payload_crc32c(4)
 const MANIFEST_MAGIC: [u8; 4] = *b"EDBM";
 const MANIFEST_VERSION_V2: u32 = 2; // v2 binds ValueLoc.crc32c (in-memory BTreeMap only)
-const MANIFEST_VERSION: u32 = 3; // v3 adds disk-backed immutable idx-*.sst descriptors + range_deletes
+const MANIFEST_VERSION_V3: u32 = 3; // v3 adds disk-backed immutable idx-*.sst descriptors + range_deletes
+const MANIFEST_VERSION: u32 = 4; // v4 groups the SSTs of a table into sorted runs with levels
+/// Tables under this fraction of the flush threshold stay in `manifest.bin` when others are flushed.
+const MIN_FLUSH_FRACTION: usize = 4;
+/// Rows one step of a run merge reads, in memtables. Bounds the work a commit waits for.
+const MERGE_STEP_MEMTABLES: usize = 16;
 
 /// Values `<= 64` bytes are stored inline in WAL/manifest (zero extra disk seek for small
 /// metadata, `canonical_block_hashes`, and `block_numbers`); larger values go into cold
@@ -108,9 +114,6 @@ const WAL_COMPACT_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 /// Flush a table's in-memory delta to an immutable `idx-NNNNNN.sst` file once it reaches this
 /// many entries (eliminating unbounded heap & `manifest.bin` growth on archival histories).
 const DEFAULT_SST_FLUSH_THRESHOLD_ENTRIES: usize = 4_096;
-
-/// Trigger streaming k-way L0 -> base SST compaction once a table accumulates this many SSTs.
-const MAX_L0_SSTS: usize = 4;
 
 /// Explicit safety caps enforced identically on BOTH write and read paths.
 pub(super) const MAX_RECORD_VALUE_BYTES: u32 = 64 * 1024 * 1024;
@@ -322,17 +325,22 @@ pub(super) enum StoredEntry {
 /// Two-tier persistent table index:
 /// - `mem`: bounded recent delta (`Inline` | `Segment` | `Tombstone`), flushed to `idx-*.sst`
 ///   during manifest compaction once it grows past `sst_flush_threshold_entries`.
-/// - `range_deletes`: disjoint half-open intervals `[start, end)` shadowing older keys in `ssts`
+/// - `range_deletes`: disjoint half-open intervals `[start, end)` shadowing older keys in `runs`
 ///   for keys not subsequently re-inserted into `mem`. Cleared during k-way SST compaction.
-/// - `ssts`: immutable disk-backed `idx-NNNNNN.sst` files ordered newest-to-oldest.
+/// - `runs`: immutable disk-backed `idx-NNNNNN.sst` files, as sorted runs ordered newest-to-oldest.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct TableIndex {
     mem: BTreeMap<Box<[u8]>, SstEntry>,
     range_deletes: BTreeMap<Vec<u8>, Vec<u8>>,
-    ssts: Vec<Arc<SstMeta>>,
+    runs: Vec<Arc<SstRun>>,
 }
 
 impl TableIndex {
+    /// Every SST file of the table.
+    fn ssts(&self) -> impl Iterator<Item = &Arc<SstMeta>> {
+        self.runs.iter().flat_map(|run| &run.files)
+    }
+
     fn lookup(
         &self,
         key: &[u8],
@@ -352,22 +360,19 @@ impl TableIndex {
         if let Some(entry) = self.mem.get(key) {
             return Ok(entry.clone().into_stored());
         }
-        if self.ssts.is_empty() {
+        if self.runs.is_empty() {
             return Ok(None);
         }
         if is_key_in_range_deletes(&self.range_deletes, key) {
             return Ok(None);
         }
-        for sst in &self.ssts {
-            if let Some(entry) = sst_pool.get_with_cursor(sst, key, fill_cache, cursor)? {
-                return Ok(entry.into_stored());
-            }
-        }
-        Ok(None)
+        Ok(sst_pool
+            .get_in_runs(&self.runs, key, fill_cache, cursor)?
+            .and_then(SstEntry::into_stored))
     }
 
     fn first_live_key(&self, sst_pool: &Arc<SstReaderPool>) -> Result<Option<Vec<u8>>, StoreError> {
-        if self.ssts.is_empty() {
+        if self.runs.is_empty() {
             return Ok(self
                 .mem
                 .iter()
@@ -382,7 +387,7 @@ impl TableIndex {
         let mut iter = SstMergeIter::new(
             mem_entries,
             self.range_deletes.clone(),
-            &self.ssts,
+            &self.runs,
             sst_pool,
             None,
             false,
@@ -392,11 +397,11 @@ impl TableIndex {
     }
 
     fn last_live_key(&self, sst_pool: &Arc<SstReaderPool>) -> Result<Option<Vec<u8>>, StoreError> {
-        table_last_live_key(&self.mem, &self.range_deletes, &self.ssts, sst_pool)
+        table_last_live_key(&self.mem, &self.range_deletes, &self.runs, sst_pool)
     }
 
     fn has_live_entries(&self, sst_pool: &Arc<SstReaderPool>) -> Result<bool, StoreError> {
-        if self.ssts.is_empty() {
+        if self.runs.is_empty() {
             return Ok(self.mem.values().any(|e| !matches!(e, SstEntry::Tombstone)));
         }
         Ok(self.first_live_key(sst_pool)?.is_some())
@@ -410,16 +415,16 @@ impl TableIndex {
         for (s, e) in &self.range_deletes {
             total = total.saturating_add(range_delete_manifest_bytes(s, e));
         }
-        for sst in &self.ssts {
-            total = total.saturating_add(sst.serialized_bytes());
+        for run in &self.runs {
+            total = total.saturating_add(run.serialized_bytes());
         }
         total
     }
 }
 
-/// Base serialized byte size of an empty `manifest.bin` v3:
+/// Base serialized byte size of an empty `manifest.bin` v4:
 /// header (40B: magic+ver+next_wal+next_seq+active_seg+num_tables+next_sst_id)
-/// + `NUM_STORED_TABLES` * 16B per-table counts (`mem_count:u64 + range_del_count:u32 + sst_count:u32`)
+/// + `NUM_STORED_TABLES` * 16B per-table counts (`mem_count:u64 + range_del_count:u32 + run_count:u32`)
 /// + trailing CRC32C (4B).
 const MANIFEST_BASE_BYTES: u64 = 40 + (NUM_STORED_TABLES as u64) * 16 + 4;
 
@@ -431,7 +436,7 @@ const MANIFEST_BASE_BYTES: u64 = 40 + (NUM_STORED_TABLES as u64) * 16 + 4;
 #[derive(Clone, Debug)]
 struct IndexState {
     tables: [Arc<TableIndex>; NUM_STORED_TABLES],
-    /// Exact serialized byte contribution of each table to `manifest.bin` v3, maintained
+    /// Exact serialized byte contribution of each table to `manifest.bin` v4, maintained
     /// incrementally so commit preflight is O(batch) instead of O(total keys).
     table_manifest_bytes: [u64; NUM_STORED_TABLES],
 }
@@ -3530,16 +3535,21 @@ impl PureRustHistoryInner {
             })?;
             idx.clone()
         };
-        let needs_sst_work = snapshot.tables.iter().any(|t| {
-            table_needs_sst_compaction(t, self.sst_flush_threshold_entries, force_flush_mem)
-        });
+        let flush_rows = if force_flush_mem {
+            1
+        } else {
+            self.sst_flush_threshold_entries
+        };
+        let needs_flush = snapshot.tables.iter().any(|t| flush_due(t, flush_rows));
+        // The manifest is rewritten anyway: small memtables go along rather than into it.
+        let min_flush_rows = (flush_rows / MIN_FLUSH_FRACTION).max(1);
         let manifest_exists = self.history_dir.entry_exists("manifest.bin")?;
         if manifest_exists
             && writer.manifest_clean
             && !writer.wal_dirty
             && writer.dirty_segments.is_empty()
             && !writer.new_dir_entry_needs_sync
-            && !needs_sst_work
+            && !needs_flush
         {
             // Even on the clean-manifest fast path, verify the complete recovery dependency set
             // (`LOCK`, `chain_history/` attachment, `format.id`, `manifest.bin`, `durable.bin`,
@@ -3564,94 +3574,106 @@ impl PureRustHistoryInner {
         //    recovery dependency set before SST writing & manifest publication.
         writer.sync_segments_then_wal(&self.history_dir, &self._lock_guard, &snapshot)?;
 
-        // 1.5. Flush memtables exceeding threshold (and k-way compact L0 SSTs / range_deletes)
-        //      into brand-new immutable `idx-NNNNNN.sst` files BEFORE writing `manifest.bin.tmp`.
+        // 1.5. Flush large memtables into new runs and advance pending run merges by a bounded
+        //      number of rows, all into brand-new immutable `idx-NNNNNN.sst` files BEFORE
+        //      writing `manifest.bin.tmp`.
         //      All newly created SSTs are fsynced and directory-fsynced strictly prior to
         //      manifest publication, and unlinked cleanly on any pre-publish error!
         let mut compacted_index = snapshot.clone();
         let mut next_sst_id = writer.next_sst_id;
         let mut created_sst_files: Vec<String> = Vec::new();
-        type SstIdentityRecord = (u64, Option<(u64, u64)>, u64);
-        let mut created_sst_identities: Vec<SstIdentityRecord> = Vec::new();
+        let mut created_ssts: Vec<(SstMeta, SstFileIdentity)> = Vec::new();
+        let mut changed = [false; NUM_STORED_TABLES];
 
-        if needs_sst_work {
+        {
             let sst_build_res: Result<(), StoreError> = (|| {
-                for tid in 0..NUM_STORED_TABLES {
-                    let tbl = &compacted_index.tables[tid];
-                    if !table_needs_sst_compaction(
-                        tbl,
-                        self.sst_flush_threshold_entries,
-                        force_flush_mem,
-                    ) {
+                // Rows a commit may merge. Every row passes through each level once, so twice the
+                // rows flushed for each level keeps up with all merges and leaves the work of
+                // one commit in proportion to the number of levels, not to the size of the table.
+                let step_rows = self
+                    .sst_flush_threshold_entries
+                    .saturating_mul(MERGE_STEP_MEMTABLES) as u64;
+                let mut merge_budget = 0u64;
+                for (tid, slot) in compacted_index.tables.iter_mut().enumerate() {
+                    if !flush_due(slot, min_flush_rows) {
                         continue;
                     }
-                    let full_merge = !tbl.range_deletes.is_empty()
-                        || tbl.ssts.len() >= MAX_L0_SSTS
-                        || (tbl.mem.is_empty() && tbl.ssts.len() >= MAX_L0_SSTS);
-                    if full_merge {
-                        let mem_entries: Vec<(Box<[u8]>, SstEntry)> = tbl
-                            .mem
+                    let mut tbl = TableIndex {
+                        runs: slot.runs.clone(),
+                        ..Default::default()
+                    };
+                    let rows = slot.mem.len() as u64;
+                    // Without older runs there is nothing left for a deletion to hide.
+                    let oldest = tbl.runs.is_empty();
+                    let written = write_chunked_ssts(
+                        &self.history_dir,
+                        tid as u8,
+                        &mut next_sst_id,
+                        slot.mem
                             .iter()
-                            .map(|(k, e)| (k.clone(), e.clone()))
-                            .collect();
-                        let merge_iter = SstMergeIter::new(
-                            mem_entries,
-                            tbl.range_deletes.clone(),
-                            &tbl.ssts,
-                            &self.ssts,
-                            None,
-                            false,
-                            true, // drop tombstones when merging all SSTs into fresh base SSTs
-                        )?;
-                        let (written, files) = write_chunked_ssts(
-                            &self.history_dir,
-                            tid as u8,
-                            &mut next_sst_id,
-                            merge_iter,
-                            self.sst_target_file_bytes,
-                        )?;
-                        created_sst_files.extend(files);
-                        let mut new_ssts: Vec<Arc<SstMeta>> = Vec::with_capacity(written.len());
-                        for (meta, fid) in written {
-                            created_sst_identities.push((meta.sst_id, fid, meta.file_len));
-                            new_ssts.push(Arc::new(meta));
-                        }
-                        let mut_tbl = Arc::make_mut(&mut compacted_index.tables[tid]);
-                        mut_tbl.mem.clear();
-                        mut_tbl.range_deletes.clear();
-                        mut_tbl.ssts = new_ssts;
-                        compacted_index.table_manifest_bytes[tid] =
-                            mut_tbl.recompute_manifest_bytes();
-                    } else if !tbl.mem.is_empty() {
-                        let drop_tombstones = tbl.ssts.is_empty();
-                        let mem_iter = tbl.mem.iter().filter_map(|(k, e)| {
-                            if drop_tombstones && matches!(e, SstEntry::Tombstone) {
-                                None
-                            } else {
-                                Some(Ok((k.clone(), e.clone())))
-                            }
-                        });
-                        let (written, files) = write_chunked_ssts(
-                            &self.history_dir,
-                            tid as u8,
-                            &mut next_sst_id,
-                            mem_iter,
-                            self.sst_target_file_bytes,
-                        )?;
-                        created_sst_files.extend(files);
-                        let mut new_l0s: Vec<Arc<SstMeta>> =
-                            Vec::with_capacity(written.len() + tbl.ssts.len());
-                        for (meta, fid) in written {
-                            created_sst_identities.push((meta.sst_id, fid, meta.file_len));
-                            new_l0s.push(Arc::new(meta));
-                        }
-                        let mut_tbl = Arc::make_mut(&mut compacted_index.tables[tid]);
-                        new_l0s.extend(mut_tbl.ssts.iter().cloned());
-                        mut_tbl.mem.clear();
-                        mut_tbl.ssts = new_l0s;
-                        compacted_index.table_manifest_bytes[tid] =
-                            mut_tbl.recompute_manifest_bytes();
+                            .filter(|(_, e)| !(oldest && matches!(e, SstEntry::Tombstone)))
+                            .map(|(k, e)| Ok((k.clone(), e.clone()))),
+                        self.sst_target_file_bytes,
+                    )?;
+                    created_sst_files.extend(written.names);
+                    created_ssts.extend(written.files.iter().cloned());
+                    let run = SstRun {
+                        level: level_for_rows(rows, self.sst_flush_threshold_entries as u64)
+                            .min(tbl.runs.first().map_or(u8::MAX, |newest| newest.level)),
+                        range_deletes: if oldest {
+                            BTreeMap::new()
+                        } else {
+                            slot.range_deletes.clone()
+                        },
+                        files: written
+                            .files
+                            .into_iter()
+                            .map(|(meta, _)| Arc::new(meta))
+                            .collect(),
+                        seg_extents: written.seg_extents,
+                        ..Default::default()
+                    };
+                    if !run.files.is_empty() || !run.range_deletes.is_empty() {
+                        tbl.runs.insert(0, Arc::new(run));
                     }
+                    let levels = tbl.runs.last().map_or(0, |run| u64::from(run.level) + 1);
+                    merge_budget = merge_budget.saturating_add(rows.saturating_mul(2 * levels));
+                    *slot = Arc::new(tbl);
+                    changed[tid] = true;
+                }
+                let merge_budget = merge_budget.max(step_rows);
+                let mut merged_rows = 0u64;
+                while merged_rows < merge_budget {
+                    // Short merges first: they keep the number of runs a read visits low.
+                    let Some((tid, merge)) = compacted_index
+                        .tables
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(tid, tbl)| Some((tid, next_merge(&tbl.runs)?)))
+                        .min_by_key(|(tid, merge)| (merge.level, *tid))
+                    else {
+                        break;
+                    };
+                    let slot = &mut compacted_index.tables[tid];
+                    let mut runs = slot.runs.clone();
+                    merged_rows += advance_merge(
+                        &self.history_dir,
+                        tid as u8,
+                        &mut next_sst_id,
+                        &mut runs,
+                        merge,
+                        &self.ssts,
+                        step_rows,
+                        self.sst_target_file_bytes,
+                        &mut created_ssts,
+                        &mut created_sst_files,
+                    )?;
+                    Arc::make_mut(slot).runs = runs;
+                    changed[tid] = true;
+                }
+                for tid in (0..NUM_STORED_TABLES).filter(|&tid| changed[tid]) {
+                    compacted_index.table_manifest_bytes[tid] =
+                        compacted_index.tables[tid].recompute_manifest_bytes();
                 }
                 if !created_sst_files.is_empty() {
                     self.history_dir.fsync_dir()?;
@@ -3814,11 +3836,11 @@ impl PureRustHistoryInner {
                 )
             })
             .and_then(|()| {
-                for &(sst_id, fid, flen) in &created_sst_identities {
+                for (sst, fid) in &created_ssts {
                     self.history_dir.verify_live_file_exact_len(
-                        &sst_filename(sst_id),
-                        fid,
-                        flen,
+                        &sst_filename(sst.sst_id),
+                        *fid,
+                        sst.file_len,
                         false,
                     )?;
                 }
@@ -3862,7 +3884,7 @@ impl PureRustHistoryInner {
         // Atomically install the compacted index in memory so future reads & snapshots use the
         // new immutable SSTs (existing snapshots retain `Arc<TableIndex>` to prior SSTs until
         // they drop).
-        if needs_sst_work {
+        if changed.contains(&true) {
             let mut idx_write = self.index.write().map_err(|_| {
                 writer.poison("chain history index write lock poisoned".to_string())
             })?;
@@ -3879,8 +3901,10 @@ impl PureRustHistoryInner {
         writer.new_dir_entry_needs_sync = false;
         writer.last_manifest_identity = published_manifest_id;
         writer.next_sst_id = next_sst_id;
-        for (sst_id, fid, flen) in created_sst_identities {
-            writer.known_sst_identities.insert(sst_id, (fid, flen));
+        for (sst, fid) in created_ssts {
+            writer
+                .known_sst_identities
+                .insert(sst.sst_id, (fid, sst.file_len));
         }
         writer.uncompacted_seg_extents = collect_referenced_segment_extents(&compacted_index)?;
 
@@ -5573,8 +5597,7 @@ pub fn inspect_pure_rust_history_readonly(
                         .filter(|e| !matches!(e, SstEntry::Tombstone))
                         .count();
                     let sst_entries: usize = t
-                        .ssts
-                        .iter()
+                        .ssts()
                         .map(|s| usize::try_from(s.entry_count).unwrap_or(usize::MAX))
                         .fold(0usize, usize::saturating_add);
                     mem_live.saturating_add(sst_entries)
@@ -6672,7 +6695,7 @@ impl StorageReadView for PureRustReadView {
         let tbl = &self.snapshot.tables[table_id];
         let segments = Arc::clone(&self.segments);
         let start: Box<[u8]> = prefix.into();
-        if tbl.ssts.is_empty() {
+        if tbl.runs.is_empty() {
             // Fast path: O(log N) seek into the ordered in-memory BTreeMap.
             let iter = tbl.mem.range(start..).filter_map(move |(k, entry)| {
                 let val_res: Result<Box<[u8]>, StoreError> = match entry {
@@ -6686,7 +6709,7 @@ impl StorageReadView for PureRustReadView {
             });
             return Ok(Box::new(iter));
         }
-        // Disk-backed SST path: streaming k-way merge across `mem`, `range_deletes`, and `ssts`.
+        // Disk-backed SST path: streaming k-way merge across `mem`, `range_deletes`, and `runs`.
         let mem_entries: Vec<(Box<[u8]>, SstEntry)> = tbl
             .mem
             .range(start..)
@@ -6695,7 +6718,7 @@ impl StorageReadView for PureRustReadView {
         let merge_iter = SstMergeIter::new(
             mem_entries,
             tbl.range_deletes.clone(),
-            &tbl.ssts,
+            &tbl.runs,
             &self.ssts,
             Some(prefix),
             true,
@@ -6990,7 +7013,7 @@ fn apply_wal_ops(index: &mut IndexState, ops: Vec<WalOp>) {
             WalOp::Delete { table_id, key } => {
                 let klen = key.len();
                 let tbl = Arc::make_mut(&mut index.tables[table_id]);
-                if tbl.ssts.is_empty() {
+                if tbl.runs.is_empty() {
                     if let Some(old) = tbl.mem.remove(key.as_slice()) {
                         index.table_manifest_bytes[table_id] = index.table_manifest_bytes[table_id]
                             .saturating_sub(entry_manifest_bytes(klen, &old));
@@ -7035,7 +7058,7 @@ fn apply_wal_ops(index: &mut IndexState, ops: Vec<WalOp>) {
                             .saturating_sub(entry_manifest_bytes(k.len(), &old));
                     }
                 }
-                if !tbl.ssts.is_empty() {
+                if !tbl.runs.is_empty() {
                     let _ = merge_deleted_range_uncovered(&mut tbl.range_deletes, start, end);
                     index.table_manifest_bytes[table_id] = tbl.recompute_manifest_bytes();
                 }
@@ -7044,7 +7067,7 @@ fn apply_wal_ops(index: &mut IndexState, ops: Vec<WalOp>) {
                 let tbl = Arc::make_mut(&mut index.tables[table_id]);
                 tbl.mem.clear();
                 tbl.range_deletes.clear();
-                tbl.ssts.clear();
+                tbl.runs.clear();
                 index.table_manifest_bytes[table_id] = 0;
             }
             WalOp::SyncBarrier => {}
@@ -7052,30 +7075,15 @@ fn apply_wal_ops(index: &mut IndexState, ops: Vec<WalOp>) {
     }
 }
 
-fn table_needs_sst_compaction(
-    tbl: &TableIndex,
-    flush_threshold_entries: usize,
-    force_flush_mem: bool,
-) -> bool {
-    if tbl.ssts.len() >= MAX_L0_SSTS {
-        return true;
-    }
-    if !tbl.range_deletes.is_empty() {
-        return true;
-    }
-    if (!tbl.ssts.is_empty() || force_flush_mem) && !tbl.mem.is_empty() {
-        return true;
-    }
-    if tbl.mem.len() >= flush_threshold_entries {
-        return true;
-    }
-    false
+/// Whether `tbl` holds at least `min_rows` changes that no run has yet.
+fn flush_due(tbl: &TableIndex, min_rows: usize) -> bool {
+    tbl.mem.len() >= min_rows || tbl.range_deletes.len() >= min_rows
 }
 
 fn collect_referenced_ssts(index: &IndexState) -> BTreeMap<u64, Arc<SstMeta>> {
     let mut referenced = BTreeMap::new();
     for tbl in &index.tables {
-        for sst in &tbl.ssts {
+        for sst in tbl.ssts() {
             referenced.insert(sst.sst_id, Arc::clone(sst));
         }
     }
@@ -7090,8 +7098,8 @@ fn collect_referenced_segments(index: &IndexState) -> HashSet<u32> {
                 referenced.insert(loc.seg_id);
             }
         }
-        for sst in &tbl.ssts {
-            for &seg_id in sst.seg_extents.keys() {
+        for run in &tbl.runs {
+            for &seg_id in run.seg_extents.keys() {
                 referenced.insert(seg_id);
             }
         }
@@ -7118,8 +7126,8 @@ fn collect_referenced_segment_extents(
                 }
             }
         }
-        for sst in &tbl.ssts {
-            for (&seg_id, &end) in &sst.seg_extents {
+        for run in &tbl.runs {
+            for (&seg_id, &end) in &run.seg_extents {
                 let slot = extents.entry(seg_id).or_insert(0);
                 if end > *slot {
                     *slot = end;
@@ -7338,7 +7346,7 @@ fn preflight_batch_limits(
                 {
                     projected_table_bytes[tid] = projected_table_bytes[tid].saturating_sub(old_sz);
                 }
-                let has_ssts = !cleared[tid] && !index.tables[tid].ssts.is_empty();
+                let has_ssts = !cleared[tid] && !index.tables[tid].runs.is_empty();
                 if has_ssts && !is_key_in_range_deletes(&projected_range_deletes[tid], k) {
                     let tomb_sz = entry_manifest_bytes(k.len(), &SstEntry::Tombstone);
                     projected_table_bytes[tid] = projected_table_bytes[tid]
@@ -7387,7 +7395,7 @@ fn preflight_batch_limits(
                                 }
                             }
                         }
-                        if !index.tables[tid].ssts.is_empty() {
+                        if !index.tables[tid].runs.is_empty() {
                             let _ = merge_deleted_range_uncovered(
                                 &mut projected_range_deletes[tid],
                                 s.clone(),
@@ -7698,11 +7706,11 @@ fn write_manifest_streaming_in(
             .map_err(|_| StoreError::Custom("manifest table entry count overflow".to_string()))?;
         let rd_count = u32::try_from(tbl.range_deletes.len())
             .map_err(|_| StoreError::Custom("manifest range_deletes count overflow".to_string()))?;
-        let sst_count = u32::try_from(tbl.ssts.len())
-            .map_err(|_| StoreError::Custom("manifest SST count overflow".to_string()))?;
+        let run_count = u32::try_from(tbl.runs.len())
+            .map_err(|_| StoreError::Custom("manifest run count overflow".to_string()))?;
         w.write_all_checked(&mem_count.to_le_bytes())?;
         w.write_all_checked(&rd_count.to_le_bytes())?;
-        w.write_all_checked(&sst_count.to_le_bytes())?;
+        w.write_all_checked(&run_count.to_le_bytes())?;
 
         for (k, entry) in &tbl.mem {
             let klen = u32::try_from(k.len())
@@ -7742,8 +7750,8 @@ fn write_manifest_streaming_in(
             w.write_all_checked(&elen.to_le_bytes())?;
             w.write_all_checked(end)?;
         }
-        for sst in &tbl.ssts {
-            sst.encode(|chunk| w.write_all_checked(chunk))?;
+        for run in &tbl.runs {
+            run.encode(|chunk| w.write_all_checked(chunk))?;
         }
     }
 
@@ -7802,7 +7810,7 @@ fn decode_manifest(bytes: &[u8]) -> Result<(IndexState, ManifestMeta), StoreErro
         ));
     }
     let version = cur.read_u32()?;
-    if version != MANIFEST_VERSION && version != MANIFEST_VERSION_V2 {
+    if !(MANIFEST_VERSION_V2..=MANIFEST_VERSION).contains(&version) {
         return Err(StoreError::Custom(format!(
             "unsupported manifest.bin version {version}"
         )));
@@ -7816,7 +7824,7 @@ fn decode_manifest(bytes: &[u8]) -> Result<(IndexState, ManifestMeta), StoreErro
             "corrupt manifest.bin: expected {NUM_STORED_TABLES} tables, got {num_tables}"
         )));
     }
-    let next_sst_id = if version == MANIFEST_VERSION {
+    let next_sst_id = if version >= MANIFEST_VERSION_V3 {
         cur.read_u64()?
     } else {
         1
@@ -7827,7 +7835,8 @@ fn decode_manifest(bytes: &[u8]) -> Result<(IndexState, ManifestMeta), StoreErro
     for (tid, tbl_arc) in index.tables.iter_mut().enumerate() {
         let mem_count = usize::try_from(cur.read_u64()?)
             .map_err(|_| StoreError::Custom("manifest entry count exceeds usize".to_string()))?;
-        let (rd_count, sst_count) = if version == MANIFEST_VERSION {
+        // Runs since v4, single SSTs in v3.
+        let (rd_count, run_count) = if version >= MANIFEST_VERSION_V3 {
             (cur.read_u32()? as usize, cur.read_u32()? as usize)
         } else {
             (0usize, 0usize)
@@ -7865,7 +7874,7 @@ fn decode_manifest(bytes: &[u8]) -> Result<(IndexState, ManifestMeta), StoreErro
                         crc32c: crc,
                     })
                 }
-                ENTRY_TAG_TOMBSTONE if version == MANIFEST_VERSION => SstEntry::Tombstone,
+                ENTRY_TAG_TOMBSTONE if version >= MANIFEST_VERSION_V3 => SstEntry::Tombstone,
                 other => {
                     return Err(StoreError::Custom(format!(
                         "corrupt manifest.bin entry tag {other}"
@@ -7900,12 +7909,23 @@ fn decode_manifest(bytes: &[u8]) -> Result<(IndexState, ManifestMeta), StoreErro
             prev_rd_end = Some(end.clone());
             tbl.range_deletes.insert(start, end);
         }
-        for _ in 0..sst_count {
-            let mut rem = cur.remaining();
-            let start_len = rem.len();
-            let sst = SstMeta::decode(&mut rem)?;
-            let consumed = start_len - rem.len();
-            let _ = cur.read_bytes(consumed)?;
+        let mut rem = cur.remaining();
+        let start_len = rem.len();
+        if version == MANIFEST_VERSION_V3 {
+            let mut ssts = Vec::new();
+            for _ in 0..run_count {
+                ssts.push(SstMeta::decode_v3(&mut rem)?);
+            }
+            tbl.runs = runs_from_v3(ssts, DEFAULT_SST_FLUSH_THRESHOLD_ENTRIES as u64);
+        } else {
+            for _ in 0..run_count {
+                tbl.runs.push(Arc::new(SstRun::decode(&mut rem)?));
+            }
+        }
+        let consumed = start_len - rem.len();
+        let _ = cur.read_bytes(consumed)?;
+        validate_runs(&tbl.runs)?;
+        for sst in tbl.runs.iter().flat_map(|run| &run.files) {
             if usize::from(sst.table_id) != tid {
                 return Err(StoreError::Custom(format!(
                     "corrupt manifest.bin: SST idx-{:06}.sst table_id {} != {tid}",
@@ -7924,8 +7944,9 @@ fn decode_manifest(bytes: &[u8]) -> Result<(IndexState, ManifestMeta), StoreErro
                     sst.sst_id
                 )));
             }
-            tbl_bytes = tbl_bytes.saturating_add(sst.serialized_bytes());
-            tbl.ssts.push(Arc::new(sst));
+        }
+        for run in &tbl.runs {
+            tbl_bytes = tbl_bytes.saturating_add(run.serialized_bytes());
         }
         index.table_manifest_bytes[tid] = tbl_bytes;
     }
@@ -8788,7 +8809,7 @@ fn load_and_recover_state(
                 }
             }
         }
-        for sst in &tbl.ssts {
+        for sst in tbl.ssts() {
             manifest_referenced_ssts.insert(sst.sst_id);
             let sname = sst_filename(sst.sst_id);
             let Some(disk_len) = sst_lengths.get(&sst.sst_id).copied() else {
@@ -8808,15 +8829,17 @@ fn load_and_recover_state(
                 sst_identities_raw.get(&sst.sst_id).copied(),
             )?;
             let _ = verify_sst_file_footer(&sst_file, sst)?;
-            for (&seg_id, &req_end) in &sst.seg_extents {
+        }
+        for run in &tbl.runs {
+            for (&seg_id, &req_end) in &run.seg_extents {
                 let Some(file_len) = seg_lengths.get(&seg_id).copied() else {
                     return Err(StoreError::Custom(format!(
-                        "corrupt EthrexDbChainHistory: SST {sname} references missing segment seg-{seg_id:06}.dat"
+                        "corrupt EthrexDbChainHistory: SST run references missing segment seg-{seg_id:06}.dat"
                     )));
                 };
                 if req_end > file_len {
                     return Err(StoreError::Custom(format!(
-                        "corrupt EthrexDbChainHistory: SST {sname} segment extent {req_end} exceeds seg-{seg_id:06}.dat length {file_len}"
+                        "corrupt EthrexDbChainHistory: SST run segment extent {req_end} exceeds seg-{seg_id:06}.dat length {file_len}"
                     )));
                 }
                 let e = max_live_seg_end.entry(seg_id).or_insert(0);
@@ -9342,8 +9365,8 @@ fn verify_indexed_segment_records(
                 refs.push(*loc);
             }
         }
-        for sst in &tbl.ssts {
-            let mut it = sst_pool.iter_from(Arc::clone(sst), None, false)?;
+        for sst in tbl.ssts() {
+            let mut it = sst_pool.iter_all(sst)?;
             while let Some((_k, entry)) = it.next_entry()? {
                 if let SstEntry::Segment(loc) = entry {
                     total_live_bytes = total_live_bytes
@@ -9931,6 +9954,10 @@ mod non_unix_tests {
         assert!(err.to_string().contains("Unix"), "unexpected error: {err}");
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "pure_rust_history_run_tests.rs"]
+mod run_tests;
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -11875,7 +11902,7 @@ mod tests {
         let mut expected_bodies: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         let mut expected_receipts: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
 
-        // 1. Write 6 waves of 32 keys each (crossing MAX_L0_SSTS = 4 -> L0->base k-way compaction!)
+        // 1. Write 6 waves of 32 keys each (enough runs for merges to start and span steps)
         for wave in 0u32..6 {
             let mut tx = db.begin_write().expect("begin_write");
             for i in 0u32..32 {
