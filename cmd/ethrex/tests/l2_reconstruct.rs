@@ -224,17 +224,29 @@ async fn journal_boundary_child() {
         })
         .await
         .expect("seal");
-        store
-            .begin_l2_rewind(
-                0,
-                &store.get_block_header(0).expect("read").expect("genesis"),
-            )
-            .expect("journal rollback");
-        if boundary == "history" {
+        if boundary == "unsealed" {
+            publish_import(&node, fixture.last().expect("child"), true).await;
+            store
+                .begin_l2_rewind(1, &first.header)
+                .expect("rewind above durable head");
+        } else {
+            store
+                .begin_l2_rewind(
+                    0,
+                    &store.get_block_header(0).expect("read").expect("genesis"),
+                )
+                .expect("journal rollback");
+        }
+        if matches!(boundary.as_str(), "history" | "sql") {
             store
                 .forkchoice_update(vec![], 0, first.header.parent_hash, Some(0), Some(0))
                 .await
                 .expect("rewind history");
+        }
+        if boundary == "sql" {
+            sql.revert_to_batch(0)
+                .await
+                .expect("revert SQL before intent clear");
         }
     }
     std::fs::write(dir.join("observed"), boundary).expect("boundary reached");
@@ -247,7 +259,7 @@ async fn journal_recovers_sql_fees_and_never_resurrects_an_abandoned_suffix() {
     use std::os::unix::process::ExitStatusExt;
     let fixture = blocks(2).await;
     let first = fixture.first().expect("first");
-    for boundary in ["sync", "journal", "history"] {
+    for boundary in ["sync", "journal", "history", "sql", "unsealed"] {
         let tmp = tempfile::tempdir().expect("directory");
         let dir = tmp.path();
         let output = Command::new(std::env::current_exe().expect("exe"))
@@ -267,19 +279,19 @@ async fn journal_recovers_sql_fees_and_never_resurrects_an_abandoned_suffix() {
             boundary
         );
         let competing = branch(2, Bytes::from_static(b"new leader")).await;
-        let canonical = if boundary == "sync" {
-            &fixture
-        } else {
-            &competing
-        };
+        let keep_first = matches!(boundary, "sync" | "unsealed");
+        let canonical = if keep_first { &fixture } else { &competing };
         let replacement = canonical.first().expect("new block");
         assert_ne!(first.hash(), competing.first().expect("competitor").hash());
         for round in 0..2 {
             let node = journal_node(dir, false).await;
             let (_, store, sql) = &node;
             assert!(store.pending_l2_rewind().expect("intent").is_none());
-            assert_eq!(sql.get_batch_number().await.expect("SQL"), Some(0));
-            if boundary != "sync" && round == 0 {
+            assert_eq!(
+                sql.get_batch_number().await.expect("SQL"),
+                Some(u64::from(boundary == "unsealed"))
+            );
+            if !keep_first && round == 0 {
                 assert_eq!(store.get_latest_block_number().expect("rewound"), 0);
                 publish_import(&node, replacement, true).await;
             }

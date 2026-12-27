@@ -1001,6 +1001,22 @@ mod tests {
         ));
         node.store = store.clone();
         let first = &batches.first().unwrap().2;
+        // Two uncommitted peer blocks. The next L1 batch replaces the second
+        // while this node remains a follower throughout the branch change.
+        let mut peer = first.get(..2).unwrap().to_vec();
+        let conflicting = &mut peer.last_mut().unwrap().header;
+        conflicting.extra_data = b"old leader".to_vec().into();
+        conflicting.hash = Default::default();
+        node.store_batch(&peer).await.unwrap();
+        assert_ne!(
+            store.get_canonical_block_hash_sync(2).unwrap(),
+            Some(h.header(2).hash())
+        );
+        {
+            let _publication = store.lock_l2_publication().await.unwrap();
+            node.reconcile_committed_branch(0, first).await.unwrap();
+        }
+        assert_eq!(store.get_latest_block_number().unwrap(), 0);
         node.store_batch(first).await.unwrap();
         node.store_batch(first).await.unwrap();
         let next = batches.last().unwrap().2.last().unwrap();

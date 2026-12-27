@@ -689,6 +689,16 @@ mod tests {
                 signer,
             )
             .unwrap();
+        use ethrexdb::block_journal::fault_hooks::{JournalFault, arm_fault};
+        arm_fault(JournalFault::FailWritePartial);
+        assert!(
+            importer
+                .import_ready_blocks(&store, &node.blockchain, &sql)
+                .await
+                .is_err()
+        );
+        assert!(importer.is_queued(1));
+        assert_eq!(store.inline_merkle_v2_head_block().unwrap().0, 0);
         importer
             .import_ready_blocks(&store, &node.blockchain, &sql)
             .await
@@ -729,6 +739,37 @@ mod tests {
             store.get_receipts_for_block(&other.hash()).await.unwrap(),
             receipts
         );
+    }
+
+    #[tokio::test]
+    async fn failed_rollback_sync_keeps_the_intent_until_reopen() {
+        use ethrexdb::block_journal::fault_hooks::{JournalFault, arm_fault};
+        let h = harness().await;
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("ethrexdb.journal");
+        let mut node = producer(&h, dir.path()).await;
+        node.store.attach_l2_journal(&journal, true).unwrap();
+        produce(&mut node).await.unwrap();
+        let genesis = node.store.get_block_header(0).unwrap().unwrap();
+        arm_fault(JournalFault::FailSyncRollback);
+        assert!(node.store.begin_l2_rewind(0, &genesis).is_err());
+        assert_eq!(node.store.get_latest_block_number().unwrap(), 1);
+        assert!(node.store.l2_recovery_required());
+        drop(node);
+        let mut node = producer(&h, dir.path()).await;
+        assert_eq!(
+            node.store.pending_l2_rewind().unwrap(),
+            Some((0, genesis.hash(), true))
+        );
+        node.store
+            .forkchoice_update(vec![], 0, genesis.hash(), Some(0), Some(0))
+            .await
+            .unwrap();
+        node.store.attach_l2_journal(&journal, false).unwrap();
+        node.store.apply_l2_rewind(&genesis).unwrap();
+        node.store.complete_l2_rewind().unwrap();
+        produce(&mut node).await.unwrap();
+        assert_eq!(node.store.get_latest_block_number().unwrap(), 1);
     }
 
     /// The journal keeps the published blocks and never brings the other one back.
