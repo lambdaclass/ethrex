@@ -1,7 +1,7 @@
 """Summarize identical Gigagas passes. Nearest-rank latency, aggregate gas/time."""
+import argparse
 import json
 import math
-import sys
 from pathlib import Path
 
 
@@ -18,7 +18,7 @@ def summarize(paths):
         report, = json.loads(Path(path).read_text())["reports"]
         hw = report["hardware"]
         blocks = report["blocks"]
-        key = (report["config"], hw, "profile" in blocks[0],
+        key = (report["workload"], report["config"], hw, "profile" in blocks[0],
                [(b["block_number"], b["gas_used"], b["state_root"], b["receipts_root"])
                 for b in blocks])
         if reference is not None and key != reference:
@@ -30,6 +30,8 @@ def summarize(paths):
                     "e2e_persistence_drained", "e2e_durable_checkpoint_verified",
                     "exec_only_receipts_and_gas_verified"]
         if report["config"].get("compare_sequential"):
+            if report["workload"].startswith("osaka-"):
+                raise ValueError("Osaka has no distinct sequential comparison")
             required.append("sequential_parity_verified")
         if (any(report["verification"].get(k) is not True for k in required)
                 or len(blocks) != report["config"]["blocks"]):
@@ -56,7 +58,16 @@ def summarize(paths):
     }
 
 
+def comparison(paths, per_run=False):
+    result = summarize(paths)
+    if per_run:
+        result["runs"] = [dict(path=str(path), **summarize([path])) for path in paths]
+    return result
+
+
 if __name__ == "__main__":
-    if not sys.argv[1:]:
-        sys.exit("usage: report.py PASS.json [REPEAT.json ...]")
-    print(json.dumps(summarize(sys.argv[1:]), indent=2))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--per-run", action="store_true", help="include each pass alongside pooled metrics")
+    parser.add_argument("paths", nargs="+", type=Path)
+    args = parser.parse_args()
+    print(json.dumps(comparison(args.paths, args.per_run), indent=2))

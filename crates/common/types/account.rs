@@ -139,8 +139,8 @@ fn mark_jumpdests(code: &[u8], bitmap: &mut [u8]) -> bool {
 /// padding regardless of which opcode sits at the last real byte.
 pub const BYTECODE_PADDING: usize = 33;
 
-/// One immutable owner per deployed code. Nested calls clone one reference,
-/// including when many execution workers are calling the same contract.
+/// Immutable code buffers share a handle until a VM localizes a ready call target.
+/// The localized handle has its own reference count and shares the buffers.
 #[derive(Clone, Debug, Default)]
 struct CodeData {
     bytecode: Bytes,

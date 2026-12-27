@@ -80,7 +80,8 @@ pub struct HardwareInfo {
     /// Corpus generation runs in-process and populates ethrex's process-wide ECDSA signer cache,
     /// mirroring mempool-warmed live blocks. Timed runs therefore reflect warm-sender execution.
     pub sender_cache_mode: String,
-    /// The execution-only pass waits for the preceding import before starting its timer.
+    /// FIFO barrier for the block-data persistence worker before execution.
+    /// Does not wait for the separate flat-cache or checkpoint workers.
     #[serde(default)]
     pub exec_persistence_isolated: bool,
 }
@@ -330,7 +331,7 @@ fn open_bench_store(config: &BenchConfig, pass_label: &str) -> Result<OpenedStor
     }
 }
 
-fn open_store_at(path: &Path, config: &BenchConfig) -> Result<Store> {
+pub(crate) fn open_store_at(path: &Path, config: &BenchConfig) -> Result<Store> {
     #[cfg(feature = "ethrexdb")]
     {
         let mut store_cfg = StoreConfig::with_history_cache_size(32 * 1024 * 1024);
@@ -557,7 +558,7 @@ async fn run_e2e_pass(
         persistence_drain_ms + profiles.iter().map(|p| p.persist_wait_ms).sum::<f64>();
 
     // Force a durable on-disk EthrexDB state checkpoint + column-family flush so durable state
-    // write cost is measured explicitly even when `blocks < FCU checkpoint lag (16)`.
+    // write cost is measured explicitly even for runs shorter than the configured FCU checkpoint lag.
     let t_ckpt = Instant::now();
     opened
         .store
@@ -603,7 +604,9 @@ async fn run_e2e_pass(
         false
     };
 
-    // Verify stored headers and recompute receipt root + logs bloom from stored receipts AFTER
+    // The importer validates the computed trie root and execution gas against the
+    // generated header. Reading the header back checks persistence only. We also
+    // recompute the receipt root and logs bloom from stored receipts after
     // persistence drain and durable checkpointing.
     for item in &blocks[config.warmup_blocks..] {
         let blk = &item.block;
@@ -870,6 +873,10 @@ fn ratio_opt(numer: f64, denom: f64) -> Option<f64> {
 /// 4. Optionally run a forced-sequential baseline (`--compare-sequential`) verifying 100%
 ///    bit-identical state roots, receipts roots, gas used, and BALs on every block.
 pub async fn run_workload(config: BenchConfig) -> Result<WorkloadReport> {
+    ensure!(
+        !config.compare_sequential || !config.workload.osaka(),
+        "--compare-sequential is unavailable for Osaka because execution already runs sequentially"
+    );
     ensure!(config.blocks >= 1, "--blocks must be >= 1");
     ensure!(config.threads >= 1, "--threads must be >= 1");
     let max_txs = config.workload.max_txs_per_block();
@@ -1099,4 +1106,33 @@ pub async fn run_workload(config: BenchConfig) -> Result<WorkloadReport> {
         sequential,
         blocks: block_metrics,
     })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn osaka_pipeline_rejects_incorrect_state_root() -> Result<()> {
+    use ethrex_blockchain::error::{ChainError, InvalidBlockError};
+
+    let mut cfg = crate::tests::small_config(WorkloadKind::OsakaCold, 0.0);
+    cfg.warmup_blocks = 0;
+    cfg.blocks = 1;
+    cfg.compare_sequential = false;
+    let mut corpus = generate_corpus(cfg.workload, 1, 4, 16, 0.0, cfg.seed).await?;
+    let header = &mut corpus.blocks[0].block.header;
+    header.state_root.0[0] ^= 1;
+    header.hash.take();
+    let err = run_e2e_pass(&cfg, &corpus.genesis, &corpus.blocks, true, "wrong-root")
+        .await
+        .err()
+        .expect("import must reject a forged state root");
+    assert!(
+        matches!(
+            err.downcast_ref::<ChainError>(),
+            Some(ChainError::InvalidBlock(
+                InvalidBlockError::StateRootMismatch
+            ))
+        ),
+        "unexpected import failure: {err:#}"
+    );
+    Ok(())
 }
