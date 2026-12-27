@@ -257,6 +257,8 @@ async fn handoff(seal: bool) {
     let slab = source.join("ethrexdb.code");
     let original_slab = fs::read(&slab).unwrap();
     assert!(original_slab.len() > 64);
+    // Without its disposable index, only the floor saved in history reveals the loss.
+    let _ = fs::remove_file(source.join("ethrexdb.code.cidx"));
     fs::write(&slab, &original_slab[..64]).unwrap();
     assert!(Store::open_read_only(&source).is_err());
     let reason = "below durable floor";
@@ -508,7 +510,7 @@ async fn handoff(seal: bool) {
     rejected(
         cwd,
         &["clone", "pack-dir", "restored", "other-objects"],
-        "datadir lock",
+        "exclusively locked by another running ethrex process",
     );
     assert!(!cwd.join("other-objects").exists());
     let bc = Arc::new(Blockchain::default_with_store(store.clone()));
