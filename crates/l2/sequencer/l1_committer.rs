@@ -1562,21 +1562,16 @@ impl L1Committer {
             let (_one_time_checkpoint_dir, witness_store, one_time_checkpoint_blockchain) =
                 self.generate_one_time_checkpoint(batch.number).await?;
 
-            // Inline proofs read the exact parent state of every block in the batch.
-            // Materialize intermediate parents only on the disposable copy.
             if witness_store.is_inline_merkle_v2() {
-                for (block, fee) in blocks
-                    .iter()
-                    .zip(&fee_configs)
-                    .take(blocks.len().saturating_sub(1))
-                {
-                    one_time_checkpoint_blockchain.add_l2_block(block.clone(), *fee)?;
-                }
+                one_time_checkpoint_blockchain
+                    .generate_l2_checkpoint_witness(&blocks, &fee_configs)
+                    .await
+            } else {
+                one_time_checkpoint_blockchain
+                    .generate_witness_for_blocks_with_fee_configs(&blocks, Some(&fee_configs))
+                    .await
             }
-            one_time_checkpoint_blockchain
-                .generate_witness_for_blocks_with_fee_configs(&blocks, Some(&fee_configs))
-                .await
-                .map_err(CommitterError::FailedToGenerateBatchWitness)?
+            .map_err(CommitterError::FailedToGenerateBatchWitness)?
         };
 
         // We still need to differentiate the validium case because for validium
@@ -3748,6 +3743,22 @@ pub(crate) mod tests {
 
             let reopened = h.reopen_current_checkpoint().await;
             h.assert_holds_batch(&reopened, &batch).await;
+        }
+
+        #[tokio::test]
+        async fn prover_witness_spans_the_native_rollback_window() {
+            let mut h = harness().await;
+            let end = u64::try_from(h.store().inline_merkle_v2_rollback_window()).unwrap() + 5;
+            h.build_blocks(end).await;
+            let batch = h.batch(1, 1, end);
+            let head = h.header(end).clone();
+            let input = h
+                .committer
+                .generate_batch_prover_input(&batch, &head)
+                .await
+                .unwrap();
+            assert_eq!(input.blocks.last().unwrap().hash(), head.hash());
+            assert_eq!(input.blocks.len(), usize::try_from(end).unwrap());
         }
 
         /// Checkpoints, and a clean shutdown, leave the latest blocks unsealed. The node executes
