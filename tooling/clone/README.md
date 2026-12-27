@@ -26,10 +26,13 @@ header). Inspect scans history, accounts and bytecode. It does not establish
 trust or recompute the state root.
 
 Supply a trusted genesis JSON file for the complete chain configuration.
-If the history tip is ahead, obtain its hash independently too. Local clone,
-restore and verification refuse a replay tail without that exact tip hash.
-This preserves the read-only source and lets startup replay the authenticated
-chain. To avoid replay entirely, capture a source sealed at its canonical tip.
+If history is ahead, local clone and restore rewind the private staged copy
+to the durable anchor by default. They reopen and verify it before publication.
+The source stays read-only. To retain a replay tail, independently authenticate
+its tip and supply `--replay-tip-hash`. A wrong hash fails closed. Verifying a
+directory that still has a replay tail also requires this hash. A rewind changes
+history bytes, so the original manifest only matches an unrewound restore.
+Use `verify-dir` with the durable anchor alone after a default rewind.
 
 Supply the chain ID and genesis hash, plus the number, hash and state root
 of the durable execution block, from an independent trusted source. Use decimal

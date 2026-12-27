@@ -29,13 +29,13 @@ pub(super) struct Trust {
     /// Independently trusted genesis JSON, including the full fork schedule.
     #[arg(long)]
     genesis_file: PathBuf,
-    /// Independently trusted canonical tip hash, required for any unsealed replay tail.
+    /// Preserve a replay tail only when this independently trusted tip matches.
     #[arg(long)]
     replay_tip_hash: Option<String>,
 }
 
 impl Trust {
-    fn check(&self, store: &Store, anchor: &Anchor, tip: &HistoryTip) -> Result<()> {
+    fn check_identity(&self, store: &Store, anchor: &Anchor) -> Result<()> {
         ensure!(anchor == &self.anchor, "directory checkpoint mismatch");
         let genesis = ethrex_common::types::Genesis::try_from(self.genesis_file.as_path())?;
         ensure!(
@@ -43,6 +43,11 @@ impl Trust {
                 && format!("{:#x}", genesis.get_block().hash()) == anchor.genesis_hash,
             "trusted genesis or chain configuration mismatch"
         );
+        Ok(())
+    }
+
+    fn check(&self, store: &Store, anchor: &Anchor, tip: &HistoryTip) -> Result<()> {
+        self.check_identity(store, anchor)?;
         if tip.number > anchor.checkpoint.block_number || self.replay_tip_hash.is_some() {
             ensure!(
                 self.replay_tip_hash.as_ref() == Some(&tip.hash),
@@ -317,8 +322,8 @@ fn file_digest(path: &Path) -> Result<[u8; 32]> {
 
 pub(super) fn local(source: &Path, destination: &Path, expected: &Trust) -> Result<()> {
     outside_source(source, destination)?;
-    let (guard, anchor, tip) = mount(source)?;
-    expected.check(&guard, &anchor, &tip)?;
+    let (guard, anchor, _) = mount(source)?;
+    expected.check_identity(&guard, &anchor)?;
     stage(destination, expected, |dir| {
         let snapshot = dir.join(ETHREXDB_STATE_FILENAME);
         open(&source.join(ETHREXDB_STATE_FILENAME))?.snapshot_to_file(&snapshot)?;
@@ -418,6 +423,34 @@ pub(super) fn restore_dir(
     })
 }
 
+// Reconcile only the validated private copy. Use a dedicated runtime because the
+// synchronous CLI is invoked both inside the node runtime and as a standalone tool.
+fn rewind_staging(dir: &Path) -> Result<()> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| -> Result<()> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(async {
+                    let writer = Store::new(dir, ethrex_storage::EngineType::EthrexDbPureRust)?;
+                    let outcome = writer.reconcile_v2_head_on_startup(true);
+                    writer.shutdown().await?;
+                    ensure!(
+                        matches!(
+                            outcome?,
+                            ethrex_storage::V2StartupReconcileOutcome::Rewound { .. }
+                        ),
+                        "could not rewind snapshot to the durable checkpoint"
+                    );
+                    Ok(())
+                })
+            })
+            .join()
+            .map_err(|_| anyhow::anyhow!("snapshot rewind worker panicked"))?
+    })
+}
+
 // Only the destination rename is observable. Staging stays on the same filesystem,
 // and even a concurrent publication can never replace an existing directory.
 fn stage(
@@ -440,8 +473,18 @@ fn stage(
     File::open(history)?.sync_all()?;
     File::create_new(dir.join(DATADIR_LOCK_FILENAME))?.sync_all()?;
     let (guard, anchor, tip) = mount(dir)?;
-    expected.check(&guard, &anchor, &tip)?;
-    drop(guard);
+    if tip.number > anchor.checkpoint.block_number && expected.replay_tip_hash.is_none() {
+        expected.check_identity(&guard, &anchor)?;
+        drop(guard);
+        rewind_staging(dir)?;
+        let (guard, anchor, tip) = mount(dir)?;
+        expected.check(&guard, &anchor, &tip)?;
+        verify(&dir.join(ETHREXDB_STATE_FILENAME), &anchor.checkpoint)?;
+        File::open(dir.join(CHAIN_HISTORY_SUBDIR))?.sync_all()?;
+    } else {
+        expected.check(&guard, &anchor, &tip)?;
+        drop(guard);
+    }
     File::open(dir)?.sync_all()?;
     renameat_with(CWD, dir, CWD, destination, RenameFlags::NOREPLACE)?;
     let _ = staging.keep();

@@ -168,7 +168,9 @@ async fn handoff(seal: bool) {
     wrong_tip[13] = &genesis_hash;
     cli(cwd, &[local.as_slice(), &wrong_tip].concat(), false);
     if !seal {
-        cli(cwd, &[local.as_slice(), &anchor[..12]].concat(), false);
+        let mut rewind = local;
+        rewind[3] = "local-rewound";
+        cli(cwd, &[rewind.as_slice(), &anchor[..12]].concat(), true);
     }
     let slab = source.join("ethrexdb.code");
     let original_slab = fs::read(&slab).unwrap();
@@ -200,7 +202,27 @@ async fn handoff(seal: bool) {
     cli(cwd, &[restore.as_slice(), &wrong].concat(), false);
     let destination = cwd.join("restored");
     if !seal {
-        cli(cwd, &[restore.as_slice(), &anchor[..12]].concat(), false);
+        let mut rewind = restore;
+        rewind[4] = "restored-rewound";
+        cli(cwd, &[rewind.as_slice(), &anchor[..12]].concat(), true);
+        for path in ["local-rewound", "restored-rewound"] {
+            let info: serde_json::Value = serde_json::from_str(&cli(
+                cwd,
+                &[&["clone", "verify-dir", path][..], &anchor[..12]].concat(),
+                true,
+            ))
+            .unwrap();
+            assert_eq!(info["history_tip"]["number"], durable.header.number);
+            assert_eq!(info["history_tip"]["hash"], hash);
+            let mut writer = Store::new(cwd.join(path), EngineType::EthrexDbPureRust).unwrap();
+            writer.add_initial_state(genesis.clone()).await.unwrap();
+            let bc = Arc::new(Blockchain::default_with_store(writer.clone()));
+            ethrex::initializers::regenerate_head_state(&writer, &bc)
+                .await
+                .unwrap();
+            assert_eq!(writer.get_latest_block_header().hash(), durable.hash());
+            writer.shutdown().await.unwrap();
+        }
     }
     let mut wrong_genesis = genesis.clone();
     wrong_genesis.config.dao_fork_support = !wrong_genesis.config.dao_fork_support;
@@ -431,5 +453,105 @@ async fn handoff(seal: bool) {
             .chain(anchor)
             .collect::<Vec<_>>(),
         true,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sealed_contract_storage_survives_pack_and_restore() {
+    use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
+    use ethrex_common::types::{Genesis, GenesisAccount};
+    use ethrex_vm::system_contracts::BEACON_ROOTS_ADDRESS;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/genesis/perf-ci.json");
+    let mut genesis = Genesis::try_from(fixture.as_path()).unwrap();
+    // Cancun calls this predeploy before transactions. Replace its code in this
+    // private genesis with PUSH1 42, PUSH1 7, SSTORE, STOP.
+    let contract = BEACON_ROOTS_ADDRESS.address;
+    let code = bytes::Bytes::from_static(&[0x60, 42, 0x60, 7, 0x55, 0]);
+    genesis.alloc.insert(
+        contract,
+        GenesisAccount {
+            code: code.clone(),
+            nonce: 1,
+            balance: U256::zero(),
+            storage: [(U256::from(7), U256::from(9))].into_iter().collect(),
+        },
+    );
+    let path = cwd.join("genesis.json");
+    fs::write(&path, serde_json::to_vec(&genesis).unwrap()).unwrap();
+    let parent = genesis.get_block();
+    let slot = H256::from_low_u64_be(7);
+    let block = {
+        let mut writer = Store::new(cwd.join("source"), EngineType::EthrexDbPureRust).unwrap();
+        writer.add_initial_state(genesis.clone()).await.unwrap();
+        assert_eq!(
+            writer.get_storage_at(0, contract, slot).unwrap(),
+            Some(U256::from(9))
+        );
+        let bc = Arc::new(Blockchain::default_with_store(writer.clone()));
+        let args = BuildPayloadArgs {
+            parent: parent.hash(),
+            timestamp: parent.header.timestamp + 12,
+            fee_recipient: Address::zero(),
+            random: H256::zero(),
+            withdrawals: Some(vec![]),
+            beacon_root: Some(H256::repeat_byte(1)),
+            slot_number: None,
+            version: 3,
+            elasticity_multiplier: 2,
+            gas_ceil: parent.header.gas_limit,
+        };
+        let payload = create_payload(&args, &writer, Default::default()).unwrap();
+        let block = bc.build_payload(payload).unwrap().payload;
+        bc.add_block(block.clone()).unwrap();
+        apply_fork_choice_with_deep_reorg(&bc, block.hash(), H256::zero(), H256::zero())
+            .await
+            .unwrap();
+        assert_eq!(
+            writer.get_storage_at(1, contract, slot).unwrap(),
+            Some(U256::from(42))
+        );
+        writer.flush_all_cfs().unwrap();
+        writer.shutdown().await.unwrap();
+        block
+    };
+    assert_ne!(block.header.state_root, parent.header.state_root);
+    let id = cli(cwd, &["clone", "pack-dir", "source", "objects"], true);
+    cli(
+        cwd,
+        &[
+            "clone",
+            "restore-dir",
+            "objects",
+            &id,
+            "copy",
+            "--genesis-file",
+            "genesis.json",
+            "--chain-id",
+            &genesis.config.chain_id.to_string(),
+            "--genesis-hash",
+            &format!("{:#x}", parent.hash()),
+            "--block-number",
+            "1",
+            "--block-hash",
+            &format!("{:#x}", block.hash()),
+            "--state-root",
+            &format!("{:#x}", block.header.state_root),
+        ],
+        true,
+    );
+    let fork = ForkEngine::new(ForkConfig {
+        datadir: Some(cwd.join("copy")),
+        initial_balance: U256::zero(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(fork.head_header().hash(), block.hash());
+    assert_eq!(fork.get_code(contract, None).unwrap(), code);
+    assert_eq!(
+        fork.get_storage_at(contract, slot, None).unwrap(),
+        U256::from(42)
     );
 }

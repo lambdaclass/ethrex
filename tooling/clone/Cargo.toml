@@ -8,9 +8,10 @@ license.workspace = true
 description = "Local content-addressed snapshots of EthrexDB v6 state"
 
 [features]
-datadir = ["dep:ethrex-common", "dep:ethrex-storage", "dep:rustix"]
+datadir = ["dep:ethrex-common", "dep:ethrex-storage", "dep:rustix", "dep:tokio"]
 
 [dependencies]
+tokio = { workspace = true, features = ["rt"], optional = true }
 ethrex-common = { workspace = true, optional = true }
 ethrex-storage = { workspace = true, features = ["ethrexdb"], optional = true }
 rustix = { version = "1.1", features = ["fs"], optional = true }
