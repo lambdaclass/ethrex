@@ -64,10 +64,25 @@
 //! The store maintains a cache layer (`TrieLayerCache`) for efficient state access
 //! without requiring full trie traversal for recent blocks.
 
+/// Reaches a crash point of the storage write path (see [`crate::failpoint`]). Compiles to
+/// nothing outside tests and the `testing` feature.
+/// `$block` is the block the write is about, if any, and `$detail` a closure returning
+/// what it writes, as `key=value` pairs, for the crash report.
+macro_rules! crash_point {
+    ($point:ident) => {
+        crash_point!($point, None, String::new)
+    };
+    ($point:ident, $block:expr, $detail:expr) => {
+        #[cfg(any(test, feature = "testing"))]
+        crate::failpoint::hit(crate::failpoint::CrashPoint::$point, $block, $detail);
+    };
+}
+
 pub mod api;
 pub mod backend;
 pub mod block_data_buffer;
 mod canonical_cache;
+mod canonical_staging;
 mod checkpoint_worker;
 pub mod error;
 #[cfg(any(test, feature = "testing"))]

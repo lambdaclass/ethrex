@@ -9,8 +9,10 @@
 //! ```
 #![allow(clippy::unwrap_used, clippy::as_conversions)]
 
-use std::io::Write as _;
+use std::io::{BufRead as _, Write as _};
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use ethrex_common::constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH};
@@ -18,10 +20,12 @@ use ethrex_common::types::{AccountState, BlockBody, BlockHeader, Genesis};
 use ethrex_common::{H256, U256};
 use ethrex_rlp::encode::RLPEncode;
 
-use crate::api::tables::{CANONICAL_BLOCK_HASHES, RECEIPTS_V2, TRANSACTION_LOCATIONS};
+use crate::api::tables::{CANONICAL_BLOCK_HASHES, CHAIN_DATA, RECEIPTS_V2, TRANSACTION_LOCATIONS};
 use crate::api::{BulkSlotIter, FlatStateSlotOpener, StorageBackend};
 use crate::backend::pure_rust_history::EthrexDbChainHistory;
+use crate::canonical_staging::{self, StagingMarker};
 use crate::error::StoreError;
+use crate::failpoint::{self, CrashPoint, Trigger};
 use crate::store::{EngineType, Store};
 
 struct NoSlots;
@@ -50,14 +54,19 @@ fn pivot_state_root() -> H256 {
 }
 
 /// `count` linked headers above genesis. The last one commits to [`pivot_state_root`].
-pub(crate) fn header_chain(count: u64) -> Vec<BlockHeader> {
+fn header_chain(count: u64) -> Vec<BlockHeader> {
+    header_chain_at(0, count)
+}
+
+/// [`header_chain`] with every block `delay` seconds later, so that no hash is the same.
+fn header_chain_at(delay: u64, count: u64) -> Vec<BlockHeader> {
     let mut parent_hash = Genesis::default().get_block().hash();
     let mut headers = Vec::with_capacity(count as usize);
     for number in 1..=count {
         let mut header = BlockHeader {
             number,
             parent_hash,
-            timestamp: number,
+            timestamp: delay + number,
             ..Default::default()
         };
         if number == count {
@@ -69,7 +78,7 @@ pub(crate) fn header_chain(count: u64) -> Vec<BlockHeader> {
     headers
 }
 
-pub(crate) async fn open(dir: &Path) -> Store {
+async fn open(dir: &Path) -> Store {
     let mut store = Store::new(dir, EngineType::EthrexDbPureRust).unwrap();
     store.add_initial_state(Genesis::default()).await.unwrap();
     store
@@ -77,10 +86,7 @@ pub(crate) async fn open(dir: &Path) -> Store {
 
 /// Publishes `headers` the way snap sync ends: the pivot's state is installed first, then its
 /// whole chain becomes canonical.
-pub(crate) async fn publish_pivot(
-    store: &Store,
-    headers: &[BlockHeader],
-) -> Result<(), StoreError> {
+async fn publish_pivot(store: &Store, headers: &[BlockHeader]) -> Result<(), StoreError> {
     let pivot = headers.last().unwrap();
     store
         .add_block_body(pivot.hash(), BlockBody::default())
@@ -289,4 +295,276 @@ fn bench_live_blocks() {
         "final flush: {:.1} ms",
         started.elapsed().as_secs_f64() * 1e3
     );
+}
+
+/// More blocks than two batches of rows hold in this crate's tests.
+const CRASH_BLOCKS: u64 = 2 * canonical_staging::BATCH_ROWS as u64 + 2_345;
+const CRASH_DIR: &str = "ETHREX_PUBLICATION_CRASH_DIR";
+const CRASH_AT: &str = "ETHREX_PUBLICATION_CRASH_AT";
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A closed datadir with `headers` stored and only genesis canonical.
+async fn datadir_before_publication(dir: &Path, headers: &[BlockHeader]) {
+    let store = open(dir).await;
+    store.add_block_headers_sync(headers.to_vec()).unwrap();
+    store.shutdown().await.unwrap();
+}
+
+fn child(test: &str, dir: &Path, crash_at: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--ignored", "--exact", "--nocapture", "--test-threads=1"])
+        .arg(format!("history_scale_tests::{test}"))
+        .env(CRASH_DIR, dir)
+        .env(CRASH_AT, crash_at)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+/// Not a test of its own: opens a datadir and publishes, with `<point>:<nth time>` armed.
+#[tokio::test]
+#[ignore = "child process of the publication crash tests"]
+async fn publication_child() {
+    let (Some(dir), Ok(crash_at)) = (std::env::var_os(CRASH_DIR), std::env::var(CRASH_AT)) else {
+        return;
+    };
+    if let Some((point, nth)) = crash_at.split_once(':') {
+        let point = CrashPoint::from_name(point).unwrap();
+        failpoint::arm(point, Trigger::Nth(nth.parse().unwrap()), None);
+    }
+    let headers = header_chain(CRASH_BLOCKS);
+    println!("opening");
+    let store = open(Path::new(&dir)).await;
+    println!("publishing");
+    publish_pivot(&store, &headers).await.unwrap();
+    println!("published");
+}
+
+fn crash(dir: &Path, crash_at: &str) {
+    let output = child("publication_child", dir, crash_at).output().unwrap();
+    assert_eq!(
+        output.status.signal(),
+        Some(6),
+        "{crash_at} did not crash:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+fn marker(store: &Store) -> Option<StagingMarker> {
+    StagingMarker::read(store.backend_for_test().begin_read().unwrap().as_ref()).unwrap()
+}
+
+/// Rows of the canonical table for blocks above genesis, whatever the head is.
+fn canonical_rows(store: &Store) -> usize {
+    let view = store.backend_for_test().begin_read().unwrap();
+    let rows = view.prefix_iterator(CANONICAL_BLOCK_HASHES, &[]).unwrap();
+    rows.map(|row| row.unwrap())
+        .filter(|(number, _)| number.iter().any(|&byte| byte != 0))
+        .count()
+}
+
+/// Checks a crashed datadir before and after startup. `published` is whether the crash came after
+/// the head moved. Then publishes, if that is still to do, and checks the result.
+async fn recover(dir: &Path, headers: &[BlockHeader], published: bool, context: &str) {
+    let genesis = Genesis::default().get_block();
+    let head = if published { CRASH_BLOCKS } else { 0 };
+    {
+        // A read-only mount cannot delete anything, and must not show staged rows either. It
+        // refuses a datadir whose pivot was not reconciled yet.
+        match Store::open_read_only(dir) {
+            Ok(store) => {
+                assert_eq!(store.get_latest_block_number().unwrap(), head, "{context}");
+                for number in [1, 2, 7, CRASH_BLOCKS / 2, CRASH_BLOCKS] {
+                    let hash = store.get_canonical_block_hash_sync(number).unwrap();
+                    assert_eq!(hash.is_some(), published, "{context}, block {number}");
+                }
+            }
+            Err(err) => assert!(
+                err.to_string().contains("pivot_manifest"),
+                "{context}: {err}"
+            ),
+        }
+    }
+    let store = open(dir).await;
+    assert_eq!(marker(&store), None, "{context}");
+    assert_eq!(store.get_latest_block_number().unwrap(), head, "{context}");
+    assert_eq!(canonical_rows(&store), head as usize, "{context}");
+    if !published {
+        assert_eq!(
+            store.inline_merkle_v2_head_root(),
+            Some(genesis.header.state_root),
+            "{context}"
+        );
+        assert_eq!(store.get_canonical_block_hash_sync(1).unwrap(), None);
+        publish_pivot(&store, headers).await.unwrap();
+    }
+    store.shutdown().await.unwrap();
+    drop(store);
+
+    let store = open(dir).await;
+    assert_eq!(marker(&store), None, "{context}");
+    assert_eq!(store.get_latest_block_number().unwrap(), CRASH_BLOCKS);
+    assert_eq!(canonical_rows(&store), CRASH_BLOCKS as usize, "{context}");
+    for header in headers {
+        assert_eq!(
+            store.get_canonical_block_hash_sync(header.number).unwrap(),
+            Some(header.hash()),
+            "{context}, block {}",
+            header.number
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_publication_killed_between_batches_never_shows_a_partial_chain() {
+    let headers = header_chain(CRASH_BLOCKS);
+    let base = tempfile::tempdir().unwrap();
+    datadir_before_publication(base.path(), &headers).await;
+    // Genesis is made canonical by an earlier process, so the first forkchoice write is ours.
+    for (crash_at, published) in [
+        ("canonical-stage-before-write:1", false),
+        ("canonical-stage-after-write:1", false),
+        ("canonical-stage-before-write:2", false),
+        ("canonical-stage-after-write:2", false),
+        ("canonical-stage-before-write:3", false),
+        ("canonical-stage-after-write:3", false),
+        ("forkchoice-before-write:1", false),
+        ("forkchoice-after-write:1", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        copy_dir(base.path(), dir.path());
+        crash(dir.path(), crash_at);
+        recover(dir.path(), &headers, published, crash_at).await;
+    }
+}
+
+#[tokio::test]
+async fn a_startup_killed_while_it_deletes_staged_rows_starts_over() {
+    let headers = header_chain(CRASH_BLOCKS);
+    let base = tempfile::tempdir().unwrap();
+    datadir_before_publication(base.path(), &headers).await;
+    crash(base.path(), "canonical-stage-after-write:3");
+    for crash_at in [
+        "canonical-discard-before-write:1",
+        "canonical-discard-after-write:1",
+        "canonical-discard-before-write:2",
+        "canonical-discard-after-write:3",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        copy_dir(base.path(), dir.path());
+        crash(dir.path(), crash_at);
+        crash(dir.path(), crash_at);
+        recover(dir.path(), &headers, false, crash_at).await;
+    }
+}
+
+#[tokio::test]
+async fn a_publication_killed_at_any_moment_is_all_or_nothing() {
+    let headers = header_chain(CRASH_BLOCKS);
+    let base = tempfile::tempdir().unwrap();
+    datadir_before_publication(base.path(), &headers).await;
+    let (mut before, mut after) = (0, 0);
+    for kill in 0..16u64 {
+        let dir = tempfile::tempdir().unwrap();
+        copy_dir(base.path(), dir.path());
+        let mut child = child("publication_child", dir.path(), "never")
+            .spawn()
+            .unwrap();
+        let lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        lines
+            .map(|line| line.unwrap())
+            .find(|line| line.contains("publishing"))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(kill * kill * 8));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let published = {
+            let view = crate::backend::pure_rust_history::HistorySnapshot::open(dir.path())
+                .unwrap()
+                .begin_read()
+                .unwrap();
+            let key = crate::store::chain_data_key(crate::utils::ChainDataIndex::LatestBlockNumber);
+            let head = view.get(CHAIN_DATA, &key).unwrap().unwrap();
+            u64::from_le_bytes(head.try_into().unwrap()) == CRASH_BLOCKS
+        };
+        if published {
+            after += 1;
+        } else {
+            before += 1;
+        }
+        recover(dir.path(), &headers, published, &format!("kill {kill}")).await;
+    }
+    println!("killed {before} times before and {after} times after the head moved");
+    assert!(before > 0);
+}
+
+/// A publication that fails while the node goes on deletes what it staged.
+#[tokio::test]
+async fn a_failed_publication_leaves_nothing_and_can_be_repeated() {
+    // The failure is injected for a block that no other test publishes.
+    let headers = header_chain_at(1, CRASH_BLOCKS);
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    store.add_block_headers_sync(headers.clone()).unwrap();
+    // Rows go from the newest block to the oldest, so this one is in the last batch.
+    let failing = headers[100].hash();
+    canonical_staging::FAIL_AT.lock().unwrap().push(failing);
+    let error = publish_pivot(&store, &headers).await.unwrap_err();
+    assert!(error.to_string().contains("injected"), "{error}");
+    assert_eq!(marker(&store), None);
+    assert_eq!(canonical_rows(&store), 0);
+    assert_eq!(store.get_latest_block_number().unwrap(), 0);
+    assert_eq!(store.get_canonical_block_hash_sync(1).unwrap(), None);
+
+    canonical_staging::FAIL_AT
+        .lock()
+        .unwrap()
+        .retain(|hash| *hash != failing);
+    publish_pivot(&store, &headers).await.unwrap();
+    assert_eq!(canonical_rows(&store), CRASH_BLOCKS as usize);
+}
+
+/// Startup moves the head down when block data is missing, here by more rows than a batch holds.
+#[tokio::test]
+async fn a_head_moved_far_down_takes_its_canonical_rows_with_it() {
+    let headers = header_chain(CRASH_BLOCKS);
+    let base = tempfile::tempdir().unwrap();
+    datadir_before_publication(base.path(), &headers).await;
+    let store = open(base.path()).await;
+    publish_pivot(&store, &headers).await.unwrap();
+    let mut tx = store.backend_for_test().begin_write().unwrap();
+    crate::store::write_flushed_upto(tx.as_mut(), 0).unwrap();
+    tx.commit().unwrap();
+    drop(tx);
+    store.shutdown().await.unwrap();
+    drop(store);
+    for crash_at in [
+        "never",
+        "anchor-after-write:1",
+        "canonical-discard-after-write:2",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        copy_dir(base.path(), dir.path());
+        if crash_at != "never" {
+            crash(dir.path(), crash_at);
+        }
+        let store = open(dir.path()).await;
+        assert_eq!(store.get_latest_block_number().unwrap(), 0, "{crash_at}");
+        assert_eq!(canonical_rows(&store), 0, "{crash_at}");
+        assert_eq!(marker(&store), None, "{crash_at}");
+    }
 }
