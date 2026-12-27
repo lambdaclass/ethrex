@@ -14805,6 +14805,12 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         if let Some(slab) = existing_store.code_slab() {
             slab.scrub_all().map_err(map_db_err)?;
         }
+        Ok(())
+    }
+
+    fn verify_live_account_code(&self) -> Result<(), StoreError> {
+        let existing_store = self.state_store();
+        let mut seen = std::collections::HashSet::new();
         // A structurally valid slab can still lack code referenced by a live account.
         // Read through the normal fallback for contracts stored in chain history.
         let snapshot = existing_store
@@ -14815,7 +14821,10 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         let mut failure = None;
         snapshot
             .visit_live_accounts(|account, state| {
-                if state.code_hash != ethrexdb::EMPTY_KECCAK_HASH && failure.is_none() {
+                if failure.is_none()
+                    && state.code_hash != ethrexdb::EMPTY_KECCAK_HASH
+                    && seen.insert(state.code_hash.0)
+                {
                     let hash = ethrex_common::H256(state.code_hash.0);
                     failure = (|| {
                         let raw = view.get(ACCOUNT_CODES, hash.as_bytes())?.ok_or_else(|| {

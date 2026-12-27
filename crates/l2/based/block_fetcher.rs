@@ -256,6 +256,14 @@ impl BlockFetcher {
                 )));
             }
 
+            let previous = u64::try_from(batch_number)
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .ok_or_else(|| {
+                    BlockFetcherError::WrongBatchCalldata("invalid batch number".into())
+                })?;
+            self.reconcile_committed_branch(previous, &batch.blocks)
+                .await?;
             self.store_batch(&batch.blocks).await?;
 
             self.seal_batch(
@@ -284,6 +292,64 @@ impl BlockFetcher {
             .get_block_numbers_by_batch(batch_before)
             .await?;
         Ok(blocks.and_then(|blocks| blocks.last()?.checked_add(1)))
+    }
+
+    /// A node that stays a follower can still have the old leader's uncommitted
+    /// branch. Only an authenticated L1 batch may displace it. The caller holds
+    /// the publication lock from parent validation through sealing this batch.
+    async fn reconcile_committed_branch(
+        &self,
+        previous: u64,
+        blocks: &[Block],
+    ) -> Result<(), BlockFetcherError> {
+        if !self.store.is_inline_merkle_v2() {
+            return Ok(());
+        }
+        let first = blocks.first().ok_or(BlockFetcherError::EmptyBatchError)?;
+        let parent_number = first
+            .header
+            .number
+            .checked_sub(1)
+            .ok_or(BlockFetcherError::EmptyBatchError)?;
+        let parent = self
+            .store
+            .get_block_header(parent_number)?
+            .ok_or_else(|| BlockFetcherError::RetrievalError("missing committed parent".into()))?;
+        if parent.hash() != first.header.parent_hash
+            || self
+                .rollup_store
+                .get_last_block_hash_by_batch(previous)
+                .await?
+                .is_some_and(|hash| hash != parent.hash())
+            || self.last_sealed_batch().await? != previous
+        {
+            return Err(BlockFetcherError::WrongBatchCalldata(
+                "batch does not extend the last sealed parent".into(),
+            ));
+        }
+        for block in blocks {
+            if let Some(existing) = self
+                .store
+                .get_canonical_block_hash_sync(block.header.number)?
+                && existing != block.hash()
+            {
+                let _pause = self.store.pause_inline_merkle_v2_checkpoints().await?;
+                self.store.begin_l2_rewind(previous, &parent)?;
+                self.store
+                    .forkchoice_update(
+                        vec![],
+                        parent_number,
+                        parent.hash(),
+                        Some(parent_number),
+                        Some(parent_number),
+                    )
+                    .await?;
+                self.rollup_store.revert_to_batch(previous).await?;
+                self.store.complete_l2_rewind()?;
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Executes the blocks of a batch and makes them canonical, except for the ones that are already:

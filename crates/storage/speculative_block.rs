@@ -21,7 +21,7 @@ pub struct SpeculativeBlock {
 
 impl SpeculativeBlock {
     /// `generation_before` is the store's generation from before the block was committed.
-    pub(crate) fn new(store: &Store, generation_before: u64, header: &BlockHeader) -> Self {
+    pub fn new(store: &Store, generation_before: u64, header: &BlockHeader) -> Self {
         Self {
             store: store.clone(),
             generation_before,
@@ -33,12 +33,12 @@ impl SpeculativeBlock {
     }
 
     /// The block is canonical: there is nothing to undo.
-    pub(crate) fn published(mut self) {
+    pub fn published(mut self) {
         self.is_settled = true;
     }
 
     /// Takes the block back, unless it became canonical in spite of the error.
-    pub(crate) fn roll_back(mut self) -> Result<(), StoreError> {
+    pub fn roll_back(mut self) -> Result<(), StoreError> {
         self.is_settled = true;
         self.take_back()
             .inspect_err(|_| self.store.require_l2_recovery())

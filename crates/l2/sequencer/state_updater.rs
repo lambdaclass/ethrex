@@ -151,6 +151,11 @@ impl StateUpdater {
             .update_state()
             .await
             .inspect_err(|err| error!("State Updater Error: {err}"));
+        if self.store.l2_recovery_required() {
+            error!("L2 publication stopped. Recover the datadir before restarting the sequencer");
+            ctx.stop();
+            return;
+        }
         send_after(
             Duration::from_millis(self.check_interval_ms),
             ctx.clone(),

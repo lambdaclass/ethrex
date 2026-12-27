@@ -1233,6 +1233,11 @@ pub trait StorageBackend: Debug + Send + Sync {
         None
     }
 
+    /// Offline-only scan for contracts referring to unavailable bytecode.
+    fn verify_live_account_code(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Deeply verify every persisted `CodeSlab` record directly from disk (bypassing the SIEVE RAM
     /// cache: header CRC32C, record CRC32C, cryptographic `keccak256(payload) == code_hash`, and
     /// 1-to-1 index alignment). No-op on backends without a `CodeSlab`.

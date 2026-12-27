@@ -450,6 +450,7 @@ fn check_backend(
         }
         if opts.trie || opts.flat {
             backend.scrub_code_slab_on_disk()?;
+            backend.verify_live_account_code()?;
         }
         Some(durable)
     } else {

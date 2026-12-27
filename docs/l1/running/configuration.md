@@ -100,7 +100,10 @@ data stops startup. Pruning keeps entries needed by the fallback checkpoint. The
 does not cover the separate native-rollup producer. Based fetchers and peer followers journal imported blocks
 before publishing them. Leadership changes serialize with publication. A rewind records
 its target in chain history before truncating the journal and reverting SQL batches.
-Restart the node to complete an interrupted rewind. Destructive batch reverts refuse a
+Restart the node to complete an interrupted rewind. While recovery is pending, `revert-batch`
+refuses to change SQL or chain data. If the committed block is below the native rollback
+floor, publication stops. Restore a matching chain, SQL and journal checkpoint at or before
+the committed batch, or resync into a fresh datadir. Destructive batch reverts refuse a
 journaled directory or a target below the available rollback floor.
 
 ### Automatic resets

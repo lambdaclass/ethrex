@@ -9491,6 +9491,15 @@ impl Store {
     pub fn begin_l2_rewind(&self, batch: u64, header: &BlockHeader) -> Result<(), StoreError> {
         self.drain_persist_worker_sync()?;
         let hash = header.hash();
+        if let Some(floor) = self.inline_merkle_v2_rollback_floor()
+            && header.number < floor
+        {
+            self.require_l2_recovery();
+            return Err(StoreError::Custom(format!(
+                "L2 target {} below native rollback floor {floor}. Stop the node and restore a matching chain, rollup and journal checkpoint at or before batch {batch}, or resync into a fresh datadir",
+                header.number
+            )));
+        }
         if self.get_canonical_block_hash_sync(header.number)? != Some(hash)
             || !self.inline_merkle_v2_can_extend_block(header.number, hash, header.state_root)
             || self
@@ -9524,6 +9533,20 @@ impl Store {
         } else {
             self.rollback_inline_merkle_v2_to_block(header.number, header.hash(), header.state_root)
         }
+    }
+
+    pub fn has_pending_l2_rewind_on_disk(path: &Path) -> Result<bool, StoreError> {
+        if !path
+            .join("chain_history")
+            .try_exists()
+            .map_err(|e| StoreError::Custom(e.to_string()))?
+        {
+            return Ok(false);
+        }
+        let Some(view) = open_history_read_only_view(path, "check pending L2 rewind")? else {
+            return Ok(false);
+        };
+        Ok(view.get(MISC_VALUES, b"l2_rewind_v1")?.is_some())
     }
 
     pub fn pending_l2_rewind(&self) -> Result<Option<(u64, H256, bool)>, StoreError> {

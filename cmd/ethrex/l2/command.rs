@@ -695,6 +695,11 @@ impl Command {
                     } else {
                         None
                     };
+                if Store::has_pending_l2_rewind_on_disk(&datadir)? {
+                    return Err(eyre::eyre!(
+                        "unfinished L2 rewind: restart the node to complete recovery before revert-batch"
+                    ));
+                }
                 // Everything that can be wrong is found out before changing anything, here or on L1.
                 let rollup_store = l2::init_rollup_store(&datadir.join("rollup_store")).await?;
                 let last_kept_block = last_block_of_batch(&rollup_store, batch).await?;
