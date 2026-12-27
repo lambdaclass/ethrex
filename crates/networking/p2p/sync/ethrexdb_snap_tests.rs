@@ -7691,6 +7691,105 @@ async fn streaming_v6_bulk_coordinator_overlaps_rebuilds_dirty_shard_and_verifie
     assert_eq!(got_07, state_07);
 }
 
+/// A giant contract that was downloaded in part and cleared leaves its slots and their tombstones in
+/// staging. The database must be built from what was downloaded afterwards, whether the shard was
+/// merged meanwhile or not, and also after a restart that allows fewer runs.
+#[tokio::test]
+async fn cleared_slots_left_in_staging_do_not_reach_the_database() {
+    use super::flat_staging::{
+        ACCOUNT_HASH_CACHE_DEPTH, SnapFlatStaging, StreamingV6BulkCoordinator,
+    };
+
+    const OLD_SLOTS: u64 = 260_000;
+    let giant = H256::repeat_byte(0x11);
+    let other = H256::repeat_byte(0x12);
+    let slot = |i: u64| keccak(i.to_be_bytes());
+    // Some slots of the first download are there again, with other values, and some are not.
+    let new_slots: BTreeMap<H256, U256> = (OLD_SLOTS - 3_000..OLD_SLOTS + 3_000)
+        .map(|i| (slot(i), U256::from(i + 7)))
+        .collect();
+    let mut trie = ethrex_trie::Trie::new_temp();
+    for (slot, value) in &new_slots {
+        let value = ethrex_rlp::encode::RLPEncode::encode_to_vec(value);
+        trie.insert(slot.as_bytes().to_vec(), value).unwrap();
+    }
+    let account = AccountState {
+        nonce: 1,
+        balance: U256::one(),
+        storage_root: trie.hash_no_commit(&ethrex_crypto::NativeCrypto),
+        code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+    };
+
+    for (writes, restart) in [(0, false), (300, false), (150, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("staging");
+        let mut staging = SnapFlatStaging::open_fresh(path.clone()).unwrap();
+        staging.storage_run_limit = 256;
+        staging
+            .write_account_batch(1, vec![(giant, account), (other, account)])
+            .unwrap();
+        for half in [0..OLD_SLOTS / 2, OLD_SLOTS / 2..OLD_SLOTS] {
+            let slots = half.map(|i| (giant, slot(i), U256::one()));
+            staging.write_storage_batch(1, slots.collect()).unwrap();
+        }
+        staging
+            .clear_accounts_storage_for_replacement_batch(1, &[giant])
+            .unwrap();
+        // Enough small runs for merges, one for every slot first.
+        let slots: Vec<_> = new_slots.iter().map(|(s, v)| (*s, *v)).collect();
+        for &(slot, value) in slots.iter().take(writes) {
+            staging
+                .write_storage_batch(1, vec![(giant, slot, value), (other, slot, value)])
+                .unwrap();
+        }
+        for account in [giant, other] {
+            let slots = slots.iter().map(|&(slot, value)| (account, slot, value));
+            staging.write_storage_batch(1, slots.collect()).unwrap();
+        }
+        if restart {
+            let runs = staging.storage_shard_run_count(1).unwrap();
+            assert!(runs > 48, "{runs}");
+            staging
+                .commit_manifest(
+                    H256::zero(),
+                    true,
+                    1,
+                    H256::zero(),
+                    H256::zero(),
+                    &Default::default(),
+                )
+                .unwrap();
+            drop(staging);
+            let (reopened, progress) = SnapFlatStaging::open_or_resume_cancellable(
+                path,
+                H256::zero(),
+                &Default::default(),
+            )
+            .unwrap();
+            assert!(progress.is_some());
+            staging = reopened;
+            staging.storage_run_limit = 48;
+            let (slot, value) = slots[0];
+            staging
+                .write_storage_batch(1, vec![(other, slot, value)])
+                .unwrap();
+            assert!(staging.storage_shard_run_count(1).unwrap() <= 48);
+        }
+        let staging = Arc::new(staging);
+        let (root, _) = staging
+            .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+            .unwrap();
+        let store = Store::new(dir.path().join("db"), EngineType::EthrexDbHybrid).unwrap();
+        let coordinator =
+            StreamingV6BulkCoordinator::open_burst_only(store, staging, root).unwrap();
+        // Building fails unless every storage root matches its account.
+        let (staged, _) = coordinator
+            .finish_with_stats(1, keccak(b"pivot"), root, None)
+            .unwrap();
+        assert_eq!(staged.computed_root(), root, "{writes} writes, {restart}");
+    }
+}
+
 /// Byte-shards are built while siblings of the same top-nibble shard are still being written and
 /// compacted. Sibling writes must neither fail nor invalidate those builds.
 #[tokio::test]
@@ -7711,7 +7810,9 @@ async fn streaming_v6_bulk_coordinator_builds_byte_shards_while_siblings_downloa
         EngineType::EthrexDbPureRust,
     )
     .expect("open EthrexDB store");
-    let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
+    let mut staging = SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open");
+    staging.storage_run_limit = 48;
+    let staging = Arc::new(staging);
 
     let account_key = |byte: u8| {
         let mut key = [0x33u8; 32];

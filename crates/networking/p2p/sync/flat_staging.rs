@@ -409,13 +409,13 @@ const MAX_RUNS_PER_SHARD: usize = 48;
 /// [`MAX_RUNS_PER_SHARD`] of storage where file descriptors are plentiful.
 ///
 /// A Mainnet shard gets about 550 runs of 20 MB, in account order, so whoever reads one byte-shard
-/// or contract opens only a few dozen of them. With this limit it is enough to merge the smallest
+/// or contract needs, and opens, only a few dozen of them. With this limit it is enough to merge the smallest
 /// ones now and then. With 48, whole shards of 7 GB are rewritten several times, which blocks their
 /// writer for up to 25 seconds each time.
 const MANY_STORAGE_RUNS_PER_SHARD: usize = 256;
 
 /// `RLIMIT_NOFILE` from which [`MANY_STORAGE_RUNS_PER_SHARD`] applies. Builders, healing and writers
-/// open at most about 15,000 run files together then.
+/// open at most about 17,000 run files together then.
 const MANY_STORAGE_RUNS_MIN_NOFILE: u64 = 65_536;
 
 fn storage_run_limit(soft_nofile: Option<u64>) -> usize {
@@ -562,7 +562,8 @@ const REWIND_SLOT_CACHE_CAP: usize = 131_072;
 /// (`BULK_WORKER_READ_BUF_BUDGET = 8 MiB`) given the worker's combined open account + storage run
 /// count. Sequential account shards (`<= 64` combined runs) get up to `128 KiB`; dense shards (up
 /// to `64 + 64 = 128` runs) scale smoothly down to `64 KiB` so aggregate bulk-reader buffers
-/// NEVER exceed `128 MiB` across all 16 workers.
+/// NEVER exceed `128 MiB` across all 16 workers. With [`MANY_STORAGE_RUNS_PER_SHARD`] the minimum
+/// per run makes that up to 10 MiB per worker.
 #[inline]
 fn bulk_read_buf_capacity_for_runs(combined_open_runs: usize) -> usize {
     BULK_WORKER_READ_BUF_BUDGET
@@ -2601,10 +2602,8 @@ impl SnapFlatStaging {
         if !has_excess {
             return Ok(());
         }
-        let _drain_guard = self
-            .fd_drain_lock
-            .lock()
-            .map_err(|_| SyncError::FlatStatePoisoned)?;
+        // Not under `fd_drain_lock`: a shard may do this with every run it writes, and must not hold
+        // up the others while the disk is slow.
         if is_storage {
             self.drain_storage_shard_unsynced_fds_to_cap(active_shard, fd_cap)
         } else {
@@ -3566,7 +3565,7 @@ impl SnapFlatStaging {
     /// an O(matching runs) merge heap plus the sorted accounts slice and standard 72B/1024-slot
     /// output sparse index, eliminating the O(N²) 16,384-slot overlay flush + tiered compaction
     /// storm when clearing multi-million-slot mega-contracts). When `>= MEGA_CLEAR_COMPACT_THRESHOLD`
-    /// slots are tombstoned, immediately compacts the shard to `1` run (`start_idx == 0`, dropping
+    /// slots are tombstoned and few runs per shard are allowed, immediately compacts the shard to `1` run (`start_idx == 0`, dropping
     /// all tombstones) so zero dead tombstone gigabytes linger through Bulk Storage or EthrexDB v6
     /// shard building. Falls back to the bounded sequential overlay-tombstone path if extreme
     /// low-FD headroom (`effective_avail == matching_count < 3`) prevents simultaneous read+write.
@@ -9113,7 +9112,9 @@ struct CachedStorageRun {
     max_account: H256,
     sparse_index: Arc<[(H256, H256, u64)]>,
     account_bloom: Option<Arc<AccountBloom>>,
-    reader: BufReader<File>,
+    path: PathBuf,
+    /// `None` until a range is read that the run may have entries of.
+    reader: Option<BufReader<File>>,
     pos: u64,
     data_end: u64,
     prev_account: Option<H256>,
@@ -9123,39 +9124,49 @@ struct CachedStorageRun {
 
 impl CachedStorageRun {
     fn open(meta: &StorageRunMeta) -> Result<Self, SyncError> {
-        let file =
-            File::open(&meta.path).map_err(|e| io_err(format!("open cached storage run: {e}")))?;
-        let data_end = file
-            .metadata()
-            .map_err(|e| io_err(format!("stat cached storage run: {e}")))?
-            .len()
-            .saturating_sub(SEG_FOOTER_LEN);
-        Ok(Self {
+        let mut run = Self::closed(meta);
+        run.open_file()?;
+        Ok(run)
+    }
+
+    fn closed(meta: &StorageRunMeta) -> Self {
+        Self {
             seq: meta.seq,
             compact_v3: meta.compact_v3,
             min_account: meta.min_account,
             max_account: meta.max_account,
             sparse_index: Arc::clone(&meta.sparse_index),
             account_bloom: meta.account_bloom.as_ref().map(Arc::clone),
-            reader: BufReader::with_capacity(RANGE_READ_BUF_CAPACITY, file),
+            path: meta.path.clone(),
+            reader: None,
             pos: 0,
-            data_end,
+            data_end: 0,
             prev_account: None,
             peeked: None,
             valid_from_key: None,
-        })
+        }
     }
 
-    fn seek_to_offset(&mut self, offset: u64) -> Result<(), SyncError> {
-        self.valid_from_key = None;
-        self.peeked = None;
-        self.prev_account = None;
-        self.reader
-            .seek(SeekFrom::Start(offset))
-            .map_err(|e| io_err(format!("seek cached storage run: {e}")))?;
-        self.pos = offset;
+    /// Only while the shard is locked, as a merge may delete the file otherwise.
+    fn open_file(&mut self) -> Result<(), SyncError> {
+        let file =
+            File::open(&self.path).map_err(|e| io_err(format!("open cached storage run: {e}")))?;
+        self.data_end = file
+            .metadata()
+            .map_err(|e| io_err(format!("stat cached storage run: {e}")))?
+            .len()
+            .saturating_sub(SEG_FOOTER_LEN);
+        self.reader = Some(BufReader::with_capacity(RANGE_READ_BUF_CAPACITY, file));
+        Ok(())
+    }
+
+    fn read_next(&mut self) -> Result<(), SyncError> {
+        let reader = self
+            .reader
+            .as_mut()
+            .ok_or_else(|| io_err("cached storage run was not opened".to_string()))?;
         self.peeked = read_storage_record(
-            &mut self.reader,
+            reader,
             &mut self.pos,
             self.data_end,
             self.compact_v3,
@@ -9164,20 +9175,38 @@ impl CachedStorageRun {
         Ok(())
     }
 
+    /// Whether the run may have entries of `lo..=hi`.
+    fn may_overlap(&self, lo: (H256, H256), hi: (H256, H256)) -> bool {
+        if lo.0 > self.max_account || hi.0 < self.min_account {
+            return false;
+        }
+        lo.0 != hi.0
+            || self
+                .account_bloom
+                .as_ref()
+                .is_none_or(|bloom| bloom.may_contain(lo.0))
+    }
+
+    fn seek_to_offset(&mut self, offset: u64) -> Result<(), SyncError> {
+        self.valid_from_key = None;
+        self.peeked = None;
+        self.prev_account = None;
+        self.reader
+            .as_mut()
+            .ok_or_else(|| io_err("cached storage run was not opened".to_string()))?
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| io_err(format!("seek cached storage run: {e}")))?;
+        self.pos = offset;
+        self.read_next()?;
+        Ok(())
+    }
+
     fn position_for_range(
         &mut self,
         lo: (H256, H256),
         hi: (H256, H256),
     ) -> Result<bool, SyncError> {
-        if lo.0 > self.max_account || hi.0 < self.min_account {
-            return Ok(false);
-        }
-        if lo.0 == hi.0
-            && self
-                .account_bloom
-                .as_ref()
-                .is_some_and(|bloom| !bloom.may_contain(lo.0))
-        {
+        if !self.may_overlap(lo, hi) {
             return Ok(false);
         }
         let can_reuse = self.valid_from_key.is_some_and(|v| lo >= v);
@@ -9194,13 +9223,7 @@ impl CachedStorageRun {
                     }
                     while let Some((a, s, _)) = self.peeked {
                         if (a, s) < lo {
-                            self.peeked = read_storage_record(
-                                &mut self.reader,
-                                &mut self.pos,
-                                self.data_end,
-                                self.compact_v3,
-                                &mut self.prev_account,
-                            )?;
+                            self.read_next()?;
                         } else {
                             break;
                         }
@@ -9214,13 +9237,7 @@ impl CachedStorageRun {
         self.seek_to_offset(sparse_off)?;
         while let Some((a, s, _)) = self.peeked {
             if (a, s) < lo {
-                self.peeked = read_storage_record(
-                    &mut self.reader,
-                    &mut self.pos,
-                    self.data_end,
-                    self.compact_v3,
-                    &mut self.prev_account,
-                )?;
+                self.read_next()?;
             } else {
                 break;
             }
@@ -9233,13 +9250,7 @@ impl CachedStorageRun {
         self.valid_from_key = None;
         let out = self.peeked.take();
         if let Some((a, s, _)) = out {
-            self.peeked = read_storage_record(
-                &mut self.reader,
-                &mut self.pos,
-                self.data_end,
-                self.compact_v3,
-                &mut self.prev_account,
-            )?;
+            self.read_next()?;
             self.valid_from_key = inc_storage_key_opt(a, s);
         }
         Ok(out)
@@ -9276,7 +9287,7 @@ impl StorageHealWriteBatch {
 
 /// Reusable single-shard open file cache for storage healing and replacement batches.
 pub struct StorageShardReaderCache {
-    active: Option<(usize, u64, Vec<CachedStorageRun>, Option<OpenFdLease>)>,
+    active: Option<(usize, u64, Vec<CachedStorageRun>, Vec<OpenFdLease>)>,
     lease_kind: ReaderLeaseKind,
 }
 
@@ -9301,6 +9312,10 @@ impl StorageShardReaderCache {
         self.active = None;
     }
 
+    /// Readers of the runs that may have entries of `lo..=hi`, and what overlays have of them.
+    ///
+    /// The other runs of the shard are there too, but stay closed: there can be hundreds, most of
+    /// which end before a contract or begin after it.
     fn prepare_shard(
         &mut self,
         staging: &SnapFlatStaging,
@@ -9308,86 +9323,91 @@ impl StorageShardReaderCache {
         lo: (H256, H256),
         hi: (H256, H256),
     ) -> Result<PreparedStorageShard<'_>, SyncError> {
+        let to_open = |runs: &[CachedStorageRun]| {
+            runs.iter()
+                .filter(|run| run.reader.is_none() && run.may_overlap(lo, hi))
+                .count()
+        };
         let mut compacted = false;
+        let mut fd_guard: Option<FdReservationGuard> = None;
         loop {
             let needed = {
+                // Runs are opened while this is held, so that a merge cannot delete them before.
                 let guard = staging
                     .storage_shard(shard)?
                     .read()
                     .map_err(|_| SyncError::FlatStatePoisoned)?;
-                let cache_hit = self
+                if self
                     .active
                     .as_ref()
-                    .is_some_and(|(s, ep, _, _)| *s == shard && *ep == guard.runs_epoch);
-                if cache_hit {
+                    .is_none_or(|(s, epoch, _, _)| *s != shard || *epoch != guard.runs_epoch)
+                {
+                    let runs = guard.runs.iter().map(CachedStorageRun::closed).collect();
+                    self.active = Some((shard, guard.runs_epoch, runs, Vec::new()));
+                }
+                let (_, _, runs, leases) =
+                    self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
+                let needed = to_open(runs);
+                let reserved = fd_guard.as_ref().map_or(0, FdReservationGuard::count);
+                if needed <= reserved {
+                    for run in runs.iter_mut() {
+                        if run.reader.is_none() && run.may_overlap(lo, hi) {
+                            run.open_file()?;
+                        }
+                    }
+                    if let Some(lease) = fd_guard
+                        .take()
+                        .and_then(|guard| guard.convert_to_reader_lease(needed, self.lease_kind))
+                    {
+                        leases.push(lease);
+                    }
                     let overlay_slice = merge_storage_overlays(&guard, lo, hi);
                     drop(guard);
                     let (_, _, runs, _) =
                         self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
                     return Ok((runs.as_mut_slice(), overlay_slice));
                 }
-                guard.runs.len()
+                needed
             };
-            // Drop any previously cached reader FDs BEFORE reserving new FDs or compacting.
-            self.active = None;
-            let fd_guard = if needed > 0 {
-                let reserve_outcome = if self.lease_kind == ReaderLeaseKind::Cached {
-                    staging.try_reserve_cached_reader_fds(true, shard, needed)?
-                } else {
-                    staging.try_reserve_fds(true, shard, needed, needed)?
-                };
-                match reserve_outcome {
-                    FdReserveOutcome::Granted(guard) => Some(guard),
-                    FdReserveOutcome::InsufficientHeadroom {
-                        compact_target,
-                        err,
-                        ..
-                    } => {
-                        if !compacted
-                            && needed > 1
-                            && let Some(cap) = compact_target
-                        {
-                            compacted = true;
-                            let target_cap = cap.clamp(1, needed.saturating_sub(1));
-                            let _io_guard = staging
-                                .storage_io_lock(shard)?
-                                .lock()
-                                .map_err(|_| SyncError::FlatStatePoisoned)?;
-                            staging
-                                .compact_storage_shard_to_limit_locked(shard, false, target_cap)?;
-                            staging.flush_excess_unsynced_storage_fds_locked(shard)?;
-                            continue;
-                        }
-                        return Err(err);
-                    }
-                }
+            // Not while the shard is locked, as this may have to sync or merge its runs.
+            fd_guard = None;
+            let reserve_outcome = if self.lease_kind == ReaderLeaseKind::Cached {
+                staging.try_reserve_cached_reader_fds(true, shard, needed)?
             } else {
-                None
+                staging.try_reserve_fds(true, shard, needed, needed)?
             };
-            // Open replacement run descriptors WHILE holding `storage_shards[shard].read()`
-            // so concurrent compaction on this shard cannot unlink any segment path before
-            // `File::open` succeeds.
-            let guard = staging
-                .storage_shard(shard)?
-                .read()
-                .map_err(|_| SyncError::FlatStatePoisoned)?;
-            if guard.runs.len() > needed {
-                drop(guard);
-                drop(fd_guard);
-                continue;
+            match reserve_outcome {
+                FdReserveOutcome::Granted(guard) => fd_guard = Some(guard),
+                FdReserveOutcome::InsufficientHeadroom {
+                    compact_target,
+                    err,
+                    ..
+                } => {
+                    // Try again without the descriptors that this cache holds itself.
+                    let holds_descriptors = self
+                        .active
+                        .take()
+                        .is_some_and(|(_, _, _, leases)| !leases.is_empty());
+                    if holds_descriptors {
+                        continue;
+                    }
+                    if !compacted
+                        && needed > 1
+                        && let Some(cap) = compact_target
+                    {
+                        compacted = true;
+                        let target_cap = cap.clamp(1, needed.saturating_sub(1));
+                        let _io_guard = staging
+                            .storage_io_lock(shard)?
+                            .lock()
+                            .map_err(|_| SyncError::FlatStatePoisoned)?;
+                        staging.compact_storage_shard_to_limit_locked(shard, false, target_cap)?;
+                        staging.flush_excess_unsynced_storage_fds_locked(shard)?;
+                        continue;
+                    }
+                    return Err(err);
+                }
             }
-            let overlay_slice = merge_storage_overlays(&guard, lo, hi);
-            let mut opened = Vec::with_capacity(guard.runs.len());
-            for meta in &guard.runs {
-                opened.push(CachedStorageRun::open(meta)?);
-            }
-            let opened_len = opened.len();
-            let fd_lease =
-                fd_guard.and_then(|g| g.convert_to_reader_lease(opened_len, self.lease_kind));
-            self.active = Some((shard, guard.runs_epoch, opened, fd_lease));
-            drop(guard);
-            let (_, _, runs, _) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
-            return Ok((runs.as_mut_slice(), overlay_slice));
         }
     }
 }
@@ -15749,6 +15769,30 @@ mod tests {
         st.clear_accounts_storage_for_replacement_batch(1, &[large])
             .unwrap();
         assert!(ids().is_superset(&large_run), "the shard was rewritten");
+
+        // A reader of one contract opens only the runs that may have it.
+        let mut cache = StorageShardReaderCache::new();
+        assert!(
+            !st.account_has_any_storage_cached(&mut cache, large)
+                .unwrap()
+        );
+        let open = |cache: &StorageShardReaderCache| {
+            let (_, _, runs, leases) = cache.active.as_ref().unwrap();
+            let open = runs.iter().filter(|run| run.reader.is_some()).count();
+            assert_eq!(open, leases.iter().map(|lease| lease.count).sum::<usize>());
+            (open, runs.len())
+        };
+        let (opened, runs) = open(&cache);
+        assert!(opened <= 4 && runs > 200, "{opened} of {runs} opened");
+        assert!(
+            st.account_has_any_storage_cached(&mut cache, other)
+                .unwrap()
+        );
+        assert_eq!(
+            open(&cache),
+            (runs, runs),
+            "every run has slots of one of them"
+        );
 
         let all = |account| {
             st.scan_slots_range(account, H256::zero(), H256::repeat_byte(0xff))

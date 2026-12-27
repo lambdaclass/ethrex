@@ -567,7 +567,7 @@ impl ParallelFlatStorageWriters {
             Default::default();
         let mut handles = Vec::with_capacity(SHARD_COUNT);
         // Bound concurrent replacement scans across all 16 shard writers to at most 4
-        // (<= 4 * 64 = 256 open segment FDs from replacement scans alone; total process FD
+        // (<= 4 * 272 = 1,088 open segment FDs from replacement scans alone; total process FD
         // headroom is coordinated with other staging consumers via `SnapFlatStaging::reserve_fds`).
         let replace_scan_sem = Arc::new(tokio::sync::Semaphore::new(4));
         // Shared byte-budget semaphores (1 KiB permits):
