@@ -7720,7 +7720,16 @@ async fn cleared_slots_left_in_staging_do_not_reach_the_database() {
         code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
     };
 
-    for (writes, restart) in [(0, false), (300, false), (150, true)] {
+    // At most `merge_to` runs are left, so that merges include the old slots and their tombstones,
+    // with and without older runs below them.
+    for (writes, restart, merge_to) in [
+        (0, false, 256),
+        (300, false, 256),
+        (150, true, 256),
+        (20, false, 3),
+        (20, false, 2),
+        (20, false, 1),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("staging");
         let mut staging = SnapFlatStaging::open_fresh(path.clone()).unwrap();
@@ -7775,6 +7784,10 @@ async fn cleared_slots_left_in_staging_do_not_reach_the_database() {
                 .unwrap();
             assert!(staging.storage_shard_run_count(1).unwrap() <= 48);
         }
+        staging
+            .compact_storage_shard_to_run_limit(1, merge_to)
+            .unwrap();
+        assert!(staging.storage_shard_run_count(1).unwrap() <= merge_to);
         let staging = Arc::new(staging);
         let (root, _) = staging
             .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
@@ -7786,7 +7799,11 @@ async fn cleared_slots_left_in_staging_do_not_reach_the_database() {
         let (staged, _) = coordinator
             .finish_with_stats(1, keccak(b"pivot"), root, None)
             .unwrap();
-        assert_eq!(staged.computed_root(), root, "{writes} writes, {restart}");
+        assert_eq!(
+            staged.computed_root(),
+            root,
+            "{writes} writes, {restart}, {merge_to}"
+        );
     }
 }
 

@@ -3574,8 +3574,8 @@ const MID_BULK_HEAL_MAX_SECONDS: u64 = 60;
 ///
 const POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS: u64 = 90;
 
-/// [`POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS`] if storage is downloaded meanwhile, so that waiting
-/// costs little.
+/// Limit of [`POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS`] plus the time for which storage can be
+/// downloaded meanwhile, so that waiting costs little.
 ///
 /// The drain comes to the giant contracts last. On Mainnet it took 90 seconds to all but 13 of 6,233,
 /// and 45 more for those. If it stops before, their byte-shards can only be built at the very end,
@@ -4844,11 +4844,12 @@ async fn snap1_ethrexdb_direct_sync(
                 }
             };
             let (flush_max_secs, flush_reason) = if pending_post_rotation_delta_unblock {
-                let max_secs = if storage_overlap.is_some() {
-                    POST_ROTATION_DELTA_UNBLOCK_OVERLAPPED_MAX_SECONDS
-                } else {
-                    POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS
-                };
+                let overlap_secs = storage_overlap
+                    .as_ref()
+                    .map_or(0, StateHealStorageOverlap::expected_secs);
+                let max_secs = POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS
+                    .saturating_add(overlap_secs)
+                    .min(POST_ROTATION_DELTA_UNBLOCK_OVERLAPPED_MAX_SECONDS);
                 (max_secs, "post_rotation_delta_unblock")
             } else {
                 (MID_BULK_HEAL_MAX_SECONDS, "recovery_set_saturated")

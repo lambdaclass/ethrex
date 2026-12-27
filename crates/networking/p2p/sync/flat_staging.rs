@@ -9350,10 +9350,13 @@ impl StorageShardReaderCache {
                 let needed = to_open(runs);
                 let reserved = fd_guard.as_ref().map_or(0, FdReservationGuard::count);
                 if needed <= reserved {
-                    for run in runs.iter_mut() {
-                        if run.reader.is_none() && run.may_overlap(lo, hi) {
-                            run.open_file()?;
-                        }
+                    let opened = runs
+                        .iter_mut()
+                        .filter(|run| run.reader.is_none() && run.may_overlap(lo, hi))
+                        .try_for_each(CachedStorageRun::open_file);
+                    if let Err(err) = opened {
+                        self.active = None;
+                        return Err(err);
                     }
                     if let Some(lease) = fd_guard
                         .take()
@@ -9371,6 +9374,16 @@ impl StorageShardReaderCache {
             };
             // Not while the shard is locked, as this may have to sync or merge its runs.
             fd_guard = None;
+            // A reservation may wait until streaming readers are closed, so also for our own.
+            if self.lease_kind == ReaderLeaseKind::Streaming
+                && self
+                    .active
+                    .as_ref()
+                    .is_some_and(|(_, _, _, leases)| !leases.is_empty())
+            {
+                self.active = None;
+                continue;
+            }
             let reserve_outcome = if self.lease_kind == ReaderLeaseKind::Cached {
                 staging.try_reserve_cached_reader_fds(true, shard, needed)?
             } else {
@@ -15802,6 +15815,35 @@ mod tests {
         let mut expected: Vec<_> = (0..400).map(|i| (slot(i), U256::from(i + 1))).collect();
         expected.sort_unstable();
         assert_eq!(all(other), expected);
+    }
+
+    /// The streaming readers a cache holds must not be what its next reservation waits for. Reading
+    /// contracts in different runs with one cache gives them up first.
+    #[test]
+    fn a_streaming_cache_gives_up_its_readers_before_it_reserves_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = SnapFlatStaging::open_fresh(dir.path().join("staging")).unwrap();
+        let accounts = [H256::repeat_byte(0x11), H256::repeat_byte(0x12)];
+        for account in accounts {
+            st.write_storage_batch(1, vec![(account, H256::zero(), U256::one())])
+                .unwrap();
+        }
+        for (lease_kind, open) in [
+            (ReaderLeaseKind::Streaming, 1),
+            (ReaderLeaseKind::Cached, 2),
+        ] {
+            let mut cache = StorageShardReaderCache::new();
+            cache.lease_kind = lease_kind;
+            for account in accounts {
+                assert!(
+                    st.account_has_any_storage_cached(&mut cache, account)
+                        .unwrap()
+                );
+            }
+            let (_, _, runs, leases) = cache.active.as_ref().unwrap();
+            assert_eq!(runs.iter().filter(|run| run.reader.is_some()).count(), open);
+            assert_eq!(leases.iter().map(|lease| lease.count).sum::<usize>(), open);
+        }
     }
 
     #[test]
