@@ -24,8 +24,8 @@ def summarize(paths):
         if reference is not None and key != reference:
             raise ValueError(f"hardware, workload, profiling mode or roots differ in {path}")
         reference = key
-        if hw["storage_engine"] != "ethrexdb-v6" or not hw["parallel_bal_enabled"]:
-            raise ValueError("expected EthrexDB and parallel BAL")
+        if hw["storage_engine"] != "ethrexdb-v6" or hw["parallel_bal_enabled"] == report["workload"].startswith("osaka-"):
+            raise ValueError("expected EthrexDB and matching fork/BAL mode")
         required = ["e2e_state_roots_verified", "e2e_receipts_recomputed_verified",
                     "e2e_persistence_drained", "e2e_durable_checkpoint_verified",
                     "exec_only_receipts_and_gas_verified"]

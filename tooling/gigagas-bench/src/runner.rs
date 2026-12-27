@@ -415,7 +415,7 @@ async fn run_e2e_pass(
     parallel: bool,
     pass_label: &str,
 ) -> Result<E2ePassResult> {
-    let effective_parallel = parallel && cfg!(feature = "rayon");
+    let effective_parallel = parallel && cfg!(feature = "rayon") && !config.workload.osaka();
     let (opened, genesis_hash) = init_store(config, genesis, pass_label).await?;
     let opts = if effective_parallel {
         parallel_blockchain_options()
@@ -466,7 +466,7 @@ async fn run_e2e_pass(
         }
 
         let blk = &item.block;
-        let bal = Arc::clone(&item.bal);
+        let bal = item.bal.clone();
         // Clone owned input block BEFORE starting the timer so measurement excludes harness cloning.
         let blk_owned = blk.clone();
 
@@ -477,7 +477,7 @@ async fn run_e2e_pass(
         };
         let t0 = Instant::now();
         let ret = blockchain
-            .add_block_pipeline_bal(blk_owned, Some(Arc::clone(&bal)))
+            .add_block_pipeline_bal(blk_owned, bal.clone())
             .with_context(|| {
                 format!(
                     "pass `{pass_label}` add_block_pipeline_bal failed at block {}",
@@ -486,10 +486,10 @@ async fn run_e2e_pass(
             })?;
         let elapsed_pipeline_ms = t0.elapsed().as_secs_f64() * 1_000.0;
 
-        if effective_parallel {
+        if effective_parallel || config.workload.osaka() {
             ensure!(
                 ret.is_none(),
-                "block {} silently fell back to sequential execution during parallel BAL pass",
+                "unexpected rebuilt BAL during import of block {}",
                 blk.header.number
             );
         } else {
@@ -500,7 +500,7 @@ async fn run_e2e_pass(
                 )
             })?;
             ensure!(
-                rebuilt_bal == *bal,
+                Some(&rebuilt_bal) == bal.as_deref(),
                 "sequential rebuilt BAL diverged from expected BAL at block {}",
                 blk.header.number
             );
@@ -682,7 +682,7 @@ async fn run_exec_only_pass(
     parallel: bool,
     pass_label: &str,
 ) -> Result<Vec<f64>> {
-    let effective_parallel = parallel && cfg!(feature = "rayon");
+    let effective_parallel = parallel && cfg!(feature = "rayon") && !config.workload.osaka();
     let (opened, genesis_hash) = init_store(config, genesis, pass_label).await?;
     let advance_opts = if effective_parallel {
         parallel_blockchain_options()
@@ -703,7 +703,7 @@ async fn run_exec_only_pass(
 
     for (idx, item) in blocks.iter().enumerate() {
         let blk = &item.block;
-        let bal = Arc::clone(&item.bal);
+        let bal = item.bal.clone();
 
         // Exercise the exact selected exec-only path during BOTH warmup and measured blocks,
         // discarding warmup timings so caches and worker pools warm identically.
@@ -722,7 +722,7 @@ async fn run_exec_only_pass(
 
         let t0 = Instant::now();
         let (res, ret_bal) = if effective_parallel {
-            evm.execute_block_pipeline(blk, None, &queue_len, Some(Arc::clone(&bal)), true, None)
+            evm.execute_block_pipeline(blk, None, &queue_len, bal.clone(), true, None)
         } else {
             evm.execute_block(blk)
         }
@@ -734,10 +734,10 @@ async fn run_exec_only_pass(
         })?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
 
-        if effective_parallel {
+        if effective_parallel || config.workload.osaka() {
             ensure!(
                 ret_bal.is_none(),
-                "exec-only block {} fell back to sequential execution",
+                "unexpected rebuilt BAL during execution of block {}",
                 blk.header.number
             );
         } else {
@@ -748,7 +748,7 @@ async fn run_exec_only_pass(
                 )
             })?;
             ensure!(
-                rebuilt_bal == *bal,
+                Some(&rebuilt_bal) == bal.as_deref(),
                 "sequential exec-only BAL diverged at block {}",
                 blk.header.number
             );
@@ -775,7 +775,7 @@ async fn run_exec_only_pass(
         // Advance the backing store to block N outside the exec-only timer so block N+1 reads
         // committed parent state from the same storage engine.
         blockchain
-            .add_block_pipeline_bal(blk.clone(), Some(bal))
+            .add_block_pipeline_bal(blk.clone(), bal)
             .with_context(|| {
                 format!(
                     "advance backing store at block {} in pass `{pass_label}`",
@@ -849,7 +849,7 @@ fn ratio_opt(numer: f64, denom: f64) -> Option<f64> {
 }
 
 /// Run the full benchmark for one workload:
-/// 1. Generate deterministic, cryptographically valid Amsterdam blocks + EIP-7928 BALs.
+/// 1. Generate deterministic, cryptographically valid blocks with fork-appropriate headers.
 /// 2. Measure isolated end-to-end block import pipeline + FCU + persistence drain + durable checkpoint.
 /// 3. Measure isolated exec-only execution against committed parent state.
 /// 4. Optionally run a forced-sequential baseline (`--compare-sequential`) verifying 100%
@@ -988,7 +988,7 @@ pub async fn run_workload(config: BenchConfig) -> Result<WorkloadReport> {
         + e2e.persistence_drain_ms
         + e2e.durable_checkpoint_ms;
 
-    let report_speedups = cfg!(feature = "rayon");
+    let report_speedups = cfg!(feature = "rayon") && !config.workload.osaka();
     let sequential = match (seq_e2e_opt, seq_exec_opt) {
         (Some(se), Some(sx)) => {
             let (total_seq_exec_ms, mean_seq_exec_ms, _, _, _) = summarize_ms(&sx);
@@ -1047,7 +1047,10 @@ pub async fn run_workload(config: BenchConfig) -> Result<WorkloadReport> {
 
     Ok(WorkloadReport {
         workload: config.workload,
-        hardware: detect_hardware(config.threads),
+        hardware: HardwareInfo {
+            parallel_bal_enabled: report_speedups,
+            ..detect_hardware(config.threads)
+        },
         verification,
         config,
         total_measured_blocks: measured.len(),

@@ -72,9 +72,25 @@ pub enum WorkloadKind {
     MixedDefi,
     /// SHA-256 precompile with distinct inputs. Opt in separately from the original suite.
     Sha256,
+    OsakaMixed,
+    OsakaCold,
+    OsakaDirty,
+    OsakaCalls,
+    OsakaNested,
 }
 
 impl WorkloadKind {
+    pub fn osaka(self) -> bool {
+        matches!(
+            self,
+            Self::OsakaMixed
+                | Self::OsakaCold
+                | Self::OsakaDirty
+                | Self::OsakaCalls
+                | Self::OsakaNested
+        )
+    }
+
     pub const ALL: [WorkloadKind; 3] = [
         WorkloadKind::EthTransfers,
         WorkloadKind::Erc20Transfers,
@@ -86,6 +102,11 @@ impl WorkloadKind {
             WorkloadKind::EthTransfers => "eth-transfers",
             WorkloadKind::Erc20Transfers => "erc20-transfers",
             WorkloadKind::MixedDefi => "mixed-defi",
+            Self::OsakaMixed => "osaka-mixed",
+            Self::OsakaCold => "osaka-cold",
+            Self::OsakaDirty => "osaka-dirty",
+            Self::OsakaCalls => "osaka-calls",
+            Self::OsakaNested => "osaka-nested",
             WorkloadKind::Sha256 => "sha256",
         }
     }
@@ -94,17 +115,19 @@ impl WorkloadKind {
     pub fn default_conflict_ratio(self) -> f64 {
         match self {
             WorkloadKind::EthTransfers | WorkloadKind::Erc20Transfers => 0.0,
-            WorkloadKind::MixedDefi => 0.25,
+            WorkloadKind::MixedDefi | Self::OsakaMixed => 0.25,
+            Self::OsakaCold | Self::OsakaDirty | Self::OsakaCalls | Self::OsakaNested => 0.0,
             WorkloadKind::Sha256 => 0.0,
         }
     }
 
-    /// Conservative upper bound on gas per transaction used to size the Amsterdam block gas limit.
+    /// Conservative upper bound on gas per transaction used to size the block gas limit.
     pub fn max_gas_per_tx(self) -> u64 {
         match self {
             WorkloadKind::EthTransfers => ETH_TRANSFER_GAS_LIMIT,
             WorkloadKind::Erc20Transfers => ERC20_TRANSFER_GAS_LIMIT,
-            WorkloadKind::MixedDefi => DEFI_SWAP_GAS_LIMIT,
+            WorkloadKind::MixedDefi | Self::OsakaMixed => DEFI_SWAP_GAS_LIMIT,
+            Self::OsakaCold | Self::OsakaDirty | Self::OsakaCalls | Self::OsakaNested => 400_000,
             WorkloadKind::Sha256 => 100_000,
         }
     }
@@ -115,7 +138,8 @@ impl WorkloadKind {
         match self {
             WorkloadKind::EthTransfers => 50_000,
             WorkloadKind::Erc20Transfers => 35_000,
-            WorkloadKind::MixedDefi => 35_000,
+            WorkloadKind::MixedDefi | Self::OsakaMixed => 35_000,
+            Self::OsakaCold | Self::OsakaDirty | Self::OsakaCalls | Self::OsakaNested => 2048,
             WorkloadKind::Sha256 => 12_000,
         }
     }
@@ -278,6 +302,51 @@ impl EvmAsm {
         }
         Ok(Bytes::from(self.code))
     }
+}
+
+/// The child increments the sender's mapping entry. Odd calls revert after
+/// writing. Check both the status and return size so an exceptional halt cannot
+/// masquerade as an expected revert.
+pub(crate) fn nested_storage_code() -> Result<(Bytes, Bytes)> {
+    let mut child = EvmAsm::new();
+    child.op(0x5f).op(0x35).op(0x5f).op(0x52); // mstore(0, calldataload(0))
+    child.push1(64).op(0x5f).op(0x20); // keccak256(sender, 0)
+    child.op(0x80).op(0x54).push1(1).op(0x01).op(0x90).op(0x55); // increment
+    child
+        .op(0x36)
+        .push1(33)
+        .op(0x14)
+        .push_label("rollback")
+        .op(0x57);
+    child.push1(32).op(0x5f).op(0xf3);
+    child.label("rollback").push1(32).op(0x5f).op(0xfd);
+
+    let mut parent = EvmAsm::new();
+    parent.op(0x33).op(0x5f).op(0x52); // mstore(0, caller)
+    for i in 0..8 {
+        parent
+            .push1(32)
+            .push1(64)
+            .push1(32 + i % 2)
+            .op(0x5f)
+            .op(0x5f)
+            .push20(DEFI_POOL_ADDR.as_fixed_bytes())
+            .op(0x5a)
+            .op(0xf1);
+        if i % 2 == 0 {
+            parent.op(0x15);
+        }
+        parent.push_label("fail").op(0x57);
+        parent
+            .op(0x3d)
+            .push1(32)
+            .op(0x14)
+            .op(0x15)
+            .push_label("fail")
+            .op(0x57);
+    }
+    parent.op(0x00).label("fail").op(0xfe);
+    Ok((parent.finish()?, child.finish()?))
 }
 
 /// Standard Solidity `mapping(address => uint256)` storage slot at slot 0:
@@ -698,7 +767,24 @@ pub fn build_block_transactions(
                     gas_limit: ERC20_TRANSFER_GAS_LIMIT,
                 }
             }
-            WorkloadKind::MixedDefi => {
+            WorkloadKind::OsakaCold
+            | WorkloadKind::OsakaDirty
+            | WorkloadKind::OsakaCalls
+            | WorkloadKind::OsakaNested => {
+                ensure!(
+                    conflict_ratio == 0.0,
+                    "fixed opcode probe requires zero conflict ratio"
+                );
+                TxSpec {
+                    sender_idx,
+                    nonce,
+                    to: ERC20_ADDR,
+                    value: U256::zero(),
+                    data: Vec::new(),
+                    gas_limit: workload.max_gas_per_tx(),
+                }
+            }
+            WorkloadKind::MixedDefi | WorkloadKind::OsakaMixed => {
                 if contended {
                     let pool_id = (tx_idx as u64) % NUM_HOT_POOLS;
                     let amount_in = 1_000_000u64 + ((tx_idx as u64 % 64) * 1_000);

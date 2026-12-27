@@ -48,6 +48,54 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn osaka_corpus_has_no_bal() {
+        for workload in [
+            WorkloadKind::OsakaMixed,
+            WorkloadKind::OsakaCold,
+            WorkloadKind::OsakaDirty,
+            WorkloadKind::OsakaCalls,
+        ] {
+            let corpus = generate_corpus(workload, 2, 4, 16, workload.default_conflict_ratio(), 42)
+                .await
+                .expect("generate Osaka blocks");
+            for item in corpus.blocks {
+                let header = item.block.header;
+                assert!(corpus.genesis.config.is_osaka_activated(header.timestamp));
+                assert!(
+                    !corpus
+                        .genesis
+                        .config
+                        .is_amsterdam_activated(header.timestamp)
+                );
+                assert!(header.block_access_list_hash.is_none());
+                assert!(item.bal.is_none());
+                assert!(header.gas_used > 4 * 21000);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn osaka_nested_reverts_half_the_writes() -> anyhow::Result<()> {
+        let corpus = generate_corpus(WorkloadKind::OsakaNested, 2, 4, 16, 0.0, 42).await?;
+        let mut store = Store::new("nested-check", EngineType::InMemory)?;
+        store.add_initial_state(corpus.genesis).await?;
+        let chain = Blockchain::default_with_store(store.clone());
+        for item in corpus.blocks {
+            assert!(item.bal.is_none());
+            let header = item.block.header.clone();
+            chain.add_block(item.block)?;
+            for account in corpus.accounts.iter().take(4) {
+                let slot = erc20_balance_slot(account.address);
+                assert_eq!(
+                    store.get_storage_at_root(header.state_root, DEFI_POOL_ADDR, slot)?,
+                    Some(U256::from(4 * header.number))
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn abi_selectors_and_event_topics_match_keccak_signatures() {
         let erc20_sel = keccak(b"transfer(address,uint256)");

@@ -21,6 +21,12 @@ enum CliWorkload {
     MixedDefi,
     #[value(name = "sha256")]
     Sha256,
+    OsakaMixed,
+    OsakaCold,
+    OsakaDirty,
+    OsakaCalls,
+    OsakaNested,
+
     #[value(name = "all")]
     All,
 }
@@ -32,12 +38,17 @@ impl CliWorkload {
             CliWorkload::Erc20Transfers => vec![WorkloadKind::Erc20Transfers],
             CliWorkload::MixedDefi => vec![WorkloadKind::MixedDefi],
             CliWorkload::Sha256 => vec![WorkloadKind::Sha256],
+            CliWorkload::OsakaMixed => vec![WorkloadKind::OsakaMixed],
+            CliWorkload::OsakaCold => vec![WorkloadKind::OsakaCold],
+            CliWorkload::OsakaDirty => vec![WorkloadKind::OsakaDirty],
+            CliWorkload::OsakaCalls => vec![WorkloadKind::OsakaCalls],
+            CliWorkload::OsakaNested => vec![WorkloadKind::OsakaNested],
             CliWorkload::All => WorkloadKind::ALL.to_vec(),
         }
     }
 }
 
-/// Reproducible multi-core EIP-7928 BAL Gigagas/s benchmark for ethrex + EthrexDB v6.
+/// Reproducible Osaka and Amsterdam Gigagas/s benchmark for ethrex + EthrexDB v6.
 #[derive(Debug, Parser)]
 #[command(name = "ethrex-gigagas-bench", version, about)]
 struct Cli {
@@ -53,7 +64,7 @@ struct Cli {
     #[arg(long, default_value_t = 1)]
     warmup_blocks: usize,
 
-    /// Number of signed EIP-1559 transactions per Amsterdam block.
+    /// Number of signed EIP-1559 transactions per block.
     #[arg(long, default_value_t = 4_000)]
     txs_per_block: usize,
 
@@ -102,7 +113,7 @@ struct JsonOutput {
 fn fmt_speedup(speedup: Option<f64>) -> String {
     match speedup {
         Some(s) => format!("{s:.2}x speedup"),
-        None => "n/a (no-rayon)".to_string(),
+        None => "n/a (sequential)".to_string(),
     }
 }
 
@@ -111,7 +122,7 @@ fn print_report(report: &WorkloadReport) {
     let mode_prefix = if hw.parallel_bal_enabled {
         "BAL Parallel"
     } else {
-        "Seq (no-rayon)"
+        "Sequential"
     };
     println!();
     println!(
