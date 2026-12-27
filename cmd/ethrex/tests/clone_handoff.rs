@@ -99,12 +99,38 @@ async fn restored_checkpoint_fork_witness_and_streams() {
         "--state-root",
         &root_hash,
     ];
+    let local = ["clone", "local", source.to_str().unwrap(), "direct"];
+    cli(cwd, &[local.as_slice(), &anchor].concat(), true);
+    cli(cwd, &[local.as_slice(), &anchor].concat(), false);
+    cli(
+        cwd,
+        &[&["clone", "verify-dir", "direct"][..], &anchor].concat(),
+        true,
+    );
     let restore = ["clone", "restore-dir", "objects", &id, "restored"];
     let mut wrong = anchor;
     wrong[1] = "999";
     cli(cwd, &[restore.as_slice(), &wrong].concat(), false);
     let destination = cwd.join("restored");
     assert!(!destination.exists());
+    let bundle: serde_json::Value =
+        serde_json::from_slice(&fs::read(cwd.join("objects").join(&id)).unwrap()).unwrap();
+    let code = bundle["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "ethrexdb.code")
+        .unwrap();
+    let chunk = cwd
+        .join("objects")
+        .join(code["chunks"][0].as_str().unwrap());
+    let mut original = fs::read(&chunk).unwrap();
+    original[0] ^= 1;
+    fs::write(&chunk, &original).unwrap();
+    cli(cwd, &[restore.as_slice(), &anchor].concat(), false);
+    assert!(!destination.exists());
+    original[0] ^= 1;
+    fs::write(&chunk, &original).unwrap();
     cli(cwd, &[restore.as_slice(), &anchor].concat(), true);
     cli(cwd, &[restore.as_slice(), &anchor].concat(), false);
     cli(
@@ -127,6 +153,15 @@ async fn restored_checkpoint_fork_witness_and_streams() {
         .unwrap();
         assert_eq!(fork.chain_id(), genesis.config.chain_id);
         assert_eq!(fork.head_header().hash(), head.hash());
+        let (contract, account) = genesis
+            .alloc
+            .iter()
+            .find(|(_, a)| !a.code.is_empty())
+            .unwrap();
+        assert_eq!(
+            fork.get_code(*contract, Some("latest")).unwrap(),
+            account.code
+        );
         let address = Address::repeat_byte(0x77);
         fork.branch_create("experiment".into(), Some("main"))
             .unwrap();
@@ -139,6 +174,12 @@ async fn restored_checkpoint_fork_witness_and_streams() {
 
     let mut store = Store::new(&destination, EngineType::EthrexDbHybrid).unwrap();
     store.add_initial_state(genesis.clone()).await.unwrap();
+    cli(
+        cwd,
+        &["clone", "pack-dir", "restored", "other-objects"],
+        false,
+    );
+    assert!(!cwd.join("other-objects").exists());
     let bc = Blockchain::default_with_store(store.clone());
     let hub = Arc::new(StreamHub::new(StreamHubConfig::default()));
     assert!(bc.enable_stream_hub(hub.clone()).is_ok());

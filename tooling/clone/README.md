@@ -1,11 +1,90 @@
-# Local EthrexDB v6 snapshots
+# Ethrex Clone
 
-`ethrex-clone` is a standalone offline prototype for the execution state file.
-It does not package contract bytecode in `ethrexdb.code`, chain history, or
-consensus data. Keep the result in a staging directory. It cannot bootstrap
-a node on its own.
+Clone an offline EthrexDB v6 database into a **new** local directory, or pack
+it into reusable content-addressed objects. Stop the writer before capture.
+Use a local filesystem and paths you control. This prototype does not download
+public snapshots or obtain a consensus checkpoint.
 
-## Round trip
+## Local directory clone (Linux)
+
+Build `cargo build --locked -p ethrex --features ethrexdb` from the workspace
+root. The directory commands support the hybrid EthrexDB backend used by
+`ethrex fork --datadir` in this checkout. Point `SOURCE_DIR` at the effective
+network directory containing `ethrexdb.dat`, `metadata.json`, `CURRENT` and
+`.ethrex_datadir.lock`. External code slabs, pure-Rust `chain_history/`,
+interrupted transitions and unresolved pivot installations are rejected.
+Use an existing parent directory outside the source for all outputs.
+
+Supply the chain ID and genesis hash, plus the number, hash and state root
+of the durable execution block, from an independent trusted source. Use decimal
+numbers and lowercase 0x-prefixed 32-byte hashes. For example, in Bash
+
+```bash
+ETHREX=./target/debug/ethrex
+anchor=(--chain-id "$CHAIN_ID" --genesis-hash "$GENESIS_HASH"
+        --block-number "$BLOCK_NUMBER" --block-hash "$BLOCK_HASH"
+        --state-root "$STATE_ROOT")
+
+"$ETHREX" clone local "$SOURCE_DIR" ./sandbox "${anchor[@]}"
+"$ETHREX" clone verify-dir ./sandbox "${anchor[@]}"
+"$ETHREX" fork --datadir ./sandbox --port 8545
+```
+
+The direct path takes one state snapshot and copies database sidecars while
+holding a shared read-only mount. It requires room for one copy. The output
+has independent files, with no hard links to the original. The final rename
+uses Linux `RENAME_NOREPLACE`. The tool does not copy node keys, JWT secrets,
+configuration, cache indexes or the contents of lock files. Like any raw
+database export, the files may contain unused data. Keep them private.
+
+## Reusable directory bundles
+
+```bash
+ID=$("$ETHREX" clone pack-dir "$SOURCE_DIR" ./objects)
+"$ETHREX" clone restore-dir ./objects "$ID" ./restored "${anchor[@]}"
+"$ETHREX" clone verify-dir ./restored "${anchor[@]}"
+```
+
+Keep the manifest ID from your trusted local pack. The version 2 directory
+manifest references a version 1 state manifest and an ordered list of
+database files with their sizes and SHA-256 chunk IDs. Pack may temporarily
+require a full state copy in addition to the unique objects. Restore verifies
+each chunk while assembling the new database. Both directory paths reopen
+the candidate using the strict read-only Store, check its canonical header
+and genesis, audit the state allocator, recompute the execution state root
+and scrub the managed code slab when present. They publish only after these
+checks succeed. A failed pack may leave reusable unreferenced objects.
+
+The execution root authenticates the logical state. It cannot authenticate
+local configuration, all historical blocks, or every physical database byte.
+The manifest ID protects the exact bytes from the original capture.
+`verify-dir` validates the database at the requested checkpoint without
+comparing all historical files against a manifest. Use trusted local inputs.
+
+## Instant Sync, Fork and Streams
+
+Mount the result with Fork while the writer is stopped. For a local analytics
+example, follow the [branch comparison instructions](../../examples/streams/duckdb/README.md#compare-two-local-fork-branches)
+using a disposable fork. Fork changes stay isolated from canonical events.
+
+A restored directory is a starting point for catch-up. It does not replace
+the running node's store. The normal witness coordinator still checks local
+canonical continuity before switching from witness validation to stateful
+execution. The [integration test](../../cmd/ethrex/tests/clone_handoff.rs)
+exercises this boundary with a locally generated witness and the real Streams
+dispatcher. Live network witness acquisition and automatic store replacement
+are outside this tool.
+
+```sh
+cargo test --locked -p ethrex --features ethrexdb --test clone_handoff
+cargo test --locked -p ethrex-clone --features datadir
+```
+
+## State-file-only mode
+
+The lightweight standalone `ethrex-clone` binary also works without the
+directory feature. Its `pack`, `restore` and `verify` commands handle only
+`ethrexdb.dat`. This file alone cannot bootstrap a node.
 
 From the workspace root, point `SOURCE` at a stopped node's `ethrexdb.dat`.
 Use an object directory outside the node datadir, on a local filesystem you

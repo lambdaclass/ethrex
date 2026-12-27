@@ -25,6 +25,14 @@ pub struct CloneCommand {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Clone a stopped hybrid datadir directly, without an intermediate object store.
+    #[cfg(all(feature = "datadir", target_os = "linux"))]
+    Local {
+        source: PathBuf,
+        destination: PathBuf,
+        #[command(flatten)]
+        anchor: bundle::Anchor,
+    },
     /// Snapshot a stopped hybrid datadir, including history and managed bytecode.
     #[cfg(all(feature = "datadir", target_os = "linux"))]
     PackDir { source: PathBuf, objects: PathBuf },
@@ -249,6 +257,12 @@ mod bundle;
 impl CloneCommand {
     pub fn run(self) -> Result<()> {
         match self.command {
+            #[cfg(all(feature = "datadir", target_os = "linux"))]
+            Command::Local {
+                source,
+                destination,
+                anchor,
+            } => bundle::local(&source, &destination, &anchor)?,
             #[cfg(all(feature = "datadir", target_os = "linux"))]
             Command::PackDir { source, objects } => {
                 println!("{}", bundle::pack_dir(&source, &objects)?)

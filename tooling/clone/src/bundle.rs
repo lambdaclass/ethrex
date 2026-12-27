@@ -116,10 +116,18 @@ fn mount(dir: &Path) -> Result<(Store, Anchor)> {
         Store::open_read_only_strict_with_config(dir, StoreConfig::default(), None)?;
     ensure!(backend == "ethrexdb", "expected hybrid EthrexDB");
     check_layout(dir)?;
+    store.verify_v2_genesis_compatibility()?;
     let header = store.try_get_latest_block_header()?;
     let genesis = store
         .get_canonical_block_hash_sync(0)?
         .context("missing canonical genesis")?;
+    let genesis_header = store
+        .get_block_header(0)?
+        .context("missing genesis header")?;
+    ensure!(
+        genesis_header.number == 0 && genesis_header.hash() == genesis,
+        "invalid canonical genesis header"
+    );
     let anchor = Anchor {
         chain_id: store.get_chain_config().chain_id,
         genesis_hash: format!("{genesis:#x}"),
@@ -142,13 +150,59 @@ pub(super) fn verify_dir(dir: &Path, expected: &Anchor) -> Result<()> {
     verify(&dir.join(ETHREXDB_STATE_FILENAME), &expected.checkpoint)
 }
 
+fn outside_source(source: &Path, target: &Path) -> Result<()> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let resolved = if target.try_exists()? {
+        target.canonicalize()?
+    } else {
+        parent.canonicalize()?
+    };
+    ensure!(
+        !resolved.starts_with(source.canonicalize()?),
+        "keep output outside the source datadir"
+    );
+    Ok(())
+}
+
+fn sidecars(dir: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if allowed(&name) {
+            ensure!(entry.file_type()?.is_file(), "invalid sidecar {name}");
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+pub(super) fn local(source: &Path, destination: &Path, expected: &Anchor) -> Result<()> {
+    outside_source(source, destination)?;
+    let (_guard, anchor) = mount(source)?;
+    ensure!(anchor == *expected, "source checkpoint mismatch");
+    stage(destination, expected, |dir| {
+        let snapshot = dir.join(ETHREXDB_STATE_FILENAME);
+        open(&source.join(ETHREXDB_STATE_FILENAME))?.snapshot_to_file(&snapshot)?;
+        for name in sidecars(source)? {
+            let target = dir.join(&name);
+            fs::copy(source.join(name), &target)?;
+            File::open(target)?.sync_all()?;
+        }
+        verify(&snapshot, &expected.checkpoint)
+    })
+}
+
 pub(super) fn pack_dir(source: &Path, objects: &Path) -> Result<String> {
+    outside_source(source, objects)?;
     let (_guard, anchor) = mount(source)?;
     fs::create_dir_all(objects)?;
-    ensure!(
-        !objects.canonicalize()?.starts_with(source.canonicalize()?),
-        "keep objects outside the source datadir"
-    );
     let state_manifest = pack(&source.join(ETHREXDB_STATE_FILENAME), objects)?;
     let state: Manifest =
         serde_json::from_slice(&read_object(objects, &state_manifest, MAX_MANIFEST)?)?;
@@ -157,16 +211,8 @@ pub(super) fn pack_dir(source: &Path, objects: &Path) -> Result<String> {
         "snapshot and history disagree"
     );
     let mut files = Vec::new();
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if !allowed(&name) {
-            continue;
-        }
-        ensure!(entry.file_type()?.is_file(), "invalid sidecar {name}");
-        let mut file = File::open(entry.path())?;
+    for name in sidecars(source)? {
+        let mut file = File::open(source.join(&name))?;
         let bytes = file.metadata()?.len();
         let chunks = publish_chunks(objects, &mut file, bytes)?;
         files.push(Sidecar {
@@ -175,7 +221,6 @@ pub(super) fn pack_dir(source: &Path, objects: &Path) -> Result<String> {
             chunks,
         });
     }
-    files.sort_by(|a, b| a.name.cmp(&b.name));
     let data = serde_json::to_vec(&Bundle {
         version: 2,
         anchor,
@@ -215,6 +260,29 @@ pub(super) fn restore_dir(
             "invalid sidecar length"
         );
     }
+    stage(destination, expected, |dir| {
+        restore(
+            objects,
+            &bundle.state_manifest,
+            &dir.join(ETHREXDB_STATE_FILENAME),
+            &expected.checkpoint,
+        )?;
+        for f in bundle.files {
+            let mut file = File::create_new(dir.join(f.name))?;
+            assemble(objects, &mut file, f.bytes, f.chunks)?;
+            file.sync_all()?;
+        }
+        Ok(())
+    })
+}
+
+// Only the destination rename is observable. Staging stays on the same filesystem,
+// and even a concurrent publication can never replace an existing directory.
+fn stage(
+    destination: &Path,
+    expected: &Anchor,
+    populate: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
     ensure!(!destination.try_exists()?, "destination already exists");
     let parent = destination
         .parent()
@@ -222,17 +290,7 @@ pub(super) fn restore_dir(
         .unwrap_or(Path::new("."));
     let staging = tempfile::tempdir_in(parent)?;
     let dir = staging.path();
-    restore(
-        objects,
-        &bundle.state_manifest,
-        &dir.join(ETHREXDB_STATE_FILENAME),
-        &expected.checkpoint,
-    )?;
-    for f in bundle.files {
-        let mut file = File::create_new(dir.join(f.name))?;
-        assemble(objects, &mut file, f.bytes, f.chunks)?;
-        file.sync_all()?;
-    }
+    populate(dir)?;
     File::create_new(dir.join(DATADIR_LOCK_FILENAME))?.sync_all()?;
     let (guard, anchor) = mount(dir)?;
     ensure!(
@@ -245,4 +303,113 @@ pub(super) fn restore_dir(
     let _ = staging.keep();
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn anchor() -> Anchor {
+        Anchor {
+            chain_id: 1,
+            genesis_hash: "genesis".into(),
+            checkpoint: Checkpoint {
+                block_number: 3,
+                block_hash: "block".into(),
+                state_root: "root".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn sidecars_are_flat_and_explicit() {
+        for name in [
+            "CURRENT",
+            "MANIFEST-000001",
+            "000123.sst",
+            "001234.log",
+            "ethrexdb.code",
+            "metadata.json",
+        ] {
+            assert!(allowed(name), "{name}");
+        }
+        for name in [
+            "",
+            ".",
+            "node.key",
+            "jwt.hex",
+            "LOCK",
+            "LOG",
+            "OPTIONS-000001",
+            "ethrexdb.dat",
+            "ethrexdb.code.cidx",
+            "../123.sst",
+            "MANIFEST-../test",
+            "/tmp/123.log",
+            ".sst",
+            "12a.blob",
+        ] {
+            assert!(!allowed(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn reject_sidecar_links_and_output_inside_source() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        fs::create_dir(&src)?;
+        symlink(&src, tmp.path().join("alias"))?;
+        assert!(outside_source(&src, &tmp.path().join("alias/objects")).is_err());
+        assert!(!src.join("objects").exists());
+        symlink("node.key", src.join("123.sst"))?;
+        assert!(sidecars(&src).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_staging_leaves_no_destination_or_temp_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let target = tmp.path().join("snapshot");
+        let result = stage(&target, &anchor(), |dir| {
+            fs::write(dir.join("CURRENT"), b"partial")?;
+            anyhow::bail!("interrupted")
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(tmp.path())?.count(), 0);
+        fs::create_dir(&target)?;
+        assert!(stage(&target, &anchor(), |_| panic!("existing destination")).is_err());
+        assert!(target.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_validation_precedes_materialization() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let target = tmp.path().join("snapshot");
+        for (names, len) in [
+            (vec!["../leak"], 0),
+            (vec!["CURRENT", "CURRENT"], 0),
+            (vec!["00001.sst"], 1),
+        ] {
+            let bundle = Bundle {
+                version: 2,
+                anchor: anchor(),
+                state_manifest: "missing".into(),
+                files: names
+                    .into_iter()
+                    .map(|name| Sidecar {
+                        name: name.into(),
+                        bytes: len,
+                        chunks: vec![],
+                    })
+                    .collect(),
+            };
+            let id = publish(tmp.path(), &serde_json::to_vec(&bundle)?)?;
+            let err = restore_dir(tmp.path(), &id, &target, &anchor()).unwrap_err();
+            assert!(err.to_string().contains("sidecar"), "{err}");
+            assert!(!target.exists());
+        }
+        Ok(())
+    }
 }
