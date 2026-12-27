@@ -74,7 +74,7 @@ fn peek_code_vacant_cold<'db>(
     fork: Fork,
 ) -> Result<PeekCodeRef<'db>, VMError> {
     let code = store.get_account_code(*entry.key())?;
-    let code_ref = entry.insert(code);
+    let code_ref = entry.insert(code.into_call_target());
     if !code_might_be_delegation(code_ref.code()) {
         return Ok(((!code_ref.is_empty()).then_some(code_ref), None));
     }
