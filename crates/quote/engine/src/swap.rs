@@ -551,7 +551,8 @@ impl<'a> Bench<'a> {
                 pinned_apart(&engine.store, head)?,
                 ahead.changes.clone(),
             ),
-            head: head.number,
+            // So that contracts get the hash of its parent.
+            head: built.number,
             next: built.clone(),
             ahead: true,
         })
@@ -687,8 +688,8 @@ impl<'a> Bench<'a> {
             ..Default::default()
         };
         // Whether the answer is what the slot holds.
-        let decides = |slot: H256| {
-            let marker = U256::from(0x5e11_e2f0_0d5e_u64);
+        let answers = |slot: H256, marker: u64| {
+            let marker = U256::from(marker);
             let changed = StateOverride {
                 storage_mode: StorageMode::Diff(BTreeMap::from([(slot, marker)])),
                 ..StateOverride::default()
@@ -698,6 +699,8 @@ impl<'a> Bench<'a> {
             matches!(done, Ok(ExecutionResult::Success { output, .. })
                 if output.len() == 32 && U256::from_big_endian(&output) == marker)
         };
+        // Two, as one could be the answer whatever the slot holds.
+        let decides = |slot| answers(slot, 0x5e11_e2f0_0d5e) && answers(slot, 0x5e11_e2f0_0d5f);
         let known = slots().get(&key).copied();
         // The transactions ahead can have changed the token's code.
         if let Some(slot) = known.filter(|slot| !self.ahead || decides(*slot)) {

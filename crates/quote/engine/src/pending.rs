@@ -21,17 +21,17 @@ use ethrex_blockchain::{
     vm::{ReplayedVmDatabase, StoreVmDatabase},
 };
 use ethrex_common::{
-    Bloom, BloomInput, H256, U256,
+    Address, Bloom, BloomInput, H256, U256,
     types::{
-        AccountUpdate, BlockHeader, ELASTICITY_MULTIPLIER, Log, MempoolTransaction,
+        AccountInfo, AccountUpdate, BlockHeader, ELASTICITY_MULTIPLIER, Log, MempoolTransaction,
         calculate_base_fee_per_gas,
     },
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_storage::StateView;
-use ethrex_vm::Evm;
+use ethrex_vm::{Evm, VmDatabase};
 use std::{
-    collections::{BinaryHeap, HashSet},
+    collections::{BTreeMap, BinaryHeap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -149,7 +149,7 @@ impl QuoteEngine {
         let ran = Ran {
             logs: logs.cloned().collect(),
             transactions: built.payload.body.transactions.len(),
-            changes: before_withdrawals(built),
+            changes: before_withdrawals(built, &state)?,
             built: Some(block.clone()),
         };
         let ahead = self.settle(&old, &head, state, view, ran, known)?;
@@ -275,17 +275,42 @@ impl QuoteEngine {
 /// What the transactions of a block changed. Withdrawals are paid after the last one, so a swap at
 /// the end of the block cannot spend them. The system contracts called after that stay as they
 /// are then: no pool asks them.
-fn before_withdrawals(built: &PayloadBuildResult) -> Vec<AccountUpdate> {
-    let mut changes = built.account_updates.clone();
+fn before_withdrawals(
+    built: &PayloadBuildResult,
+    parent: &StoreVmDatabase,
+) -> Result<Vec<AccountUpdate>, QuoteError> {
+    let mut paid: BTreeMap<Address, U256> = BTreeMap::new();
     for withdrawal in built.payload.body.withdrawals.iter().flatten() {
-        let paid = U256::from(withdrawal.amount) * U256::from(GWEI);
-        let mut accounts = changes.iter_mut();
-        let account = accounts.find(|account| account.address == withdrawal.address);
-        if let Some(info) = account.and_then(|account| account.info.as_mut()) {
+        *paid.entry(withdrawal.address).or_default() +=
+            U256::from(withdrawal.amount) * U256::from(GWEI);
+    }
+    let mut changes = built.account_updates.clone();
+    for (address, paid) in paid {
+        let place = changes
+            .iter()
+            .position(|account| account.address == address)
+            .unwrap_or_else(|| {
+                changes.push(AccountUpdate::new(address));
+                changes.len() - 1
+            });
+        let Some(account) = changes.get_mut(place) else {
+            continue;
+        };
+        // An account that got back exactly what it had spent has not changed.
+        if account.info.is_none() {
+            let before = parent.get_account_state(address);
+            let before = before.map_err(|error| QuoteError::Vm(error.to_string()))?;
+            account.info = before.map(|state| AccountInfo {
+                code_hash: state.code_hash,
+                balance: state.balance,
+                nonce: state.nonce,
+            });
+        }
+        if let Some(info) = &mut account.info {
             info.balance = info.balance.saturating_sub(paid);
         }
     }
-    changes
+    Ok(changes)
 }
 
 /// What transactions did, wherever they ran.
