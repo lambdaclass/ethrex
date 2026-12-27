@@ -3886,15 +3886,18 @@ fn no_server_uses_the_block_being_built() {
             }
         }
     }
-    // The node itself, which starts them.
-    let node = Path::new("cmd/ethrex/initializers.rs").to_owned();
-    assert_eq!(
-        uses,
-        [
-            (node.clone(), "BuildingQuotes"),
-            (node, "follow_built_blocks")
-        ]
-    );
+    uses.sort_unstable();
+    // The node itself, which starts them, and a benchmark, which serves nobody.
+    let bench = Path::new("cmd/ethrex/examples/quote_costs.rs");
+    let node = Path::new("cmd/ethrex/initializers.rs");
+    let expected = [
+        (bench, ".after_block("),
+        (bench, "BuildingQuotes"),
+        (bench, "follow_built_blocks"),
+        (node, "BuildingQuotes"),
+        (node, "follow_built_blocks"),
+    ];
+    assert_eq!(uses, expected.map(|(file, name)| (file.to_owned(), name)));
 }
 
 /// What quoting costs the builder: the same blocks from two builders on one store, of which one

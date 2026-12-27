@@ -727,7 +727,6 @@ impl<'a> Bench<'a> {
         Ok(slot)
     }
 
-    /// What `sender` really has.
     /// What a token answers to a question about a number.
     fn ask(&self, vm: &mut Evm, token: Address, input: Bytes) -> Option<U256> {
         let tx = GenericTransaction {
@@ -766,6 +765,7 @@ impl<'a> Bench<'a> {
         loans.into_values().flat_map(|(_, legs)| legs).collect()
     }
 
+    /// What `sender` really has.
     fn lacks(&self, token: Address, amount: u128, sender: Address) -> Result<Lacks, SwapError> {
         if token.is_zero() {
             let state = self.state.get_account_state(sender);
