@@ -144,6 +144,12 @@ fn mount(dir: &Path) -> Result<(Store, Anchor)> {
     Ok((store, anchor))
 }
 
+pub(super) fn inspect(dir: &Path) -> Result<()> {
+    let (_guard, anchor) = mount(dir)?;
+    println!("{}", serde_json::to_string(&anchor)?);
+    Ok(())
+}
+
 pub(super) fn verify_dir(dir: &Path, expected: &Anchor) -> Result<()> {
     let (_guard, anchor) = mount(dir)?;
     ensure!(anchor == *expected, "directory checkpoint mismatch");
@@ -186,7 +192,10 @@ fn sidecars(dir: &Path) -> Result<Vec<String>> {
 pub(super) fn local(source: &Path, destination: &Path, expected: &Anchor) -> Result<()> {
     outside_source(source, destination)?;
     let (_guard, anchor) = mount(source)?;
-    ensure!(anchor == *expected, "source checkpoint mismatch");
+    ensure!(
+        anchor == *expected,
+        "source checkpoint mismatch: found {anchor:?}, expected {expected:?}"
+    );
     stage(destination, expected, |dir| {
         let snapshot = dir.join(ETHREXDB_STATE_FILENAME);
         open(&source.join(ETHREXDB_STATE_FILENAME))?.snapshot_to_file(&snapshot)?;

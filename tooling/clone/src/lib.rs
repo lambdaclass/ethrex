@@ -33,6 +33,9 @@ enum Command {
         #[command(flatten)]
         anchor: bundle::Anchor,
     },
+    /// Print the durable checkpoint identity, without using it as a trust anchor.
+    #[cfg(all(feature = "datadir", target_os = "linux"))]
+    Inspect { directory: PathBuf },
     /// Snapshot a stopped hybrid datadir, including history and managed bytecode.
     #[cfg(all(feature = "datadir", target_os = "linux"))]
     PackDir { source: PathBuf, objects: PathBuf },
@@ -263,6 +266,8 @@ impl CloneCommand {
                 destination,
                 anchor,
             } => bundle::local(&source, &destination, &anchor)?,
+            #[cfg(all(feature = "datadir", target_os = "linux"))]
+            Command::Inspect { directory } => bundle::inspect(&directory)?,
             #[cfg(all(feature = "datadir", target_os = "linux"))]
             Command::PackDir { source, objects } => {
                 println!("{}", bundle::pack_dir(&source, &objects)?)

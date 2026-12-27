@@ -15,6 +15,12 @@ network directory containing `ethrexdb.dat`, `metadata.json`, `CURRENT` and
 interrupted transitions and unresolved pivot installations are rejected.
 Use an existing parent directory outside the source for all outputs.
 
+Run `ethrex clone inspect "$SOURCE_DIR"` to see the durable checkpoint.
+The last imported block can be newer. EthrexDB deliberately retains a
+replayable tail for reorgs (up to 128 blocks by default). Use the reported
+height to look up an independent header. Inspect reads local metadata and
+does not establish trust or perform the full state audit.
+
 Supply the chain ID and genesis hash, plus the number, hash and state root
 of the durable execution block, from an independent trusted source. Use decimal
 numbers and lowercase 0x-prefixed 32-byte hashes. For example, in Bash
@@ -71,7 +77,8 @@ A restored directory is a starting point for catch-up. It does not replace
 the running node's store. The normal witness coordinator still checks local
 canonical continuity before switching from witness validation to stateful
 execution. The [integration test](../../cmd/ethrex/tests/clone_handoff.rs)
-exercises this boundary with a locally generated witness and the real Streams
+replays the unsealed history after restoration, then exercises this boundary
+with a locally generated witness and the real Streams
 dispatcher. Live network witness acquisition and automatic store replacement
 are outside this tool.
 

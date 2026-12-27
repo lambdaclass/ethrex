@@ -83,23 +83,49 @@ async fn restored_checkpoint_fork_witness_and_streams() {
     let id = cli(cwd, &pack, true);
     assert_eq!(id.len(), 64);
     assert_eq!(cli(cwd, &pack, true), id);
+    // Shutdown retains a replayable tail. Select the independent fixture header at
+    // the advertised height, never substitute the manifest's hash or root.
+    let info: serde_json::Value = serde_json::from_str(&cli(
+        cwd,
+        &["clone", "inspect", source.to_str().unwrap()],
+        true,
+    ))
+    .unwrap();
+    let height = info["checkpoint"]["block_number"].as_u64().unwrap();
+    assert!(
+        height < head.header.number,
+        "expected a replay tail, found {info}"
+    );
+    let genesis_block = genesis.get_block();
+    let durable = if height == 0 {
+        &genesis_block
+    } else {
+        &blocks[height as usize - 1]
+    };
     let chain = genesis.config.chain_id.to_string();
-    let genesis_hash = format!("{:#x}", genesis.get_block().hash());
-    let hash = format!("{:#x}", head.hash());
-    let root_hash = format!("{:#x}", head.header.state_root);
+    let genesis_hash = format!("{:#x}", genesis_block.hash());
+    let height = height.to_string();
+    let hash = format!("{:#x}", durable.hash());
+    let root_hash = format!("{:#x}", durable.header.state_root);
     let anchor = [
         "--chain-id",
         &chain,
         "--genesis-hash",
         &genesis_hash,
         "--block-number",
-        "3",
+        &height,
         "--block-hash",
         &hash,
         "--state-root",
         &root_hash,
     ];
     let local = ["clone", "local", source.to_str().unwrap(), "direct"];
+    let tip_hash = format!("{:#x}", head.hash());
+    let mut tip = anchor;
+    tip[5] = "3";
+    tip[7] = &tip_hash;
+    cli(cwd, &[local.as_slice(), &tip].concat(), false);
+    assert!(!cwd.join("direct").exists());
     cli(cwd, &[local.as_slice(), &anchor].concat(), true);
     cli(cwd, &[local.as_slice(), &anchor].concat(), false);
     cli(
@@ -148,11 +174,12 @@ async fn restored_checkpoint_fork_witness_and_streams() {
     {
         let fork = ForkEngine::new(ForkConfig {
             datadir: Some(destination.clone()),
+            initial_balance: U256::zero(),
             ..Default::default()
         })
         .unwrap();
         assert_eq!(fork.chain_id(), genesis.config.chain_id);
-        assert_eq!(fork.head_header().hash(), head.hash());
+        assert_eq!(fork.head_header().hash(), durable.hash());
         let (contract, account) = genesis
             .alloc
             .iter()
@@ -180,7 +207,11 @@ async fn restored_checkpoint_fork_witness_and_streams() {
         false,
     );
     assert!(!cwd.join("other-objects").exists());
-    let bc = Blockchain::default_with_store(store.clone());
+    let bc = Arc::new(Blockchain::default_with_store(store.clone()));
+    ethrex::initializers::regenerate_head_state(&store, &bc)
+        .await
+        .unwrap();
+    assert_eq!(store.get_latest_block_header().hash(), head.hash());
     let hub = Arc::new(StreamHub::new(StreamHubConfig::default()));
     assert!(bc.enable_stream_hub(hub.clone()).is_ok());
     let mut subscriber = hub.subscribe(None, Some((3, head.hash()))).unwrap();
