@@ -8290,6 +8290,7 @@ impl RotatingChain {
         // of empty blocks is not made for.
         let sync = tokio::spawn(async move {
             loop {
+                crate::sync::crash_point("sync_attempt");
                 syncer.start_sync(head, sync_store.clone()).await;
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -8500,7 +8501,13 @@ async fn sigkill_at_snap_sync_boundaries_recovers() {
             String::from_utf8_lossy(&output.stderr)
         );
         let points = std::fs::read_to_string(&points).expect("points passed");
-        let resumed = points.lines().any(|line| line == "resumed_from_checkpoint");
+        // A later attempt may resume what the first one saved.
+        let resumed = points
+            .lines()
+            .skip_while(|line| *line != "sync_attempt")
+            .skip(1)
+            .take_while(|line| *line != "sync_attempt")
+            .any(|line| line == "resumed_from_checkpoint");
         assert_eq!(resumed, has_checkpoint, "{point}: {points}");
         // The storage phase starts after the first checkpoint was written.
         if !matches!(point, "before_history_anchor" | "during_code_writes") {
@@ -8776,6 +8783,38 @@ async fn interrupted_bulk_round_with_outstanding_request_and_pending_flush_conve
 /// forgotten when the pivot moves and its session is given up: the area is kept for the next one.
 #[tokio::test]
 async fn aborted_v6_drain_reports_unreadable_staging() {
+    if let Some((coord, _staging, _dir)) = v6_drain_with_unreadable_staging().await {
+        assert!(coord.abort_async().await.is_err());
+    }
+}
+
+/// Nor may progress be recorded on it while builders carry on beside healing.
+#[tokio::test]
+async fn progress_is_not_saved_on_staging_a_builder_could_not_read() {
+    let Some((coord, staging, dir)) = v6_drain_with_unreadable_staging().await else {
+        return;
+    };
+    let mut roots = crate::sync::AccountStorageRoots::default();
+    let saved = snap_sync::save_flat_staging_progress(
+        &staging,
+        Some(&coord),
+        dir.path(),
+        H256::zero(),
+        &BlockHeader::default(),
+        &mut roots,
+        true,
+    )
+    .await;
+    assert!(saved.is_err());
+    assert!(!dir.path().join("staging").join("manifest.bin").exists());
+}
+
+/// Returns `None` if there are too few file descriptors for background workers.
+async fn v6_drain_with_unreadable_staging() -> Option<(
+    super::flat_staging::StreamingV6BulkCoordinator,
+    Arc<super::flat_staging::SnapFlatStaging>,
+    tempfile::TempDir,
+)> {
     use super::flat_staging::{SnapFlatStaging, StreamingV6BulkCoordinator};
     use crate::sync::snap_cycle_barrier;
 
@@ -8796,12 +8835,16 @@ async fn aborted_v6_drain_reports_unreadable_staging() {
         .write_storage_batch(0, vec![(account, keccak(b"slot"), U256::one())])
         .expect("write slot");
     let guard = Arc::new(snap_cycle_barrier(dir.path()).read_owned().await);
-    let mut coord =
-        StreamingV6BulkCoordinator::try_open(store, staging, H256::repeat_byte(0x44), guard)
-            .expect("try_open")
-            .expect("Some");
+    let mut coord = StreamingV6BulkCoordinator::try_open(
+        store,
+        staging.clone(),
+        H256::repeat_byte(0x44),
+        guard,
+    )
+    .expect("try_open")
+    .expect("Some");
     if !coord.is_background_active() {
-        return; // Too few file descriptors for background workers.
+        return None;
     }
 
     let mut dirs = vec![staging_dir];
@@ -8825,7 +8868,7 @@ async fn aborted_v6_drain_reports_unreadable_staging() {
     )
     .await
     .expect("workers exit");
-    assert!(coord.abort_async().await.is_err());
+    Some((coord, staging, dir))
 }
 
 /// Without builders, as with very few file descriptors, the end of bulk storage must let go of the

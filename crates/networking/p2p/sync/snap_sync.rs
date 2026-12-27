@@ -1097,12 +1097,13 @@ async fn anchored_history(
         let retained = pw.retained;
         // Offload the synchronous RLP-encoding + RocksDB WriteBatch commit to the blocking pool
         // so concurrent header network fetches and account downloads never stall on Tokio workers.
-        let _wait = Wait::HeaderCommit.start();
+        let wait = Wait::HeaderCommit.start();
         tokio::task::spawn_blocking(move || store_bg.add_block_headers_sync(retained))
             .await
             .map_err(|e| {
                 SyncError::Store(StoreError::Custom(format!("header write join: {e}")))
             })??;
+        drop(wait);
 
         let hard_superseded = || {
             sync_target.is_cancelled()
@@ -1766,8 +1767,9 @@ async fn run_overlapped_snap_cycle_with_target(
 
 /// Result of a cycle that downloads headers and state side by side: whether it published a pivot.
 ///
-/// If both sides fail, one that must not be retried comes first and a failure of this machine
-/// second. A superseded target ends the cycle without an error only if nothing else went wrong.
+/// If both sides fail, an error that must not be retried comes first and a failure of this machine
+/// second, then the error of `history`. If that leaves a superseded target, the cycle ends without
+/// an error, as the next one starts over with the new target anyway.
 fn overlapped_cycle_result(
     history: Result<(), SyncError>,
     state: Result<bool, SyncError>,
@@ -1781,6 +1783,22 @@ fn overlapped_cycle_result(
         None => Ok(published),
         Some(SyncError::TargetSuperseded) => Ok(false),
         Some(err) => Err(err),
+    }
+}
+
+/// Combines the final build with the authorization of its pivot, which run side by side. Returns
+/// `None` if the target was superseded, which must not hide that the build failed.
+fn build_and_authorization<B, A>(
+    build: Result<B, SyncError>,
+    authorization: Result<Option<A>, SyncError>,
+) -> Result<Option<(B, A)>, SyncError> {
+    match (build, authorization) {
+        (Ok(build), Ok(authorization)) => Ok(authorization.map(|a| (build, a))),
+        (Err(build), Err(authorization)) => {
+            warn!(%build, %authorization, "Both the final build and the pivot authorization failed");
+            Err(SyncError::more_severe(build, authorization))
+        }
+        (Err(err), Ok(_)) | (Ok(_), Err(err)) => Err(err),
     }
 }
 
@@ -4100,6 +4118,7 @@ async fn snap1_ethrexdb_direct_sync(
         if history.is_none() {
             save_flat_staging_progress(
                 &staging,
+                None,
                 datadir,
                 genesis_hash,
                 pivot_header,
@@ -4209,6 +4228,7 @@ async fn snap1_ethrexdb_direct_sync(
             if !manifest_saved {
                 if let Err(err) = save_flat_staging_progress(
                     &staging,
+                    v6_stream.as_deref(),
                     datadir,
                     genesis_hash,
                     pivot_header,
@@ -4270,6 +4290,7 @@ async fn snap1_ethrexdb_direct_sync(
             if !manifest_saved {
                 if let Err(err) = save_flat_staging_progress(
                     &staging,
+                    v6_stream.as_deref(),
                     datadir,
                     genesis_hash,
                     pivot_header,
@@ -5012,13 +5033,10 @@ async fn snap1_ethrexdb_direct_sync(
                     downloaded_storage_accounts.saturating_add(round_stats.accounts_completed);
                 downloaded_storage_slots =
                     downloaded_storage_slots.saturating_add(round_stats.slots_downloaded);
-                // Do not record progress on a staging area a builder could not read or write.
-                if let Some(Err(err)) = v6_stream.as_ref().map(|stream| stream.check_staging()) {
-                    return Err(bg_codes.fail_with(err).await);
-                }
                 if history.is_none() {
                     if let Err(err) = save_flat_staging_progress(
                         &staging,
+                        v6_stream.as_deref(),
                         datadir,
                         genesis_hash,
                         pivot_header,
@@ -5232,14 +5250,11 @@ async fn snap1_ethrexdb_direct_sync(
                 {
                     return Err(bg_codes.fail_with(err).await);
                 }
-                // Do not record progress on a staging area a builder could not read or write.
-                if let Some(Err(err)) = v6_stream.as_ref().map(|stream| stream.check_staging()) {
-                    return Err(bg_codes.fail_with(err).await);
-                }
                 // P1-1: Persist the first durable manifest before a fallible healing pivot refresh.
                 if !manifest_saved {
                     if let Err(err) = save_flat_staging_progress(
                         &staging,
+                        v6_stream.as_deref(),
                         datadir,
                         genesis_hash,
                         pivot_header,
@@ -5545,6 +5560,7 @@ async fn snap1_ethrexdb_direct_sync(
                 {
                     if let Err(err) = save_flat_staging_progress(
                         &staging,
+                        v6_stream.as_deref(),
                         datadir,
                         genesis_hash,
                         pivot_header,
@@ -5773,13 +5789,10 @@ async fn snap1_ethrexdb_direct_sync(
     {
         return Err(bg_codes.fail_with(err).await);
     }
-    // Do not record progress on a staging area a builder could not read or write.
-    if let Some(Err(err)) = v6_stream.as_ref().map(|stream| stream.check_staging()) {
-        return Err(bg_codes.fail_with(err).await);
-    }
     if !manifest_saved {
         if let Err(err) = save_flat_staging_progress(
             &staging,
+            v6_stream.as_deref(),
             datadir,
             genesis_hash,
             pivot_header,
@@ -5907,7 +5920,7 @@ async fn snap1_ethrexdb_direct_sync(
     };
     let rebuild_ms = u64::try_from(rebuild_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    let staged_pivot = match stage_res {
+    match &stage_res {
         Ok(staged) => {
             let computed = staged.computed_root();
             info!(
@@ -5925,13 +5938,12 @@ async fn snap1_ethrexdb_direct_sync(
                 staging_mib,
                 "Direct flat-shard snap/1 state verified in off-line ethrexdb Format v6 staging file (zero RocksDB trie)"
             );
-            staged
         }
         Err(err) => {
             // P2-2: Destroy staging on state-root mismatch OR key-order corruption
             // (`KeysNotStrictlyIncreasing`) so a corrupt checkpoint can never cause an infinite
             // retry loop, while preserving resumable staging on transient operational I/O errors.
-            let should_destroy = match &err {
+            let should_destroy = match err {
                 SyncError::StateRootMismatch(_, _) => true,
                 SyncError::Store(StoreError::Custom(msg)) => {
                     msg.contains("strictly increasing") || msg.contains("KeysNotStrictlyIncreasing")
@@ -5941,11 +5953,11 @@ async fn snap1_ethrexdb_direct_sync(
             if should_destroy {
                 destroy_staging_on_exit = true;
             }
-            return Err(err);
         }
-    };
-    // Only now: a failed build is this machine's problem, whatever became of the target meanwhile.
-    let Some((validated, validate_ms)) = authorized? else {
+    }
+    let Some((staged_pivot, (validated, validate_ms))) =
+        build_and_authorization(stage_res, authorized)?
+    else {
         return Ok(false);
     };
 
@@ -6023,14 +6035,21 @@ async fn snap1_ethrexdb_direct_sync(
     body_res
 }
 
-async fn save_flat_staging_progress(
+/// Records in the staging area what it holds, for a later cycle to resume from.
+///
+/// Fails without doing so if one of the `builders` could not read or write the staging area.
+pub(super) async fn save_flat_staging_progress(
     staging: &Arc<SnapFlatStaging>,
+    builders: Option<&StreamingV6BulkCoordinator>,
     datadir: &Path,
     genesis_hash: H256,
     pivot_header: &BlockHeader,
     storage_accounts: &mut AccountStorageRoots,
     accounts_complete: bool,
 ) -> Result<(), SyncError> {
+    if let Some(builders) = builders {
+        builders.check_staging()?;
+    }
     let st = staging.clone();
     let pivot_number = pivot_header.number;
     let pivot_hash = pivot_header.hash();
@@ -10327,6 +10346,29 @@ mod block_sync_state_tests {
         );
         assert!(state.block_hashes.is_empty());
         assert!(!dir.path().join("snap1_trie_scratch").exists());
+    }
+
+    #[test]
+    fn a_failed_final_build_is_reported_whatever_became_of_the_target() {
+        let full_disk = || SyncError::Store(StoreError::Custom("No space left on device".into()));
+        let result = build_and_authorization::<u8, u8>;
+        assert!(matches!(result(Ok(1), Ok(Some(2))), Ok(Some((1, 2)))));
+        assert!(matches!(result(Ok(1), Ok(None)), Ok(None)));
+        for authorization in [
+            Ok(Some(2)),
+            Ok(None),
+            Err(SyncError::TargetSuperseded),
+            Err(SyncError::NoBlockHeaders),
+        ] {
+            assert!(matches!(
+                result(Err(full_disk()), authorization),
+                Err(SyncError::Store(_))
+            ));
+        }
+        assert!(matches!(
+            result(Err(full_disk()), Err(SyncError::NoLatestCanonical)),
+            Err(SyncError::NoLatestCanonical)
+        ));
     }
 
     #[test]

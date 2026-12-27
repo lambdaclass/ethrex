@@ -49,7 +49,7 @@ use ethrex_trie::node::{BranchNode, ExtensionNode, LeafNode, Node};
 use ethrex_trie::{Nibbles, NodeHash};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::snap::stall_probe::Wait;
 use crate::sync::SyncError;
@@ -1249,16 +1249,34 @@ impl Drop for WriterFdLease {
 #[derive(Debug)]
 struct PendingSyncFile {
     file: File,
+    /// Linux reports a failed writeback once per descriptor, so a second sync would succeed although
+    /// data is missing, and a manifest naming this file would become durable.
+    sync_failed: AtomicBool,
     _lease: Option<WriterFdLease>,
 }
 
 impl PendingSyncFile {
     fn new_unleased(file: File) -> Self {
-        Self { file, _lease: None }
+        Self {
+            file,
+            sync_failed: AtomicBool::new(false),
+            _lease: None,
+        }
     }
 
+    /// Syncs the file. Once that failed, it fails for good.
     fn sync_data(&self) -> std::io::Result<()> {
-        self.file.sync_data()
+        let result = self.file.sync_data();
+        self.remember_failure(result)
+    }
+
+    fn remember_failure(&self, result: std::io::Result<()>) -> std::io::Result<()> {
+        if result.is_err() {
+            self.sync_failed.store(true, Ordering::Release);
+        } else if self.sync_failed.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("an earlier sync of this file failed"));
+        }
+        result
     }
 }
 
@@ -6346,6 +6364,14 @@ impl Drop for StreamingV6BulkCoordinator {
         let handles = std::mem::take(&mut self.handles);
         let session = self.session.take();
         let guard = self._cycle_guard.take();
+        let staging_err = Arc::clone(&self.staging_err);
+        let log_unreported_error = move || {
+            if let Ok(mut err) = staging_err.lock()
+                && let Some(err) = err.take()
+            {
+                error!(%err, "Background v6 build could not read or write the staging area");
+            }
+        };
         // P2-3: Offload BOTH active worker join AND paused/zero-worker PageStore teardown + unlink
         // whenever a Tokio runtime is available so Drop never blocks an executor thread.
         if (!handles.is_empty() || session.is_some())
@@ -6355,6 +6381,7 @@ impl Drop for StreamingV6BulkCoordinator {
                 for handle in handles {
                     let _ = handle.join();
                 }
+                log_unreported_error();
                 drop(session);
                 drop(guard);
             });
@@ -6363,6 +6390,7 @@ impl Drop for StreamingV6BulkCoordinator {
         for handle in handles {
             let _ = handle.join();
         }
+        log_unreported_error();
         drop(session);
         drop(guard);
     }
@@ -12506,6 +12534,16 @@ mod tests {
     use super::*;
     use ethrex_common::utils::keccak;
     use ethrex_trie::Trie;
+
+    /// Linux forgets a failed writeback once it was reported to a descriptor.
+    #[test]
+    fn a_file_that_failed_to_sync_never_counts_as_synced() {
+        let file = PendingSyncFile::new_unleased(tempfile::tempfile().unwrap());
+        file.sync_data().unwrap();
+        let failed = file.remember_failure(Err(std::io::Error::other("writeback")));
+        assert!(failed.is_err());
+        assert!(file.sync_data().is_err());
+    }
 
     fn make_account(nonce: u64, balance: u64) -> AccountState {
         AccountState {

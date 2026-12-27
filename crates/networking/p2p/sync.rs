@@ -2088,11 +2088,7 @@ impl SyncError {
     /// first, then a failure of this machine, which neither another peer nor another target can
     /// fix, then `first`.
     pub(crate) fn more_severe(first: Self, second: Self) -> Self {
-        let severity = |error: &Self| match error {
-            error if !error.is_recoverable() => 2,
-            error if error.is_local_failure() => 1,
-            _ => 0,
-        };
+        let severity = |error: &Self| (!error.is_recoverable(), error.is_local_failure());
         if severity(&second) > severity(&first) {
             second
         } else {
