@@ -5038,6 +5038,12 @@ impl Blockchain {
         self.built_blocks.follow()
     }
 
+    /// Waits for the follower of [`Self::follow_built_blocks`] to finish what it is reading from
+    /// the store, and lets it start nothing more. Whether it was done in time.
+    pub async fn drain_built_block_follower(&self, timeout: Duration) -> bool {
+        self.built_blocks.drain(timeout).await
+    }
+
     /// Attach a [`streams::StreamHub`] to this [`Blockchain`] once at startup (`--stream.enabled`).
     /// Leaving this unset preserves zero hot-path overhead on `engine_newPayload` and FCU.
     pub fn enable_stream_hub(
