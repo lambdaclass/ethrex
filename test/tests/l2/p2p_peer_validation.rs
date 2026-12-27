@@ -2015,11 +2015,11 @@ async fn a_block_that_is_not_published_does_not_change_the_canonical_one() {
         // Use the same exclusion as a competing L1 fetch. A direct pipeline
         // call here would bypass the lock and execute on a speculative sibling.
         {
-            let competing = node.store.lock_l2_publication();
-            tokio::pin!(competing);
+            // Drop the pending probe at the end of select: after success the
+            // importer reacquires this lock to inspect the next queue entry.
             tokio::select! {
                 biased;
-                result = &mut competing => panic!("publication was not serialized: {result:?}"),
+                result = node.store.lock_l2_publication() => panic!("publication was not serialized: {result:?}"),
                 () = tokio::task::yield_now() => {}
             }
             let fork_choice = match failure {
@@ -2039,14 +2039,18 @@ async fn a_block_that_is_not_published_does_not_change_the_canonical_one() {
                 importing.abort();
                 assert!(importing.await.unwrap_err().is_cancelled());
             } else {
-                let imported = importing.await.unwrap();
+                let imported = tokio::time::timeout(Duration::from_secs(30), importing)
+                    .await
+                    .expect("importer did not finish")
+                    .unwrap();
                 assert_eq!(imported.is_ok(), failure == Failure::None, "{failure:?}");
             }
             drop(fork_choice);
-            let publication = tokio::time::timeout(Duration::from_secs(10), competing)
-                .await
-                .expect("publication lock was not released")
-                .unwrap();
+            let publication =
+                tokio::time::timeout(Duration::from_secs(10), node.store.lock_l2_publication())
+                    .await
+                    .expect("publication lock was not released")
+                    .unwrap();
             if failure == Failure::None {
                 assert_eq!(
                     node.store.get_canonical_block_hash_sync(2).unwrap(),
