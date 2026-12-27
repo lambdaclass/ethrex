@@ -8,3 +8,6 @@ pub mod payload;
 pub mod receipt;
 pub mod state_override;
 pub mod transaction;
+
+#[cfg(test)]
+mod require_canonical_tests;

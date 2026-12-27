@@ -3454,7 +3454,10 @@ fn check_read_only_by_hash_canonical_guard(
         "eth_getRawTransactionByBlockHashAndIndex"
         | "eth_getRawTransactionByBlockNumberAndIndex" => {
             match GetRawTransactionByBlockAndIndex::parse(&request.params)?.block {
-                crate::types::block_identifier::BlockIdentifierOrHash::Hash(hash) => hash,
+                crate::types::block_identifier::BlockIdentifierOrHash::Hash(hash)
+                | crate::types::block_identifier::BlockIdentifierOrHash::CanonicalHash(hash) => {
+                    hash
+                }
                 crate::types::block_identifier::BlockIdentifierOrHash::Identifier(_) => {
                     return Ok(false);
                 }
@@ -3462,7 +3465,10 @@ fn check_read_only_by_hash_canonical_guard(
         }
         "eth_getBlockTransactionCountByHash" | "eth_getBlockTransactionCountByNumber" => {
             match GetBlockTransactionCountRequest::parse(&request.params)?.block {
-                crate::types::block_identifier::BlockIdentifierOrHash::Hash(hash) => hash,
+                crate::types::block_identifier::BlockIdentifierOrHash::Hash(hash)
+                | crate::types::block_identifier::BlockIdentifierOrHash::CanonicalHash(hash) => {
+                    hash
+                }
                 crate::types::block_identifier::BlockIdentifierOrHash::Identifier(_) => {
                     return Ok(false);
                 }
@@ -3470,7 +3476,10 @@ fn check_read_only_by_hash_canonical_guard(
         }
         "eth_getUncleCountByBlockHash" | "eth_getUncleCountByBlockNumber" => {
             match GetUncleCountRequest::parse(&request.params)?.block {
-                crate::types::block_identifier::BlockIdentifierOrHash::Hash(hash) => hash,
+                crate::types::block_identifier::BlockIdentifierOrHash::Hash(hash)
+                | crate::types::block_identifier::BlockIdentifierOrHash::CanonicalHash(hash) => {
+                    hash
+                }
                 crate::types::block_identifier::BlockIdentifierOrHash::Identifier(_) => {
                     return Ok(false);
                 }
