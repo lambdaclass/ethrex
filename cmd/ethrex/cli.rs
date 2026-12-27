@@ -423,6 +423,8 @@ impl CLI {
         match &cli.command {
             #[cfg(feature = "fork")]
             Some(Subcommand::Fork(_)) => {}
+            #[cfg(feature = "ethrexdb")]
+            Some(Subcommand::Clone(_)) => {}
             #[cfg(feature = "partial")]
             Some(Subcommand::PartialStatefulNode(psn_cmd)) => {
                 validate_effective_options(&psn_cmd.opts)?;
@@ -1438,6 +1440,9 @@ pub enum Subcommand {
         about = "Zero-copy, cryptographically verified Ethereum fork & local simulator (drop-in Anvil replacement)"
     )]
     Fork(crate::fork::ForkCommand),
+    /// Pack, verify or restore an offline EthrexDB snapshot.
+    #[cfg(feature = "ethrexdb")]
+    Clone(ethrex_clone::CloneCommand),
     #[cfg(feature = "partial")]
     #[command(
         name = "partial-stateful-node",
@@ -1449,6 +1454,10 @@ pub enum Subcommand {
 
 impl Subcommand {
     pub async fn run(self, opts: &Options) -> eyre::Result<()> {
+        #[cfg(feature = "ethrexdb")]
+        if let Self::Clone(command) = self {
+            return command.run().map_err(|err| eyre::eyre!("{err:#}"));
+        }
         let network = get_network(opts);
         // For subcommands that touch a network-suffixed datadir, parse and validate `genesis`
         // ONCE up front and derive `effective_datadir` strictly from that validated object BEFORE
@@ -2006,6 +2015,8 @@ impl Subcommand {
             Subcommand::L2(command) => command.run(opts.storage_backend).await?,
             #[cfg(feature = "fork")]
             Subcommand::Fork(command) => command.run().await?,
+            #[cfg(feature = "ethrexdb")]
+            Subcommand::Clone(_) => unreachable!("handled before tracing/datadir init"),
             #[cfg(feature = "partial")]
             Subcommand::PartialStatefulNode(command) => command.run().await?,
         }

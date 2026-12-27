@@ -1,0 +1,411 @@
+#![forbid(unsafe_code)]
+
+use anyhow::{Context, Result, ensure};
+use clap::{Args, Parser, Subcommand};
+use ethrexdb::{Config, Database, PAGE_SIZE, PosixFileStore};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tempfile::NamedTempFile;
+
+const CHUNK: usize = 8 * 1024 * 1024;
+const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
+
+#[derive(Parser)]
+#[command(about = "Offline EthrexDB v6 snapshots")]
+pub struct CloneCommand {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Snapshot a stopped hybrid datadir, including history and managed bytecode.
+    #[cfg(all(feature = "datadir", target_os = "linux"))]
+    PackDir { source: PathBuf, objects: PathBuf },
+    /// Reassemble and verify a complete directory, publishing it without replacement.
+    #[cfg(all(feature = "datadir", target_os = "linux"))]
+    RestoreDir {
+        objects: PathBuf,
+        manifest: String,
+        destination: PathBuf,
+        #[command(flatten)]
+        anchor: bundle::Anchor,
+    },
+    /// Check a stopped datadir against a trusted execution checkpoint.
+    #[cfg(all(feature = "datadir", target_os = "linux"))]
+    VerifyDir {
+        directory: PathBuf,
+        #[command(flatten)]
+        anchor: bundle::Anchor,
+    },
+    /// Create a snapshot in a local object directory and print the manifest SHA-256.
+    Pack { source: PathBuf, objects: PathBuf },
+    /// Restore a pinned manifest to a new file only after verifying the checkpoint.
+    Restore {
+        objects: PathBuf,
+        manifest: String,
+        destination: PathBuf,
+        #[command(flatten)]
+        checkpoint: Checkpoint,
+    },
+    /// Audit an existing state file against an independently obtained execution header.
+    Verify {
+        state: PathBuf,
+        #[command(flatten)]
+        checkpoint: Checkpoint,
+    },
+}
+
+#[derive(Args, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Checkpoint {
+    #[arg(long)]
+    block_number: u64,
+    #[arg(long)]
+    block_hash: String,
+    #[arg(long)]
+    state_root: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    version: u8,
+    checkpoint: Checkpoint,
+    bytes: u64,
+    chunks: Vec<String>,
+}
+
+fn open(path: &Path) -> Result<Database> {
+    let store = PosixFileStore::open_read_only_shared_lock(path)?;
+    let db = Database::open_read_only(
+        Arc::new(store),
+        Config::default()
+            .cache_bytes(16 * 1024 * 1024)
+            .async_checkpoint(false),
+    )?;
+    ensure!(db.is_format_v6(), "expected EthrexDB format v6");
+    Ok(db)
+}
+
+fn audit(path: &Path) -> Result<Checkpoint> {
+    let db = open(path)?;
+    db.audit_allocator()?;
+    let head = db.durable_head().block;
+    let root = db.verify_inline_merkle_v2()?;
+    ensure!(root == head.state_root, "durable state root mismatch");
+    Ok(Checkpoint {
+        block_number: head.number,
+        block_hash: format!("0x{}", hex::encode(head.hash.0)),
+        state_root: format!("0x{}", hex::encode(root.0)),
+    })
+}
+
+fn verify(path: &Path, expected: &Checkpoint) -> Result<()> {
+    ensure!(
+        audit(path)? == *expected,
+        "state does not match trusted checkpoint"
+    );
+    Ok(())
+}
+
+fn digest(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
+fn object(objects: &Path, id: &str) -> Result<PathBuf> {
+    ensure!(
+        id.len() == 64
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        "expected a lowercase SHA-256 digest"
+    );
+    Ok(objects.join(id))
+}
+
+fn read_object(objects: &Path, id: &str, limit: u64) -> Result<Vec<u8>> {
+    let path = object(objects, id)?;
+    let meta = path
+        .symlink_metadata()
+        .with_context(|| format!("missing object {id}"))?;
+    ensure!(meta.is_file() && meta.len() <= limit, "invalid object {id}");
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    File::open(path)?.take(limit + 1).read_to_end(&mut data)?;
+    ensure!(
+        data.len() as u64 <= limit && digest(&data) == id,
+        "corrupt object {id}"
+    );
+    Ok(data)
+}
+
+fn publish(objects: &Path, data: &[u8]) -> Result<String> {
+    let id = digest(data);
+    let path = object(objects, &id)?;
+    if path.try_exists()? {
+        read_object(objects, &id, data.len() as u64)?;
+    } else {
+        let mut tmp = NamedTempFile::new_in(objects)?;
+        tmp.write_all(data)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(path)?;
+    }
+    Ok(id)
+}
+
+fn publish_chunks(objects: &Path, file: &mut impl Read, bytes: u64) -> Result<Vec<String>> {
+    let mut remaining = bytes;
+    let mut chunks = Vec::new();
+    let mut buf = vec![0; CHUNK];
+    while remaining > 0 {
+        let size = remaining.min(CHUNK as u64) as usize;
+        file.read_exact(&mut buf[..size])?;
+        chunks.push(publish(objects, &buf[..size])?);
+        remaining -= size as u64;
+    }
+    Ok(chunks)
+}
+
+fn pack(source: &Path, objects: &Path) -> Result<String> {
+    let db = open(source)?;
+    std::fs::create_dir_all(objects)?;
+    let staging = tempfile::tempdir_in(objects)?;
+    let snapshot = staging.path().join("state.dat");
+    db.snapshot_to_file(&snapshot)?;
+    drop(db);
+    let checkpoint = audit(&snapshot)?;
+    let mut file = File::open(snapshot)?;
+    let bytes = file.metadata()?.len();
+    let chunks = publish_chunks(objects, &mut file, bytes)?;
+    let manifest = serde_json::to_vec(&Manifest {
+        version: 1,
+        checkpoint,
+        bytes,
+        chunks,
+    })?;
+    ensure!(manifest.len() as u64 <= MAX_MANIFEST, "manifest too large");
+    let dir = File::open(objects)?;
+    dir.sync_all()?;
+    let id = publish(objects, &manifest)?;
+    dir.sync_all()?;
+    Ok(id)
+}
+
+fn restore(objects: &Path, id: &str, destination: &Path, expected: &Checkpoint) -> Result<()> {
+    let manifest: Manifest = serde_json::from_slice(&read_object(objects, id, MAX_MANIFEST)?)?;
+    ensure!(
+        manifest.version == 1 && manifest.checkpoint == *expected,
+        "wrong snapshot version or checkpoint"
+    );
+    ensure!(
+        manifest.bytes >= 2 * PAGE_SIZE as u64
+            && manifest.bytes.is_multiple_of(PAGE_SIZE as u64)
+            && manifest.bytes.div_ceil(CHUNK as u64) == manifest.chunks.len() as u64,
+        "invalid snapshot length"
+    );
+    ensure!(!destination.try_exists()?, "destination already exists");
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    assemble(objects, &mut tmp, manifest.bytes, manifest.chunks)?;
+    tmp.as_file().sync_all()?;
+    verify(tmp.path(), expected)?;
+    tmp.persist_noclobber(destination)?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+fn assemble(
+    objects: &Path,
+    out: &mut impl Write,
+    mut remaining: u64,
+    chunks: Vec<String>,
+) -> Result<()> {
+    ensure!(
+        remaining.div_ceil(CHUNK as u64) == chunks.len() as u64,
+        "invalid chunk count"
+    );
+    for chunk in chunks {
+        let size = remaining.min(CHUNK as u64);
+        let data = read_object(objects, &chunk, size)?;
+        ensure!(data.len() as u64 == size, "wrong chunk length");
+        out.write_all(&data)?;
+        remaining -= size;
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "datadir", target_os = "linux"))]
+mod bundle;
+
+impl CloneCommand {
+    pub fn run(self) -> Result<()> {
+        match self.command {
+            #[cfg(all(feature = "datadir", target_os = "linux"))]
+            Command::PackDir { source, objects } => {
+                println!("{}", bundle::pack_dir(&source, &objects)?)
+            }
+            #[cfg(all(feature = "datadir", target_os = "linux"))]
+            Command::RestoreDir {
+                objects,
+                manifest,
+                destination,
+                anchor,
+            } => bundle::restore_dir(&objects, &manifest, &destination, &anchor)?,
+            #[cfg(all(feature = "datadir", target_os = "linux"))]
+            Command::VerifyDir { directory, anchor } => bundle::verify_dir(&directory, &anchor)?,
+            Command::Pack { source, objects } => println!("{}", pack(&source, &objects)?),
+            Command::Verify { state, checkpoint } => verify(&state, &checkpoint)?,
+            Command::Restore {
+                objects,
+                manifest,
+                destination,
+                checkpoint,
+            } => restore(&objects, &manifest, &destination, &checkpoint)?,
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethrexdb::{
+        AccountHash, AccountState, BlockId, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, FlatBlockUpdate,
+        H256, SlotHash, U256,
+    };
+    use std::fs;
+
+    fn fixture(path: &Path) -> Result<Checkpoint> {
+        let genesis = BlockId {
+            number: 0,
+            hash: H256([1; 32]),
+            state_root: EMPTY_TRIE_HASH,
+        };
+        let db = Database::create_v6(
+            Arc::new(PosixFileStore::create_new(path)?),
+            Config::default()
+                .cache_bytes(16 * 1024 * 1024)
+                .async_checkpoint(false),
+            genesis,
+        )?;
+        let account = AccountHash(H256([3; 32]));
+        let block = db
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: genesis,
+                block_number: 1,
+                block_hash: H256([2; 32]),
+                accounts: vec![(
+                    account,
+                    Some(AccountState {
+                        nonce: 7,
+                        balance: U256::from_u64(123),
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash: EMPTY_KECCAK_HASH,
+                    }),
+                )],
+                storage: vec![(
+                    account,
+                    vec![(SlotHash(H256([4; 32])), Some(U256::from_u64(42)))],
+                )],
+                wiped_storages: vec![],
+            })?
+            .visible
+            .block;
+        db.checkpoint_through(block.hash)?;
+        assert_ne!(block.state_root, EMPTY_TRIE_HASH);
+        Ok(Checkpoint {
+            block_number: 1,
+            block_hash: format!("0x{}", hex::encode(block.hash.0)),
+            state_root: format!("0x{}", hex::encode(block.state_root.0)),
+        })
+    }
+
+    #[test]
+    fn snapshot_round_trip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("source");
+        let checkpoint = fixture(&src)?;
+        let original = fs::read(&src)?;
+        let objects = dir.path().join("objects");
+        let id = pack(&src, &objects)?;
+        assert_eq!(id, pack(&src, &objects)?);
+        assert_eq!(original, fs::read(&src)?);
+        let dest = dir.path().join("restored");
+        restore(&objects, &id, &dest, &checkpoint)?;
+        verify(&dest, &checkpoint)?;
+        assert!(restore(&objects, &id, &dest, &checkpoint).is_err());
+        verify(&dest, &checkpoint)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reject_corruption_and_forged_checkpoint() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("source");
+        let checkpoint = fixture(&src)?;
+        let objects = dir.path().join("objects");
+        let id = pack(&src, &objects)?;
+        let dest = dir.path().join("restored");
+        let mut manifest: Manifest = serde_json::from_slice(&fs::read(objects.join(&id))?)?;
+        manifest.checkpoint.state_root = format!("0x{}", hex::encode(EMPTY_TRIE_HASH.0));
+        let forged = publish(&objects, &serde_json::to_vec(&manifest)?)?;
+        assert!(restore(&objects, &forged, &dest, &manifest.checkpoint).is_err());
+        assert!(!dest.exists());
+        let chunk = objects.join(&manifest.chunks[0]);
+        let mut data = fs::read(&chunk)?;
+        data[0] ^= 1;
+        fs::write(&chunk, data)?;
+        assert!(restore(&objects, &id, &dest, &checkpoint).is_err());
+        assert!(pack(&src, &objects).is_err());
+        fs::remove_file(chunk)?;
+        assert!(restore(&objects, &id, &dest, &checkpoint).is_err());
+        assert!(!dest.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn reject_invalid_identifiers_and_manifests() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert!(object(dir.path(), &"../".repeat(22)).is_err());
+        let id = publish(dir.path(), b"{}")?;
+        fs::write(dir.path().join(&id), b"[]")?;
+        assert!(read_object(dir.path(), &id, MAX_MANIFEST).is_err());
+        Ok(())
+    }
+    #[test]
+    fn repeated_chunks_and_short_tail() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bytes = (CHUNK * 2 + PAGE_SIZE) as u64;
+        let ids = publish_chunks(dir.path(), &mut std::io::repeat(7), bytes)?;
+        assert_eq!(ids.len(), 3);
+        assert_eq!(ids[0], ids[1]);
+        assert_ne!(ids[0], ids[2]);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+        assert_eq!(
+            read_object(dir.path(), &ids[2], PAGE_SIZE as u64)?,
+            vec![7; PAGE_SIZE]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_locked_source() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source");
+        fixture(&path)?;
+        let _writer = PosixFileStore::open(&path)?;
+        let objects = dir.path().join("objects");
+        assert!(pack(&path, &objects).is_err());
+        assert!(!objects.exists());
+        Ok(())
+    }
+}

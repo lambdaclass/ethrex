@@ -3713,6 +3713,7 @@ dependencies = [
  "clap",
  "directories 5.0.1",
  "ethrex-blockchain",
+ "ethrex-clone",
  "ethrex-common",
  "ethrex-config",
  "ethrex-crypto",
@@ -3836,8 +3837,10 @@ version = "35.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "ethrex-storage",
  "ethrexdb",
  "hex",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2",
