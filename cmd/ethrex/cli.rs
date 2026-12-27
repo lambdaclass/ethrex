@@ -1438,7 +1438,20 @@ impl Subcommand {
     pub async fn run(self, opts: &Options) -> eyre::Result<()> {
         #[cfg(feature = "ethrexdb")]
         if let Self::Clone(command) = self {
-            return command.run().map_err(|err| eyre::eyre!("{err:#}"));
+            let host = ethrex_clone::Host {
+                network: |name| {
+                    let network = Network::from(name);
+                    Ok((network.get_genesis()?, network.datadir_suffix()))
+                },
+                data_epoch: |datadir| {
+                    let mode = SyncMode::Snap;
+                    let policy = crate::labs_self_heal::resolve_l1_storage_policy(
+                        datadir, false, None, &mode, false,
+                    )?;
+                    Ok(policy.data_epoch)
+                },
+            };
+            return command.run_with(host).map_err(|err| eyre::eyre!("{err:#}"));
         }
         let network = get_network(opts);
         // For subcommands that touch a network-suffixed datadir, parse and validate `genesis`

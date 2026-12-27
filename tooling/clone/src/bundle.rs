@@ -13,13 +13,32 @@ use std::{collections::BTreeSet, fs, os::unix::fs::OpenOptionsExt};
 
 #[derive(Args, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Anchor {
+pub(crate) struct Anchor {
     #[arg(long)]
     chain_id: u64,
     #[arg(long)]
     genesis_hash: String,
     #[command(flatten)]
-    checkpoint: Checkpoint,
+    pub(crate) checkpoint: Checkpoint,
+}
+
+impl Anchor {
+    pub(crate) fn new(
+        chain_id: u64,
+        genesis: ethrex_common::H256,
+        header: &ethrex_common::types::BlockHeader,
+        hash: ethrex_common::H256,
+    ) -> Self {
+        Self {
+            chain_id,
+            genesis_hash: format!("{genesis:#x}"),
+            checkpoint: Checkpoint {
+                block_number: header.number,
+                block_hash: format!("{hash:#x}"),
+                state_root: format!("{:#x}", header.state_root),
+            },
+        }
+    }
 }
 
 #[derive(Args, Debug)]
@@ -66,25 +85,25 @@ struct HistoryTip {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Bundle {
-    version: u8,
-    anchor: Anchor,
-    state_manifest: String,
-    files: Vec<Sidecar>,
+pub(crate) struct Bundle {
+    pub(crate) version: u8,
+    pub(crate) anchor: Anchor,
+    pub(crate) state_manifest: String,
+    pub(crate) files: Vec<Sidecar>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Sidecar {
-    name: String,
-    bytes: u64,
-    chunks: Vec<String>,
+pub(crate) struct Sidecar {
+    pub(crate) name: String,
+    pub(crate) bytes: u64,
+    pub(crate) chunks: Vec<String>,
 }
 
 // Version 2 contained flat RocksDB files. Never interpret them as native history.
-const BUNDLE_VERSION: u8 = 3;
+pub(crate) const BUNDLE_VERSION: u8 = 3;
 
-fn allowed(name: &str) -> bool {
+pub(crate) fn allowed(name: &str) -> bool {
     matches!(
         name,
         STORE_METADATA_FILENAME | STORAGE_META_FILENAME | ETHREXDB_CODE_FILENAME
@@ -142,7 +161,7 @@ fn copy_file(source: &Path, target: &Path) -> Result<()> {
 // either side can hold the database without the node's record, or the reverse.
 const MIGRATION_MARKER: &str = ".ethrex_migration_in_progress";
 
-fn check_layout(dir: &Path) -> Result<()> {
+pub(crate) fn check_layout(dir: &Path) -> Result<()> {
     let resolved = dir.canonicalize()?;
     if let Some(base) = resolved.parent() {
         match base.join(MIGRATION_MARKER).symlink_metadata() {
@@ -245,15 +264,8 @@ fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
         genesis_header.number == 0 && genesis_header.hash() == genesis,
         "invalid canonical genesis header"
     );
-    let anchor = Anchor {
-        chain_id: store.get_chain_config().chain_id,
-        genesis_hash: format!("{genesis:#x}"),
-        checkpoint: Checkpoint {
-            block_number: header.number,
-            block_hash: format!("{:#x}", header.hash()),
-            state_root: format!("{:#x}", header.state_root),
-        },
-    };
+    let chain_id = store.get_chain_config().chain_id;
+    let anchor = Anchor::new(chain_id, genesis, &header, header.hash());
     check_node_record(dir, &anchor)?;
     timed("checked code slab", || {
         Ok(store.verify_snapshot_code_slab()?)
@@ -431,9 +443,11 @@ pub(super) fn local(source: &Path, destination: &Path, expected: &Trust) -> Resu
     })
 }
 
-pub(super) fn pack_dir(source: &Path, objects: &Path) -> Result<String> {
+/// Pack a stopped datadir. With `index`, also list the snapshot in `index.json` for downloads and
+/// keep that many of the newest entries.
+pub(super) fn pack_dir(source: &Path, objects: &Path, index: Option<usize>) -> Result<String> {
     outside_source(source, objects)?;
-    let (_guard, anchor, _) = mount(source)?;
+    let (guard, anchor, _) = mount(source)?;
     let state_manifest = pack(&source.join(ETHREXDB_STATE_FILENAME), objects)?;
     let state: Manifest =
         serde_json::from_slice(&read_object(objects, &state_manifest, MAX_MANIFEST)?)?;
@@ -469,6 +483,12 @@ pub(super) fn pack_dir(source: &Path, objects: &Path) -> Result<String> {
     dir.sync_all()?;
     let id = publish(objects, &data)?;
     dir.sync_all()?;
+    if let Some(keep) = index {
+        let header = guard.try_get_latest_block_header()?;
+        timed("listed the snapshot", || {
+            crate::download::add_to_index(source, objects, &id, &header, keep)
+        })?;
+    }
     Ok(id)
 }
 

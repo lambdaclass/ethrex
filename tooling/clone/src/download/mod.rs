@@ -1,0 +1,722 @@
+//! Bootstrap a datadir from a snapshot on a host that is not trusted.
+//! See `docs/l1/architecture/clone_download.md` for the design and its trust model.
+mod anchor;
+mod fetch;
+mod import;
+pub(crate) mod source;
+mod state;
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    CHUNK, MAX_MANIFEST, Manifest,
+    bundle::{self, Bundle, Sidecar},
+    object, timed,
+};
+use anchor::{Answer, BeaconNode, ask_all};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use clap::Args;
+use ethrex_common::{
+    H256,
+    types::{BlockHeader, Genesis},
+};
+use ethrex_crypto::NativeCrypto;
+use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
+use ethrex_storage::{
+    CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_STATE_FILENAME, STORAGE_META_FILENAME,
+    configured_external_code_slab_paths, offline_import::HistoryArchive,
+};
+use ethrexdb::PAGE_SIZE;
+use import::Target;
+use rayon::prelude::*;
+use rustix::fs::{CWD, OFlags, RenameFlags, renameat_with, statvfs};
+use serde::{Deserialize, Serialize};
+use source::{FetchError, HttpSource, Source};
+use std::{
+    collections::BTreeSet,
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const INDEX: &str = "index.json";
+const INDEX_VERSION: u8 = 1;
+const MAX_INDEX: u64 = 1024 * 1024;
+const MAX_ENTRIES: usize = 64;
+const MAX_FILES: usize = 65_536;
+const MAX_JOBS: usize = 64;
+const GB: u64 = 1_000_000_000;
+
+/// A network's genesis and the name of its directory inside a node's `--datadir`.
+pub type Network = (Genesis, Option<String>);
+
+/// What the program around this library knows about networks and its own settings.
+pub struct Host {
+    /// Resolve a network name or genesis path.
+    pub network: fn(&str) -> Result<Network>,
+    /// The data epoch a new node would record in this datadir.
+    pub data_epoch: fn(&Path) -> Result<Option<String>>,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Self {
+            network: |path| {
+                let genesis = Genesis::try_from(Path::new(path))?;
+                let name = format!("chain-{}", genesis.config.chain_id);
+                Ok((genesis, Some(name)))
+            },
+            data_epoch: |_| Ok(None),
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct Download {
+    /// Address that holds index.json and the snapshot objects.
+    source: String,
+    /// New datadir to create, for example ./data/mainnet for `--datadir ./data`.
+    destination: PathBuf,
+    /// Network name or trusted genesis file.
+    #[arg(long)]
+    network: String,
+    /// Synced beacon node that says which blocks are finalized. Repeat to require agreement.
+    #[arg(
+        long = "beacon-url",
+        required_unless_present = "block_hash",
+        conflicts_with = "block_hash"
+    )]
+    beacon_urls: Vec<String>,
+    /// Hash of a finalized execution block from a source you trust, instead of a beacon node.
+    #[arg(long)]
+    block_hash: Option<String>,
+    /// Allow plain http to a beacon node on another machine.
+    #[arg(long, requires = "beacon_urls")]
+    allow_insecure_beacon: bool,
+    /// Use only this snapshot from the index.
+    #[arg(long)]
+    manifest: Option<String>,
+    /// Fail unless bodies and receipts reach back to this block.
+    #[arg(long)]
+    require_history_from: Option<u64>,
+    /// Refuse snapshots of blocks older than this.
+    #[arg(long, default_value_t = 7)]
+    max_age_days: u64,
+    /// Refuse snapshots larger than this.
+    #[arg(long, default_value_t = 1024)]
+    max_size_gb: u64,
+    /// Parallel downloads, at most 64.
+    #[arg(long, default_value_t = 16)]
+    jobs: usize,
+    /// Delete an unfinished download of a snapshot that can no longer be used.
+    #[arg(long)]
+    discard_partial: bool,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Index {
+    version: u8,
+    snapshots: Vec<Entry>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    manifest: String,
+    header: String,
+    bytes: u64,
+}
+
+/// An index entry whose header could be read. Nothing about it is trusted yet.
+struct Candidate {
+    manifest: String,
+    header: BlockHeader,
+    hash: H256,
+    bytes: u64,
+}
+
+impl Entry {
+    fn parse(&self) -> Result<Candidate> {
+        object(Path::new(""), &self.manifest)?;
+        let raw = hex::decode(
+            self.header
+                .strip_prefix("0x")
+                .context("header without 0x")?,
+        )?;
+        let header = BlockHeader::decode(&raw)?;
+        Ok(Candidate {
+            manifest: self.manifest.clone(),
+            hash: header.compute_block_hash(&NativeCrypto),
+            header,
+            bytes: self.bytes,
+        })
+    }
+}
+
+/// The snapshot contradicts the trusted block, as opposed to something failing locally.
+#[derive(Debug)]
+struct BadSnapshot(String);
+
+impl std::fmt::Display for BadSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BadSnapshot {}
+
+/// Mark a failure as the snapshot's fault.
+fn bad(err: impl std::fmt::Display) -> anyhow::Error {
+    BadSnapshot(format!("{err:#}")).into()
+}
+
+enum Trust {
+    Beacon(Vec<BeaconNode>),
+    Hash(H256),
+}
+
+impl Trust {
+    fn new(args: &Download) -> Result<Self> {
+        if let Some(hash) = &args.block_hash {
+            let raw = hex::decode(hash.strip_prefix("0x").unwrap_or(hash))?;
+            ensure!(raw.len() == 32, "--block-hash needs 32 bytes");
+            return Ok(Self::Hash(H256::from_slice(&raw)));
+        }
+        Ok(Self::Beacon(
+            args.beacon_urls
+                .iter()
+                .map(|url| BeaconNode::new(url, args.allow_insecure_beacon))
+                .collect::<Result<_>>()?,
+        ))
+    }
+
+    /// Whether the candidate's block is final. The reason is for the user.
+    fn check(&self, candidate: &Candidate) -> Result<std::result::Result<(), String>> {
+        Ok(match self {
+            Self::Hash(hash) if *hash == candidate.hash => Ok(()),
+            Self::Hash(_) => Err("not the block given with --block-hash".into()),
+            Self::Beacon(nodes) => match ask_all(nodes, &candidate.header, candidate.hash)? {
+                Answer::Finalized => Ok(()),
+                Answer::NotFinalized => Err("not finalized yet".into()),
+                Answer::Wrong(why) => Err(format!("NOT ON THE CHAIN: {why}")),
+                Answer::Unknown => Err(
+                    "the beacon node has no block at its slot. Either the index is wrong or the beacon node lacks that part of the chain".into(),
+                ),
+            },
+        })
+    }
+}
+
+/// Private working directory next to the destination, held by one process at a time.
+struct Staging {
+    path: PathBuf,
+    _lock: File,
+}
+
+impl Staging {
+    fn path_for(destination: &Path) -> Result<PathBuf> {
+        let name = destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("the destination needs a plain name")?;
+        Ok(parent(destination).join(format!(".ethrex-clone-download-{name}")))
+    }
+
+    fn open(path: PathBuf) -> Result<Self> {
+        match fs::DirBuilder::new().mode(0o700).create(&path) {
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(&path)?;
+                ensure!(
+                    meta.is_dir() && meta.uid() == rustix::process::geteuid().as_raw(),
+                    "{} is not a directory of yours",
+                    path.display()
+                );
+            }
+            result => result.with_context(|| format!("create {}", path.display()))?,
+        }
+        let lock_path = path.join("lock");
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+            .open(&lock_path)?;
+        lock.try_lock()
+            .map_err(|_| anyhow!("another download into this destination is running"))?;
+        // The previous holder may have deleted the directory just before the lock was taken.
+        let (held, on_disk) = (lock.metadata()?, fs::symlink_metadata(&lock_path)?);
+        ensure!(
+            (held.dev(), held.ino()) == (on_disk.dev(), on_disk.ino()),
+            "another download just finished, try again"
+        );
+        Ok(Self { path, _lock: lock })
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+
+    fn read(&self, name: &str) -> Result<Option<String>> {
+        match fs::read_to_string(self.join(name)) {
+            Ok(text) => Ok(Some(text)),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Replace a small file so that a crash leaves the old or the new contents.
+    fn write(&self, name: &str, text: &str) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.path)?;
+        file.write_all(text.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(self.join(name))?;
+        Ok(File::open(&self.path)?.sync_all()?)
+    }
+
+    fn remove(&self, name: &str) -> Result<()> {
+        let path = self.join(name);
+        let result = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+            Ok(_) => fs::remove_file(path),
+            Err(err) => Err(err),
+        };
+        match result {
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            result => Ok(result?),
+        }
+    }
+
+    /// Forget the current archive, most telling file last.
+    fn discard(&self) -> Result<()> {
+        for name in ["build", "archive", "publishing", "manifest"] {
+            self.remove(name)?;
+        }
+        Ok(())
+    }
+
+    fn rejected(&self) -> Result<BTreeSet<String>> {
+        let text = self.read("rejected")?.unwrap_or_default();
+        Ok(text.lines().map(str::to_owned).collect())
+    }
+
+    fn delete(self) -> Result<()> {
+        Ok(fs::remove_dir_all(&self.path)?)
+    }
+}
+
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+pub(crate) fn run(args: &Download, host: &Host) -> Result<()> {
+    ensure!(
+        (1..=MAX_JOBS).contains(&args.jobs),
+        "--jobs must be between 1 and {MAX_JOBS}"
+    );
+    if let Some(id) = &args.manifest {
+        object(Path::new(""), id)?;
+    }
+    let trust = Trust::new(args)?;
+    let source = HttpSource::new(&args.source)?;
+    let (genesis, name) = (host.network)(&args.network).context("--network")?;
+    let path = Staging::path_for(&args.destination)?;
+    let left = path.symlink_metadata().is_ok();
+    if args.destination.symlink_metadata().is_ok() {
+        ensure!(left, "destination already exists");
+        let staging = Staging::open(path)?;
+        ensure!(
+            staging.read("publishing")?.is_some() && !staging.join("build").try_exists()?,
+            "destination already exists"
+        );
+        // Interrupted after publishing. Only the archive is left to remove.
+        staging.delete()?;
+        eprintln!("clone: the download had already finished, removed its leftovers");
+        return Ok(());
+    }
+    let staging = Staging::open(path)?;
+    let result = attempt(args, host, &trust, &source, &genesis, &staging);
+    match result {
+        Ok(summary) => {
+            staging.delete()?;
+            println!("{summary}");
+            let base = parent(&args.destination).display();
+            let found = args.destination.file_name().and_then(|name| name.to_str());
+            if found == name.as_deref() {
+                eprintln!(
+                    "clone: done. Start the node with --network {} --datadir {base}",
+                    args.network
+                );
+            } else if let Some(name) = name {
+                eprintln!(
+                    "clone: done. With --datadir DIR the node looks in DIR/{name}, so rename the directory first"
+                );
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if staging.read("manifest")?.is_none() && staging.rejected()?.is_empty() {
+                staging.delete()?;
+            }
+            Err(err)
+        }
+    }
+}
+
+fn attempt(
+    args: &Download,
+    host: &Host,
+    trust: &Trust,
+    source: &dyn Source,
+    genesis: &Genesis,
+    staging: &Staging,
+) -> Result<serde_json::Value> {
+    let data_epoch = (host.data_epoch)(&args.destination)?;
+    let chosen = choose(args, trust, source, staging)?;
+    let target = Target {
+        genesis,
+        header: &chosen.header,
+        hash: chosen.hash,
+        data_epoch: data_epoch.as_deref(),
+    };
+    let files = manifests(
+        source,
+        &chosen,
+        &target,
+        args.max_size_gb.saturating_mul(GB),
+    )?;
+    let total: u64 = files.iter().map(|file| file.bytes).sum();
+    let archive = staging.join("archive");
+    staging.write("manifest", &chosen.manifest)?;
+    fs::create_dir_all(archive.join(CHAIN_HISTORY_SUBDIR))?;
+    staging.remove("build")?;
+    let rebuilt = total + total / 20 + GB;
+    require_space(
+        &staging.path,
+        fetch::missing_bytes(&archive, &files) + rebuilt,
+    )?;
+    timed("downloaded", || {
+        fetch::download(source, &archive, &files, args.jobs)
+    })
+    .context("the download is incomplete. Run the same command again to resume it")?;
+    require_space(&staging.path, rebuilt)?;
+
+    let build = staging.join("build");
+    let first = match rebuild(&archive, &build, &target) {
+        Ok(first) => first,
+        Err(err) => return Err(explain(err, staging, &archive, &files, &chosen.manifest)),
+    };
+    if let Some(wanted) = args.require_history_from {
+        ensure!(
+            first <= wanted,
+            "the snapshot has bodies and receipts from block {first} on, not from {wanted}"
+        );
+    }
+    import::seal(&build, &target)?;
+    staging.write("publishing", "")?;
+    renameat_with(CWD, &build, CWD, &args.destination, RenameFlags::NOREPLACE)
+        .context("publish the datadir")?;
+    File::open(parent(&args.destination))
+        .and_then(|dir| dir.sync_all())
+        .context("datadir published, durability unknown")?;
+    Ok(serde_json::json!({
+        "destination": args.destination,
+        "manifest": chosen.manifest,
+        "block_number": chosen.header.number,
+        "block_hash": format!("{:#x}", chosen.hash),
+        "state_root": format!("{:#x}", chosen.header.state_root),
+        "history_from": first,
+    }))
+}
+
+fn rebuild(archive: &Path, build: &Path, target: &Target<'_>) -> Result<u64> {
+    let lock = archive.join(DATADIR_LOCK_FILENAME);
+    if !lock.try_exists()? {
+        File::create_new(lock)?;
+    }
+    bundle::check_layout(archive).map_err(bad)?;
+    fs::DirBuilder::new().mode(0o700).create(build)?;
+    ensure!(
+        configured_external_code_slab_paths(build)?.is_empty(),
+        "unset ETHREXDB_CODE_SLAB_PATH, the new datadir must hold its own bytecode"
+    );
+    import::import(archive, build, target)
+}
+
+/// Decide whether a failed rebuild is the snapshot's fault, and keep what a retry can use.
+fn explain(
+    err: anyhow::Error,
+    staging: &Staging,
+    archive: &Path,
+    files: &[Sidecar],
+    manifest: &str,
+) -> anyhow::Error {
+    if err.downcast_ref::<BadSnapshot>().is_none() {
+        return err.context("rebuilding failed, the download was kept for another try");
+    }
+    match fetch::is_intact(archive, files) {
+        Ok(true) => {
+            let mut rejected = staging.rejected().unwrap_or_default();
+            rejected.insert(manifest.to_owned());
+            let lines = rejected.into_iter().collect::<Vec<_>>().join("\n");
+            if let Err(err) = staging
+                .write("rejected", &lines)
+                .and_then(|()| staging.discard())
+            {
+                eprintln!("clone: could not remove the rejected snapshot: {err:#}");
+            }
+            err.context(format!(
+                "snapshot {manifest} is invalid. It was deleted and will be skipped from now on"
+            ))
+        }
+        Ok(false) => err.context(
+            "the downloaded files changed on disk. Run the same command again to repair them",
+        ),
+        Err(check) => err.context(format!("could not check the download again: {check:#}")),
+    }
+}
+
+fn require_space(dir: &Path, needed: u64) -> Result<()> {
+    let stat = statvfs(dir)?;
+    let free = stat.f_bavail.saturating_mul(stat.f_frsize);
+    ensure!(
+        free >= needed,
+        "{} GB of free disk space needed, {} GB available",
+        needed.div_ceil(GB),
+        free / GB
+    );
+    Ok(())
+}
+
+fn choose(
+    args: &Download,
+    trust: &Trust,
+    source: &dyn Source,
+    staging: &Staging,
+) -> Result<Candidate> {
+    let raw = fetch::get_with_retry(
+        source,
+        INDEX,
+        MAX_INDEX,
+        &AtomicBool::new(false),
+        |_| Ok(()),
+    )
+    .context("read the snapshot index")?;
+    let mut candidates = parse_index(&raw)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let usable = |candidate: &Candidate| -> Result<std::result::Result<(), String>> {
+        let age = now.saturating_sub(candidate.header.timestamp) / 86_400;
+        if age >= args.max_age_days.max(1) {
+            return Ok(Err(format!("{age} days old, see --max-age-days")));
+        }
+        trust.check(candidate)
+    };
+    if let Some(started) = staging.read("manifest")? {
+        let problem = match candidates.iter().position(|c| c.manifest == started) {
+            None => "it is no longer in the index".to_owned(),
+            Some(_) if args.manifest.as_ref().is_some_and(|id| *id != started) => {
+                "--manifest names another one".to_owned()
+            }
+            Some(index) => match usable(&candidates[index])? {
+                Ok(()) => {
+                    eprintln!("clone: resuming snapshot {started}");
+                    return Ok(candidates.swap_remove(index));
+                }
+                Err(why) => why,
+            },
+        };
+        ensure!(
+            args.discard_partial,
+            "an unfinished download of snapshot {started} cannot continue: {problem}. Use --discard-partial to delete it and start again"
+        );
+        staging.discard()?;
+    }
+    let rejected = staging.rejected()?;
+    for candidate in candidates {
+        if args
+            .manifest
+            .as_ref()
+            .is_some_and(|id| *id != candidate.manifest)
+        {
+            continue;
+        }
+        let verdict = if rejected.contains(&candidate.manifest) {
+            Err("rejected by an earlier run".to_owned())
+        } else {
+            usable(&candidate)?
+        };
+        let number = candidate.header.number;
+        match verdict {
+            Ok(()) => {
+                eprintln!(
+                    "clone: block {number} {:#x} is final. Announced size {:.1} GB",
+                    candidate.hash,
+                    candidate.bytes as f64 / 1e9
+                );
+                return Ok(candidate);
+            }
+            Err(why) => eprintln!("clone: skipping the snapshot of block {number}: {why}"),
+        }
+    }
+    bail!("the index has no snapshot that can be used")
+}
+
+/// Entries by block number, newest first.
+fn parse_index(raw: &[u8]) -> Result<Vec<Candidate>> {
+    let index: Index = serde_json::from_slice(raw).context("malformed snapshot index")?;
+    ensure!(
+        index.version == INDEX_VERSION && index.snapshots.len() <= MAX_ENTRIES,
+        "unsupported snapshot index"
+    );
+    let mut candidates = Vec::new();
+    for entry in &index.snapshots {
+        match entry.parse() {
+            Ok(candidate) => candidates.push(candidate),
+            Err(err) => eprintln!("clone: skipping a malformed index entry: {err:#}"),
+        }
+    }
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.header.number));
+    Ok(candidates)
+}
+
+/// Read both manifests and return the archive's files, or fail on anything out of bounds.
+fn manifests(
+    source: &dyn Source,
+    chosen: &Candidate,
+    target: &Target<'_>,
+    max_size: u64,
+) -> Result<Vec<Sidecar>> {
+    let fetch = |id: &str| -> Result<Vec<u8>, FetchError> {
+        fetch::get_hashed(source, id, MAX_MANIFEST, None, &AtomicBool::new(false))
+    };
+    let bundle: Bundle = serde_json::from_slice(&fetch(&chosen.manifest)?)
+        .context("malformed directory manifest")?;
+    let anchor = bundle::Anchor::new(
+        target.genesis.config.chain_id,
+        target.genesis.get_block().hash(),
+        target.header,
+        target.hash,
+    );
+    ensure!(
+        bundle.version == bundle::BUNDLE_VERSION && bundle.anchor == anchor,
+        "the manifest is for another block, chain or format"
+    );
+    object(Path::new(""), &bundle.state_manifest)?;
+    let state: Manifest = serde_json::from_slice(&fetch(&bundle.state_manifest)?)
+        .context("malformed state manifest")?;
+    ensure!(
+        state.version == 1
+            && state.checkpoint == anchor.checkpoint
+            && state.bytes >= 2 * PAGE_SIZE as u64
+            && state.bytes.is_multiple_of(PAGE_SIZE as u64),
+        "invalid state manifest"
+    );
+    let mut files = vec![Sidecar {
+        name: ETHREXDB_STATE_FILENAME.into(),
+        bytes: state.bytes,
+        chunks: state.chunks,
+    }];
+    ensure!(bundle.files.len() < MAX_FILES, "too many files");
+    let (mut names, mut total) = (BTreeSet::new(), 0u64);
+    for file in bundle.files {
+        ensure!(
+            bundle::allowed(&file.name) && names.insert(file.name.clone()),
+            "invalid or duplicate file name"
+        );
+        // The new datadir gets its own record.
+        if file.name != STORAGE_META_FILENAME {
+            files.push(file);
+        }
+    }
+    for file in &files {
+        ensure!(
+            file.bytes.div_ceil(CHUNK as u64) == file.chunks.len() as u64,
+            "invalid file length"
+        );
+        for id in &file.chunks {
+            object(Path::new(""), id)?;
+        }
+        total = total
+            .checked_add(file.bytes)
+            .filter(|total| *total <= max_size)
+            .context("the snapshot is larger than --max-size-gb allows")?;
+    }
+    Ok(files)
+}
+
+/// Publisher side: check what clients will import, then list the snapshot in `index.json`.
+pub(crate) fn add_to_index(
+    datadir: &Path,
+    objects: &Path,
+    manifest: &str,
+    header: &BlockHeader,
+    keep: usize,
+) -> Result<()> {
+    ensure!(
+        (1..=MAX_ENTRIES).contains(&keep),
+        "keep between 1 and {MAX_ENTRIES} snapshots"
+    );
+    let history = HistoryArchive::open(datadir)?;
+    let mut first = header.number + 1;
+    'range: while first > 1 {
+        let low = first.saturating_sub(64).max(1);
+        let checked = history
+            .canonical_headers(low..=first - 1)?
+            .into_par_iter()
+            .rev()
+            .map(|header| history.block_data(&header).map(|data| data.err()))
+            .collect::<Result<Vec<_>, _>>()?;
+        for problem in checked {
+            if let Some(why) = problem {
+                eprintln!("clone: history starts above block {}: {why}", first - 1);
+                break 'range;
+            }
+            first -= 1;
+        }
+    }
+    ensure!(
+        first <= header.number,
+        "clients need the body and receipts of block {}",
+        header.number
+    );
+    eprintln!("clone: clients can import bodies and receipts from block {first}");
+
+    let read = |id: &str| crate::read_object(objects, id, MAX_MANIFEST);
+    let bundle: Bundle = serde_json::from_slice(&read(manifest)?)?;
+    let state: Manifest = serde_json::from_slice(&read(&bundle.state_manifest)?)?;
+    let path = objects.join(INDEX);
+    let mut index = match fs::read(&path) {
+        Ok(raw) => serde_json::from_slice(&raw).context("malformed index.json")?,
+        Err(err) if err.kind() == ErrorKind::NotFound => Index {
+            version: INDEX_VERSION,
+            ..Default::default()
+        },
+        Err(err) => return Err(err.into()),
+    };
+    ensure!(index.version == INDEX_VERSION, "unsupported index.json");
+    index.snapshots.retain(|entry| entry.manifest != manifest);
+    index.snapshots.push(Entry {
+        manifest: manifest.to_owned(),
+        header: format!("0x{}", hex::encode(header.encode_to_vec())),
+        bytes: state.bytes + bundle.files.iter().map(|file| file.bytes).sum::<u64>(),
+    });
+    let mut numbered = index
+        .snapshots
+        .into_iter()
+        .map(|entry| Ok((entry.parse()?.header.number, entry)))
+        .collect::<Result<Vec<_>>>()?;
+    numbered.sort_by_key(|(number, _)| std::cmp::Reverse(*number));
+    numbered.truncate(keep);
+    index.snapshots = numbered.into_iter().map(|(_, entry)| entry).collect();
+    let mut file = tempfile::NamedTempFile::new_in(objects)?;
+    file.write_all(&serde_json::to_vec_pretty(&index)?)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(File::open(objects)?.sync_all()?)
+}

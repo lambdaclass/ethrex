@@ -161,6 +161,7 @@ axum.workspace = true
 ethrex-blockchain = { workspace = true, features = ["testing"] }
 ethrex-storage = { workspace = true, features = ["testing"] }
 ethrex-trie.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 
 [lints]

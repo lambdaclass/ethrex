@@ -38,7 +38,23 @@ enum Command {
     Inspect { directory: PathBuf },
     /// Snapshot a stopped pure EthrexDB datadir, including history and managed bytecode.
     #[cfg(all(feature = "datadir", target_os = "linux"))]
-    PackDir { source: PathBuf, objects: PathBuf },
+    PackDir {
+        source: PathBuf,
+        objects: PathBuf,
+        /// List the snapshot in index.json, which `clone download` reads.
+        #[arg(long)]
+        index: bool,
+        /// How many of the newest snapshots index.json lists.
+        #[arg(long, default_value_t = 3, requires = "index")]
+        keep: usize,
+    },
+    /// Build a new datadir from a snapshot on an untrusted web or S3 host.
+    ///
+    /// Only a finalized block hash is trusted, from your own synced beacon node or from
+    /// --block-hash. Everything downloaded is checked against it. Set
+    /// ETHREX_CLONE_S3_ACCESS_KEY_ID and ETHREX_CLONE_S3_SECRET_ACCESS_KEY for a private bucket.
+    #[cfg(all(feature = "datadir", target_os = "linux"))]
+    Download(Box<download::Download>),
     /// Reassemble and verify a complete directory, publishing it without replacement.
     #[cfg(all(feature = "datadir", target_os = "linux"))]
     RestoreDir {
@@ -310,9 +326,32 @@ fn assemble(
 
 #[cfg(all(feature = "datadir", target_os = "linux"))]
 mod bundle;
+#[cfg(all(feature = "datadir", target_os = "linux"))]
+mod download;
+#[cfg(all(feature = "datadir", target_os = "linux"))]
+pub use download::Host;
 
 impl CloneCommand {
+    #[cfg(all(feature = "datadir", target_os = "linux"))]
     pub fn run(self) -> Result<()> {
+        self.run_with(Host::default())
+    }
+
+    #[cfg(not(all(feature = "datadir", target_os = "linux")))]
+    pub fn run(self) -> Result<()> {
+        self.execute()
+    }
+
+    /// Run with the networks and settings of the surrounding program.
+    #[cfg(all(feature = "datadir", target_os = "linux"))]
+    pub fn run_with(self, host: Host) -> Result<()> {
+        self.execute(host)
+    }
+
+    fn execute(
+        self,
+        #[cfg(all(feature = "datadir", target_os = "linux"))] host: Host,
+    ) -> Result<()> {
         match self.command {
             #[cfg(all(feature = "datadir", target_os = "linux"))]
             Command::Local {
@@ -323,9 +362,24 @@ impl CloneCommand {
             #[cfg(all(feature = "datadir", target_os = "linux"))]
             Command::Inspect { directory } => bundle::inspect(&directory)?,
             #[cfg(all(feature = "datadir", target_os = "linux"))]
-            Command::PackDir { source, objects } => {
-                println!("{}", bundle::pack_dir(&source, &objects)?)
-            }
+            Command::PackDir {
+                source,
+                objects,
+                index,
+                keep,
+            } => println!(
+                "{}",
+                bundle::pack_dir(&source, &objects, index.then_some(keep))?
+            ),
+            // On its own thread: the caller may be inside an async runtime, where neither the
+            // blocking HTTP client nor another runtime can be used.
+            #[cfg(all(feature = "datadir", target_os = "linux"))]
+            Command::Download(args) => std::thread::scope(|scope| {
+                scope
+                    .spawn(|| download::run(&args, &host))
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("the download crashed"))?
+            })?,
             #[cfg(all(feature = "datadir", target_os = "linux"))]
             Command::RestoreDir {
                 objects,
