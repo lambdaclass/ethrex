@@ -330,17 +330,38 @@ impl PeerHandler {
         const MAX_PEERS_TO_ASK: usize = 5;
         const MAX_RETRIES: i32 = 3;
 
+        // A peer that serves old headers well ranks high even if it does not know the sync head
+        // (e.g. a client that stopped at an earlier fork), so each retry asks other peers.
+        let mut asked_peers: Vec<H256> = Vec::new();
+
         while sync_head_number == 0 {
             if retries > MAX_RETRIES {
                 // sync_head is unknown to our peers
                 return Ok(None);
             }
-            let peers = self
+            let mut peers = self
                 .peer_table
-                .get_best_n_peers(SUPPORTED_ETH_CAPABILITIES.to_vec(), MAX_PEERS_TO_ASK)
+                .get_best_n_peers(
+                    SUPPORTED_ETH_CAPABILITIES.to_vec(),
+                    asked_peers.clone(),
+                    MAX_PEERS_TO_ASK,
+                )
                 .await?;
+            if peers.is_empty() && !asked_peers.is_empty() {
+                // Every peer was asked: start over, since they may have imported the head by now.
+                asked_peers.clear();
+                peers = self
+                    .peer_table
+                    .get_best_n_peers(
+                        SUPPORTED_ETH_CAPABILITIES.to_vec(),
+                        Vec::new(),
+                        MAX_PEERS_TO_ASK,
+                    )
+                    .await?;
+            }
 
             let selected_peers: Vec<_> = peers.iter().map(|(id, _, _)| *id).collect();
+            asked_peers.extend(&selected_peers);
             debug!(
                 retry = retries,
                 peers_selected = ?selected_peers,
@@ -363,6 +384,7 @@ impl PeerHandler {
                     Err(err) => {
                         #[cfg(feature = "metrics")]
                         ethrex_metrics::sync::METRICS_SYNC.inc_header_resolution("timeout");
+                        self.peer_table.record_failure(peer_id)?;
                         debug!(
                             "Sync Log 13: Failed to retrieve sync head block number from peer {peer_id}: {err}"
                         );
@@ -2392,6 +2414,14 @@ mod tests {
         peers: u8,
         answer: impl Fn(RLPxMessage) -> Option<RLPxMessage> + Clone + Send + Sync + 'static,
     ) -> PeerHandler {
+        handler_with_distinct_peers(peers, move |_, request| answer(request)).await
+    }
+
+    /// [`handler_with_peers`] whose answers also depend on which peer, by id, is asked.
+    async fn handler_with_distinct_peers(
+        peers: u8,
+        answer: impl Fn(H256, RLPxMessage) -> Option<RLPxMessage> + Clone + Send + Sync + 'static,
+    ) -> PeerHandler {
         let store = Store::new("", EngineType::InMemory).expect("in-memory store");
         let node = |key: u8| {
             let key = SecretKey::from_slice(&[key; 32]).expect("key");
@@ -2418,10 +2448,11 @@ mod tests {
                 .expect("peer table")
                 .expect("a new peer");
             let answer = answer.clone();
+            let peer_id = node(peer).node_id();
             tokio::spawn(async move {
                 let permits = Arc::new(Semaphore::new(1));
                 while let Some(item) = outbound.recv().await {
-                    if let Some(response) = answer(item.message) {
+                    if let Some(response) = answer(peer_id, item.message) {
                         let permit = Arc::clone(&permits).acquire_owned().await.expect("permit");
                         connection
                             .incoming_message_for_test(response, permit)
@@ -2445,6 +2476,96 @@ mod tests {
         )
         .expect("context");
         PeerHandler::new(table, RLPxInitiator::spawn(context))
+    }
+
+    /// The best-scored peers may be stale: they serve old headers but do not know the sync head.
+    /// Resolving the head SHALL move on to the other peers, and lower the score of the stale
+    /// ones, instead of asking the same top peers until it gives up.
+    #[tokio::test]
+    async fn sync_head_is_resolved_past_stale_top_scored_peers() {
+        const PEERS: u8 = 12;
+        let headers = chain(H256::zero(), 1, 10, 0);
+        let head = headers.last().unwrap().hash();
+        // The first peer asked for the head is stale, and so is every later one but the last.
+        let asked: Arc<Mutex<Vec<H256>>> = Arc::default();
+        let mut handler = {
+            let asked = Arc::clone(&asked);
+            handler_with_distinct_peers(PEERS, move |peer_id, request| {
+                let RLPxMessage::GetBlockHeaders(request) = request else {
+                    return None;
+                };
+                let block_headers = match request.startblock {
+                    HashOrNumber::Hash(_) => {
+                        let mut asked = asked.lock().unwrap();
+                        asked.push(peer_id);
+                        let distinct: HashSet<_> = asked.iter().collect();
+                        if distinct.len() == usize::from(PEERS) {
+                            vec![headers.last().unwrap().clone()]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    HashOrNumber::Number(start) => headers
+                        .iter()
+                        .filter(|header| header.number >= start)
+                        .take(request.limit as usize)
+                        .cloned()
+                        .collect(),
+                };
+                Some(RLPxMessage::BlockHeaders(BlockHeaders {
+                    id: request.id,
+                    block_headers,
+                }))
+            })
+            .await
+        };
+
+        let received = handler
+            .request_block_headers(1, head)
+            .await
+            .expect("no peer table error")
+            .expect("the sync head is known to a peer");
+        assert_eq!(received.len(), 10);
+        assert_eq!(received.last().unwrap().hash(), head);
+
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), usize::from(PEERS), "a peer was asked twice");
+        let first_score = handler
+            .peer_table
+            .get_score(asked[0])
+            .await
+            .expect("peer table");
+        assert!(
+            first_score < 0,
+            "a stale peer kept its score: {first_score}"
+        );
+    }
+
+    /// With fewer peers than a call may ask, all SHALL be asked again: a peer that did not know
+    /// the sync head may have imported it since.
+    #[tokio::test]
+    async fn sync_head_resolution_asks_again_when_every_peer_was_tried() {
+        let asked = Arc::new(Mutex::new(0));
+        let mut handler = {
+            let asked = Arc::clone(&asked);
+            handler_with_peers(2, move |request| {
+                let RLPxMessage::GetBlockHeaders(request) = request else {
+                    return None;
+                };
+                *asked.lock().unwrap() += 1;
+                Some(RLPxMessage::BlockHeaders(BlockHeaders {
+                    id: request.id,
+                    block_headers: Vec::new(),
+                }))
+            })
+            .await
+        };
+        let received = handler
+            .request_block_headers(1, H256::repeat_byte(1))
+            .await
+            .expect("no peer table error");
+        assert!(received.is_none());
+        assert_eq!(*asked.lock().unwrap(), 6);
     }
 
     /// What peers were asked for a block: its receipts from the first on, the rest of its
