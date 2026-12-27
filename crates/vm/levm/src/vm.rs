@@ -8170,15 +8170,20 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
                     expected[base + 63] = output;
                 }
                 let mut gas = None;
-                // The pending delegate must miss first, since running it scans it.
-                for (seeded, fail) in [(false, false), (true, false), (false, true)] {
+                // Running the pending delegate scans it, so only its first pass differs.
+                let passes = [(false, false), (true, false), (false, true)];
+                for (seeded, fail) in passes.into_iter().take(if ready { 3 } else { 1 }) {
                     let mut accounts = FxHashMap::default();
                     for (who, bytecode) in [
                         (ORIGIN, Code::default()),
                         (RECIPIENT, code(parent.clone())),
                         (DELEGATED, indicator(DELEGATE)),
                         (DELEGATE, target.clone()),
-                        (OTHER, answer(0xf3)),
+                        // Unlike any target, so it cannot replace the seeded handle.
+                        (
+                            OTHER,
+                            code(vec![0x60, 43, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3]),
+                        ),
                     ] {
                         accounts.insert(
                             addr(who),
