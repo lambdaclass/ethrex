@@ -8084,9 +8084,14 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
 
     /// Force a real store miss for the delegate and compare against a preseeded
     /// code map. Both calls must observe the same result across frame returns.
+    /// Only a ready delegate loaded by the CALL gets its own handle, and a failed
+    /// load is reported without caching anything.
     #[test]
     fn delegated_code_miss_matches_seeded_return_revert_and_single_hop() -> Result<(), VMError> {
-        struct DelegateStore(Code);
+        struct DelegateStore {
+            code: Code,
+            fail: bool,
+        }
         impl crate::db::Database for DelegateStore {
             fn get_account_state(
                 &self,
@@ -8104,13 +8109,16 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
                 Ok(ChainConfig::default())
             }
             fn get_account_code(&self, hash: H256) -> Result<Code, DatabaseError> {
-                assert_eq!(hash, self.0.hash);
-                Ok(self.0.clone())
+                assert_eq!(hash, self.code.hash);
+                if self.fail {
+                    return Err(DatabaseError::Custom("delegate load".to_owned()));
+                }
+                Ok(self.code.clone())
             }
             fn get_code_metadata(&self, hash: H256) -> Result<CodeMetadata, DatabaseError> {
-                assert_eq!(hash, self.0.hash);
+                assert_eq!(hash, self.code.hash);
                 Ok(CodeMetadata {
-                    length: self.0.code().len() as u64,
+                    length: self.code.code().len() as u64,
                 })
             }
         }
@@ -8126,6 +8134,12 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
             )
         };
         let answer = |op| code(vec![0x60, 42, 0x5f, 0x52, 0x60, 32, 0x5f, op]);
+        // Jump over an INVALID, so the answer needs the delegate's bitmap.
+        let jumping = || {
+            code(vec![
+                0x60, 4, 0x56, 0xfe, 0x5b, 0x60, 42, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3,
+            ])
+        };
         for op in [0xf1, 0xf2, 0xf4, 0xfa] {
             let mut parent = Vec::new();
             for offset in [0u8, 64] {
@@ -8139,20 +8153,25 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
                 parent.extend([0x61, 0x7f, 0xff, op, 0x60, offset, 0x52]);
             }
             parent.extend([0x60, 128, 0x5f, 0xf3]);
-            for (target, success, output) in [
-                (answer(0xf3), 1, 42),
-                (answer(0xfd), 0, 42),
-                (indicator(OTHER), 0, 0),
+            for (target, ready, success, output) in [
+                (answer(0xf3), true, 1, 42),
+                (answer(0xfd), true, 0, 42),
+                (indicator(OTHER), true, 0, 0),
+                (jumping(), true, 1, 42),
+                (jumping(), false, 1, 42),
             ] {
-                // Exercise the ready-bitmap path, including the empty bitmap.
-                let _ = target.jumpdests();
+                // The ready-bitmap path includes the empty bitmap.
+                if ready {
+                    let _ = target.jumpdests();
+                }
                 let mut expected = [0u8; 128];
                 for base in [0usize, 64] {
                     expected[base + 31] = success;
                     expected[base + 63] = output;
                 }
                 let mut gas = None;
-                for seeded in [false, true] {
+                // The pending delegate must miss first, since running it scans it.
+                for (seeded, fail) in [(false, false), (true, false), (false, true)] {
                     let mut accounts = FxHashMap::default();
                     for (who, bytecode) in [
                         (ORIGIN, Code::default()),
@@ -8167,7 +8186,10 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
                         );
                     }
                     let mut db = GeneralizedDatabase::new_with_account_state(
-                        Arc::new(DelegateStore(target.clone())),
+                        Arc::new(DelegateStore {
+                            code: target.clone(),
+                            fail,
+                        }),
                         accounts,
                     );
                     if !seeded {
@@ -8185,7 +8207,21 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
                         ethrex_crypto::native_crypto(),
                         None,
                     )?;
-                    let report = vm.execute()?;
+                    let result = vm.execute();
+                    drop(vm);
+                    if fail {
+                        assert!(
+                            matches!(
+                                &result,
+                                Err(VMError::Internal(err))
+                                    if matches!(**err, InternalError::Database(_))
+                            ),
+                            "{op:#x}: {result:?}"
+                        );
+                        assert!(!db.codes.contains_key(&target.hash));
+                        continue;
+                    }
+                    let report = result?;
                     assert!(report.is_success(), "{op:#x}: {:?}", report.result);
                     assert_eq!(
                         report.output.as_ref(),
@@ -8193,6 +8229,11 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
                         "{op:#x}, seeded={seeded}"
                     );
                     assert_eq!(*gas.get_or_insert(report.gas_used), report.gas_used);
+                    assert_eq!(
+                        db.codes[&target.hash].shares_handle(&target),
+                        seeded || !ready,
+                        "{op:#x}, seeded={seeded}, ready={ready}"
+                    );
                 }
             }
         }

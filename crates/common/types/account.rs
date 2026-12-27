@@ -354,6 +354,11 @@ impl Code {
         self
     }
 
+    /// Whether both handles use the same reference count, not merely equal code.
+    pub fn shares_handle(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.data, &other.data)
+    }
+
     /// Checks initialization without scanning the code.
     #[inline]
     pub fn has_computed_jumpdests(&self) -> bool {
