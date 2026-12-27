@@ -243,6 +243,12 @@ impl BlockFetcher {
                 )));
             }
 
+            let Some(_peer_work) = self.sequencer_state.begin_peer_work() else {
+                return Err(BlockFetcherError::RetrievalError(
+                    "leadership changed during fetch".into(),
+                ));
+            };
+            let _publication = self.store.lock_l2_publication().await?;
             let first_block = batch.blocks.first().map(|block| block.header.number);
             if first_block != self.next_block_after_batch_before(batch_number).await? {
                 return Err(BlockFetcherError::WrongBatchCalldata(format!(
@@ -296,6 +302,16 @@ impl BlockFetcher {
             // L1 only has the fee configs of the blocks in blobs, so they are taken to have been
             // produced with the one of this node. If they weren't, and it matters to a block, its
             // execution doesn't lead to what its header has, and this fails.
+            let journaled = self.store.l2_journal_enabled();
+            let speculative = journaled.then(|| {
+                ethrex_storage::speculative_block::SpeculativeBlock::new(
+                    &self.store,
+                    self.store.inline_merkle_v2_generation(),
+                    &normalized.header,
+                )
+            });
+            let payload =
+                journaled.then(|| ethrex_rlp::encode::RLPEncode::encode_to_vec(&normalized));
             self.blockchain.add_l2_block(normalized, fee_config)?;
 
             let block_hash = block.hash();
@@ -305,6 +321,11 @@ impl BlockFetcher {
                 .store_fee_config_by_block(block_hash, fee_config)
                 .await?;
 
+            if let (Some(speculative), Some(payload)) = (speculative, payload) {
+                self.store.append_l2_journal(&block.header, &payload)?;
+                apply_fork_choice(&self.store, block_hash, block_hash, block_hash, None).await?;
+                speculative.published();
+            }
             info!(
                 "Added fetched block {} with hash {block_hash:#x}",
                 block.header.number,
@@ -894,6 +915,41 @@ mod tests {
         assert_eq!(node.last_l1_block_fetched, 5.into());
         let logs_read_from = l1.lock().unwrap().logs_read_from.clone();
         assert_eq!(logs_read_from, [1, 1, 1, 3, 3, 3, 5, 5]);
+    }
+
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn fetched_batch_keeps_the_journal_contiguous_for_the_next_leader() {
+        let mut h = harness().await;
+        let batches = committed_batches(&mut h, &[3, 1]).await;
+        let l1 = l1_with(&h, &batches).await;
+        let mut node = new_node(&h, l1, FeeConfig::default()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("ethrexdb.journal");
+        let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
+        store.add_initial_state(h.genesis().clone()).await.unwrap();
+        store.attach_l2_journal(&journal, true).unwrap();
+        node.blockchain = Arc::new(Blockchain::new(
+            store.clone(),
+            node.blockchain.options.clone(),
+        ));
+        node.store = store.clone();
+        let first = &batches.first().unwrap().2;
+        node.store_batch(first).await.unwrap();
+        node.store_batch(first).await.unwrap();
+        let next = batches.last().unwrap().2.last().unwrap();
+        node.blockchain
+            .add_l2_block(next.clone(), FeeConfig::default())
+            .unwrap();
+        store.journal_import(next).unwrap();
+        drop(node);
+        store.shutdown().await.unwrap();
+        drop(store);
+        let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
+        store.add_initial_state(h.genesis().clone()).await.unwrap();
+        let replay = store.attach_l2_journal(&journal, false).unwrap();
+        assert_eq!(replay.last().unwrap().hash(), next.hash());
+        assert_eq!(replay.len(), 4);
     }
 
     /// They can come from a peer, or have been left there by an attempt that failed to seal them.

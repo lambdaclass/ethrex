@@ -4827,6 +4827,8 @@ pub struct Store {
     /// Serializes concurrent `forkchoice_update` callers so that the cache
     /// update and the DB write transaction remain mutually ordered.
     fcu_lock: Arc<tokio::sync::Mutex<()>>,
+    l2_publication: Arc<tokio::sync::Mutex<()>>,
+    l2_recovery_required: Arc<std::sync::atomic::AtomicBool>,
 
     /// Canonical safe-commit state root, computed after each forkchoice update.
     ///
@@ -9457,6 +9459,102 @@ impl Store {
         }
         Ok(())
     }
+    /// Serialize execution through publication with rewinds, including across Store clones.
+    pub async fn lock_l2_publication(
+        &self,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, StoreError> {
+        let guard = self.l2_publication.clone().lock_owned().await;
+        if self
+            .l2_recovery_required
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(StoreError::Custom(
+                "L2 recovery required before publication; restart the node".into(),
+            ));
+        }
+        Ok(guard)
+    }
+
+    pub fn l2_recovery_required(&self) -> bool {
+        self.l2_recovery_required
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn require_l2_recovery(&self) {
+        self.l2_recovery_required
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The history WAL is the coordinator for native, journal and rollup SQL recovery.
+    /// Only clear this record after all three agree. A failed/cancelled rewind fences
+    /// every publisher until startup finishes it.
+    pub fn begin_l2_rewind(&self, batch: u64, header: &BlockHeader) -> Result<(), StoreError> {
+        self.drain_persist_worker_sync()?;
+        let hash = header.hash();
+        if self.get_canonical_block_hash_sync(header.number)? != Some(hash)
+            || !self.inline_merkle_v2_can_extend_block(header.number, hash, header.state_root)
+            || self
+                .inline_merkle_v2_rollback_floor()
+                .is_none_or(|floor| header.number < floor)
+        {
+            return Err(StoreError::Custom(format!(
+                "L2 rewind target {} is unavailable or below the rollback floor",
+                header.number
+            )));
+        }
+        let journaled = self.l2_journal_enabled();
+        if journaled {
+            self.backend.rewind_l2_journal(header, false)?;
+        }
+        self.require_l2_recovery();
+        let mut tx = self.backend.begin_write()?;
+        tx.put(
+            MISC_VALUES,
+            b"l2_rewind_v1",
+            &(batch, hash, journaled).encode_to_vec(),
+        )?;
+        tx.commit()?;
+        self.backend.sync_wal()?;
+        self.apply_l2_rewind(header)
+    }
+
+    pub fn apply_l2_rewind(&self, header: &BlockHeader) -> Result<(), StoreError> {
+        if self.l2_journal_enabled() {
+            self.backend.rewind_l2_journal(header, true)
+        } else {
+            self.rollback_inline_merkle_v2_to_block(header.number, header.hash(), header.state_root)
+        }
+    }
+
+    pub fn pending_l2_rewind(&self) -> Result<Option<(u64, H256, bool)>, StoreError> {
+        let Some(raw) = self
+            .backend
+            .begin_read()?
+            .get(MISC_VALUES, b"l2_rewind_v1")?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(<(u64, H256, bool)>::decode(&raw)?))
+    }
+
+    pub fn complete_l2_rewind(&self) -> Result<(), StoreError> {
+        self.drain_persist_worker_sync()?;
+        let mut tx = self.backend.begin_write()?;
+        tx.delete(MISC_VALUES, b"l2_rewind_v1")?;
+        tx.commit()?;
+        self.backend.sync_wal()?;
+        self.l2_recovery_required
+            .store(false, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    pub fn journal_import(&self, block: &Block) -> Result<(), StoreError> {
+        if self.l2_journal_enabled() {
+            self.append_l2_journal(&block.header, &block.encode_to_vec())?;
+        }
+        Ok(())
+    }
+
     pub fn l2_journal_enabled(&self) -> bool {
         self.backend.l2_journal_enabled()
     }
@@ -11898,6 +11996,8 @@ impl Store {
             flat_state_cache_budget: FlatStateCacheBudget::default(),
             code_metadata_cache: Arc::new(ShardedCodeMetadataCache::default()),
             fcu_lock: Arc::new(tokio::sync::Mutex::new(())),
+            l2_publication: Default::default(),
+            l2_recovery_required: Default::default(),
             safe_commit_root,
             journal_pruning_paused,
             sync_status_changed,

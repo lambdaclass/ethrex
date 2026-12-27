@@ -79,6 +79,7 @@ pub mod migrations;
 mod recent_headers;
 pub mod reorg_marker;
 pub mod rlp;
+pub mod speculative_block;
 pub mod store;
 pub mod trie;
 pub mod trie_handoff;

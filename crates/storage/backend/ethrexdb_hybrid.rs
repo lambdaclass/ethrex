@@ -14396,6 +14396,37 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             })
             .collect()
     }
+    fn rewind_l2_journal(
+        &self,
+        header: &ethrex_common::types::BlockHeader,
+        apply: bool,
+    ) -> Result<(), StoreError> {
+        let _branch = self.v2_branch_lock.lock_unless_held()?;
+        let store = self.state_store();
+        let target = BlockId {
+            number: header.number,
+            hash: H256(header.hash().0),
+            state_root: H256(header.state_root.0),
+        };
+        self.check_rollback_keeps_checkpoint_target(header.number, header.hash())?;
+        let journal = store
+            .block_journal()
+            .ok_or_else(|| StoreError::Custom("missing L2 journal".into()))?;
+        journal
+            .validate_rollback_target(target)
+            .map_err(map_db_err)?;
+        if apply {
+            // The adapter validates the native ring first, then syncs a rollback record
+            // before it removes any overlays. Repeating the same target is idempotent.
+            store.rollback_l2_to_block(target).map_err(map_db_err)?;
+            *self
+                .last_journaled
+                .lock()
+                .map_err(|_| StoreError::LockError)? = None;
+        }
+        Ok(())
+    }
+
     fn l2_journal_enabled(&self) -> bool {
         self.state_store().block_journal().is_some()
     }

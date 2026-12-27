@@ -97,9 +97,10 @@ The sequencer saves the fee configuration and rollup data, syncs the signed bloc
 journal, then publishes fork choice. Startup checks the database identity and lineage and
 replays pending blocks with their stored fee configurations before serving RPC. Missing fee
 data stops startup. Pruning keeps entries needed by the fallback checkpoint. The journal
-does not cover the separate native-rollup producer. A based node, or one that follows another
-sequencer first (`--admin.start-at`), refuses to start with a journal: it does not have
-the blocks of other sequencers. Destructive batch reverts refuse a
+does not cover the separate native-rollup producer. Based fetchers and peer followers journal imported blocks
+before publishing them. Leadership changes serialize with publication. A rewind records
+its target in chain history before truncating the journal and reverting SQL batches.
+Restart the node to complete an interrupted rewind. Destructive batch reverts refuse a
 journaled directory or a target below the available rollback floor.
 
 ### Automatic resets

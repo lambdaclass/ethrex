@@ -660,6 +660,15 @@ pub trait StorageBackend: Debug + Send + Sync {
             "L2 journal requires writable EthrexDB".into(),
         ))
     }
+    /// Validate or apply a committed-batch rewind, including any published journal suffix.
+    fn rewind_l2_journal(
+        &self,
+        _header: &ethrex_common::types::BlockHeader,
+        _apply: bool,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Custom("L2 journal unavailable".into()))
+    }
+
     fn l2_journal_enabled(&self) -> bool {
         false
     }

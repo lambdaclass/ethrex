@@ -1077,6 +1077,7 @@ impl L1Committer {
             batch,
         } = prepared;
 
+        let _publication = self.store.lock_l2_publication().await?;
         // The main store's chain can have changed since the blocks were read. A sealed batch
         // is not produced again, so don't seal one that can't be committed.
         self.ensure_canonical(&batch, &head).await?;

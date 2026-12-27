@@ -1,7 +1,7 @@
 //! Undoes a block whose state is committed but that never became canonical.
 
+use crate::{Store, error::StoreError};
 use ethrex_common::{H256, types::BlockHeader};
-use ethrex_storage::{Store, error::StoreError};
 use tracing::error;
 
 /// A block whose state is the head of the state database, until it is canonical.
@@ -10,7 +10,7 @@ use tracing::error;
 /// publication fails has to be taken back or no other one can be produced. Call
 /// [`Self::roll_back`] on an error, to get to know if that fails too. Dropping it does the same,
 /// for a publication that is cancelled, and logs the error.
-pub(crate) struct SpeculativeBlock {
+pub struct SpeculativeBlock {
     store: Store,
     generation_before: u64,
     number: u64,
@@ -41,9 +41,15 @@ impl SpeculativeBlock {
     pub(crate) fn roll_back(mut self) -> Result<(), StoreError> {
         self.is_settled = true;
         self.take_back()
+            .inspect_err(|_| self.store.require_l2_recovery())
     }
 
     fn take_back(&self) -> Result<(), StoreError> {
+        if self.store.l2_recovery_required() {
+            return Err(StoreError::Custom(
+                "journal outcome unknown, reopen before rollback".into(),
+            ));
+        }
         if !self.store.is_inline_merkle_v2() {
             return Ok(());
         }
@@ -70,6 +76,7 @@ impl Drop for SpeculativeBlock {
             return;
         }
         if let Err(err) = self.take_back() {
+            self.store.require_l2_recovery();
             error!(
                 "Can't take back block {} ({:#x}), which was not published. No other block can be produced until the node restarts: {err}",
                 self.number, self.hash

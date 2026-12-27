@@ -206,6 +206,7 @@ impl StateUpdater {
                         return Err(err);
                     }
                 }
+                let _publication = self.store.lock_l2_publication().await?;
                 self.sequencer_state.new_status(new_state);
                 info!("The sequencer is now {new_state}");
             }
@@ -232,7 +233,12 @@ impl StateUpdater {
         if current_state != new_status {
             info!("State transition: {:?} -> {:?}", current_state, new_status);
 
+            if new_status == SequencerStatus::Sequencing {
+                finish_peer_work(&self.sequencer_state).await;
+            }
+            let _publication = self.store.lock_l2_publication().await?;
             if current_state == SequencerStatus::Sequencing {
+                self.sequencer_state.pause_production();
                 info!("Stopping sequencing.");
                 match self.revert_uncommitted_state().await {
                     // These don't go away by trying again, and the node must not go on producing
@@ -241,13 +247,13 @@ impl StateUpdater {
                         err @ (StateUpdaterError::NotTheCommittedBatch(_)
                         | StateUpdaterError::MissingData(_)),
                     ) => result = Err(err),
-                    reverted => reverted?,
+                    Err(err) => return Err(err),
+                    Ok(()) => {}
                 }
             }
 
             if new_status == SequencerStatus::Sequencing {
                 info!("Starting sequencing as lead sequencer.");
-                finish_peer_work(&self.sequencer_state).await;
                 if let Err(err) = self.revert_uncommitted_state().await {
                     // The status doesn't change, so nothing else lets peer work begin again.
                     self.sequencer_state.new_status(current_state);
@@ -269,10 +275,10 @@ impl StateUpdater {
                     info!("Node is synchronizing to catch up with the latest state.");
                 }
             }
+            self.sequencer_state.new_status(new_status);
+        } else if new_status == SequencerStatus::Sequencing {
+            self.sequencer_state.new_status(new_status);
         }
-
-        // Update the state
-        self.sequencer_state.new_status(new_status);
 
         result
     }
@@ -397,11 +403,23 @@ impl StateUpdater {
         info!(
             "Reverting uncommitted state to the last committed batch block {last_block} with hash {hash:#x}"
         );
-        // In this order, for no batch to be left without its blocks if the node stops in between.
-        self.rollup_store.revert_to_batch(committed.number).await?;
+        let _pause = self.store.pause_inline_merkle_v2_checkpoints().await?;
+        if self.store.is_inline_merkle_v2() {
+            self.store.begin_l2_rewind(committed.number, &header)?;
+        }
         self.store
-            .forkchoice_update(vec![], *last_block, hash, None, None)
+            .forkchoice_update(
+                vec![],
+                *last_block,
+                hash,
+                Some(*last_block),
+                Some(*last_block),
+            )
             .await?;
+        self.rollup_store.revert_to_batch(committed.number).await?;
+        if self.store.is_inline_merkle_v2() {
+            self.store.complete_l2_rewind()?;
+        }
 
         Ok(())
     }
@@ -947,6 +965,7 @@ mod tests {
         for _ in 0..2 {
             let error = updater.update_state().await.unwrap_err();
             assert!(matches!(error, StateUpdaterError::EthClientError(_)));
+            assert!(!updater.sequencer_state.can_produce());
             assert_eq!(
                 updater.sequencer_state.status(),
                 SequencerStatus::Sequencing

@@ -36,11 +36,12 @@ use spawned_concurrency::{
 use tracing::{debug, error, info, warn};
 
 use crate::{BlockProducerConfig, SequencerConfig};
-use ethrex_l2_common::sequencer_state::{SequencerState, SequencerStatus};
+use ethrex_l2_common::sequencer_state::SequencerState;
 
 use std::str::FromStr;
 
-use super::{errors::BlockProducerError, speculative_block::SpeculativeBlock};
+use super::errors::BlockProducerError;
+use ethrex_storage::speculative_block::SpeculativeBlock;
 
 use ethrex_metrics::metrics;
 #[cfg(feature = "metrics")]
@@ -81,6 +82,8 @@ pub struct BlockProducer {
 enum PublicationStep {
     AccountUpdates,
     Journal,
+    RejectedAppend,
+    LostSyncAck,
     ForkChoice,
     Acknowledgement,
 }
@@ -151,6 +154,10 @@ impl BlockProducer {
     }
 
     pub async fn produce_block(&mut self) -> Result<(), BlockProducerError> {
+        let _publication = self.store.lock_l2_publication().await?;
+        if !self.sequencer_state.can_produce() {
+            return Ok(());
+        }
         let version = 3;
         let head_header = {
             let current_block_number = self.store.get_latest_block_number()?;
@@ -252,11 +259,10 @@ impl BlockProducer {
             .l2_journal_enabled()
             .then(|| ethrex_rlp::encode::RLPEncode::encode_to_vec(&block));
         let v2_gen_before = self.store.inline_merkle_v2_generation();
+        // Arm before the commit, since the history write can fail after native execution.
+        let speculative_block = SpeculativeBlock::new(&self.store, v2_gen_before, &block_header);
         self.blockchain
             .apply_and_store_block(block, &account_updates, execution_result)?;
-
-        // Until the block is canonical it has to be taken back if anything fails.
-        let speculative_block = SpeculativeBlock::new(&self.store, v2_gen_before, &block_header);
         // The next block is scheduled `block_time_ms` after this one is stored, so
         // the real block period is the build and store time plus the block time.
         // Throughput is measured against that interval, not the configured one.
@@ -334,6 +340,17 @@ impl BlockProducer {
         self.fail_before(PublicationStep::Journal)?;
         // Sync after the rollup metadata, before publishing or acknowledging this head.
         if let Some(payload) = journal_payload {
+            #[cfg(test)]
+            {
+                use ethrexdb::block_journal::fault_hooks::{JournalFault, arm_fault};
+                match self.failing_step {
+                    Some(PublicationStep::RejectedAppend) => {
+                        arm_fault(JournalFault::FailWritePartial)
+                    }
+                    Some(PublicationStep::LostSyncAck) => arm_fault(JournalFault::FailSyncAppend),
+                    _ => {}
+                }
+            }
             self.store.append_l2_journal(header, &payload)?;
         }
 
@@ -443,11 +460,14 @@ impl BlockProducer {
         _msg: block_producer_protocol::Produce,
         ctx: &Context<Self>,
     ) {
-        if let SequencerStatus::Sequencing = self.sequencer_state.status() {
-            let _ = self
-                .produce_block()
-                .await
-                .inspect_err(|e| error!("Block Producer Error: {e}"));
+        if self.sequencer_state.can_produce()
+            && let Err(err) = self.produce_block().await
+        {
+            error!("Block Producer Error: {err}");
+            if self.store.l2_recovery_required() {
+                ctx.stop();
+                return;
+            }
         }
         send_after(
             Duration::from_millis(self.block_time_ms),
@@ -512,7 +532,7 @@ mod tests {
             store,
             rollup_store,
             blockchain,
-            SequencerStatus::Sequencing.into(),
+            ethrex_l2_common::sequencer_state::SequencerStatus::Sequencing.into(),
             Address::zero(),
             30_000_000,
             None,
@@ -580,6 +600,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn rejected_append_can_retry_but_lost_sync_ack_requires_replay() {
+        let h = harness().await;
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("ethrexdb.journal");
+        let mut node = producer(&h, dir.path()).await;
+        node.store.attach_l2_journal(&journal, true).unwrap();
+        node.failing_step = Some(PublicationStep::RejectedAppend);
+        assert!(
+            produce(&mut node)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("partial write fault")
+        );
+        node.failing_step = None;
+        produce(&mut node).await.unwrap();
+        node.failing_step = Some(PublicationStep::LostSyncAck);
+        assert!(produce(&mut node).await.is_err());
+        assert!(node.store.lock_l2_publication().await.is_err());
+        node.store.shutdown().await.unwrap();
+        drop(node);
+        let mut node = producer(&h, dir.path()).await;
+        let pending = node.store.attach_l2_journal(&journal, false).unwrap();
+        assert_eq!(pending.len(), 2);
+        for block in pending {
+            let hash = block.hash();
+            node.blockchain
+                .add_l2_block(block, Default::default())
+                .unwrap();
+            apply_fork_choice(&node.store, hash, hash, hash, None)
+                .await
+                .unwrap();
+        }
+        produce(&mut node).await.unwrap();
+        assert_eq!(node.store.get_latest_block_number().unwrap(), 3);
     }
 
     /// The journal keeps the published blocks and never brings the other one back.
