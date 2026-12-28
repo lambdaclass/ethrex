@@ -951,6 +951,8 @@ async fn interrupted_downloads_continue() {
 
     // A crash right after publishing leaves only the archive to remove.
     fs::create_dir_all(&archive).unwrap();
+    let private = fs::Permissions::from_mode(0o700);
+    fs::set_permissions(&staging, private.clone()).unwrap();
     failed(
         chain.download(&server, "copy", &anchor),
         "destination already exists",
@@ -996,7 +998,6 @@ async fn interrupted_downloads_continue() {
     fs::create_dir_all(outside.join("chain_history")).unwrap();
     fs::write(outside.join("precious"), "data").unwrap();
     let before = tree(&outside);
-    let private = fs::Permissions::from_mode(0o700);
     let prepare = |change: &dyn Fn(&Path)| {
         let _ = fs::remove_dir_all(&staging);
         fs::create_dir(&staging).unwrap();
