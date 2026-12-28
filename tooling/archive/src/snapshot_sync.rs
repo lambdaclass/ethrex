@@ -1774,15 +1774,29 @@ pub struct TarExtractStats {
     pub bytes_extracted: u64,
 }
 
+/// Most files an artifact may hold: 64 TiB of data at RocksDB's 64 MiB a file. Empty files compress
+/// to almost nothing, so a cap on the bytes alone would let a small artifact create billions.
+const MAX_TAR_FILES: u64 = 1 << 20;
+
 /// Pure-Rust, fail-closed streaming POSIX ustar / GNU-longname / PAX tar extractor.
 ///
 /// Rejects path traversal (`..`, absolute paths, prefixes, backslashes, NULs), symlinks,
-/// hardlinks, device nodes, FIFOs, truncated archives, any file `contents` does not allow, and
-/// files that are not all in one directory. Every file written, and every directory with one, is durable when this returns.
+/// hardlinks, device nodes, FIFOs, sparse files, truncated archives, any file `contents` does not
+/// allow, files that are not all in one directory, and more than [`MAX_TAR_FILES`] of them. Every
+/// file written, and every directory with one, is durable when this returns.
 pub fn extract_tar_stream_safe<R: Read>(
+    reader: R,
+    dest_dir: &Path,
+    contents: TarContents,
+) -> Result<TarExtractStats, StoreError> {
+    extract_tar_files(reader, dest_dir, contents, MAX_TAR_FILES)
+}
+
+fn extract_tar_files<R: Read>(
     mut reader: R,
     dest_dir: &Path,
     contents: TarContents,
+    max_files: u64,
 ) -> Result<TarExtractStats, StoreError> {
     let mut header = [0u8; 512];
     let mut zero_blocks = 0u8;
@@ -1874,6 +1888,11 @@ pub fn extract_tar_stream_safe<R: Read>(
                     return Err(StoreError::Custom(format!(
                         "refusing tar entry {raw_name:?}, which does not belong in a {contents:?} \
                          artifact"
+                    )));
+                }
+                if stats.files_extracted >= max_files {
+                    return Err(StoreError::Custom(format!(
+                        "refusing tar with more than {max_files} files"
                     )));
                 }
                 let out_path = dest_dir.join(&rel);
@@ -2033,6 +2052,9 @@ fn parse_pax_records(
                     s.parse::<u64>()
                         .map_err(|_| StoreError::Custom(format!("invalid PAX size {s:?}")))?,
                 );
+            } else if k.starts_with(b"GNU.sparse.") {
+                // Such a file has the type of a regular one, and its data lacks the holes.
+                return Err(StoreError::Custom("refusing sparse PAX tar entry".into()));
             }
         }
         pos += rec_len;
@@ -2722,6 +2744,39 @@ mod tests {
 
     /// A record whose length does not reach past its own digits, or past any address, SHALL be
     /// refused, wherever in the header it comes.
+    #[test]
+    fn a_tar_of_too_many_files_is_refused() {
+        let files: Vec<_> = (1..=3).map(|n| format!("archive/{n:06}.sst")).collect();
+        let files: Vec<(&str, &[u8])> = files.iter().map(|n| (n.as_str(), &b""[..])).collect();
+        let tar = tar_of(&files);
+        let extract = |max_files| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let contents = TarContents::Archive;
+            let stats = extract_tar_files(&tar[..], dir.path(), contents, max_files)?;
+            let written = fs::read_dir(dir.path().join("archive"))
+                .expect("files")
+                .count();
+            Ok::<_, StoreError>((stats.files_extracted, written))
+        };
+        assert_eq!(extract(3).expect("as many as allowed"), (3, 3));
+        let error = extract(2).expect_err("one more than allowed").to_string();
+        assert!(error.contains("more than 2 files"), "{error}");
+    }
+
+    /// Every version of the PAX sparse format gives a file the type of a regular one.
+    #[test]
+    fn sparse_pax_records_are_refused() {
+        let parse = |records: &[u8]| parse_pax_records(records, &mut None, &mut None);
+        parse(b"20 mtime=1700000000\n").expect("another record");
+        for record in [
+            &b"24 GNU.sparse.realsize=9\n"[..],
+            b"22 GNU.sparse.major=1\n",
+        ] {
+            let error = parse(record).expect_err("a sparse file").to_string();
+            assert!(error.contains("sparse"), "{error}");
+        }
+    }
+
     #[test]
     fn pax_records_of_impossible_lengths_are_refused() {
         let parse = |data: &[u8]| {
