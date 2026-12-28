@@ -139,9 +139,12 @@ impl Known {
         next: &mut NextBlock,
         pairs: &[(Address, Address)],
         followed: impl Fn(Address) -> bool,
+        traded: &find::Traded,
     ) {
         for pair in pairs {
-            for (address, tokens, kind) in find::pools(next, *pair, &followed) {
+            let mut found = find::pools(next, *pair, &followed);
+            found.extend(traded.between(pair.0, pair.1));
+            for (address, tokens, kind) in found {
                 self.add(address, tokens, kind);
             }
         }

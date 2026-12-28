@@ -760,6 +760,7 @@ struct Known {
     curve: curve::Known,
     fluid: fluid::Known,
     probed: probe::Known,
+    traded: find::Traded,
     /// Block of the last look at the factories of Curve and Fluid.
     searched: Option<u64>,
     learned: still::Learned,
@@ -776,6 +777,7 @@ impl Known {
             curve: self.curve.clone(),
             fluid: self.fluid.clone(),
             probed: self.probed.clone(),
+            traded: find::Traded::default(),
             searched: self.searched,
             learned: self.learned.clone(),
         }
@@ -786,7 +788,7 @@ impl Known {
         self.probed.find_vaults(next, pairs);
         self.probed.find_converters(pairs);
         let followed = |pool| self.curve.sources.iter().any(|s| s.address == pool);
-        self.probed.find_pools(next, pairs, followed);
+        self.probed.find_pools(next, pairs, followed, &self.traded);
     }
 }
 
@@ -1129,7 +1131,7 @@ impl QuoteEngine {
             known.searched = Some(snapshot.number);
         }
         for block in blocks {
-            let singletons = [V4_MANAGER, ekubo::CORE];
+            let singletons = [V4_MANAGER, ekubo::CORE, find::BALANCER];
             if !singletons.iter().any(|a| names(&block.bloom, a.as_bytes())) {
                 continue;
             }
@@ -1152,6 +1154,11 @@ impl QuoteEngine {
                 found.extend(usable(key.load(view))?.flatten());
             }
             for log in receipts.iter().flat_map(|receipt| &receipt.logs) {
+                if let Some((pool, tokens, kind)) = known.traded.note(log)
+                    && known.pairs.has(tokens[0], tokens[1])
+                {
+                    known.probed.add(pool, tokens, kind);
+                }
                 let Some(id) = known.v4.new_id(log) else {
                     continue;
                 };

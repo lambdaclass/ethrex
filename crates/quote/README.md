@@ -110,6 +110,6 @@ Ring's pools count wrapped tokens and quote deeper than they can pay. Their quot
 
 Lido and ether.fi only go from ETH to their token, as the way back takes days. Rocket Pool pays ETH back while it has some at hand. For stETH and eETH themselves, use their wrapped forms: their balances change by themselves, so swaps of them cannot be tried.
 
-Curve's and Maverick's pools are found by asking their registries on chain for each pair, and the six largest of each are followed. Balancer V2 has no such registry, so its busiest pools are named in the code. Tests compare 109 quotes with mainnet's answers: at most 0.03% under, and 0.0001% over.
+Curve's and Maverick's pools are found by asking their registries on chain for each pair, and the six largest of each are followed. Balancer V2 has no such registry: ten of its pools are named in the code, and others are found when they trade. Tests compare 109 quotes with mainnet's answers: at most 0.03% under, and 0.0001% over.
 
 A vault is found when one token of a pair is the vault's own share, so give the pair of the token and its share.
