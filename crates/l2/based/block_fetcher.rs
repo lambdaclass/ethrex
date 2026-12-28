@@ -1,9 +1,4 @@
-use std::{
-    cmp::min,
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-    time::Duration,
-};
+use std::{cmp::min, collections::HashMap, sync::Arc, time::Duration};
 
 use ethrex_blockchain::{Blockchain, BlockchainType, fork_choice::apply_fork_choice};
 use ethrex_common::types::{BlobsBundle, batch::MAX_BLOCKS_PER_BATCH, fee_config::FeeConfig};
@@ -90,27 +85,33 @@ pub struct BlockFetcher {
     deployment_cursor: U256,
     last_l1_block_fetched: U256,
     fetch_block_step: U256,
-    /// See [`Self::last_block_of_pruned_batch`]. Consecutive batches, each bound by the one after.
-    pruned_batches: BTreeMap<u64, PrunedBatch>,
-    /// The latest L1 block when they were last bound to the last verified batch.
-    pruned_batches_at: H256,
+    commits: Commits,
+}
+
+/// What was read about the commits of batches, for a node that is far behind to go on from there
+/// after a request that failed.
+#[derive(Default)]
+struct Commits {
+    /// The last event of each batch, up to L1 block `scanned_to`.
+    events: HashMap<u64, RpcLog>,
+    scanned_to: U256,
+    /// The number and hash of the latest L1 block then.
+    seen_at: (u64, H256),
+    /// What the transactions of `events` say.
+    read: HashMap<u64, ReadCommit>,
+    /// The hash of the last block of verified batches, see
+    /// [`BlockFetcher::last_block_of_pruned_batch`], while L1 block `proven_at` is the latest one.
+    proven: HashMap<u64, H256>,
+    proven_at: H256,
 }
 
 #[derive(Clone, Copy)]
-struct PrunedBatch {
+struct ReadCommit {
+    transaction: H256,
+    state_root: H256,
     last_block: H256,
-    /// The number and hash of the L1 block with the commit of the batch after, which says so.
-    known_from: (u64, H256),
-}
-
-impl PrunedBatch {
-    /// The one before `batch`, whose commit `event` is of.
-    fn before(batch: &CommittedBatch, event: &RpcLog) -> Result<Self, BlockFetcherError> {
-        Ok(Self {
-            last_block: batch.parent_hash()?,
-            known_from: (event.block_number, event.block_hash),
-        })
-    }
+    /// The hash of the last block of the batch before.
+    parent: H256,
 }
 
 /// What L1 says in one block.
@@ -147,8 +148,7 @@ impl BlockFetcher {
             deployment_cursor: last_l1_block_fetched,
             last_l1_block_fetched,
             fetch_block_step: U256::from(cfg.based.block_fetcher.fetch_block_step).max(U256::one()),
-            pruned_batches: BTreeMap::new(),
-            pruned_batches_at: H256::zero(),
+            commits: Commits::default(),
         })
     }
 
@@ -160,8 +160,7 @@ impl BlockFetcher {
             // It could be the cause, if the RPC nodes answered from different forks of L1 while it
             // was read. Then keeping it would fail every time. A request that failed says nothing
             // about it, and a node that is far behind has to go on from there.
-            self.pruned_batches.clear();
-            self.pruned_batches_at = H256::zero();
+            self.commits = Commits::default();
         }
         result
     }
@@ -302,8 +301,7 @@ impl BlockFetcher {
     /// Events don't prove it: an RPC node can leave out the one of the commit that counts, and give
     /// the one of a commit that was reverted. But L1 has the commitment of the last verified batch,
     /// with the hash of its last block, and so the blocks in its calldata are right. The first one
-    /// names the last block of the batch before, and so on down to `n`. What was found that way is
-    /// kept, for each batch to be read once.
+    /// names the last block of the batch before, and so on down to `n`.
     ///
     /// Where a batch starts is only as good as the event of its commit, as L1 doesn't check the
     /// blocks in the calldata: the same blocks can be split into batches in another way. So the event
@@ -313,113 +311,112 @@ impl BlockFetcher {
         n: u64,
         view: &L1View,
     ) -> Result<H256, BlockFetcherError> {
-        let missing = |n: u64| {
-            BlockFetcherError::RetrievalError(format!("missing commit event of batch {n}"))
-        };
-        if self.pruned_batches_at == view.anchor
-            && let Some(batch) = self.pruned_batches.get(&n)
+        if self.commits.proven_at == view.anchor
+            && let Some(last_block) = self.commits.proven.get(&n)
         {
-            return Ok(batch.last_block);
+            return Ok(*last_block);
         }
-        let verified = view.verified;
-        let before_verified = verified.checked_sub(1).filter(|last| n <= *last);
-        let before_verified = before_verified.ok_or_else(|| {
-            BlockFetcherError::RetrievalError(format!("missing unpruned commitment for batch {n}"))
-        })?;
-        let events = self.commit_events(self.deployment_cursor, view.height, Some(verified));
-        let event = events.await?.pop().ok_or_else(|| missing(verified))?;
-        let batch = self.read_commit(&event, verified.into()).await?;
-        if !self.has_commitment(view, verified, &batch).await? {
+        if n >= view.verified {
             return Err(BlockFetcherError::RetrievalError(format!(
-                "the last commit event of batch {verified} isn't the one that L1 has"
+                "missing unpruned commitment for batch {n}"
             )));
+        }
+        self.scan_commits(view).await?;
+        self.commits.proven_at = H256::zero();
+        self.commits.proven.clear();
+        let mut number = view.verified;
+        while number > n {
+            let commit = self.last_commit(number).await?;
+            let is_right = if number == view.verified {
+                let commitment = ethrex_l2_sdk::committed_batch_at(
+                    &self.eth_client,
+                    self.on_chain_proposer_address,
+                    number,
+                    view.anchor,
+                );
+                let commitment = commitment.await?;
+                (commitment.state_root, commitment.last_block_hash)
+                    == (commit.state_root, commit.last_block)
+            } else {
+                self.commits.proven.get(&number) == Some(&commit.last_block)
+            };
+            if !is_right {
+                return Err(BlockFetcherError::RetrievalError(format!(
+                    "the last commit event of batch {number} isn't the one that L1 has"
+                )));
+            }
+            number = number.saturating_sub(1);
+            self.commits.proven.insert(number, commit.parent);
         }
         self.check_l1_block(view.height, view.anchor).await?;
-        let from_event = PrunedBatch::before(&batch, &event)?;
-        self.check_l1_block(event.block_number, event.block_hash)
-            .await?;
-        self.pruned_batches_at = H256::zero();
-        let mut events = None;
-        // The batches verified since the last time, down to the last one that was known.
-        let mut newer = BTreeMap::new();
-        let (mut lowest, mut found) = (before_verified, from_event);
-        newer.insert(lowest, found);
-        while let Some((&last, _)) = self.pruned_batches.last_key_value()
-            && last < lowest
-        {
-            found = self
-                .batch_before(lowest, found.last_block, view, &mut events)
-                .await?;
-            lowest = lowest.saturating_sub(1);
-            newer.insert(lowest, found);
-        }
-        if !self.meets_known_batches(lowest, found.last_block).await? {
-            self.pruned_batches.clear();
-        }
-        self.pruned_batches.append(&mut newer);
-        // The ones below are kept one by one, for a walk that fails to go on from there.
-        while let Some((&lowest, &PrunedBatch { last_block, .. })) =
-            self.pruned_batches.first_key_value()
-            && lowest > n
-        {
-            let before = self
-                .batch_before(lowest, last_block, view, &mut events)
-                .await?;
-            self.pruned_batches.insert(lowest.saturating_sub(1), before);
-        }
-        self.pruned_batches_at = view.anchor;
-        let batch = self.pruned_batches.get(&n).ok_or_else(|| missing(n))?;
-        Ok(batch.last_block)
+        self.commits.proven_at = view.anchor;
+        self.commits.proven.get(&n).copied().ok_or_else(|| {
+            BlockFetcherError::RetrievalError(format!("missing the batch after {n}"))
+        })
     }
 
-    /// The batch before `n`, from the last commit of `n`, which has to end with `last_block`.
-    async fn batch_before(
-        &self,
-        n: u64,
-        last_block: H256,
-        view: &L1View,
-        events: &mut Option<HashMap<U256, RpcLog>>,
-    ) -> Result<PrunedBatch, BlockFetcherError> {
-        let events = match events {
-            Some(events) => events,
-            None => {
-                let all = self.commit_events(self.deployment_cursor, view.height, None);
-                events.insert(last_of_each_batch(&all.await?)?)
-            }
-        };
-        let event = events.get(&n.into()).ok_or_else(|| {
+    /// What the last commit of batch `n` says, of those found by [`Self::scan_commits`].
+    async fn last_commit(&mut self, n: u64) -> Result<ReadCommit, BlockFetcherError> {
+        let event = self.commits.events.get(&n).cloned().ok_or_else(|| {
             BlockFetcherError::RetrievalError(format!("missing commit event of batch {n}"))
         })?;
-        let batch = self.read_commit(event, n.into()).await?;
-        if batch.last_block_hash() != Some(last_block) {
-            return Err(BlockFetcherError::RetrievalError(format!(
-                "the last commit event of batch {n} isn't the one that L1 has"
-            )));
+        if let Some(commit) = self.commits.read.get(&n)
+            && commit.transaction == event.transaction_hash
+        {
+            return Ok(*commit);
         }
+        let batch = self.read_commit(&event, n.into()).await?;
         self.check_l1_block(event.block_number, event.block_hash)
             .await?;
-        PrunedBatch::before(&batch, event)
+        let first = batch.blocks.first();
+        let first = first.ok_or(BlockFetcherError::EmptyBatchError)?;
+        let commit = ReadCommit {
+            transaction: event.transaction_hash,
+            state_root: batch.state_root,
+            last_block: batch
+                .last_block_hash()
+                .ok_or(BlockFetcherError::EmptyBatchError)?,
+            parent: first.header.parent_hash,
+        };
+        self.commits.read.insert(n, commit);
+        Ok(commit)
     }
 
-    /// Whether what is known of the batches below `n` is right, if `last_block` is the last one of
-    /// `n`. Drops what is known from `n` on. The commit of a batch is in an L1 block before the one
-    /// of the next batch, so L1 only needs to have the one that the first of them is from.
-    async fn meets_known_batches(
-        &mut self,
-        n: u64,
-        last_block: H256,
-    ) -> Result<bool, BlockFetcherError> {
-        let known = self.pruned_batches.split_off(&n);
-        if known.get(&n).map(|batch| batch.last_block) != Some(last_block) {
-            return Ok(false);
+    /// Finds the last event of each batch that commits it, up to the L1 block of `view`. Goes on from
+    /// where the last scan ended, also if it failed, unless L1 no longer has the block that it was
+    /// for: all blocks before one are the same as long as that one is.
+    async fn scan_commits(&mut self, view: &L1View) -> Result<(), BlockFetcherError> {
+        let seen = self.commits.seen_at;
+        let is_new = seen != (view.height, view.anchor);
+        if is_new && !seen.1.is_zero() && !self.has_l1_block(seen.0, seen.1).await? {
+            self.commits = Commits::default();
         }
-        match self.pruned_batches.last_key_value() {
-            Some((_, below)) => {
-                let (number, hash) = below.known_from;
-                self.has_l1_block(number, hash).await
+        if view.height > self.commits.seen_at.0 {
+            self.commits.seen_at = (view.height, view.anchor);
+        }
+        let end = U256::from(view.height);
+        let mut cursor = self.commits.scanned_to.max(self.deployment_cursor);
+        while cursor < end {
+            let to = min(cursor + self.fetch_block_step, end);
+            debug!("Fetching commits from block {} to {to}", cursor + 1);
+            let logs = self.eth_client.get_logs(
+                cursor + 1,
+                to,
+                self.on_chain_proposer_address,
+                vec![keccak(b"BatchCommitted(uint256,bytes32)")],
+            );
+            let mut logs = logs.await?;
+            logs.sort_by_key(|log| (log.block_number, log.log_index));
+            for (log, number) in filter_logs(&logs, 0)? {
+                let number = u64::try_from(number).map_err(|_| {
+                    BlockFetcherError::WrongBatchCalldata("invalid batch number".into())
+                })?;
+                self.commits.events.insert(number, log);
             }
-            None => Ok(true),
+            self.commits.scanned_to = to;
+            cursor = to;
         }
+        Ok(())
     }
 
     /// Whether L1 has a commitment for batch `n` in `view`, and it is of `batch`.
@@ -438,35 +435,6 @@ impl BlockFetcher {
         .await?;
         Ok(commitment.state_root == batch.state_root
             && Some(commitment.last_block_hash) == batch.last_block_hash())
-    }
-
-    /// The events that commit batches, or only `batch`, in the L1 blocks after `after` up to
-    /// `height`, in the order of L1.
-    async fn commit_events(
-        &self,
-        after: U256,
-        height: u64,
-        batch: Option<u64>,
-    ) -> Result<Vec<RpcLog>, BlockFetcherError> {
-        let mut topics = vec![keccak(b"BatchCommitted(uint256,bytes32)")];
-        topics.extend(batch.map(H256::from_low_u64_be));
-        let end = U256::from(height);
-        let mut cursor = after;
-        let mut events = Vec::new();
-        while cursor < end {
-            let to = min(cursor + self.fetch_block_step, end);
-            debug!("Fetching commits from block {} to {to}", cursor + 1);
-            let logs = self.eth_client.get_logs(
-                cursor + 1,
-                to,
-                self.on_chain_proposer_address,
-                topics.clone(),
-            );
-            events.extend(logs.await?.into_iter().filter(|log| !log.removed));
-            cursor = to;
-        }
-        events.sort_by_key(|log| (log.block_number, log.log_index));
-        Ok(events)
     }
 
     async fn has_l1_block(&self, number: u64, hash: H256) -> Result<bool, BlockFetcherError> {
@@ -488,7 +456,7 @@ impl BlockFetcher {
     /// can have been reverted since, or the event can come from an RPC node that is behind or on
     /// another fork.
     async fn is_committed(
-        &mut self,
+        &self,
         view: &L1View,
         batch: &CommittedBatch,
     ) -> Result<bool, BlockFetcherError> {
@@ -498,14 +466,10 @@ impl BlockFetcher {
             return Ok(false);
         }
         let committed = if n < view.verified {
-            let last_block = self.pruned_batches.get(&n).map(|batch| batch.last_block);
-            let is_the_one = batch.last_block_hash() == last_block;
-            if !is_the_one {
-                // One of them is wrong, and this could be the right one.
-                self.pruned_batches.clear();
-                self.pruned_batches_at = H256::zero();
-            }
-            is_the_one
+            let last_block = self.commits.proven.get(&n).ok_or_else(|| {
+                BlockFetcherError::RetrievalError(format!("batch {n} was not looked up"))
+            })?;
+            batch.last_block_hash() == Some(*last_block)
         } else {
             self.has_commitment(view, n, batch).await?
         };
@@ -558,10 +522,13 @@ impl BlockFetcher {
             height,
         };
         // All of them first: a commit counts only if no later one replaced it.
-        let commits = self
-            .commit_events(self.last_l1_block_fetched, height, None)
-            .await?;
-        let last_commits = last_of_each_batch(&commits)?;
+        self.scan_commits(&view).await?;
+        let commits = self.commits.events.values();
+        let mut commits: Vec<_> = commits
+            .filter(|log| U256::from(log.block_number) > self.last_l1_block_fetched)
+            .cloned()
+            .collect();
+        commits.sort_by_key(|log| (log.block_number, log.log_index));
         // For `is_committed`, which relies on what this finds in this view.
         let first_missing = self.last_sealed_batch().await?.saturating_add(1);
         if first_missing < verified {
@@ -584,7 +551,7 @@ impl BlockFetcher {
                 batch_committed_logs.push(log);
             }
             let batch_verified_logs = self.get_verified_logs(new_last_l1_fetched_block).await?;
-            self.process_committed_logs(batch_committed_logs, &last_commits, &view)
+            self.process_committed_logs(batch_committed_logs, &view)
                 .await?;
             self.process_verified_logs(batch_verified_logs).await?;
 
@@ -644,13 +611,12 @@ impl BlockFetcher {
 
     /// Process the logs from the event `BatchCommitted`.
     /// Gets the committed batches that are missing in the local store from the logs,
-    /// and seals the batch in the rollup store. Only takes batches that L1 has in `view`, whose last
-    /// commits are in `last_commits`. Any other one would have to be taken back later, and a node
-    /// that sealed one refuses the right one until then.
+    /// and seals the batch in the rollup store. Only takes batches that L1 has in `view`. Any other
+    /// one would have to be taken back later, and a node that sealed one refuses the right one until
+    /// then.
     async fn process_committed_logs(
         &mut self,
         batch_committed_logs: Vec<RpcLog>,
-        last_commits: &HashMap<U256, RpcLog>,
         view: &L1View,
     ) -> Result<(), BlockFetcherError> {
         let mut missing_batches_logs =
@@ -660,13 +626,6 @@ impl BlockFetcher {
 
         for (batch_committed_log, batch_number) in missing_batches_logs {
             let commit_tx = batch_committed_log.transaction_hash;
-            let last_commit = last_commits.get(&batch_number);
-            if last_commit.map(|log| log.transaction_hash) != Some(commit_tx) {
-                info!(
-                    "Ignored the commit of batch {batch_number} in {commit_tx:#x}: it was replaced"
-                );
-                continue;
-            }
             let batch = self.read_commit(&batch_committed_log, batch_number).await?;
             // Asked without the locks below.
             if !self.is_committed(view, &batch).await? {
@@ -985,12 +944,6 @@ fn filter_logs(
     Ok(filtered_logs)
 }
 
-/// The last of these events for each batch. They have to be in the order of L1.
-fn last_of_each_batch(events: &[RpcLog]) -> Result<HashMap<U256, RpcLog>, BlockFetcherError> {
-    let events = filter_logs(events, 0)?.into_iter();
-    Ok(events.map(|(log, number)| (number, log)).collect())
-}
-
 /// What a transaction that commits a batch says about it.
 #[derive(Debug)]
 struct CommittedBatch {
@@ -1002,13 +955,6 @@ struct CommittedBatch {
 impl CommittedBatch {
     fn last_block_hash(&self) -> Option<H256> {
         self.blocks.last().map(Block::hash)
-    }
-
-    /// The hash of the last block of the batch before.
-    fn parent_hash(&self) -> Result<H256, BlockFetcherError> {
-        let first = self.blocks.first();
-        let first = first.ok_or(BlockFetcherError::EmptyBatchError)?;
-        Ok(first.header.parent_hash)
     }
 }
 
@@ -1482,8 +1428,7 @@ mod tests {
             deployment_cursor: U256::zero(),
             last_l1_block_fetched: U256::zero(),
             fetch_block_step: 2.into(),
-            pruned_batches: BTreeMap::new(),
-            pruned_batches_at: H256::zero(),
+            commits: Commits::default(),
         }
     }
 
@@ -1539,8 +1484,8 @@ mod tests {
         assert_has(&node, &batches).await;
         assert_eq!(node.last_l1_block_fetched, 5.into());
         let logs_read_from = l1.lock().unwrap().logs_read_from.clone();
-        // From the first block not processed yet, to the last one of L1.
-        assert_eq!(logs_read_from, [1, 3, 5, 1, 3, 5, 1, 3, 5, 3, 5, 3, 5, 5]);
+        // Each once, before the first batch is processed.
+        assert_eq!(logs_read_from, [1, 3, 5]);
     }
 
     #[tokio::test]
@@ -1692,7 +1637,8 @@ mod tests {
         other.header.hash = Default::default();
         let calldata = calldata_with_block(calldata, &other);
         let stale = commit_transaction(&h, 100, calldata).await;
-        for verified in [2, 3] {
+        // Also while the commitment is still there.
+        for verified in [0, 2, 3] {
             let l1 = l1_with(&h, &batches).await;
             {
                 let mut l1 = l1.lock().unwrap();
@@ -1755,15 +1701,12 @@ mod tests {
         };
         let found = node.last_block_of_pruned_batch(1, &view(0)).await;
         assert_eq!(found.unwrap(), h.header(1).hash());
-        // Also if it had been in the same L1 blocks, a batch that does not fit is not refused forever.
         let batch = |number, last| CommittedBatch {
             number: U256::from(number),
             state_root: H256::zero(),
             blocks: vec![Block::new(h.header(last), Default::default())],
         };
         assert!(!node.is_committed(&view(0), &batch(1, 2)).await.unwrap());
-        assert!(node.pruned_batches.is_empty());
-        node.last_block_of_pruned_batch(1, &view(0)).await.unwrap();
 
         *l1.lock().unwrap() = L1 { fork: 1, ..new };
         let found = node.last_block_of_pruned_batch(1, &view(1)).await;
@@ -1771,27 +1714,42 @@ mod tests {
         assert!(node.is_committed(&view(1), &batch(1, 2)).await.unwrap());
     }
 
-    /// A node that is far behind has to read more batches than there are requests between two failures.
+    /// A node that is far behind has to read more batches, and more logs, than there are requests
+    /// between two failures. Also if some of the batches were only verified later.
     #[tokio::test]
     async fn a_walk_that_is_interrupted_goes_on_from_there() {
         let mut h = harness().await;
-        let batches = committed_batches(&mut h, &[1; 30]).await;
-        let l1 = l1_with(&h, &batches).await;
-        l1.lock().unwrap().verified = 30;
-        l1.lock().unwrap().fails_every = Some(20);
-        let mut node = new_node(&h, l1.clone(), FeeConfig::default()).await;
-        node.fetch_block_step = 100.into();
-        let mut failed = 0;
-        while let Err(error) = node.do_fetch().await {
-            assert!(
-                matches!(error, BlockFetcherError::EthClientError(_)),
-                "{error}"
-            );
-            failed += 1;
-            assert!(failed < 30, "it makes no progress");
+        let batches = committed_batches(&mut h, &[1; 40]).await;
+        for (known, step) in [(0, 100), (0, 1), (10, 100), (10, 1)] {
+            let l1 = l1_with(&h, &batches).await;
+            let mut node = new_node(&h, l1.clone(), FeeConfig::default()).await;
+            node.fetch_block_step = step.into();
+            if known > 0 {
+                l1.lock().unwrap().verified = known;
+                let view = L1View {
+                    tip: 40,
+                    verified: known,
+                    anchor: l1_block(40).hash,
+                    height: 40,
+                };
+                node.last_block_of_pruned_batch(1, &view).await.unwrap();
+                // This L1 says something else in the same block from here on.
+                node.commits.proven_at = H256::zero();
+            }
+            l1.lock().unwrap().verified = 40;
+            l1.lock().unwrap().fails_every = Some(20);
+            let mut failed = 0;
+            while let Err(error) = node.do_fetch().await {
+                assert!(
+                    matches!(error, BlockFetcherError::EthClientError(_)),
+                    "{error}"
+                );
+                failed += 1;
+                assert!(failed < 40, "it makes no progress");
+            }
+            assert!(failed > 2);
+            assert_has(&node, &batches).await;
         }
-        assert!(failed > 2);
-        assert_has(&node, &batches).await;
     }
 
     /// Requests can be answered by different RPC nodes. What was read while one of them was on another
@@ -1817,13 +1775,19 @@ mod tests {
         node.store_batch(first).await.unwrap();
         let sealing = node.seal_batch(first, 1.into(), H256::zero());
         sealing.await.unwrap();
-        for (batch, last_block) in [(0, 0), (1, 1), (2, 3), (3, 4)] {
-            let known = PrunedBatch {
-                last_block: h.header(last_block).hash(),
-                known_from: (batch + 1, l1_block(batch + 1).hash),
-            };
-            node.pruned_batches.insert(batch, known);
+        let view = L1View {
+            tip: 4,
+            verified: 4,
+            anchor: l1_block(4).hash,
+            height: 4,
+        };
+        node.last_block_of_pruned_batch(0, &view).await.unwrap();
+        node.commits.proven_at = H256::zero();
+        let hash = |number| h.header(number).hash();
+        for (batch, parent) in [(1, hash(0)), (2, hash(1))] {
+            node.commits.read.get_mut(&batch).unwrap().parent = parent;
         }
+        node.commits.read.get_mut(&1).unwrap().last_block = hash(1);
 
         node.do_fetch().await.unwrap_err();
         node.do_fetch().await.unwrap();
@@ -1851,20 +1815,27 @@ mod tests {
         let found = node.last_block_of_pruned_batch(0, &view(3)).await;
         assert_eq!(found.unwrap(), h.header(0).hash());
 
-        // Only the new one is read for the next.
-        let mut l1 = l1.lock().unwrap();
-        l1.verified = 4;
-        l1.omitted = Some(2);
-        drop(l1);
+        // Only the new one is read for the next. This L1 says it in the same block.
+        node.commits.proven_at = H256::zero();
+        l1.lock().unwrap().verified = 4;
+        l1.lock().unwrap().unavailable_from = Some(0);
+        node.last_block_of_pruned_batch(1, &view(4))
+            .await
+            .unwrap_err();
+        l1.lock().unwrap().unavailable_from = None;
+        node.last_block_of_pruned_batch(3, &view(4)).await.unwrap();
+        l1.lock().unwrap().unavailable_from = Some(0);
         for (n, hash) in [(3, last_block(3)), (1, last_block(1))] {
             let found = node.last_block_of_pruned_batch(n, &view(4)).await;
             assert_eq!(found.unwrap(), hash);
         }
-        node.pruned_batches.clear();
-        node.last_block_of_pruned_batch(1, &view(4))
+        node.last_block_of_pruned_batch(4, &view(4))
             .await
             .unwrap_err();
-        node.last_block_of_pruned_batch(4, &view(4))
+        node.commits = Commits::default();
+        l1.lock().unwrap().unavailable_from = None;
+        l1.lock().unwrap().omitted = Some(2);
+        node.last_block_of_pruned_batch(1, &view(4))
             .await
             .unwrap_err();
     }
