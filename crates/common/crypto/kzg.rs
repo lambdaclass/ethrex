@@ -16,7 +16,7 @@ pub const CELLS_PER_EXT_BLOB: usize = FIELD_ELEMENTS_PER_EXT_BLOB / FIELD_ELEMEN
 // For Risc0 we need this parameter to be 0.
 // Only FK20 cell proof generation and recovery use the large window tables.
 // c-kzg caches settings separately by window size. Warm the compact verifier
-// and let the first cell proof producer initialize the larger tables.
+// and build the larger tables in the background on demand.
 #[cfg(not(feature = "risc0"))]
 pub const KZG_PRECOMPUTE: u64 = 8;
 #[cfg(feature = "risc0")]
@@ -25,6 +25,28 @@ pub const KZG_PRECOMPUTE: u64 = 0;
 #[cfg(feature = "c-kzg")]
 pub(crate) fn verification_settings() -> &'static c_kzg::KzgSettings {
     c_kzg::ethereum_kzg_settings(0)
+}
+
+/// FK20 tables take seconds to construct. Never wait for them in payload
+/// building: c-kzg also supports generation and recovery without a table.
+#[cfg(feature = "c-kzg")]
+fn cell_proof_settings() -> &'static c_kzg::KzgSettings {
+    use std::sync::{Once, OnceLock};
+
+    static START: Once = Once::new();
+    static READY: OnceLock<&'static c_kzg::KzgSettings> = OnceLock::new();
+    if KZG_PRECOMPUTE == 0 {
+        return verification_settings();
+    }
+    START.call_once(|| {
+        // If thread creation fails, the compact settings remain fully functional.
+        let _ = std::thread::Builder::new()
+            .name("kzg-fk20".into())
+            .spawn(|| {
+                let _ = READY.set(c_kzg::ethereum_kzg_settings(KZG_PRECOMPUTE));
+            });
+    });
+    READY.get().copied().unwrap_or_else(verification_settings)
 }
 
 type Bytes48 = [u8; 48];
@@ -275,7 +297,7 @@ pub fn recover_cells_and_kzg_proofs(
     cell_indices: &[u64],
     cells: &[[u8; BYTES_PER_CELL]],
 ) -> Result<(Vec<[u8; BYTES_PER_CELL]>, Vec<Proof>), KzgError> {
-    let c_kzg_settings = c_kzg::ethereum_kzg_settings(KZG_PRECOMPUTE);
+    let c_kzg_settings = cell_proof_settings();
     let c_cells: Vec<c_kzg::Cell> = cells.iter().map(|c| c_kzg::Cell::new(*c)).collect();
     let (recovered_cells, recovered_proofs) =
         c_kzg_settings.recover_cells_and_kzg_proofs(cell_indices, &c_cells)?;
@@ -336,7 +358,7 @@ pub fn verify_cell_kzg_proof_batch_partial(
 pub fn blob_to_commitment_and_cell_proofs(
     blob: &Blob,
 ) -> Result<(Commitment, Vec<Proof>), KzgError> {
-    let c_kzg_settings = c_kzg::ethereum_kzg_settings(KZG_PRECOMPUTE);
+    let c_kzg_settings = cell_proof_settings();
 
     let blob: c_kzg::Blob = (*blob).into();
 

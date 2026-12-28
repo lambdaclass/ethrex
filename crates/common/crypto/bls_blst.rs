@@ -683,11 +683,9 @@ fn miller_lines(q: &blst_p2_affine) -> MillerLines {
     lines
 }
 
-/// Fixed-base multiplication for the public KZG evaluation only. The lookup
-/// pattern depends on y and must never be used for private scalars.
-fn kzg_y_g1(y_le: &[u8; 32]) -> blst_p1 {
+fn kzg_g1_table() -> &'static [blst_p1_affine] {
     static TABLE: OnceLock<Vec<blst_p1_affine>> = OnceLock::new();
-    let table = TABLE.get_or_init(|| {
+    TABLE.get_or_init(|| {
         // Row i holds [1..=15] * 16^i * G1. Batch-normalize once (~90 KiB retained).
         let mut points = Vec::with_capacity(64 * 15);
         // SAFETY: start with the static generator. Each addition reads initialized
@@ -710,7 +708,13 @@ fn kzg_y_g1(y_le: &[u8; 32]) -> blst_p1 {
             blst::blst_p1s_to_affine(out.as_mut_ptr(), ptrs.as_ptr(), points.len());
             out
         }
-    });
+    })
+}
+
+/// Fixed-base multiplication for the public KZG evaluation only. The lookup
+/// pattern depends on y and must never be used for private scalars.
+fn kzg_y_g1(y_le: &[u8; 32]) -> blst_p1 {
+    let table = kzg_g1_table();
     let mut sum = blst_p1::default();
     let digits = y_le.iter().flat_map(|b| [b & 15, b >> 4]);
     for (row, digit) in table.chunks_exact(15).zip(digits) {
@@ -746,14 +750,15 @@ fn kzg_g2_setup() -> &'static KzgG2Setup {
     })
 }
 
-/// Eagerly initializes the single-point EIP-4844 KZG `[τ]₂` G2 setup, avoiding any
+/// Eagerly initializes the EIP-4844 fixed-base and pairing tables, avoiding any
 /// lazy first-call cost during `POINT_EVALUATION` precompile execution.
-pub fn warm_up_kzg_g2_setup() {
+pub fn warm_up_point_evaluation() {
     std::hint::black_box(kzg_g2_setup());
+    std::hint::black_box(kzg_g1_table());
 }
 
 /// Verifies an EIP-4844 KZG point evaluation proof directly via `blst`:
-/// `e(C - [y]G1, -G2) * e(proof, [τ]₂ - [z]G2) == 1`.
+/// `e(C - [y]G1 + [z]proof, -G2) * e(proof, [τ]₂) == 1`.
 ///
 /// Enforces canonical scalar bounds (`z < r`, `y < r`), Zcash compressed G1 decoding, and
 /// prime-order G1 subgroup checks on both `commitment` and `proof`, matching `c-kzg` and
