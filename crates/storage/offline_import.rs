@@ -512,6 +512,7 @@ mod tests {
         };
         let header = BlockHeader {
             gas_used: 500 * MIN_TRANSACTION_GAS,
+            ommers_hash: *ethrex_common::constants::DEFAULT_OMMERS_HASH,
             transactions_root: compute_transactions_root(&body.transactions, &NativeCrypto),
             ..Default::default()
         };
