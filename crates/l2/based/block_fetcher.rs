@@ -1,4 +1,4 @@
-use std::{cmp::min, sync::Arc, time::Duration};
+use std::{cmp::min, collections::HashMap, sync::Arc, time::Duration};
 
 use ethrex_blockchain::{Blockchain, BlockchainType, fork_choice::apply_fork_choice};
 use ethrex_common::types::{BlobsBundle, batch::MAX_BLOCKS_PER_BATCH, fee_config::FeeConfig};
@@ -85,6 +85,16 @@ pub struct BlockFetcher {
     deployment_cursor: U256,
     last_l1_block_fetched: U256,
     fetch_block_step: U256,
+}
+
+/// What L1 says in one block.
+struct L1View {
+    /// The last committed batch.
+    tip: u64,
+    /// The last verified batch. The commitments of those before it are deleted.
+    verified: u64,
+    anchor: H256,
+    height: u64,
 }
 
 impl BlockFetcher {
@@ -204,6 +214,11 @@ impl BlockFetcher {
                     commitment.last_block_hash = parent.hash();
                 }
             }
+            if n != start {
+                // Sealed batches may be about to go, and RPC nodes also answer for blocks that were
+                // reorganized away.
+                self.check_l1_block(height, anchor).await?;
+            }
             let Some(_peer) = self.sequencer_state.begin_peer_work() else {
                 return Ok(true);
             };
@@ -265,37 +280,8 @@ impl BlockFetcher {
     /// chain of L1. The ones before it were reverted. The caller checks that `height` is still the
     /// same block afterwards.
     async fn last_commit_event(&self, n: u64, height: u64) -> Result<RpcLog, BlockFetcherError> {
-        let target = U256::from(n);
-        let mut cursor = self.deployment_cursor;
-        let end = U256::from(height);
-        let mut last: Option<RpcLog> = None;
-        while cursor < end {
-            let to = min(cursor + self.fetch_block_step.max(U256::one()), end);
-            let logs = self
-                .eth_client
-                .get_logs(
-                    cursor + 1,
-                    to,
-                    self.on_chain_proposer_address,
-                    vec![
-                        keccak(b"BatchCommitted(uint256,bytes32)"),
-                        H256::from_low_u64_be(target.low_u64()),
-                    ],
-                )
-                .await?;
-            for (log, number) in filter_logs(&logs, n.saturating_sub(1))? {
-                let position = |log: &RpcLog| (log.block_number, log.log_index);
-                if number == target
-                    && last
-                        .as_ref()
-                        .is_none_or(|last| position(last) < position(&log))
-                {
-                    last = Some(log);
-                }
-            }
-            cursor = to;
-        }
-        let log = last.ok_or_else(|| {
+        let events = self.commit_events(self.deployment_cursor, height, Some(n));
+        let log = events.await?.pop().ok_or_else(|| {
             BlockFetcherError::RetrievalError(format!("missing commit event of batch {n}"))
         })?;
         self.check_l1_block(log.block_number, log.block_hash)
@@ -303,9 +289,44 @@ impl BlockFetcher {
         Ok(log)
     }
 
+    /// The events that commit batches, or only `batch`, in the L1 blocks after `after` up to
+    /// `height`, in the order of L1.
+    async fn commit_events(
+        &self,
+        after: U256,
+        height: u64,
+        batch: Option<u64>,
+    ) -> Result<Vec<RpcLog>, BlockFetcherError> {
+        let mut topics = vec![keccak(b"BatchCommitted(uint256,bytes32)")];
+        topics.extend(batch.map(H256::from_low_u64_be));
+        let end = U256::from(height);
+        let mut cursor = after;
+        let mut events = Vec::new();
+        while cursor < end {
+            let to = min(cursor + self.fetch_block_step.max(U256::one()), end);
+            debug!("Fetching commits from block {} to {to}", cursor + 1);
+            let logs = self.eth_client.get_logs(
+                cursor + 1,
+                to,
+                self.on_chain_proposer_address,
+                topics.clone(),
+            );
+            events.extend(logs.await?.into_iter().filter(|log| !log.removed));
+            cursor = to;
+        }
+        events.sort_by_key(|log| (log.block_number, log.log_index));
+        Ok(events)
+    }
+
     async fn check_l1_block(&self, number: u64, hash: H256) -> Result<(), BlockFetcherError> {
         let block = ethrex_rpc::types::block_identifier::BlockIdentifier::Number(number);
-        if self.eth_client.get_block_by_number(block, false).await?.hash != hash {
+        if self
+            .eth_client
+            .get_block_by_number(block, false)
+            .await?
+            .hash
+            != hash
+        {
             return Err(BlockFetcherError::RetrievalError(
                 "L1 changed during batch lookup".into(),
             ));
@@ -313,47 +334,45 @@ impl BlockFetcher {
         Ok(())
     }
 
-    /// Whether L1 has exactly this batch now. An event alone does not say so: it can be of a commit
-    /// that was reverted, or come from an RPC node that is behind or on another fork.
+    /// Whether L1 has exactly this batch in `view`, where `event` is its last commit. The event
+    /// alone does not say so: the batch can have been reverted since, or the event can come from an
+    /// RPC node that is behind or on another fork.
     async fn is_committed(
         &self,
-        n: u64,
+        view: &L1View,
         batch: &CommittedBatch,
         event: &RpcLog,
     ) -> Result<bool, BlockFetcherError> {
-        let (tip, anchor, height) =
-            ethrex_l2_sdk::committed_batch_tip(&self.eth_client, self.on_chain_proposer_address)
-                .await?;
-        if n > tip {
+        let n = u64::try_from(batch.number)
+            .map_err(|_| BlockFetcherError::WrongBatchCalldata("invalid batch number".into()))?;
+        if n > view.tip {
             return Ok(false);
         }
         let commitment = ethrex_l2_sdk::committed_batch_at(
             &self.eth_client,
             self.on_chain_proposer_address,
             n,
-            anchor,
+            view.anchor,
         )
         .await?;
-        if !commitment.state_root.is_zero() {
-            let last_block = batch.blocks.last().map(Block::hash);
-            return Ok(commitment.state_root == batch.state_root
-                && Some(commitment.last_block_hash) == last_block);
-        }
-        let verified = ethrex_l2_sdk::verified_batch_at(
-            &self.eth_client,
-            self.on_chain_proposer_address,
-            anchor,
-        )
-        .await?;
-        if n >= verified {
-            return Err(BlockFetcherError::RetrievalError(format!(
-                "missing unpruned commitment for batch {n}"
-            )));
-        }
-        // A verified batch can't be reverted any more, so its last commit is the one that counts.
-        let last = self.last_commit_event(n, height).await?;
-        self.check_l1_block(height, anchor).await?;
-        Ok(last.transaction_hash == event.transaction_hash)
+        let committed = if commitment.state_root.is_zero() {
+            if n >= view.verified {
+                return Err(BlockFetcherError::RetrievalError(format!(
+                    "missing unpruned commitment for batch {n}"
+                )));
+            }
+            // A verified batch can't be reverted any more, so its last commit is the one that
+            // counts.
+            self.check_l1_block(event.block_number, event.block_hash)
+                .await?;
+            true
+        } else {
+            commitment.state_root == batch.state_root
+                && Some(commitment.last_block_hash) == batch.blocks.last().map(Block::hash)
+        };
+        // RPC nodes also answer for blocks that were reorganized away.
+        self.check_l1_block(view.height, view.anchor).await?;
+        Ok(committed)
     }
 
     async fn rewind_follower(
@@ -384,7 +403,30 @@ impl BlockFetcher {
     /// Processes the BatchCommitted and BatchVerified events of the L1 blocks after the last one
     /// that was processed, up to the current one.
     async fn process_new_l1_blocks(&mut self) -> Result<(), BlockFetcherError> {
-        let last_l1_block_number = U256::from(self.eth_client.get_block_number().await?);
+        let (tip, anchor, height) =
+            ethrex_l2_sdk::committed_batch_tip(&self.eth_client, self.on_chain_proposer_address)
+                .await?;
+        let verified = ethrex_l2_sdk::verified_batch_at(
+            &self.eth_client,
+            self.on_chain_proposer_address,
+            anchor,
+        )
+        .await?;
+        let view = L1View {
+            tip,
+            verified,
+            anchor,
+            height,
+        };
+        // All of them first: a commit counts only if no later one replaced it.
+        let commits = self
+            .commit_events(self.last_l1_block_fetched, height, None)
+            .await?;
+        let last_commits: HashMap<U256, H256> = filter_logs(&commits, 0)?
+            .into_iter()
+            .map(|(log, number)| (number, log.transaction_hash))
+            .collect();
+        let last_l1_block_number = U256::from(height);
 
         while self.last_l1_block_fetched < last_l1_block_number {
             let new_last_l1_fetched_block = min(
@@ -392,9 +434,15 @@ impl BlockFetcher {
                 last_l1_block_number,
             );
 
-            let (batch_committed_logs, batch_verified_logs) =
-                self.get_logs(new_last_l1_fetched_block).await?;
-            self.process_committed_logs(batch_committed_logs).await?;
+            let window = self.last_l1_block_fetched + 1..=new_last_l1_fetched_block;
+            let batch_committed_logs = commits
+                .iter()
+                .filter(|log| window.contains(&log.block_number.into()))
+                .cloned()
+                .collect();
+            let batch_verified_logs = self.get_verified_logs(new_last_l1_fetched_block).await?;
+            self.process_committed_logs(batch_committed_logs, &last_commits, &view)
+                .await?;
             self.process_verified_logs(batch_verified_logs).await?;
 
             // Only now, for these blocks to be fetched again if anything above fails.
@@ -404,25 +452,11 @@ impl BlockFetcher {
         Ok(())
     }
 
-    /// Fetches the logs of the BatchCommitted and BatchVerified events from the L1 blocks after the
-    /// last one that was processed, up to `last_block`.
-    async fn get_logs(
-        &self,
-        last_block: U256,
-    ) -> Result<(Vec<RpcLog>, Vec<RpcLog>), BlockFetcherError> {
+    /// Fetches the logs of the BatchVerified events from the L1 blocks after the last one that was
+    /// processed, up to `last_block`.
+    async fn get_verified_logs(&self, last_block: U256) -> Result<Vec<RpcLog>, BlockFetcherError> {
         let first_block = self.last_l1_block_fetched + 1;
         debug!("Fetching logs from block {first_block} to {last_block}");
-
-        // Fetch logs from the L1 chain for the BatchCommitted event.
-        let committed_logs = self
-            .eth_client
-            .get_logs(
-                first_block,
-                last_block,
-                self.on_chain_proposer_address,
-                vec![keccak(b"BatchCommitted(uint256,bytes32)")],
-            )
-            .await?;
 
         // Fetch logs from the L1 chain for the BatchVerified event.
         let verified_logs = self
@@ -435,7 +469,7 @@ impl BlockFetcher {
             )
             .await?;
 
-        Ok((committed_logs, verified_logs))
+        Ok(verified_logs)
     }
 
     async fn read_commit(
@@ -467,10 +501,14 @@ impl BlockFetcher {
 
     /// Process the logs from the event `BatchCommitted`.
     /// Gets the committed batches that are missing in the local store from the logs,
-    /// and seals the batch in the rollup store.
+    /// and seals the batch in the rollup store. Only takes batches that L1 has in `view`, whose last
+    /// commits are in `last_commits`. Any other one would have to be taken back later, and a node
+    /// that sealed one refuses the right one until then.
     async fn process_committed_logs(
         &mut self,
         batch_committed_logs: Vec<RpcLog>,
+        last_commits: &HashMap<U256, H256>,
+        view: &L1View,
     ) -> Result<(), BlockFetcherError> {
         let mut missing_batches_logs =
             filter_logs(&batch_committed_logs, self.last_sealed_batch().await?)?;
@@ -478,20 +516,23 @@ impl BlockFetcher {
         missing_batches_logs.sort_by_key(|(_log, batch_number)| *batch_number);
 
         for (batch_committed_log, batch_number) in missing_batches_logs {
+            let commit_tx = batch_committed_log.transaction_hash;
+            if last_commits.get(&batch_number) != Some(&commit_tx) {
+                info!(
+                    "Ignored the commit of batch {batch_number} in {commit_tx:#x}: it was replaced"
+                );
+                continue;
+            }
             let batch = self.read_commit(&batch_committed_log, batch_number).await?;
-            // What replaces blocks of this node has to be what L1 has. Asked without the locks below.
-            let replaces = self.conflicts_with_canonical(&batch.blocks)?;
-            if replaces {
-                let n = u64::try_from(batch_number).map_err(|_| {
-                    BlockFetcherError::WrongBatchCalldata("invalid batch number".into())
-                })?;
-                if !self.is_committed(n, &batch, &batch_committed_log).await? {
-                    warn!(
-                        "Ignored the commit of batch {batch_number} in transaction {:#x}: L1 has another one",
-                        batch_committed_log.transaction_hash
-                    );
-                    continue;
-                }
+            // Asked without the locks below.
+            if !self
+                .is_committed(view, &batch, &batch_committed_log)
+                .await?
+            {
+                warn!(
+                    "Ignored the commit of batch {batch_number} in {commit_tx:#x}: L1 has another one"
+                );
+                continue;
             }
 
             let Some(_peer_work) = self.sequencer_state.begin_peer_work() else {
@@ -519,7 +560,7 @@ impl BlockFetcher {
                 .ok_or_else(|| {
                     BlockFetcherError::WrongBatchCalldata("invalid batch number".into())
                 })?;
-            self.reconcile_committed_branch(previous, &batch.blocks, replaces)
+            self.reconcile_committed_branch(previous, &batch.blocks)
                 .await?;
             self.store_batch(&batch.blocks).await?;
 
@@ -551,31 +592,14 @@ impl BlockFetcher {
         Ok(blocks.and_then(|blocks| blocks.last()?.checked_add(1)))
     }
 
-    /// Whether other blocks than these are canonical at one of their heights, on a store that has to
-    /// rewind to replace them.
-    fn conflicts_with_canonical(&self, blocks: &[Block]) -> Result<bool, BlockFetcherError> {
-        if !self.store.is_inline_merkle_v2() {
-            return Ok(false);
-        }
-        for block in blocks {
-            let number = block.header.number;
-            let existing = self.store.get_canonical_block_hash_sync(number)?;
-            if existing.is_some_and(|existing| existing != block.hash()) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// A node that stays a follower can still have the old leader's uncommitted
-    /// branch. Only an authenticated L1 batch may displace it, which `authenticated`
-    /// says it is (see [`Self::is_committed`]). The caller holds the publication
-    /// lock from parent validation through sealing this batch.
+    /// branch. Only an authenticated L1 batch may displace it, see
+    /// [`Self::is_committed`]. The caller holds the publication lock from parent
+    /// validation through sealing this batch.
     async fn reconcile_committed_branch(
         &self,
         previous: u64,
         blocks: &[Block],
-        authenticated: bool,
     ) -> Result<(), BlockFetcherError> {
         if !self.store.is_inline_merkle_v2() {
             return Ok(());
@@ -602,14 +626,15 @@ impl BlockFetcher {
                 "batch does not extend the last sealed parent".into(),
             ));
         }
-        if self.conflicts_with_canonical(blocks)? {
-            if !authenticated {
-                // A peer's blocks came in the meantime.
-                return Err(BlockFetcherError::RetrievalError(
-                    "the chain changed during batch lookup".into(),
-                ));
+        for block in blocks {
+            if let Some(existing) = self
+                .store
+                .get_canonical_block_hash_sync(block.header.number)?
+                && existing != block.hash()
+            {
+                self.rewind_follower(previous, &parent).await?;
+                break;
             }
-            self.rewind_follower(previous, &parent).await?;
         }
         Ok(())
     }
@@ -1079,19 +1104,18 @@ mod tests {
         /// Events, in L1 block 1, of commits that L1 does not have: the batch, its transaction and
         /// state root, and whether the RPC node says that they were removed.
         stale: Vec<(u64, Transaction, H256, bool)>,
+        /// The latest block is reorganized away as soon as it was read.
+        reorged: bool,
     }
 
     fn l1_block(number: u64) -> ethrex_rpc::types::block::RpcBlock {
-        ethrex_rpc::types::block::RpcBlock::build(
-            ethrex_common::types::BlockHeader {
-                number,
-                ..Default::default()
-            },
-            ethrex_common::types::BlockBody::empty(),
-            Default::default(),
-            false,
-        )
-        .unwrap()
+        let header = ethrex_common::types::BlockHeader {
+            number,
+            ..Default::default()
+        };
+        let hash = header.hash();
+        let body = ethrex_common::types::BlockBody::empty();
+        ethrex_rpc::types::block::RpcBlock::build(header, body, hash, false).unwrap()
     }
 
     /// `calldata` for a batch with only `block` instead.
@@ -1118,10 +1142,11 @@ mod tests {
             Ok(
                 match request.pointer("/method").unwrap().as_str().unwrap() {
                     "eth_blockNumber" => json!(format!("{count:#x}")),
-                    "eth_getBlockByNumber" => json!(l1_block(match param("/params/0") {
-                        "latest" => count,
-                        _ => number("/params/0"),
-                    })),
+                    "eth_getBlockByNumber" => json!(match param("/params/0") {
+                        "latest" => l1_block(count),
+                        _ if self.reorged => l1_block(count + 1_000),
+                        _ => l1_block(number("/params/0")),
+                    }),
                     "eth_call" => {
                         let data = param("/params/0/input");
                         if data
@@ -1167,9 +1192,11 @@ mod tests {
                         let blocks = number("/params/0/fromBlock")..=number("/params/0/toBlock");
                         self.logs_read_from.push(*blocks.start());
                         let stale = self.stale.iter();
-                        let stale = stale.map(|(batch, tx, root, gone)| (1, *batch, tx, root, *gone));
+                        let stale =
+                            stale.map(|(batch, tx, root, gone)| (1, *batch, tx, root, *gone));
                         let logs = (1..).zip(&self.transactions);
-                        let logs = logs.map(|(number, (tx, root))| (number, number, tx, root, false));
+                        let logs =
+                            logs.map(|(number, (tx, root))| (number, number, tx, root, false));
                         let batch = request.pointer("/params/0/topics/1").cloned();
                         let logs = stale.chain(logs).filter(|(number, of, ..)| {
                             let asked = batch.as_ref().and_then(JsonValue::as_str);
@@ -1330,7 +1357,8 @@ mod tests {
         assert_has(&node, &batches).await;
         assert_eq!(node.last_l1_block_fetched, 5.into());
         let logs_read_from = l1.lock().unwrap().logs_read_from.clone();
-        assert_eq!(logs_read_from, [1, 1, 1, 3, 3, 3, 5, 5]);
+        // From the first block not processed yet, to the last one of L1.
+        assert_eq!(logs_read_from, [1, 3, 5, 1, 3, 5, 1, 3, 5, 3, 5, 3, 5, 5]);
     }
 
     #[tokio::test]
@@ -1386,8 +1414,8 @@ mod tests {
         }
     }
 
-    /// A follower has blocks that no batch has yet. An event of a commit that L1 does not have, from
-    /// before a revert or from another fork, must not make it throw them away.
+    /// An event of a commit that L1 does not have, from before a revert or from another fork, must
+    /// neither make a follower throw away blocks that no batch has yet, nor be sealed.
     #[cfg(feature = "ethrexdb")]
     #[tokio::test]
     async fn a_commit_that_l1_does_not_have_replaces_no_blocks() {
@@ -1400,7 +1428,9 @@ mod tests {
         let calldata = calldata_with_block(calldata, &other);
         let stale = commit_transaction(&h, 100, calldata).await;
         // The commitment of batch 1 is there, or was deleted when batch 2 was verified.
-        for (verified, removed) in [(0, false), (0, true), (2, false), (2, true)] {
+        let cases = [(0, false), (0, true), (2, false), (2, true)];
+        for ((verified, removed), known) in cases.into_iter().flat_map(|c| [(c, true), (c, false)])
+        {
             let l1 = l1_with(&h, &batches).await;
             {
                 let mut l1 = l1.lock().unwrap();
@@ -1416,10 +1446,52 @@ mod tests {
                 node.blockchain.options.clone(),
             ));
             node.store = store;
-            node.store_batch(blocks).await.unwrap();
+            if known {
+                node.store_batch(blocks).await.unwrap();
+            }
 
             node.do_fetch().await.unwrap();
 
+            assert_has(&node, &batches).await;
+            node.store.shutdown().await.unwrap();
+        }
+    }
+
+    /// RPC nodes answer for a block of L1 also after it was reorganized away.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn an_l1_block_that_was_reorganized_away_rewinds_nothing() {
+        let mut h = harness().await;
+        let batches = committed_batches(&mut h, &[1]).await;
+        let mut own = batches.first().unwrap().2.first().unwrap().clone();
+        own.header.extra_data = b"own".to_vec().into();
+        own.header.hash = Default::default();
+        for sealed in [false, true] {
+            let l1 = l1_with(&h, &batches).await;
+            l1.lock().unwrap().reorged = true;
+            let mut node = new_node(&h, l1.clone(), FeeConfig::default()).await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
+            store.add_initial_state(h.genesis().clone()).await.unwrap();
+            node.blockchain = Arc::new(Blockchain::new(
+                store.clone(),
+                node.blockchain.options.clone(),
+            ));
+            node.store = store;
+            let blocks = std::slice::from_ref(&own);
+            node.store_batch(blocks).await.unwrap();
+            if sealed {
+                let sealing = node.seal_batch(blocks, 1.into(), H256::zero());
+                sealing.await.unwrap();
+            }
+
+            let error = node.do_fetch().await.unwrap_err();
+            assert!(error.to_string().contains("L1 changed"), "{error}");
+            assert!(node.is_canonical(&own).await.unwrap());
+            assert_eq!(node.last_sealed_batch().await.unwrap(), u64::from(sealed));
+
+            l1.lock().unwrap().reorged = false;
+            node.do_fetch().await.unwrap();
             assert_has(&node, &batches).await;
             node.store.shutdown().await.unwrap();
         }
