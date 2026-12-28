@@ -32081,8 +32081,8 @@ pub fn inspect_db_identity_read_only(path: &Path) -> Result<Option<DbIdentity>, 
 /// zero schema migration, zero writes) before `pgo-train --phase train` opens it read-write.
 ///
 /// Fails closed unless schema version, `chain_id`, `LatestBlockNumber`, durable-head
-/// `flushed_upto`, canonical tip hash, and `FlatKeyValue` completion all match the expected
-/// PGO seed identity.
+/// `flushed_upto`, canonical tip hash, and the state EthrexDB has on disk all match the
+/// expected PGO seed identity.
 pub fn verify_pgo_seed_db_read_only(
     path: &Path,
     expected_chain_id: u64,
@@ -32096,10 +32096,10 @@ pub fn verify_pgo_seed_db_read_only(
         )));
     }
     match read_store_schema_version(path)? {
-        Some(version) if version == STORE_SCHEMA_VERSION => {}
+        Some(version) if version == ETHREXDB_STORE_SCHEMA_VERSION => {}
         other => {
             return Err(StoreError::Custom(format!(
-                "PGO seed DB schema version {other:?} != expected {STORE_SCHEMA_VERSION}"
+                "PGO seed DB schema version {other:?} != expected {ETHREXDB_STORE_SCHEMA_VERSION}"
             )));
         }
     }
@@ -32177,19 +32177,21 @@ pub fn verify_pgo_seed_db_read_only(
                 tip_header.hash()
             )));
         }
-        let on_disk_root = disk_state_root(view.as_ref())?;
-        if on_disk_root != tip_header.state_root {
+        drop(view);
+        #[cfg(feature = "ethrexdb")]
+        let durable = Store::open_read_only(path)?.inline_merkle_v2_durable_head_block();
+        // Without EthrexDB there is no state to check, so no seed is accepted.
+        #[cfg(not(feature = "ethrexdb"))]
+        let durable: Option<(BlockNumber, H256, H256)> = None;
+        let tip = (
+            expected_tip_number,
+            expected_tip_hash,
+            tip_header.state_root,
+        );
+        if durable != Some(tip) {
             return Err(StoreError::Custom(format!(
-                "PGO seed DB on-disk state root {on_disk_root:#x} != tip state root {:#x}",
-                tip_header.state_root
+                "PGO seed DB state on disk {durable:?} != tip {tip:?}"
             )));
-        }
-
-        let frontier = view.get(MISC_VALUES, b"last_written")?.unwrap_or_default();
-        if !Store::flatkeyvalue_generation_complete(Some(&frontier)) {
-            return Err(StoreError::Custom(
-                "PGO seed DB does not have complete FlatKeyValue tables".to_string(),
-            ));
         }
 
         Ok(())
