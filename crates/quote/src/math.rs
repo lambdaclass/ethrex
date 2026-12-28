@@ -35,6 +35,50 @@ pub fn div_up(a: U256, d: U256) -> Option<U256> {
     }
 }
 
+/// `a * b`, faster than the general way for numbers of up to 128 bits. `None` if it does not fit.
+#[inline]
+pub(crate) fn mul(a: U256, b: U256) -> Option<U256> {
+    let ([a0, a1, a2, a3], [b0, b1, b2, b3]) = (*a.as_limbs(), *b.as_limbs());
+    if a2 | a3 | b2 | b3 != 0 {
+        return a.checked_mul(b);
+    }
+    let part = |a: u64, b: u64| u128::from(a) * u128::from(b);
+    let (low, high) = (part(a0, b0), part(a1, b1));
+    let (cross, other) = (part(a0, b1), part(a1, b0));
+    let digit = |n: u128| u128::from(n as u64);
+    // Three digits at most in each sum, so none overflows.
+    let second = (low >> 64) + digit(cross) + digit(other);
+    let rest = high + (cross >> 64) + (other >> 64) + (second >> 64);
+    Some(U256::from_limbs([
+        low as u64,
+        second as u64,
+        rest as u64,
+        (rest >> 64) as u64,
+    ]))
+}
+
+/// `floor(a / d)`, faster than the general way where the processor divides numbers this small.
+/// `None` if `d` is zero.
+pub(crate) fn div(a: U256, d: U256) -> Option<U256> {
+    let ([a0, a1, a2, a3], [d0, d1, d2, d3]) = (*a.as_limbs(), *d.as_limbs());
+    let wide = |high: u64, low: u64| u128::from(high) << 64 | u128::from(low);
+    if a2 | a3 | d2 | d3 == 0 {
+        return wide(a1, a0).checked_div(wide(d1, d0)).map(U256::from);
+    }
+    if d1 | d2 | d3 != 0 || d0 == 0 {
+        return a.checked_div(d);
+    }
+    // Digit by digit, each of 64 bits. What is left is below `d`, so each digit fits.
+    let mut left = 0;
+    let digits = [a3, a2, a1, a0].map(|digit| {
+        let part = wide(left, digit);
+        left = (part % u128::from(d0)) as u64;
+        (part / u128::from(d0)) as u64
+    });
+    let [q3, q2, q1, q0] = digits;
+    Some(U256::from_limbs([q0, q1, q2, q3]))
+}
+
 /// `round(2^128 / sqrt(1.0001)^(2^i))`.
 const INV_SQRT_POWERS: [u128; 20] = [
     0xfffcb933bd6fad37aa2d162d1a594001,
@@ -130,6 +174,32 @@ mod tests {
                 .unwrap()
         );
         assert!(sqrt_price_at_tick(MAX_TICK + 1).is_none());
+    }
+
+    #[test]
+    fn short_ways_give_the_same() {
+        let mut seed = 3u64;
+        let mut number = |i: u32| {
+            let limbs = [0; 4].map(|_: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                // All ones and none are where digits go wrong.
+                match seed % 5 {
+                    0 => 0,
+                    1 => u64::MAX,
+                    _ => seed,
+                }
+            });
+            U256::from_limbs(limbs) >> (64 * (i as usize % 4) + seed as usize % 64)
+        };
+        for i in 0..200_000 {
+            let (a, d) = (number(i / 4), number(i));
+            assert_eq!(div(a, d), a.checked_div(d), "{a} / {d}");
+            assert_eq!(mul(a, d), a.checked_mul(d), "{a} * {d}");
+        }
+        assert_eq!(div(U256::MAX, U256::ZERO), None);
+        assert_eq!(div(U256::ONE, U256::ZERO), None);
     }
 
     #[test]
