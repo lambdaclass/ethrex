@@ -1138,6 +1138,21 @@ impl ShardQueue {
         }
         purged
     }
+
+    /// Waits up to `timeout` for a moment when no speculative shard is being read. The caller of
+    /// a cancelled batch does not wait for the shards already being read, which go on reading the
+    /// database. Returns whether that moment came. Polls, since a waiter on `queued` could take
+    /// the wakeup of a worker.
+    fn wait_speculative_idle(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while self.slots().speculative_running > 0 {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
 }
 
 impl ShardRoom<'_> {
@@ -5642,6 +5657,11 @@ impl Store {
                 .map_err(|e| StoreError::Custom(format!("shutdown ack: {e}")))??;
             // Reap any cancelled background CF flush before the authoritative shutdown flush.
             bg_flush_guard.cancel_and_join();
+            // Shards of warming cancelled just before may still be read, on threads that nothing
+            // joins. They are over in milliseconds, but must be before the process exits.
+            if !SHARD_QUEUE.wait_speculative_idle(std::time::Duration::from_secs(1)) {
+                tracing::warn!("Speculative reads are still running at shutdown");
+            }
             // Worker has flushed block data to the WAL/memtables; make canonical metadata and state
             // durable for a clean restart. An archived live node keeps the live checkpoint lag, so
             // that a shallow reorg across the restart stays executable; anything else, offline
@@ -40199,6 +40219,42 @@ mod shard_read_tests {
         });
         SHARD_READ_THREADS_UNAVAILABLE.set(false);
         assert_eq!(inline, vec![Some(0), None, Some(2)]);
+    }
+
+    /// The caller of a cancelled batch returns while a shard of it is still being read. Waiting for
+    /// the speculative lane SHALL wait for that shard, and give up when its time is up.
+    #[test]
+    fn waiting_for_speculative_reads_outlasts_a_cancelled_batch() {
+        let queue: &'static ShardQueue = Box::leak(Box::new(ShardQueue::new_for_test(4, 2)));
+        queue.started.store(1, Ordering::Release);
+        let worker = std::thread::spawn(|| serve_shard_reads_inner(queue, false));
+        assert!(queue.wait_speculative_idle(std::time::Duration::ZERO));
+
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (reading, is_reading) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let mut held = Some((reading, released));
+        let stop = Arc::clone(&cancel);
+        let batch = std::thread::spawn(move || {
+            run_shards_on_queue(queue, 1, 1, false, Some(&stop), |_| {
+                let (reading, released) = held.take().unwrap();
+                Box::new(move || {
+                    reading.send(()).unwrap();
+                    let _ = released.recv();
+                })
+            })
+        });
+        is_reading.recv().unwrap();
+        cancel.store(true, Ordering::Release);
+        assert_eq!(batch.join().unwrap(), [None], "the batch does not wait");
+
+        assert!(!queue.wait_speculative_idle(std::time::Duration::from_millis(20)));
+        drop(release);
+        assert!(queue.wait_speculative_idle(std::time::Duration::from_secs(20)));
+
+        queue.slots().closed = true;
+        queue.queued.notify_all();
+        worker.join().unwrap();
     }
 
     #[test]
