@@ -1325,11 +1325,21 @@ impl Plan {
         match database % 4 {
             0 => Plan::Racing,
             1 => Plan::Reorg {
-                from: 20 + rng.below(100),
+                // Early in every other one, so that short runs get to the reorg too.
+                from: 20 + rng.below(if database % 8 == 1 { 10 } else { 100 }),
                 to: PIVOT + 1 + rng.below(100),
             },
             2 => Plan::Batches,
             _ => Plan::Waiting,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Plan::Racing => "racing",
+            Plan::Waiting => "waiting",
+            Plan::Batches => "batches",
+            Plan::Reorg { .. } => "reorg",
         }
     }
 
@@ -1469,7 +1479,10 @@ async fn random_kills_lose_no_acknowledged_block() {
     let chains = Chains::load(fixture_dir());
     let mut boot = std::time::Duration::from_millis(20);
     let mut stats = random_kill::Stats::default();
-    while stats.kills() < kills {
+    // Every plan gets its share, also in a short run.
+    let share = kills.div_ceil(4);
+    let mut write_kills = BTreeMap::new();
+    while stats.kills() < kills || stats.databases < 4 {
         let database = stats.databases;
         stats.databases += 1;
         let plan = Plan::new(seed, database);
@@ -1482,11 +1495,13 @@ async fn random_kills_lose_no_acknowledged_block() {
             .keep();
         let dir = tmp.join("datadir");
         let ledger = Ledger::new(tmp.join("ledger"));
+        let before = stats.kills();
         for round in 0.. {
             let name = format!(
                 "seed {seed} database {database} ({plan:?}) round {round} in {}",
                 tmp.display()
             );
+            let during_writes = stats.during_writes;
             let killed = random_kill::run_and_kill(
                 &name,
                 "random_kill_child",
@@ -1501,7 +1516,8 @@ async fn random_kills_lose_no_acknowledged_block() {
                 &mut boot,
                 &mut stats,
             );
-            let last = !killed || stats.kills() >= kills;
+            *write_kills.entry(plan.name()).or_insert(0) += stats.during_writes - during_writes;
+            let last = !killed || stats.kills() - before >= share;
             // The check seals the head, after which `A` cannot be left at the pivot any more.
             let before_reorg = matches!(plan, Plan::Reorg { .. })
                 && ledger
@@ -1519,10 +1535,13 @@ async fn random_kills_lose_no_acknowledged_block() {
             let snapshot = Snapshot::open(&dir);
             let safe_finalized = snapshot.safe_finalized();
             if matches!(plan, Plan::Racing | Plan::Waiting) {
-                assert_eq!(
-                    safe_finalized,
-                    safe_finalized_at(true, snapshot.latest(), (None, None)),
-                    "{name}: safe and finalized on disk"
+                // Recovery may move the head below the forkchoice update that set these.
+                let possible = snapshot.latest()..=ledger.highest_attempt().max(snapshot.latest());
+                assert!(
+                    possible
+                        .clone()
+                        .any(|head| safe_finalized_at(true, head, (None, None)) == safe_finalized),
+                    "{name}: safe and finalized {safe_finalized:?} on disk for a head in {possible:?}"
                 );
             }
             drop(snapshot);
@@ -1542,5 +1561,9 @@ async fn random_kills_lose_no_acknowledged_block() {
         }
         std::fs::remove_dir_all(&tmp).unwrap();
     }
-    eprintln!("random kills: seed {seed}: {stats:?}");
+    eprintln!("random kills: seed {seed}: {stats:?}, during writes {write_kills:?}");
+    assert!(
+        write_kills.len() == 4 && write_kills.values().all(|kills| *kills > 0),
+        "a plan was not tested: {write_kills:?}"
+    );
 }
