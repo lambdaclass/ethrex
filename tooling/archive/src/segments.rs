@@ -6,8 +6,7 @@
 //! with bounded shared block-cache memory and fail-closed seam verification on open.
 
 use std::{
-    fs::{self, File},
-    io::Write,
+    fs,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -18,6 +17,7 @@ use rocksdb::{Cache, ColumnFamilyDescriptor, DB, Options};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    era_parallel::write_durably,
     index::{BlockHeaderRecord, HEADER_TAG, index_key},
     keys::HistorySchema,
     native_merkle::NATIVE_MERKLE_CFS,
@@ -80,8 +80,9 @@ pub struct MountedSegment {
 }
 
 impl SegmentsManifest {
-    /// Writes the manifest atomically (`temp -> sync_data -> rename -> dir fsync`) to
-    /// `<archive_dir>/segments.json`.
+    /// Writes the manifest atomically and durably to `<archive_dir>/segments.json`. A node whose
+    /// manifest is missing mounts no segments, so a manifest that may not survive a power loss is
+    /// an error.
     pub fn write_atomic(&self, archive_dir: &Path) -> Result<(), StoreError> {
         if self.version != SEGMENTS_MANIFEST_VERSION {
             return Err(StoreError::Custom(format!(
@@ -98,44 +99,10 @@ impl SegmentsManifest {
         for seg in &self.segments {
             validate_relative_segment_path(&seg.path)?;
         }
-        let target = archive_dir.join(SEGMENTS_MANIFEST_FILE);
-        let tmp = archive_dir.join(format!(
-            ".{SEGMENTS_MANIFEST_FILE}.tmp.{}",
-            std::process::id()
-        ));
         let json = serde_json::to_vec_pretty(self).map_err(|e| {
             StoreError::Custom(format!("failed to serialize segments manifest: {e}"))
         })?;
-        let mut file = File::create(&tmp).map_err(|e| {
-            StoreError::Custom(format!(
-                "failed to create temp segments manifest {}: {e}",
-                tmp.display()
-            ))
-        })?;
-        file.write_all(&json).map_err(|e| {
-            StoreError::Custom(format!(
-                "failed to write temp segments manifest {}: {e}",
-                tmp.display()
-            ))
-        })?;
-        file.sync_data().map_err(|e| {
-            StoreError::Custom(format!(
-                "failed to fsync temp segments manifest {}: {e}",
-                tmp.display()
-            ))
-        })?;
-        drop(file);
-        fs::rename(&tmp, &target).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            StoreError::Custom(format!(
-                "failed to publish segments manifest {}: {e}",
-                target.display()
-            ))
-        })?;
-        if let Ok(dir) = File::open(archive_dir) {
-            let _ = dir.sync_all();
-        }
-        Ok(())
+        write_durably(archive_dir, SEGMENTS_MANIFEST_FILE, &json)
     }
 
     /// Reads `<archive_dir>/segments.json` if it exists (rejecting symlinks).

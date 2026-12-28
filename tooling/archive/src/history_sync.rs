@@ -41,7 +41,7 @@ use tracing::info;
 
 use crate::{
     erae::{EraEFile, discover_erae_files, verify_block_and_receipts},
-    snapshot_sync::{SnapshotManifest, check_artifact_key, resolve_from_fork},
+    snapshot_sync::{SnapshotManifest, check_artifact_key, resolve_from_fork, sync_dir},
 };
 
 /// Minimum CL block-retention window (ACDE `ethereum/pm#2197`): 33,024 consensus epochs.
@@ -747,6 +747,7 @@ pub fn export_history_segment_from_store(
         .map_err(|e| StoreError::Custom(format!("rename {}: {e}", final_bodies.display())))?;
     fs::rename(&tmp_receipts, &final_receipts)
         .map_err(|e| StoreError::Custom(format!("rename {}: {e}", final_receipts.display())))?;
+    sync_dir(output_dir)?;
 
     let prefix = cfg.key_prefix.trim_end_matches('/');
     let id = format!("{}-{:08}-{:08}", cfg.fork_label, from_block, to_block);
@@ -942,6 +943,7 @@ pub fn export_history_segments_from_ere_dir(
             .map_err(|e| StoreError::Custom(format!("rename {}: {e}", final_bodies.display())))?;
         fs::rename(&tmp_receipts, &final_receipts)
             .map_err(|e| StoreError::Custom(format!("rename {}: {e}", final_receipts.display())))?;
+        sync_dir(output_dir)?;
 
         prev_seg_last_hash = Some(last_hash);
         let prefix = cfg.key_prefix.trim_end_matches('/');

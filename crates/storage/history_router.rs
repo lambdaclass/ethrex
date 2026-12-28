@@ -719,7 +719,7 @@ fn write_file_atomic(dir: &Path, name: &str, contents: &[u8]) -> Result<(), Stor
 }
 
 /// Makes the entries of `dir` durable.
-fn sync_dir(dir: &Path) -> Result<(), StoreError> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), StoreError> {
     #[cfg(unix)]
     File::open(dir)
         .and_then(|dir| dir.sync_all())

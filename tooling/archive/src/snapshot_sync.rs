@@ -687,7 +687,7 @@ fn create_dir_all(dir: &Path) -> Result<(), StoreError> {
 }
 
 /// Makes the entries of `dir` durable.
-fn sync_dir(dir: &Path) -> Result<(), StoreError> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), StoreError> {
     #[cfg(unix)]
     File::open(dir)
         .and_then(|dir| dir.sync_all())
