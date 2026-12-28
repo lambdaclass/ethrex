@@ -33,6 +33,8 @@ use once_cell::sync::OnceCell;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
+use super::test_db::TestDatabase;
+
 /// Creates EIP-7702 delegation bytecode: 0xef0100 || address
 fn create_delegation_code(target: Address) -> Bytes {
     let mut code = SET_CODE_DELEGATION_BYTES.to_vec();
@@ -340,7 +342,9 @@ fn run_at_fork(
     let sender = Address::from_low_u64_be(0x100);
     let mut accounts: FxHashMap<_, _> = accounts.into_iter().collect();
     accounts.insert(sender, account_with_code(Bytes::new(), 10_000_000));
-    let mut db = setup_db(accounts);
+    // Unlike `setup_db`, this leaves all code in the store until something loads it.
+    let mut db = GeneralizedDatabase::new(Arc::new(TestDatabase { accounts }));
+    assert!(db.codes.is_empty());
     let gas_limit = 200_000;
     let mut env = create_environment(sender, gas_limit);
     env.config = EVMConfig::new(fork, EVMConfig::canonical_values(fork));
