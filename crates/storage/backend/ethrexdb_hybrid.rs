@@ -6527,6 +6527,58 @@ const DEFAULT_CODE_SLAB_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_V2_MAX_SPEC_SUBMITS: u32 = 4;
 /// Default speculative per-account state-trie submissions per block in v2 sessions.
 const DEFAULT_V2_MAX_ACCT_SUBMITS: u32 = 8;
+/// Fast CPUs from which a block's root is worked out ahead without the limits above. A contract
+/// that many transactions write uses up the default limits early in the block, so its last root
+/// is only computed once execution is over, while the workers sat idle.
+const EAGER_SPEC_MIN_FAST_CPUS: usize = 24;
+/// Speculative submissions per contract and per account in a block on such hosts. A submission
+/// replaces the account's queued one, and a result is only used if it was computed from exactly
+/// the block's final writes.
+const EAGER_V2_MAX_SUBMITS: u32 = 64;
+
+/// How much of a block's root v2 sessions work out while the block still executes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpecLimits {
+    /// Submissions per contract with storage writes.
+    storage: u32,
+    /// Submissions per account without storage writes.
+    account: u32,
+    /// [`Config::exec_spec_worker_cap`]: `Some(0)` lets every worker run during execution.
+    workers: Option<usize>,
+}
+
+impl SpecLimits {
+    const fn for_fast_cpus(fast_cpus: usize) -> Self {
+        if fast_cpus >= EAGER_SPEC_MIN_FAST_CPUS {
+            Self {
+                storage: EAGER_V2_MAX_SUBMITS,
+                account: EAGER_V2_MAX_SUBMITS,
+                workers: Some(0),
+            }
+        } else {
+            Self {
+                storage: DEFAULT_V2_MAX_SPEC_SUBMITS,
+                account: DEFAULT_V2_MAX_ACCT_SUBMITS,
+                workers: None,
+            }
+        }
+    }
+
+    fn for_host() -> Self {
+        #[cfg(test)]
+        if let Some(fast_cpus) = SPEC_LIMITS_TEST_CPUS.get() {
+            return Self::for_fast_cpus(fast_cpus);
+        }
+        Self::for_fast_cpus(ethrex_common::utils::effective_fast_cpus())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Fast CPUs [`SpecLimits::for_host`] assumes on this thread.
+    static SPEC_LIMITS_TEST_CPUS: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
 /// Maximum fast-CPU count for which buffered `io_uring` (`AutoUringBuffered` /
 /// `UringBufferedExplicit`) enables adaptive `ira_cold_recommended` admission. On constrained
 /// hosts (e.g. 6-core SIGMA), Wave-1 has too few Rayon workers to saturate NVMe queue depth
@@ -7323,7 +7375,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             .async_checkpoint(async_ckpt)
             .auto_checkpoint(auto_ckpt)
             .disable_storage_row_cache()
-            .preallocate_page_frames(prealloc_frames);
+            .preallocate_page_frames(prealloc_frames)
+            .exec_spec_worker_cap(SpecLimits::for_host().workers);
 
         let storage_row_cache_bytes = cfg.storage_row_cache_bytes;
         let (eff_page_bytes, eff_row_bytes, eff_og_bytes) = cfg.effective_cache_budgets();
@@ -8720,6 +8773,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             batch_wave_slots: Vec::with_capacity(128),
             batch_acct_deltas: Vec::with_capacity(64),
             batch_spec_jobs: Vec::with_capacity(16),
+            spec_limits: SpecLimits::for_host(),
             prepared_update: None,
             io_mode: self.io_mode,
             ira_cold_recommended: Arc::clone(&self.ira_cold_recommended),
@@ -16664,6 +16718,7 @@ struct EthrexDbV2Session<'a> {
     batch_wave_slots: Vec<(AccountHash, SlotHash)>,
     batch_acct_deltas: Vec<(AccountHash, Option<AccountState>)>,
     batch_spec_jobs: Vec<V2ContractSpecJob>,
+    spec_limits: SpecLimits,
     /// Pre-materialized [`FlatBlockUpdate`] built in pure memory by [`Self::prepare_finish`]
     /// while overlapping with Core-0 post-execution validation before `v2_commit_gate`.
     prepared_update: Option<FlatBlockUpdate>,
@@ -16807,7 +16862,7 @@ impl EthrexDbV2Session<'_> {
             if delta.removed {
                 delta.pending_slots.clear();
                 delta.pending_wiped = false;
-                if delta.acct_spec_submits < DEFAULT_V2_MAX_ACCT_SUBMITS {
+                if delta.acct_spec_submits < self.spec_limits.account {
                     self.batch_acct_deltas.push((acct_hash, None));
                     delta.acct_spec_submits += 1;
                 }
@@ -16823,7 +16878,7 @@ impl EthrexDbV2Session<'_> {
 
             if storage_touched_wave {
                 let can_spec =
-                    !delta.was_removed_earlier && delta.spec_submits < DEFAULT_V2_MAX_SPEC_SUBMITS;
+                    !delta.was_removed_earlier && delta.spec_submits < self.spec_limits.storage;
                 let pending_wiped = std::mem::take(&mut delta.pending_wiped);
                 let pending_slots = std::mem::take(&mut delta.pending_slots);
 
@@ -16844,14 +16899,14 @@ impl EthrexDbV2Session<'_> {
                 // `submit_contract_update_owned` (empty incremental slots) so its cumulative
                 // `staged_slots` and updated account header stay synchronized.
                 if !delta.was_removed_earlier
-                    && delta.spec_submits < DEFAULT_V2_MAX_SPEC_SUBMITS
+                    && delta.spec_submits < self.spec_limits.storage
                     && let Some(st) = delta.info
                 {
                     self.batch_spec_jobs
                         .push((acct_hash, Some(st), false, Vec::new()));
                     delta.spec_submits += 1;
                 }
-            } else if delta.acct_spec_submits < DEFAULT_V2_MAX_ACCT_SUBMITS
+            } else if delta.acct_spec_submits < self.spec_limits.account
                 && let Some(st) = delta.info
             {
                 self.batch_acct_deltas.push((acct_hash, Some(st)));
@@ -19728,6 +19783,107 @@ mod tests {
         sroots_c.sort_by_key(|(h, _)| *h);
         assert_eq!(root_c, root_a);
         assert_eq!(sroots_c, sroots_a);
+    }
+
+    /// A contract written throughout a block has its root computed again and again while the block
+    /// executes. However many of those runs a host allows, the block's roots are those of its
+    /// final writes, and the next block builds on them.
+    #[test]
+    fn eager_root_work_commits_the_same_roots_as_a_plain_commit() {
+        use ethrex_common::types::{CompactAccountUpdate, CompactAccountUpdateBatch};
+        use ethrex_common::{Address, H256, U256};
+
+        const WAVES: u64 = EAGER_V2_MAX_SUBMITS as u64 + 16;
+        let hot = Address::from_low_u64_be(0x1001);
+        let cleared = Address::from_low_u64_be(0x1002);
+        let payee = Address::from_low_u64_be(0x1003);
+        let slot = |i: u64| H256::from_low_u64_be(i);
+        let update = |address, nonce, storage_start, storage_len| CompactAccountUpdate {
+            address,
+            removed: false,
+            removed_storage: false,
+            info: Some(AccountInfo {
+                nonce,
+                balance: U256::from(nonce * 7),
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            }),
+            code: None,
+            storage_start,
+            storage_len,
+        };
+        // Each wave writes a slot of its own, one that every wave overwrites, and one that an
+        // earlier wave wrote, which it deletes. Halfway, the other contract loses its storage.
+        let waves = |block: u64| -> Vec<CompactAccountUpdateBatch> {
+            (1..=WAVES)
+                .map(|w| {
+                    let mut second = update(cleared, block * 1000 + w, 3, 1);
+                    second.removed_storage = w == WAVES / 2;
+                    CompactAccountUpdateBatch {
+                        accounts: vec![
+                            update(hot, block * 1000 + w, 0, 3),
+                            second,
+                            update(payee, block * 1000 + w, 4, 0),
+                        ],
+                        storage_slots: vec![
+                            (slot(block * 10_000 + w), U256::from(w)),
+                            (slot(1), U256::from(block * 1000 + w)),
+                            (slot(block * 10_000 + w / 2), U256::zero()),
+                            (slot(w % 40), U256::from(block * w)),
+                        ],
+                    }
+                })
+                .collect()
+        };
+
+        let run = |fast_cpus: Option<usize>| {
+            SPEC_LIMITS_TEST_CPUS.set(fast_cpus);
+            let dir = tempfile::TempDir::new().unwrap();
+            let backend = EthrexDbHybridBackend::open(dir.path(), 16 * 1024 * 1024).unwrap();
+            let mut parent = (
+                0,
+                H256::zero(),
+                backend.inline_merkle_v2_head_root().unwrap(),
+            );
+            let mut out = Vec::new();
+            for block in 1u64..=3 {
+                let hash = H256::from_low_u64_be(100 + block);
+                let mut session = backend
+                    .begin_inline_merkle_v2_session(parent.0, parent.1, parent.2, block, hash, None)
+                    .unwrap();
+                for (i, batch) in waves(block).iter().enumerate() {
+                    session.push_compact_batch_buffered(batch);
+                    // Without limits given, everything stays buffered: no work ahead at all.
+                    if fast_cpus.is_some() {
+                        session.flush_buffered_wave();
+                        if i % 8 == 0 {
+                            std::thread::sleep(Duration::from_micros(300));
+                        }
+                    }
+                }
+                session.prepare_finish();
+                let (root, mut storage_roots, _) = session.finish().unwrap();
+                storage_roots.sort_by_key(|(h, _)| *h);
+                parent = (block, hash, root);
+                out.push((root, storage_roots));
+            }
+            SPEC_LIMITS_TEST_CPUS.set(None);
+            out
+        };
+        let plain = run(None);
+        assert_ne!(plain[0].0, plain[1].0);
+        assert_eq!(run(Some(8)), plain);
+        assert_eq!(run(Some(32)), plain);
+    }
+
+    #[test]
+    fn eager_root_work_is_for_large_hosts() {
+        let small = SpecLimits::for_fast_cpus(EAGER_SPEC_MIN_FAST_CPUS - 1);
+        assert_eq!(small.storage, DEFAULT_V2_MAX_SPEC_SUBMITS);
+        assert_eq!(small.account, DEFAULT_V2_MAX_ACCT_SUBMITS);
+        assert_eq!(small.workers, None);
+        let large = SpecLimits::for_fast_cpus(EAGER_SPEC_MIN_FAST_CPUS);
+        assert_eq!(large.storage, EAGER_V2_MAX_SUBMITS);
+        assert_eq!(large.workers, Some(0));
     }
 
     #[test]
