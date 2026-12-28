@@ -781,7 +781,6 @@ async fn hostile_snapshots_change_nothing() {
         let id = hex::encode(Sha256::digest(&data));
         let mut index = index.clone();
         index["snapshots"][0]["manifest"] = id.clone().into();
-        let objects = objects.clone();
         let server = respond(move |path| match path {
             "/index.json" => Some(index.to_string().into_bytes()),
             path if path[1..] == id => Some(data.clone().into_bytes()),
@@ -912,7 +911,7 @@ async fn interrupted_downloads_continue() {
     assert!(!chain.path("copy").exists());
 
     // A failing server leaves the partial download in place.
-    let dir = objects.clone();
+    let dir = objects;
     let broken = respond(move |path| match path {
         "/index.json" => fs::read(dir.join("index.json")).ok(),
         _ => None,
@@ -974,7 +973,6 @@ async fn interrupted_downloads_continue() {
 }
 
 /// CRC32C, which guards the history files against accidents but not against attackers.
-
 fn crc(data: &[u8]) -> u32 {
     let mut c = !0u32;
     for b in data {
