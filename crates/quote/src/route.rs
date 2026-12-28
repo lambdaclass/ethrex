@@ -73,7 +73,7 @@ pub(crate) struct Trade {
 /// Where a pool's last trade one way ended. Prices move little between rounds, so the next one
 /// ends close by.
 #[derive(Debug, Default)]
-struct Near {
+pub(crate) struct Near {
     stretch: Cell<Stretch>,
     input: Cell<f64>,
 }
@@ -106,7 +106,7 @@ impl AnyPool<'_> {
     }
 
     /// Whether it cannot trade at all. Factories hold many pools without liquidity.
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         match self {
             Self::V2(p) => p.reserve0 == 0 || p.reserve1 == 0,
             Self::V3(p) => p.max_in(true) == 0 && p.max_in(false) == 0,
@@ -125,7 +125,7 @@ impl AnyPool<'_> {
     }
 
     /// Output per unit of input for the first unit, after the fee.
-    fn rate(&self, zero_for_one: bool) -> f64 {
+    pub(crate) fn rate(&self, zero_for_one: bool) -> f64 {
         match self {
             Self::V2(p) => p.rate(zero_for_one),
             Self::V3(p) => p.rate(zero_for_one),
@@ -142,7 +142,7 @@ impl AnyPool<'_> {
         }
     }
 
-    fn trade_to(&self, rate: f64, zero_for_one: bool, near: &Near) -> Trade {
+    pub(crate) fn trade_to(&self, rate: f64, zero_for_one: bool, near: &Near) -> Trade {
         match self {
             Self::V2(p) => p.trade_to(rate, zero_for_one),
             Self::V3(p) => p.trade_to(rate, zero_for_one, &near.stretch),

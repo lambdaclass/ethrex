@@ -46,11 +46,10 @@ use ethrex_common::{
     Address, Bloom, BloomInput, H256,
     types::{AccountUpdate, BlockHeader, Log},
 };
+pub use ethrex_quote::{AnyPool, Leg, Route, stream};
 use ethrex_quote::{
-    AnyPool, Edge, FluidPool, SampledPool, StablePool, V2Pool, V3Pool, rate, resting_prices,
-    route_that_fits,
+    Edge, FluidPool, SampledPool, StablePool, V2Pool, V3Pool, rate, resting_prices, route_that_fits,
 };
-pub use ethrex_quote::{Leg, Route, stream};
 use ethrex_storage::{Store, error::StoreError};
 pub use feed::Feed;
 use load::View;
@@ -411,6 +410,26 @@ impl Pool {
         }
     }
 
+    /// The pool without where it is, which answers more: its price, the most it takes, and how
+    /// much can go in before a price is no longer good.
+    pub fn any(&self) -> Option<AnyPool<'_>> {
+        Some(match &self.state {
+            State::V2(pool) => AnyPool::V2(pool),
+            State::V3(pool) => AnyPool::V3(pool),
+            State::Fluid(pool) => AnyPool::Fluid(pool),
+            State::Sampled(pool) => AnyPool::Sampled(pool),
+            State::Stable(pool) => {
+                let (token0, token1) = self.turned(true)?;
+                AnyPool::Stable {
+                    pool,
+                    token0,
+                    token1,
+                }
+            }
+            State::Unknown => return None,
+        })
+    }
+
     /// Output for an exact input. `None` if the pool cannot fill it from the loaded ticks.
     pub fn quote(&self, amount_in: u128, zero_for_one: bool) -> Option<u128> {
         match &self.state {
@@ -653,23 +672,8 @@ impl Snapshot {
 
 /// A pool as the route search takes it, with the numbers of its tokens.
 fn edge(pool: &Pool, [token0, token1]: [usize; 2]) -> Option<Edge<'_>> {
-    let any = match &pool.state {
-        State::V2(pool) => AnyPool::V2(pool),
-        State::V3(pool) => AnyPool::V3(pool),
-        State::Fluid(pool) => AnyPool::Fluid(pool),
-        State::Sampled(pool) => AnyPool::Sampled(pool),
-        State::Unknown => return None,
-        State::Stable(stable) => {
-            let (token0, token1) = pool.turned(true)?;
-            AnyPool::Stable {
-                pool: stable,
-                token0,
-                token1,
-            }
-        }
-    };
     Some(Edge {
-        pool: any,
+        pool: pool.any()?,
         token0,
         token1,
         gas: pool.gas(),

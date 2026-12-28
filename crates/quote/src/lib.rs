@@ -3,6 +3,7 @@
 //! This crate knows nothing about the node: callers load pool state and hand it over.
 
 pub mod fluid;
+mod limit;
 pub mod math;
 pub mod route;
 pub mod sampled;
