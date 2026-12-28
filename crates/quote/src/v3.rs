@@ -33,18 +33,80 @@ const TICK_GAS: u32 = 24_000;
 
 /// Every stop in one direction, in travel order. `liquidity[i]` applies on the way to `end[i]`.
 /// `cost[i + 1] - cost[i]` and `out[i + 1] - out[i]` cover the step from `end[i - 1]` to `end[i]`.
+///
+/// Stops within a stretch without liquidity are left out, but for the first and the last of all.
+/// Nothing is rounded there, as nothing trades.
 #[derive(Debug, Default)]
 struct Table {
-    end: Vec<U256>,
-    /// `end` as a square-root price in floating point, for the route search.
-    root: Vec<f64>,
-    liquidity: Vec<u128>,
-    cost: Vec<u128>,
-    out: Vec<u128>,
+    end: Box<[Root]>,
+    liquidity: Box<[u128]>,
+    cost: Box<[u128]>,
+    out: Box<[u128]>,
     /// How many of the stops before each one change the liquidity.
-    ticks: Vec<u32>,
+    ticks: Box<[u32]>,
     /// For [`Ranged::short`]: the largest sum of inputs that can end on this stop or one before.
-    reach: Vec<u128>,
+    reach: Box<[u128]>,
+}
+
+/// One stop of a table being made: what was summed up to there.
+#[derive(Clone, Copy)]
+struct Stop {
+    end: Root,
+    liquidity: u128,
+    cost: u128,
+    out: u128,
+    ticks: u32,
+    reach: u128,
+}
+
+/// A square-root price without the digits that none has, the highest first, which is how they
+/// compare.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Root([u64; 3]);
+
+impl Root {
+    /// `None` from 2^192 on, above all prices.
+    fn new(price: U256) -> Option<Self> {
+        let [a, b, c, none] = *price.as_limbs();
+        (none == 0).then_some(Self([c, b, a]))
+    }
+
+    fn get(self) -> U256 {
+        let [c, b, a] = self.0;
+        U256::from_limbs([a, b, c, 0])
+    }
+
+    fn float<R: Rules>(self) -> f64 {
+        let [c, b, a] = self.0.map(|digits| digits as f64);
+        let digit = power(64);
+        ((c * digit + b) * digit + a) * power(-R::DIGITS)
+    }
+
+    /// The nearest one below a price in floating point, or an end.
+    fn below<R: Rules>(root: f64) -> Self {
+        let scaled = root * power(R::DIGITS);
+        if scaled < power(53) {
+            return Self([0, 0, scaled as u64]);
+        }
+        if scaled >= power(192) {
+            return Self([u64::MAX; 3]);
+        }
+        // Whole numbers of 53 bits, and by how much to shift them.
+        let bits = scaled.to_bits();
+        let (digits, by) = (bits << 12 >> 12 | 1 << 52, (bits >> 52) as usize - 1_075);
+        let pair = u128::from(digits) << (by % 64);
+        let (high, low) = ((pair >> 64) as u64, pair as u64);
+        Self(match by / 64 {
+            0 => [0, high, low],
+            1 => [high, low, 0],
+            _ => [low, 0, 0],
+        })
+    }
+}
+
+/// `2^n`.
+const fn power(n: i32) -> f64 {
+    f64::from_bits(((1_023 + n) as u64) << 52)
 }
 
 /// How an exchange moves the price of a pool with liquidity in ranges.
@@ -258,15 +320,16 @@ impl<R: Rules> Ranged<R> {
     /// The same pool at a price read from the chain, sharing the tables. `None` if the price is
     /// outside them or `liquidity` disagrees with them: the pool has to be loaded again.
     pub fn moved_to(&self, sqrt_price: U256, tick: i32, liquidity: u128) -> Option<Self> {
-        let (downs, ups) = (&self.tables.down.end, &self.tables.up.end);
+        let (downs, ups) = (&*self.tables.down.end, &*self.tables.up.end);
+        let here = Root::new(sqrt_price)?;
         // Most swaps end before the next stop, so the place of the last price often still holds.
-        let mut down = place(downs, self.down.index, |stop| *stop > sqrt_price);
-        let mut up = place(ups, self.up.index, |stop| *stop <= sqrt_price);
+        let mut down = place(downs, self.down.index, |stop| *stop > here);
+        let mut up = place(ups, self.up.index, |stop| *stop <= here);
         // The price of a stop is also that of a swap down to it, which has crossed it. The tick
         // tells the two apart.
-        let on = |stops: &[U256], i: usize| stops.get(i) == Some(&sqrt_price);
+        let on = |stops: &[Root], i: usize| stops.get(i) == Some(&here);
         if on(downs, down) || up.checked_sub(1).is_some_and(|i| on(ups, i)) {
-            let at = R::price_at(tick)?;
+            let at = Root::new(R::price_at(tick)?)?;
             down = downs.partition_point(|stop| *stop > at);
             up = ups.partition_point(|stop| *stop <= at);
         }
@@ -314,7 +377,7 @@ impl<R: Rules> Ranged<R> {
             let (end, liquidity) = (t.end.get(next.index)?, t.liquidity.get(next.index)?);
             R::full_step(
                 self.sqrt_price,
-                *end,
+                end.get(),
                 *liquidity,
                 self.fee(zero_for_one),
                 zero_for_one,
@@ -339,7 +402,8 @@ impl<R: Rules> Ranged<R> {
         let up = self.tables.up.end.get(self.up.index);
         let before = self.down.index.checked_sub(1);
         let down = before.and_then(|before| self.tables.down.end.get(before));
-        tick - i32::from([up, down].contains(&Some(&self.sqrt_price)))
+        let here = Root::new(self.sqrt_price);
+        tick - i32::from([up, down].iter().any(|stop| stop.copied() == here))
     }
 
     /// Liquidity in range at the current price.
@@ -419,7 +483,7 @@ impl<R: Rules> Ranged<R> {
         let price = if l.done == index {
             self.sqrt_price
         } else {
-            *t.end.get(l.done - 1)?
+            t.end.get(l.done - 1)?.get()
         };
         if l.left == 0 {
             return Some((l.out, price, l.done));
@@ -450,9 +514,9 @@ impl<R: Rules> Ranged<R> {
             let from = if last == index {
                 self.sqrt_price
             } else {
-                *t.end.get(last - 1)?
+                t.end.get(last - 1)?.get()
             };
-            let end = *t.end.get(last)?;
+            let end = t.end.get(last)?.get();
             let (cost, out) = if last == index {
                 step?
             } else {
@@ -502,10 +566,11 @@ impl<R: Rules> Ranged<R> {
         }
         // Turning back, the next stop may be the one just crossed: a step of zero length that
         // restores its liquidity.
+        let at = Root::new(price)?;
         let (down, up) = if zero_for_one {
-            (done, self.tables.up.end.partition_point(|p| *p < price))
+            (done, self.tables.up.end.partition_point(|p| *p < at))
         } else {
-            (self.tables.down.end.partition_point(|p| *p > price), done)
+            (self.tables.down.end.partition_point(|p| *p > at), done)
         };
         let pool = Self {
             tables: Arc::clone(&self.tables),
@@ -570,10 +635,11 @@ impl<R: Rules> Ranged<R> {
     fn stretch(&self, target: f64, zero_for_one: bool) -> Stretch {
         let (t, index, step) = self.side(zero_for_one);
         // Stops passed on the way.
+        let limit = Root::below::<R>(target);
         let passed = if zero_for_one {
-            t.root.partition_point(|r| *r >= target)
+            t.end.partition_point(|stop| *stop >= limit)
         } else {
-            t.root.partition_point(|r| *r < target)
+            t.end.partition_point(|stop| *stop < limit)
         }
         .max(index);
         let (from, input, output) = if passed == index {
@@ -583,13 +649,13 @@ impl<R: Rules> Ranged<R> {
                 return Stretch::default();
             };
             (
-                t.root[passed - 1],
+                t.end[passed - 1].float::<R>(),
                 cost as f64 + (t.cost[passed] - t.cost[index + 1]) as f64,
                 out as f64 + (t.out[passed] - t.out[index + 1]) as f64,
             )
         };
-        let before = passed.checked_sub(1).map(|i| t.root[i]);
-        let next = t.root.get(passed).copied();
+        let before = passed.checked_sub(1).map(|i| t.end[i].float::<R>());
+        let next = t.end.get(passed).map(|stop| stop.float::<R>());
         let (low, high) = if zero_for_one {
             (next.unwrap_or(0.0), before.unwrap_or(f64::INFINITY))
         } else {
@@ -618,6 +684,7 @@ impl<R: Rules> Ranged<R> {
         let fee = self.fee(zero_for_one);
         let (mut price, mut left, mut out) = (self.sqrt_price, amount_in, 0u128);
         for (end, liquidity) in t.end.iter().zip(&t.liquidity).skip(index) {
+            let end = &end.get();
             let (cost, step_out) = R::full_step(price, *end, *liquidity, fee, zero_for_one)?;
             let ends = if R::ROUNDS_BACK {
                 let next = R::partial_step(price, *liquidity, left, fee, zero_for_one);
@@ -645,7 +712,7 @@ impl<R: Rules> Ranged<R> {
 
 /// How many of the first stops are `before` a price, given that all others are not. `guess` is
 /// looked at first.
-fn place(stops: &[U256], guess: usize, before: impl Fn(&U256) -> bool) -> usize {
+fn place(stops: &[Root], guess: usize, before: impl Fn(&Root) -> bool) -> usize {
     let holds = guess
         .checked_sub(1)
         .is_none_or(|i| stops.get(i).is_some_and(&before))
@@ -701,63 +768,72 @@ impl Table {
         }
         let mut liquidity = s.liquidity.checked_add_signed(undone)?;
 
-        let mut t = Table {
-            cost: vec![0],
-            out: vec![0],
-            ..Default::default()
-        };
+        let mut table: Vec<Stop> = Vec::with_capacity(stops.len());
         let mut index = None;
         let mut price = None;
         let mut ticks = 0;
-        for (tick, net) in stops {
+        let last = stops.len().saturating_sub(1);
+        for (i, (tick, net)) in stops.into_iter().enumerate() {
             let ahead = if down { tick <= s.tick } else { tick > s.tick };
             if ahead && index.is_none() {
-                index = Some(t.end.len());
+                index = Some(table.len());
+            }
+            if net == 0 && liquidity == 0 && !table.is_empty() && i != last {
+                continue;
             }
             let end = R::price_at(tick)?;
+            let before = table
+                .last()
+                .map_or((0, 0), |before| (before.cost, before.out));
             // The first stop has no step before it.
             let sums = price
                 .map_or(Some((0, 0)), |p| {
                     R::full_step(p, end, liquidity, s.fees[usize::from(!down)], down)
                 })
-                .and_then(|(c, o)| {
-                    Some((
-                        t.cost.last()?.checked_add(c)?,
-                        t.out.last()?.checked_add(o)?,
-                    ))
-                });
-            let sums = match (sums, index) {
+                .and_then(|(c, o)| Some((before.0.checked_add(c)?, before.1.checked_add(o)?)));
+            let (cost, out) = match (sums, index) {
                 (Some(sums), _) => sums,
                 // Amounts beyond 128 bits. Behind us: restart the table here. Ahead: end it.
                 (None, None) => {
-                    t = Table {
-                        cost: vec![0],
-                        out: vec![0],
-                        ..Default::default()
-                    };
+                    table.clear();
                     (0, 0)
                 }
-                (None, Some(i)) if i == t.end.len() => (*t.cost.last()?, *t.out.last()?),
+                (None, Some(i)) if i == table.len() => before,
                 (None, Some(_)) => break,
             };
-            t.end.push(end);
-            t.root.push(root::<R>(end));
-            t.liquidity.push(liquidity);
-            t.ticks.push(ticks);
-            ticks += u32::from(net != 0);
-            t.cost.push(sums.0);
-            t.out.push(sums.1);
+            let mut reach = 0;
             if R::ROUNDS_BACK {
                 let absorbed = R::absorbed(end, liquidity, s.fees[usize::from(!down)], down);
-                let reach = sums.0.saturating_add(absorbed);
-                t.reach
-                    .push(reach.max(t.reach.last().copied().unwrap_or(0)));
+                let before = table.last().map_or(0, |before| before.reach);
+                reach = cost.saturating_add(absorbed).max(before);
             }
+            table.push(Stop {
+                end: Root::new(end)?,
+                liquidity,
+                cost,
+                out,
+                ticks,
+                reach,
+            });
+            ticks += u32::from(net != 0);
             price = Some(end);
             liquidity =
                 liquidity.checked_add_signed(if down { net.checked_neg()? } else { net })?;
         }
-        let index = index.unwrap_or(t.end.len());
+        let index = index.unwrap_or(table.len());
+        // Sums start at nothing.
+        let sums = |sum: fn(&Stop) -> u128| [0].into_iter().chain(table.iter().map(sum)).collect();
+        let t = Self {
+            cost: sums(|stop| stop.cost),
+            out: sums(|stop| stop.out),
+            end: table.iter().map(|stop| stop.end).collect(),
+            liquidity: table.iter().map(|stop| stop.liquidity).collect(),
+            ticks: table.iter().map(|stop| stop.ticks).collect(),
+            reach: match R::ROUNDS_BACK {
+                true => table.iter().map(|stop| stop.reach).collect(),
+                false => Box::default(),
+            },
+        };
         Some((t, index))
     }
 
@@ -773,32 +849,31 @@ impl Table {
     fn with_fee<R: Rules>(&self, fee: R::Fee, down: bool) -> Option<Self> {
         let mut cost = vec![0u128; self.cost.len().min(2)];
         for (ends, liquidity) in self.end.windows(2).zip(self.liquidity.get(1..)?) {
-            let (step, _) = R::full_step(ends[0], ends[1], *liquidity, fee, down)?;
+            let (step, _) = R::full_step(ends[0].get(), ends[1].get(), *liquidity, fee, down)?;
             cost.push(cost.last()?.checked_add(step)?);
         }
         let mut reach: Vec<u128> = Vec::new();
         if R::ROUNDS_BACK {
             let stops = self.end.iter().zip(&self.liquidity);
             for ((end, liquidity), cost) in stops.zip(cost.iter().skip(1)) {
-                let absorbed = R::absorbed(*end, *liquidity, fee, down);
+                let absorbed = R::absorbed(end.get(), *liquidity, fee, down);
                 let last = reach.last().copied().unwrap_or(0);
                 reach.push(cost.saturating_add(absorbed).max(last));
             }
         }
         Some(Self {
             end: self.end.clone(),
-            root: self.root.clone(),
             liquidity: self.liquidity.clone(),
-            cost,
+            cost: cost.into(),
             out: self.out.clone(),
             ticks: self.ticks.clone(),
-            reach,
+            reach: reach.into(),
         })
     }
 }
 
 fn root<R: Rules>(sqrt_price: U256) -> f64 {
-    f64::from(sqrt_price) / 2f64.powi(R::DIGITS)
+    Root::new(sqrt_price).map_or(f64::INFINITY, Root::float::<R>)
 }
 
 /// Token0 between two prices, `lo <= hi`.
@@ -899,6 +974,29 @@ impl Rules for Uniswap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roots_and_floats_agree() {
+        for bit in 0..192usize {
+            for near in [0u64, 1, 12_345] {
+                let price = (U256::ONE << bit) + (U256::from(near) << (bit / 2));
+                let Some(exact) = Root::new(price) else {
+                    continue;
+                };
+                assert_eq!(exact.get(), price);
+                let float = exact.float::<Uniswap>();
+                let off = float * 2f64.powi(96) / f64::from(price) - 1.0;
+                assert!(off.abs() < 1e-15, "{price}: {float}");
+                // To 53 digits, but no more than it is.
+                let below = Root::below::<Uniswap>(float).get();
+                let gap = price.abs_diff(below);
+                assert!(gap <= price >> 50usize, "{price} {below}");
+            }
+        }
+        assert_eq!(Root::below::<Uniswap>(f64::INFINITY), Root([u64::MAX; 3]));
+        assert_eq!(Root::below::<Uniswap>(0.0), Root([0; 3]));
+        assert!(Root::new(U256::ONE << 192).is_none());
+    }
 
     /// Two positions end below the price, so undoing the first tick alone would leave less
     /// than zero.
