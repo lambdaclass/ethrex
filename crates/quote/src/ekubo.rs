@@ -5,7 +5,7 @@
 //! deployed contract does: the events of its swaps, its storage and its answers.
 
 use crate::{
-    math::{div_up, mul_div, mul_div_up},
+    math::{div_up, mul_div, mul_div_up, mul_shift},
     v3::{Ranged, RangedState, Rules, Ticks},
 };
 use ruint::aliases::U256;
@@ -122,13 +122,8 @@ fn amount0(lo: U256, hi: U256, liquidity: u128, up: bool) -> Option<U256> {
 
 /// Token1 between two prices, `lo <= hi`.
 fn amount1(lo: U256, hi: U256, liquidity: u128, up: bool) -> Option<U256> {
-    let (liquidity, one) = (U256::from(liquidity), U256::ONE << 128);
-    let apart = hi.checked_sub(lo)?;
-    if up {
-        mul_div_up(liquidity, apart, one)
-    } else {
-        Some(mul_div(liquidity, apart, one)?.0)
-    }
+    let (whole, rest) = mul_shift(U256::from(liquidity), hi.checked_sub(lo)?, 128)?;
+    whole.checked_add(U256::from(rest && up))
 }
 
 impl Rules for Ekubo {

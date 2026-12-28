@@ -10,7 +10,7 @@ use ruint::aliases::U256;
 /// Tries at closing in on a price in floating point. It takes about eight.
 const TRIES: usize = 64;
 /// Steps down to an amount whose output, a whole number, is worth it.
-const SETTLE: usize = 32;
+const SETTLE: usize = 6;
 /// Below this output, one unit of it is a part of the price that counts.
 const COARSE: u128 = 1 << 32;
 /// Close enough to go on with whole numbers.
@@ -54,9 +54,10 @@ impl AnyPool<'_> {
     /// large as they get. One unit more would get less, or be more than the pool can quote. `None`
     /// if even the smallest trades get less.
     ///
-    /// Outputs are whole numbers, so close to the price some amounts are good and others next to
-    /// them are not: a slightly larger trade can be good again. Trades so small that rounding eats
-    /// much of them do not count.
+    /// Outputs are whole numbers. So where a trade beats the price by less than one unit of output in
+    /// all, some amounts are good and others next to them are not. This finds a trade no smaller than
+    /// the largest that beats the price by a whole unit. There can be good ones above that, and where
+    /// none beats it by that much the answer can be `None`, although one or the other just makes it.
     pub fn trade_at_price(&self, price: (u128, u128), zero_for_one: bool) -> Option<(u128, u128)> {
         let fair = |amount: u128, out: u128| {
             U256::from(out) * U256::from(price.1) >= U256::from(amount) * U256::from(price.0)
@@ -116,8 +117,9 @@ impl AnyPool<'_> {
         } else {
             let (mut low, mut high) = (guess, guess);
             let below = (0..128).map_while(|i| guess.checked_sub(step(i)));
-            // From one down to nothing, which is no trade.
-            for amount in below.chain([0]) {
+            // From one down to nothing, which is no trade. About halfway a trade beats the price by
+            // the most.
+            for amount in below.chain([guess / 2, 0]) {
                 low = amount;
                 if amount == 0 || good(amount) {
                     break;
@@ -293,6 +295,44 @@ mod tests {
         // One that takes nothing one way.
         let full = V2Pool::new(1, u128::MAX);
         assert_eq!(AnyPool::V2(&full).trade_at_price((0, 1), false), None);
+    }
+
+    /// Against trying every amount, on pools small enough for that.
+    #[test]
+    fn finds_all_that_beat_the_price_by_a_unit() {
+        let mut seed = 3u64;
+        let mut random = move |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut found = 0;
+        for _ in 0..3_000 {
+            let reserves = [0; 2].map(|_: u64| 1_000 + u128::from(random(3_000_000)));
+            let pool = V2Pool::new(reserves[0], reserves[1]);
+            let pool = AnyPool::V2(&pool);
+            let limit = pool.price(true) * (1.0 - random(1_000) as f64 / 40_000.0);
+            let price = ((limit * 1e9) as u128, 10u128.pow(9));
+            let beats = |amount: u128, by: u128| {
+                let out = pool.quote(amount, true);
+                out.is_some_and(|out| {
+                    (out - by.min(out)) * price.1 >= amount * price.0 && out >= by
+                })
+            };
+            let largest = (1..reserves[0] / 20).rev().find(|amount| beats(*amount, 1));
+            let answer = pool.trade_at_price(price, true);
+            if let Some((input, output)) = answer {
+                assert_eq!(pool.quote(input, true), Some(output));
+                assert!(beats(input, 0), "{reserves:?} {price:?} {input}");
+            }
+            if let Some(largest) = largest {
+                found += 1;
+                let input = answer.map_or(0, |answer| answer.0);
+                assert!(input >= largest, "{reserves:?} {price:?} {input} {largest}");
+            }
+        }
+        assert!(found > 1_000, "{found}");
     }
 
     /// Close to the price of the smallest trade, only amounts that waste next to nothing of the

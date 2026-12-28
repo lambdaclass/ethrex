@@ -15,7 +15,10 @@
 //! V4 without hooks swaps the same way. Only the fee differs, see [`v4_fees`].
 
 use crate::{
-    math::{div_up, float_below, mul_div, mul_div_up, sqrt_price_at_tick, tick_at_sqrt_price},
+    math::{
+        div, div_up, float_below, mul, mul_div, mul_div_up, mul_shift, sqrt_price_at_tick,
+        tick_at_sqrt_price,
+    },
     route::Trade,
     wire,
 };
@@ -428,20 +431,27 @@ impl<R: Rules> Ranged<R> {
     /// Largest input this pool can quote from the ticks it was given, or one less.
     pub fn max_in(&self, zero_for_one: bool) -> u128 {
         let (t, index, step) = self.side(zero_for_one);
-        // Where a swap has to stop on the way, only trying tells how far it gets.
-        if t.beyond.is_some() || step.is_none() && t.step(index).is_some() {
-            let fits = |amount: u128| self.quote(amount, zero_for_one).is_some();
-            let (mut good, mut bad) = (0, R::MOST);
-            while bad - good > 1 {
-                let middle = good + (bad - good) / 2;
-                *if fits(middle) { &mut good } else { &mut bad } = middle;
-            }
-            return good;
+        if t.step(index).is_none() {
+            return 0;
         }
-        let rest = || t.cost.last()?.checked_sub(*t.cost.get(index + 1)?);
-        step.zip(rest())
-            .and_then(|((cost, _), rest)| cost.checked_add(rest))
-            .map_or(0, |total| total.saturating_sub(1).min(R::MOST))
+        // What it takes to pass all stops, if that and what it gives can be counted.
+        let whole = || {
+            let (cost, out) = step.filter(|_| t.beyond.is_none())?;
+            let rest = |sums: &[u128]| sums.last()?.checked_sub(*sums.get(index + 1)?);
+            out.checked_add(rest(&t.out)?)?;
+            cost.checked_add(rest(&t.cost)?)
+        };
+        if let Some(whole) = whole() {
+            return whole.saturating_sub(1).min(R::MOST);
+        }
+        // Otherwise only trying tells how far a swap gets.
+        let fits = |amount: u128| self.quote(amount, zero_for_one).is_some();
+        let (mut good, mut bad) = (0, R::MOST);
+        while bad - good > 1 {
+            let middle = good + (bad - good) / 2;
+            *if fits(middle) { &mut good } else { &mut bad } = middle;
+        }
+        good
     }
 
     /// Inputs that end exactly on each stop ahead, nearest first.
@@ -647,7 +657,9 @@ impl<R: Rules> Ranged<R> {
             (self.tables.down.end.partition_point(|p| *p > at), done)
         };
         // Turning back must not start before the first stop that is known.
-        if !self.tables.down.reaches(at, true) || !self.tables.up.reaches(at, false) {
+        if down == 0 && !self.tables.down.reaches(at, true)
+            || up == 0 && !self.tables.up.reaches(at, false)
+        {
             return None;
         }
         let pool = Self {
@@ -733,7 +745,8 @@ impl<R: Rules> Ranged<R> {
             )
         };
         let before = passed.checked_sub(1).map(|i| t.end[i].float::<R>());
-        let next = t.end.get(passed).map(|stop| stop.float::<R>());
+        let ahead = t.step(passed);
+        let next = ahead.map(|(stop, _)| stop.float::<R>());
         let (low, high) = if zero_for_one {
             (next.unwrap_or(0.0), before.unwrap_or(f64::INFINITY))
         } else {
@@ -746,7 +759,7 @@ impl<R: Rules> Ranged<R> {
             from_inverse: 1.0 / from,
             input,
             output,
-            liquidity: t.liquidity.get(passed).map_or(0.0, |l| *l as f64),
+            liquidity: ahead.map_or(0.0, |(_, liquidity)| liquidity as f64),
             most: float_below(self.max_in(zero_for_one)),
             gas: t.gas(index, passed),
         }
@@ -978,10 +991,17 @@ impl Table {
 
     /// What passing the stops from one up to another costs.
     fn gas(&self, from: usize, to: usize) -> u32 {
-        let ticks = |at: usize| self.ticks.get(at).or(self.ticks.last());
+        let ticks = |at: usize| {
+            // On the way to the stop beyond, the last one has been passed too.
+            let last = || {
+                let changes = self.beyond.map(|(_, there)| there) != self.liquidity.last().copied();
+                Some(self.ticks.last()? + u32::from(self.beyond.is_some() && changes))
+            };
+            self.ticks.get(at).copied().or_else(last)
+        };
         let passed = ticks(to).zip(ticks(from));
         passed.map_or(0, |(to, from)| {
-            to.saturating_sub(*from).saturating_mul(TICK_GAS)
+            to.saturating_sub(from).saturating_mul(TICK_GAS)
         })
     }
 
@@ -1032,12 +1052,8 @@ fn amount0(lo: U256, hi: U256, liquidity: u128, round_up: bool) -> Option<U256> 
 /// Token1 between two prices, `lo <= hi`.
 #[inline]
 fn amount1(lo: U256, hi: U256, liquidity: u128, round_up: bool) -> Option<U256> {
-    let (l, diff, q96) = (U256::from(liquidity), hi.checked_sub(lo)?, U256::ONE << 96);
-    if round_up {
-        mul_div_up(l, diff, q96)
-    } else {
-        Some(mul_div(l, diff, q96)?.0)
-    }
+    let (whole, rest) = mul_shift(U256::from(liquidity), hi.checked_sub(lo)?, 96)?;
+    whole.checked_add(U256::from(rest && round_up))
 }
 
 impl Rules for Uniswap {
@@ -1096,10 +1112,11 @@ impl Rules for Uniswap {
         fee: u32,
         down: bool,
     ) -> Option<(u128, U256)> {
-        let input = U256::from(left) * U256::from(FEE_UNIT - fee) / U256::from(FEE_UNIT);
+        let input = mul(U256::from(left), U256::from(FEE_UNIT - fee))?;
+        let input = div(input, U256::from(FEE_UNIT))?;
         let (output, next) = if down {
             let scaled = U256::from(liquidity) << 96;
-            let den = input.checked_mul(price).and_then(|p| p.checked_add(scaled));
+            let den = mul(input, price).and_then(|p| p.checked_add(scaled));
             let next = match den {
                 Some(den) => mul_div_up(scaled, price, den)?,
                 None => div_up(scaled, scaled.checked_div(price)?.checked_add(input)?)?,
@@ -1237,6 +1254,49 @@ mod tests {
         assert_eq!(pool.quote(most + 1, true), None);
     }
 
+    /// What the price search and the gas make of a stretch whose far end is too much to count, and of
+    /// steps that only fit into 128 bits one by one.
+    #[test]
+    fn stretches_too_large_to_count_are_searched_too() {
+        let liquidity = 10i128.pow(33);
+        for (lowest, most) in [
+            (399_980, None),
+            (399_970, Some(1_100_000_000_000_000_000_000u128)),
+        ] {
+            let pool = V3Pool::new(&V3State {
+                sqrt_price: sqrt_price_at_tick(400_000).unwrap(),
+                tick: 400_000,
+                liquidity: liquidity as u128,
+                fees: [3_000; 2],
+                ticks: Arc::new(Ticks {
+                    spacing: 10,
+                    lo: 399_360,
+                    hi: 401_910,
+                    list: vec![(lowest, liquidity - 1), (399_990, 1), (400_010, -liquidity)],
+                }),
+            })
+            .unwrap();
+            let end = pool.max_in(true);
+            assert!(pool.quote(end, true).is_some() && pool.quote_by_walking(end, true).is_some());
+            assert_eq!(pool.quote(end + 1, true), None);
+            let Some(amount) = most else {
+                continue;
+            };
+            assert!(pool.quote(amount, true).is_some());
+            assert_eq!(pool.gas(amount, true), TICK_GAS);
+            // The search goes on past the tick at 399,990, which is 0.1% down.
+            let any = crate::AnyPool::V3(&pool);
+            let price = any.price(true);
+            let [near, far] =
+                [0.9992, 0.9988].map(|part| any.trade_down_to(price * part, true).unwrap());
+            assert!(near.0 < far.0 && far.0 <= end, "{near:?} {far:?}");
+            let last =
+                pool.quote(far.0, true).unwrap() - pool.quote(far.0 - far.0 / 1_000, true).unwrap();
+            let rate = last as f64 / (far.0 / 1_000) as f64;
+            assert!((rate / price - 0.9988).abs() < 1e-5, "{}", rate / price);
+        }
+    }
+
     /// Steps of more than 128 bits. The one that the price is in must not count as free once the
     /// price has left it, as a table that is used again would have it.
     #[test]
@@ -1302,6 +1362,14 @@ mod tests {
             }
             for (other, new) in others {
                 for side in [true, false] {
+                    // The largest input can be quoted, and nothing much larger.
+                    let most = other.max_in(side);
+                    assert!(
+                        most == 0 || other.quote(most, side).is_some(),
+                        "{side} {most} {other:?}"
+                    );
+                    let more = most.checked_add(2).and_then(|more| other.quote(more, side));
+                    assert_eq!(more, None, "{side} {most} {other:?}");
                     for bit in (0..127).step_by(3) {
                         let amount = 1u128 << bit;
                         let quote = other.quote(amount, side);

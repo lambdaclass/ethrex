@@ -930,7 +930,13 @@ impl QuoteEngine {
             None => None,
         };
         let Some((old, blocks)) = recent else {
-            let snapshot = load_all(&self.store, &self.core, &head, known)?;
+            let curve = known.curve.clone();
+            let loaded = load_all(&self.store, &self.core, &head, known);
+            if loaded.is_err() {
+                // As in `follow`.
+                known.curve = curve;
+            }
+            let snapshot = loaded?;
             let loaded = snapshot.pools.len();
             let snapshot = Arc::new(snapshot);
             self.publish(&snapshot);
@@ -1261,19 +1267,23 @@ impl QuoteEngine {
                         there.push((key.rank(view)?, id));
                     }
                 }
-                if there.len() >= ekubo::MOST_OF_A_PAIR {
-                    match there.into_iter().min() {
-                        Some((least, id)) if least < rank => dropped.insert(id),
-                        _ => {
-                            if room {
-                                known.ekubo.keys.insert(id, key);
-                            }
-                            continue;
-                        }
-                    };
-                }
+                let full = there.len() >= ekubo::MOST_OF_A_PAIR;
+                let least = there.into_iter().min().filter(|_| full);
+                let taken = if least.is_some_and(|(least, _)| least >= rank) {
+                    None
+                } else {
+                    usable(key.load(view))?.flatten()
+                };
+                let Some(pool) = taken else {
+                    if room {
+                        known.ekubo.keys.insert(id, key);
+                    }
+                    continue;
+                };
+                // Only for one that can be used.
+                dropped.extend(least.map(|(_, id)| id));
                 known.ekubo.keys.insert(id, key);
-                found.extend(usable(key.load(view))?.flatten());
+                found.push(pool);
             }
             for log in receipts.iter().flat_map(|receipt| &receipt.logs) {
                 if let Some((pool, tokens, kind)) = known.traded.note(log)

@@ -162,18 +162,23 @@ impl QuoteEngine {
             known.pairs = pairs;
             known.probed.keep(&known.pairs);
         }
-        done?;
+        if let Some(snapshot) = done? {
+            // They are out, so what goes wrong from here on takes nothing back.
+            self.ready_for_builder(&snapshot, known)?;
+        }
         debug!(?a, ?b, took = ?started.elapsed(), "Tokens followed");
         Ok(())
     }
 
+    /// Publishes the pools of two tokens, and only then tells that they are followed. Gives the
+    /// snapshot if there is a new one.
     fn look_up(
         &self,
         a: Address,
         b: Address,
         snapshot: &Arc<Snapshot>,
         known: &mut crate::Known,
-    ) -> Result<(), QuoteError> {
+    ) -> Result<Option<Arc<Snapshot>>, QuoteError> {
         let header = self.header(snapshot)?;
         let view = view_at(&self.store, &header)?;
         let mut next = NextBlock::after(&self.store, &header)?;
@@ -228,15 +233,14 @@ impl QuoteEngine {
         if self.forget(&mut asked, known) {
             pools.retain(|pool| known.pairs.has(pool.token0, pool.token1));
         } else if added == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let complete = snapshot.complete();
         let snapshot = Snapshot::new(snapshot.number, snapshot.hash, pools, &self.core);
         snapshot.complete.store(complete, Ordering::Release);
         let snapshot = Arc::new(snapshot);
         self.publish(&snapshot);
-        drop(asked);
-        self.ready_for_builder(&snapshot, known)
+        Ok(Some(snapshot))
     }
 
     /// Drops what was asked for longest ago, down to [`MAX_ASKED`]. Tells if it dropped any.

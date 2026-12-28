@@ -40,7 +40,7 @@ pub fn div_up(a: U256, d: U256) -> Option<U256> {
 pub(crate) fn mul(a: U256, b: U256) -> Option<U256> {
     let ([a0, a1, a2, a3], [b0, b1, b2, b3]) = (*a.as_limbs(), *b.as_limbs());
     if a2 | a3 | b2 | b3 != 0 {
-        return a.checked_mul(b);
+        return long_mul([a0, a1, a2, a3], [b0, b1, b2, b3]);
     }
     let part = |a: u64, b: u64| u128::from(a) * u128::from(b);
     let (low, high) = (part(a0, b0), part(a1, b1));
@@ -55,6 +55,33 @@ pub(crate) fn mul(a: U256, b: U256) -> Option<U256> {
         rest as u64,
         (rest >> 64) as u64,
     ]))
+}
+
+/// Digit by digit, as on paper.
+fn long_mul(a: [u64; 4], b: [u64; 4]) -> Option<U256> {
+    let mut digits = [0u64; 8];
+    for (i, a) in a.into_iter().enumerate().filter(|(_, a)| *a != 0) {
+        let mut carry = 0;
+        for (j, b) in b.into_iter().enumerate() {
+            // At most (2^64 - 1)^2 + 2 * (2^64 - 1), which is 2^128 - 1.
+            let sum = u128::from(a) * u128::from(b) + u128::from(digits[i + j]) + carry;
+            digits[i + j] = sum as u64;
+            carry = sum >> 64;
+        }
+        digits[i + 4] = carry as u64;
+    }
+    let [a, b, c, d, over @ ..] = digits;
+    (over == [0; 4]).then(|| U256::from_limbs([a, b, c, d]))
+}
+
+/// `a * b / 2^bits` and whether there is a rest. As [`mul_div`], without dividing.
+#[inline]
+pub(crate) fn mul_shift(a: U256, b: U256, bits: usize) -> Option<(U256, bool)> {
+    let Some(product) = mul(a, b) else {
+        return mul_div(a, b, U256::ONE << bits);
+    };
+    let whole: U256 = product >> bits;
+    Some((whole, whole << bits != product))
 }
 
 /// `floor(a / d)`, faster than the general way where the processor divides numbers this small.
@@ -197,6 +224,10 @@ mod tests {
             let (a, d) = (number(i / 4), number(i));
             assert_eq!(div(a, d), a.checked_div(d), "{a} / {d}");
             assert_eq!(mul(a, d), a.checked_mul(d), "{a} * {d}");
+            for bits in [96, 128] {
+                let slow = mul_div(a, d, U256::ONE << bits);
+                assert_eq!(mul_shift(a, d, bits), slow, "{a} * {d} >> {bits}");
+            }
         }
         assert_eq!(div(U256::MAX, U256::ZERO), None);
         assert_eq!(div(U256::ONE, U256::ZERO), None);
