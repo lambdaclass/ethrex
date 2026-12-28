@@ -320,6 +320,7 @@ async fn main() -> eyre::Result<()> {
             recipient: None,
             slippage: 50,
             deadline: None,
+            tip: 0,
         };
         for round in 0..ROUNDS {
             let print = |what: &str, started: Instant| {
