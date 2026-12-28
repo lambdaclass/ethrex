@@ -216,6 +216,11 @@ impl Default for Trie {
     }
 }
 
+/// Nodes embedded by [`Trie::get_embedded_root_committed_cached`], by hash and
+/// the number of key nibbles left below them, with the visits each one took.
+#[derive(Default)]
+pub struct EmbeddedNodeCache(FxHashMap<(H256, usize), (NodeRef, usize)>);
+
 impl Trie {
     /// Creates a new Trie from a clean DB
     pub fn new(db: Box<dyn TrieDB>) -> Self {
@@ -1167,6 +1172,10 @@ impl Trie {
     /// Embedding a shared node once and reusing it would not be enough, because
     /// callers walk the embedded trie position by position.
     ///
+    /// To embed several tries from the same nodes, such as the storage tries of
+    /// a witness, use [`Trie::get_embedded_root_committed_cached`], which embeds
+    /// each node once for all of them.
+    ///
     /// `all_nodes` must not hold nodes whose encoding is shorter than 32 bytes:
     /// such a node is embedded in its parent, so a hash reference to it is
     /// malformed, and leaving it out makes that reference fail like any other
@@ -1178,6 +1187,32 @@ impl Trie {
         root_hash: H256,
         crypto: &(impl Crypto + ?Sized),
         key_nibbles: usize,
+    ) -> Result<NodeRef, TrieError> {
+        Self::get_embedded_root_committed_cached(
+            all_nodes,
+            root_hash,
+            crypto,
+            key_nibbles,
+            &mut EmbeddedNodeCache::default(),
+        )
+    }
+
+    /// Like [`Trie::get_embedded_root_committed`], but reuses the nodes that
+    /// earlier calls with the same `cache` embedded.
+    ///
+    /// Each call still has its own limit of twice as many visits as `all_nodes`
+    /// holds, and a reused node counts with every node below it, so the trie a
+    /// call returns is no larger than without the cache. Only the work and the
+    /// memory are shared: many tries that name one root, or share a subtree,
+    /// cost one embedding of it instead of one each.
+    ///
+    /// `cache` must only be used with the same `all_nodes`.
+    pub fn get_embedded_root_committed_cached(
+        all_nodes: &FxHashMap<H256, Node>,
+        root_hash: H256,
+        crypto: &(impl Crypto + ?Sized),
+        key_nibbles: usize,
+        cache: &mut EmbeddedNodeCache,
     ) -> Result<NodeRef, TrieError> {
         // If the root hash is of the empty trie then we can get away by setting the NodeRef to default
         if root_hash == EMPTY_TRIE_HASH {
@@ -1279,18 +1314,55 @@ impl Trie {
             }
         }
 
+        const SHARED_NODE: TrieError =
+            TrieError::MalformedNode("node is shared between key positions");
+
+        /// Embeds the node with hash `key` at `remaining` nibbles, or reuses it
+        /// from `cache`. A reused node uses up as many visits as embedding it did.
+        #[allow(clippy::too_many_arguments, clippy::arithmetic_side_effects)]
+        fn embed_hashed(
+            all_nodes: &FxHashMap<H256, Node>,
+            key: H256,
+            hash: NodeHash,
+            node: &Node,
+            remaining: usize,
+            visits_left: &mut usize,
+            cache: &mut EmbeddedNodeCache,
+            crypto: &(impl Crypto + ?Sized),
+        ) -> Result<NodeRef, TrieError> {
+            if let Some((embedded, visits)) = cache.0.get(&(key, remaining)) {
+                *visits_left = visits_left.checked_sub(*visits).ok_or(SHARED_NODE)?;
+                return Ok(embedded.clone());
+            }
+            let before = *visits_left;
+            let embedded = node_with_hash(
+                get_embedded_node_committed(
+                    all_nodes,
+                    node,
+                    remaining,
+                    visits_left,
+                    cache,
+                    crypto,
+                )?,
+                hash,
+            );
+            cache
+                .0
+                .insert((key, remaining), (embedded.clone(), before - *visits_left));
+            Ok(embedded)
+        }
+
         #[allow(clippy::arithmetic_side_effects)]
         fn get_embedded_node_committed(
             all_nodes: &FxHashMap<H256, Node>,
             cur_node: &Node,
             remaining: usize,
             visits_left: &mut usize,
+            cache: &mut EmbeddedNodeCache,
             crypto: &(impl Crypto + ?Sized),
         ) -> Result<Node, TrieError> {
             if *visits_left == 0 {
-                return Err(TrieError::MalformedNode(
-                    "node is shared between key positions",
-                ));
+                return Err(SHARED_NODE);
             }
             *visits_left -= 1;
             Ok(match cur_node.clone() {
@@ -1302,17 +1374,18 @@ impl Trie {
                         };
 
                         if hash.is_valid() {
-                            *choice = match all_nodes.get(&hash.finalize(crypto)) {
-                                Some(node) => node_with_hash(
-                                    get_embedded_node_committed(
-                                        all_nodes,
-                                        node,
-                                        remaining - 1,
-                                        visits_left,
-                                        crypto,
-                                    )?,
+                            let key = hash.finalize(crypto);
+                            *choice = match all_nodes.get(&key) {
+                                Some(node) => embed_hashed(
+                                    all_nodes,
+                                    key,
                                     hash,
-                                ),
+                                    node,
+                                    remaining - 1,
+                                    visits_left,
+                                    cache,
+                                    crypto,
+                                )?,
                                 None => {
                                     // Testing the variant first keeps the common
                                     // case, a sibling outside the witness, to a compare.
@@ -1333,21 +1406,22 @@ impl Trie {
                         return Ok(node.into());
                     };
 
-                    node.child = match all_nodes.get(&hash.finalize(crypto)) {
+                    let key = hash.finalize(crypto);
+                    node.child = match all_nodes.get(&key) {
                         Some(child) => {
                             if !matches!(child, Node::Branch(_)) {
                                 return Err(EXTENSION_CHILD_NOT_BRANCH);
                             }
-                            node_with_hash(
-                                get_embedded_node_committed(
-                                    all_nodes,
-                                    child,
-                                    remaining,
-                                    visits_left,
-                                    crypto,
-                                )?,
+                            embed_hashed(
+                                all_nodes,
+                                key,
                                 hash,
-                            )
+                                child,
+                                remaining,
+                                visits_left,
+                                cache,
+                                crypto,
+                            )?
                         }
                         None => {
                             if let NodeHash::Inline(_) = hash
@@ -1371,14 +1445,16 @@ impl Trie {
         }
 
         let mut visits_left = all_nodes.len().saturating_mul(2);
-        let root = get_embedded_node_committed(
+        embed_hashed(
             all_nodes,
+            root_hash,
+            NodeHash::Hashed(root_hash),
             root_rlp,
             key_nibbles,
             &mut visits_left,
+            cache,
             crypto,
-        )?;
-        Ok(node_with_hash(root, NodeHash::Hashed(root_hash)))
+        )
     }
 
     /// Builds a trie from a set of nodes with an empty InMemoryTrieDB as a backend because the nodes are embedded in the root.
@@ -2477,6 +2553,71 @@ mod tests {
             let rest: Vec<&Node> = rest.iter().collect();
             assert!(matches!(
                 embed(root, &rest, 64),
+                Err(TrieError::MalformedNode(
+                    "node is shared between key positions"
+                ))
+            ));
+        }
+
+        /// Embeds `root` with the given cache, from a node map that holds
+        /// `rest` too.
+        fn embed_cached(
+            nodes: &FxHashMap<H256, Node>,
+            root: &Node,
+            key_nibbles: usize,
+            cache: &mut EmbeddedNodeCache,
+        ) -> Result<NodeRef, TrieError> {
+            let root_hash = H256(keccak_hash(root.encode_to_vec()));
+            Trie::get_embedded_root_committed_cached(
+                nodes,
+                root_hash,
+                &NativeCrypto,
+                key_nibbles,
+                cache,
+            )
+        }
+
+        fn node_map(nodes: &[&Node]) -> FxHashMap<H256, Node> {
+            nodes
+                .iter()
+                .map(|node| {
+                    let encoded = node.encode_to_vec();
+                    (
+                        H256(keccak_hash(&encoded)),
+                        Node::decode(&encoded).expect("node decodes"),
+                    )
+                })
+                .collect()
+        }
+
+        /// A second trie that names the same root gets the nodes the first one
+        /// embedded, instead of a copy.
+        #[test]
+        fn cached_embedding_reuses_nodes() {
+            let below = branch_over(&leaf(62, 32));
+            let root = branch_over(&below);
+            let nodes = node_map(&[&root, &below, &leaf(62, 32)]);
+            let mut cache = EmbeddedNodeCache::default();
+            let (NodeRef::Node(first, _), NodeRef::Node(second, _)) = (
+                embed_cached(&nodes, &below, 63, &mut cache).expect("embedded"),
+                embed_cached(&nodes, &below, 63, &mut cache).expect("embedded"),
+            ) else {
+                panic!("roots were not embedded");
+            };
+            assert!(Arc::ptr_eq(&first, &second));
+        }
+
+        /// A reused node uses up as many visits as embedding it did, so the
+        /// cache doesn't let a call embed more than it could without it.
+        #[test]
+        fn cached_nodes_still_count_towards_the_limit() {
+            let below = branch_over(&leaf(62, 32));
+            let root = branch_over(&below);
+            let nodes = node_map(&[&root, &below, &leaf(62, 32)]);
+            let mut cache = EmbeddedNodeCache::default();
+            embed_cached(&nodes, &below, 63, &mut cache).expect("one shared leaf is allowed");
+            assert!(matches!(
+                embed_cached(&nodes, &root, 64, &mut cache),
                 Err(TrieError::MalformedNode(
                     "node is shared between key positions"
                 ))
