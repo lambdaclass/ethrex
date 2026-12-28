@@ -143,6 +143,17 @@ impl BlockFetcher {
     }
 
     async fn do_fetch(&mut self) -> Result<(), BlockFetcherError> {
+        let result = self.fetch_batches().await;
+        if result.is_err() {
+            // It could be the cause, if the RPC nodes answered from different forks of L1 while it
+            // was read. Then keeping it would fail every time.
+            self.pruned_batches.clear();
+            self.pruned_batches_at = H256::zero();
+        }
+        result
+    }
+
+    async fn fetch_batches(&mut self) -> Result<(), BlockFetcherError> {
         while !self.reconcile_sealed_batches().await? {
             info!("Node is not up to date. Syncing via L1");
 
@@ -1705,6 +1716,43 @@ mod tests {
         let found = node.last_block_of_pruned_batch(1, &view(1)).await;
         assert_eq!(found.unwrap(), h.header(2).hash());
         assert!(node.is_committed(&view(1), &batch(1, 2)).await.unwrap());
+    }
+
+    /// Requests can be answered by different RPC nodes. What was read while one of them was on another
+    /// fork must not stop the node once they agree.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn pruned_batches_read_from_two_forks_are_read_again() {
+        let mut h = harness().await;
+        let batches = committed_batches(&mut h, &[2, 1, 1, 1]).await;
+        let l1 = l1_with(&h, &batches).await;
+        l1.lock().unwrap().verified = 4;
+        let mut node = new_node(&h, l1, FeeConfig::default()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
+        store.add_initial_state(h.genesis().clone()).await.unwrap();
+        node.blockchain = Arc::new(Blockchain::new(
+            store.clone(),
+            node.blockchain.options.clone(),
+        ));
+        node.store = store;
+        // The other fork had only the first of these two blocks in batch 1, and the second in batch 2.
+        let first = batches.first().unwrap().2.get(..1).unwrap();
+        node.store_batch(first).await.unwrap();
+        let sealing = node.seal_batch(first, 1.into(), H256::zero());
+        sealing.await.unwrap();
+        for (batch, last_block) in [(0, 0), (1, 1), (2, 3), (3, 4)] {
+            let known = PrunedBatch {
+                last_block: h.header(last_block).hash(),
+                known_from: (batch + 1, l1_block(batch + 1).hash),
+            };
+            node.pruned_batches.insert(batch, known);
+        }
+
+        node.do_fetch().await.unwrap_err();
+        node.do_fetch().await.unwrap();
+        assert_has(&node, &batches).await;
+        node.store.shutdown().await.unwrap();
     }
 
     /// Batches below the last verified one are found from it, each of them once.
