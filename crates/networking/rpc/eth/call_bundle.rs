@@ -825,6 +825,10 @@ fn validate_sidecar(
             }
         }
     })?;
+    // The request can have been given up just as the slot came.
+    if cancelled.load(Ordering::Acquire) {
+        return Err(RpcErr::Internal(CALL_BUNDLE_TIMEOUT_MESSAGE.to_string()));
+    }
     let verified = blobs_bundle.verify_kzg_proofs().map_err(invalid);
     drop(permit);
     verified
@@ -2781,14 +2785,16 @@ mod tests {
             blob_versioned_hashes: bundle.generate_versioned_hashes(),
             ..Default::default()
         });
-        let check = |cancelled: bool| {
+        let check = |cancelled: &Arc<AtomicBool>| {
             let (tx, bundle) = (Arc::clone(&tx), Arc::clone(&bundle));
+            let cancelled = Arc::clone(cancelled);
             tokio::task::spawn_blocking(move || {
-                validate_sidecar(&tx, &bundle, Fork::Cancun, &AtomicBool::new(cancelled))
+                validate_sidecar(&tx, &bundle, Fork::Cancun, &cancelled)
             })
         };
-        check(false).await.unwrap().unwrap();
-        let abandoned = check(true).await.unwrap().unwrap_err();
+        let [wanted, given_up] = [false, true].map(|up| Arc::new(AtomicBool::new(up)));
+        check(&wanted).await.unwrap().unwrap();
+        let abandoned = check(&given_up).await.unwrap().unwrap_err();
         assert!(
             abandoned.to_string().contains(CALL_BUNDLE_TIMEOUT_MESSAGE),
             "{abandoned}"
@@ -2802,9 +2808,19 @@ mod tests {
             held.push(permit);
         }
         assert!(!held.is_empty());
-        let mut waiting = check(false);
+        let later = Arc::new(AtomicBool::new(false));
+        let told = check(&later);
+        let mut waiting = check(&wanted);
         let early = tokio::time::timeout(Duration::from_millis(300), &mut waiting).await;
         assert!(early.is_err(), "checked without a slot");
+        later.store(true, Ordering::Release);
+        let told = tokio::time::timeout(Duration::from_secs(5), told).await;
+        let told = told.expect("still waits though told to stop").unwrap();
+        assert!(
+            told.unwrap_err()
+                .to_string()
+                .contains(CALL_BUNDLE_TIMEOUT_MESSAGE)
+        );
         drop(held);
         waiting.await.unwrap().unwrap();
     }

@@ -221,8 +221,8 @@ const MAX_AFTER: usize = 64;
 /// One request at a time looks up new tokens: they would wait for each other in the engine, and with
 /// them the update for the next block.
 static LOOK_UP: Semaphore = Semaphore::const_new(1);
-/// Requests that ask a maker at once. They mostly wait for a network, so they take no slot of those
-/// that run contracts. Others do without.
+/// Requests that ask a maker at once. They mostly wait for a network, and run a contract once or
+/// twice, so they take no slot of those that run contracts all along. Others do without.
 static ASK_MAKER: Semaphore = Semaphore::const_new(2);
 /// How long to wait for the turn to look up tokens.
 const QUEUE: Duration = Duration::from_secs(10);
@@ -234,6 +234,25 @@ async fn run_heavy<T: Send + 'static>(
 ) -> Result<T, RpcErr> {
     let permit = acquire_rpc_evm_permit(RpcEvmClass::Heavy, None, "quote queue timeout").await?;
     spawn_rpc_evm_blocking(permit, work).await
+}
+
+/// [`run_heavy`] with the turn to look up tokens. The work keeps its turn until it is done, also if
+/// the request is dropped before. `None` if there turns out to be nothing left to do.
+async fn look_up(
+    settled: impl FnOnce() -> bool,
+    work: impl FnOnce() -> Result<(), RpcErr> + Send + 'static,
+) -> Result<(), RpcErr> {
+    let turn = tokio::time::timeout(QUEUE, LOOK_UP.acquire()).await;
+    let turn = turn.map_err(|_| RpcErr::ServerError("too many new tokens asked for".to_owned()))?;
+    let turn = turn.map_err(|e| RpcErr::Internal(e.to_string()))?;
+    if settled() {
+        return Ok(());
+    }
+    run_heavy(move || {
+        let _turn = turn;
+        work()
+    })
+    .await
 }
 
 impl After {
@@ -293,19 +312,15 @@ async fn follow(engine: &Arc<QuoteEngine>, a: Address, b: Address) -> Result<(),
     if engine.follows(a, b) {
         return Ok(());
     }
-    let turn = tokio::time::timeout(QUEUE, LOOK_UP.acquire()).await;
-    let turn = turn.map_err(|_| RpcErr::ServerError("too many new tokens asked for".to_owned()))?;
-    let _turn = turn.map_err(|e| RpcErr::Internal(e.to_string()))?;
-    // Somebody before may have asked for the same.
-    if engine.follows(a, b) {
-        return Ok(());
-    }
-    let engine = Arc::clone(engine);
-    // It reads the state and runs contracts.
-    run_heavy(move || {
-        let done = engine.follow_tokens(a, b);
-        done.map_err(|e| RpcErr::Internal(e.to_string()))
-    })
+    let worker = Arc::clone(engine);
+    // Somebody before may have asked for the same. If not, this reads the state and runs contracts.
+    look_up(
+        || engine.follows(a, b),
+        move || {
+            let done = worker.follow_tokens(a, b);
+            done.map_err(|e| RpcErr::Internal(e.to_string()))
+        },
+    )
     .await
 }
 
@@ -685,9 +700,13 @@ impl RpcHandler for SwapRequest {
         })
         .await?;
         if self.requests
-            && let Ok(_asking) = ASK_MAKER.try_acquire()
+            && let Ok(asking) = ASK_MAKER.try_acquire()
         {
-            let asked = tokio::task::spawn_blocking(move || engine.or_by_request(&order, swap));
+            let asked = tokio::task::spawn_blocking(move || {
+                // Until it is done, even if the request is dropped before.
+                let _asking = asking;
+                engine.or_by_request(&order, swap)
+            });
             swap = asked.await.map_err(|e| RpcErr::Internal(e.to_string()))?;
         }
         let swap = swap.map_err(|e| match e {
@@ -782,6 +801,32 @@ mod tests {
         assert!(!differs(None, None, 0) && !differs(Some(&a), Some(&a), 0));
         assert!(differs(Some(&a), Some(&b), 0) && differs(Some(&a), Some(&b), 4));
         assert!(!differs(Some(&a), Some(&b), 5));
+    }
+
+    /// A look-up whose request is gone goes on, and the next one waits for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_request_keeps_its_turn_until_the_work_is_done() {
+        let (started, wait) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let first = tokio::spawn(look_up(
+            || false,
+            move || {
+                started.send(()).unwrap();
+                let _ = finished.recv();
+                Ok(())
+            },
+        ));
+        tokio::task::spawn_blocking(move || wait.recv().unwrap())
+            .await
+            .unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let next = look_up(|| false, || Ok(()));
+        tokio::pin!(next);
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut next).await;
+        assert!(early.is_err(), "two look-ups at once");
+        finish.send(()).unwrap();
+        next.await.unwrap();
     }
 
     #[test]

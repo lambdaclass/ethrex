@@ -4207,6 +4207,8 @@ async fn tokens_without_pools_are_not_looked_up_each_time() {
     assert!(engine.follows(none, address(WETH)));
     // That says nothing of another token.
     assert!(!engine.follows(none, other));
+    engine.follow_tokens(none, other).unwrap();
+    assert!(engine.follows(none, other) && engine.follows(other, address(WETH)));
     let mut head = chain.store.get_block_header(0).unwrap().unwrap();
     for block in 1..=10 {
         head = chain.block(&head, &[]).await;

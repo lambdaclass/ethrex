@@ -149,6 +149,14 @@ impl QuoteEngine {
         self.core.iter().map(|core| ordered(a, *core)).collect()
     }
 
+    /// Whether there is nothing to look up for an entry as of a block: it is followed, or had no pool
+    /// a moment ago.
+    fn settled(asked: &Asked, entry: &Entry, block: u64) -> bool {
+        let followed = asked.followed.get(entry);
+        followed.is_some_and(|times| block.abs_diff(times.searched) < NEXT_SEARCH)
+            || asked.is_barren(entry, block)
+    }
+
     /// Whether the snapshot already has the pools to route between two tokens, or there were none a
     /// moment ago. If not, and it follows any token, [`Self::follow_tokens`] gets them.
     pub fn follows(&self, a: Address, b: Address) -> bool {
@@ -158,15 +166,9 @@ impl QuoteEngine {
         let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
         let mut all = true;
         for entry in self.entries(a, b) {
-            if asked.is_barren(&entry, snapshot.number) {
-                continue;
-            }
-            match asked.followed.get_mut(&entry) {
-                Some(times) => {
-                    times.asked = Instant::now();
-                    all &= snapshot.number.abs_diff(times.searched) < NEXT_SEARCH;
-                }
-                None => all = false,
+            all &= Self::settled(&asked, &entry, snapshot.number);
+            if let Some(times) = asked.followed.get_mut(&entry) {
+                times.asked = Instant::now();
             }
         }
         all
@@ -218,7 +220,12 @@ impl QuoteEngine {
         // Others only get to know once the pools are there for them.
         let mut looked = Vec::new();
         let time = next_header(&header).timestamp;
-        for entry in self.entries(a, b) {
+        let mut entries = self.entries(a, b);
+        {
+            let asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+            entries.retain(|entry| !Self::settled(&asked, entry, snapshot.number));
+        }
+        for entry in entries {
             let pairs = self.pairs_of(entry);
             let mut found = uniswap(&view, &mut next, &pairs, known)?;
             found.extend(known.curve.listed(&view, time, &pairs, &pools)?);

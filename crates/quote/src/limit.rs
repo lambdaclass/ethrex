@@ -10,7 +10,7 @@ use ruint::aliases::U256;
 /// Tries at closing in on a price in floating point. It takes about eight.
 const TRIES: usize = 64;
 /// Steps down to an amount whose output, a whole number, is worth it.
-const SETTLE: usize = 6;
+const SETTLE: usize = 32;
 /// Below this output, one unit of it is a part of the price that counts.
 const COARSE: u128 = 1 << 32;
 /// Close enough to go on with whole numbers.
@@ -54,10 +54,12 @@ impl AnyPool<'_> {
     /// large as they get. One unit more would get less, or be more than the pool can quote. `None`
     /// if even the smallest trades get less.
     ///
-    /// Outputs are whole numbers. So where a trade beats the price by less than one unit of output in
-    /// all, some amounts are good and others next to them are not. This finds a trade no smaller than
-    /// the largest that beats the price by a whole unit. There can be good ones above that, and where
-    /// none beats it by that much the answer can be `None`, although one or the other just makes it.
+    /// Outputs are whole numbers, and so is what V3 pools leave of an input after the fee. Rounding
+    /// can take what one unit of each token is worth. So where a trade beats the price by less than
+    /// that in all, some amounts are good and others next to them are not. This finds a trade no
+    /// smaller than the largest that beats the price by one unit of output and the output of one unit
+    /// of input. There can be good ones above that, and where none beats it by that much the answer
+    /// can be `None`, although one or the other just makes it.
     pub fn trade_at_price(&self, price: (u128, u128), zero_for_one: bool) -> Option<(u128, u128)> {
         let fair = |amount: u128, out: u128| {
             U256::from(out) * U256::from(price.1) >= U256::from(amount) * U256::from(price.0)
@@ -333,6 +335,66 @@ mod tests {
             }
         }
         assert!(found > 1_000, "{found}");
+    }
+
+    /// The same for V3 pools, where one unit of input can be worth many of output.
+    #[test]
+    fn finds_all_that_beat_the_price_by_a_unit_of_each_in_v3() {
+        let mut seed = 5u64;
+        let mut random = move |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut found = 0;
+        for round in 0..1_500 {
+            // Prices from a hundredth to a hundred.
+            let tick = random(92_000) as i32 - 46_000;
+            let liquidity = 1u128 << (20 + random(14));
+            let range = [(tick - 6_000) / 60 * 60, (tick + 6_000) / 60 * 60];
+            let pool = V3Pool::new(&V3State {
+                sqrt_price: sqrt_price_at_tick(tick).unwrap(),
+                tick,
+                liquidity,
+                fees: [3_000; 2],
+                ticks: Arc::new(Ticks {
+                    spacing: 60,
+                    lo: range[0] - 15_360,
+                    hi: range[1] + 15_360,
+                    list: vec![
+                        (range[0], liquidity as i128),
+                        (range[1], -(liquidity as i128)),
+                    ],
+                }),
+            })
+            .unwrap();
+            let (pool, side) = (AnyPool::V3(&pool), round % 2 == 0);
+            let limit = pool.price(side) * (1.0 - (1 + random(800)) as f64 / 40_000.0);
+            let price = ((limit * 1e9) as u128, 10u128.pow(9));
+            // Units of output for one of each.
+            let units = 2 + (pool.price(side) / 0.997) as u128;
+            let beats = |amount: u128, by: u128| {
+                let out = pool.quote(amount, side);
+                out.is_some_and(|out| out >= by && (out - by) * price.1 >= amount * price.0)
+            };
+            let most = pool.max_in(side).min(40_000);
+            let largest = (1..=most).rev().find(|amount| beats(*amount, units));
+            let answer = pool.trade_at_price(price, side);
+            if let Some((input, output)) = answer {
+                assert_eq!(pool.quote(input, side), Some(output));
+                assert!(beats(input, 0), "{tick} {liquidity} {price:?} {input}");
+            }
+            if let Some(largest) = largest {
+                found += 1;
+                let input = answer.map_or(0, |answer| answer.0);
+                assert!(
+                    input >= largest,
+                    "{tick} {liquidity} {side} {price:?} {input} {largest}"
+                );
+            }
+        }
+        assert!(found > 700, "{found}");
     }
 
     /// Close to the price of the smallest trade, only amounts that waste next to nothing of the
