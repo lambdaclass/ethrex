@@ -467,6 +467,7 @@ impl Command {
                     None
                 };
 
+                crate::labs_self_heal::refuse_unfinished_snapshot_restore(&store_path)?;
                 // Init stores
                 let store = Store::new_from_genesis(
                     &store_path,
