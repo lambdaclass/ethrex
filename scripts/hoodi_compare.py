@@ -7,12 +7,12 @@ Uses upstream's fixed ports. Run once per fresh dataset, on an isolated host.
 import argparse
 import hashlib
 import json
-from pathlib import Path
-from statistics import median
 import signal
 import sys
-from tempfile import TemporaryDirectory
 import time
+from pathlib import Path
+from statistics import median
+from tempfile import TemporaryDirectory
 
 
 def call(address, data):
@@ -32,27 +32,38 @@ def wait_head(h, proc, url, expected):
         try:
             block = h.rpc(url, "eth_getBlockByNumber", ["latest", False], timeout=2)
         except OSError:
-            time.sleep(.001)
+            time.sleep(0.001)
             continue
         if block and block["hash"] == expected:
             return
-        time.sleep(.001)
+        time.sleep(0.001)
     raise RuntimeError(f"{url} failed to reach {expected}, exit={proc.poll()}")
 
 
 def run(h, args, work):
     payloads = json.loads(h.PAYLOADS.read_text())
     tip = payloads[-1]
-    vectors = {v["name"]: v["input"] for v in json.loads(
-        (h.ROOT / "tests/kzg-point-evaluation.json").read_text()) if v["output"]}
+    vectors = {
+        v["name"]: v["input"]
+        for v in json.loads((h.ROOT / "tests/kzg-point-evaluation.json").read_text())
+        if v["output"]
+    }
     probes = {
-        "beacon": (call("0x000f3df6d732807ef1319fb7b8bb8522d0beac02",
-                        f'0x{int(tip["payload"]["timestamp"], 16):064x}'), tip["beacon"]),
+        "beacon": (
+            call(
+                "0x000f3df6d732807ef1319fb7b8bb8522d0beac02",
+                f"0x{int(tip['payload']['timestamp'], 16):064x}",
+            ),
+            tip["beacon"],
+        ),
     }
     for label, case in (("identity", "1_5"), ("pairing", "2_5")):
-        probes[label] = (kzg_params(vectors["verify_kzg_proof_case_correct_proof_" + case]),
-                         "0x" + f"{4096:064x}" +
-                         "73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001")
+        probes[label] = (
+            kzg_params(vectors["verify_kzg_proof_case_correct_proof_" + case]),
+            "0x"
+            + f"{4096:064x}"
+            + "73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001",
+        )
     commands = {}
     clients = {}
     processes = {}
@@ -68,18 +79,42 @@ def run(h, args, work):
             if name == "blood":
                 cmd = [h.BLOOD, "node", str(data), str(port), str(secret)]
             else:
-                cmd = [str(args.ethrex.resolve()), "--network", "hoodi", "--datadir", str(data),
-                       "--http.addr", "127.0.0.1", "--http.port", str(port),
-                       "--authrpc.addr", "127.0.0.1", "--authrpc.port", str(auth),
-                       "--authrpc.jwtsecret", str(secret), "--p2p.port", "31706",
-                       "--discovery.port", "31706", "--syncmode", "full"]
+                cmd = [
+                    str(args.ethrex.resolve()),
+                    "--network",
+                    "hoodi",
+                    "--datadir",
+                    str(data),
+                    "--http.addr",
+                    "127.0.0.1",
+                    "--http.port",
+                    str(port),
+                    "--authrpc.addr",
+                    "127.0.0.1",
+                    "--authrpc.port",
+                    str(auth),
+                    "--authrpc.jwtsecret",
+                    str(secret),
+                    "--p2p.port",
+                    "31706",
+                    "--discovery.port",
+                    "31706",
+                    "--syncmode",
+                    "full",
+                ]
                 if not args.p2p:
                     cmd.append("--p2p.disabled")
             commands[name] = cmd
             proc = processes[name] = h.start(cmd, work / (name + ".log"))
-            clients[name] = dict(http=f"http://127.0.0.1:{port}", auth=f"http://127.0.0.1:{auth}",
-                                 secret=h.secret_of(secret), pid=proc.pid)
-            wait_head(h, proc, clients[name]["http"], payloads[0]["payload"]["parentHash"])
+            clients[name] = {
+                "http": f"http://127.0.0.1:{port}",
+                "auth": f"http://127.0.0.1:{auth}",
+                "secret": h.secret_of(secret),
+                "pid": proc.pid,
+            }
+            wait_head(
+                h, proc, clients[name]["http"], payloads[0]["payload"]["parentHash"]
+            )
 
         rpc = h.rpc
         samples = {c["auth"]: [] for c in clients.values()}
@@ -91,7 +126,10 @@ def run(h, args, work):
                 samples[url].append((time.perf_counter_ns() - start) / 1e6)
             elif method == "eth_getBlockByNumber":
                 height = (len(next(iter(samples.values()))) - 1) // 2
-                if value["hash"].lower() != payloads[height - 1]["payload"]["blockHash"].lower():
+                if (
+                    value["hash"].lower()
+                    != payloads[height - 1]["payload"]["blockHash"].lower()
+                ):
                     raise RuntimeError(f"{url} wrong canonical hash at {height}")
             return value
 
@@ -102,9 +140,14 @@ def run(h, args, work):
         for name, client in clients.items():
             row = result[name]
             times = samples[client["auth"]][1:]
-            for label, check in [("empty", lambda g: g == 0), ("heavy", lambda g: g > 30_000_000)]:
+            for label, check in [
+                ("empty", lambda g: g == 0),
+                ("heavy", lambda g: g > 30_000_000),
+            ]:
                 indices = [i for i, p in enumerate(payloads) if check(p["gas"])]
-                row[label + "_np_fcu_ms"] = [median(times[2*i+j] for i in indices) for j in (0, 1)]
+                row[label + "_np_fcu_ms"] = [
+                    median(times[2 * i + j] for i in indices) for j in (0, 1)
+                ]
             row["rpc_ms"] = latencies[name]
             url = client["http"]
             for label, (params, expected) in probes.items():
@@ -132,8 +175,12 @@ def run(h, args, work):
         for name, proc in processes.items():
             h.stop(proc)
             result[name]["exit"] = proc.returncode
-            if proc.returncode != 0 and not (name == "blood" and proc.returncode == -signal.SIGTERM):
-                raise RuntimeError(f"{name} unexpected shutdown status {proc.returncode}")
+            if proc.returncode != 0 and not (
+                name == "blood" and proc.returncode == -signal.SIGTERM
+            ):
+                raise RuntimeError(
+                    f"{name} unexpected shutdown status {proc.returncode}"
+                )
         for name, client in clients.items():
             row = result[name]
             url = client["http"]
@@ -141,14 +188,25 @@ def run(h, args, work):
                 conn.close()
             h._CONNECTIONS.clear()
             start = time.perf_counter_ns()
-            proc = processes[name] = h.start(commands[name], work / (name + "-restart.log"))
+            proc = processes[name] = h.start(
+                commands[name], work / (name + "-restart.log")
+            )
             wait_head(h, proc, url, tip["payload"]["blockHash"])
             row["restart_ms"] = (time.perf_counter_ns() - start) / 1e6
             time.sleep(3)
             status = Path(f"/proc/{proc.pid}/status").read_text()
             row["idle_mib"] = int(status.split("VmRSS:")[1].split()[0]) / 1024
-        print(json.dumps(dict(binary=args.ethrex.name, p2p=args.p2p,
-                              ethrex_first=args.ethrex_first, **result)), flush=True)
+        print(
+            json.dumps(
+                dict(
+                    binary=args.ethrex.name,
+                    p2p=args.p2p,
+                    ethrex_first=args.ethrex_first,
+                    **result,
+                )
+            ),
+            flush=True,
+        )
     except Exception:
         for log in work.glob("*.log"):
             print(log, log.read_text(errors="replace")[-1500:], file=sys.stderr)
