@@ -94,6 +94,9 @@ pub const MAX_HISTORY_CHUNK_BLOCKS: u32 = 256;
 pub const MAX_FRAME_COMPRESSED_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum accepted decompressed frame size (256 MiB).
 pub const MAX_FRAME_RAW_BYTES: usize = 256 * 1024 * 1024;
+/// Decompressed frames held at once while a whole file is verified. A thread each would take
+/// [`MAX_FRAME_RAW_BYTES`] times the cores of the host for a file of the largest frames.
+const VERIFIED_RAW_BYTES: u64 = 1024 * 1024 * 1024;
 /// Maximum accepted chunk directory size (64 MiB -> >1,000,000 chunks).
 pub const MAX_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
 /// Default size of the decompressed frames kept in memory, for all open files together.
@@ -1396,23 +1399,54 @@ impl HistoryFileReader {
     }
 
     /// Verifies EVERY compressed frame in parallel (SHA-256 + Zstd decompress + exact raw_len
-    /// + `HistoryPackedFrame` structural parse).
+    /// + `HistoryPackedFrame` structural parse), about [`VERIFIED_RAW_BYTES`] of them at a time.
     pub fn verify_all_frames(&self) -> Result<u64, StoreError> {
-        let blocks: Vec<u64> = self
-            .directory
-            .par_iter()
-            .map(|entry| {
-                let _ = self.decompress_and_verify_entry(entry)?;
-                Ok(u64::from(entry.block_count))
-            })
-            .collect::<Result<Vec<u64>, StoreError>>()?;
-        Ok(blocks.into_iter().sum())
+        let mut blocks = 0;
+        let mut frames = self.directory.as_slice();
+        while !frames.is_empty() {
+            let raw_lens = frames.iter().map(|entry| entry.raw_len);
+            let (batch, rest) = frames.split_at(frames_within(raw_lens, VERIFIED_RAW_BYTES));
+            blocks += batch
+                .par_iter()
+                .map(|entry| {
+                    let _ = self.decompress_and_verify_entry(entry)?;
+                    Ok(u64::from(entry.block_count))
+                })
+                .collect::<Result<Vec<u64>, StoreError>>()?
+                .into_iter()
+                .sum::<u64>();
+            frames = rest;
+        }
+        Ok(blocks)
     }
+}
+
+/// How many of the first frames, of these decompressed lengths, take up to `budget` bytes in
+/// all; at least one.
+fn frames_within(raw_lens: impl Iterator<Item = u32>, budget: u64) -> usize {
+    let mut total = 0u64;
+    raw_lens
+        .take_while(|&raw_len| {
+            total = total.saturating_add(u64::from(raw_len));
+            total <= budget
+        })
+        .count()
+        .max(1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frames_are_verified_within_a_budget() {
+        let within = |raw_lens: &[u32], budget| frames_within(raw_lens.iter().copied(), budget);
+        assert_eq!(within(&[4, 4, 4], 8), 2);
+        assert_eq!(within(&[4, 4, 4], 100), 3);
+        assert_eq!(within(&[9, 1], 8), 1, "a frame over the budget goes alone");
+        let largest = vec![MAX_FRAME_RAW_BYTES as u32; 64];
+        assert_eq!(within(&largest, VERIFIED_RAW_BYTES), 4);
+    }
 
     fn test_hash(n: u64) -> H256 {
         let mut b = [0u8; 32];
