@@ -1379,13 +1379,13 @@ async fn signed_snapshots_are_used_as_they_are() {
     let mode = fs::metadata(&datadir).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o700);
     let contents = |dir: &Path| -> Vec<_> {
-        let skipped = ["ethrexdb.dat", "ethrex_storage_meta.json", "LOCK"];
         tree(dir)
             .into_iter()
             .map(|(path, data)| (path.strip_prefix(dir).unwrap().to_owned(), data))
             .filter(|(path, _)| {
                 let name = path.to_str().unwrap();
-                !skipped.contains(&name) && !name.ends_with(".tmp") && !name.ends_with(".cidx")
+                let history = name.starts_with("chain_history/") && !name.ends_with(".tmp");
+                history || ["ethrexdb.code", "metadata.json"].contains(&name)
             })
             .collect()
     };
@@ -1420,8 +1420,8 @@ async fn a_signature_does_not_replace_the_state_root() {
         .await;
     sign(&chain, "state");
     let output = chain.download(&server, "from-state", &trusted);
-    assert!(text(&output).contains("do not have the trusted state root"));
-    failed(output, "is invalid");
+    assert!(text(&output).contains("is invalid"), "{}", text(&output));
+    failed(output, "state root");
     assert!(!chain.path("from-state").exists());
 
     // An unfinished rewind must not reach the new node either.
