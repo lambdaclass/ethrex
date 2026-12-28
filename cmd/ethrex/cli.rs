@@ -1455,6 +1455,7 @@ pub fn run_clone(command: ethrex_clone::CloneCommand) -> eyre::Result<()> {
             )?;
             Ok(policy.data_epoch)
         },
+        requested_epoch: || Ok(crate::labs_self_heal::requested_data_epoch_from_env_strict()?),
     };
     command.run_with(host).map_err(|err| eyre::eyre!("{err:#}"))
 }
