@@ -1677,24 +1677,17 @@ fn seed_lock_path(datadir: &Path) -> PathBuf {
     datadir.join(SEED_LOCK_FILE)
 }
 
-fn count_files_with_ext(datadir: &Path, ext_name: &str) -> usize {
-    std::fs::read_dir(datadir)
-        .ok()
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|e| e.path().extension().is_some_and(|ext| ext == ext_name))
-                .count()
-        })
-        .unwrap_or(0)
+/// Bytes of the EthrexDB state file, 0 when the database has none.
+fn state_file_bytes(datadir: &Path) -> u64 {
+    std::fs::metadata(datadir.join("ethrexdb.dat")).map_or(0, |meta| meta.len())
 }
 
-fn count_sst_files(datadir: &Path) -> usize {
-    count_files_with_ext(datadir, "sst")
-}
-
-fn count_blob_files(datadir: &Path) -> usize {
-    count_files_with_ext(datadir, "blob")
+/// Bytes of bytecode records in the EthrexDB bytecode file, 0 when the database has none. A new
+/// file already has its header.
+fn code_file_bytes(datadir: &Path) -> u64 {
+    const FILE_HEADER_BYTES: u64 = 64;
+    std::fs::metadata(datadir.join("ethrexdb.code"))
+        .map_or(0, |meta| meta.len().saturating_sub(FILE_HEADER_BYTES))
 }
 
 /// Owns an atomically created temporary directory and removes only that directory on drop.
@@ -1833,7 +1826,7 @@ async fn seed_chain_fixture_db(
     chain_dir: &Path,
     chain_path: &Path,
     base_genesis: &Genesis,
-) -> eyre::Result<(usize, u64, H256)> {
+) -> eyre::Result<(u64, u64, H256)> {
     std::fs::create_dir(chain_dir)?;
     let raw_fixture = std::fs::read(chain_path).map_err(|e| {
         eyre::eyre!(
@@ -1885,7 +1878,7 @@ async fn seed_chain_fixture_db(
         .ok_or_else(|| eyre::eyre!("missing chain-db genesis header"))?
         .hash();
 
-    // 1. Blocks 1..=4 committed directly to RocksDB, then forced L6 Ribbon compaction.
+    // 1. Blocks 1..=4 committed directly to disk, then forced L6 Ribbon compaction.
     for block in &seed_blocks[..CHAIN_SEED_L6_BLOCKS] {
         validate_block_body(&block.header, &block.body, &ethrex_crypto::NativeCrypto).map_err(
             |e| {
@@ -1957,10 +1950,10 @@ async fn seed_chain_fixture_db(
     drop(blockchain);
     store.shutdown().await?;
 
-    let sst_count = count_sst_files(chain_dir);
-    if sst_count == 0 {
+    let state_bytes = state_file_bytes(chain_dir);
+    if state_bytes == 0 {
         return Err(eyre::eyre!(
-            "chain-db at {} has 0 SST files after seed",
+            "chain-db at {} has no EthrexDB state after seed",
             chain_dir.display()
         ));
     }
@@ -1988,7 +1981,7 @@ async fn seed_chain_fixture_db(
         seed_meta_path(chain_dir),
         serde_json::to_vec_pretty(&seed_meta)?,
     )?;
-    Ok((sst_count, final_block.header.number, final_block_hash))
+    Ok((state_bytes, final_block.header.number, final_block_hash))
 }
 
 /// Phase 1 (`--phase seed`): builds two SST-backed DBs (`fkv_complete == true`, L0 Bloom + L6
@@ -2003,7 +1996,7 @@ async fn run_seed(datadir: &Path, chain_path: &Path, base_genesis: Genesis) -> e
     claim_fresh_seed_dir(datadir)?;
 
     let chain_dir = chain_sub_dir(datadir);
-    let (chain_sst_count, chain_final_num, chain_final_hash) =
+    let (chain_state_bytes, chain_final_num, chain_final_hash) =
         seed_chain_fixture_db(&chain_dir, chain_path, &base_genesis).await?;
 
     let sst_dir = sst_sub_dir(datadir);
@@ -2012,7 +2005,7 @@ async fn run_seed(datadir: &Path, chain_path: &Path, base_genesis: Genesis) -> e
     let secp = Secp256k1::new();
     let genesis = build_pgo_genesis(base_genesis, &secp);
 
-    // Always open RocksDB explicitly (never dispatching through `is_memory_datadir`).
+    // Always open the database on disk (never dispatching through `is_memory_datadir`).
     let mut store = Store::new_with_config(
         &sst_dir,
         EngineType::EthrexDbPureRust,
@@ -2039,7 +2032,7 @@ async fn run_seed(datadir: &Path, chain_path: &Path, base_genesis: Genesis) -> e
         .ok_or_else(|| eyre::eyre!("missing genesis header"))?
         .hash();
 
-    // 1. Warmup blocks 1..=6 committed directly to RocksDB (commit_threshold = 0).
+    // 1. Warmup blocks 1..=6 committed directly to disk (commit_threshold = 0).
     let mut seed_pairs = Vec::new();
     for num in 1..=WARMUP_L6_BLOCKS {
         let block = generator.build_block(&blockchain, &store, parent_hash, num)?;
@@ -2132,11 +2125,11 @@ async fn run_seed(datadir: &Path, chain_path: &Path, base_genesis: Genesis) -> e
     }
     drop(builder_tmp);
 
-    let sst_count = count_sst_files(&sst_dir);
-    let blob_count = count_blob_files(&sst_dir);
-    if sst_count == 0 || blob_count == 0 {
+    let state_bytes = state_file_bytes(&sst_dir);
+    let code_bytes = code_file_bytes(&sst_dir);
+    if state_bytes == 0 || code_bytes == 0 {
         return Err(eyre::eyre!(
-            "PGO seed at {} did not materialize expected SST + BlobDB layout (sst_count={sst_count}, blob_count={blob_count})",
+            "PGO seed at {} did not write EthrexDB state and code (state_bytes={state_bytes}, code_bytes={code_bytes})",
             sst_dir.display()
         ));
     }
@@ -2164,15 +2157,15 @@ async fn run_seed(datadir: &Path, chain_path: &Path, base_genesis: Genesis) -> e
     std::fs::write(seed_meta_path(&sst_dir), &meta_json)?;
 
     info!(
-        chain_sst_count,
+        chain_state_bytes,
         chain_final_block = chain_final_num,
         chain_final_hash = %chain_final_hash,
         seed_tip = SEED_TIP_NUMBER,
         train_blocks = train_blocks.len(),
         final_block = final_block.header.number,
         final_hash = %final_block_hash,
-        sst_count,
-        blob_count,
+        state_bytes,
+        code_bytes,
         seconds = t0.elapsed().as_secs_f64(),
         "PGO seed completed"
     );
@@ -2184,8 +2177,8 @@ struct VerifiedSeedPreflight {
     db_dir: PathBuf,
     seed_meta: PgoSeedMeta,
     blocks: Vec<Block>,
-    sst_before: usize,
-    blob_before: usize,
+    state_bytes: u64,
+    code_bytes: u64,
 }
 
 /// Validates seed metadata, corpus blocks, and the RocksDB state strictly read-only
@@ -2193,7 +2186,7 @@ struct VerifiedSeedPreflight {
 fn preflight_seed_db_read_only(
     db_dir: &Path,
     expected_config: &ChainConfig,
-    require_blob: bool,
+    require_code: bool,
 ) -> eyre::Result<VerifiedSeedPreflight> {
     let meta_bytes = std::fs::read(seed_meta_path(db_dir)).map_err(|e| {
         eyre::eyre!(
@@ -2215,11 +2208,11 @@ fn preflight_seed_db_read_only(
         ));
     }
 
-    let sst_before = count_sst_files(db_dir);
-    let blob_before = count_blob_files(db_dir);
-    if sst_before == 0 || (require_blob && blob_before == 0) {
+    let state_bytes = state_file_bytes(db_dir);
+    let code_bytes = code_file_bytes(db_dir);
+    if state_bytes == 0 || (require_code && code_bytes == 0) {
         return Err(eyre::eyre!(
-            "PGO train DB at {} lacks expected SST/BlobDB layout (sst_before={sst_before}, blob_before={blob_before}); run --phase seed first",
+            "PGO train DB at {} lacks EthrexDB state or code (state_bytes={state_bytes}, code_bytes={code_bytes}); run --phase seed first",
             db_dir.display()
         ));
     }
@@ -2274,8 +2267,8 @@ fn preflight_seed_db_read_only(
         db_dir: db_dir.to_path_buf(),
         seed_meta,
         blocks,
-        sst_before,
-        blob_before,
+        state_bytes,
+        code_bytes,
     })
 }
 
@@ -2515,8 +2508,6 @@ async fn run_train(datadir: &Path, chain_path: &Path, base_genesis: Genesis) -> 
             sst_pre.seed_meta.final_block_hash
         ));
     }
-    let sst_after = count_sst_files(&sst_dir);
-    let blob_after = count_blob_files(&sst_dir);
     let fkv_complete = chain_fkv && store.flat_key_values_complete();
     drop(blockchain);
     store.shutdown().await?;
@@ -2525,14 +2516,12 @@ async fn run_train(datadir: &Path, chain_path: &Path, base_genesis: Genesis) -> 
         chain_blocks = chain_pre.blocks.len(),
         chain_final_block = chain_head_num,
         chain_final_hash = %format!("{chain_canonical_hash:#x}"),
-        chain_sst_before = chain_pre.sst_before,
+        chain_state_bytes = chain_pre.state_bytes,
         blocks = sst_pre.blocks.len(),
         final_block = sst_head_num,
         final_hash = %format!("{sst_canonical_hash:#x}"),
-        sst_before = sst_pre.sst_before,
-        sst_after,
-        blob_before = sst_pre.blob_before,
-        blob_after,
+        state_bytes = sst_pre.state_bytes,
+        code_bytes = sst_pre.code_bytes,
         fkv_complete,
         seconds = t0.elapsed().as_secs_f64(),
         "PGO train completed"
