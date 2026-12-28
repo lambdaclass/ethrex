@@ -338,6 +338,12 @@ fn main() -> eyre::Result<()> {
     let _ = ethrex_metrics::init_boot_instant();
     let (CLI { opts, command, .. }, runtime_config) = CLI::parse_with_config()?;
 
+    // Offline snapshots must never start networking, migrate a datadir or load node keys.
+    #[cfg(feature = "ethrexdb")]
+    if let Some(ethrex::cli::Subcommand::Clone(command)) = command {
+        return ethrex::cli::run_clone(command);
+    }
+
     // Dispatch synchronous read-only `ethrex doctor` BEFORE Rayon/Tokio threadpool setup so
     // invalid runtime env vars (`TOKIO_WORKER_THREADS=0`, excessive `RAYON_NUM_THREADS`, etc.)
     // are reported cleanly inside `doctor`'s structured report (including `--json`).

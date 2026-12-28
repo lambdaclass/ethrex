@@ -4780,7 +4780,7 @@ pub struct Store {
     /// an earlier retry succeeded.
     canonical_wal_finalize_lock: Arc<Mutex<()>>,
     /// Storage backend (InMemory or EthrexDB).
-    backend: Arc<dyn StorageBackend>,
+    pub(crate) backend: Arc<dyn StorageBackend>,
     /// `true` when `backend` may use copy-on-write in-memory snapshots (`EngineType::InMemory`),
     /// where holding a live read snapshot across a synchronous write clones the entire database.
     uses_cow_snapshots: bool,
@@ -5029,6 +5029,9 @@ struct ThreadList {
 
 /// Filename of the OS-enforced datadir lifecycle lock shared with `cmd/ethrex/labs_self_heal.rs`.
 pub const DATADIR_LOCK_FILENAME: &str = ".ethrex_datadir.lock";
+/// Filename of the node's record of a datadir's backend, network, data epoch and sync mode, shared
+/// with `cmd/ethrex/labs_self_heal.rs`. A recorded `full` sync mode bars automatic resets.
+pub const STORAGE_META_FILENAME: &str = "ethrex_storage_meta.json";
 
 #[cfg(unix)]
 type DatadirLockKey = (u64, u64);
@@ -8200,6 +8203,101 @@ impl Store {
         Ok(safe)
     }
 
+    /// Verify the managed CodeSlab on a locked offline snapshot, including
+    /// records beyond its durable prefix. Never create or repair a cache.
+    #[cfg(feature = "ethrexdb")]
+    pub fn verify_snapshot_code_slab(&self) -> Result<(), StoreError> {
+        if !self.is_read_only() {
+            return Err(StoreError::Custom(
+                "snapshot check requires a read-only store".into(),
+            ));
+        }
+        let path = self.db_path().join(crate::ETHREXDB_CODE_FILENAME);
+        let covered = crate::backend::ethrexdb_hybrid::verify_snapshot_code_floor(
+            self.backend.begin_read()?.as_ref(),
+            &path,
+        )?;
+        if !covered
+            && path
+                .try_exists()
+                .map_err(|e| StoreError::Custom(e.to_string()))?
+        {
+            ethrexdb::CodeSlab::open_read_only(&path, 4 * 1024 * 1024)
+                .and_then(|slab| slab.scrub_all())
+                .map_err(|e| StoreError::Custom(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Authenticate an offline snapshot's canonical links, including the persisted
+    /// replay tail above the read-only state ceiling. Never expose it as live state.
+    pub fn verify_snapshot_history(&self) -> Result<(BlockNumber, BlockHash), StoreError> {
+        let view = self.backend.begin_read()?;
+        let tip = view
+            .get(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::LatestBlockNumber),
+            )?
+            .map(decode_block_number)
+            .transpose()?
+            .ok_or(StoreError::MissingLatestBlockNumber)?;
+        let durable = self.try_get_latest_block_header()?;
+        if tip < durable.number || self.read_flushed_upto_opt()?.is_some_and(|n| n < tip) {
+            return Err(StoreError::Custom(
+                "incomplete snapshot history; start the node on this datadir, let it reconcile, then stop it cleanly".into(),
+            ));
+        }
+        let earliest = self.get_earliest_block_number_sync()?;
+        let canonical = |number| {
+            read_canonical_hash_bounded(view.as_ref(), tip, number)?
+                .ok_or_else(|| StoreError::Custom(format!("missing canonical hash #{number}")))
+        };
+        let (genesis, head) = (canonical(0)?, canonical(tip)?);
+        let first = view
+            .get(HEADERS, &encode_h256_rlp_stack(genesis))?
+            .map(|raw| BlockHeader::decode(&raw))
+            .transpose()?;
+        if first.is_none_or(|header| {
+            header.number != 0 || header.compute_block_hash(&NativeCrypto) != genesis
+        }) || canonical(durable.number)? != durable.hash()
+        {
+            return Err(StoreError::Custom(
+                "invalid canonical snapshot history".into(),
+            ));
+        }
+        crate::offline_import::visit_canonical_chain(
+            view.as_ref(),
+            genesis,
+            tip,
+            head,
+            &|header, _| {
+                // Storage checksums cannot catch a validly encoded body filed under
+                // the wrong hash. Check the persisted bytes, including the replay tail
+                // above the read-only head. Historical bodies can be pruned.
+                let number = header.number;
+                let hash = header.compute_block_hash(&NativeCrypto);
+                if let Some(bytes) = view.get(BODIES, &encode_h256_rlp_stack(hash))? {
+                    let mut body = BlockBodyRLP::from_bytes(bytes).to()?;
+                    ethrex_common::types::normalize_legacy_withdrawals(header, &mut body);
+                    ethrex_common::types::validate_historical_block_body(
+                        header,
+                        &body,
+                        &NativeCrypto,
+                    )
+                    .map_err(|err| {
+                        StoreError::Custom(format!("invalid snapshot body #{number}: {err}"))
+                    })?;
+                } else if number > durable.number || number >= earliest {
+                    return Err(StoreError::Custom(format!(
+                        "missing snapshot body #{number} (recorded earliest block {earliest}); if the source was snap-synced, run it with a consensus client until it reaches the head and corrects its earliest block, then stop it cleanly"
+                    )));
+                }
+                Ok(())
+            },
+        )?;
+        Ok((tip, head))
+    }
+
     /// Obtain latest block number
     pub fn get_latest_block_number(&self) -> Result<BlockNumber, StoreError> {
         self.check_fcu_state_determinate()?;
@@ -9838,6 +9936,13 @@ impl Store {
             return Ok(None);
         };
         Ok(Some(<(u64, H256, bool)>::decode(&raw)?))
+    }
+
+    /// Whether an interrupted publication of canonical rows left work for the next startup
+    /// (see [`crate::canonical_staging`]).
+    pub fn has_pending_canonical_staging(&self) -> Result<bool, StoreError> {
+        let view = self.backend.begin_read()?;
+        Ok(canonical_staging::StagingMarker::read(view.as_ref())?.is_some())
     }
 
     pub fn complete_l2_rewind(&self) -> Result<(), StoreError> {
@@ -48894,6 +48999,124 @@ mod durable_head_tests {
         assert_eq!(
             store.take_pending_pivot_manifest(),
             Some((42, H256::from_low_u64_be(1), H256::from_low_u64_be(2)))
+        );
+    }
+}
+
+#[cfg(test)]
+mod snapshot_history_tests {
+    use super::*;
+    use ethrex_common::constants::{DEFAULT_OMMERS_HASH, EMPTY_WITHDRAWALS_HASH};
+
+    /// Four canonical blocks above genesis with the durable state at #2, so #1 and #2 are
+    /// retained history and #3 and #4 are the replay tail. Bodies in `missing` are never stored.
+    async fn store(earliest: BlockNumber, missing: &[BlockNumber]) -> (Store, BlockHash) {
+        let mut store = Store::new("", EngineType::InMemory).expect("open store");
+        let genesis = Genesis::default();
+        store
+            .add_initial_state(genesis.clone())
+            .await
+            .expect("add genesis");
+        let mut parent = genesis.get_block().hash();
+        let mut canonical = Vec::new();
+        let mut durable = None;
+        for number in 1..=4 {
+            let header = BlockHeader {
+                number,
+                parent_hash: parent,
+                ommers_hash: *DEFAULT_OMMERS_HASH,
+                transactions_root: ethrex_common::types::compute_transactions_root(
+                    &[],
+                    &NativeCrypto,
+                ),
+                base_fee_per_gas: Some(7),
+                withdrawals_root: Some(*EMPTY_WITHDRAWALS_HASH),
+                ..Default::default()
+            };
+            parent = header.hash();
+            canonical.push((number, parent));
+            if number == 2 {
+                durable = Some(header.clone());
+            }
+            store
+                .add_block_header(parent, header)
+                .await
+                .expect("add header");
+            if !missing.contains(&number) {
+                // Older versions stored no withdrawals under an empty-list commitment.
+                let body = BlockBody {
+                    withdrawals: (number % 2 == 0).then(Vec::new),
+                    ..Default::default()
+                };
+                store.add_block_body(parent, body).await.expect("add body");
+            }
+        }
+        store
+            .forkchoice_update(canonical, 4, parent, None, None)
+            .await
+            .expect("set canonical chain");
+        store
+            .update_earliest_block_number(earliest)
+            .await
+            .expect("set earliest");
+        let mut tx = store.backend.begin_write().expect("begin write");
+        write_flushed_upto(tx.as_mut(), 4).expect("write marker");
+        tx.commit().expect("commit marker");
+        store
+            .latest_block_header
+            .update(durable.expect("durable header"));
+        (store, parent)
+    }
+
+    #[tokio::test]
+    async fn accepts_legacy_and_pruned_bodies() {
+        for (earliest, missing) in [(0, &[][..]), (2, &[1]), (3, &[1, 2])] {
+            let (store, tip) = store(earliest, missing).await;
+            assert_eq!(
+                store.verify_snapshot_history().expect("valid history"),
+                (4, tip)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_retained_and_replay_bodies() {
+        // Replay bodies are required even below a wrong earliest marker.
+        for (earliest, missing) in [(0, 1), (2, 2), (0, 3), (9, 4)] {
+            let (store, _) = store(earliest, &[missing]).await;
+            let err = store
+                .verify_snapshot_history()
+                .expect_err("missing body")
+                .to_string();
+            assert!(
+                err.contains(&format!("missing snapshot body #{missing} ")),
+                "{err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_mismatched_body_and_unflushed_tail() {
+        let (store, tip) = store(0, &[]).await;
+        let mut tx = store.backend.begin_write().expect("begin write");
+        write_flushed_upto(tx.as_mut(), 3).expect("write marker");
+        tx.commit().expect("commit marker");
+        let err = store.verify_snapshot_history().expect_err("unflushed tail");
+        assert!(err.to_string().contains("incomplete snapshot history"));
+
+        let mut tx = store.backend.begin_write().expect("begin write");
+        write_flushed_upto(tx.as_mut(), 4).expect("write marker");
+        tx.commit().expect("commit marker");
+        let body = BlockBody {
+            ommers: vec![BlockHeader::default()],
+            withdrawals: Some(vec![]),
+            ..Default::default()
+        };
+        store.add_block_body(tip, body).await.expect("replace body");
+        let err = store.verify_snapshot_history().expect_err("wrong body");
+        assert!(
+            err.to_string().contains("invalid snapshot body #4"),
+            "{err}"
         );
     }
 }
