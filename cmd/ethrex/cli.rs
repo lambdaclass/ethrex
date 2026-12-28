@@ -1813,6 +1813,11 @@ impl Subcommand {
                     opts.storage_backend.map(StorageBackendArg::as_str),
                     ethrex_storage::StoreConfig {
                         missing_archive: ethrex_storage::MissingArchive::Allow,
+                        ethrexdb: ethrex_storage::EthrexDbConfig {
+                            // An export binds the database to no bytecode file.
+                            own_code_slab: true,
+                            ..opts.ethrexdb_config.clone()
+                        },
                         ..opts.store_config()
                     },
                 )

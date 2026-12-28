@@ -2439,7 +2439,9 @@ async fn open_settled_for_inspection(
 
 /// Opens an existing archive node's database for inspection, the way the node opens it at
 /// start: the archive is attached (in the mode it was created in) and reconciled with the
-/// database. A snapshot restore checks what it restored with this before it is finished.
+/// database. Its bytecode is read where it has it: opening it to look at it never binds it to the
+/// file of the node the options are for. A snapshot restore checks what it restored with this
+/// before it is finished.
 async fn open_for_inspection(
     opts: &Options,
 ) -> eyre::Result<(Store, Arc<RocksDbArchiveStore>, PathBuf)> {
@@ -2461,7 +2463,7 @@ async fn open_for_inspection(
             )
         })?,
     );
-    let store_config = store_config(opts, Some(archive.clone()));
+    let store_config = other_store_config(opts, Some(archive.clone()));
     let (backend_override, _) = resolve_archive_backend(opts)?;
     let genesis = network.get_genesis()?;
     let genesis_hash = genesis.get_block().hash();
@@ -2853,7 +2855,7 @@ impl BuildTxLocatorCommand {
         let (backend_override, _) = resolve_archive_backend(&self.opts)?;
         let genesis = network.get_genesis()?;
         let out_dir = self.output.unwrap_or_else(|| datadir.join("tx_locator"));
-        let config = store_config(&self.opts, None);
+        let config = other_store_config(&self.opts, None);
         let mut store = open_store_with_backend(&datadir, backend_override, config)
             .map_err(|e| eyre::eyre!("Failed to open store: {e}"))?;
         let built = async {
