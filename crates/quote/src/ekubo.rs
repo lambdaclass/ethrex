@@ -1,4 +1,4 @@
-//! Ekubo V3 on Ethereum: liquidity in ranges, as in Uniswap V3, with other numbers.
+//! Ekubo V2 and V3 on Ethereum: liquidity in ranges, as in Uniswap V3, with other numbers.
 //!
 //! Prices have 128 binary digits after the point and are kept as a float of 94, ticks are a
 //! hundred times finer, and fees are parts of 2^64. All of it was worked out from what the
@@ -46,7 +46,7 @@ const INV_SQRT_POWERS: [u128; 27] = [
     0xc0d55d4d7152c25fb139,
 ];
 
-/// The rules of Ekubo V3.
+/// The rules of Ekubo V2 and V3.
 #[derive(Clone, Copy, Debug)]
 pub struct Ekubo;
 

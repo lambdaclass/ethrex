@@ -323,7 +323,7 @@ impl Others {
     fn place(pool: &Pool) -> (Address, Option<H256>) {
         let slot = match pool.kind {
             Kind::V4 { .. } => Some(Place::new(pool.address, pool.kind).price()),
-            Kind::Ekubo { id, .. } => Some(ekubo::price_slot(id)),
+            Kind::Ekubo { id, .. } => Some(ekubo::price_slot(pool.address, id)),
             _ => None,
         };
         (pool.address, slot)

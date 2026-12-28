@@ -183,8 +183,9 @@ contract Router {
     address constant BALANCER = 0xBA12222222228d8Ba445958a75a0704d566BF2C8;
     IV4Manager constant V4 = IV4Manager(0x000000000004444c5dc75cB358380D2e3dE08A90);
 
-    /// Ekubo's core, which holds all its pools.
+    /// Ekubo's cores, each of which holds all pools of its version.
     address constant EKUBO = 0x00000000000014aA86C5d3c41765bb24e11bd701;
+    address constant EKUBO_V2 = 0xe0e0e08A6A4b9Dc7bD67BCB7aadE5cF48157d444;
 
     uint256 constant LEG = 119;
     uint8 constant FORWARD = 0x80;
@@ -390,7 +391,9 @@ contract Router {
             ICurveUnequal(pool).exchange(i, j, amount, 0);
         } else if (kind == 12) {
             // It calls back within its lock.
-            callEkubo(0, abi.encodePacked(bytes4(0xf83d08ba), leg, uint128(amount)));
+            callEkubo(EKUBO, 0, abi.encodePacked(bytes4(0xf83d08ba), leg, uint128(amount)));
+        } else if (kind == 13) {
+            callEkubo(EKUBO_V2, 0, abi.encodePacked(bytes4(0xf83d08ba), leg, uint128(amount)));
         } else {
             revert NotAllowed();
         }
@@ -475,45 +478,81 @@ contract Router {
     /// Ekubo's lock is ours: swap and settle. The name gives it a selector that Ekubo likes. What
     /// was passed to the lock follows its number.
     function locked_6416899205(uint256) external {
-        if (msg.sender != EKUBO || load(BUSY) == 0) revert NotAllowed();
+        tradeEkubo(EKUBO);
+    }
+
+    /// The same for its second version.
+    function locked(uint256) external {
+        tradeEkubo(EKUBO_V2);
+    }
+
+    /// The second version asks for what it is owed. The amount follows the token.
+    function payCallback(uint256, address token) external {
+        if (msg.sender != EKUBO_V2 || load(BUSY) == 0) revert NotAllowed();
+        pay(token, EKUBO_V2, uint256(bytes32(msg.data[68:])));
+    }
+
+    function tradeEkubo(address core) private {
+        if (msg.sender != core || load(BUSY) == 0) revert NotAllowed();
         bytes calldata leg = msg.data[36:];
         bool forward = uint8(leg[0]) & FORWARD != 0;
         address sold = address(bytes20(leg[21:]));
         address bought = address(bytes20(leg[41:]));
-        uint256 limit = forward ? EKUBO_LOWEST : EKUBO_HIGHEST;
-        // The price to stop at, the amount, and a bit for selling the second token.
-        uint256 params = limit << 160 | uint256(uint128(bytes16(leg[LEG:]))) << 32 | (forward ? 0 : 1 << 31);
-        int256 delta = abi.decode(
-            callEkubo(
-                0,
-                abi.encodePacked(
-                    bytes4(0),
-                    abi.encode(forward ? sold : bought, forward ? bought : sold),
-                    bytes20(leg[99:]),
-                    bytes12(leg[1:]),
-                    params
-                )
-            ),
-            (int256)
-        );
-        (int256 paid, int256 got) = (delta >> 128, int256(int128(delta)));
-        if (!forward) (paid, got) = (got, paid);
+        (int256 delta0, int256 delta1) = askEkubo(core, leg, forward, sold, bought);
+        (uint256 paid, uint256 got) =
+            forward ? (uint256(delta0), uint256(-delta1)) : (uint256(delta1), uint256(-delta0));
         if (sold == address(0)) {
-            IWETH(WETH).withdraw(uint256(paid));
-            callEkubo(uint256(paid), "");
+            IWETH(WETH).withdraw(paid);
+            callEkubo(core, paid, "");
+        } else if (core == EKUBO) {
+            callEkubo(core, 0, abi.encodeWithSelector(0xf9b6a796, sold));
+            pay(sold, core, paid);
+            callEkubo(core, 0, abi.encodeWithSelector(0x12e103f1, sold));
         } else {
-            callEkubo(0, abi.encodeWithSelector(0xf9b6a796, sold));
-            pay(sold, EKUBO, uint256(paid));
-            callEkubo(0, abi.encodeWithSelector(0x12e103f1, sold));
+            callEkubo(core, 0, abi.encodeWithSelector(0x0c11dedd, sold, paid));
         }
-        callEkubo(0, abi.encodePacked(bytes4(0x3ccfd60b), bought, address(this), uint128(uint256(-got))));
-        if (bought == address(0)) IWETH(WETH).deposit{value: uint256(-got)}();
+        callEkubo(
+            core,
+            0,
+            core == EKUBO
+                ? abi.encodePacked(bytes4(0x3ccfd60b), bought, address(this), uint128(got))
+                : abi.encodeWithSelector(0x03a65ab6, bought, address(this), got)
+        );
+        if (bought == address(0)) IWETH(WETH).deposit{value: got}();
     }
 
-    function callEkubo(uint256 value, bytes memory data) private returns (bytes memory answer) {
+    /// Swaps, and gives what the pool gets of each token.
+    function askEkubo(address core, bytes calldata leg, bool forward, address sold, address bought)
+        private
+        returns (int256, int256)
+    {
+        uint256 amount = uint128(bytes16(leg[LEG:]));
+        uint256 limit = forward ? EKUBO_LOWEST : EKUBO_HIGHEST;
+        bytes memory key = abi.encodePacked(
+            bytes4(0),
+            abi.encode(forward ? sold : bought, forward ? bought : sold),
+            bytes20(leg[99:]),
+            bytes12(leg[1:])
+        );
+        if (core == EKUBO) {
+            // The price to stop at, the amount, and a bit for selling the second token.
+            uint256 params = limit << 160 | amount << 32 | (forward ? 0 : 1 << 31);
+            int256 delta = abi.decode(callEkubo(core, 0, abi.encodePacked(key, params)), (int256));
+            return (delta >> 128, int256(int128(delta)));
+        }
+        return abi.decode(
+            callEkubo(core, 0, abi.encodePacked(key, abi.encode(amount, !forward, limit, 0))),
+            (int256, int256)
+        );
+    }
+
+    function callEkubo(address core, uint256 value, bytes memory data)
+        private
+        returns (bytes memory answer)
+    {
         bool ok;
-        (ok, answer) = EKUBO.call{value: value}(data);
-        if (!ok) revert TokenFailed(EKUBO);
+        (ok, answer) = core.call{value: value}(data);
+        if (!ok) revert TokenFailed(core);
     }
 
     /// Pays the V4 manager.

@@ -102,7 +102,7 @@ The node then runs swaps in those contracts with the new prices in place, as for
 
 | Exact, to the last unit | By trying swaps |
 |---|---|
-| Uniswap V2, V3, V4; SushiSwap V2, V3; PancakeSwap V2, V3; Lista; Ring Swap; Slipstream; Curve StableSwap; Fluid; Ekubo V3 with liquidity in ranges or over all prices, with the oracle extension or one that stays out of swaps | V4 pools whose hooks change swaps; ERC-4626 vaults; Curve pools for tokens of unequal value, or with rates that other contracts set; Balancer V2; Maverick V2; staking with Lido (wstETH), ether.fi (weETH) and Rocket Pool (rETH); Sky's DAI, USDS and USDC at par; market makers |
+| Uniswap V2, V3, V4; SushiSwap V2, V3; PancakeSwap V2, V3; Lista; Ring Swap; Slipstream; Curve StableSwap; Fluid; Ekubo V2 and V3 with liquidity in ranges or over all prices, without an extension that runs at swaps other than the oracle of V3 | V4 pools whose hooks change swaps; ERC-4626 vaults; Curve pools for tokens of unequal value, or with rates that other contracts set; Balancer V2; Maverick V2; staking with Lido (wstETH), ether.fi (weETH) and Rocket Pool (rETH); Sky's DAI, USDS and USDC at par; market makers |
 
 For the second kind the node runs swaps in the pool and joins the results with lines. It watches the storage those swaps read and tries again when some of it changes. In the tests such quotes are at most 0.01% under what the pool gives. `quote_pools` marks them as `sampled`.
 

@@ -4001,12 +4001,13 @@ fn print_shares(name: &str, took: &mut [Duration]) {
     println!("{name},{:.2},{:.2},{:.2}", at(50), at(90), at(99));
 }
 
-/// Ekubo's core contract, which holds its pools.
+/// Ekubo's core contracts, which hold the pools of V3 and of V2.
 const EKUBO: &str = "00000000000014aa86c5d3c41765bb24e11bd701";
+const EKUBO_V2: &str = "e0e0e08a6a4b9dc7bd67bcb7aade5cf48157d444";
 
-/// The usual chain with only one pool of ETH and USDC, in the real core contract of Ekubo, and the
+/// The usual chain with only one pool of ETH and USDC, in a real core contract of Ekubo, and the
 /// router. `settings` are fee and type. Positions are two ticks and their liquidity.
-fn ekubo_genesis(settings: &str, tick: i32, positions: &[(i32, i32, u128)]) -> Genesis {
+fn ekubo_genesis(at: &str, settings: &str, tick: i32, positions: &[(i32, i32, u128)]) -> Genesis {
     let mut genesis = genesis();
     for list in [
         "5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f",
@@ -4032,6 +4033,7 @@ fn ekubo_genesis(settings: &str, tick: i32, positions: &[(i32, i32, u128)]) -> G
         .unwrap();
     let mut storage = BTreeMap::new();
     let spacing = i32::from_str_radix(&settings[17..], 16).unwrap();
+    let old = at == EKUBO_V2;
     let past = |slot: U256, n: i32| {
         let size = U256::from(n.unsigned_abs());
         if n < 0 {
@@ -4046,6 +4048,15 @@ fn ekubo_genesis(settings: &str, tick: i32, positions: &[(i32, i32, u128)]) -> G
     };
     let ticks = offset("435a5eb89a296820174331cf5a3902d9fca683928d56726d8e7acd6efb28c568");
     let bitmap = offset("3def450d0010a2fef515ce5eba4b363b5a0f42fdd4c53e1c737975db05a2e3a5");
+    let id_hash = H256(id.to_big_endian());
+    // V2 keeps both in mappings by pool and number.
+    let place = |start: U256, slot: u64, n: i32| {
+        if !old {
+            return past(start, n);
+        }
+        let by_pool = slot_of(id_hash, slot).to_big_endian();
+        U256::from_big_endian(&keccak([signed(n).0, by_pool].concat()).0)
+    };
     let mut active = 0;
     let mut nets: BTreeMap<i32, (i128, u128)> = BTreeMap::new();
     for (lower, upper, liquidity) in positions {
@@ -4064,18 +4075,26 @@ fn ekubo_genesis(settings: &str, tick: i32, positions: &[(i32, i32, u128)]) -> G
             (at.0, at.1) = (at.0 + net, at.1 + liquidity);
             let bit = tick / spacing + 89_421_695;
             *storage
-                .entry(past(bitmap, bit / 256))
+                .entry(place(bitmap, 7, bit / 256))
                 .or_insert(U256::zero()) |= U256::one() << (bit % 256);
         }
     }
     for (tick, (net, gross)) in nets {
         storage.insert(
-            past(ticks, tick),
+            place(ticks, 5, tick),
             U256::from(gross) << 128 | U256::from(net as u128),
         );
     }
-    let state = U256::from(float) << 160 | U256::from(tick as u32) << 128 | U256::from(active);
-    storage.insert(id, state);
+    let [float, number, active] = [
+        U256::from(float),
+        U256::from(tick as u32),
+        U256::from(active),
+    ];
+    if old {
+        storage.insert(slot_of(id_hash, 2), active << 128 | number << 96 | float);
+    } else {
+        storage.insert(id, float << 160 | number << 128 | active);
+    }
     let core: Value =
         serde_json::from_slice(&std::fs::read(format!("{DATA}ekubo-core.json")).unwrap()).unwrap();
     let deploy = |code: &str, storage, ether: u128| GenesisAccount {
@@ -4084,8 +4103,9 @@ fn ekubo_genesis(settings: &str, tick: i32, positions: &[(i32, i32, u128)]) -> G
         balance: U256::from(ether),
         nonce: 1,
     };
-    let core = deploy(unhex(&core["code"]), storage, 1_000_000 * E18);
-    genesis.alloc.insert(address(EKUBO), core);
+    let code = unhex(&core[if old { "v2" } else { "v3" }]);
+    let core = deploy(code, storage, 1_000_000 * E18);
+    genesis.alloc.insert(address(at), core);
     let deployed = include_str!("../contracts/Router.hex").trim();
     genesis
         .alloc
@@ -4093,7 +4113,7 @@ fn ekubo_genesis(settings: &str, tick: i32, positions: &[(i32, i32, u128)]) -> G
     // What sellers bring as WETH has to be there as ETH.
     genesis.alloc.get_mut(&address(WETH)).unwrap().balance = U256::one() << 100;
     let slots = &mut genesis.alloc.get_mut(&address(USDC)).unwrap().storage;
-    slots.insert(slot_of(address(EKUBO).into(), 9), U256::one() << 100);
+    slots.insert(slot_of(address(at).into(), 9), U256::one() << 100);
     for (token, allowances) in [(WETH, 4), (USDC, 10)] {
         let by_spender = H256(slot_of(address(EXECUTOR).into(), allowances).to_big_endian());
         let slot = keccak([H256::from(router()).0, by_spender.0].concat());
@@ -4179,13 +4199,15 @@ async fn ekubo_quotes_follow_the_chain() {
         (-20_256_300, -20_256_250, 5 * E18),
     ];
     let all = [(i32::MIN, i32::MAX, 2 * E18)];
-    for (settings, positions) in [
-        ("0020c49ba5e353f8800003e8", &dense[..]),
-        ("000053e2d6238da480000032", &wide),
-        ("00c49ba5e353f7ce00000000", &all),
+    for (core, settings, positions) in [
+        (EKUBO, "0020c49ba5e353f8800003e8", &dense[..]),
+        (EKUBO, "000053e2d6238da480000032", &wide),
+        (EKUBO, "00c49ba5e353f7ce00000000", &all),
+        (EKUBO_V2, "000053e2d6238da300000032", &wide),
+        (EKUBO_V2, "000053e2d6238da300000032", &dense),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let chain = Chain::new(dir.path(), ekubo_genesis(settings, at, positions)).await;
+        let chain = Chain::new(dir.path(), ekubo_genesis(core, settings, at, positions)).await;
         let mut head = chain.store.get_block_header(0).unwrap().unwrap();
         let engine = QuoteEngine::new(chain.store.clone(), &[(address(USDC), address(WETH))]);
         engine.update().unwrap();

@@ -7,7 +7,7 @@
 
 use crate::{
     Ahead, Exchange, Kind, Pool, QuoteEngine, QuoteError, Snapshot, V4_MANAGER, as_erc20,
-    ask::next_header, building::quietly, hex, pinned, pinned_apart,
+    ask::next_header, building::quietly, ekubo, hex, pinned, pinned_apart,
 };
 use bytes::Bytes;
 use ethrex_blockchain::vm::{
@@ -50,6 +50,7 @@ const BALANCER: u8 = 9;
 const MAVERICK: u8 = 10;
 const CURVE_UNEQUAL: u8 = 11;
 const EKUBO: u8 = 12;
+const EKUBO_V2: u8 = 13;
 const FORWARD: u8 = 0x80;
 const LOAN: u8 = 0x40;
 /// Marks two routes, the second for when the first does not work out.
@@ -438,7 +439,10 @@ fn encode(pools: &[Pool], route: &Route, token_in: Address, amount_in: u128) -> 
                 hooks,
                 ..
             } => (V4, fee, spacing as u32, hooks),
-            Kind::Ekubo { extension, .. } => (EKUBO, 0, 0, extension),
+            Kind::Ekubo { extension, .. } => {
+                let old = pool.address == ekubo::CORE_V2;
+                (if old { EKUBO_V2 } else { EKUBO }, 0, 0, extension)
+            }
             Kind::Curve { .. } => {
                 let (from, to) = pool.turned(leg.zero_for_one)?;
                 (CURVE, from as u32, to as u32, Address::zero())
@@ -472,7 +476,8 @@ fn encode(pools: &[Pool], route: &Route, token_in: Address, amount_in: u128) -> 
         legs.extend(match pool.kind {
             Kind::Ekubo { fee, spacing, .. } => {
                 // The contract is always the same, so the rest of the settings goes there.
-                let ranges = if spacing == 0 { 0 } else { 1 << 31 };
+                let marked = spacing != 0 && kind == EKUBO;
+                let ranges = if marked { 1 << 31 } else { 0 };
                 let mut place = [0; 20];
                 place[..8].copy_from_slice(&fee.to_be_bytes());
                 place[8..12].copy_from_slice(&(ranges | spacing.unsigned_abs()).to_be_bytes());

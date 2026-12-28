@@ -12,7 +12,7 @@
 //! settings. So the engine tries the usual settings, and then learns ids from the events of
 //! recent and new blocks. The V4 position manager remembers the settings behind an id.
 //!
-//! Ekubo V3 is found the same way. Nobody remembers its settings, but the transactions that swap
+//! Ekubo is found the same way. Nobody remembers its settings, but the transactions that swap
 //! tell them.
 //!
 //! Curve pools come from the list its factory keeps for each token pair, which is read again
@@ -371,6 +371,7 @@ impl Pool {
                 Exchange::Ring => "ring_swap",
             },
             Kind::V4 { .. } => "uniswap_v4",
+            Kind::Ekubo { .. } if self.address == ekubo::CORE_V2 => "ekubo_v2",
             Kind::Ekubo { .. } => "ekubo_v3",
             Kind::Curve { .. } => "curve_stableswap",
             Kind::Fluid { .. } => "fluid_dex",
@@ -977,7 +978,7 @@ impl QuoteEngine {
                     else {
                         continue;
                     };
-                    let (price, tick, liquidity) = ekubo::price(view, id)?;
+                    let (price, tick, liquidity) = ekubo::price(view, pool.address, id)?;
                     let moved = (!resized.contains(&i))
                         .then(|| old.moved_to(price, tick, liquidity))
                         .flatten();
@@ -987,7 +988,7 @@ impl QuoteEngine {
                         State::Ekubo(moved)
                     } else {
                         done.loaded += 1;
-                        let pool = ekubo::load(view, id, (extension, fee, spacing));
+                        let pool = ekubo::load(view, pool.address, id, (extension, fee, spacing));
                         usable(pool)?.flatten().map_or(State::Unknown, State::Ekubo)
                     }
                 }
@@ -1066,7 +1067,13 @@ impl QuoteEngine {
     fn resized(&self, blocks: &[Block], pools: &[Pool]) -> Result<HashSet<usize>, QuoteError> {
         let mut resized = HashSet::new();
         for block in blocks {
-            let kinds = [MINT, BURN, v4::MODIFY_LIQUIDITY, ekubo::POSITION_UPDATED];
+            let kinds = [
+                MINT,
+                BURN,
+                v4::MODIFY_LIQUIDITY,
+                ekubo::POSITION_UPDATED,
+                ekubo::POSITION_UPDATED_V2,
+            ];
             let touched: Vec<usize> = (0..pools.len())
                 .filter(|i| pools[*i].named_in(&block.bloom))
                 .collect();
@@ -1131,7 +1138,7 @@ impl QuoteEngine {
             known.searched = Some(snapshot.number);
         }
         for block in blocks {
-            let singletons = [V4_MANAGER, ekubo::CORE, find::BALANCER];
+            let singletons = [V4_MANAGER, ekubo::CORE, ekubo::CORE_V2, find::BALANCER];
             if !singletons.iter().any(|a| names(&block.bloom, a.as_bytes())) {
                 continue;
             }
@@ -1251,7 +1258,7 @@ impl QuoteEngine {
                     .iter()
                     .filter(|log| log.topics.first() == Some(&TRANSFER) && log.topics.len() == 3);
                 let tokens: Vec<_> = moved.map(|log| log.address).collect();
-                let key = ekubo::Key::from_calldata(id, transaction.data(), &tokens);
+                let key = ekubo::Key::from_calldata(log.address, id, transaction.data(), &tokens);
                 keys.extend(key.map(|key| (id, key)));
             }
         }

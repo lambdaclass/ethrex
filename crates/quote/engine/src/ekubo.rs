@@ -1,4 +1,5 @@
-//! Finding and reading the pools of Ekubo V3, which one contract holds.
+//! Finding and reading the pools of Ekubo. One contract holds those of V3, and one those of V2,
+//! which swap alike.
 //!
 //! A pool's id is a hash of its tokens and settings, and no contract tells the settings of an id.
 //! So the engine tries the usual ones, takes those of new pools from their first event, and for
@@ -11,7 +12,7 @@ use crate::{
     Kind, Pool, QuoteError, State, WETH,
     asked::Pairs,
     hex,
-    load::{View, low, read},
+    load::{View, index, low, mapping, read},
 };
 use ethrex_common::{Address, H160, H256, U256, types::Log, utils::keccak};
 use ethrex_quote::{
@@ -19,11 +20,12 @@ use ethrex_quote::{
     v3::Ticks,
 };
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
 };
 
 pub(crate) const CORE: Address = H160(hex(b"00000000000014aa86c5d3c41765bb24e11bd701"));
+pub(crate) const CORE_V2: Address = H160(hex(b"e0e0e08a6a4b9dc7bd67bcb7aade5cf48157d444"));
 /// The event of a new pool: its id, tokens, settings, tick and price.
 const INITIALIZED: H256 = H256(hex(
     b"5e4688b340694b7c7fd30047fd082117dc46e32acfbf81a44bb1fac0ae65154d",
@@ -32,6 +34,9 @@ const INITIALIZED: H256 = H256(hex(
 pub(crate) const POSITION_UPDATED: H256 = H256(hex(
     b"704b3ab4a76158ad4d66625a2a43be81edbffd24630e8fde5174e97035370a07",
 ));
+pub(crate) const POSITION_UPDATED_V2: H256 = H256(hex(
+    b"a2d4008be4187c63684f323788e131e1370dbc2205499befe2834005a00c792c",
+));
 /// Swaps have an event without topics: the caller, the pool's id, and more, tightly packed.
 const SWAP_EVENT: usize = 116;
 /// An extension that writes prices down before each swap and changes nothing about it.
@@ -39,7 +44,11 @@ const ORACLE: Address = H160(hex(b"517e506700271aea091b02f42756f5e174af5230"));
 /// In the first byte of an extension's address: whether it runs before and after swaps.
 const SWAP_CALLS: u8 = 1 << 6 | 1 << 5;
 
-/// From a pool's id to the slots of its ticks and of its bitmap.
+/// Mappings of V2: the state of each pool, and by pool and then by number its ticks and its bitmap.
+const STATES_V2: u64 = 2;
+const TICKS_V2: u64 = 5;
+const BITMAP_V2: u64 = 7;
+/// In V3, from a pool's id to the slots of its ticks and of its bitmap.
 const TICKS: H256 = H256(hex(
     b"435a5eb89a296820174331cf5a3902d9fca683928d56726d8e7acd6efb28c568",
 ));
@@ -57,7 +66,9 @@ const MOST_CALLDATA: usize = 16_384;
 /// Tokens of a transaction that one of its pools may be of.
 const MOST_TOKENS: usize = 12;
 
-/// Fees, in parts of 2^64, and types that most pools have.
+/// Fee and spacing of V2's busiest pool.
+const USUAL_V2: [[u8; 12]; 1] = [hex(b"000053e2d6238da300000032")];
+/// Fees, in parts of 2^64, and types that most pools of V3 have.
 const USUAL: [[u8; 12]; 19] = [
     hex(b"000053e2d6238da480000032"),
     hex(b"0001f75104d551d780000019"),
@@ -83,6 +94,7 @@ const USUAL: [[u8; 12]; 19] = [
 /// What defines a pool. `config` is its extension, its fee and its type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Key {
+    core: Address,
     token0: Address,
     token1: Address,
     config: H256,
@@ -106,13 +118,13 @@ impl Known {
 
 /// The id of the pool that a log of the core contract is about.
 pub(crate) fn pool_in(log: &Log) -> Option<H256> {
-    if log.address != CORE {
+    if ![CORE, CORE_V2].contains(&log.address) {
         return None;
     }
     let at = match log.topics.first() {
         None if log.data.len() == SWAP_EVENT => 20,
         Some(topic) if *topic == INITIALIZED => 0,
-        Some(topic) if *topic == POSITION_UPDATED => 32,
+        Some(topic) if [POSITION_UPDATED, POSITION_UPDATED_V2].contains(topic) => 32,
         _ => return None,
     };
     log.data.get(at..at + 32).map(H256::from_slice)
@@ -134,27 +146,44 @@ fn signed(n: i32) -> U256 {
 }
 
 /// The slot with the price, tick and liquidity of a pool.
-pub(crate) fn price_slot(id: H256) -> H256 {
+pub(crate) fn price_slot(core: Address, id: H256) -> H256 {
+    if core == CORE_V2 {
+        return mapping(id, index(STATES_V2));
+    }
     id
 }
 
-fn tick_slot(id: H256, tick: i32) -> H256 {
-    past(past(id, U256::from_big_endian(&TICKS.0)), signed(tick))
+/// The slot with something numbered that a pool has.
+fn slot(core: Address, id: H256, [v3, v2]: [H256; 2], number: i32) -> H256 {
+    if core == CORE_V2 {
+        return mapping(H256(signed(number).to_big_endian()), mapping(id, v2));
+    }
+    past(past(id, U256::from_big_endian(&v3.0)), signed(number))
 }
 
-fn bitmap_slot(id: H256, word: i32) -> H256 {
-    past(past(id, U256::from_big_endian(&BITMAP.0)), signed(word))
+fn tick_slot(core: Address, id: H256, tick: i32) -> H256 {
+    slot(core, id, [TICKS, index(TICKS_V2)], tick)
+}
+
+fn bitmap_slot(core: Address, id: H256, word: i32) -> H256 {
+    slot(core, id, [BITMAP, index(BITMAP_V2)], word)
 }
 
 /// Price, tick and liquidity.
 pub(crate) fn price(
     view: &View,
+    core: Address,
     id: H256,
 ) -> Result<(ruint::aliases::U256, i32, u128), QuoteError> {
-    let word = read(view, CORE, price_slot(id))?;
-    let tick = low(word >> 128, 32).low_u32() as i32;
-    let price = unpack_price((word >> 160).low_u128());
-    Ok((price, tick, low(word, 128).low_u128()))
+    let word = read(view, core, price_slot(core, id))?;
+    // Both pack the same three, in opposite order.
+    let [price, tick, liquidity] = if core == CORE_V2 {
+        [word, word >> 96, word >> 128]
+    } else {
+        [word >> 160, word >> 128, word]
+    };
+    let price = unpack_price(low(price, 96).low_u128());
+    Ok((price, tick.low_u32() as i32, liquidity.low_u128()))
 }
 
 impl Key {
@@ -169,12 +198,16 @@ impl Key {
         pairs.into_iter().flat_map(|(token0, token1)| {
             let plain = USUAL
                 .iter()
-                .map(|settings| config(Address::zero(), settings));
-            let configs = plain.chain([config(ORACLE, &[0; 12])]);
-            configs.map(move |config| Self {
+                .map(|settings| (CORE, Address::zero(), settings));
+            let old = USUAL_V2
+                .iter()
+                .map(|settings| (CORE_V2, Address::zero(), settings));
+            let all = plain.chain([(CORE, ORACLE, &[0; 12])]).chain(old);
+            all.map(move |(core, extension, settings)| Self {
+                core,
                 token0,
                 token1,
-                config,
+                config: config(extension, settings),
             })
         })
     }
@@ -185,6 +218,7 @@ impl Key {
             return None;
         }
         Some(Self {
+            core: log.address,
             token0: word(1)?.into(),
             token1: word(2)?.into(),
             config: word(3)?,
@@ -193,7 +227,7 @@ impl Key {
 
     /// The pool with this id, if the calldata of a transaction has its settings somewhere.
     /// `tokens` are those that moved in it.
-    pub fn from_calldata(id: H256, data: &[u8], tokens: &[Address]) -> Option<Self> {
+    pub fn from_calldata(core: Address, id: H256, data: &[u8], tokens: &[Address]) -> Option<Self> {
         let mut tokens = tokens.to_vec();
         tokens.push(Address::zero());
         tokens.sort_unstable();
@@ -204,13 +238,14 @@ impl Key {
         let data = data.get(..MOST_CALLDATA).unwrap_or(data);
         // In most places there is something else, that no pool can have.
         let configs = data.windows(32).map(H256::from_slice);
-        let configs = configs.filter(|config| kind(*config).is_some());
+        let configs: BTreeSet<_> = configs.filter(|c| kind(core, *c).is_some()).collect();
         configs.into_iter().find_map(|config| {
             let pairs = tokens.iter().enumerate().flat_map(|(i, token0)| {
                 let later = tokens.get(i + 1..).unwrap_or_default();
                 later.iter().map(|token1| (*token0, *token1))
             });
             let mut keys = pairs.map(|(token0, token1)| Self {
+                core,
                 token0,
                 token1,
                 config,
@@ -231,15 +266,15 @@ impl Key {
 
     /// The pool as it stands. `None` if it has no price yet, or rules not followed here.
     pub fn load(&self, view: &View) -> Result<Option<Pool>, QuoteError> {
-        let Some(kind) = kind(self.config) else {
+        let Some(kind) = kind(self.core, self.config) else {
             return Ok(None);
         };
-        let Some(state) = load(view, self.id(), kind)? else {
+        let Some(state) = load(view, self.core, self.id(), kind)? else {
             return Ok(None);
         };
         let (extension, fee, spacing) = kind;
         Ok(Some(Pool {
-            address: CORE,
+            address: self.core,
             token0: self.token0,
             token1: self.token1,
             kind: Kind::Ekubo {
@@ -262,15 +297,19 @@ fn config(extension: Address, settings: &[u8; 12]) -> H256 {
 
 /// Extension, fee and tick spacing, zero for liquidity over all prices. `None` where swaps do not
 /// go by these alone.
-fn kind(config: H256) -> Option<(Address, u64, i32)> {
+fn kind(core: Address, config: H256) -> Option<(Address, u64, i32)> {
     let extension = Address::from_slice(&config.0[..20]);
-    if extension != ORACLE && extension.0[0] & SWAP_CALLS != 0 {
+    let old = core == CORE_V2;
+    let calm = extension == ORACLE || extension.0[0] & SWAP_CALLS == 0;
+    // Extensions of V2 tell what they do in other ways.
+    if old && !extension.is_zero() || !old && !calm {
         return None;
     }
     let word = U256::from_big_endian(&config.0);
     let fee = (word >> 32).low_u64();
     let spacing = match word.low_u32() {
         0 => 0,
+        spacing if old => i32::try_from(spacing).ok()?,
         // The rest are pools with their liquidity around one price.
         kind if kind >> 31 == 0 => return None,
         kind => i32::try_from(kind & (u32::MAX >> 1)).ok()?,
@@ -282,11 +321,12 @@ fn kind(config: H256) -> Option<(Address, u64, i32)> {
 /// Reads a pool again, ticks and all.
 pub(crate) fn load(
     view: &View,
+    core: Address,
     id: H256,
     (_, fee, spacing): (Address, u64, i32),
 ) -> Result<Option<EkuboPool>, QuoteError> {
-    let odd = || QuoteError::Inconsistent(CORE);
-    let (sqrt_price, tick, liquidity) = price(view, id)?;
+    let odd = || QuoteError::Inconsistent(core);
+    let (sqrt_price, tick, liquidity) = price(view, core, id)?;
     if sqrt_price.is_zero() {
         return Ok(None);
     }
@@ -301,7 +341,7 @@ pub(crate) fn load(
     let last = word_of(tick.saturating_add(REACH).min(MAX_TICK)).min(here + MOST_WORDS);
     let mut list = Vec::new();
     for word in first..=last {
-        let bits = read(view, CORE, bitmap_slot(id, word))?;
+        let bits = read(view, core, bitmap_slot(core, id, word))?;
         if bits.is_zero() {
             continue;
         }
@@ -309,7 +349,7 @@ pub(crate) fn load(
             let tick = (word * 256 + bit - FIRST_BIT)
                 .checked_mul(spacing)
                 .ok_or_else(odd)?;
-            let info = read(view, CORE, tick_slot(id, tick))?;
+            let info = read(view, core, tick_slot(core, id, tick))?;
             // Above is all the liquidity that starts or ends there.
             if (info >> 128).is_zero() {
                 return Err(odd());
@@ -339,6 +379,7 @@ mod tests {
     use super::*;
 
     const USDC: Address = H160(hex(b"a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"));
+    const USDT: Address = H160(hex(b"dac17f958d2ee523a2206206994597c13d831ec7"));
 
     #[test]
     fn ids_are_those_of_mainnet() {
@@ -350,6 +391,10 @@ mod tests {
         ));
         let usual: Vec<_> = Key::usual(&(USDC, WETH)).map(|key| key.id()).collect();
         assert!(usual.contains(&id) && usual.contains(&oracle));
+        let old = H256(hex(
+            b"ca5b3ef9770bb95940bd4e0bff5ead70a5973d904a8b370b52147820e61a2ff6",
+        ));
+        assert!(Key::usual(&(USDC, USDT)).any(|key| key.core == CORE_V2 && key.id() == old));
     }
 
     #[test]
@@ -359,9 +404,15 @@ mod tests {
         data.extend(key.config.0);
         data.extend([3; 9]);
         let tokens = [WETH, USDC];
-        assert_eq!(Key::from_calldata(key.id(), &data, &tokens), Some(key));
-        assert_eq!(Key::from_calldata(key.id(), &data, &[WETH]), None);
-        assert_eq!(Key::from_calldata(key.id(), &data[..100], &tokens), None);
+        assert_eq!(
+            Key::from_calldata(key.core, key.id(), &data, &tokens),
+            Some(key)
+        );
+        assert_eq!(Key::from_calldata(key.core, key.id(), &data, &[WETH]), None);
+        assert_eq!(
+            Key::from_calldata(key.core, key.id(), &data[..100], &tokens),
+            None
+        );
     }
 
     #[test]
@@ -370,24 +421,27 @@ mod tests {
         let [none, before, positions] = [0, 1 << 6, 1 << 4].map(|first| {
             let mut extension = Address::zero();
             extension.0[0] = first;
-            kind(config(extension, settings))
+            kind(CORE, config(extension, settings))
         });
         assert!(none.is_some() && before.is_none() && positions.is_some());
-        assert_eq!(kind(config(ORACLE, &[0; 12])), Some((ORACLE, 0, 0)));
+        assert_eq!(kind(CORE, config(ORACLE, &[0; 12])), Some((ORACLE, 0, 0)));
         // Liquidity around one price.
         assert_eq!(
-            kind(config(Address::zero(), &hex(b"0083126e978d4fdf0f000000"))),
+            kind(
+                CORE,
+                config(Address::zero(), &hex(b"0083126e978d4fdf0f000000"))
+            ),
             None
         );
     }
 
     #[test]
     fn slots_are_those_of_mainnet() {
-        let slot = |id: H256, tick| tick_slot(id, tick).0;
+        let slot = |id: H256, tick| tick_slot(CORE, id, tick).0;
         assert_eq!(slot(H256::zero(), 0), TICKS.0);
         assert_eq!(slot(H256::zero(), -1)[31], TICKS.0[31] - 1);
         assert_eq!(
-            bitmap_slot(H256::from_low_u64_be(1), 2).0[31],
+            bitmap_slot(CORE, H256::from_low_u64_be(1), 2).0[31],
             BITMAP.0[31] + 3
         );
     }

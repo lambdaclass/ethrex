@@ -108,8 +108,8 @@ pub(crate) fn split(
     let mut told_v4 = HashSet::new();
     let mut told_ekubo = HashSet::new();
     for log in logs {
-        if log.address == ekubo::CORE {
-            told_ekubo.extend(ekubo::pool_in(log));
+        if let Some(id) = ekubo::pool_in(log) {
+            told_ekubo.insert(id);
         } else if log.address == V4_MANAGER {
             told_v4.extend(log.topics.get(1).copied());
         } else {
