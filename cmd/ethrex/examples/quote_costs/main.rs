@@ -15,7 +15,8 @@
 //! With `profile` one builder makes the block, and `after_block` and `update` run with their stacks
 //! sampled, into `after_block.folded` and `update.folded`. That needs the feature
 //! `cpu_profiling`. With `dump` nothing is built: the pools and the real swaps in them go to
-//! `pools.jsonl` and `swaps.jsonl`. The files are made in the directory `OUT` names, or here.
+//! `pools.jsonl` and `swaps.jsonl`, and `events.csv` counts all events. The files are made in the
+//! directory `OUT` names, or here.
 //!
 //! Prints one line per measurement: `COST,<block>,<round>,<builder>,<what>,<value>`, times in µs.
 
@@ -203,6 +204,7 @@ async fn main() -> eyre::Result<()> {
         dump::pools(&mut to, &*engine.snapshot().ok_or_eyre("no quotes")?)?;
         to.flush()?;
         let mut to = std::io::BufWriter::new(file("swaps.jsonl")?);
+        let mut events = dump::Events::default();
         for real in ahead.take(taken) {
             let before = engine.snapshot().ok_or_eyre("no quotes")?;
             let hash = real.hash();
@@ -210,9 +212,11 @@ async fn main() -> eyre::Result<()> {
             let receipts = store.get_receipts_for_block_sync(&hash)?;
             let logs: Vec<_> = receipts.iter().flat_map(|receipt| &receipt.logs).collect();
             dump::swaps(&mut to, &before, &logs)?;
+            events.add(&logs);
             engine.update()?;
         }
         to.flush()?;
+        events.write(&mut file("events.csv")?)?;
         store.shutdown().await?;
         return Ok(());
     }

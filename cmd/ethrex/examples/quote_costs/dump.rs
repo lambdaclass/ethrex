@@ -242,3 +242,26 @@ pub fn swaps(to: &mut impl Write, before: &Snapshot, logs: &[&Log]) -> eyre::Res
     }
     Ok(())
 }
+
+/// Counts events by contract and sort, to see which exchanges people use.
+#[derive(Default)]
+pub struct Events(HashMap<(Address, H256), usize>);
+
+impl Events {
+    pub fn add(&mut self, logs: &[&Log]) {
+        for log in logs {
+            let topic = log.topics.first().copied().unwrap_or_default();
+            *self.0.entry((log.address, topic)).or_default() += 1;
+        }
+    }
+
+    /// The most frequent first.
+    pub fn write(self, to: &mut impl Write) -> eyre::Result<()> {
+        let mut events: Vec<_> = self.0.into_iter().collect();
+        events.sort_unstable_by_key(|(event, count)| (std::cmp::Reverse(*count), *event));
+        for ((address, topic), count) in events {
+            writeln!(to, "{count},{address:#x},{topic:#x}")?;
+        }
+        Ok(())
+    }
+}
