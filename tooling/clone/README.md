@@ -57,15 +57,19 @@ ethrex clone download https://snapshots.example.org/mainnet ./data/mainnet \
   --trusted-key <64 hexadecimal digits>
 ```
 
-Clone checks the signature, the hash of every chunk, and that the accounts and slots have the
-state root of the finalized block. The publisher alone vouches for everything else: history from
-the block that the command prints on (older bodies or receipts in the files were not checked),
-bytecode, stored Merkle nodes, page allocation, and the blocks above the finalized one, up to
-128, which the node executes when it starts. Whoever holds the signing key can therefore
-harm such a node. Snapshots without a valid signature are skipped. Clone never falls back to
-building the databases.
+Clone checks the signature and the hash of every chunk, that the accounts and slots have the state
+root of the finalized block, the page allocation, all headers, the stored bodies, the bytecode of
+every account, and the receipts from the block that the command prints on. The publisher alone
+vouches for the Merkle nodes stored next to the accounts, transaction lookups, older receipts, and the
+blocks above the finalized one, up to 128, which the node executes when it starts. Whoever holds the
+signing key can therefore still stop such a node. `--deep-verify` also checks the structure of the
+stored Merkle nodes, which takes several minutes more and 43 GB of memory on Mainnet.
+
+Snapshots without a valid signature, or made with another chain configuration or data epoch, are
+skipped. Clone never falls back to building the databases.
 
 A publisher creates a key once and signs while packing. `pack-dir` prints the public key.
+The node must have run on the source once, so that its record holds the data epoch.
 
 ```sh
 (umask 077; openssl genpkey -algorithm ed25519 -out clone-key.pem)

@@ -174,33 +174,44 @@ that publisher's bytes. It is optional and does not replace the anchor.
 ### Signed snapshots
 
 Rebuilding a Mainnet snapshot costs about as much as everything else together. An operator who
-trusts the publisher can skip it. `pack-dir --signing-key` signs the ID of the directory
-manifest with Ed25519, over three lines: `ethrex clone snapshot v1`, the ID, and
-`history from <first block with checked body and receipts>`. The manifest's hashes fix every byte
-of every file, and `pack-dir` signs only after all its checks of the source passed. Older bodies
-and receipts may be in the files, but nobody vouches for them.
+trusts the publisher can skip it. `pack-dir --signing-key` signs a statement with Ed25519. It holds
+the ID of the directory manifest, whose hashes fix every byte of every file, the first block with
+checked body and receipts, the chain configuration, and the data epoch of the publisher's node
+record. The signed text is `ethrex clone snapshot v2`, a line break and the statement's JSON.
+`pack-dir` signs only after all its checks of the source passed.
 
 With `--trusted-key` the client
 
-1. skips index entries without a valid signature by that key, and never falls back to rebuilding,
-2. still requires the block to be finalized and recent, which also limits replaying old
-   signed snapshots,
+1. skips index entries without a valid signature by that key, or with another chain configuration
+   or data epoch than its own, and never falls back to rebuilding. A node discards a datadir of
+   another epoch, so its own epoch must not be written over older data,
+2. still requires the block to be finalized and recent. The age is measured against the local clock
+   or the newest finalized slot, whichever is later. An older signed snapshot within
+   `--max-age-days` can still be served by a hostile host. The command prints the age,
 3. downloads and hashes the files as usual, and removes any other file from the directory,
-4. recomputes the state root and all storage roots from the accounts and slots,
-5. opens the database read-only, refuses unfinished rewinds or publications, and compares head,
-   genesis and chain configuration,
+4. audits the page allocator, and recomputes the state root and all storage roots from the accounts
+   and slots,
+5. at the same time checks the files as `pack-dir` does: checksums of the history, every header back to
+   genesis, stored bodies, the bytecode file and the bytecode of every account, no unfinished
+   rewind or publication. It also checks the receipts as far back as the publisher claims,
 6. writes its own node record, syncs all files and renames the directory into place.
+
+`--deep-verify` also decodes everything stored next to the accounts and slots and checks its
+structure. It takes several minutes more.
 
 | | Default | `--trusted-key` |
 |---|---|---|
 | Accounts and slots | finalized block | finalized block |
-| Headers, bodies, receipts, lookups | finalized block | publisher |
-| Contract code | finalized block | publisher |
-| Stored Merkle nodes, page allocator, indexes | built locally | publisher |
+| Headers, bodies and claimed receipts | finalized block | finalized block |
+| Contract code | finalized block | finalized block |
+| Page allocator | built locally | audited |
+| Stored Merkle nodes | built locally | publisher. The database has no check of their hashes, `--deep-verify` checks their structure |
+| Transaction lookups, receipts older than claimed, side records | built locally or left out | publisher |
 | Blocks above the snapshot's block (up to 128) | left out | publisher, then executed by the node when it starts |
 
-A stolen signing key can thus plant wrong bytecode or history in nodes that trust it, but not wrong
-balances or storage. There is no revocation: operators stop passing the key.
+A stolen signing key can thus make a node that trusts it compute wrong roots later and stop, or answer
+some RPC requests wrongly. It cannot plant wrong balances, storage or bytecode. There is no
+revocation: operators stop passing the key.
 
 ## Bucket layout
 
@@ -209,7 +220,7 @@ balances or storage. There is no revocation: operators stop passing the key.
 <base>/<sha256>          immutable: chunks, state manifests, directory manifests
                          Cache-Control: public, max-age=31536000, immutable
 <base>/<sha256>.sig      optional signature of a directory manifest: 128 hexadecimal
-                         digits, a space, and the first block with checked history
+                         digits on one line, and the signed statement as JSON on the next
 ```
 
 Object names stay flat so `pack-dir` output can be uploaded unchanged.
@@ -452,7 +463,8 @@ once it has a network source. That is separate work.
 - Crafted index files that hide a missing header or never seem to end.
 - Local faults, which must not condemn a good snapshot.
 - Signed snapshots: missing, foreign and valid signatures, a signed wrong state, a signed
-  unfinished rewind, leftovers of an earlier attempt, and a node that catches up from the result.
+  unfinished rewind, a leaked page, damaged bytecode, a wrong header or receipt, another
+  configuration or data epoch, leftovers of an earlier attempt, and a node that catches up from the result.
 - A real node that starts from the result with default settings and catches up from a second
   node over devp2p.
 - Publishing against a small S3 server: shared chunks, cleanup over many rounds, a stop after every

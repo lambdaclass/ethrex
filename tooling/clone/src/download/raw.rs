@@ -1,9 +1,10 @@
-//! Use the files of a signed snapshot as they are. The signature vouches for all of them, and the
-//! publisher checked them before signing. What is checked here again is that they fit together and
-//! that the accounts and slots have the state root of the trusted block.
-use super::{Sidecar, Target, bad};
+//! Use the files of a signed snapshot as they are. The signature says who made them. Everything that
+//! can be checked against the trusted block is checked here again, so that a publisher's mistake,
+//! damage before signing or a stolen key does not go unnoticed. What remains to be trusted are
+//! hashes that the database keeps next to the accounts and slots, see the design document.
+use super::{Sidecar, Target, bad, check_history, check_logs};
 use crate::{bundle, timed};
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow};
 use ethrex_storage::{CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_STATE_FILENAME};
 use std::{
     collections::HashSet,
@@ -12,29 +13,77 @@ use std::{
     path::Path,
 };
 
-/// Turn the downloaded files at `dir` into a checked datadir.
-pub(super) fn adopt(dir: &Path, files: &[Sidecar], target: &Target<'_>) -> Result<()> {
+/// Turn the downloaded files at `dir` into a checked datadir. `history_from` is the first block
+/// whose body and receipts the publisher claims to have checked.
+pub(super) fn adopt(
+    dir: &Path,
+    files: &[Sidecar],
+    target: &Target<'_>,
+    history_from: u64,
+    deep: bool,
+) -> Result<()> {
     fs::set_permissions(dir, Permissions::from_mode(0o700))?;
     keep_only(dir, files)?;
     File::create_new(dir.join(DATADIR_LOCK_FILENAME))?;
-    let root = timed("recomputed state root", || {
-        let db = crate::open(&dir.join(ETHREXDB_STATE_FILENAME)).map_err(bad)?;
-        let head = db.durable_head().block;
-        if (head.number, head.hash.0) != (target.header.number, target.hash.0) {
-            return Err(bad("the state is of another block"));
-        }
-        db.verify_inline_merkle_v2().map_err(bad)
-    })?;
+    check_logs(files).map_err(bad)?;
+    // Different files, and both take minutes on Mainnet.
+    let (state, history) = std::thread::scope(|scope| {
+        let state = scope.spawn(|| check_state(dir, target, deep));
+        let history = check_rest(dir, target, history_from);
+        (state.join(), history)
+    });
+    state.map_err(|_| anyhow!("the state check crashed"))??;
+    history
+}
+
+fn check_state(dir: &Path, target: &Target<'_>, deep: bool) -> Result<()> {
+    let path = dir.join(ETHREXDB_STATE_FILENAME);
+    let db = crate::open(&path).map_err(bad)?;
+    let head = db.durable_head().block;
+    if (head.number, head.hash.0) != (target.header.number, target.hash.0) {
+        return Err(bad("the state is of another block"));
+    }
+    let root = if deep {
+        // Includes the other branch.
+        timed("checked state pages and root", || {
+            db.scrub_all_pages().map_err(bad)
+        })?;
+        head.state_root
+    } else {
+        timed("audited state pages", || db.audit_allocator().map_err(bad))?;
+        timed("recomputed state root", || {
+            db.verify_inline_merkle_v2().map_err(bad)
+        })?
+    };
     if root.0 != target.header.state_root.0 {
         return Err(bad(
             "the accounts and slots do not have the trusted state root",
         ));
     }
-    let store = bundle::attach(dir).map_err(bad)?;
-    ensure!(
-        store.get_chain_config() == target.genesis.config,
-        "the snapshot was made with another chain configuration. Without --trusted-key the database is built with your own"
+    Ok(())
+}
+
+/// History files, all headers back to genesis, stored bodies and receipts, and the bytecode of every
+/// account.
+fn check_rest(dir: &Path, target: &Target<'_>, history_from: u64) -> Result<()> {
+    let (store, anchor, _) = bundle::mount(dir).map_err(bad)?;
+    let expected = bundle::Anchor::new(
+        target.genesis.config.chain_id,
+        target.genesis.get_block().hash(),
+        target.header,
+        target.hash,
     );
+    if anchor != expected || store.get_chain_config() != target.genesis.config {
+        return Err(bad("the database is of another chain or block"));
+    }
+    let first = timed("checked recent history", || {
+        check_history(dir, target.header, history_from).map_err(bad)
+    })?;
+    if first > history_from {
+        return Err(bad(format!(
+            "the publisher claims history from block {history_from}, but it is good from {first} only"
+        )));
+    }
     Ok(())
 }
 

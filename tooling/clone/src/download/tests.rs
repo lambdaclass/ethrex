@@ -229,6 +229,9 @@ fn beacon(blocks: Vec<(u64, serde_json::Value, serde_json::Value, bool)>) -> Bea
             "/key/eth/v1/beacon/genesis" => {
                 Some(json!({"data": {"genesis_time": GENESIS.to_string()}}))
             }
+            "/key/eth/v1/beacon/headers/finalized" => blocks.last().map(
+                |(slot, ..)| json!({"data": {"header": {"message": {"slot": slot.to_string()}}}}),
+            ),
             "/key/eth/v1/config/spec" => Some(json!({"data": {"SLOT_DURATION_MS": "12000"}})),
             p if p.starts_with("/key/eth/v1/beacon/blinded_blocks/") => block(false),
             p if p.starts_with("/key/eth/v2/beacon/blocks/") => block(true),
@@ -347,6 +350,20 @@ fn several_beacon_nodes_must_agree() -> Result<()> {
         ask_all(&[good(), beacon(vec![])], &header, hash)?,
         Answer::Unknown
     );
+    // An alarm is not hidden by a node that knows less, in any order, and neither is a
+    // contradiction.
+    let early = || beacon(vec![(50, payload(&header, hash), json!(false), false)]);
+    for nodes in [
+        [early(), other()],
+        [other(), early()],
+        [beacon(vec![]), other()],
+    ] {
+        let answer = ask_all(&nodes, &header, hash)?;
+        assert!(matches!(answer, Answer::Wrong(_)), "{answer:?}");
+    }
+    assert!(ask_all(&[early(), good(), other()], &header, hash).is_err());
+    assert_eq!(good().finalized_time()?, GENESIS + 50 * 12);
+    assert!(beacon(vec![]).finalized_time().is_err());
     for (url, allowed) in [
         ("https://node.example", true),
         ("http://127.0.0.1:5052", true),

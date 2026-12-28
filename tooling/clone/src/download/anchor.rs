@@ -26,24 +26,25 @@ pub(crate) struct BeaconNode {
     base: Url,
 }
 
-/// Every node must confirm. Nodes that contradict each other are an error.
+/// Every node must confirm. Nodes that contradict each other are an error, and a node that knows
+/// the block to be wrong is heard whatever the others say.
 pub(crate) fn ask_all(nodes: &[BeaconNode], header: &BlockHeader, hash: H256) -> Result<Answer> {
-    let mut result: Option<Answer> = None;
+    let mut answers = Vec::new();
     for node in nodes {
-        let answer = node
-            .ask(header, hash)
-            .with_context(|| format!("beacon node {}", node.name()))?;
-        result = Some(match (result, answer) {
-            (None, answer) => answer,
-            (Some(Answer::Finalized), Answer::Wrong(why))
-            | (Some(Answer::Wrong(why)), Answer::Finalized) => {
-                bail!("beacon nodes disagree about block {hash:#x}: {why}")
-            }
-            (Some(Answer::Finalized), answer) => answer,
-            (Some(earlier), _) => earlier,
-        });
+        let answer = node.ask(header, hash);
+        answers.push(answer.with_context(|| format!("beacon node {}", node.name()))?);
     }
-    result.context("no beacon node")
+    if let Some(Answer::Wrong(why)) = answers.iter().find(|a| matches!(a, Answer::Wrong(_))) {
+        ensure!(
+            !answers.contains(&Answer::Finalized),
+            "beacon nodes disagree about block {hash:#x}: {why}"
+        );
+        return Ok(Answer::Wrong(why.clone()));
+    }
+    let doubt = answers.iter().position(|a| *a != Answer::Finalized);
+    let index = doubt.unwrap_or(0);
+    ensure!(index < answers.len(), "no beacon node");
+    Ok(answers.swap_remove(index))
 }
 
 impl BeaconNode {
@@ -113,7 +114,8 @@ impl BeaconNode {
             .with_context(|| format!("GET /{path}: no data"))
     }
 
-    fn slot_of(&self, timestamp: u64) -> Result<Option<u64>> {
+    /// Genesis time in seconds and slot duration in milliseconds.
+    fn clock(&self) -> Result<(u64, u64)> {
         let genesis = self.data("eth/v1/beacon/genesis")?;
         let genesis = number(&genesis["genesis_time"]).context("no genesis time")?;
         let spec = self.data("eth/v1/config/spec")?;
@@ -125,6 +127,21 @@ impl BeaconNode {
         );
         let slot = millis.or(seconds).context("no slot duration")?;
         ensure!(slot > 0, "no slot duration");
+        Ok((genesis, slot))
+    }
+
+    /// When the newest finalized slot began.
+    pub(crate) fn finalized_time(&self) -> Result<u64> {
+        let header = self.data("eth/v1/beacon/headers/finalized")?;
+        let slot = number(&header["header"]["message"]["slot"]).context("no finalized slot")?;
+        let (genesis, millis) = self.clock()?;
+        slot.checked_mul(millis)
+            .and_then(|elapsed| genesis.checked_add(elapsed / 1_000))
+            .context("impossible finalized slot")
+    }
+
+    fn slot_of(&self, timestamp: u64) -> Result<Option<u64>> {
+        let (genesis, slot) = self.clock()?;
         Ok(timestamp
             .checked_sub(genesis)
             .and_then(|secs| secs.checked_mul(1_000))

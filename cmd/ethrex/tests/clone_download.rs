@@ -800,7 +800,7 @@ async fn hostile_snapshots_change_nothing() {
 
 /// Another state whose superblock claims to be the trusted block's.
 fn forge_state(path: &Path, block: &Block) {
-    use ethrexdb::{AccountHash, H256 as DbHash, SlotHash, page::RootPage};
+    use ethrexdb::{AccountHash, H256 as DbHash, SlotHash};
     let header = &block.header;
     let account = ethrexdb::AccountState {
         nonce: 1,
@@ -827,6 +827,12 @@ fn forge_state(path: &Path, block: &Block) {
         },
     )
     .unwrap();
+    forge_roots(path, |root| root.state_root = DbHash(header.state_root.0));
+}
+
+/// Change the superblocks of a state file and give them valid checksums again.
+fn forge_roots(path: &Path, change: impl Fn(&mut ethrexdb::page::RootPage)) {
+    use ethrexdb::page::RootPage;
     let mut file = fs::read(path).unwrap();
     let mut forged = false;
     for slot in 0..2 {
@@ -834,7 +840,7 @@ fn forge_state(path: &Path, block: &Block) {
         let range = slot * ethrexdb::PAGE_SIZE..(slot + 1) * ethrexdb::PAGE_SIZE;
         page.0.copy_from_slice(&file[range.clone()]);
         if let Ok((mut root, major)) = RootPage::decode_with_major(&page, slot as u64) {
-            root.state_root = DbHash(header.state_root.0);
+            change(&mut root);
             file[range].copy_from_slice(&root.encode_with_major(major).unwrap().0);
             forged = true;
         }
@@ -964,7 +970,7 @@ async fn interrupted_downloads_continue() {
             "genesis": format!("{:#x}", chain.genesis.get_block().hash()),
             "config": chain.genesis.config, "max_age_days": 100_000, "max_size_gb": 1_024,
             "block_hash": trusted, "beacon_urls": [], "manifest": null,
-            "trusted_key": null, "require_history_from": null,
+            "trusted_key": null, "deep_verify": false, "require_history_from": null,
         });
         let marker = serde_json::json!({
             "directory": directory, "request": request, "result": {"block_number": SNAPSHOT},
@@ -1029,7 +1035,7 @@ async fn interrupted_downloads_continue() {
     ] {
         for extra in [&[][..], &["--trusted-key", TRUSTED_KEY]] {
             prepare(change);
-            sign(&chain, "honest");
+            sign(&chain, "honest", 7);
             let args = [&anchor[..], extra].concat();
             failed(
                 chain.download(&server, "copy", &args),
@@ -1386,7 +1392,13 @@ MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC
 const TRUSTED_KEY: &str = "19bf44096984cdfe8541bac167dc3b96c85086aa30b6b6cb0c5c38ad703166e1";
 
 /// Sign the snapshot that `forge` published as `name`, as a publisher whose checks failed would.
-fn sign(chain: &Fixture, name: &str) {
+fn sign(chain: &Fixture, name: &str, history_from: u64) {
+    sign_as(chain, name, |statement| {
+        statement["history_from"] = history_from.into();
+    });
+}
+
+fn sign_as(chain: &Fixture, name: &str, change: impl FnOnce(&mut serde_json::Value)) {
     let objects = chain.path(&format!("{name}-objects"));
     let index = fs::read(objects.join("index.json")).unwrap();
     let index: serde_json::Value = serde_json::from_slice(&index).unwrap();
@@ -1394,10 +1406,14 @@ fn sign(chain: &Fixture, name: &str) {
     let seed = "d4ee72dbf913584ad5b6d8f1f769f8ad3afe7c28cbf1d4fbe097a88f44755842";
     let seed = hex::decode(seed).unwrap();
     let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
-    let signed = format!("ethrex clone snapshot v1\n{manifest}\nhistory from 7\n");
-    let signature = key.sign(signed.as_bytes());
+    let mut statement = serde_json::json!({
+        "manifest": manifest, "history_from": 0, "chain_config": chain.genesis.config,
+        "data_epoch": COMPILED_DATA_EPOCH,
+    });
+    change(&mut statement);
+    let signature = key.sign(format!("ethrex clone snapshot v2\n{statement}").as_bytes());
     let path = objects.join(format!("{manifest}.sig"));
-    fs::write(path, format!("{} 7\n", hex::encode(signature))).unwrap();
+    fs::write(path, format!("{}\n{statement}\n", hex::encode(signature))).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1413,6 +1429,15 @@ async fn signed_snapshots_are_used_as_they_are() {
     failed(pack(&["--signing-key", "key.pem"]), "chmod 600");
     assert!(!chain.path("objects").exists());
     fs::set_permissions(chain.path("key.pem"), fs::Permissions::from_mode(0o600)).unwrap();
+
+    // What a node writes on its first start.
+    let record = serde_json::json!({
+        "backend": "ethrexdb-pure", "data_epoch": COMPILED_DATA_EPOCH, "sync_mode": "full",
+        "chain_id": chain.genesis.config.chain_id,
+        "genesis_hash": format!("{:#x}", chain.genesis.get_block().hash()),
+    });
+    let path = chain.path("source/ethrex_storage_meta.json");
+    fs::write(path, record.to_string()).unwrap();
 
     // Without a signature by that key there is no silent return to the slow way.
     let packed = pack(&[]);
@@ -1485,7 +1510,9 @@ async fn a_signature_does_not_replace_the_state_root() {
     let hash = format!("{:#x}", head.hash());
     let trusted = ["--block-hash", &hash, "--trusted-key", TRUSTED_KEY];
     let server = chain.forge("honest", async |_| {}).await;
-    sign(&chain, "honest");
+    sign(&chain, "honest", 7);
+    let deep = [&trusted[..], &["--deep-verify"]].concat();
+    succeeded(chain.download(&server, "from-deep", &deep));
     let result = succeeded(chain.download(&server, "from-honest", &trusted));
     // As signed, whatever the files say.
     assert_eq!(result["history_from"], 7);
@@ -1502,7 +1529,7 @@ async fn a_signature_does_not_replace_the_state_root() {
             forge_state(&path, head);
         })
         .await;
-    sign(&chain, "state");
+    sign(&chain, "state", 0);
     let output = chain.download(&server, "from-state", &trusted);
     assert!(text(&output).contains("is invalid"), "{}", text(&output));
     failed(output, "state root");
@@ -1517,7 +1544,7 @@ async fn a_signature_does_not_replace_the_state_root() {
             store.shutdown().await.unwrap();
         })
         .await;
-    sign(&chain, "rewind");
+    sign(&chain, "rewind", 0);
     failed(
         chain.download(&server, "from-rewind", &trusted),
         "is invalid",
@@ -1551,7 +1578,10 @@ async fn only_checked_history_is_signed() {
     let packed = chain.run(&[&["pack-dir", "source", "old"], &args[..]].concat(), &[]);
     assert!(packed.status.success(), "{}", text(&packed));
     let signature = fs::read_to_string(&signatures("old")[0]).unwrap();
-    assert!(signature.ends_with(" 31\n"), "{signature}");
+    let statement: serde_json::Value =
+        serde_json::from_str(signature.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(statement["history_from"], 31);
+    assert_eq!(statement["data_epoch"], serde_json::Value::Null);
 
     damage(SNAPSHOT).await;
     failed(
@@ -1559,4 +1589,97 @@ async fn only_checked_history_is_signed() {
         "clients need the body and receipts",
     );
     assert!(signatures("new").is_empty());
+}
+
+/// A publisher can make mistakes, hold damaged files, or lose the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_files_are_checked_all_the_same() {
+    let chain = Fixture::new(TAIL + 1).await;
+    let hash = format!("{:#x}", chain.head().hash());
+    let trusted = ["--block-hash", &hash, "--trusted-key", TRUSTED_KEY];
+    let open = |dir: PathBuf| Store::new(dir, EngineType::EthrexDbPureRust).unwrap();
+    let refused = |server: &str, name: &str, reason: &str| {
+        sign(&chain, name, 0);
+        let destination = format!("from-{name}");
+        let output = chain.download(server, &destination, &trusted);
+        assert!(text(&output).contains(reason), "{name}: {}", text(&output));
+        failed(output, "is invalid");
+        assert!(!chain.path(&destination).exists());
+    };
+
+    // A page that nobody owns. The accounts and slots are all right.
+    let server = chain
+        .forge("allocator", async |dir| {
+            let path = dir.join("ethrexdb.dat");
+            let mut file = fs::read(&path).unwrap();
+            file.resize(file.len() + ethrexdb::PAGE_SIZE, 0);
+            fs::write(&path, file).unwrap();
+            let pages = fs::metadata(&path).unwrap().len() / ethrexdb::PAGE_SIZE as u64;
+            forge_roots(&path, |root| {
+                assert!(root.next_id < pages);
+                root.next_id = pages;
+            });
+        })
+        .await;
+    refused(
+        &server,
+        "allocator",
+        "clone: the snapshot could not be used",
+    );
+
+    let server = chain
+        .forge("code", async |dir| {
+            let path = dir.join("ethrexdb.code");
+            let mut file = fs::read(&path).unwrap();
+            let last = file.iter().rposition(|byte| *byte != 0).unwrap();
+            file[last] ^= 1;
+            fs::write(path, file).unwrap();
+        })
+        .await;
+    refused(&server, "code", "odeSlab");
+
+    let server = chain
+        .forge("header", async |dir| {
+            let store = open(dir);
+            let mut header = chain.blocks[20].header.clone();
+            header.gas_used += 1;
+            store
+                .add_block_header(chain.blocks[20].hash(), header)
+                .await
+                .unwrap();
+            store.shutdown().await.unwrap();
+        })
+        .await;
+    refused(&server, "header", "canonical");
+
+    let server = chain
+        .forge("receipt", async |dir| {
+            let store = open(dir);
+            let hash = chain.blocks[29].hash();
+            let mut receipts = store.get_receipts_for_block(&hash).await.unwrap();
+            receipts[0].cumulative_gas_used += 1;
+            store.add_receipts(hash, receipts).await.unwrap();
+            store.shutdown().await.unwrap();
+        })
+        .await;
+    refused(&server, "receipt", "it is good from 31 only");
+
+    // What cannot fit this node is refused before the download.
+    let server = chain.forge("other", async |_| {}).await;
+    let early = |reason: &str| {
+        failed(chain.download(&server, "from-other", &trusted), reason);
+        assert!(!chain.path(".ethrex-clone-download-from-other").exists());
+    };
+    sign_as(&chain, "other", |statement| {
+        statement["chain_config"]["pragueTime"] = 9_999_999_999u64.into();
+    });
+    early("another chain configuration");
+    sign_as(&chain, "other", |statement| {
+        statement["data_epoch"] = "older".into();
+    });
+    early("data epoch");
+    sign_as(&chain, "other", |statement| {
+        statement["data_epoch"] = serde_json::Value::Null;
+    });
+    early("data epoch");
 }

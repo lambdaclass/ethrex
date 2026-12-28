@@ -1,8 +1,10 @@
 //! Publisher signatures over snapshots. A signature covers the ID of the directory manifest, and
 //! the hashes in the manifests cover every byte of every file. It also covers the first block
-//! whose body and receipts the publisher checked.
+//! whose body and receipts the publisher checked, the chain configuration and the data epoch.
 use anyhow::{Context, Result, ensure};
+use ethrex_common::types::ChainConfig;
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     io::{Read, Write},
@@ -16,10 +18,20 @@ pub(crate) fn object_name(manifest: &str) -> String {
     format!("{manifest}.sig")
 }
 
-/// The signed text. Its first line keeps signatures from being valid for anything else.
-fn message(manifest: &str, history_from: u64) -> String {
-    format!("ethrex clone snapshot v1\n{manifest}\nhistory from {history_from}\n")
+/// What a publisher states about a snapshot. The signature covers the exact bytes of this as JSON.
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Statement {
+    pub(crate) manifest: String,
+    /// First block whose body and receipts were checked.
+    pub(crate) history_from: u64,
+    pub(crate) chain_config: ChainConfig,
+    /// The data epoch in the publisher's node record. A node of another epoch discards such data.
+    pub(crate) data_epoch: Option<String>,
 }
+
+/// Keeps signatures from being valid for anything else.
+const CONTEXT: &str = "ethrex clone snapshot v2\n";
 
 pub(crate) struct Signer(Ed25519KeyPair);
 
@@ -47,14 +59,15 @@ impl Signer {
         hex::encode(self.0.public_key())
     }
 
-    /// Write the signature of a manifest next to it: 128 hexadecimal digits, a space, and the
-    /// first block with checked history.
-    pub(crate) fn sign(&self, objects: &Path, manifest: &str, history_from: u64) -> Result<()> {
-        let signature = self.0.sign(message(manifest, history_from).as_bytes());
+    /// Write the signature object of a manifest next to it: the signature in hexadecimal on the
+    /// first line, the statement on the second.
+    pub(crate) fn sign(&self, objects: &Path, statement: &Statement) -> Result<()> {
+        let text = serde_json::to_string(statement)?;
+        let signature = self.0.sign(format!("{CONTEXT}{text}").as_bytes());
         let mut file = tempfile::NamedTempFile::new_in(objects)?;
-        writeln!(file, "{} {history_from}", hex::encode(signature))?;
+        write!(file, "{}\n{text}\n", hex::encode(signature))?;
         file.as_file().sync_all()?;
-        file.persist(objects.join(object_name(manifest)))?;
+        file.persist(objects.join(object_name(&statement.manifest)))?;
         Ok(File::open(objects)?.sync_all()?)
     }
 }
@@ -81,19 +94,19 @@ impl std::fmt::Display for TrustedKey {
 }
 
 impl TrustedKey {
-    /// The first block with checked history, if `object`, the contents of a signature object, is
-    /// this key's for `manifest`.
-    pub(crate) fn check(&self, manifest: &str, object: &[u8]) -> Option<u64> {
-        let text = std::str::from_utf8(object).ok()?.trim_ascii_end();
-        let (signature, history_from) = text.split_once(' ')?;
-        let history_from = history_from.parse().ok()?;
+    /// The statement in `object`, the contents of a signature object, if this key signed it and it
+    /// is about `manifest`.
+    pub(crate) fn check(&self, manifest: &str, object: &[u8]) -> Option<Statement> {
+        let (signature, text) = std::str::from_utf8(object).ok()?.split_once('\n')?;
+        let text = text.strip_suffix('\n')?;
         UnparsedPublicKey::new(&ED25519, self.0)
             .verify(
-                message(manifest, history_from).as_bytes(),
+                format!("{CONTEXT}{text}").as_bytes(),
                 &hex::decode(signature).ok()?,
             )
             .ok()?;
-        Some(history_from)
+        let statement: Statement = serde_json::from_str(text).ok()?;
+        (statement.manifest == manifest).then_some(statement)
     }
 }
 
@@ -128,27 +141,38 @@ MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC
         assert_eq!(signer.public_key(), PUBLIC);
 
         let id = "ab".repeat(32);
-        signer.sign(dir.path(), &id, 123)?;
-        let signature = fs::read(dir.path().join(object_name(&id)))?;
+        let statement = || Statement {
+            manifest: id.clone(),
+            history_from: 123,
+            chain_config: ChainConfig {
+                chain_id: 5,
+                ..Default::default()
+            },
+            data_epoch: Some("epoch".into()),
+        };
+        signer.sign(dir.path(), &statement())?;
+        let object = fs::read_to_string(dir.path().join(object_name(&id)))?;
         let key: TrustedKey = PUBLIC.parse().map_err(anyhow::Error::msg)?;
-        assert_eq!(key.check(&id, &signature), Some(123));
-        assert_eq!(key.check(&"ac".repeat(32), &signature), None);
-        let text = String::from_utf8(signature.clone())?;
-        let moved = text.replace(" 123", " 12");
-        assert_eq!(key.check(&id, moved.as_bytes()), None);
-        let mut changed = signature.clone();
-        changed[0] = if changed[0] == b'0' { b'1' } else { b'0' };
+        assert_eq!(key.check(&id, object.as_bytes()), Some(statement()));
+        assert_eq!(key.check(&"ac".repeat(32), object.as_bytes()), None);
+        let flipped = if object.starts_with('0') { "1" } else { "0" };
         for wrong in [
-            &changed[..],
-            &signature[..126],
-            &signature[..128],
-            b"",
-            b"\n",
+            object.replace(":123", ":12"),
+            object.replace("\"epoch\"", "null"),
+            object.replace("\"chainId\":5", "\"chainId\":6"),
+            format!("{flipped}{}", &object[1..]),
+            object[..128].to_owned(),
+            object[..129].to_owned(),
+            object[2..].to_owned(),
+            object.trim_end().to_owned(),
+            String::new(),
+            "\n".into(),
         ] {
-            assert_eq!(key.check(&id, wrong), None);
+            assert_ne!(wrong, object);
+            assert_eq!(key.check(&id, wrong.as_bytes()), None, "{wrong}");
         }
         let other: TrustedKey = "11".repeat(32).parse().map_err(anyhow::Error::msg)?;
-        assert_eq!(other.check(&id, &signature), None);
+        assert_eq!(other.check(&id, object.as_bytes()), None);
         for wrong in ["", "11", &"zz".repeat(32), &"11".repeat(33)] {
             assert!(wrong.parse::<TrustedKey>().is_err());
         }

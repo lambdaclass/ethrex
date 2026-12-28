@@ -22,7 +22,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::Args;
 use ethrex_common::{
     H256,
-    types::{BlockHeader, Genesis},
+    types::{BlockHeader, ChainConfig, Genesis},
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
@@ -105,9 +105,13 @@ pub(crate) struct Download {
     #[arg(long, requires = "beacon_urls")]
     allow_insecure_beacon: bool,
     /// Use the files of a snapshot signed with this Ed25519 key as they are, instead of building
-    /// new databases from them. This trusts the publisher for everything but the state itself.
+    /// new databases from them. They are checked, but some internal hashes have to be trusted.
     #[arg(long)]
     trusted_key: Option<TrustedKey>,
+    /// Also check the structure of everything stored next to the accounts and slots. This takes
+    /// several minutes more and 43 GB of memory on Mainnet.
+    #[arg(long, requires = "trusted_key")]
+    deep_verify: bool,
     /// Use only this snapshot from the index.
     #[arg(long)]
     manifest: Option<String>,
@@ -207,7 +211,7 @@ fn parse_json<T: serde::de::DeserializeOwned>(raw: &[u8], what: &str) -> Result<
 }
 
 /// Limits that apply to every snapshot, checked by publishers and clients.
-fn check_logs(files: &[Sidecar]) -> Result<()> {
+pub(crate) fn check_logs(files: &[Sidecar]) -> Result<()> {
     let prefix = format!("{CHAIN_HISTORY_SUBDIR}/wal-");
     let logs = files.iter().filter(|file| file.name.starts_with(&prefix));
     ensure!(
@@ -235,6 +239,21 @@ impl Trust {
                 .map(|url| BeaconNode::new(url, args.allow_insecure_beacon))
                 .collect::<Result<_>>()?,
         ))
+    }
+
+    /// Time of the newest finalized slot that a beacon node reports.
+    fn finalized_time(&self) -> Option<u64> {
+        let Self::Beacon(nodes) = self else {
+            return None;
+        };
+        let times = nodes.iter().filter_map(|node| match node.finalized_time() {
+            Ok(time) => Some(time),
+            Err(err) => {
+                eprintln!("clone: measuring the snapshot's age with the local clock only: {err:#}");
+                None
+            }
+        });
+        times.max()
     }
 
     /// Whether the candidate's block is final. The reason is for the user.
@@ -401,6 +420,7 @@ fn request(args: &Download, genesis: &Genesis) -> serde_json::Value {
         "beacon_urls": args.beacon_urls,
         "manifest": args.manifest,
         "trusted_key": args.trusted_key.as_ref().map(ToString::to_string),
+        "deep_verify": args.deep_verify,
         "require_history_from": args.require_history_from,
     })
 }
@@ -495,7 +515,8 @@ fn attempt(
     staging: &Staging,
 ) -> Result<serde_json::Value> {
     let data_epoch = (host.data_epoch)(&args.destination)?;
-    let chosen = choose(args, trust, source, staging)?;
+    let own = (&genesis.config, data_epoch.as_deref());
+    let chosen = choose(args, trust, source, staging, own)?;
     let target = Target {
         genesis,
         header: &chosen.header,
@@ -537,7 +558,10 @@ fn attempt(
     };
     let attempt = || match args.trusted_key {
         // The files may hold older history, but the publisher did not vouch for it.
-        Some(_) => raw::adopt(&archive, &files, &target).map(|()| chosen.signed_history),
+        Some(_) => {
+            let first = chosen.signed_history;
+            raw::adopt(&archive, &files, &target, first, args.deep_verify).map(|()| first)
+        }
         None => rebuild(&archive, &build, &target),
     };
     let mut result = attempt();
@@ -644,6 +668,7 @@ fn choose(
     trust: &Trust,
     source: &dyn Source,
     staging: &Staging,
+    own: (&ChainConfig, Option<&str>),
 ) -> Result<Candidate> {
     let raw = fetch::get_with_retry(
         source,
@@ -654,14 +679,16 @@ fn choose(
     )
     .context("read the snapshot index")?;
     let mut candidates = parse_index(&raw)?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    // A local clock that is behind must not make an old snapshot look new.
+    let clock = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let now = clock.max(trust.finalized_time().unwrap_or_default());
     let usable = |candidate: &mut Candidate| -> Result<std::result::Result<(), String>> {
         let age = now.saturating_sub(candidate.header.timestamp) / 86_400;
         if age >= args.max_age_days.max(1) {
             return Ok(Err(format!("{age} days old, see --max-age-days")));
         }
         if let Some(key) = &args.trusted_key {
-            match check_signature(source, key, &candidate.manifest)? {
+            match check_signature(source, key, &candidate.manifest, own)? {
                 Ok(first) => candidate.signed_history = first,
                 Err(why) => return Ok(Err(why)),
             }
@@ -709,8 +736,9 @@ fn choose(
         match verdict {
             Ok(()) => {
                 eprintln!(
-                    "clone: block {number} {:#x} is final. Announced size {:.1} GB",
+                    "clone: block {number} {:#x} is final and {:.1} hours old. Announced size {:.1} GB",
                     candidate.hash,
+                    now.saturating_sub(candidate.header.timestamp) as f64 / 3_600.0,
                     candidate.bytes as f64 / 1e9
                 );
                 return Ok(candidate);
@@ -721,20 +749,30 @@ fn choose(
     bail!("the index has no snapshot that can be used")
 }
 
-/// The first block with checked history, if the publisher with this key signed the manifest. The
-/// reason is for the user.
+/// The first block with checked history, if the publisher with this key signed the manifest for a
+/// node with this chain configuration and data epoch. The reason is for the user.
 fn check_signature(
     source: &dyn Source,
     key: &TrustedKey,
     manifest: &str,
+    (config, data_epoch): (&ChainConfig, Option<&str>),
 ) -> Result<std::result::Result<u64, String>> {
     let name = sign::object_name(manifest);
     let stop = AtomicBool::new(false);
     // Some hosts answer with a web page instead of "not found".
     match fetch::get_with_retry(source, &name, MAX_INDEX, &stop, |_| Ok(())) {
-        Ok(signature) => Ok(key
-            .check(manifest, &signature)
-            .ok_or_else(|| "not signed with --trusted-key".into())),
+        Ok(signature) => Ok(match key.check(manifest, &signature) {
+            None => Err("not signed with --trusted-key".into()),
+            Some(statement) if statement.chain_config != *config => Err(
+                "made with another chain configuration. Without --trusted-key the database is built with your own".into(),
+            ),
+            // The node would record its own epoch, and so hide that the data is of another.
+            Some(statement) if statement.data_epoch.as_deref() != data_epoch => Err(format!(
+                "made under data epoch {:?}, but this node uses {data_epoch:?}. Without --trusted-key the database is built anew",
+                statement.data_epoch
+            )),
+            Some(statement) => Ok(statement.history_from),
+        }),
         Err(err) if !err.retry => Ok(Err(format!("no signature for --trusted-key: {err}"))),
         Err(err) => Err(err).context("read the snapshot's signature"),
     }
@@ -825,20 +863,12 @@ fn manifests(
     Ok(files)
 }
 
-/// Publisher side: check what clients will import. Return the first block with valid body and
-/// receipts.
-pub(crate) fn check_history(
-    datadir: &Path,
-    objects: &Path,
-    manifest: &str,
-    header: &BlockHeader,
-) -> Result<u64> {
-    let raw = crate::read_object(objects, manifest, MAX_MANIFEST)?;
-    let bundle: Bundle = serde_json::from_slice(&raw)?;
-    check_logs(&bundle.files)?;
+/// Check bodies and receipts from `header` down. Return the first block with valid body and
+/// receipts, or some block below `enough` if they are good that far.
+pub(crate) fn check_history(datadir: &Path, header: &BlockHeader, enough: u64) -> Result<u64> {
     let history = HistoryArchive::open(datadir)?;
     let mut first = header.number + 1;
-    'range: while first > 1 {
+    'range: while first > enough.max(1) {
         let low = first.saturating_sub(64).max(1);
         let checked = history
             .canonical_headers(low..=first - 1)?
@@ -864,7 +894,7 @@ pub(crate) fn check_history(
     if first == 1 {
         first = 0;
     }
-    eprintln!("clone: clients can import bodies and receipts from block {first}");
+    eprintln!("clone: bodies and receipts are good from block {first}");
     Ok(first)
 }
 

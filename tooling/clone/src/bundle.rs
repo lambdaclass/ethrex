@@ -1,7 +1,10 @@
 //! Offline pure EthrexDB bundle. Only the state file is committed by the execution
 //! root. The caller must also pin the manifest to authenticate history and configuration.
 use super::*;
-use crate::{download::state::ArchiveState, sign::Signer};
+use crate::{
+    download::state::ArchiveState,
+    sign::{Signer, Statement},
+};
 use ethrex_storage::{
     CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME,
     ETHREXDB_STORE_SCHEMA_VERSION, STORAGE_META_FILENAME, STORE_METADATA_FILENAME, Store,
@@ -84,7 +87,7 @@ impl Trust {
 }
 
 #[derive(Serialize)]
-struct HistoryTip {
+pub(crate) struct HistoryTip {
     number: u64,
     hash: String,
 }
@@ -124,18 +127,18 @@ pub(crate) fn allowed(name: &str) -> bool {
 #[derive(Deserialize)]
 struct NodeRecord {
     backend: String,
-    #[serde(rename = "data_epoch")]
-    _data_epoch: Option<String>,
+    data_epoch: Option<String>,
     sync_mode: Option<String>,
     chain_id: Option<u64>,
     genesis_hash: Option<String>,
 }
 
-// Stores written without the node have no record. Never invent one for them.
-fn check_node_record(dir: &Path, anchor: &Anchor) -> Result<()> {
+/// Return the data epoch in the record. Stores written without the node have no record. Never
+/// invent one for them.
+fn check_node_record(dir: &Path, anchor: &Anchor) -> Result<Option<String>> {
     let Some(raw) = ethrex_storage::read_datadir_regular_file_safe(dir, STORAGE_META_FILENAME)?
     else {
-        return Ok(());
+        return Ok(None);
     };
     let record: NodeRecord =
         serde_json::from_slice(&raw).with_context(|| format!("invalid {STORAGE_META_FILENAME}"))?;
@@ -150,7 +153,7 @@ fn check_node_record(dir: &Path, anchor: &Anchor) -> Result<()> {
                 .is_none_or(|hash| hash.trim().eq_ignore_ascii_case(&anchor.genesis_hash)),
         "{STORAGE_META_FILENAME} disagrees with the database or is not an L1 record"
     );
-    Ok(())
+    Ok(record.data_epoch)
 }
 
 // Create the target with owner-only access. Copying the mode of a write-protected
@@ -261,7 +264,7 @@ pub(crate) fn attach(dir: &Path) -> Result<Store> {
 }
 
 // Keep this guard alive throughout capture. It checks canonical history against the DB.
-fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
+pub(crate) fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
     let store = attach(dir)?;
     timed("checked history files", || {
         Ok(verify_pure_rust_history_readonly(dir)?)
@@ -472,6 +475,7 @@ pub(super) fn pack_dir(
     outside_source(source, objects)?;
     let signer = signing_key.map(Signer::read).transpose()?;
     let (guard, anchor, _) = mount(source)?;
+    let data_epoch = check_node_record(source, &anchor)?;
     let state_manifest = pack(&source.join(ETHREXDB_STATE_FILENAME), objects)?;
     let state: Manifest =
         serde_json::from_slice(&read_object(objects, &state_manifest, MAX_MANIFEST)?)?;
@@ -512,17 +516,31 @@ pub(super) fn pack_dir(
     }
     // Nothing may be signed or listed before this passed.
     let header = guard.try_get_latest_block_header()?;
+    crate::download::check_logs(&read_bundle_files(objects, &id)?)?;
     let first = timed("checked recent history", || {
-        crate::download::check_history(source, objects, &id, &header)
+        crate::download::check_history(source, &header, 0)
     })?;
     if let Some(signer) = signer {
-        signer.sign(objects, &id, first)?;
+        signer.sign(
+            objects,
+            &Statement {
+                manifest: id.clone(),
+                history_from: first,
+                chain_config: guard.get_chain_config(),
+                data_epoch,
+            },
+        )?;
         eprintln!("clone: signed for --trusted-key {}", signer.public_key());
     }
     if let Some(keep) = index {
         crate::download::add_to_index(objects, &id, &header, keep)?;
     }
     Ok(id)
+}
+
+fn read_bundle_files(objects: &Path, id: &str) -> Result<Vec<Sidecar>> {
+    let bundle: Bundle = serde_json::from_slice(&read_object(objects, id, MAX_MANIFEST)?)?;
+    Ok(bundle.files)
 }
 
 fn read_bundle(objects: &Path, id: &str, expected: &Trust) -> Result<Bundle> {

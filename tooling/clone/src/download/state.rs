@@ -215,7 +215,7 @@ impl<'a> ShardedFlatStateSlotOpener<'a> for SlotOpener<'a> {
         Ok(Box::new(Slots {
             state: self.0,
             account: AccountHash(DbHash(account.0)),
-            generation: None,
+            order: Order::default(),
             next: Some(0),
             width: u64::MAX,
             ready: VecDeque::new(),
@@ -223,12 +223,54 @@ impl<'a> ShardedFlatStateSlotOpener<'a> for SlotOpener<'a> {
     }
 }
 
+/// What the rows of one contract have shown so far. The file's own order is not trusted.
+#[derive(Clone, Copy, Default)]
+struct Order {
+    /// The account's current storage generation. Rows of others belong to a destroyed contract.
+    generation: Option<u64>,
+    /// The last slot seen, handed out or not.
+    last: Option<H256>,
+}
+
+impl Order {
+    fn account(&mut self, is_own: bool, row: &FlatAccountRow) -> Result<(), StoreError> {
+        if !is_own || self.generation.is_some() {
+            return Err(bad("an account is repeated or out of order"));
+        }
+        self.generation = Some(row.storage_generation);
+        Ok(())
+    }
+
+    /// The slot, if it belongs to the current generation.
+    fn slot(
+        &mut self,
+        hash: Option<DbHash>,
+        row: &FlatStorageRow,
+    ) -> Result<Option<(H256, U256)>, StoreError> {
+        let hash = H256(hash.ok_or_else(|| bad("undecodable slot"))?.0);
+        let generation = self
+            .generation
+            .ok_or_else(|| bad("slots before their account"))?;
+        if self.last.is_some_and(|last| hash <= last) {
+            return Err(bad("slots are repeated or out of order"));
+        }
+        self.last = Some(hash);
+        if row.storage_generation != generation {
+            return Ok(None);
+        }
+        let value = U256::from_big_endian(&row.value.0);
+        if value.is_zero() {
+            return Err(bad("a slot holds zero"));
+        }
+        Ok(Some((hash, value)))
+    }
+}
+
 /// Slots of one contract in order. Ranges are over the first eight bytes of the slot hash.
 struct Slots<'a> {
     state: &'a ArchiveState,
     account: AccountHash,
-    /// The account's current storage generation. Rows of others belong to a destroyed contract.
-    generation: Option<u64>,
+    order: Order,
     next: Option<u64>,
     width: u64,
     ready: VecDeque<(H256, U256)>,
@@ -244,12 +286,12 @@ impl Slots<'_> {
         loop {
             let end = start.saturating_add(self.width);
             // The account's own row sorts just before its slots and holds the generation.
-            let low = if self.generation.is_none() {
+            let low = if self.order.generation.is_none() {
                 DbKey::flat_account(self.account)
             } else {
                 DbKey::flat_storage(self.account, slot(start, 0))
             };
-            let (mut generation, mut failure) = (self.generation, None);
+            let (mut order, mut failure) = (self.order, None);
             let ready = &mut self.ready;
             let complete = scan_range_leaf_views_bounded_with_jump(
                 self.state.root,
@@ -271,22 +313,17 @@ impl Slots<'_> {
                         let key = leaf.key_at(index);
                         leaf.with_value_at(index, |value| match key.tag {
                             KeyTag::FlatAccount => {
-                                match FlatAccountRow::decode_for_format(value, true) {
-                                    Ok((row, _)) => generation = Some(row.storage_generation),
-                                    Err(err) => failure = Some(bad(err)),
-                                }
+                                let row = FlatAccountRow::decode_for_format(value, true);
+                                let checked = row
+                                    .map_err(bad)
+                                    .and_then(|(row, _)| order.account(key == low, &row));
+                                failure = failure.take().or(checked.err());
                             }
                             KeyTag::FlatStorage => {
-                                match (key.path.suffix_h256(), FlatStorageRow::decode(value)) {
-                                    (Some(hash), Ok(row)) => {
-                                        if Some(row.storage_generation) == generation {
-                                            ready.push_back((
-                                                H256(hash.0),
-                                                U256::from_big_endian(&row.value.0),
-                                            ));
-                                        }
-                                    }
-                                    _ => failure = Some(bad("undecodable slot")),
+                                let row = FlatStorageRow::decode(value).map_err(bad);
+                                match row.and_then(|row| order.slot(key.path.suffix_h256(), &row)) {
+                                    Ok(slot) => ready.extend(slot),
+                                    Err(err) => failure = failure.take().or(Some(err)),
                                 }
                             }
                             // Merkle data. The loader computes its own.
@@ -300,10 +337,10 @@ impl Slots<'_> {
                 return Err(failure);
             }
             if complete {
-                if generation.is_none() {
+                if order.generation.is_none() {
                     return Err(bad("slots requested for a missing account"));
                 }
-                self.generation = generation;
+                self.order = order;
                 self.next = end.checked_add(1);
                 // It can have shrunk to a single prefix.
                 self.width = self.width.max(1).saturating_mul(4);
@@ -483,6 +520,49 @@ mod tests {
         result
     }
 
+    #[test]
+    fn rows_have_to_be_canonical() {
+        let hash = |byte| Some(DbHash([byte; 32]));
+        let row = |storage_generation, value| FlatStorageRow {
+            storage_generation,
+            value: ethrexdb::U256([value; 32]),
+        };
+        let started = || Order {
+            generation: Some(5),
+            last: None,
+        };
+        let mut order = started();
+        assert!(order.slot(hash(1), &row(5, 1)).unwrap().is_some());
+        // Left by a destroyed contract, where nothing is said about the value.
+        assert!(order.slot(hash(2), &row(4, 0)).unwrap().is_none());
+        assert!(order.slot(hash(3), &row(5, 1)).unwrap().is_some());
+        for (last, next, value, reason) in [
+            (2, 2, 1, "out of order"),
+            (2, 1, 1, "out of order"),
+            (2, 3, 0, "holds zero"),
+        ] {
+            let mut order = started();
+            order.slot(hash(last), &row(5, 1)).unwrap();
+            let err = order.slot(hash(next), &row(5, value)).unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+        }
+        let err = Order::default().slot(hash(1), &row(5, 1)).unwrap_err();
+        assert!(err.to_string().contains("before their account"), "{err}");
+        assert!(started().slot(None, &row(5, 1)).is_err());
+        let account = FlatAccountRow {
+            storage_generation: 5,
+            account: ethrexdb::AccountState {
+                nonce: 1,
+                balance: ethrexdb::U256::ZERO,
+                storage_root: ethrexdb::EMPTY_TRIE_HASH,
+                code_hash: ethrexdb::EMPTY_KECCAK_HASH,
+            },
+        };
+        assert!(Order::default().account(true, &account).is_ok());
+        assert!(Order::default().account(false, &account).is_err());
+        assert!(started().account(true, &account).is_err());
+    }
+
     /// Only an attacker can put this many slots behind one 8-byte prefix. Ranges shrink to that
     /// prefix there, and have to grow again to ever reach the last slot.
     #[test]
@@ -524,7 +604,7 @@ mod tests {
         let mut slots = Slots {
             state: &state,
             account: owner,
-            generation: None,
+            order: Order::default(),
             next: Some(0),
             width: u64::MAX,
             ready: VecDeque::new(),
