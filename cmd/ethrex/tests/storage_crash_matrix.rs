@@ -1479,10 +1479,14 @@ async fn random_kills_lose_no_acknowledged_block() {
     let chains = Chains::load(fixture_dir());
     let mut boot = std::time::Duration::from_millis(20);
     let mut stats = random_kill::Stats::default();
-    // Every plan gets its share, also in a short run.
+    // Every plan gets its share, also in a short run, and is killed during writes.
     let share = kills.div_ceil(4);
-    let mut write_kills = BTreeMap::new();
-    while stats.kills() < kills || stats.databases < 4 {
+    let mut write_kills = BTreeMap::<&str, u64>::new();
+    while stats.kills() < kills || write_kills.values().filter(|kills| **kills > 0).count() < 4 {
+        assert!(
+            stats.databases < 40 + kills,
+            "a plan is never killed during writes: {write_kills:?}"
+        );
         let database = stats.databases;
         stats.databases += 1;
         let plan = Plan::new(seed, database);
@@ -1537,10 +1541,10 @@ async fn random_kills_lose_no_acknowledged_block() {
             if matches!(plan, Plan::Racing | Plan::Waiting) {
                 // Recovery may move the head below the forkchoice update that set these.
                 let possible = snapshot.latest()..=ledger.highest_attempt().max(snapshot.latest());
+                let (safe, finalized) = safe_finalized;
+                let at = |lag, value| possible.clone().any(|head| head.checked_sub(lag) == value);
                 assert!(
-                    possible
-                        .clone()
-                        .any(|head| safe_finalized_at(true, head, (None, None)) == safe_finalized),
+                    at(SAFE_LAG, safe) && at(FINALIZED_LAG, finalized),
                     "{name}: safe and finalized {safe_finalized:?} on disk for a head in {possible:?}"
                 );
             }
@@ -1562,8 +1566,4 @@ async fn random_kills_lose_no_acknowledged_block() {
         std::fs::remove_dir_all(&tmp).unwrap();
     }
     eprintln!("random kills: seed {seed}: {stats:?}, during writes {write_kills:?}");
-    assert!(
-        write_kills.len() == 4 && write_kills.values().all(|kills| *kills > 0),
-        "a plan was not tested: {write_kills:?}"
-    );
 }
