@@ -3,6 +3,9 @@
 // Without `l2-sql` the rollup store isn't on disk.
 #![cfg(all(feature = "l2", feature = "l2-sql"))]
 
+#[cfg(unix)]
+mod random_kill;
+
 use std::{path::Path, process::Command, sync::Arc};
 
 use bytes::Bytes;
@@ -17,6 +20,8 @@ use ethrex_common::{
 use ethrex_l2::sequencer::{block_producer::build_payload, l1_committer::generate_blobs_bundle};
 use ethrex_storage::{EngineType, Store};
 use ethrex_storage_rollup::{EngineTypeRollup, StoreRollup};
+#[cfg(unix)]
+use random_kill::{Ledger, Rng};
 
 const GENESIS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -179,7 +184,15 @@ async fn publish_import(
     block: &Block,
     publish: bool,
 ) {
-    let (chain, store, sql) = node;
+    import(node, block).await;
+    if publish {
+        publish_block(&node.1, block).await;
+    }
+}
+
+/// Imports `block`, which is durable afterwards.
+#[cfg(unix)]
+async fn import((chain, store, sql): &(Arc<Blockchain>, Store, StoreRollup), block: &Block) {
     let fee = FeeConfig {
         base_fee_vault: Some(Address::repeat_byte(7)),
         ..Default::default()
@@ -189,13 +202,15 @@ async fn publish_import(
         .expect("durable SQL fee");
     chain.add_l2_block(block.clone(), fee).expect("execute");
     store.journal_import(block).expect("sync");
-    if publish {
-        let n = block.header.number;
-        store
-            .forkchoice_update(vec![(n, block.hash())], n, block.hash(), Some(n), Some(n))
-            .await
-            .expect("publish");
-    }
+}
+
+#[cfg(unix)]
+async fn publish_block(store: &Store, block: &Block) {
+    let n = block.header.number;
+    store
+        .forkchoice_update(vec![(n, block.hash())], n, block.hash(), Some(n), Some(n))
+        .await
+        .expect("publish");
 }
 
 #[cfg(unix)]
@@ -326,4 +341,248 @@ async fn journal_recovers_sql_fees_and_never_resurrects_an_abandoned_suffix() {
             store.shutdown().await.expect("shutdown");
         }
     }
+}
+
+/// Blocks on each of the two branches the randomly killed node switches between.
+#[cfg(unix)]
+const KILL_BLOCKS: u64 = 40;
+#[cfg(unix)]
+const KILL_BATCH: u64 = 5;
+
+#[cfg(unix)]
+async fn kill_branches() -> [(char, Vec<Block>); 2] {
+    [
+        ('A', blocks(KILL_BLOCKS).await),
+        (
+            'B',
+            branch(KILL_BLOCKS, Bytes::from_static(b"new leader")).await,
+        ),
+    ]
+}
+
+/// As for an operator who asks for a journal until there is one, and then no longer sets the mode.
+#[cfg(unix)]
+fn creates_journal(dir: &Path) -> bool {
+    let journal = dir.join("ethrexdb.journal");
+    let mode = (!journal.exists()).then_some("create");
+    ethrex::l2::l2_journal_mode(mode, &journal)
+        .expect("journal mode")
+        .expect("a journal")
+}
+
+/// The head, which the ledger must allow. Its chain must be complete and on one branch, with
+/// the fee config of every block, and the sealed batches must be those of that chain.
+#[cfg(unix)]
+async fn assert_l2_recovered(
+    (_, store, sql): &(Arc<Blockchain>, Store, StoreRollup),
+    branches: &[(char, Vec<Block>); 2],
+    ledger: &Ledger,
+) -> random_kill::Position {
+    let head = store.get_latest_block_number().expect("head");
+    let canonical = |number| {
+        store
+            .get_canonical_block_hash_sync(number)
+            .expect("canonical")
+            .expect("canonical hash")
+    };
+    assert!(store.pending_l2_rewind().expect("intent").is_none());
+    let position = if head == 0 {
+        (ledger.last_attempt().map_or('A', |(branch, _)| branch), 0)
+    } else {
+        let hash = canonical(head);
+        let (letter, blocks) = branches
+            .iter()
+            .find(|(_, blocks)| blocks[head as usize - 1].hash() == hash)
+            .unwrap_or_else(|| panic!("head {head} {hash:#x} is on neither branch"));
+        for block in &blocks[..head as usize] {
+            let hash = block.hash();
+            assert_eq!(canonical(block.header.number), hash);
+            assert_eq!(
+                sql.get_fee_config_by_block(hash)
+                    .await
+                    .expect("SQL")
+                    .expect("fee")
+                    .base_fee_vault,
+                Some(Address::repeat_byte(7))
+            );
+        }
+        let block = &blocks[head as usize - 1];
+        assert_eq!(
+            store.inline_merkle_v2_head_block(),
+            Some((head, hash, block.header.state_root))
+        );
+        (*letter, head)
+    };
+    let allowed = ledger.allowed();
+    assert!(
+        allowed.contains(&position) || (allowed.is_empty() && head == 0),
+        "recovered to {position:?}, but the ledger allows {allowed:?}"
+    );
+    // A batch is sealed before the block after it is imported.
+    let batch = sql.get_batch_number().await.expect("SQL").unwrap_or(0);
+    assert!(
+        batch == head / KILL_BATCH || (head % KILL_BATCH == 0 && batch + 1 == head / KILL_BATCH),
+        "{batch} sealed batches at head {head}"
+    );
+    assert!(
+        head == 0 || batch >= ledger.last_sealed(),
+        "{batch} sealed batches, but {} were acknowledged",
+        ledger.last_sealed()
+    );
+    let blocks = &branches[usize::from(position.0 == 'B')].1;
+    for number in 1..=batch {
+        let stored = sql
+            .get_batch(number, Fork::Prague)
+            .await
+            .expect("SQL")
+            .expect("batch");
+        let last = &blocks[(number * KILL_BATCH) as usize - 1];
+        assert_eq!(
+            (
+                stored.first_block,
+                stored.last_block,
+                stored.last_block_hash,
+                stored.state_root
+            ),
+            (
+                (number - 1) * KILL_BATCH + 1,
+                number * KILL_BATCH,
+                Some(last.hash()),
+                last.header.state_root
+            ),
+            "batch {number}"
+        );
+    }
+    position
+}
+
+/// Imports, seals and hands over to the other branch until it is killed or done.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "entry point of the randomly killed processes"]
+async fn random_kill_child() {
+    let Some(dir) = std::env::var_os("ETHREX_KILL_DIR") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    let stream = std::env::var("ETHREX_KILL_STREAM").expect("stream");
+    let mut rng = Rng::new(random_kill::seed(), stream.parse().expect("stream"));
+    let branches = kill_branches().await;
+    let ledger = Ledger::new(dir.join("ledger"));
+    ledger.start();
+    let node = journal_node(dir, creates_journal(dir)).await;
+    let (_, store, sql) = &node;
+    let (mut letter, mut head) = assert_l2_recovered(&node, &branches, &ledger).await;
+    ledger.booted((letter, head));
+    loop {
+        let blocks = &branches[usize::from(letter == 'B')].1;
+        let sealed = sql.get_batch_number().await.expect("SQL").unwrap_or(0);
+        if sealed < head / KILL_BATCH {
+            let last = &blocks[head as usize - 1];
+            sql.seal_batch(ethrex_common::types::batch::Batch {
+                number: sealed + 1,
+                first_block: sealed * KILL_BATCH + 1,
+                last_block: head,
+                last_block_hash: Some(last.hash()),
+                state_root: last.header.state_root,
+                ..Default::default()
+            })
+            .await
+            .expect("seal");
+            ledger.sealed(sealed + 1);
+        }
+        if head == KILL_BLOCKS && rng.below(2) == 0 {
+            break;
+        }
+        if head == KILL_BLOCKS || (head > 0 && rng.below(12) == 0) {
+            // As `StateUpdater` does when another sequencer takes over.
+            letter = if letter == 'A' { 'B' } else { 'A' };
+            head = 0;
+            ledger.attempt((letter, head));
+            let genesis = store.get_block_header(0).expect("read").expect("genesis");
+            store.begin_l2_rewind(0, &genesis).expect("rewind");
+            // Startup completes it from here on.
+            ledger.ack((letter, head));
+            store
+                .forkchoice_update(vec![], 0, genesis.hash(), Some(0), Some(0))
+                .await
+                .expect("rewind history");
+            sql.revert_to_batch(0).await.expect("revert SQL");
+            store.complete_l2_rewind().expect("clear intent");
+        } else {
+            head += 1;
+            ledger.attempt((letter, head));
+            let block = &blocks[head as usize - 1];
+            import(&node, block).await;
+            ledger.ack((letter, head));
+            publish_block(store, block).await;
+        }
+    }
+    if rng.below(2) == 0 {
+        store.shutdown().await.expect("shutdown");
+    }
+    ledger.done();
+}
+
+/// Kills an L2 node at random moments, see [`random_kill`]: during imports, batch sealing,
+/// leadership changes, and the recovery from any of these.
+#[cfg(unix)]
+#[tokio::test]
+async fn random_kills_keep_journal_history_and_sql_together() {
+    let seed = random_kill::seed();
+    let kills = random_kill::kills();
+    let branches = kill_branches().await;
+    let mut boot = std::time::Duration::from_millis(20);
+    let mut stats = random_kill::Stats::default();
+    while stats.kills() < kills {
+        let database = stats.databases;
+        stats.databases += 1;
+        let mut rng = Rng::new(seed, (database << 32) + (1 << 31));
+        // Left behind on a failure.
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("ethrex-kill-l2-{seed}-{database}-"))
+            .tempdir()
+            .expect("directory")
+            .keep();
+        let ledger = Ledger::new(dir.join("ledger"));
+        for round in 0u64.. {
+            let killed = random_kill::run_and_kill(
+                &format!(
+                    "seed {seed} database {database} round {round} in {}",
+                    dir.display()
+                ),
+                "random_kill_child",
+                &[
+                    ("ETHREX_KILL_DIR", dir.display().to_string()),
+                    ("ETHREX_KILL_STREAM", ((database << 32) + round).to_string()),
+                ],
+                &ledger,
+                &mut rng,
+                &mut boot,
+                &mut stats,
+            );
+            if !killed || stats.kills() >= kills {
+                break;
+            }
+        }
+        stats.full_checks += 1;
+        let node = journal_node(&dir, creates_journal(&dir)).await;
+        let (letter, head) = assert_l2_recovered(&node, &branches, &ledger).await;
+        let store = &node.1;
+        if head > 0 {
+            let block = &branches[usize::from(letter == 'B')].1[head as usize - 1];
+            store
+                .checkpoint_inline_merkle_v2_through(block.hash())
+                .expect("checkpoint");
+            assert_eq!(
+                store.verify_inline_merkle_v2().expect("recompute the root"),
+                Some(block.header.state_root),
+                "seed {seed} database {database}: durable state"
+            );
+        }
+        store.shutdown().await.expect("shutdown");
+        drop(node);
+        std::fs::remove_dir_all(&dir).expect("remove");
+    }
+    eprintln!("random kills: seed {seed}: {stats:?}");
 }

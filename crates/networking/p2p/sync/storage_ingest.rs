@@ -481,25 +481,11 @@ impl ParallelFlatAccountWriters {
         for slot in &mut self.senders {
             let _ = slot.take();
         }
-        let mut first_err: Option<SyncError> = None;
+        let mut results = Vec::with_capacity(self.handles.len());
         for handle in std::mem::take(&mut self.handles) {
-            match handle.await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-                Err(join_err) => {
-                    if first_err.is_none() {
-                        first_err = Some(SyncError::JoinHandle(join_err));
-                    }
-                }
-            }
+            results.push(handle.await.unwrap_or_else(|err| Err(err.into())));
         }
-        if let Some(err) = first_err {
-            return Err(err);
-        }
+        SyncError::worst(results)?;
         Ok(self.disk_write_us.load(Ordering::Relaxed) / 1_000)
     }
 }
@@ -581,7 +567,7 @@ impl ParallelFlatStorageWriters {
             Default::default();
         let mut handles = Vec::with_capacity(SHARD_COUNT);
         // Bound concurrent replacement scans across all 16 shard writers to at most 4
-        // (<= 4 * 64 = 256 open segment FDs from replacement scans alone; total process FD
+        // (<= 4 * 272 = 1,088 open segment FDs from replacement scans alone; total process FD
         // headroom is coordinated with other staging consumers via `SnapFlatStaging::reserve_fds`).
         let replace_scan_sem = Arc::new(tokio::sync::Semaphore::new(4));
         // Shared byte-budget semaphores (1 KiB permits):
@@ -5321,9 +5307,12 @@ impl EarlyFlatStoragePipeline {
                 SyncError::worst([loop_res, drained])?;
                 return Ok(result);
             }
-            let finish_res = writers.finish().await;
-            loop_res?;
-            let (disk_ms, _) = finish_res?;
+            // A writer that failed also makes the loop fail, with less to say about the reason.
+            let disk_ms = match (loop_res, writers.finish().await) {
+                (Ok(()), Ok((disk_ms, _))) => disk_ms,
+                (Err(err), Err(write_err)) => return Err(SyncError::more_severe(err, write_err)),
+                (Err(err), _) | (_, Err(err)) => return Err(err),
+            };
             result.stats.disk_write_ms = disk_ms;
             Ok(result)
         });
@@ -5390,8 +5379,9 @@ impl EarlyFlatStoragePipeline {
     }
 }
 
-/// Cap on contracts queued for one overlap (64 bytes each, 192 MiB in total).
-const STATE_HEAL_OVERLAP_MAX_CONTRACTS: usize = 3_000_000;
+/// Cap on contracts queued for one overlap (64 bytes each, 256 MiB in total). Mainnet peers serve
+/// about 25,000 per second.
+const STATE_HEAL_OVERLAP_MAX_CONTRACTS: usize = 4_000_000;
 /// Contracts of a batch that one answer is compared with when roots may be stale.
 const STALE_BATCH_LOOKAHEAD: usize = 3;
 /// Contracts read per account shard between two checks of that cap.
@@ -5458,6 +5448,12 @@ impl StateHealStorageOverlap {
 
     pub(crate) fn cycle_guard(&self) -> super::SnapCycleGuard {
         self.guard.clone()
+    }
+
+    /// How long the queued contracts keep the link busy at least, by what Mainnet peers serve.
+    pub(crate) fn expected_secs(&self) -> u64 {
+        const CONTRACTS_PER_SEC: usize = 25_000;
+        u64::try_from(self.queued / CONTRACTS_PER_SEC).unwrap_or(0)
     }
 
     /// Stop downloading and record every contract whose storage still matches its staged account.
@@ -7732,6 +7728,15 @@ mod tests {
                 "{result:?}"
             );
         }
+        let dir = tempfile::tempdir().unwrap();
+        let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("s")).unwrap());
+        let mut writers = ParallelFlatAccountWriters::spawn(staging).await;
+        writers.handles.extend(failed_writers());
+        let result = writers.finish().await;
+        assert!(
+            matches!(result, Err(SyncError::FileSystem(_))),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
