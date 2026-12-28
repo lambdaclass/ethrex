@@ -322,6 +322,12 @@ pub fn open_store_with_backend(
                     .filter(|v| !v.is_empty())
             });
         crate::labs_self_heal::normalize_storage_backend_name(requested_raw)?;
+        #[cfg(not(feature = "ethrexdb"))]
+        return Err(StoreError::Custom(format!(
+            "this binary was built without the `ethrexdb` feature, so it can only use an in-memory database, not {}",
+            datadir.display()
+        )));
+        #[cfg(feature = "ethrexdb")]
         Store::new_with_config(datadir, EngineType::EthrexDbPureRust, config)
     }
 }
