@@ -582,6 +582,10 @@ pub struct SwapRequest {
     /// tip, so the run pays it too.
     #[serde(default)]
     priority_fee: U256,
+    /// Ask the maker of `--quote.euclid` for a signed order too, if its prices look better than the
+    /// best route. It learns the trade, the sender and the recipient then.
+    #[serde(default)]
+    requests: bool,
 }
 
 fn usual_slippage() -> u32 {
@@ -628,9 +632,17 @@ impl RpcHandler for SwapRequest {
         let transactions = ahead.as_ref().map(|ahead| ahead.transactions);
         let transactions = transactions.filter(|_| self.after.is_some());
         // It runs transactions, which is too long for an async thread.
-        let swap = tokio::task::spawn_blocking(move || match ahead {
-            Some(ahead) => engine.swap_after(&order, &ahead),
-            None => engine.swap(&order),
+        let requests = self.requests;
+        let swap = tokio::task::spawn_blocking(move || {
+            let found = match ahead {
+                Some(ahead) => engine.swap_after(&order, &ahead),
+                None => engine.swap(&order),
+            };
+            if requests {
+                engine.or_by_request(&order, found)
+            } else {
+                found
+            }
         })
         .await
         .map_err(|e| RpcErr::Internal(e.to_string()))?
@@ -652,6 +664,12 @@ impl RpcHandler for SwapRequest {
             "legs": describe_legs(&swap.snapshot, &swap.route),
             "makerPrices": uses_makers(&swap.snapshot, &swap.route),
         });
+        if let Some(filled) = &swap.filled {
+            answer["order"] = json!({
+                "maker": filled.maker,
+                "until": filled.until,
+            });
+        }
         if let Some(transactions) = transactions {
             answer["transactionsAhead"] = json!(transactions);
         }

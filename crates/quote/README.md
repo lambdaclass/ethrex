@@ -96,6 +96,21 @@ The node then runs swaps in those contracts with the new prices in place, as for
 - Makers trade in some blocks of other builders too: of 600 blocks in a row, 58% of Titan's had such a trade, 55% of BuilderNet's and 10% of the rest. Which prices those blocks had is not known ahead.
 - The feed can only change the makers' own contracts here. Changes to tokens, pools or the router are ignored.
 
+## A market maker by request
+
+Euclid signs an order for one trade by one sender, good for about half a minute. It asks for no account. With
+
+```
+ethrex ... --quote.euclid https://rfq.liquideuclid.com/tycho
+```
+
+a `quote_swap` with `requests: true` and a `sender` looks at the prices that Euclid shows. If they beat the best route, the node asks for a signed order, checks that it is for this trade, runs it on the head's state, and answers with it if it gives more after gas.
+
+- The answer has `order` with the maker and the Unix time `until` which it is good, and no `legs`. `to` is 1inch's fifth router, which the sender has to approve instead of ours. The order pays `amountOut` or fails: it has no second route.
+- **Asking tells Euclid of the trade, the sender and the recipient.** So it is off by default, each request has to ask for it, and only trades that its prices would win are told.
+- It is for whole swaps between tokens. Routes do not split over it, `quote_route` leaves it out, and ETH has to be wrapped first.
+- On 28 December 2026 it had one pair, WETH and USDC, with 10 dollars to be had one way and 4 the other. The prices were 1.3% apart and did not move for half an hour. So it hardly ever wins now.
+
 ## The router
 
 `quote_swap` calls `engine/contracts/Router.sol`. Its address follows from its code, so it is the same wherever it is deployed. **It is not deployed on mainnet yet and has had no audit.** Until then `routerDeployed` is false, and the node lends the code to its own test run.

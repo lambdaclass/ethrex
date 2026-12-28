@@ -35,6 +35,7 @@ mod makers;
 mod many;
 mod pending;
 mod probe;
+mod request;
 mod still;
 mod swap;
 mod v4;
@@ -62,10 +63,11 @@ use load::View;
 pub use makers::{MAKERS, MakerPrices, Venue};
 use many::each;
 pub use pending::{Ahead, AheadError};
+pub use request::{Filled, MakerByRequest, Request, Signed};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -733,6 +735,8 @@ pub struct QuoteEngine {
     makers: ArcSwapOption<Ahead>,
     /// Which contracts of the makers' feed traded when tried.
     traded: Mutex<makers::Traded>,
+    /// The maker to ask for signed orders.
+    requested: OnceLock<Box<dyn MakerByRequest>>,
     /// The last look at the mempool.
     ahead: Mutex<Option<Look>>,
     /// Whether blocks that the node builds are followed.
@@ -841,6 +845,7 @@ impl QuoteEngine {
             current: ArcSwapOption::empty(),
             makers: ArcSwapOption::empty(),
             traded: Mutex::default(),
+            requested: OnceLock::new(),
             changes: watch::Sender::default(),
             known: Mutex::new(known),
             slots: Mutex::default(),

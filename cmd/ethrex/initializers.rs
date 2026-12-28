@@ -488,6 +488,12 @@ async fn init_rpc_api_with_prebound(
             let building = ethrex_quote_engine::BuildingQuotes::new(Arc::clone(&engine));
             tracker.spawn(Arc::new(building).run(blocks, cancel_token.clone()));
         }
+        if let Some(url) = opts.quote_euclid.clone() {
+            match ethrex_rpc::Euclid::new(url, tokio::runtime::Handle::current()) {
+                Ok(euclid) => engine.ask_maker(Box::new(euclid)),
+                Err(error) => warn!(%error, "Euclid is off"),
+            }
+        }
         if let Some(url) = opts.quote_makers.clone() {
             let engine = Arc::clone(&engine);
             tracker.spawn(ethrex_rpc::follow_makers(engine, url, cancel_token.clone()));

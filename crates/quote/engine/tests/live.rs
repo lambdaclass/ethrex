@@ -20,8 +20,9 @@ use ethrex_common::{
 };
 use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_quote_engine::{
-    Ahead, AheadError, BuildingQuotes, Exchange, Feed, Kind, Lacks, MAKERS, MakerPrices, Order,
-    Pool, QuoteEngine, SWAP_GAS, Snapshot, State, Update, Venue, router,
+    Ahead, AheadError, BuildingQuotes, Exchange, Feed, Kind, Lacks, MAKERS, MakerByRequest,
+    MakerPrices, Order, Pool, QuoteEngine, Request, SWAP_GAS, Signed, Snapshot, State, Update,
+    Venue, router,
     stream::{self, Book},
 };
 use ethrex_storage::{EngineType, Store, backend::ethrexdb_hybrid::EthrexDbHybridBackend};
@@ -32,7 +33,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
     str::FromStr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -1916,6 +1920,132 @@ async fn makers_that_only_the_feed_names_are_found() {
     // For another pair it is not asked.
     prices.venues[0].pairs = vec![(address(WETH), Address::repeat_byte(9))];
     assert_eq!(found(&prices).0, named);
+}
+
+/// Shows one price and signs for another, at a contract that pays what it is told.
+struct Signer {
+    shows: Arc<AtomicU64>,
+    signs: Arc<AtomicU64>,
+    pays: Arc<AtomicU64>,
+    asked: Arc<AtomicU64>,
+}
+
+impl MakerByRequest for Signer {
+    fn name(&self) -> &'static str {
+        "signer"
+    }
+
+    fn about(&self, _: &Request, decimals: [u32; 2]) -> Option<u128> {
+        assert_eq!(decimals, [18, 6]);
+        Some(self.shows.load(Ordering::Relaxed).into())
+    }
+
+    fn sign(&self, request: &Request) -> Option<Signed> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        let words = [
+            request.sold.into(),
+            request.bought.into(),
+            H256::from_low_u64_be(self.pays.load(Ordering::Relaxed)),
+            H256::zero(),
+            H256::from(request.recipient),
+        ];
+        Some(Signed {
+            to: Address::repeat_byte(0x74),
+            data: [&[0; 4][..], &words.map(|word| word.0).concat()]
+                .concat()
+                .into(),
+            amount_out: self.signs.load(Ordering::Relaxed).into(),
+            until: Some(99),
+        })
+    }
+}
+
+/// A maker's signed order takes the place of a route only if it gives more, and keeps its word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn orders_by_request_have_to_beat_the_route() {
+    let mut genesis = genesis();
+    for (token, slot, decimals) in [(WETH, 2, 18), (USDC, 6, 6)] {
+        let token = genesis.alloc.get_mut(&address(token)).unwrap();
+        token.storage.insert(U256::from(slot), U256::from(decimals));
+    }
+    // Sends the third word of the token in the second to the fifth, and answers with the amount.
+    let code = "63a9059cbb60e01b5f526084356004526044356024525f5f60445f5f6024355af1506044355f525f6020\
+                525f60405260605ff3";
+    let filler = Address::repeat_byte(0x74);
+    let account = GenesisAccount {
+        code: hex::decode(code).unwrap().into(),
+        storage: BTreeMap::new(),
+        balance: U256::zero(),
+        nonce: 1,
+    };
+    genesis.alloc.insert(filler, account);
+    let usdc = genesis.alloc.get_mut(&address(USDC)).unwrap();
+    usdc.storage
+        .insert(slot_of(filler.into(), 9), U256::from(9_000_000_000_000u64));
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis).await;
+    let engine = QuoteEngine::new(chain.store.clone(), &[(address(USDC), address(WETH))]);
+    engine.update().unwrap();
+    let order = Order {
+        token_in: address(WETH),
+        token_out: address(USDC),
+        amount_in: E18,
+        gas_price: 0.0,
+        sender: Some(Address::repeat_byte(0x55)),
+        recipient: Some(Address::repeat_byte(0x56)),
+        slippage: 10,
+        deadline: None,
+        tip: 0,
+    };
+    let route = engine.swap(&order).unwrap();
+    // Nobody to ask.
+    let same = engine.or_by_request(&order, engine.swap(&order)).unwrap();
+    assert_eq!((same.data, same.filled), (route.data.clone(), None));
+    let [shows, signs, pays, asked]: [Arc<AtomicU64>; 4] = Default::default();
+    engine.ask_maker(Box::new(Signer {
+        shows: Arc::clone(&shows),
+        signs: Arc::clone(&signs),
+        pays: Arc::clone(&pays),
+        asked: Arc::clone(&asked),
+    }));
+    let best = route.amount_out as u64;
+    // What it shows, signs for and pays, whether it is asked, and whether that is taken.
+    for (show, sign, pay, asks, taken) in [
+        (best - 1, best + 9, best + 9, false, false),
+        (best + 9, best - 1, best - 1, true, false),
+        (best + 9, best + 9, best + 8, true, false),
+        (best + 9, best + 9, 0, true, false),
+        (best + 9, best + 5, best + 5, true, true),
+    ] {
+        shows.store(show, Ordering::Relaxed);
+        signs.store(sign, Ordering::Relaxed);
+        pays.store(pay, Ordering::Relaxed);
+        let before = asked.load(Ordering::Relaxed);
+        let swap = engine.or_by_request(&order, engine.swap(&order)).unwrap();
+        assert_eq!(asked.load(Ordering::Relaxed) - before, u64::from(asks));
+        assert_eq!(swap.filled.is_some(), taken, "{show} {sign} {pay}");
+        if taken {
+            assert_eq!((swap.to, swap.amount_out), (filler, u128::from(pay)));
+            assert_eq!((swap.min_out, swap.route.legs.len()), (u128::from(sign), 0));
+            // It has to be allowed at the maker's contract.
+            assert_eq!(
+                swap.lacks,
+                Some(Lacks {
+                    balance: true,
+                    approval: true
+                })
+            );
+        } else {
+            assert_eq!(swap.data, route.data);
+        }
+    }
+    // Without a sender there is nobody to sign for.
+    let nobody = Order {
+        sender: None,
+        ..order
+    };
+    let swap = engine.or_by_request(&nobody, engine.swap(&nobody)).unwrap();
+    assert!(swap.filled.is_none());
 }
 
 /// A swap through market makers brings a second route for blocks without their prices.

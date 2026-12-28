@@ -7,7 +7,10 @@
 
 use crate::{
     Ahead, Exchange, Kind, Pool, QuoteEngine, QuoteError, Snapshot, V4_MANAGER, as_erc20,
-    ask::next_header, building::quietly, ekubo, hex, pinned, pinned_apart,
+    ask::next_header,
+    building::quietly,
+    ekubo, hex, pinned, pinned_apart,
+    request::{Filled, Signed},
 };
 use bytes::Bytes;
 use ethrex_blockchain::vm::{
@@ -122,6 +125,9 @@ pub struct Swap {
     pub gas_limit: u64,
     /// What runs instead in a block without the makers' prices.
     pub fallback: Option<Fallback>,
+    /// The maker whose signed order this fills, at its contract instead of the router. There is no
+    /// route then.
+    pub filled: Option<Filled>,
     /// The router still has to be deployed.
     pub undeployed: bool,
     /// What the sender still lacks: tokens, and leave for the router to take them. Only known
@@ -327,7 +333,7 @@ impl QuoteEngine {
                 Ok((amount_out, gas)) => {
                     let lacks = match order.sender {
                         Some(sender) => {
-                            Some(bench.lacks(order.token_in, order.amount_in, sender)?)
+                            Some(bench.lacks(order.token_in, order.amount_in, sender, router())?)
                         }
                         None => None,
                     };
@@ -341,6 +347,7 @@ impl QuoteEngine {
                         gas,
                         gas_limit: (gas + gas / 2).min(GAS),
                         fallback: None,
+                        filled: None,
                         undeployed: bench.undeployed(),
                         lacks,
                         snapshot,
@@ -595,30 +602,61 @@ impl<'a> Bench<'a> {
         gas: u64,
         tip: u64,
     ) -> Result<Result<(u128, u64), String>, SwapError> {
-        let (mut overrides, mut tx) = self.prepare(token, amount, sender, data)?;
+        let (overrides, tx) = self.prepare(token, amount, sender, data)?;
+        Ok(self.execute(overrides, tx, gas, tip, 32))
+    }
+
+    /// Fills a maker's order from `sender`, lent what it takes as in [`Self::run`].
+    pub fn fill(
+        &self,
+        order: &Order,
+        sender: Address,
+        signed: &Signed,
+    ) -> Result<Result<(u128, u64), String>, SwapError> {
+        let (token, amount) = (order.token_in, order.amount_in);
+        let (overrides, tx) =
+            self.prepare_at(signed.to, token, amount, sender, signed.data.clone())?;
+        // What was paid, what was taken, and which order it was.
+        Ok(self.execute(overrides, tx, GAS, order.tip, 96))
+    }
+
+    /// The first number of an answer that is `size` bytes long, and the gas.
+    fn execute(
+        &self,
+        mut overrides: Overrides,
+        mut tx: GenericTransaction,
+        gas: u64,
+        tip: u64,
+        size: usize,
+    ) -> Result<(u128, u64), String> {
         tx.gas = Some(gas);
         if tip > 0 {
             // Contracts tell the tip from the gas price, which then has to be paid.
             let base = self.next.base_fee_per_gas.unwrap_or_default();
             let price = U256::from(base) + U256::from(tip);
             tx.gas_price = price;
-            let purse = overrides.entry(sender).or_default();
-            purse.balance = Some(value(token, amount) + price * U256::from(gas));
+            let purse = overrides.entry(tx.from).or_default();
+            purse.balance = Some(tx.value + price * U256::from(gas));
         }
         let done =
             self.vm(overrides)
                 .simulate_tx_from_generic(&tx, &self.next, ExecutionGasCap::Lifted);
-        Ok(match done {
+        match done {
             Ok(ExecutionResult::Success {
                 output, gas_used, ..
-            }) if output.len() == 32 => Ok((U256::from_big_endian(&output).low_u128(), gas_used)),
+            }) if output.len() == size => {
+                let first = U256::from_big_endian(&output[..32]);
+                u128::try_from(first)
+                    .map(|out| (out, gas_used))
+                    .map_err(|_| "too much".to_owned())
+            }
             Ok(ExecutionResult::Success { .. }) => Err("no answer".to_owned()),
             Ok(ExecutionResult::Revert { output, .. }) => {
                 Err(format!("reverted with 0x{}", hex::encode(output)))
             }
             Ok(ExecutionResult::Halt { reason, .. }) => Err(reason),
             Err(error) => Err(error.to_string()),
-        })
+        }
     }
 
     /// What a run needs: the router and the sender's tokens in place, and the call.
@@ -630,15 +668,28 @@ impl<'a> Bench<'a> {
         data: Bytes,
     ) -> Result<(Overrides, GenericTransaction), SwapError> {
         let (router, code) = &*ROUTER;
-        let mut overrides = Overrides::new();
+        let (mut overrides, tx) = self.prepare_at(*router, token, amount, sender, data)?;
         overrides.entry(*router).or_default().code = Some(code.clone());
+        Ok((overrides, tx))
+    }
+
+    /// The same for any contract that takes the token from its caller.
+    fn prepare_at(
+        &self,
+        to: Address,
+        token: Address,
+        amount: u128,
+        sender: Address,
+        data: Bytes,
+    ) -> Result<(Overrides, GenericTransaction), SwapError> {
+        let mut overrides = Overrides::new();
         // Gas is free here, so ETH is only needed to be sold.
         overrides.entry(sender).or_default().balance = Some(value(token, amount));
         if !token.is_zero() {
             let mut slots = BTreeMap::new();
             for question in [
                 question("balanceOf(address)", &[sender]),
-                question("allowance(address,address)", &[sender, *router]),
+                question("allowance(address,address)", &[sender, to]),
             ] {
                 slots.insert(self.slot(token, question)?, U256::from(amount));
             }
@@ -646,7 +697,7 @@ impl<'a> Bench<'a> {
         }
         let tx = GenericTransaction {
             from: sender,
-            to: TxKind::Call(*router),
+            to: TxKind::Call(to),
             value: value(token, amount),
             input: data,
             gas: Some(GAS),
@@ -795,8 +846,14 @@ impl<'a> Bench<'a> {
         loans.into_values().flat_map(|(_, legs)| legs).collect()
     }
 
-    /// What `sender` really has.
-    fn lacks(&self, token: Address, amount: u128, sender: Address) -> Result<Lacks, SwapError> {
+    /// What `sender` really has, and has let `spender` take.
+    pub fn lacks(
+        &self,
+        token: Address,
+        amount: u128,
+        sender: Address,
+        spender: Address,
+    ) -> Result<Lacks, SwapError> {
         if token.is_zero() {
             let state = self.state.get_account_state(sender);
             let has = state.ok().flatten().map(|account| account.balance);
@@ -813,7 +870,7 @@ impl<'a> Bench<'a> {
         };
         Ok(Lacks {
             balance: !enough(question("balanceOf(address)", &[sender]))?,
-            approval: !enough(question("allowance(address,address)", &[sender, router()]))?,
+            approval: !enough(question("allowance(address,address)", &[sender, spender]))?,
         })
     }
 

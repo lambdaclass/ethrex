@@ -826,6 +826,17 @@ pub struct Options {
         env = "ETHREX_QUOTE_MAKERS"
     )]
     pub quote_makers: Option<String>,
+    #[cfg(feature = "quote")]
+    #[arg(
+        long = "quote.euclid",
+        value_name = "URL",
+        requires = "quotes",
+        help = "Where to ask the market maker Euclid for signed orders, for swaps that ask for it. Off unless set.",
+        long_help = "Address of Euclid's service, https://rfq.liquideuclid.com/tycho. For `quote_swap` requests with `requests: true` and a sender, the node looks at the prices there. If they beat the best route, it asks for a signed order, which tells Euclid of the trade, the sender and the recipient, and answers with that if it gives more when tried. Off unless set.",
+        help_heading = "RPC options",
+        env = "ETHREX_QUOTE_EUCLID"
+    )]
+    pub quote_euclid: Option<String>,
     #[arg(
         long = "rpc.gascap",
         default_value_t = ethrex_rpc::DEFAULT_RPC_GAS_CAP,
@@ -1159,6 +1170,8 @@ impl Default for Options {
             quote_any: false,
             #[cfg(feature = "quote")]
             quote_makers: None,
+            #[cfg(feature = "quote")]
+            quote_euclid: None,
             rpc_gas_cap: ethrex_rpc::DEFAULT_RPC_GAS_CAP,
             ws_enabled: false,
             ws_addr: Default::default(),

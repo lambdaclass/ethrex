@@ -36,6 +36,8 @@ Tokens, wrappers, pools, WETH and the V4 manager are one hostile contract (`Acto
 
 **Not covered**
 
+- **Legs of kind 12 and 13, Ekubo's pools.** The router got them after these proofs. `check_unknown` expects that all kinds above 11 fail, so it does not hold for this router any more.
+
 - That a route is a good one, or that the router sells as much as planned. Only `minOut` protects the caller.
 - That the node writes the legs the caller meant (`engine/src/swap.rs`).
 - Whole swaps of several legs in one symbolic run. Two V2 legs did not finish in 25 minutes.
