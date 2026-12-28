@@ -291,17 +291,9 @@ impl TypedRpcHandler for GetBlockTransactionCountRequest {
     type Output = Option<String>;
 
     async fn handle_typed(&self, context: &RpcApiContext) -> Result<Option<String>, RpcErr> {
-        debug!(
-            "Requested transaction count for block with number: {}",
-            self.block
-        );
-        let block_number = match self.block.resolve_block_number(&context.storage).await? {
-            Some(block_number) => block_number,
-            _ => return Ok(None),
-        };
-        let block_body = match get_block_body(&context.storage, block_number).await? {
-            Some(block_body) => block_body,
-            _ => return Ok(None),
+        debug!("Requested transaction count for block: {}", self.block);
+        let Some(block_body) = body_of_block(&context.storage, &self.block).await? else {
+            return Ok(None);
         };
         let transaction_count = block_body.transactions.len();
 
@@ -337,13 +329,8 @@ impl TypedRpcHandler for GetUncleCountRequest {
         // rather than hardcoded, so pre-merge history read from a synced archive
         // answers truthfully. An unknown block yields `null`, matching the
         // transaction-count getters and the other clients.
-        let block_number = match self.block.resolve_block_number(&context.storage).await? {
-            Some(block_number) => block_number,
-            _ => return Ok(None),
-        };
-        let block_body = match get_block_body(&context.storage, block_number).await? {
-            Some(block_body) => block_body,
-            _ => return Ok(None),
+        let Some(block_body) = body_of_block(&context.storage, &self.block).await? else {
+            return Ok(None);
         };
         let uncle_count = block_body.ommers.len();
 
@@ -699,6 +686,26 @@ async fn block_hash_of(
             canonical_hash_at(storage, id.resolve_block_number(storage).await?).await
         }
     }
+}
+
+/// The body of the block `block` names (see [`block_hash_of`]), or `None` if the block or its
+/// body is missing. A body missing below the earliest block with history is pruned history.
+async fn body_of_block(
+    storage: &Store,
+    block: &BlockIdentifierOrHash,
+) -> Result<Option<BlockBody>, RpcErr> {
+    let Some(hash) = block_hash_of(storage, block).await? else {
+        return Ok(None);
+    };
+    if let Some(body) = storage.get_block_body_by_hash(hash).await? {
+        return Ok(Some(body));
+    }
+    let Some(number) = storage.get_block_number(hash).await? else {
+        return Ok(None);
+    };
+    ensure_history_retained(storage, number).await?;
+    // As in `get_block_body`.
+    Ok(storage.get_block_body_by_hash(hash).await?)
 }
 
 /// The header and body of block `hash`, or `None` if either is missing. A body missing below

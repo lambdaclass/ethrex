@@ -278,16 +278,6 @@ impl BlockIdentifierOrHash {
         Ok(header.map(Arc::new))
     }
 
-    pub async fn resolve_block_number(
-        &self,
-        storage: &Store,
-    ) -> Result<Option<BlockNumber>, StoreError> {
-        match self {
-            BlockIdentifierOrHash::Identifier(id) => id.resolve_block_number(storage).await,
-            BlockIdentifierOrHash::Hash(block_hash) => storage.get_block_number(*block_hash).await,
-        }
-    }
-
     /// The `-32001` error for a block this node does not know, e.g. one above its
     /// head, or a hash it has not seen.
     pub fn not_found(&self) -> RpcErr {
@@ -351,18 +341,6 @@ impl BlockIdentifierOrHash {
             // Parse as BlockIdentifier
             BlockIdentifier::parse(serde_value, arg_index).map(BlockIdentifierOrHash::Identifier)
         }
-    }
-
-    #[allow(unused)]
-    pub async fn is_latest(&self, storage: &Store) -> Result<bool, StoreError> {
-        if self == &BlockTag::Latest {
-            return Ok(true);
-        }
-
-        let result = self.resolve_block_number(storage).await?;
-        let latest = storage.get_latest_block_number()?;
-
-        Ok(result.is_some_and(|res| res == latest))
     }
 }
 

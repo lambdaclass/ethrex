@@ -8212,6 +8212,78 @@ mod tests {
         }
     }
 
+    /// The transactions and the uncles counted for a block hash SHALL be those of that block, also
+    /// when another block at its height is canonical. They SHALL be reported as pruned history when
+    /// that block's own body is, whatever the canonical block has, and as `null` for a block the
+    /// node does not know. Both ways to dispatch a request answer the same.
+    #[tokio::test]
+    async fn counts_by_block_hash_are_those_of_that_block() {
+        use ethrex_common::types::{Block, BlockBody};
+        use serde_json::json;
+        let storage = crate::test_utils::setup_store().await;
+        crate::test_utils::add_legacy_tx_blocks(&storage, 3, 2).await;
+        let canonical = storage.get_block_header(2).unwrap().unwrap();
+        let body = storage
+            .get_block_body_by_hash(canonical.hash())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((body.transactions.len(), body.ommers.len()), (2, 0));
+        let sibling = |tag: u8| BlockHeader {
+            hash: Default::default(),
+            extra_data: vec![tag].into(),
+            ..canonical.clone()
+        };
+        let orphan = BlockBody {
+            transactions: body.transactions[..1].to_vec(),
+            ommers: vec![sibling(3), sibling(4), sibling(5)],
+            ..body.clone()
+        };
+        let orphan = Block::new(sibling(1), orphan);
+        let without_body = sibling(2);
+        storage.add_block(orphan.clone()).await.unwrap();
+        storage
+            .add_block_headers(vec![without_body.clone()])
+            .await
+            .unwrap();
+        let context = default_context_with_storage(storage.clone()).await;
+
+        let ask = async |method: &str, param: String| {
+            let params = format!(r#"["{param}"]"#);
+            let direct = direct_matching_value(&context, method, &params).await?;
+            Ok::<Value, String>(serde_json::from_slice(&direct).unwrap())
+        };
+        let transactions = "eth_getBlockTransactionCountByHash";
+        let uncles = "eth_getUncleCountByBlockHash";
+        let check = async |block: H256, expected: [Value; 2]| {
+            for (method, expected) in [transactions, uncles].into_iter().zip(expected) {
+                let found = ask(method, format!("{block:#x}")).await.unwrap();
+                assert_eq!(found, expected, "{method} {block:#x}");
+            }
+        };
+        let null = || [Value::Null, Value::Null];
+        let unknown = H256::repeat_byte(0xee);
+        check(canonical.hash(), [json!("0x2"), json!("0x0")]).await;
+        check(orphan.hash(), [json!("0x1"), json!("0x3")]).await;
+        check(without_body.hash(), null()).await;
+        check(unknown, null()).await;
+        for (method, expected) in [
+            ("eth_getBlockTransactionCountByNumber", "0x2"),
+            ("eth_getUncleCountByBlockNumber", "0x0"),
+        ] {
+            assert_eq!(ask(method, "0x2".to_owned()).await.unwrap(), expected);
+        }
+
+        storage.update_earliest_block_number(3).await.unwrap();
+        check(orphan.hash(), [json!("0x1"), json!("0x3")]).await;
+        check(unknown, null()).await;
+        for method in [transactions, uncles] {
+            let block = format!("{:#x}", without_body.hash());
+            let pruned = ask(method, block).await.unwrap_err();
+            assert!(pruned.contains("PrunedHistoryUnavailable"), "{pruned}");
+        }
+    }
+
     fn http_get_ping(addr: SocketAddr, io_timeout: Duration) -> std::io::Result<String> {
         use std::io::{Read, Write};
 
