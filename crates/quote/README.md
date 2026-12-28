@@ -110,7 +110,7 @@ a `quote_swap` with `requests: true` and a `sender` looks at the prices that Euc
 - **Asking tells Euclid of the trade, the sender and the recipient.** So it is off by default, each request has to ask for it, and only trades that its prices would win are told.
 - The node asks for one order at a time and at most five a second. Swaps that come meanwhile get their route.
 - It is for whole swaps between tokens, on the head's state: not with `after`. Routes do not split over it, `quote_route` leaves it out, and ETH has to be wrapped first.
-- On 28 December 2026 it had one pair, WETH and USDC, with 10 dollars to be had one way and 4 the other. The prices were 1.3% apart and did not move for half an hour. So it hardly ever wins now.
+- On 28 December 2026 it had one pair, WETH and USDC, with 10 dollars to be had one way and 4 the other. The prices were 1.3% apart and did not move for an hour. So it hardly ever wins now.
 
 ## The router
 

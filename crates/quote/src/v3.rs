@@ -46,8 +46,9 @@ struct Table {
     ticks: Box<[u32]>,
     /// For [`Ranged::short`]: the largest sum of inputs that can end on this stop or one before.
     reach: Box<[u128]>,
-    /// Whether stops before the first are missing, as amounts there have more than 128 bits.
-    cut: bool,
+    /// The stop before the first, if that and all before it are left out because amounts there have
+    /// more than 128 bits. Prices up to there cannot be placed.
+    start: Option<Root>,
 }
 
 /// One stop of a table being made: what was summed up to there.
@@ -336,7 +337,10 @@ impl<R: Rules> Ranged<R> {
             up = ups.partition_point(|stop| *stop <= at);
         }
         // Before the first stop of a table, stops may be missing.
-        if down == 0 || up == 0 {
+        let known = |t: &Table, index: usize, down: bool| {
+            index > 0 || t.start.is_some() && t.reaches(here, down)
+        };
+        if !known(&self.tables.down, down, true) || !known(&self.tables.up, up, false) {
             return None;
         }
         let pool = Self {
@@ -574,9 +578,8 @@ impl<R: Rules> Ranged<R> {
         } else {
             (self.tables.down.end.partition_point(|p| *p > at), done)
         };
-        // Turning back would start before the first stop that is known.
-        let cut = |t: &Table, index: usize| t.cut && index == 0;
-        if cut(&self.tables.down, down) || cut(&self.tables.up, up) {
+        // Turning back must not start before the first stop that is known.
+        if !self.tables.down.reaches(at, true) || !self.tables.up.reaches(at, false) {
             return None;
         }
         let pool = Self {
@@ -794,7 +797,7 @@ impl Table {
         let mut index = None;
         let mut price = None;
         let mut ticks = 0;
-        let mut cut = false;
+        let mut start = None;
         let last = stops.len().saturating_sub(1);
         for (i, (tick, net)) in stops.into_iter().enumerate() {
             let ahead = if down { tick <= s.tick } else { tick > s.tick };
@@ -816,14 +819,16 @@ impl Table {
                 .and_then(|(c, o)| Some((before.0.checked_add(c)?, before.1.checked_add(o)?)));
             let (cost, out) = match (sums, index) {
                 (Some(sums), _) => sums,
-                // Amounts beyond 128 bits. Behind us: restart the table here. Ahead: end it.
-                (None, None) => {
+                // Amounts beyond 128 bits. Ahead: end the table. Behind us, or on the way we are on:
+                // start it again here. We may be past most of that way, so what is left of it is
+                // worked out from the price.
+                (None, Some(i)) if i < table.len() => break,
+                (None, _) => {
                     table.clear();
-                    cut = true;
+                    index = index.map(|_| 0);
+                    start = price.and_then(Root::new);
                     (0, 0)
                 }
-                (None, Some(i)) if i == table.len() => before,
-                (None, Some(_)) => break,
             };
             let mut reach = 0;
             if R::ROUNDS_BACK {
@@ -857,9 +862,15 @@ impl Table {
                 true => table.iter().map(|stop| stop.reach).collect(),
                 false => Box::default(),
             },
-            cut,
+            start,
         };
         Some((t, index))
+    }
+
+    /// Whether a price is past all that was left out of the table.
+    fn reaches(&self, at: Root, down: bool) -> bool {
+        self.start
+            .is_none_or(|start| if down { at < start } else { at > start })
     }
 
     /// What passing the stops from one up to another costs.
@@ -893,7 +904,7 @@ impl Table {
             out: self.out.clone(),
             ticks: self.ticks.clone(),
             reach: reach.into(),
-            cut: self.cut,
+            start: self.start,
         })
     }
 }
@@ -1087,6 +1098,90 @@ mod tests {
             }
         }
         assert!(compared > 50_000 && empty > 40, "{compared} {empty}");
+    }
+
+    /// Steps of more than 128 bits. The one that the price is in must not count as free once the
+    /// price has left it, as a table that is used again would have it.
+    #[test]
+    fn steps_too_large_to_count_are_never_free() {
+        let mut seed = 5u64;
+        let mut random = move |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let (mut moved, mut turned, mut none, mut compared) = (0, 0, 0, 0);
+        for round in 0..3_000 {
+            let middle = [-600_000, 600_000][round % 2];
+            let spacing = 200;
+            let mut net: std::collections::BTreeMap<i32, i128> = Default::default();
+            for _ in 0..2 + random(4) {
+                let from = middle + (random(300) as i32 - 200) * spacing;
+                let to = from + (1 + random(300) as i32) * spacing;
+                let size = 1i128 << (70 + random(48));
+                *net.entry(from).or_default() += size;
+                *net.entry(to).or_default() -= size;
+            }
+            net.retain(|_, net| *net != 0);
+            let list: Vec<(i32, i128)> = net.into_iter().collect();
+            let ticks = Arc::new(Ticks {
+                spacing,
+                lo: middle - 400 * spacing,
+                hi: middle + 400 * spacing,
+                list,
+            });
+            let state = |tick: i32| {
+                let within = ticks.list.iter().filter(|(at, _)| *at <= tick);
+                V3State {
+                    sqrt_price: sqrt_price_at_tick(tick).unwrap(),
+                    tick,
+                    liquidity: within.map(|(_, net)| net).sum::<i128>() as u128,
+                    fees: [500; 2],
+                    ticks: Arc::clone(&ticks),
+                }
+            };
+            let mut place = || middle + random(300) as i32 * spacing - 30_000 + random(200) as i32;
+            let (from, to) = (state(place()), state(place()));
+            let pool = V3Pool::new(&from).unwrap();
+            let mut others = Vec::new();
+            // A table used again says what a new one does, or nothing.
+            match pool.moved_to(to.sqrt_price, to.tick, to.liquidity) {
+                Some(pool) => {
+                    moved += 1;
+                    others.push(pool);
+                }
+                None => none += 1,
+            }
+            for side in [true, false] {
+                let most = pool.max_in(side);
+                for part in [1, 2, 1_000] {
+                    if let Some((_, after)) = pool.swap((most / part).max(1), side) {
+                        turned += 1;
+                        others.push(after);
+                    }
+                }
+            }
+            for other in others {
+                for side in [true, false] {
+                    for bit in (0..127).step_by(3) {
+                        let amount = 1u128 << bit;
+                        if let Some(out) = other.quote(amount, side) {
+                            assert_eq!(
+                                Some(out),
+                                other.quote_by_walking(amount, side),
+                                "{other:?}"
+                            );
+                            compared += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            moved > 300 && turned > 3_000 && none > 30 && compared > 100_000,
+            "{moved} {turned} {none} {compared}"
+        );
     }
 
     /// Two positions end below the price, so undoing the first tick alone would leave less
