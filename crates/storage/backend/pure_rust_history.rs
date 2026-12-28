@@ -5902,8 +5902,7 @@ fn is_known_pure_rust_history_entry_name(name: &str) -> bool {
     matches!(
         name,
         "manifest.bin.tmp" | "durable.bin.tmp" | TAINT_FILENAME
-    )
-        || is_pure_rust_history_snapshot_file(name)
+    ) || is_pure_rust_history_snapshot_file(name)
 }
 
 /// True only for canonical, persistent file basenames in chain_history.
