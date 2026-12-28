@@ -265,7 +265,11 @@ pub fn swaps(to: &mut impl Write, before: &Snapshot, logs: &[&Log]) -> eyre::Res
         // Balancer's vault names the pool by an id that starts with its address.
         let pool = id.filter(|_| log.address == BALANCER);
         let pool = pool.map(|id| Address::from_slice(&id.0[..20]));
-        for key in [(pool.unwrap_or(log.address), None), (log.address, id)] {
+        let keys = [
+            Some((pool.unwrap_or(log.address), None)),
+            id.map(|id| (log.address, Some(id))),
+        ];
+        for key in keys.into_iter().flatten() {
             let seen = first.entry(key).or_default();
             if seen.len() < 2 {
                 seen.push(log);
