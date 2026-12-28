@@ -136,20 +136,14 @@ fn open(path: &Path) -> Result<Database> {
 
 fn audit(path: &Path) -> Result<Checkpoint> {
     let db = open(path)?;
-    timed("checked state pages", || {
-        db.audit_allocator()?;
-        Ok(db.scrub_all_pages()?)
-    })?;
+    // For format v6, which `open` requires, this includes the allocator audit and recomputes
+    // the state root and every storage root from the accounts and slots on disk.
+    timed("checked state pages and root", || Ok(db.scrub_all_pages()?))?;
     let head = db.durable_head().block;
-    let root = timed(
-        "recomputed state root",
-        || Ok(db.verify_inline_merkle_v2()?),
-    )?;
-    ensure!(root == head.state_root, "durable state root mismatch");
     Ok(Checkpoint {
         block_number: head.number,
         block_hash: format!("0x{}", hex::encode(head.hash.0)),
-        state_root: format!("0x{}", hex::encode(root.0)),
+        state_root: format!("0x{}", hex::encode(head.state_root.0)),
     })
 }
 
