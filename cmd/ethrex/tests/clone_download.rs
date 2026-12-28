@@ -1650,7 +1650,7 @@ async fn signed_files_are_checked_all_the_same() {
             store.shutdown().await.unwrap();
         })
         .await;
-    refused(&server, "header", "canonical");
+    refused(&server, "header", "headers lead from genesis");
 
     let server = chain
         .forge("receipt", async |dir| {
