@@ -39,7 +39,7 @@ use ethrex_common::{
 };
 use ethrex_config::networks::{Network, PublicNetwork};
 use ethrex_crypto::NativeCrypto;
-use ethrex_quote_engine::{BuildingQuotes, CORE, Order, QuoteEngine, Snapshot, WETH};
+use ethrex_quote_engine::{Ahead, BuildingQuotes, CORE, Order, QuoteEngine, Snapshot, WETH};
 use ethrex_storage::Store;
 use eyre::{OptionExt, ensure};
 use std::{
@@ -329,6 +329,14 @@ async fn main() -> eyre::Result<()> {
             let started = Instant::now();
             let ahead = engine.after_block(&built)?;
             print("after_block", started);
+            let started = Instant::now();
+            let all = engine.with_all_pools(&ahead)?;
+            print("with_all_pools", started);
+            if round == 0 {
+                let there = |ahead: &Ahead| ahead.snapshot.pools.len() as f64;
+                let tried = all.map_or(0.0, |all| there(&all) - there(&ahead));
+                println!("COST,{number},0,-,pools tried again,{tried}");
+            }
             let started = Instant::now();
             let tried = engine.swap_after(&order, &ahead);
             print(

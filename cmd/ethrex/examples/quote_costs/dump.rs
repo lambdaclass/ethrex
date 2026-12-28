@@ -9,6 +9,11 @@ use ethrex_quote_engine::{Kind, Pool, Snapshot, State};
 use serde_json::{Value, json};
 use std::{collections::HashMap, io::Write};
 
+const BALANCER: Address = ethrex_common::H160([
+    0xba, 0x12, 0x22, 0x22, 0x22, 0x22, 0x8d, 0x8b, 0xa4, 0x45, 0x95, 0x8a, 0x75, 0xa0, 0x70, 0x4d,
+    0x56, 0x6b, 0xf2, 0xc8,
+]);
+
 /// Inputs to quote, as parts of about what a pool can take.
 const PARTS: [u128; 3] = [100_000, 1_000, 20];
 
@@ -52,6 +57,7 @@ fn state(pool: &Pool) -> Option<Value> {
             json!({ "tokens": tokens, "stable": stable.state() })
         }
         (State::Fluid(fluid), _) => json!({ "fluid": fluid.state() }),
+        (State::Sampled(sampled), _) => json!({ "sampled": sampled.samples() }),
         _ => return None,
     })
 }
@@ -63,6 +69,7 @@ fn size(pool: &Pool, zero_for_one: bool) -> u128 {
         (State::V2(v2), _) => [v2.reserve0, v2.reserve1][side],
         (State::V3(v3), _) => v3.max_in(zero_for_one),
         (State::Fluid(fluid), _) => fluid.max_in(zero_for_one),
+        (State::Sampled(sampled), _) => sampled.max_in(zero_for_one),
         // Pools over all prices have no end that means anything.
         (State::Ekubo(ekubo), _) => ekubo.max_in(zero_for_one).min(10u128.pow(24)),
         (State::Stable(stable), Kind::Curve { tokens }) => {
@@ -122,6 +129,8 @@ struct Topics {
     pancake: H256,
     v4: H256,
     curve: H256,
+    unequal: [H256; 2],
+    balancer: H256,
     fluid: H256,
 }
 
@@ -144,6 +153,11 @@ impl Topics {
             ),
             v4: topic("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)"),
             curve: topic("TokenExchange(address,int128,uint256,int128,uint256)"),
+            unequal: [
+                topic("TokenExchange(address,uint256,uint256,uint256,uint256)"),
+                topic("TokenExchange(address,uint256,uint256,uint256,uint256,uint256,uint256)"),
+            ],
+            balancer: topic("Swap(bytes32,address,address,uint256,uint256)"),
             fluid: topic("Swap(bool,uint256,uint256,address)"),
         }
     }
@@ -197,8 +211,21 @@ impl Topics {
                 amount_out,
             });
         }
-        if topic == self.curve {
-            let Kind::Curve { tokens } = pool.kind else {
+        if topic == self.balancer && pool.kind == Kind::Balancer {
+            let [sold, bought] = [2, 3].map(|i| log.topics.get(i).map(|t| Address::from(*t)));
+            let zero_for_one = match (sold?, bought?) {
+                pair if pair == (pool.token0, pool.token1) => true,
+                pair if pair == (pool.token1, pool.token0) => false,
+                _ => return None,
+            };
+            return Some(Swapped {
+                zero_for_one,
+                amount_in: word(0)?,
+                amount_out: word(1)?,
+            });
+        }
+        if topic == self.curve || self.unequal.contains(&topic) {
+            let (Kind::Curve { tokens } | Kind::CurveTried { tokens, .. }) = pool.kind else {
                 return None;
             };
             let [sold, bought] = [word(0)?, word(2)?].map(|i| usize::try_from(i).ok());
@@ -235,7 +262,10 @@ pub fn swaps(to: &mut impl Write, before: &Snapshot, logs: &[&Log]) -> eyre::Res
             None if log.data.len() == 116 => log.data.get(20..52).map(H256::from_slice),
             id => id.copied(),
         };
-        for key in [(log.address, None), (log.address, id)] {
+        // Balancer's vault names the pool by an id that starts with its address.
+        let pool = id.filter(|_| log.address == BALANCER);
+        let pool = pool.map(|id| Address::from_slice(&id.0[..20]));
+        for key in [(pool.unwrap_or(log.address), None), (log.address, id)] {
             let seen = first.entry(key).or_default();
             if seen.len() < 2 {
                 seen.push(log);

@@ -3974,7 +3974,12 @@ fn no_server_uses_the_block_being_built() {
     let mut uses = Vec::new();
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
-        for name in ["BuildingQuotes", "follow_built_blocks", ".after_block("] {
+        for name in [
+            "BuildingQuotes",
+            "follow_built_blocks",
+            ".after_block(",
+            ".with_all_pools(",
+        ] {
             if text.contains(name) {
                 uses.push((file.strip_prefix(&root).unwrap().to_owned(), name));
             }
@@ -3986,6 +3991,7 @@ fn no_server_uses_the_block_being_built() {
     let node = Path::new("cmd/ethrex/initializers.rs");
     let expected = [
         (bench, ".after_block("),
+        (bench, ".with_all_pools("),
         (bench, "BuildingQuotes"),
         (bench, "follow_built_blocks"),
         (node, "BuildingQuotes"),
