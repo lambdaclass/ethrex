@@ -555,3 +555,95 @@ async fn a_failed_body_fetch_never_starts_a_sync_and_the_next_update_fetches_aga
         assert_eq!(sync_target(&context), H256::zero(), "still no sync");
     }
 }
+
+/// Chain A canonical on `store`, and a branch off block 1 whose third block claims a wrong state
+/// root. `stashed` says whether its blocks came as payloads that were accepted without being
+/// executed. Returns the branch's blocks.
+async fn bad_branch_on_a_store_with_chain_a(
+    store: &Store,
+    stashed: bool,
+) -> Vec<ethrex_common::types::Block> {
+    let builder = setup_store().await;
+    let builder_chain = Blockchain::default_with_store(builder.clone());
+    let genesis_header = builder.get_block_header(0).unwrap().unwrap();
+    let block1 = extend_fork(&builder, &builder_chain, &genesis_header, PIVOT, 12).await;
+    let good = extend_fork(&builder, &builder_chain, &block1[0], PIVOT + 5, 13).await;
+    let blockchain = Blockchain::default_with_store(store.clone());
+    chain_a_with_evicted_pivot(store, &blockchain).await;
+
+    let mut branch: Vec<ethrex_common::types::Block> = Vec::new();
+    for (index, header) in good.iter().enumerate() {
+        let block = builder.get_block_by_hash(header.hash()).await.unwrap();
+        let mut block = block.expect("builder holds the block");
+        // A new header, as this one remembers its hash.
+        let mut fields = BlockHeader {
+            hash: Default::default(),
+            ..block.header.clone()
+        };
+        if index == 2 {
+            fields.state_root = H256::repeat_byte(0xba);
+        }
+        if let Some(parent) = branch.last() {
+            fields.parent_hash = parent.hash();
+        }
+        block.header = fields;
+        branch.push(block);
+    }
+    for block in &branch {
+        if stashed {
+            store.stash_accepted_block(block.clone()).await.unwrap();
+        } else {
+            store.add_block(block.clone()).await.unwrap();
+        }
+    }
+    branch
+}
+
+/// A branch whose replay proves one of its blocks invalid is recorded as `engine_newPayload`
+/// would have: that block and all after it, with the last valid one. The next update to it is
+/// answered from the record, without another reorg.
+#[tokio::test]
+async fn an_invalid_block_found_by_a_deep_reorg_is_recorded_with_its_descendants() {
+    let store = setup_store().await;
+    let branch = bad_branch_on_a_store_with_chain_a(&store, true).await;
+    let head_a = store.get_latest_block_header().hash();
+    let context = ethrex_rpc::test_utils::default_context_with_storage(store.clone()).await;
+    let latest_valid = branch[1].hash();
+    let head = branch.last().unwrap().hash();
+
+    let status = forkchoice_updated(&context, head).await;
+    assert_eq!(status["status"], "INVALID", "{status}");
+    assert_eq!(status["latestValidHash"], format!("{latest_valid:#x}"));
+    for (index, block) in branch.iter().enumerate() {
+        let expected = (index >= 2).then_some(latest_valid);
+        let recorded = store.get_latest_valid_ancestor(block.hash()).await.unwrap();
+        assert_eq!(recorded, expected, "block {index} of the branch");
+    }
+    let bad: Vec<_> = store.get_bad_blocks().await.unwrap();
+    assert_eq!(bad.len(), 1);
+    assert_eq!(bad[0].hash(), branch[2].hash());
+
+    // Known without the bodies, so not from another replay.
+    let _reorg = context.blockchain.enter_reorg().expect("no reorg runs");
+    let status = forkchoice_updated(&context, head).await;
+    assert_eq!(status["status"], "INVALID", "{status}");
+    assert_eq!(status["latestValidHash"], format!("{latest_valid:#x}"));
+    assert_eq!(store.get_latest_block_header().hash(), head_a);
+}
+
+/// The record rejects a branch for good, so it is only made for blocks that this node never
+/// executed. If one that it holds as executed fails, the fault can be its own.
+#[tokio::test]
+async fn a_block_held_as_executed_is_not_recorded_as_invalid_by_a_reorg() {
+    let store = setup_store().await;
+    let branch = bad_branch_on_a_store_with_chain_a(&store, false).await;
+    let context = ethrex_rpc::test_utils::default_context_with_storage(store.clone()).await;
+
+    let status = forkchoice_updated(&context, branch.last().unwrap().hash()).await;
+    assert_eq!(status["status"], "INVALID", "{status}");
+    for block in &branch {
+        let recorded = store.get_latest_valid_ancestor(block.hash()).await.unwrap();
+        assert_eq!(recorded, None);
+    }
+    assert!(store.get_bad_blocks().await.unwrap().is_empty());
+}
