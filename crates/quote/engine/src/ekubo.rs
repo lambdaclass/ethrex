@@ -142,14 +142,19 @@ impl Told {
         tokens.sort_unstable();
         tokens.dedup();
         let mut told = HashMap::new();
-        if tokens.len() > MOST_TOKENS {
+        if tokens.len() < 2 || tokens.len() > MOST_TOKENS || *hashes == 0 {
             return Self(told);
         }
         let data = data.get(..MOST_CALLDATA).unwrap_or(data);
         // In most places there is something else, that no pool can have. Those without an extension
         // come first.
-        let configs: BTreeSet<_> = data.windows(32).map(H256::from_slice).collect();
-        for config in configs {
+        let configs = data.windows(32).map(H256::from_slice);
+        let sane = |config: &H256| {
+            [CORE, CORE_V2]
+                .iter()
+                .any(|core| kind(*core, *config).is_some())
+        };
+        for config in configs.filter(sane).collect::<BTreeSet<_>>() {
             for core in [CORE, CORE_V2] {
                 if kind(core, config).is_none() {
                     continue;
@@ -288,15 +293,33 @@ impl Key {
         })
     }
 
+    /// Whether its settings are among those that are always looked for.
+    pub fn is_usual(&self) -> bool {
+        let settings = &self.config.0[20..];
+        let has = |usual: &[[u8; 12]]| usual.iter().any(|usual| usual == settings);
+        let extension = Address::from_slice(&self.config.0[..20]);
+        if extension == ORACLE {
+            return self.core == CORE && settings.iter().all(|byte| *byte == 0);
+        }
+        let usual: &[_] = if self.core == CORE { &USUAL } else { &USUAL_V2 };
+        extension.is_zero() && has(usual)
+    }
+
     pub fn id(&self) -> H256 {
         let words = [self.token0.into(), self.token1.into(), self.config];
         keccak(words.map(|word: H256| word.0).concat())
     }
 
-    /// Whether another pool is one of Ekubo's for the same tokens.
-    pub fn trades(&self, pool: &Pool) -> bool {
-        matches!(pool.kind, Kind::Ekubo { .. })
-            && (pool.token0, pool.token1) == (self.token0, self.token1)
+    /// Which pools to rather follow where there are too many: those with usual settings, and then
+    /// those with the most liquidity.
+    pub fn rank(&self, view: &View) -> Result<(bool, u128), QuoteError> {
+        let (price, _, liquidity) = price(view, self.core, self.id())?;
+        let there = !price.is_zero();
+        Ok((there && self.is_usual(), if there { liquidity } else { 0 }))
+    }
+
+    pub fn tokens(&self) -> (Address, Address) {
+        (self.token0, self.token1)
     }
 
     /// Whether the pool trades one of our pairs.

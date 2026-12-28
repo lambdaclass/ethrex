@@ -39,8 +39,10 @@ pub(crate) fn each<T: Send, W, R: Send>(
     let mut done = Vec::with_capacity(count);
     std::thread::scope(|scope| {
         let threads: Vec<_> = (0..threads).map(|_| scope.spawn(thread)).collect();
-        for thread in threads {
-            done.extend(thread.join().map_err(|_| QuoteError::Panicked)??);
+        // All of them, or the scope panics in turn for those that did.
+        let ended: Vec<_> = threads.into_iter().map(|thread| thread.join()).collect();
+        for thread in ended {
+            done.extend(thread.map_err(|_| QuoteError::Panicked)??);
         }
         Ok::<_, QuoteError>(())
     })?;
@@ -66,5 +68,8 @@ mod tests {
             _ => Ok(n),
         };
         assert!(each((0..100).collect(), none, odd).is_err());
+        let panics = |_: &mut (), _: u64| -> Result<(), _> { panic!("as it should") };
+        let ended = each((0..100).collect(), none, panics);
+        assert!(matches!(ended, Err(QuoteError::Panicked)));
     }
 }

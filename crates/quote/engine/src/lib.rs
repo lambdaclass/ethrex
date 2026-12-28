@@ -1149,7 +1149,8 @@ impl QuoteEngine {
         blocks: &[Block],
         known: &mut Known,
     ) -> Result<(usize, usize), QuoteError> {
-        let mut found = Vec::new();
+        let mut found: Vec<Pool> = Vec::new();
+        let mut dropped = HashSet::new();
         let mut view = None;
         let since = |searched: u64| snapshot.number.abs_diff(searched);
         if known.searched.is_none_or(|n| since(n) >= NEXT_SEARCH) {
@@ -1172,7 +1173,7 @@ impl QuoteEngine {
             let receipts = self.store.get_receipts_for_block_sync(&block.hash)?;
             for (id, key) in self.new_ekubo(block, &receipts, &mut known.ekubo)? {
                 let wanted = key.wanted(&known.pairs);
-                if wanted || self.any && known.ekubo.keys.len() < MAX_KEYS {
+                if (wanted || self.any) && known.ekubo.keys.len() < MAX_KEYS {
                     known.ekubo.keys.insert(id, key);
                 }
                 if !wanted {
@@ -1185,10 +1186,27 @@ impl QuoteEngine {
                         view.insert(view_at(&self.store, &header)?)
                     }
                 };
-                let pool = usable(key.load(view))?.flatten();
-                let same = |pool: &&Pool| key.trades(pool);
-                let there = snapshot.pools.iter().chain(&found).filter(same).count();
-                found.extend(pool.filter(|_| there < ekubo::MOST_OF_A_PAIR));
+                // With too many of a pair, it takes the place of a lesser one or none.
+                let rank = key.rank(view)?;
+                let same = |pool: &&Pool| {
+                    let gone = matches!(pool.kind, Kind::Ekubo { id, .. } if dropped.contains(&id));
+                    !gone && (pool.token0, pool.token1) == key.tokens()
+                };
+                let mut there = Vec::new();
+                for pool in snapshot.pools.iter().chain(&found).filter(same) {
+                    if let Kind::Ekubo { id, .. } = pool.kind
+                        && let Some(key) = known.ekubo.keys.get(&id)
+                    {
+                        there.push((key.rank(view)?, id));
+                    }
+                }
+                if there.len() >= ekubo::MOST_OF_A_PAIR {
+                    match there.into_iter().min() {
+                        Some((least, id)) if least < rank => dropped.insert(id),
+                        _ => continue,
+                    };
+                }
+                found.extend(usable(key.load(view))?.flatten());
             }
             for log in receipts.iter().flat_map(|receipt| &receipt.logs) {
                 if let Some((pool, tokens, kind)) = known.traded.note(log)
@@ -1250,6 +1268,10 @@ impl QuoteEngine {
         } else {
             let mut pools = snapshot.pools.clone();
             pools.extend(found);
+            // Pools that made room.
+            pools.retain(
+                |pool| !matches!(pool.kind, Kind::Ekubo { id, .. } if dropped.contains(&id)),
+            );
             let snapshot = Snapshot::new(snapshot.number, snapshot.hash, pools, &self.core);
             snapshot.complete.store(true, Ordering::Release);
             self.publish(&Arc::new(snapshot));
@@ -1580,14 +1602,20 @@ fn uniswap(
     let seen = known.ekubo.keys.iter();
     let seen = seen.filter(|(_, key)| key.wanted(&wanted));
     keys.extend(seen.map(|(id, key)| (*id, *key)));
-    let mut there: HashMap<(Address, Address), usize> = HashMap::new();
+    // Anybody can make pools, so the best of each pair come first.
+    let mut ranked = Vec::with_capacity(keys.len());
     for (id, key) in keys {
-        if let Some(pool) = usable(key.load(view))?.flatten() {
-            let there = there.entry((pool.token0, pool.token1)).or_default();
+        ranked.push((key.rank(view)?, id, key));
+    }
+    ranked.sort_unstable_by_key(|(rank, id, _)| std::cmp::Reverse((*rank, *id)));
+    let mut there: HashMap<(Address, Address), usize> = HashMap::new();
+    for (_, id, key) in ranked {
+        let there = there.entry(key.tokens()).or_default();
+        if *there < ekubo::MOST_OF_A_PAIR
+            && let Some(pool) = usable(key.load(view))?.flatten()
+        {
             *there += 1;
-            if *there <= ekubo::MOST_OF_A_PAIR {
-                pools.push(pool);
-            }
+            pools.push(pool);
             known.ekubo.keys.insert(id, key);
         }
     }

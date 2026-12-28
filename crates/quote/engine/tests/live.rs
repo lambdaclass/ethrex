@@ -4376,3 +4376,42 @@ async fn ekubo_quotes_follow_the_chain() {
         assert!(swaps > 400, "{swaps}");
     }
 }
+
+/// Anybody can make pools of any two tokens. However many there are, the real ones stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_pools_do_not_push_out_real_ones() {
+    let all = [(i32::MIN, i32::MAX, 2 * E18)];
+    let genesis = ekubo_genesis(EKUBO, "00c49ba5e353f7ce00000000", -20_256_288, &all);
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis).await;
+    let mut head = chain.store.get_block_header(0).unwrap().unwrap();
+    let pairs = [(address(USDC), address(WETH))];
+    let engine = QuoteEngine::new(chain.store.clone(), &pairs);
+    engine.update().unwrap();
+    let real = |engine: &QuoteEngine| {
+        let snapshot = engine.snapshot().unwrap();
+        let deep = snapshot.pools.iter().filter(|pool| match &pool.state {
+            State::Ekubo(pool) => pool.liquidity() == Some(2 * E18),
+            _ => false,
+        });
+        (snapshot.pools.len(), deep.count())
+    };
+    assert_eq!(real(&engine), (1, 1));
+    // `initializePool`, with fees that nobody uses.
+    for block in 0..5 {
+        let make = |i: u64| {
+            let fee = 1_000_000 + 40 * block + i;
+            let key = format!("{ETH:0>64}{USDC:0>64}{:040}{fee:016x}{:08x}", 0, 0);
+            (EKUBO, format!("c0530244{key}{:0>64x}", 7))
+        };
+        let calls: Vec<_> = (0..40).map(make).collect();
+        head = chain.block(&head, &calls).await;
+        chain.commit(&head).await;
+        engine.update().unwrap();
+    }
+    assert_eq!(real(&engine), (100, 1));
+    // One that starts now, and finds them all at once.
+    let engine = QuoteEngine::new(chain.store.clone(), &pairs);
+    engine.update().unwrap();
+    assert_eq!(real(&engine), (100, 1));
+}

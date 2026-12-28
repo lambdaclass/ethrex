@@ -43,6 +43,8 @@ const STRAIGHT: f64 = 1e-7;
 const SMOOTH: f64 = 2e-6;
 /// Points worked out are put this much under the curve, so that they do not promise too much.
 const UNDER: f64 = 3e-7;
+/// Outputs below this are only ever tried.
+const LARGE: u128 = 1_000_000;
 /// Contracts round, so amounts can be this much off, in the smallest units.
 const UNITS: f64 = 1.5;
 /// Points worked out between two samples at most.
@@ -566,7 +568,8 @@ impl Smooth {
         let rising = points
             .windows(2)
             .all(|p| p[0].0 < p[1].0 && p[0].1 < p[1].1);
-        if !rising || points[0].1 == 0 {
+        // Where a unit counts for much, any curve would do.
+        if !rising || points[0].1 < LARGE {
             return None;
         }
         // The middle one last, so that the others stand without it.
@@ -586,14 +589,41 @@ impl Smooth {
         (pull.abs() / price <= SMOOTH + UNITS / points[4].1 as f64).then_some(smooth)
     }
 
+    /// Whether a point lies on it.
+    fn has(&self, (amount, out): (u128, u128)) -> bool {
+        let out = out as f64;
+        (self.at(amount) - out).abs() <= out * SMOOTH + UNITS
+    }
+
     fn at(&self, amount: u128) -> f64 {
         let x = amount as f64 / self.unit;
         let terms = self.parts.iter().zip(&self.at).rev();
         amount as f64 / terms.fold(0.0, |sum, (part, at)| sum * (x - at) + part)
     }
 
-    /// Points between two of its points, until lines will do. A little under it.
-    fn fill(&self, from: (u128, u128), to: (u128, u128), points: &mut Samples) {
+    /// Points between two that were tried, until lines will do. A little under it, and never above
+    /// what the tries around them allow: each further unit of input gives less than the one before.
+    fn fill(&self, tried: &[(u128, u128)], i: usize, points: &mut Samples) {
+        let Some([from, to]) = tried.get(i..i + 2) else {
+            return;
+        };
+        let (from, to) = (*from, *to);
+        let beyond = |a: Option<&(u128, u128)>, b: Option<&(u128, u128)>| {
+            let ((x0, y0), (x1, y1)) = (*a?, *b?);
+            let rate = y1.saturating_sub(y0) as f64 / x1.saturating_sub(x0).max(1) as f64;
+            Some(move |x: u128| y1 as f64 + rate * (x as f64 - x1 as f64))
+        };
+        let before = i
+            .checked_sub(1)
+            .and_then(|before| beyond(tried.get(before), tried.get(i)));
+        let after = beyond(tried.get(i + 1), tried.get(i + 2));
+        let most_at = |x: u128| {
+            let lines = [
+                before.as_ref().map(|line| line(x)),
+                after.as_ref().map(|line| line(x)),
+            ];
+            lines.into_iter().flatten().fold(to.1 as f64, f64::min)
+        };
         let mut stretches = vec![(from, to)];
         let most = points.len() + MAX_FILLED;
         while points.len() < most
@@ -602,7 +632,7 @@ impl Smooth {
             let Some(middle) = halfway(from, to) else {
                 continue;
             };
-            let out = self.at(middle);
+            let out = self.at(middle).min(most_at(middle)).max(from.1 as f64);
             if bends(from, (middle, out), to) {
                 let point = (middle, (out * (1.0 - UNDER) - UNITS) as u128);
                 points.push(point);
@@ -710,10 +740,31 @@ fn explore(mut give: impl FnMut(u128) -> Option<u128>, decimals: u32) -> (Sample
             }
             points.push(to);
         }
-        let curve = points[..].try_into().ok().and_then(Smooth::through);
-        for ends in points.windows(2) {
+        let mut curve = points[..].try_into().ok().and_then(Smooth::through);
+        // What changes in there can cancel out in the middle. So try once more at both ends.
+        if let (Some(smooth), &[a, b, c, d, e]) = (&curve, &points[..]) {
+            let ends = [(a, b), (d, e)].map(|(a, b)| halfway(a, b).and_then(&mut give));
+            samples.extend(ends.into_iter().flatten());
+            let on = |point: &Option<(u128, u128)>| point.is_none_or(|point| smooth.has(point));
+            if !ends.iter().all(on) {
+                curve = None;
+            }
+            points = [
+                Some(a),
+                ends[0],
+                Some(b),
+                Some(c),
+                Some(d),
+                ends[1],
+                Some(e),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+        }
+        for (i, ends) in points.windows(2).enumerate() {
             if let Some(curve) = &curve {
-                curve.fill(ends[0], ends[1], &mut filled);
+                curve.fill(&points, i, &mut filled);
             } else {
                 stretches.push_back((ends[0], ends[1]));
             }
@@ -784,6 +835,105 @@ mod tests {
         assert!(!any(token(11), H256::zero()));
     }
 
+    /// Pools with liquidity in several ranges, some of them narrow, where worked out points could
+    /// promise too much.
+    #[test]
+    fn does_not_promise_what_no_try_showed() {
+        use ethrex_quote::{
+            V3Pool,
+            math::sqrt_price_at_tick,
+            v3::{Ticks, V3State},
+        };
+        let mut seed = 3u64;
+        let mut random = move |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let (mut over, mut under, mut tries, mut sides) = (Vec::new(), 0.0f64, 0, 0);
+        for round in 0..1_500 {
+            let mut net: BTreeMap<i32, i128> = BTreeMap::new();
+            let mut liquidity = 0;
+            for i in 0..1 + random(8) {
+                let size = 10i128.pow(19 + random(5) as u32) * (1 + random(9) as i128);
+                let (from, to) = if i == 0 {
+                    (-20_000, 20_000)
+                } else {
+                    let from = random(8_000) as i32 / 10 * 10 - 4_000;
+                    let wide = [50, 5_000][random(2) as usize];
+                    (from, from + 10 + random(wide) as i32 / 10 * 10)
+                };
+                *net.entry(from).or_default() += size;
+                *net.entry(to).or_default() -= size;
+                if (from..to).contains(&0) {
+                    liquidity += size as u128;
+                }
+            }
+            net.retain(|_, net| *net != 0);
+            let ticks = Ticks {
+                spacing: 10,
+                lo: -20_480,
+                hi: 20_470,
+                list: net.into_iter().collect(),
+            };
+            let state = V3State {
+                sqrt_price: sqrt_price_at_tick(0).unwrap(),
+                tick: 0,
+                liquidity,
+                fees: [500; 2],
+                ticks: Arc::new(ticks),
+            };
+            let pool = V3Pool::new(&state).unwrap();
+            for side in [true, false] {
+                let give = |amount| {
+                    tries += 1;
+                    pool.quote(amount, side)
+                };
+                let (curve, _) = explore(give, 18);
+                sides += 1;
+                let sampled = SampledPool::new([curve, vec![]]).unwrap();
+                let most = sampled.max_in(true) as f64;
+                for i in 1..400 {
+                    let amount = (1e15f64.ln() + (most / 1e15).ln() * f64::from(i) / 400.0).exp();
+                    let (Some(real), Some(ours)) = (
+                        pool.quote(amount as u128, side),
+                        sampled.quote(amount as u128, true),
+                    ) else {
+                        continue;
+                    };
+                    let off = ours as f64 / real as f64 - 1.0;
+                    if off > 1e-6 {
+                        over.push((off, round, side, amount));
+                    }
+                    under = under.max(-off);
+                }
+            }
+        }
+        over.sort_by(|a, b| b.0.total_cmp(&a.0));
+        println!(
+            "{} tries a side, {} quotes over, {:?}, under {under:.1e}",
+            tries / sides,
+            over.len(),
+            over.first()
+        );
+        assert!(
+            over.first().is_none_or(|(off, ..)| *off < 1e-5),
+            "{:?}",
+            over.first()
+        );
+
+        // A few units of output, and then no more.
+        let steps = [(1_000, 4), (1_414, 6), (2_000, 9), (2_828, 29), (4_000, 62)];
+        let e12 = 1_000_000_000_000;
+        let give = |amount| {
+            let step = steps.iter().rfind(|(least, _)| amount >= least * e12);
+            step.filter(|_| amount <= 4_000 * e12).map(|(_, out)| *out)
+        };
+        let (curve, _) = explore(give, 18);
+        assert!(curve.iter().all(|(_, out)| *out <= 62), "{curve:?}");
+    }
+
     #[test]
     fn explores_up_to_what_fits() {
         // A pool of a million tokens a side that takes at most 200,000.
@@ -804,7 +954,7 @@ mod tests {
             samples.len(),
             tried.len()
         );
-        assert!(tries < 60, "{tries}");
+        assert!(tries < 80, "{tries}");
         assert!(samples[0].0 < 20_000 && samples.last().unwrap().0 > 180_000 * e6);
         let pool = SampledPool::new([samples, vec![]]).unwrap();
         for amount in [e6, 300 * e6, 20_000 * e6, 150_000 * e6] {
