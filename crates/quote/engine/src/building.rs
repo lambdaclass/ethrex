@@ -9,7 +9,7 @@ use crate::{Ahead, AheadError, QuoteEngine, Snapshot};
 use arc_swap::ArcSwapOption;
 use ethrex_blockchain::built_blocks::{BuiltBlock, BuiltBlockFeed};
 use ethrex_common::H256;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 use tokio_util::sync::CancellationToken;
 use tracing::{Dispatch, dispatcher, warn};
 
@@ -44,6 +44,7 @@ impl Drop for Forget<'_> {
 
 impl BuildingQuotes {
     pub fn new(engine: Arc<QuoteEngine>) -> Self {
+        engine.followed.store(true, Ordering::Relaxed);
         Self {
             engine,
             latest: ArcSwapOption::empty(),

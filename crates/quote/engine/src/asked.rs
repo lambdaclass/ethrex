@@ -91,8 +91,10 @@ struct Times {
 #[derive(Default)]
 pub(crate) struct Asked(HashMap<Entry, Times>);
 
+pub(crate) type Identity = (Address, H256, Address, Address);
+
 /// What makes two pools the same, whatever their state.
-pub(crate) fn identity(pool: &Pool) -> (Address, H256, Address, Address) {
+pub(crate) fn identity(pool: &Pool) -> Identity {
     let id = match pool.kind {
         Kind::V4 { id, .. } => id,
         _ => H256::zero(),

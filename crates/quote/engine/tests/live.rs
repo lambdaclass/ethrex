@@ -3888,7 +3888,7 @@ fn no_server_uses_the_block_being_built() {
     }
     uses.sort_unstable();
     // The node itself, which starts them, and a benchmark, which serves nobody.
-    let bench = Path::new("cmd/ethrex/examples/quote_costs.rs");
+    let bench = Path::new("cmd/ethrex/examples/quote_costs/main.rs");
     let node = Path::new("cmd/ethrex/initializers.rs");
     let expected = [
         (bench, ".after_block("),

@@ -30,6 +30,7 @@ mod load;
 mod makers;
 mod pending;
 mod probe;
+mod still;
 mod swap;
 mod v4;
 
@@ -708,6 +709,8 @@ pub struct QuoteEngine {
     makers: ArcSwapOption<Ahead>,
     /// The last look at the mempool.
     ahead: Mutex<Option<Look>>,
+    /// Whether blocks that the node builds are followed.
+    followed: AtomicBool,
 }
 
 /// The mempool as of a moment, on top of a snapshot.
@@ -727,6 +730,7 @@ struct Known {
     probed: probe::Known,
     /// Block of the last look at the factories of Curve and Fluid.
     searched: Option<u64>,
+    learned: still::Learned,
 }
 
 impl Known {
@@ -740,6 +744,7 @@ impl Known {
             fluid: self.fluid.clone(),
             probed: self.probed.clone(),
             searched: self.searched,
+            learned: self.learned.clone(),
         }
     }
 
@@ -807,6 +812,7 @@ impl QuoteEngine {
             known: Mutex::new(known),
             slots: Mutex::default(),
             ahead: Mutex::default(),
+            followed: AtomicBool::new(false),
         }
     }
 
@@ -838,6 +844,18 @@ impl QuoteEngine {
     /// names the block it belongs to.
     pub fn update(&self) -> Result<Update, QuoteError> {
         let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        let done = self.bring_up(&mut known)?;
+        // Now, and not when the first block is built.
+        if self.followed.load(Ordering::Relaxed)
+            && let Some(snapshot) = self.snapshot()
+        {
+            let header = self.header(&snapshot)?;
+            self.learn(&header, &snapshot, &mut known)?;
+        }
+        Ok(done)
+    }
+
+    fn bring_up(&self, known: &mut Known) -> Result<Update, QuoteError> {
         let old = self.current.load_full();
         let (_, head) = self.store.canonical_head_snapshot();
         let hash = head.hash();
@@ -849,7 +867,7 @@ impl QuoteEngine {
             None => None,
         };
         let Some((old, blocks)) = recent else {
-            let snapshot = load_all(&self.store, &self.core, &head, &mut known)?;
+            let snapshot = load_all(&self.store, &self.core, &head, known)?;
             let loaded = snapshot.pools.len();
             let snapshot = Arc::new(snapshot);
             self.publish(&snapshot);
@@ -859,7 +877,7 @@ impl QuoteEngine {
                 MAX_CATCH_UP
             };
             let (found, sampled) =
-                self.discover(&snapshot, &self.last_blocks(&head, depth)?, &mut known)?;
+                self.discover(&snapshot, &self.last_blocks(&head, depth)?, known)?;
             return Ok(Update {
                 loaded,
                 found,
@@ -869,11 +887,11 @@ impl QuoteEngine {
         };
         let view = view_at(&self.store, &head)?;
         let mut next = NextBlock::after(&self.store, &head)?;
-        let (pools, mut done) = self.follow(&old.pools, &blocks, &view, &mut next, &mut known)?;
+        let (pools, mut done) = self.follow(&old.pools, &blocks, &view, &mut next, known)?;
         let snapshot = Arc::new(Snapshot::new(head.number, hash, pools, &self.core));
         self.publish(&snapshot);
         // Only now, so that looking for new pools never holds back the known ones.
-        (done.found, done.sampled) = self.discover(&snapshot, &blocks, &mut known)?;
+        (done.found, done.sampled) = self.discover(&snapshot, &blocks, known)?;
         Ok(done)
     }
 
@@ -1268,22 +1286,29 @@ fn wrapper(view: &View, token: Address) -> Result<Address, QuoteError> {
 /// share a wrapper: a route through both can ask for more than there is, and fails its test run.
 fn set_limits(next: &mut NextBlock, view: &View, pools: &mut [Pool]) -> Result<(), QuoteError> {
     for pool in pools {
-        let (
-            Kind::V2 {
-                exchange: Exchange::Ring,
-            },
-            State::V2(v2),
-        ) = (pool.kind, &mut pool.state)
-        else {
+        let Some(most) = limits(next, view, pool)? else {
             continue;
         };
-        for (i, token) in [pool.token0, pool.token1].into_iter().enumerate() {
-            let slot = load::index(PAIR_TOKENS + i as u64);
-            let holder = Address::from(H256(load::read(view, pool.address, slot)?.to_big_endian()));
-            v2.most[i] = next.balance(token, holder).unwrap_or(0);
+        if let State::V2(v2) = &mut pool.state {
+            v2.most = most;
         }
     }
     Ok(())
+}
+
+/// What the wrappers of a pool of Ring's have of each token. `None` for other pools.
+fn limits(next: &mut NextBlock, view: &View, pool: &Pool) -> Result<Option<[u128; 2]>, QuoteError> {
+    let ring = Exchange::Ring;
+    if !matches!(pool.kind, Kind::V2 { exchange } if exchange == ring) {
+        return Ok(None);
+    }
+    let mut most = [0; 2];
+    for (i, token) in [pool.token0, pool.token1].into_iter().enumerate() {
+        let slot = load::index(PAIR_TOKENS + i as u64);
+        let holder = Address::from(H256(load::read(view, pool.address, slot)?.to_big_endian()));
+        most[i] = next.balance(token, holder).unwrap_or(0);
+    }
+    Ok(Some(most))
 }
 
 fn load_all(

@@ -9,7 +9,7 @@
 use crate::{QuoteError, pinned};
 use bytes::Bytes;
 use ethrex_common::{
-    Address, U256,
+    Address, H256, U256,
     types::{BlockHeader, GenericTransaction, TxKind},
 };
 use ethrex_crypto::NativeCrypto;
@@ -36,11 +36,16 @@ pub(crate) fn next_header(head: &BlockHeader) -> BlockHeader {
     }
 }
 
+/// Storage slots that contracts read. `None` if they cannot be told.
+pub(crate) type Heard = Option<Vec<(Address, H256)>>;
+
 pub(crate) struct NextBlock {
     vm: Evm,
     header: BlockHeader,
     /// It comes a slot after its parent.
     on_time: bool,
+    /// What contracts read, once somebody wants to know. An error if a call did not tell.
+    heard: Option<Result<Vec<(Address, H256)>, ()>>,
 }
 
 impl NextBlock {
@@ -54,6 +59,7 @@ impl NextBlock {
             vm: Evm::new_for_l1(state, Arc::new(NativeCrypto)),
             header: next_header(head),
             on_time: true,
+            heard: None,
         }
     }
 
@@ -73,6 +79,16 @@ impl NextBlock {
         self.header.timestamp
     }
 
+    /// Notes from now on which slots contracts read. It takes a few runs of each call.
+    pub fn listen(&mut self) {
+        self.heard = Some(Ok(Vec::new()));
+    }
+
+    /// The slots read since [`Self::listen`].
+    pub fn heard(&mut self) -> Heard {
+        self.heard.take()?.ok()
+    }
+
     /// What a contract answers, or else what it reverts with. `None` if it does neither.
     pub fn call(&mut self, to: Address, input: Vec<u8>) -> Option<Result<Bytes, Bytes>> {
         let call = GenericTransaction {
@@ -81,6 +97,16 @@ impl NextBlock {
             gas: Some(GAS),
             ..Default::default()
         };
+        if let Some(heard) = &mut self.heard {
+            match (self.vm.create_access_list(&call, &self.header), &mut *heard) {
+                (Ok((_, list, _)), Ok(heard)) => {
+                    for (account, slots) in list {
+                        heard.extend(slots.into_iter().map(|slot| (account, slot)));
+                    }
+                }
+                _ => *heard = Err(()),
+            }
+        }
         let done = self
             .vm
             .simulate_tx_from_generic(&call, &self.header, ExecutionGasCap::Lifted);

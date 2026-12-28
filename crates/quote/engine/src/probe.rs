@@ -7,7 +7,7 @@
 use crate::{
     Kind, Pool, QuoteError, Snapshot, State,
     ask::NextBlock,
-    asked::Pairs,
+    asked::{Identity, Pairs, identity},
     convert, find,
     load::{Place, View, read},
     swap::Bench,
@@ -157,6 +157,29 @@ impl Known {
             }
         }
         Ok(pools)
+    }
+
+    /// Those of `had`, pools with a curve, whose curves hold after some changes to the block they
+    /// were given for. Forgets all of `had`.
+    pub fn hold(
+        &mut self,
+        view: &View,
+        same_block: bool,
+        had: &HashSet<Identity>,
+    ) -> HashSet<Identity> {
+        let mut held = HashSet::new();
+        self.sources.retain(|source| {
+            let identity = identity(&source.pool);
+            if !had.contains(&identity) {
+                return true;
+            }
+            let timely = same_block || !source.restless;
+            if source.works && timely && !view.moves(&source.watched) {
+                held.insert(identity);
+            }
+            false
+        });
+        held
     }
 
     /// Samples the other pools again, and gives those that work.

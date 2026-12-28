@@ -122,7 +122,7 @@ With the views of its own that keep it apart, `after_block` with 10 swaps now ta
 
 ### On Mainnet
 
-From `cmd/ethrex/examples/quote_costs.rs`, on a copy of a Mainnet database of 179 GiB at block 26,723,627, on a Ryzen 9 7950X3D with 32 threads that did nothing else. At each of the next 40 heights, three builders on one store made a block from the transactions of the real one, six times each and in turns, and quotes followed the third. The blocks had 242 transactions and 30 Mgas at the median, without those that carry blobs. The engine followed 1,201 to 1,256 pools: those of the 100 tokens with the most transfers in the last 100 blocks, besides the five it always follows.
+From `cmd/ethrex/examples/quote_costs`, on a copy of a Mainnet database of 179 GiB at block 26,723,627, on a Ryzen 9 7950X3D with 32 threads that did nothing else. At each of the next 40 heights, three builders on one store made a block from the transactions of the real one, six times each and in turns, and quotes followed the third. The blocks had 242 transactions and 30 Mgas at the median, without those that carry blobs. The engine followed 1,201 to 1,256 pools: those of the 100 tokens with the most transfers in the last 100 blocks, besides the five it always follows.
 
 | | Median | 90% | 99% |
 |---|---|---|---|

@@ -9,11 +9,11 @@
 //! [`QuoteEngine::after_block`].
 
 use crate::{
-    Block, Known, Look, QuoteEngine, QuoteError, Snapshot,
+    Block, Known, Look, Pool, QuoteEngine, QuoteError, Snapshot,
     ask::{NextBlock, next_header},
     building::quietly,
     load::View,
-    pinned, pinned_apart,
+    pinned, pinned_apart, still,
 };
 use ethrex_blockchain::{
     mempool::{Mempool, PendingTxFilter},
@@ -131,16 +131,18 @@ impl QuoteEngine {
 
     fn try_block(&self, built: &PayloadBuildResult) -> Result<(Arc<Snapshot>, Ahead), AheadError> {
         // Held to copy and no longer: updates and those who ask for quotes need it too.
-        let (known, old) = {
-            let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
-            let old = self.snapshot().ok_or(AheadError::NotReady)?;
-            (known.for_trial(), old)
-        };
         let block = &built.payload.header;
-        if block.parent_hash != old.hash {
-            return Err(AheadError::OtherParent(block.number));
-        }
-        let head = self.header(&old)?;
+        let (known, old, head) = {
+            let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+            let old = self.snapshot().ok_or(AheadError::NotReady)?;
+            if block.parent_hash != old.hash {
+                return Err(AheadError::OtherParent(block.number));
+            }
+            let head = self.header(&old)?;
+            // Only about the confirmed state.
+            self.learn(&head, &old, &mut known)?;
+            (known.for_trial(), old, head)
+        };
         let state = pinned_apart(&self.store, &head)?;
         let view = self.store.unshared_state_view(head.state_root);
         let view = view.map_err(QuoteError::from)?;
@@ -241,26 +243,37 @@ impl QuoteEngine {
             changes,
             built,
         } = ran;
-        let mut bloom = Bloom::zero();
-        for log in &logs {
-            bloom.accrue(BloomInput::Raw(log.address.as_bytes()));
-            for topic in &log.topics {
-                bloom.accrue(BloomInput::Raw(&topic.0));
-            }
-        }
-        let blocks = [Block {
-            hash: old.hash,
-            bloom,
-            logs: Some(logs),
-        }];
         let view = View::new(view, &changes);
         let state = ReplayedVmDatabase::new(state, changes.clone());
         let mut asked = NextBlock::over(state, head);
         if let Some(built) = &built {
             asked = asked.in_block(built);
         }
-        let followed = self.follow(&old.pools, &blocks, &view, &mut asked, &mut known);
-        let (pools, _) = followed?;
+        let mut follow = |pools: &[Pool], bloom, logs, known: &mut Known| {
+            let blocks = [Block {
+                hash: old.hash,
+                bloom,
+                logs: Some(logs),
+            }];
+            let followed = self.follow(pools, &blocks, &view, &mut asked, known);
+            followed.map(|(pools, _)| pools)
+        };
+        let pools = if let Some(built) = &built {
+            let on_time = built.timestamp == next_header(head).timestamp;
+            let (still, moved) = still::split(old, &logs, &view, on_time, &mut known);
+            // Whatever is left has to be looked at.
+            let any = Bloom::repeat_byte(0xff);
+            still::join(old, still, follow(&moved, any, logs, &mut known)?)
+        } else {
+            let mut bloom = Bloom::zero();
+            for log in &logs {
+                bloom.accrue(BloomInput::Raw(log.address.as_bytes()));
+                for topic in &log.topics {
+                    bloom.accrue(BloomInput::Raw(&topic.0));
+                }
+            }
+            follow(&old.pools, bloom, logs, &mut known)?
+        };
         Ok(Ahead {
             snapshot: Arc::new(Snapshot::new(old.number, old.hash, pools, &self.core)),
             transactions,

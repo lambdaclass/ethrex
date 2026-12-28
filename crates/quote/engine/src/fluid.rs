@@ -6,7 +6,7 @@
 
 use crate::{
     Kind, Pool, QuoteError, State,
-    ask::NextBlock,
+    ask::{Heard, NextBlock},
     asked::Pairs,
     hex,
     load::{View, index, low, mapping, read},
@@ -16,7 +16,7 @@ use ethrex_quote::{
     FluidPool,
     fluid::{FluidState, Limits, Reserves},
 };
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 const FACTORY: Address = H160(hex(b"91716c4eda1fb55e84bf8b4c7085f84285c19085"));
 /// The contract that lends, and holds all tokens.
@@ -119,6 +119,33 @@ impl Known {
         self.others.extend(self.sources.extract_if(.., lost));
     }
 
+    pub fn addresses(&self) -> impl Iterator<Item = Address> {
+        self.sources.iter().map(|source| source.address)
+    }
+
+    /// Follows some pools no more.
+    pub fn forget(&mut self, which: impl Fn(Address) -> bool) {
+        self.sources.retain(|source| !which(source.address));
+    }
+
+    /// The storage that each pool goes by.
+    pub fn learn(
+        &self,
+        next: &mut NextBlock,
+        view: &View,
+    ) -> Result<HashMap<Address, Heard>, QuoteError> {
+        let learn = |source: &Source| {
+            next.listen();
+            source.load(next, view)?;
+            let slots = next.heard().map(|mut slots| {
+                slots.extend(source.reads());
+                slots
+            });
+            Ok((source.address, slots))
+        };
+        self.sources.iter().map(learn).collect()
+    }
+
     /// The pools as of the head, without those that cannot trade.
     pub fn load(&self, next: &mut NextBlock, view: &View) -> Result<Vec<Pool>, QuoteError> {
         let mut pools = Vec::with_capacity(self.sources.len());
@@ -153,6 +180,16 @@ impl Source {
             borrowed: [slot(12)?, slot(14)?],
             markets: [slot(15)?, slot(16)?],
         })
+    }
+
+    /// What [`Self::load`] reads by itself.
+    fn reads(&self) -> impl Iterator<Item = (Address, H256)> {
+        let tokens = self.tokens.map(named);
+        let totals = tokens.map(|token| mapping(token, index(TOTALS)));
+        let settings = tokens.map(|token| mapping(token, index(SETTINGS)));
+        let lender = [self.supplied, self.borrowed, self.markets, totals, settings];
+        let lender = lender.into_iter().flatten().map(|slot| (LENDER, slot));
+        lender.chain([(self.address, index(1))])
     }
 
     /// `None` if the pool cannot trade now.
@@ -246,8 +283,7 @@ impl Source {
         let Some(least) = least_amount(market) else {
             return Ok(None);
         };
-        let token = Some(self.tokens[i]).filter(|token| !token.is_zero());
-        let token = H256::from(token.unwrap_or(ETH));
+        let token = named(self.tokens[i]);
         let totals = read(view, LENDER, mapping(token, index(TOTALS)))?;
         let mut most = most.min(FULL);
         if market.bit(249) {
@@ -291,6 +327,11 @@ impl Source {
             least,
         }))
     }
+}
+
+/// A token as the lender names it.
+fn named(token: Address) -> H256 {
+    H256::from(if token.is_zero() { ETH } else { token })
 }
 
 /// How much of a user's supply may leave. The part that may grows with time since the last

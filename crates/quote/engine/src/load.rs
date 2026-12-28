@@ -1,13 +1,15 @@
 //! Reads the state of Uniswap pools and their relatives straight from contract storage.
 
 use crate::{Exchange, Kind, QuoteError};
-use ethrex_common::{Address, H256, U256, types::AccountUpdate, utils::keccak};
+use ethrex_common::{
+    Address, H256, U256, seeded_hash::SeededHashMap, types::AccountUpdate, utils::keccak,
+};
 use ethrex_quote::{
     V2Pool, V3Pool,
     v3::{Fees, Ticks, V3State, v4_fees},
 };
 use ethrex_storage::StateView;
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 const MAX_TICK: i32 = 887_272;
 /// Ticks loaded on each side of the price, rounded out to whole bitmap words. 5000 ticks is a
@@ -44,24 +46,69 @@ fn signed(n: i32) -> H256 {
 /// The state of a block, with the changes of transactions run on top.
 pub(crate) struct View {
     state: StateView,
-    changes: HashMap<(Address, H256), U256>,
+    /// Seeded: contracts choose their slots.
+    changes: SeededHashMap<Address, Changes>,
+}
+
+#[derive(Default)]
+struct Changes {
+    slots: SeededHashMap<H256, U256>,
+    /// Its code or all of its storage went or came.
+    replaced: bool,
 }
 
 impl View {
     pub fn new(state: StateView, changes: &[AccountUpdate]) -> Self {
-        let changes = changes.iter().flat_map(|account| {
-            let slots = account.added_storage.iter();
-            slots.map(|(slot, value)| ((account.address, *slot), *value))
+        let changes = changes.iter().filter_map(|account| {
+            let replaced = account.removed || account.removed_storage || account.code.is_some();
+            let slots = account.added_storage.clone();
+            let changed = replaced || !slots.is_empty();
+            changed.then_some((account.address, Changes { slots, replaced }))
         });
         Self {
             state,
             changes: changes.collect(),
         }
     }
+
+    /// Whether the storage or the code of an account changed.
+    pub fn changes(&self, account: &Address) -> bool {
+        self.changes.contains_key(account)
+    }
+
+    /// Whether one of these slots changed. Slots of one account have to come together.
+    pub fn changes_any(&self, slots: &[(Address, H256)]) -> bool {
+        slots.chunk_by(|a, b| a.0 == b.0).any(|slots| {
+            let account = slots
+                .first()
+                .and_then(|(account, _)| self.changes.get(account));
+            account.is_some_and(|account| {
+                let changed = |(_, slot): &(_, _)| account.slots.contains_key(slot);
+                account.replaced || slots.iter().any(changed)
+            })
+        })
+    }
+
+    /// Whether one of these slots, which come by account, holds something else now.
+    pub fn moves(&self, watched: &BTreeMap<(Address, H256), U256>) -> bool {
+        let mut last: Option<(Address, Option<&Changes>)> = None;
+        watched.iter().any(|((account, slot), value)| {
+            let changes = match last {
+                Some((same, changes)) if same == *account => changes,
+                _ => self.changes.get(account),
+            };
+            last = Some((*account, changes));
+            changes.is_some_and(|changes| {
+                let now = changes.slots.get(slot);
+                changes.replaced || now.is_some_and(|now| now != value)
+            })
+        })
+    }
 }
 
 pub(crate) fn read(view: &View, address: Address, slot: H256) -> Result<U256, QuoteError> {
-    if let Some(value) = view.changes.get(&(address, slot)) {
+    let changes = view.changes.get(&address);
+    if let Some(value) = changes.and_then(|changes| changes.slots.get(&slot)) {
         return Ok(*value);
     }
     Ok(view.state.storage_at(address, slot)?.unwrap_or_default())
@@ -218,4 +265,43 @@ pub(crate) fn v3(view: &View, at: &Place) -> Result<V3Pool, QuoteError> {
         }),
     })
     .ok_or(QuoteError::Inconsistent(at.address))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethrex_storage::{EngineType, Store};
+
+    #[test]
+    fn tells_what_changed() {
+        let account = Address::from_low_u64_be;
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let state = store.state_view(*ethrex_common::constants::EMPTY_TRIE_HASH);
+        let mut paid = AccountUpdate::new(account(1));
+        paid.added_storage.insert(index(5), 7.into());
+        let mut gone = AccountUpdate::new(account(2));
+        gone.removed = true;
+        // Only its balance changed.
+        let richer = AccountUpdate::new(account(3));
+        let view = View::new(state.unwrap().unwrap(), &[paid, gone, richer]);
+
+        let slots = |slots: &[(u64, u64)]| -> Vec<_> {
+            slots
+                .iter()
+                .map(|(a, s)| (account(*a), index(*s)))
+                .collect()
+        };
+        assert!(view.changes_any(&slots(&[(0, 5), (1, 4), (1, 5), (3, 5)])));
+        assert!(view.changes_any(&slots(&[(2, 1)])));
+        assert!(!view.changes_any(&slots(&[(0, 5), (1, 4), (3, 5), (4, 1)])));
+
+        let watched = |slots: &[(u64, u64, u64)]| -> BTreeMap<_, _> {
+            let slot = |(a, s, v): &(u64, u64, u64)| ((account(*a), index(*s)), U256::from(*v));
+            slots.iter().map(slot).collect()
+        };
+        assert!(view.moves(&watched(&[(0, 5, 1), (1, 4, 1), (1, 5, 6)])));
+        assert!(view.moves(&watched(&[(2, 1, 0)])));
+        // It holds that value already.
+        assert!(!view.moves(&watched(&[(0, 5, 1), (1, 4, 1), (1, 5, 7), (3, 5, 1)])));
+    }
 }
