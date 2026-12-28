@@ -566,6 +566,8 @@ fn rpc_params(method: &str, chain: &Chain) -> Vec<String> {
     );
     let root = format!(r#""{beacon_root}""#);
     let one = |param: String| vec![format!("[{param}]")];
+    // One of the pairs of the harness's quote engine.
+    let trade = r#""tokenIn":"0x0000000000000000000000000000000000000000","tokenOut":"0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48","amountIn":"0xde0b6b3a7640000""#;
     match method {
         "eth_chainId"
         | "eth_syncing"
@@ -733,6 +735,18 @@ fn rpc_params(method: &str, chain: &Chain) -> Vec<String> {
         "admin_addPeer" => Vec::new(),
         "web3_sha3" => one(r#""0x68656c6c6f""#.into()),
         "txpool_contentFrom" => one(format!(r#""{sender}""#)),
+        "quote_pools" => vec!["[]".into()],
+        "quote_exactInput" => one(format!("{{{trade}}}")),
+        "quote_route" => vec![
+            format!(r#"[{{{trade},"legCost":"0x1","makers":true}}]"#),
+            format!(r#"[{{{trade},"gasPrice":"0x1","after":"pending"}}]"#),
+        ],
+        "quote_swap" => vec![
+            format!(
+                r#"[{{{trade},"sender":"{sender}","slippageBps":50,"deadline":4294967295,"makers":true}}]"#
+            ),
+            format!(r#"[{{{trade},"recipient":"{sender}","after":["{tx_hash}"]}}]"#),
+        ],
         other => panic!("no seed parameters for {other}: add them to rpc_params"),
     }
 }

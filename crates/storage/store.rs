@@ -9147,6 +9147,22 @@ impl Store {
             .await
     }
 
+    /// [`Self::set_latest_valid_ancestor`] for several blocks that share it, in one write.
+    pub async fn set_latest_valid_ancestors(
+        &self,
+        bad_blocks: impl IntoIterator<Item = BlockHash>,
+        latest_valid: BlockHash,
+    ) -> Result<(), StoreError> {
+        let value = latest_valid.encode_to_vec();
+        let rows = bad_blocks
+            .into_iter()
+            .map(|hash| (hash.as_bytes().to_vec(), value.clone()))
+            .collect();
+        // Before the write, as above.
+        self.has_invalid_chains.store(true, Ordering::Release);
+        self.write_batch_async(INVALID_CHAINS, rows).await
+    }
+
     /// Returns the latest valid ancestor hash for a given invalid block hash.
     /// Used to provide `latest_valid_hash` in the Engine API when processing invalid payloads.
     pub async fn get_latest_valid_ancestor(

@@ -42,6 +42,7 @@
 //! blockchain.add_transaction_to_mempool(tx).await?;
 //! ```
 
+pub mod built_blocks;
 pub mod call_bundle;
 pub mod constants;
 pub mod error;
@@ -2580,6 +2581,8 @@ pub struct Blockchain {
     /// Maps payload IDs to either completed payloads or in-progress build tasks.
     /// Kept around in case consensus requests the same payload twice.
     pub payloads: Arc<TokioMutex<Vec<(u64, PayloadOrTask)>>>,
+    /// Where the builder leaves each block it keeps, for one follower inside the node.
+    built_blocks: built_blocks::BuiltBlocks,
     /// Persistent thread pool for merkleization workers.
     /// 17 threads: 16 shard workers + 1 watcher/coordination.
     ///
@@ -4899,6 +4902,7 @@ impl Blockchain {
             reorg_in_progress: AtomicBool::new(false),
             deep_reorg_gate: Arc::default(),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
+            built_blocks: Default::default(),
             options: blockchain_opts,
             merkle_pool: Arc::new(OnceLock::new()),
             merkle_coord: OnceLock::new(),
@@ -4943,6 +4947,7 @@ impl Blockchain {
             reorg_in_progress: AtomicBool::new(false),
             deep_reorg_gate: Arc::default(),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
+            built_blocks: Default::default(),
             options,
             merkle_pool: Arc::new(OnceLock::new()),
             merkle_coord: OnceLock::new(),
@@ -5008,6 +5013,7 @@ impl Blockchain {
             reorg_in_progress: AtomicBool::new(false),
             deep_reorg_gate: Arc::default(),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
+            built_blocks: Default::default(),
             options,
             merkle_pool: Arc::new(OnceLock::new()),
             merkle_coord: OnceLock::new(),
@@ -5023,6 +5029,19 @@ impl Blockchain {
             stream_hub: OnceLock::new(),
             witness_sync: OnceLock::new(),
         }
+    }
+
+    /// The blocks that the node builds from now on for `engine_getPayload`, each time it has a
+    /// better one. Only the first caller gets them: they are not public before they are proposed,
+    /// so the node has to pick who follows them when it starts.
+    pub fn follow_built_blocks(&self) -> Option<built_blocks::BuiltBlockFeed> {
+        self.built_blocks.follow()
+    }
+
+    /// Waits for the follower of [`Self::follow_built_blocks`] to finish what it is reading from
+    /// the store, and lets it start nothing more. Whether it was done in time.
+    pub async fn drain_built_block_follower(&self, timeout: Duration) -> bool {
+        self.built_blocks.drain(timeout).await
     }
 
     /// Attach a [`streams::StreamHub`] to this [`Blockchain`] once at startup (`--stream.enabled`).

@@ -10,10 +10,10 @@ A tool for executing and proving Ethereum blocks, transactions, and L2 batches �
 | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
 | `ethrex-replay block`             | Replay a single block.                                                                                                                 |
 | `ethrex-replay blocks`            | Replay a list of specific block numbers, a range of blocks, or from a specific block to the latest (see `ethrex-replay blocks --help`) |
-| `ethrex-replay block-composition` |                                                                                                                                        |
-| `ethrex-replay custom`            | Build your block before replaying it.                                                                                                  |
+| `ethrex-replay block-composition` | Chart what the transactions of blocks are, as HTML files.                                                                              |
+| `ethrex-replay custom`            | Generate and replay synthetic blocks: transfers, ERC20, Uniswap, deployments, compute and state stress. See [Custom blocks](./custom_blocks.md). |
 | `ethrex-replay transaction`       | Replay a single transaction of a block.                                                                                                |
-| `ethrex-replay cache`             | Generate witness data prior to block replay (see `ethrex-replay cache --help`)                                                         |
+| `ethrex-replay generate-input`    | Generate the input of the guest program, to call a zkVM directly. See [Generate input](#generate-input).                                |
 
 ### L2
 
@@ -46,16 +46,19 @@ Execution of some particular blocks with the `eth_getProof` method won't work wi
 > ⚠️: supported, but flaky.
 > 🔜: to be supported.
 
-| zkVM   | Hoodi      | Sepolia   | Mainnet    | Public ethrex L2s |
-| ------ | ---------- | --------- | ---------- | ----------------- |
-| RISC0  | ✅         | ✅         | ✅         | ✅                |
-| SP1    | ✅         | ✅         | ✅         | ✅                |
-| OpenVM | ⚠️         | 🔜         | 🔜         | 🔜                |
-| ZisK   | 🔜         | 🔜         | ⚠️         | 🔜                |
-| Jolt   | 🔜         | 🔜         | 🔜         | 🔜                |
-| Nexus  | 🔜         | 🔜         | 🔜         | 🔜                |
-| Pico   | 🔜         | 🔜         | 🔜         | 🔜                |
-| Ziren  | 🔜         | 🔜         | 🔜         | 🔜                |
+| zkVM   | L1 blocks from Amsterdam on | Public ethrex L2s |
+| ------ | --------------------------- | ----------------- |
+| RISC0  | ⚠️                          | ✅                |
+| SP1    | ⚠️                          | ✅                |
+| ZisK   | ⚠️                          | 🔜                |
+| Jolt   | 🔜                          | 🔜                |
+| Nexus  | 🔜                          | 🔜                |
+| Pico   | 🔜                          | 🔜                |
+| Ziren  | 🔜                          | 🔜                |
+
+The input of the L1 guest programs is the one of the execution specs, which has no form for blocks from before the Amsterdam fork. Those can be executed without a zkVM, but not proven.
+
+The input for L1 blocks is tested by running the guest program natively. It has not been run in a zkVM yet.
 
 ## Getting Started
 
@@ -187,6 +190,7 @@ The following table lists the available features for `ethrex-replay`. To enable 
 - [Prove an L2 batch](#prove-an-l2-batch)
 - [Execute a transaction](#execute-a-transaction)
 - [Plot block composition](#plot-block-composition)
+- [Generate input](#generate-input)
 
 > [!IMPORTANT]
 > The following instructions assume that you've installed `ethrex-replay` as described in the [Getting Started](#getting-started) section.
@@ -250,6 +254,28 @@ ethrex-replay l2 transaction <TX_HASH> --execute --rpc-url <RPC_URL>
 
 ```
 ethrex-replay block-composition --start-block <START_BLOCK> --end-block <END_BLOCK> --rpc-url <RPC_URL> --network <NETWORK>
+```
+
+### Generate input
+
+Generate the binary input for the guest program so you can generate a proof without using `ethrex-replay`, by invoking the zkVM directly. This is useful when you want to pass the guest ELF file (which you can download in the [ethrex](https://github.com/lambdaclass/ethrex) releases) and the input (generated with this command) directly to the zkVM prover.
+
+> [!NOTE]
+>
+> 1. You can specify a single block with `--block`, a list of blocks with `--blocks`, or a range with `--from` and `--to`.
+> 2. If `--to` is not specified when using `--from`, the latest block will be used.
+> 3. The output files are named `ethrex_<network>_<block>_input.bin` and stored in the specified output directory.
+> 4. The `generate-input` command is only available for L1 (not available with the `l2` feature).
+
+```
+# Generate input for a single block
+ethrex-replay generate-input --block <BLOCK_NUMBER> --rpc-url <RPC_URL>
+
+# Generate input for a range of blocks
+ethrex-replay generate-input --from <START_BLOCK> --to <END_BLOCK> --rpc-url <RPC_URL>
+
+# Generate input for specific blocks with a custom output directory
+ethrex-replay generate-input --blocks <BLOCK_1>,<BLOCK_2>,<BLOCK_3> --output-dir ./my_inputs --rpc-url <RPC_URL>
 ```
 
 ---

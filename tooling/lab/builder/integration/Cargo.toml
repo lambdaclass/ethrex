@@ -1,0 +1,62 @@
+# Optional standalone build for contributors with ethrexdb access.
+[workspace]
+
+[package]
+name = "ethrex-builder-integration"
+version = "0.1.0"
+edition = "2024"
+publish = false
+default-run = "replay-db"
+
+[dependencies]
+ethrex-trie = { path = "../../../../crates/common/trie", default-features = false, optional = true }
+ethrex-rlp = { path = "../../../../crates/common/rlp", default-features = false, optional = true }
+ethrexdb = { git = "https://github.com/lambdaclass/ethrexdb.git", rev = "3855137cdb71484ca8e44cfa0cba9948b61890c0", optional = true }
+ethrex-common = { path = "../../../../crates/common", default-features = false }
+ethrex-crypto = { path = "../../../../crates/common/crypto", default-features = false, features = ["secp256k1"] }
+ethrex-levm = { path = "../../../../crates/vm/levm", default-features = false }
+thiserror = "2"
+ethrex-vm = { path = "../../../../crates/vm", default-features = false, features = ["secp256k1", "c-kzg"], optional = true }
+anyhow = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+flate2 = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
+ahash = { version = "0.8", optional = true }
+parking_lot = { version = "0.12", optional = true }
+alloy-primitives = { version = "1.5", optional = true }
+revm = { version = "=38.0.0", default-features = false, features = ["std", "secp256k1", "optional_balance_check", "c-kzg"], optional = true }
+uuid = { version = "1", optional = true }
+alloy-evm = { version = "=0.33.3", default-features = false, optional = true }
+alloy-consensus = { version = "2", default-features = false, optional = true }
+alloy-eips = { version = "2", default-features = false, optional = true }
+
+[[bin]]
+name = "replay-db"
+path = "../src/bin/ethrex-builder/main.rs"
+required-features = ["replay"]
+
+[features]
+default = ["branches"]
+branches = ["replay", "dep:ethrexdb"]
+replay = [
+    "dep:ethrex-trie",
+    "dep:ethrex-rlp",
+    "dep:ethrex-vm",
+    "dep:anyhow",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:flate2",
+    "dep:sha2",
+    "dep:ahash",
+    "dep:parking_lot",
+    "dep:alloy-primitives",
+    "dep:revm",
+    "dep:uuid",
+    "dep:alloy-evm",
+    "dep:alloy-consensus",
+    "dep:alloy-eips",
+]
+
+[dev-dependencies]
+tempfile = "3"

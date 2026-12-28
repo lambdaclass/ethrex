@@ -1,0 +1,5 @@
+/target
+/fixtures/*.json.gz
+!/fixtures/25087668.json.gz
+
+/integration/target
