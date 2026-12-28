@@ -60,6 +60,13 @@ enum Command {
     /// ETHREX_CLONE_S3_ACCESS_KEY_ID and ETHREX_CLONE_S3_SECRET_ACCESS_KEY for a private bucket.
     #[cfg(all(feature = "datadir", target_os = "linux"))]
     Download(Box<download::Download>),
+    /// Upload the newest packed snapshot to an S3 bucket, list it for clients, and delete objects
+    /// that no snapshot has needed for a while.
+    ///
+    /// Set ETHREX_CLONE_S3_ACCESS_KEY_ID and ETHREX_CLONE_S3_SECRET_ACCESS_KEY to a token that may
+    /// read, write, list and delete objects. Never run two publishers for one address.
+    #[cfg(all(feature = "datadir", target_os = "linux"))]
+    Publish(download::publish::Publish),
     /// Reassemble and verify a complete directory, publishing it without replacement.
     #[cfg(all(feature = "datadir", target_os = "linux"))]
     RestoreDir {
@@ -346,6 +353,18 @@ mod sign;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
 pub use download::Host;
 
+/// The caller may be inside an async runtime, where neither the blocking HTTP client nor another
+/// runtime can be used.
+#[cfg(all(feature = "datadir", target_os = "linux"))]
+fn on_own_thread(work: impl FnOnce() -> Result<()> + Send) -> Result<()> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(work)
+            .join()
+            .map_err(|_| anyhow::anyhow!("the command crashed"))?
+    })
+}
+
 impl CloneCommand {
     #[cfg(all(feature = "datadir", target_os = "linux"))]
     pub fn run(self) -> Result<()> {
@@ -392,15 +411,10 @@ impl CloneCommand {
                     signing_key.as_deref()
                 )?
             ),
-            // On its own thread: the caller may be inside an async runtime, where neither the
-            // blocking HTTP client nor another runtime can be used.
             #[cfg(all(feature = "datadir", target_os = "linux"))]
-            Command::Download(args) => std::thread::scope(|scope| {
-                scope
-                    .spawn(|| download::run(&args, &host))
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("the download crashed"))?
-            })?,
+            Command::Download(args) => on_own_thread(|| download::run(&args, &host))?,
+            #[cfg(all(feature = "datadir", target_os = "linux"))]
+            Command::Publish(args) => on_own_thread(|| download::publish::run(&args))?,
             #[cfg(all(feature = "datadir", target_os = "linux"))]
             Command::RestoreDir {
                 objects,

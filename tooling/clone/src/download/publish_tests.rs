@@ -1,0 +1,466 @@
+//! Publish to a small S3 server that can refuse writes at any point.
+use super::*;
+use crate::{digest, download::Index};
+use ethrex_common::types::BlockHeader;
+use ethrex_rlp::encode::RLPEncode;
+use serde_json::json;
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    sync::{Arc, Mutex},
+};
+
+const HOUR: u64 = 3_600;
+const START: u64 = 1_798_761_600;
+
+#[derive(Default)]
+struct State {
+    /// Contents and time of the last change, by name below the prefix.
+    objects: BTreeMap<String, (Vec<u8>, u64)>,
+    now: u64,
+    /// Successful writes, as method and name.
+    writes: Vec<(String, String)>,
+    /// Refuse every write after this many.
+    writes_left: Option<usize>,
+    /// Refuse reads of this object.
+    unreadable: Option<String>,
+}
+
+#[derive(Clone)]
+struct FakeS3 {
+    address: String,
+    state: Arc<Mutex<State>>,
+}
+
+impl FakeS3 {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/bucket/chain", listener.local_addr().unwrap());
+        let state = Arc::new(Mutex::new(State {
+            now: START,
+            ..Default::default()
+        }));
+        let shared = state.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (stream, state) = (stream.unwrap(), shared.clone());
+                std::thread::spawn(move || answer(stream, &state));
+            }
+        });
+        Self { address, state }
+    }
+
+    fn bucket(&self) -> Bucket {
+        Bucket::new(HttpSource::for_tests(&self.address).unwrap()).unwrap()
+    }
+
+    fn with<T>(&self, work: impl FnOnce(&mut State) -> T) -> T {
+        work(&mut self.state.lock().unwrap())
+    }
+
+    fn put(&self, name: &str, data: &[u8]) {
+        self.with(|state| {
+            let now = state.now;
+            state.objects.insert(name.into(), (data.to_vec(), now));
+        });
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.with(|state| state.objects.contains_key(name))
+    }
+
+    /// The listed snapshots. Whatever happened, all their objects have to be there.
+    fn listed(&self) -> Vec<String> {
+        self.with(|state| {
+            let Some((raw, _)) = state.objects.get(INDEX) else {
+                return vec![];
+            };
+            let index: Index = serde_json::from_slice(raw).unwrap();
+            for entry in &index.snapshots {
+                complete(state, &entry.manifest);
+            }
+            index.snapshots.into_iter().map(|e| e.manifest).collect()
+        })
+    }
+
+    fn is_complete(&self, manifest: &str) {
+        self.with(|state| complete(state, manifest));
+    }
+}
+
+fn complete(state: &State, manifest: &str) {
+    let read = |id: &str| Ok(state.objects.get(id).context("missing manifest")?.0.clone());
+    for (name, bytes) in objects_of(manifest, read).unwrap() {
+        let (data, _) = state.objects.get(&name).expect("missing object");
+        assert_eq!((data.len() as u64, digest(data)), (bytes, name));
+    }
+    assert!(state.objects.contains_key(&format!("{manifest}.sig")));
+}
+
+fn answer(mut stream: TcpStream, state: &Mutex<State>) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut words = line.split(' ');
+    let (method, target) = (words.next().unwrap(), words.next().unwrap().to_owned());
+    let mut headers = HashMap::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let Some((name, value)) = line.trim_end().split_once(':') else {
+            break;
+        };
+        headers.insert(name.to_lowercase(), value.trim().to_owned());
+    }
+    let length = headers
+        .get("content-length")
+        .map_or(0, |n| n.parse().unwrap());
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    assert!(headers["authorization"].contains("x-amz-content-sha256"));
+    assert_eq!(headers["x-amz-content-sha256"], digest(&body));
+
+    let mut state = state.lock().unwrap();
+    let (status, body) = if let Some(query) = target.strip_prefix("/bucket?") {
+        ("200 OK", list(&state, query).into_bytes())
+    } else {
+        let name = target.strip_prefix("/bucket/chain/").unwrap().to_owned();
+        if method == "GET" {
+            match state.objects.get(&name) {
+                _ if state.unreadable.as_ref() == Some(&name) => ("403 Forbidden", vec![]),
+                Some((data, _)) => ("200 OK", data.clone()),
+                None => ("404 Not Found", vec![]),
+            }
+        } else if state.writes_left == Some(0) {
+            ("403 Forbidden", vec![])
+        } else {
+            state.writes_left = state.writes_left.map(|left| left - 1);
+            state.writes.push((method.to_owned(), name.clone()));
+            if method == "PUT" {
+                let now = state.now;
+                state.objects.insert(name, (body, now));
+                ("200 OK", vec![])
+            } else {
+                assert_eq!(method, "DELETE");
+                state.objects.remove(&name);
+                ("204 No Content", vec![])
+            }
+        }
+    };
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(&body);
+}
+
+/// Three objects per page. Tokens hold characters that have to be encoded.
+fn list(state: &State, query: &str) -> String {
+    assert!(query.ends_with("list-type=2&prefix=chain%2F"), "{query}");
+    let after = query
+        .strip_prefix("continuation-token=")
+        .map(|rest| rest.split('&').next().unwrap())
+        .map(|token| token.strip_prefix("%2B%2F").unwrap().to_owned());
+    let mut rest = state
+        .objects
+        .iter()
+        .filter(|(name, _)| after.as_ref().is_none_or(|after| *name > after));
+    let page: Vec<_> = rest.by_ref().take(3).collect();
+    let more = rest.next().is_some();
+    let mut xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>bucket</Name><IsTruncated>{more}</IsTruncated>"
+    );
+    for (name, (data, modified)) in &page {
+        let t = timestamp(*modified);
+        let modified = format!(
+            "{}-{}-{}T{}:{}:{}.000Z",
+            &t[..4],
+            &t[4..6],
+            &t[6..8],
+            &t[9..11],
+            &t[11..13],
+            &t[13..15]
+        );
+        xml += &format!(
+            "<Contents><Key>chain/{name}</Key><LastModified>{modified}</LastModified><ETag>\"x\"</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",
+            data.len()
+        );
+    }
+    if more {
+        xml += &format!(
+            "<NextContinuationToken>+/{}</NextContinuationToken>",
+            page.last().unwrap().0
+        );
+    }
+    xml + "</ListBucketResult>"
+}
+
+/// What `pack-dir --index --signing-key` leaves behind for a database with these files.
+fn pack(number: u64, contents: &[&str]) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let put = |data: &[u8]| {
+        fs::write(dir.path().join(digest(data)), data).unwrap();
+        digest(data)
+    };
+    let checkpoint = json!({"block_number": number, "block_hash": "0x", "state_root": "0x"});
+    let files: Vec<_> = contents
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            json!({"name": index.to_string(), "bytes": text.len(), "chunks": [put(text.as_bytes())]})
+        })
+        .collect();
+    let state = format!("state {number}");
+    let state = json!({"version": 1, "checkpoint": checkpoint, "bytes": state.len(),
+        "chunks": [put(state.as_bytes())]});
+    let bundle = json!({
+        "version": 3,
+        "anchor": {"chain_id": 1, "genesis_hash": "0x", "checkpoint": checkpoint},
+        "state_manifest": put(state.to_string().as_bytes()),
+        "files": files,
+    });
+    let id = put(bundle.to_string().as_bytes());
+    fs::write(dir.path().join(format!("{id}.sig")), "signature").unwrap();
+    let header = BlockHeader {
+        number,
+        base_fee_per_gas: Some(7),
+        ..Default::default()
+    };
+    let header = format!("0x{}", hex::encode(header.encode_to_vec()));
+    let index =
+        json!({"version": 1, "snapshots": [{"manifest": id, "header": header, "bytes": 1}]});
+    fs::write(dir.path().join(INDEX), index.to_string()).unwrap();
+    (dir, id)
+}
+
+fn args(objects: &Path) -> Publish {
+    Publish {
+        objects: objects.to_owned(),
+        bucket: String::new(),
+        keep: 2,
+        grace_hours: 24,
+        jobs: 4,
+        allow_unsigned: false,
+        dry_run: false,
+    }
+}
+
+fn at(server: &FakeS3, now: u64, args: &Publish) -> Result<serde_json::Value> {
+    server.with(|state| state.now = now);
+    publish(args, &server.bucket(), now)
+}
+
+#[test]
+fn snapshots_come_and_go() -> Result<()> {
+    let server = FakeS3::start();
+    let mut published = Vec::new();
+    server.put("notes.txt", b"not a snapshot object");
+    server.put(&format!("other/{}", digest(b"x")), b"x");
+    for round in 0..8u64 {
+        let now = START + round * 12 * HOUR;
+        // One file never changes, one changes in every round, and one in every other round.
+        let (dir, id) = pack(
+            100 + round,
+            &[
+                "same",
+                &format!("new {round}"),
+                &format!("some {}", round / 2),
+            ],
+        );
+        let before = server.with(|state| {
+            state.writes.clear();
+            state.objects.clone()
+        });
+        let mut args = args(dir.path());
+        args.dry_run = true;
+        let planned = at(&server, now, &args)?;
+        assert!(server.with(|state| state.writes.is_empty() && state.objects == before));
+        args.dry_run = false;
+        let result = at(&server, now, &args)?;
+        for field in ["uploaded_objects", "deleted_objects", "deleted_bytes"] {
+            assert_eq!(planned[field], result[field], "{field}");
+        }
+        published.push(id);
+
+        // Only what changed is uploaded: the state, two manifests and one or two files.
+        let expected = match round {
+            0 => 6,
+            odd if odd % 2 == 1 => 4,
+            _ => 5,
+        };
+        assert_eq!(result["uploaded_objects"], expected);
+        let newest: Vec<_> = published.iter().rev().take(2).cloned().collect();
+        assert_eq!(server.listed(), newest);
+        // Everything is uploaded before the index, and the index is written before any deletion.
+        let writes = server.with(|state| state.writes.clone());
+        let index = writes.iter().position(|(_, name)| name == INDEX).unwrap();
+        let last_upload = writes
+            .iter()
+            .rposition(|(method, name)| method == "PUT" && is_ours(name));
+        assert!(last_upload.unwrap() < index);
+        let first_delete = writes.iter().position(|(method, _)| method == "DELETE");
+        assert!(first_delete.is_none_or(|at| at > index));
+
+        // A snapshot leaves the index two rounds after it came and stays for another 24 hours.
+        for (age, id) in published.iter().rev().enumerate() {
+            if age < 4 {
+                server.is_complete(id);
+            } else {
+                assert!(!server.has(id) && !server.has(&format!("{id}.sig")));
+            }
+        }
+        assert_eq!(result["deleted_objects"] != 0, round >= 4);
+        assert!(server.has(&digest(b"same")));
+        assert!(!server.has(&digest(b"new 0")) || round < 4);
+        assert!(server.has("notes.txt") && server.has(&format!("other/{}", digest(b"x"))));
+
+        // Doing it again changes nothing.
+        let again = at(&server, now, &args)?;
+        assert_eq!(
+            (&again["uploaded_objects"], &again["deleted_objects"]),
+            (&json!(0), &json!(0))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unknown_objects_go_only_when_old() -> Result<()> {
+    let server = FakeS3::start();
+    let (old, young) = (digest(b"old"), digest(b"young"));
+    server.put(&old, b"old");
+    server.with(|state| state.now += 20 * HOUR);
+    server.put(&young, b"young");
+    let (dir, _) = pack(1, &["a"]);
+    at(&server, START + 25 * HOUR, &args(dir.path()))?;
+    assert!(!server.has(&old) && server.has(&young));
+    // A leftover that a new snapshot needs is used and stays.
+    let (dir, _) = pack(2, &["young"]);
+    let result = at(&server, START + 60 * HOUR, &args(dir.path()))?;
+    assert_eq!(result["uploaded_objects"], 3);
+    assert!(server.has(&young));
+    server.listed();
+    Ok(())
+}
+
+/// Stop after every possible number of writes. Clients must always find complete snapshots, and
+/// the next run must finish the work.
+#[test]
+fn an_interruption_never_breaks_a_listed_snapshot() -> Result<()> {
+    let packs: Vec<_> = (0..5)
+        .map(|n| pack(n, &["same", &format!("new {n}")]))
+        .collect();
+    for writes in 0.. {
+        let server = FakeS3::start();
+        for (round, (dir, _)) in packs[..4].iter().enumerate() {
+            at(&server, START + round as u64 * 12 * HOUR, &args(dir.path()))?;
+        }
+        let args = args(packs[4].0.path());
+        let now = START + 48 * HOUR;
+        server.with(|state| state.writes_left = Some(writes));
+        let result = at(&server, now, &args);
+        let listed = server.listed();
+        assert_eq!(listed.len(), 2);
+        // The one that just left the index may still be downloading.
+        for (_, id) in &packs[1..4] {
+            server.is_complete(id);
+        }
+        let done = result.is_ok();
+        server.with(|state| state.writes_left = None);
+        at(&server, now + HOUR, &args)?;
+        assert_eq!(server.listed(), [packs[4].1.clone(), packs[3].1.clone()]);
+        assert!(!server.has(&packs[0].1) && !server.has(&digest(b"new 0")));
+        let later = now + 23 * HOUR;
+        at(&server, later, &args)?;
+        // Leaving the index is dated by the run that succeeded, never earlier.
+        server.is_complete(&packs[2].1);
+        if done {
+            assert!(writes > 10, "{writes}");
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn doubt_stops_publishing_or_deleting() -> Result<()> {
+    let server = FakeS3::start();
+    let packs: Vec<_> = (0..3).map(|n| pack(n, &[&format!("new {n}")])).collect();
+    for (round, (dir, _)) in packs[..2].iter().enumerate() {
+        at(&server, START + round as u64 * HOUR, &args(dir.path()))?;
+    }
+    let orphan = digest(b"orphan");
+    server.put(&orphan, b"orphan");
+    let now = START + 100 * HOUR;
+    let newest = args(packs[2].0.path());
+    let refused = |reason: &str, args: &Publish| {
+        let before = server.with(|state| state.objects.clone());
+        let err = format!("{:#}", at(&server, now, args).unwrap_err());
+        assert!(err.contains(reason), "{err}");
+        assert!(server.with(|state| state.objects == before), "{reason}");
+    };
+
+    // Not being allowed to read the index is not the same as there being none.
+    for name in [INDEX, RETIRED] {
+        server.with(|state| state.unreadable = Some(name.into()));
+        refused("403", &newest);
+    }
+    server.with(|state| state.unreadable = None);
+    let index = server.with(|state| state.objects[INDEX].0.clone());
+    server.put(INDEX, b"{}");
+    refused("malformed", &newest);
+    server.put(INDEX, &index);
+
+    let signature = packs[2].0.path().join(format!("{}.sig", packs[2].1));
+    fs::rename(&signature, signature.with_extension("away"))?;
+    refused("--signing-key", &newest);
+    fs::rename(signature.with_extension("away"), &signature)?;
+    // A damaged local object is noticed before anything refers to it.
+    let object = packs[2].0.path().join(digest(b"new 2"));
+    fs::write(&object, b"new X")?;
+    let err = at(&server, now, &newest).unwrap_err();
+    assert!(format!("{err:#}").contains("corrupt object"), "{err:#}");
+    assert_eq!(server.with(|state| state.objects[INDEX].0.clone()), index);
+    fs::write(&object, b"new 2")?;
+
+    // If a kept manifest cannot be read, its chunks are unknown and nothing may go.
+    server.with(|state| state.unreadable = Some(packs[1].1.clone()));
+    let err = format!("{:#}", at(&server, now, &newest).unwrap_err());
+    assert!(err.contains("Nothing was deleted"), "{err}");
+    assert_eq!(server.listed(), [packs[2].1.clone(), packs[1].1.clone()]);
+    assert!(server.has(&orphan) && server.has(&packs[0].1));
+    server.with(|state| state.unreadable = None);
+    at(&server, now, &newest)?;
+    assert!(!server.has(&orphan) && server.has(&packs[0].1));
+
+    // An older snapshot than those listed would never be offered to anyone.
+    refused("newer snapshots", &args(packs[0].0.path()));
+    Ok(())
+}
+
+#[test]
+fn times_and_addresses_are_read_strictly() {
+    let time = compact_time("2026-12-28T03:04:05.678Z");
+    assert_eq!(time.as_deref(), Some("20261228T030405"));
+    for wrong in [
+        "",
+        "yesterday",
+        "Mon, 28 Dec 2026 03:04:05 GMT",
+        "2026-12-28 03:04:05",
+    ] {
+        assert_eq!(compact_time(wrong), None);
+    }
+    for (address, valid) in [
+        ("http://127.0.0.1/bucket", true),
+        ("http://127.0.0.1/bucket/a/b/", true),
+        ("http://127.0.0.1", false),
+        ("http://127.0.0.1/bucket//a", false),
+        ("http://127.0.0.1/bucket/a%20b", false),
+    ] {
+        let bucket = Bucket::new(HttpSource::for_tests(address).unwrap());
+        assert_eq!(bucket.is_ok(), valid, "{address}");
+    }
+}

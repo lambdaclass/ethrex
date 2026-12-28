@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use hmac::{Hmac, Mac};
 use reqwest::{
-    StatusCode, Url,
+    Method, StatusCode, Url,
     blocking::{Client, Response},
     header::RETRY_AFTER,
 };
@@ -17,6 +17,8 @@ use std::{
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest wait for response headers or for the next bytes of a body.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest time to send one object of at most 16 MiB and get the answer.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 /// Slowest average transfer, in bytes per second, once `IDLE_TIMEOUT` has passed.
 const MIN_RATE: u64 = 16 * 1024;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
@@ -30,6 +32,8 @@ pub(crate) trait Source: Sync {
 pub(crate) struct FetchError {
     pub(crate) message: String,
     pub(crate) retry: bool,
+    /// The server said that there is no such object.
+    pub(crate) missing: bool,
     /// A delay the server asked for.
     pub(crate) after: Option<Duration>,
 }
@@ -39,6 +43,7 @@ impl FetchError {
         Self {
             message: message.to_string(),
             retry: true,
+            missing: false,
             after: None,
         }
     }
@@ -142,7 +147,28 @@ impl HttpSource {
         })
     }
 
-    fn url(&self, name: &str) -> Url {
+    pub(crate) fn base(&self) -> &Url {
+        &self.base
+    }
+
+    pub(crate) fn has_credentials(&self) -> bool {
+        self.credentials.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(base: &str) -> Result<Self> {
+        Ok(Self {
+            credentials: Some(Credentials {
+                access_key: "id".into(),
+                secret_key: "secret".into(),
+                session_token: None,
+                region: "auto".into(),
+            }),
+            ..Self::new(base)?
+        })
+    }
+
+    pub(crate) fn url(&self, name: &str) -> Url {
         let mut url = self.base.clone();
         url.set_path(&format!(
             "{}/{name}",
@@ -150,28 +176,38 @@ impl HttpSource {
         ));
         url
     }
-}
 
-impl Source for HttpSource {
-    fn get(&self, name: &str, limit: u64) -> Result<Vec<u8>, FetchError> {
-        let url = self.url(name);
-        let mut request = self.client.get(url.clone());
+    /// Send one request, signed if there are credentials. Any answer but success is an error.
+    pub(crate) fn send(
+        &self,
+        method: Method,
+        url: &Url,
+        headers: &[(&'static str, &str)],
+        body: Vec<u8>,
+    ) -> Result<Response, FetchError> {
+        let mut request = self.client.request(method.clone(), url.clone());
         if let Some(credentials) = &self.credentials {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(FetchError::fatal)?
                 .as_secs();
-            for (key, value) in credentials.sign(&url, now) {
+            for (key, value) in credentials.sign(method.as_str(), url, &body, now) {
                 request = request.header(key, value);
             }
+        }
+        for (key, value) in headers {
+            request = request.header(*key, *value);
+        }
+        if method == Method::PUT {
+            request = request.timeout(UPLOAD_TIMEOUT).body(body);
         }
         // Drop the address from errors. It can hold an account name.
         let response = request
             .send()
             .map_err(|err| FetchError::retry(err.without_url()))?;
         let status = response.status();
-        if status == StatusCode::OK {
-            return read_body(response, limit);
+        if status.is_success() {
+            return Ok(response);
         }
         let temporary = status.is_server_error()
             || matches!(
@@ -180,6 +216,7 @@ impl Source for HttpSource {
             );
         Err(FetchError {
             message: format!("server answered {status}"),
+            missing: status == StatusCode::NOT_FOUND,
             retry: temporary,
             after: response
                 .headers()
@@ -187,6 +224,19 @@ impl Source for HttpSource {
                 .and_then(|value| value.to_str().ok()?.trim().parse().ok())
                 .map(|secs| Duration::from_secs(secs).min(MAX_RETRY_AFTER)),
         })
+    }
+}
+
+impl Source for HttpSource {
+    fn get(&self, name: &str, limit: u64) -> Result<Vec<u8>, FetchError> {
+        let response = self.send(Method::GET, &self.url(name), &[], Vec::new())?;
+        if response.status() != StatusCode::OK {
+            return Err(FetchError::fatal(format!(
+                "server answered {}",
+                response.status()
+            )));
+        }
+        read_body(response, limit)
     }
 }
 
@@ -220,39 +270,58 @@ impl Credentials {
         }))
     }
 
-    /// Headers for a `GET` without a body, by AWS Signature Version 4.
-    fn sign(&self, url: &Url, unix_secs: u64) -> Vec<(&'static str, String)> {
+    /// Headers for a request by AWS Signature Version 4. A query must have its parameters in order
+    /// and encoded with [`encode`].
+    fn sign(
+        &self,
+        method: &str,
+        url: &Url,
+        body: &[u8],
+        unix_secs: u64,
+    ) -> Vec<(&'static str, String)> {
         let host = match (url.host_str().unwrap_or_default(), url.port()) {
             (host, Some(port)) => format!("{host}:{port}"),
             (host, None) => host.to_owned(),
         };
         let time = timestamp(unix_secs);
-        let empty = hex::encode(Sha256::digest([]));
         let mut headers = vec![
             ("host", host),
-            ("x-amz-content-sha256", empty),
+            ("x-amz-content-sha256", hex::encode(Sha256::digest(body))),
             ("x-amz-date", time.clone()),
         ];
         if let Some(token) = &self.session_token {
             headers.push(("x-amz-security-token", token.clone()));
         }
-        let authorization = self.authorization(&canonical_path(url.path()), &headers, &time);
+        let request = format!(
+            "{method}\n{}\n{}",
+            canonical_path(url.path()),
+            url.query().unwrap_or_default()
+        );
+        let authorization = self.authorization(&request, &headers, &time);
         // The client writes `host` itself.
         headers.remove(0);
         headers.push(("authorization", authorization));
         headers
     }
 
-    /// `headers` must be sorted by name.
-    fn authorization(&self, path: &str, headers: &[(&'static str, String)], time: &str) -> String {
+    /// `request` is the method, path and query. `headers` must be sorted by name.
+    fn authorization(
+        &self,
+        request: &str,
+        headers: &[(&'static str, String)],
+        time: &str,
+    ) -> String {
+        let body = headers
+            .iter()
+            .find(|(name, _)| *name == "x-amz-content-sha256")
+            .map_or("", |(_, hash)| hash);
         let canonical: String = headers
             .iter()
             .map(|(name, value)| format!("{name}:{value}\n"))
             .collect();
         let names = headers.iter().map(|(name, _)| *name).collect::<Vec<_>>();
         let names = names.join(";");
-        let empty = hex::encode(Sha256::digest([]));
-        let request = format!("GET\n{path}\n\n{canonical}\n{names}\n{empty}");
+        let request = format!("{request}\n{canonical}\n{names}\n{body}");
         let day = &time[..8];
         let scope = format!("{day}/{}/s3/aws4_request", self.region);
         let text = format!(
@@ -298,6 +367,18 @@ fn canonical_path(path: &str) -> String {
     out
 }
 
+/// Encode a query value the way AWS signs it.
+pub(crate) fn encode(value: &str) -> String {
+    value.bytes().fold(String::new(), |mut out, byte| {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+        out
+    })
+}
+
 fn hmac(key: &[u8], text: &str) -> Vec<u8> {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes keys of any size");
     mac.update(text.as_bytes());
@@ -305,7 +386,7 @@ fn hmac(key: &[u8], text: &str) -> Vec<u8> {
 }
 
 /// `YYYYMMDDTHHMMSSZ`, with the date from days since 1970 by the usual era arithmetic.
-fn timestamp(unix_secs: u64) -> String {
+pub(crate) fn timestamp(unix_secs: u64) -> String {
     let (days, secs) = (unix_secs / 86_400, unix_secs % 86_400);
     let shifted = days + 719_468;
     let (era, day_of_era) = (shifted / 146_097, shifted % 146_097);
@@ -363,13 +444,31 @@ mod tests {
             ),
             ("x-amz-date", time.clone()),
         ];
-        let authorization = credentials.authorization("/test.txt", &headers, &time);
+        let authorization = credentials.authorization("GET\n/test.txt\n", &headers, &time);
         assert!(
             authorization.ends_with(
                 "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
             ),
             "{authorization}"
         );
+    }
+
+    // "GET Bucket (List Objects)" from the same page.
+    #[test]
+    fn queries_are_signed() -> Result<()> {
+        let credentials = Credentials {
+            access_key: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            session_token: None,
+            region: "us-east-1".into(),
+        };
+        let url = Url::parse("https://examplebucket.s3.amazonaws.com/?max-keys=2&prefix=J")?;
+        let signed = credentials.sign("GET", &url, b"", 1_369_353_600);
+        assert!(signed.iter().any(|(_, value)| value.ends_with(
+            "Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+        )));
+        assert_eq!(encode("a/b+c=~"), "a%2Fb%2Bc%3D~");
+        Ok(())
     }
 
     #[test]
@@ -382,7 +481,7 @@ mod tests {
         };
         let now = 1_369_353_600;
         let sign = |credentials: &Credentials, url: &str| -> Result<Vec<(&str, String)>> {
-            Ok(credentials.sign(&Url::parse(url)?, now))
+            Ok(credentials.sign("GET", &Url::parse(url)?, b"", now))
         };
         let signed = sign(&credentials, "http://127.0.0.1:9000/b/date=2026/a%20b+c")?;
         let names: Vec<_> = signed.iter().map(|(name, _)| *name).collect();
@@ -397,7 +496,8 @@ mod tests {
         ];
         // AWS encodes characters that a URL may leave alone.
         let path = "/b/date%3D2026/a%20b%2Bc";
-        let expected = credentials.authorization(path, &headers, &timestamp(now));
+        let expected =
+            credentials.authorization(&format!("GET\n{path}\n"), &headers, &timestamp(now));
         assert_eq!(signed[2].1, expected);
         assert!(expected.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date,"));
         assert!(expected.contains("Credential=id/20130524/auto/s3/aws4_request,"));

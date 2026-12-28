@@ -17,21 +17,16 @@ const ATTEMPTS: u32 = 8;
 const FIRST_DELAY: Duration = Duration::from_millis(500);
 const MAX_DELAY: Duration = Duration::from_secs(30);
 
-/// Fetch one object, retrying what may pass. `check` sees the bytes before they are accepted.
-pub(super) fn get_with_retry(
-    source: &dyn Source,
+/// Run `work` until it succeeds, retrying what may pass.
+pub(super) fn with_retry<T>(
     name: &str,
-    limit: u64,
     stop: &AtomicBool,
-    check: impl Fn(&[u8]) -> Result<(), FetchError>,
-) -> Result<Vec<u8>, FetchError> {
+    work: impl Fn() -> Result<T, FetchError>,
+) -> Result<T, FetchError> {
     let mut delay = FIRST_DELAY;
     for attempt in 1.. {
-        let err = match source
-            .get(name, limit)
-            .and_then(|data| check(&data).map(|()| data))
-        {
-            Ok(data) => return Ok(data),
+        let err = match work() {
+            Ok(result) => return Ok(result),
             Err(err) => err,
         };
         if !err.retry || attempt == ATTEMPTS || stop.load(Ordering::Relaxed) {
@@ -49,6 +44,20 @@ pub(super) fn get_with_retry(
         delay = (delay * 2).min(MAX_DELAY);
     }
     unreachable!("the loop returns")
+}
+
+/// Fetch one object. `check` sees the bytes before they are accepted.
+pub(super) fn get_with_retry(
+    source: &dyn Source,
+    name: &str,
+    limit: u64,
+    stop: &AtomicBool,
+    check: impl Fn(&[u8]) -> Result<(), FetchError>,
+) -> Result<Vec<u8>, FetchError> {
+    with_retry(name, stop, || {
+        let data = source.get(name, limit)?;
+        check(&data).map(|()| data)
+    })
 }
 
 /// Fetch an object whose name is the hash of its contents.

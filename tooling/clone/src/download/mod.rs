@@ -3,6 +3,7 @@
 mod anchor;
 mod fetch;
 mod import;
+pub(crate) mod publish;
 mod raw;
 pub(crate) mod source;
 pub(crate) mod state;

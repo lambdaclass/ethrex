@@ -223,15 +223,29 @@ The client orders entries by header number, newest first, and takes the first on
 anchor source confirms. An entry that is not yet finalized is skipped. An entry on a
 different chain is reported and skipped. `--manifest` selects one entry.
 
-### Publishing (not built here)
+### Publishing
 
 `pack-dir --index` writes `index.json` next to the objects and keeps the newest three
 entries. It first runs the client's own checks on bodies and receipts, and reports the first
-block of the range that clients will be able to use. A publisher then uploads objects first, the index last, with any S3 tool. Objects
-can be deleted 48 hours after the last indexed manifest that needed them was removed, which
-leaves running downloads time to finish. A cleanup must not run between checking that a
-chunk exists and publishing an index that needs it, so the publisher checks all objects
-again just before uploading the index. The source node must be stopped, or a copy taken, while packing.
+block of the range that clients will be able to use. The source node must be stopped, or a copy
+taken, while packing.
+
+`clone publish` uploads what the bucket lacks, by listing it and comparing names and sizes. Each
+upload carries its SHA-256, which the server checks. It then lists the bucket again and
+replaces `index.json` only if every object of the snapshot is there. The order of writes is:
+objects, signature, `retired.json`, `index.json`, deletions, `retired.json`.
+
+`retired.json` maps each manifest that left the index to the time it left. It is written before
+the index, so an interruption can leave a listed snapshot in it, which is harmless: being listed
+counts, and the time is set again when the snapshot really leaves. An object is deleted only if
+
+- its name is a SHA-256, with or without `.sig`,
+- no listed snapshot uses it, nor one that left the index within the grace period, and
+- it was last written before the grace period, which protects unfinished uploads.
+
+The manifests in use are read back from the bucket and checked. If one cannot be read, nothing is
+deleted. All of this assumes one publisher per address. S3 has no lock that every provider
+supports, so the command only notices a changed index before it writes and before it deletes.
 
 Chunks are shared between snapshots whenever 8 MiB of file content is identical. Sealed
 history files should share well. The state file may not, since updates touch pages all over
@@ -435,14 +449,15 @@ once it has a network source. That is separate work.
   unfinished rewind, leftovers of an earlier attempt, and a node that catches up from the result.
 - A real node that starts from the result with default settings and catches up from a second
   node over devp2p.
+- Publishing against a small S3 server: shared chunks, cleanup over many rounds, a stop after every
+  possible write, unreadable indexes and manifests, dry runs.
 - Outside this repository's tests: end to end through a local S3 server with signed requests.
 - Timing on the generated chain, and on a Mainnet database when one is available.
 
 ## Later work
 
 Deltas between snapshots, a logical archive format, several mirrors, BitTorrent and peer
-sources, streaming the rebuild while downloading to avoid holding two copies, a publishing
-job, and Beacon light-client verification that removes trust in a remote beacon node.
+sources, streaming the rebuild while downloading to avoid holding two copies, and Beacon light-client verification that removes trust in a remote beacon node.
 
 ## Review record
 

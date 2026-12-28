@@ -42,8 +42,8 @@ and `ETHREX_CLONE_S3_REGION` (default `auto`, as R2 expects). The address is the
 objects is enough.
 
 To publish, add `--index` to `pack-dir`. It checks what clients will import and
-lists the newest three snapshots (`--keep`) in `objects/index.json`. Upload the
-other objects first and `index.json` last, with any S3 tool.
+lists the newest three snapshots (`--keep`) in `objects/index.json`. Then use
+[`clone publish`](#publishing-on-a-schedule).
 
 ### Signed snapshots
 
@@ -71,8 +71,50 @@ A publisher creates a key once and signs while packing. `pack-dir` prints the pu
 ethrex clone pack-dir "$SOURCE_DIR" ./objects --index --signing-key clone-key.pem
 ```
 
-The signature is the object `<manifest ID>.sig`. Upload it with the other objects, before
-`index.json`. Keep the private key off the snapshot host.
+The signature is the object `<manifest ID>.sig`. Keep the private key off the snapshot host.
+
+### Publishing on a schedule
+
+`clone publish` uploads the newest snapshot of a `pack-dir --index` directory.
+
+```sh
+export ETHREX_CLONE_S3_ACCESS_KEY_ID=... ETHREX_CLONE_S3_SECRET_ACCESS_KEY=...
+ethrex clone publish ./objects https://<account>.r2.cloudflarestorage.com/<bucket>/mainnet --dry-run
+```
+
+1. It uploads the chunks and manifests that the bucket does not hold yet, then the signature.
+2. It lists the bucket again and stops if anything of the snapshot is missing.
+3. It replaces `index.json`, which is what clients read to find the latest snapshots. It lists the
+   newest `--keep` (default 3).
+4. It deletes objects that no listed snapshot uses. A snapshot that left the index keeps its objects
+   for `--grace-hours` (default 24), so that running downloads can finish. `retired.json` records
+   when it left. Unknown objects also stay that long. Other names are never touched. If any
+   manifest in use cannot be read, nothing is deleted.
+
+An interruption at any point leaves the listed snapshots complete, and the next run continues.
+`--dry-run` only reports. With a snapshot every 12 hours and the defaults, the bucket holds five
+snapshots, and shared chunks only once. The token needs to read, write, list and delete objects.
+Never let two publishers use one address, and use an address without other data.
+
+[`publish.sh`](publish.sh) does a whole run: stop the node, pack and sign, start the node, publish.
+The node is down while packing, about 26 minutes for Mainnet. With systemd:
+
+```ini
+# /etc/systemd/system/ethrex-snapshot.service
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/ethrex-snapshot.env
+ExecStart=/opt/ethrex/tooling/clone/publish.sh
+
+# /etc/systemd/system/ethrex-snapshot.timer
+[Timer]
+OnCalendar=*-*-* 00,12:00:00
+[Install]
+WantedBy=timers.target
+```
+
+Keep `/etc/ethrex-snapshot.env` readable by root only. It holds the settings that the script
+lists, for example `STOP_NODE="systemctl stop ethrex"`.
 
 ## Local directory clone (Linux)
 

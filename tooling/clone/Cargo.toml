@@ -15,6 +15,7 @@ datadir = [
   "dep:ethrex-storage",
   "dep:hmac",
   "dep:pem",
+  "dep:quick-xml",
   "dep:rayon",
   "dep:reqwest",
   "dep:ring",
@@ -28,6 +29,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "time"], optio
 ethrex-crypto = { workspace = true, optional = true }
 ethrex-rlp = { workspace = true, optional = true }
 pem = { version = "3.0", optional = true }
+quick-xml = { version = "0.39", features = ["serialize"], optional = true }
 ring = { version = "0.17", optional = true }
 hmac = { version = "0.12", optional = true }
 rayon = { workspace = true, optional = true }
