@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo run --release -p ethrex --features quote --example quote_costs -- \
-//!     <datadir of the network> <blocks.rlp> <blocks to use> <blocks to pass over> <follow|alone>
+//!     <datadir of the network> <blocks.rlp> <blocks to use> <blocks to pass over> <follow|alone|profile|dump>
 //! ```
 //!
 //! **It writes to the datadir, of Mainnet. Give it a copy.** The file has to have the blocks after
@@ -12,7 +12,15 @@
 //! one, in turns. With `follow` the quotes follow the third. The first two show how much builders
 //! differ by themselves. Then the real block is imported and the next height begins.
 //!
+//! With `profile` one builder makes the block, and `after_block` and `update` run with their stacks
+//! sampled, into `after_block.folded` and `update.folded`. That needs the feature
+//! `cpu_profiling`. With `dump` nothing is built: the pools and the real swaps in them go to
+//! `pools.jsonl` and `swaps.jsonl`. The files are made in the directory `OUT` names, or here.
+//!
 //! Prints one line per measurement: `COST,<block>,<round>,<builder>,<what>,<value>`, times in µs.
+
+mod dump;
+mod profile;
 
 use ethrex::{
     initializers::{init_blockchain, init_store, regenerate_head_state},
@@ -30,11 +38,12 @@ use ethrex_common::{
 };
 use ethrex_config::networks::{Network, PublicNetwork};
 use ethrex_crypto::NativeCrypto;
-use ethrex_quote_engine::{BuildingQuotes, CORE, Order, QuoteEngine, WETH};
+use ethrex_quote_engine::{BuildingQuotes, CORE, Order, QuoteEngine, Snapshot, WETH};
 use ethrex_storage::Store;
 use eyre::{OptionExt, ensure};
 use std::{
     collections::HashMap,
+    io::Write,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -53,6 +62,10 @@ const TOKENS: usize = 100;
 const ROUNDS: usize = 6;
 /// Time between two builds, longer than any quote takes.
 const PAUSE: Duration = Duration::from_millis(60);
+/// Runs of `after_block` at each height when its stacks are sampled.
+const PROFILED: usize = 40;
+/// Longest wait for the quotes of a block.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 fn micros(time: Duration) -> f64 {
     time.as_secs_f64() * 1e6
@@ -111,14 +124,16 @@ async fn main() -> eyre::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [datadir, blocks, take, skip, mode] = &args[..] else {
         eyre::bail!(
-            "give a datadir, a file of blocks, how many, how many to pass over, and follow or alone"
+            "give a datadir, a file of blocks, how many, how many to pass over, and the mode"
         );
     };
-    let follow = match mode.as_str() {
-        "follow" => true,
-        "alone" => false,
-        _ => return Err(eyre::eyre!("follow or alone, not {mode}")),
-    };
+    let mode = mode.as_str();
+    ensure!(
+        ["follow", "alone", "profile", "dump"].contains(&mode),
+        "follow, alone, profile or dump, not {mode}"
+    );
+    let follow = mode == "follow";
+    let out = std::env::var("OUT").unwrap_or_else(|_| ".".to_owned());
     ensure!(
         !std::fs::metadata(datadir)?.permissions().readonly(),
         "{datadir} is read-only: give a copy"
@@ -182,6 +197,26 @@ async fn main() -> eyre::Result<()> {
         started.elapsed()
     );
 
+    if mode == "dump" {
+        let file = |name: &str| std::fs::File::create(Path::new(&out).join(name));
+        let mut to = std::io::BufWriter::new(file("pools.jsonl")?);
+        dump::pools(&mut to, &*engine.snapshot().ok_or_eyre("no quotes")?)?;
+        to.flush()?;
+        let mut to = std::io::BufWriter::new(file("swaps.jsonl")?);
+        for real in ahead.take(taken) {
+            let before = engine.snapshot().ok_or_eyre("no quotes")?;
+            let hash = real.hash();
+            import(real).await?;
+            let receipts = store.get_receipts_for_block_sync(&hash)?;
+            let logs: Vec<_> = receipts.iter().flat_map(|receipt| &receipt.logs).collect();
+            dump::swaps(&mut to, &before, &logs)?;
+            engine.update()?;
+        }
+        to.flush()?;
+        store.shutdown().await?;
+        return Ok(());
+    }
+
     let options = || BlockchainOptions {
         // The builder does not use what this warms, and it would run for every builder here.
         mempool_prewarm_enabled: false,
@@ -215,7 +250,27 @@ async fn main() -> eyre::Result<()> {
             }
         }
         let mut last = None;
-        for round in 0..ROUNDS {
+        if mode == "profile" {
+            id += 1;
+            let payload = template(&store, &real, id)?;
+            Arc::clone(&builders[0])
+                .initiate_payload_build(payload, id)
+                .await?;
+            tokio::time::sleep(PAUSE).await;
+            let built = builders[0].get_payload(id).await?;
+            let file = format!("{out}/after_block.folded");
+            profile::sampled(&file, || {
+                for round in 0..PROFILED {
+                    let started = Instant::now();
+                    engine.after_block(&built)?;
+                    let took = micros(started.elapsed());
+                    println!("COST,{number},{round},-,after_block,{took:.1}");
+                }
+                eyre::Ok(())
+            })??;
+            last = Some(built);
+        }
+        for round in 0..if mode == "profile" { 0 } else { ROUNDS } {
             for turn in 0..builders.len() {
                 let which = (turn + round + usize::try_from(number)?) % builders.len();
                 let builder = &builders[which];
@@ -293,9 +348,28 @@ async fn main() -> eyre::Result<()> {
         let started = Instant::now();
         import(real).await?;
         println!("COST,{number},0,-,import,{:.1}", micros(started.elapsed()));
-        let started = Instant::now();
-        engine.update()?;
-        println!("COST,{number},0,-,update,{:.1}", micros(started.elapsed()));
+        let update = || -> eyre::Result<()> {
+            let started = Instant::now();
+            std::thread::scope(|scope| {
+                // The first snapshot of a block comes before the sampled pools are ready.
+                scope.spawn(|| {
+                    let shown = |s: Arc<Snapshot>| s.number >= number;
+                    while !engine.snapshot().is_some_and(shown) && started.elapsed() < PATIENCE {
+                        std::thread::sleep(Duration::from_micros(20));
+                    }
+                    let took = micros(started.elapsed());
+                    println!("COST,{number},0,-,first quotes,{took:.1}");
+                });
+                engine.update()
+            })?;
+            println!("COST,{number},0,-,update,{:.1}", micros(started.elapsed()));
+            Ok(())
+        };
+        if mode == "profile" {
+            profile::sampled(&format!("{out}/update.folded"), update)??;
+        } else {
+            update()?;
+        }
     }
     let pools = engine.snapshot().ok_or_eyre("no quotes")?.pools.len();
     println!("NOTE,{pools} pools at the end");
