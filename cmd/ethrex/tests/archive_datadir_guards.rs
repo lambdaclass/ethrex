@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     path::{Path, PathBuf},
-    process::{Command, ExitStatus},
+    process::{Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 
@@ -18,8 +18,8 @@ use ethrex_common::{
 };
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::{
-    ArchiveBackend, EngineType, SNAPSHOT_SYNC_DIR, SNAPSHOT_SYNC_JOURNAL_FILE, Store,
-    has_archive_read_only,
+    ArchiveBackend, DATADIR_LOCK_FILENAME, EngineType, SNAPSHOT_SYNC_DIR,
+    SNAPSHOT_SYNC_JOURNAL_FILE, Store, has_archive_read_only,
 };
 
 /// Longer than any of these runs takes, unless a node starts that should have refused to.
@@ -73,7 +73,9 @@ fn ethrex_with_env(
     }
     let log = tempfile::NamedTempFile::new().expect("create a log");
     let file = || File::options().append(true).open(log.path()).expect("open");
+    // Whatever it asks is answered with nothing, which declines it.
     let mut child = run
+        .stdin(Stdio::null())
         .stdout(file())
         .stderr(file())
         .spawn()
@@ -340,6 +342,19 @@ fn an_unfinished_snapshot_restore_is_left_alone() {
         assert_refused(&run, "a snapshot restore into it is not finished");
         assert!(run.text.contains("ethrex archive snapshot-sync"));
         assert!(contents(&base) == before, "{command:?} changed files");
+    }
+
+    // Asked whether to remove the database, which takes its lock, and declined.
+    let without_lock = |mut files: BTreeMap<PathBuf, Vec<u8>>| {
+        files.retain(|path, _| !path.ends_with(DATADIR_LOCK_FILENAME));
+        files
+    };
+    let before = without_lock(before);
+    for command in ["import", "import-bench"] {
+        let run = ethrex(&base, &["--archive"], &[command, "--removedb", &chain]);
+        assert_refused(&run, "a snapshot restore into it is not finished");
+        assert!(run.text.contains("Operation canceled"), "{}", run.text);
+        assert!(without_lock(contents(&base)) == before, "{command}");
     }
 }
 

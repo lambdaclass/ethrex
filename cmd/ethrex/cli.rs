@@ -1641,11 +1641,14 @@ impl Subcommand {
                     )?;
                 }
                 let held_lock = if removedb {
-                    remove_db_locked(
+                    let lock = remove_db_locked(
                         &effective_datadir,
                         opts.force,
                         Some(&opts.authrpc_jwtsecret),
-                    )?
+                    )?;
+                    // It is still there if the user declined to remove the database.
+                    crate::labs_self_heal::refuse_unfinished_snapshot_restore(&effective_datadir)?;
+                    lock
                 } else {
                     None
                 };
@@ -1735,11 +1738,14 @@ impl Subcommand {
                     )?;
                 }
                 let held_lock = if removedb {
-                    remove_db_locked(
+                    let lock = remove_db_locked(
                         &effective_datadir,
                         opts.force,
                         Some(&opts.authrpc_jwtsecret),
-                    )?
+                    )?;
+                    // It is still there if the user declined to remove the database.
+                    crate::labs_self_heal::refuse_unfinished_snapshot_restore(&effective_datadir)?;
+                    lock
                 } else {
                     None
                 };
