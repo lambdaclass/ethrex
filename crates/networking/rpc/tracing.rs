@@ -1126,8 +1126,9 @@ impl RawRpcHandler for TraceCallRequest {
                 // A missing nonce comes from the resolved block's committed state when
                 // available (keyed by `block_hash`, never re-resolving `block_number` against
                 // a concurrent FCU); when the block's state is not stored (the replay case),
-                // leave nonce unset instead of failing before replay.
-                if transaction.nonce.is_none() {
+                // leave nonce unset instead of failing before replay. The EVM fills in a frame
+                // transaction's from the state it runs on, which may be of mid-block.
+                if transaction.nonce.is_none() && !transaction.is_frame() {
                     transaction.nonce =
                         match storage.get_account_info_by_hash(block_hash, transaction.from) {
                             Ok(info) => info.map(|i| i.nonce),
@@ -1321,9 +1322,11 @@ impl RpcHandler for TraceCallRequest {
         // Fill the nonce from account state when the caller omits it, matching geth's
         // `ToMessage` (`args.Nonce = db.GetNonce(from)`) and `eth_estimateGas`. Without this
         // the VM's nonce check compares the account's real nonce against a default of 0 and
-        // rejects the call.
+        // rejects the call. The EVM fills in a frame transaction's from the state it runs on,
+        // which may be of mid-block.
         let mut transaction = match self.transaction.nonce {
             Some(_) => self.transaction.clone(),
+            None if self.transaction.is_frame() => self.transaction.clone(),
             None => {
                 let nonce = match context
                     .storage

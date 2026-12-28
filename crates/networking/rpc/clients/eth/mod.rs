@@ -16,8 +16,8 @@ use errors::{EthClientError, RpcRequestError};
 use ethrex_common::{
     Address, H256, U256,
     types::{
-        AuthorizationTupleEntry, BlobsBundle, Block, GenericTransaction, TxKind,
-        block_execution_witness::RpcExecutionWitness,
+        AuthorizationTupleEntry, BlobsBundle, Block, GenericTransaction, TxKind, TxType,
+        block_execution_witness::RpcExecutionWitness, transaction::GenericTransactionError,
     },
     utils::decode_hex,
 };
@@ -72,7 +72,13 @@ pub const ERROR_FUNCTION_SELECTOR: [u8; 4] = [0x08, 0xc3, 0x79, 0xa0];
 ///
 /// Split out from [`EthClient::estimate_gas`] so the field set can be asserted on: an
 /// omitted field is not a smaller question, it is a different one.
+///
+/// Fails for a frame transaction, whose gas is what its frames declare: nodes do not estimate
+/// it, and the fields sent here would ask about another transaction.
 pub fn estimate_gas_call_object(transaction: GenericTransaction) -> Result<Value, EthClientError> {
+    if transaction.is_frame() {
+        return Err(GenericTransactionError::InvalidTxType(TxType::Frame).into());
+    }
     let to = match transaction.to {
         TxKind::Call(addr) => Some(format!("{addr:#x}")),
         TxKind::Create => None,
@@ -719,6 +725,22 @@ mod estimate_gas_call_object_tests {
     //! out of gas at exactly its own estimate — which is how the L2 fee-token
     //! integration test failed.
     use super::*;
+
+    /// The call object holds no frames, so asking about a frame transaction with it would get
+    /// the gas of another one.
+    #[test]
+    fn a_frame_transaction_has_no_estimate_call_object() {
+        let tx = GenericTransaction {
+            frames: Some(vec![]),
+            ..eip1559_tx()
+        };
+        assert!(matches!(
+            estimate_gas_call_object(tx),
+            Err(EthClientError::GenericTransactionError(
+                GenericTransactionError::InvalidTxType(TxType::Frame)
+            ))
+        ));
+    }
 
     fn eip1559_tx() -> GenericTransaction {
         GenericTransaction {

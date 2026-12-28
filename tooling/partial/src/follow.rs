@@ -392,12 +392,13 @@ impl Follower {
                     continue;
                 }
             };
+            let blob_base_fee = blob_base_fee(header.header(), self.shared.chain_config());
             let located = self.shared.read(|state| state.txs().located_in(block.hash));
             for (hash, index) in located {
                 let Ok(index) = usize::try_from(index) else {
                     continue;
                 };
-                if let Some(receipt) = receipts.receipt(&body, index) {
+                if let Some(receipt) = receipts.receipt(&body, index, blob_base_fee) {
                     self.shared
                         .update(|state| state.txs_mut().set_receipt(hash, receipt));
                 }
@@ -459,6 +460,7 @@ mod tests {
 
     use ethrex_common::types::{GenericTransaction, TxKind};
     use ethrex_common::{H256, U256};
+    use ethrex_crypto::NativeCrypto;
     use tokio::sync::{Mutex as AsyncMutex, watch};
     use tokio_util::sync::CancellationToken;
 
@@ -860,6 +862,76 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A transaction that carries blobs SHALL be refused, whatever its type, and neither kept
+    /// nor sent to a peer: this node has no sidecar to serve with it. A frame transaction
+    /// without blobs is taken.
+    #[tokio::test]
+    async fn a_transaction_with_blobs_is_neither_kept_nor_broadcast() {
+        use ethrex_common::types::{EIP4844Transaction, Frame, FrameTransaction, Transaction};
+        let h = harness(vec![], ProofMode::Off).await;
+        let frame_transaction = |blob_versioned_hashes| {
+            Transaction::FrameTransaction(FrameTransaction {
+                chain_id: h.node.chain_id(),
+                sender: ethrex_common::Address::repeat_byte(0x11),
+                frames: vec![Frame {
+                    mode: 1,
+                    flags: 3,
+                    gas_limit: 50_000,
+                    ..Default::default()
+                }],
+                blob_versioned_hashes,
+                ..Default::default()
+            })
+        };
+        let hashes = vec![H256::repeat_byte(1)];
+        let blob_transaction = Transaction::EIP4844Transaction(EIP4844Transaction {
+            chain_id: h.node.chain_id(),
+            blob_versioned_hashes: hashes.clone(),
+            signature_r: U256::one(),
+            signature_s: U256::one(),
+            ..Default::default()
+        });
+        for tx in [blob_transaction, frame_transaction(hashes)] {
+            let result = h.node.submit(&tx.encode_canonical_to_vec()).await;
+            assert!(
+                matches!(&result, Err(NodeError::InvalidTransaction(reason))
+                    if reason == "blob transactions are not relayed by this node"),
+                "{result:?}"
+            );
+            assert!(h.node.transaction(tx.hash(&NativeCrypto)).is_none());
+            assert!(!h.shared.read(|state| state.txs().has_pending()));
+            assert!(h.peers.broadcasts.lock().unwrap().is_empty());
+        }
+
+        let tx = frame_transaction(vec![]);
+        let hash = h.node.submit(&tx.encode_canonical_to_vec()).await.unwrap();
+        assert!(matches!(
+            h.node.transaction(hash),
+            Some(crate::txbook::SubmittedTx::Pending(_))
+        ));
+        assert_eq!(*h.peers.broadcasts.lock().unwrap(), vec![tx]);
+    }
+
+    /// `eth_estimateGas` SHALL refuse a frame transaction, one that looks like a plain
+    /// transfer but for its type included.
+    #[tokio::test]
+    async fn estimate_gas_refuses_a_frame_transaction() {
+        let h = harness(vec![], ProofMode::Off).await;
+        let to = h.world.lock().await.signer(1).address;
+        for call in [
+            serde_json::json!({ "type": "0x6", "to": to }),
+            serde_json::json!({ "frames": [] }),
+        ] {
+            let request = ethrex_rpc::utils::RpcRequest::new("eth_estimateGas", Some(vec![call]));
+            let result = crate::rpc::dispatch(&request, &h.node).await;
+            assert!(
+                matches!(&result, Err(ethrex_rpc::utils::RpcErr::BadParams(reason))
+                    if reason == "eth_estimateGas does not support frame transactions"),
+                "{result:?}"
+            );
+        }
     }
 
     fn mock_proof(origin: H256, head: H256, chain_id: u64) -> SignedExecutionProof {

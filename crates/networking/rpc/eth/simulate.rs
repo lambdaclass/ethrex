@@ -101,7 +101,8 @@ pub struct SimulateCallResult {
     /// Gas consumed before refunds.
     #[serde(with = "serde_utils::u64::hex_str")]
     pub max_used_gas: u64,
-    /// Always serialized; empty for failed calls.
+    /// Always serialized; empty for failed calls, except those of the frames of a frame
+    /// transaction that did not fail.
     pub logs: Vec<RpcLog>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<SimulateCallErrorJson>,
@@ -593,7 +594,9 @@ fn validation_error_code(error: &TxValidationError) -> i32 {
         | TxValidationError::Type3TxContractCreation
         | TxValidationError::Type4TxPreFork
         | TxValidationError::Type4TxAuthorizationListIsEmpty
-        | TxValidationError::Type4TxContractCreation => -32602,
+        | TxValidationError::Type4TxContractCreation
+        | TxValidationError::FrameTxPreFork
+        | TxValidationError::InvalidFrameTransactionFormat(_) => -32602,
         // The spec's table has no code for the rest (an explicit gas above the EIP-7825
         // cap, say), and geth answers them from `txValidationError`'s default, which is
         // also an internal error.

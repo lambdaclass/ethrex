@@ -5443,7 +5443,23 @@ mod serde_impl {
         where
             S: serde::Serializer,
         {
-            let mut struct_serializer = serializer.serialize_struct("Eip1559Transaction", 14)?;
+            self.serialize_with_gas_price(U256::from(self.max_fee_per_gas), serializer)
+        }
+    }
+
+    impl EIP1559Transaction {
+        /// Serializes the transaction with `gas_price` as its `gasPrice`: its fee cap while
+        /// it is in no block, which is what its [`Serialize`] gives, and what it pays per gas
+        /// in the block that includes it.
+        pub fn serialize_with_gas_price<S>(
+            &self,
+            gas_price: U256,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            let mut struct_serializer = serializer.serialize_struct("Eip1559Transaction", 15)?;
             struct_serializer.serialize_field("type", &TxType::EIP1559)?;
             struct_serializer.serialize_field("nonce", &format!("{:#x}", self.nonce))?;
             struct_serializer.serialize_field("to", &self.to)?;
@@ -5456,8 +5472,7 @@ mod serde_impl {
             )?;
             struct_serializer
                 .serialize_field("maxFeePerGas", &format!("{:#x}", self.max_fee_per_gas))?;
-            struct_serializer
-                .serialize_field("gasPrice", &format!("{:#x}", self.max_fee_per_gas))?;
+            struct_serializer.serialize_field("gasPrice", &format!("{gas_price:#x}"))?;
             struct_serializer.serialize_field(
                 "accessList",
                 &self
@@ -5481,7 +5496,22 @@ mod serde_impl {
         where
             S: serde::Serializer,
         {
-            let mut struct_serializer = serializer.serialize_struct("Eip4844Transaction", 15)?;
+            self.serialize_with_gas_price(U256::from(self.max_fee_per_gas), serializer)
+        }
+    }
+
+    impl EIP4844Transaction {
+        /// Serializes the transaction with `gas_price` as its `gasPrice` (see
+        /// [`EIP1559Transaction::serialize_with_gas_price`]).
+        pub fn serialize_with_gas_price<S>(
+            &self,
+            gas_price: U256,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            let mut struct_serializer = serializer.serialize_struct("Eip4844Transaction", 17)?;
             struct_serializer.serialize_field("type", &TxType::EIP4844)?;
             struct_serializer.serialize_field("nonce", &format!("{:#x}", self.nonce))?;
             struct_serializer.serialize_field("to", &self.to)?;
@@ -5494,8 +5524,7 @@ mod serde_impl {
             )?;
             struct_serializer
                 .serialize_field("maxFeePerGas", &format!("{:#x}", self.max_fee_per_gas))?;
-            struct_serializer
-                .serialize_field("gasPrice", &format!("{:#x}", self.max_fee_per_gas))?;
+            struct_serializer.serialize_field("gasPrice", &format!("{gas_price:#x}"))?;
             struct_serializer.serialize_field(
                 "maxFeePerBlobGas",
                 &format!("{:#x}", self.max_fee_per_blob_gas),
@@ -5525,7 +5554,22 @@ mod serde_impl {
         where
             S: serde::Serializer,
         {
-            let mut struct_serializer = serializer.serialize_struct("Eip7702Transaction", 15)?;
+            self.serialize_with_gas_price(U256::from(self.max_fee_per_gas), serializer)
+        }
+    }
+
+    impl EIP7702Transaction {
+        /// Serializes the transaction with `gas_price` as its `gasPrice` (see
+        /// [`EIP1559Transaction::serialize_with_gas_price`]).
+        pub fn serialize_with_gas_price<S>(
+            &self,
+            gas_price: U256,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            let mut struct_serializer = serializer.serialize_struct("Eip7702Transaction", 16)?;
             struct_serializer.serialize_field("type", &TxType::EIP7702)?;
             struct_serializer.serialize_field("nonce", &format!("{:#x}", self.nonce))?;
             struct_serializer.serialize_field("to", &self.to)?;
@@ -5538,8 +5582,7 @@ mod serde_impl {
             )?;
             struct_serializer
                 .serialize_field("maxFeePerGas", &format!("{:#x}", self.max_fee_per_gas))?;
-            struct_serializer
-                .serialize_field("gasPrice", &format!("{:#x}", self.max_fee_per_gas))?;
+            struct_serializer.serialize_field("gasPrice", &format!("{gas_price:#x}"))?;
             struct_serializer.serialize_field(
                 "accessList",
                 &self
@@ -5605,7 +5648,22 @@ mod serde_impl {
         where
             S: serde::Serializer,
         {
-            let mut struct_serializer = serializer.serialize_struct("FeeTokenTransaction", 15)?;
+            self.serialize_with_gas_price(U256::from(self.max_fee_per_gas), serializer)
+        }
+    }
+
+    impl FeeTokenTransaction {
+        /// Serializes the transaction with `gas_price` as its `gasPrice` (see
+        /// [`EIP1559Transaction::serialize_with_gas_price`]).
+        pub fn serialize_with_gas_price<S>(
+            &self,
+            gas_price: U256,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            let mut struct_serializer = serializer.serialize_struct("FeeTokenTransaction", 16)?;
             struct_serializer.serialize_field("type", &TxType::FeeToken)?;
             struct_serializer.serialize_field("nonce", &format!("{:#x}", self.nonce))?;
             struct_serializer.serialize_field("to", &self.to)?;
@@ -5618,8 +5676,7 @@ mod serde_impl {
             )?;
             struct_serializer
                 .serialize_field("maxFeePerGas", &format!("{:#x}", self.max_fee_per_gas))?;
-            struct_serializer
-                .serialize_field("gasPrice", &format!("{:#x}", self.max_fee_per_gas))?;
+            struct_serializer.serialize_field("gasPrice", &format!("{gas_price:#x}"))?;
             struct_serializer.serialize_field(
                 "accessList",
                 &self
@@ -6184,6 +6241,15 @@ mod serde_impl {
         pub blobs: Vec<Bytes>,
         #[serde(default, with = "crate::serde_utils::u64::hex_str_opt")]
         pub chain_id: Option<u64>,
+        /// The frames of an EIP-8141 frame transaction.
+        #[serde(default)]
+        pub frames: Option<Vec<FrameEntry>>,
+        /// The fee budget of an EIP-8141 frame transaction, which has no fee cap per gas.
+        #[serde(default)]
+        pub max_fee: Option<U256>,
+        /// The reserved nonce keys of an EIP-8141 frame transaction.
+        #[serde(default)]
+        pub nonce_keys: Vec<U256>,
         // rename is needed here so we dont attempt to deserialize the `input` field rather than the remainder of the fields
         #[serde(
             flatten,
@@ -6192,6 +6258,79 @@ mod serde_impl {
             serialize_with = "crate::serde_utils::bytes::serialize"
         )]
         pub input: Bytes,
+    }
+
+    impl GenericTransaction {
+        /// Whether this is an EIP-8141 frame transaction: its type says so, or it has a field
+        /// that only frame transactions have.
+        pub fn is_frame(&self) -> bool {
+            self.r#type == TxType::Frame
+                || self.frames.is_some()
+                || self.max_fee.is_some()
+                || !self.nonce_keys.is_empty()
+        }
+
+        /// The frame transaction this describes, with the given values for the chain id, nonce
+        /// and fee budget it leaves out. Its sender is `from`.
+        ///
+        /// Fails rather than dropping anything it cannot carry: without frames, with a field
+        /// that a frame transaction does not have, with a budget of 2**128 or more, with a
+        /// malformed proof claim, and when `gas`, the most it may use, is below its `max_gas`,
+        /// which only the budgets of its frames can lower. Running it checks the rest of
+        /// [`FrameTransaction::validate_static_constraints`].
+        pub fn to_frame_transaction(
+            &self,
+            default_chain_id: u64,
+            default_nonce: u64,
+            default_max_fee: U256,
+        ) -> Result<FrameTransaction, GenericTransactionError> {
+            let invalid = |reason: String| Err(GenericTransactionError::InvalidField(reason));
+            let foreign_fields = [
+                ("to", matches!(self.to, TxKind::Call(_))),
+                ("value", !self.value.is_zero()),
+                ("input", !self.input.is_empty()),
+                ("gasPrice", !self.gas_price.is_zero()),
+                ("maxFeePerGas", self.max_fee_per_gas.is_some()),
+                ("maxFeePerBlobGas", self.max_fee_per_blob_gas.is_some()),
+                ("accessList", !self.access_list.is_empty()),
+                ("authorizationList", self.authorization_list.is_some()),
+                ("feeToken", self.fee_token.is_some()),
+                ("blobs", !self.blobs.is_empty()),
+            ];
+            if let Some((field, _)) = foreign_fields.iter().find(|(_, is_set)| *is_set) {
+                return invalid(format!("a frame transaction has no {field}"));
+            }
+            let frames = match self.frames.as_deref() {
+                None => return Err(GenericTransactionError::MissingField("frames".to_owned())),
+                Some([]) => return invalid("frames is empty".to_owned()),
+                Some(frames) => frames.iter().cloned().map(Frame::from).collect(),
+            };
+            let max_fee = self.max_fee.unwrap_or(default_max_fee);
+            if max_fee > U256::from(u128::MAX) {
+                return invalid("maxFee must be below 2**128".to_owned());
+            }
+            let tx = FrameTransaction {
+                chain_id: self.chain_id.unwrap_or(default_chain_id),
+                nonce_keys: self.nonce_keys.clone(),
+                nonce: self.nonce.unwrap_or(default_nonce),
+                sender: self.from,
+                frames,
+                max_fee,
+                max_priority_fee_per_gas: self.max_priority_fee_per_gas.unwrap_or_default().into(),
+                blob_versioned_hashes: self.blob_versioned_hashes.clone(),
+                ..Default::default()
+            };
+            if let Err(err) = tx.check_claims() {
+                return invalid(format!("frame proof claim: {err}"));
+            }
+            let max_gas = tx.max_gas();
+            if let Some(gas) = self.gas.filter(|gas| *gas < max_gas) {
+                return invalid(format!(
+                    "the frames take up to {max_gas} gas, above the limit of {gas}"
+                ));
+            }
+            Ok(tx)
+        }
     }
 
     /// Calls ignore `type`, so any byte is accepted and a value that is not a known type falls back to the default.
@@ -6262,6 +6401,7 @@ mod serde_impl {
                 wrapper_version: None,
                 chain_id: Some(value.chain_id),
                 from: Address::default(),
+                ..Default::default()
             }
         }
     }
@@ -6322,6 +6462,7 @@ mod serde_impl {
                 wrapper_version: None,
                 chain_id: Some(value.chain_id),
                 from: Address::default(),
+                ..Default::default()
             }
         }
     }
@@ -6417,6 +6558,7 @@ mod serde_impl {
                 wrapper_version: None,
                 chain_id: Some(value.chain_id),
                 from: Address::default(),
+                ..Default::default()
             }
         }
     }
@@ -6485,6 +6627,7 @@ mod serde_impl {
                 wrapper_version: None,
                 chain_id: Some(value.chain_id),
                 from: value.from,
+                ..Default::default()
             }
         }
     }
@@ -6545,6 +6688,7 @@ mod serde_impl {
                 chain_id: Some(value.chain_id),
                 from: Address::default(),
                 wrapper_version: None,
+                ..Default::default()
             }
         }
     }
@@ -6606,6 +6750,7 @@ mod serde_impl {
                 wrapper_version: None,
                 chain_id: None,
                 input: value.data,
+                ..Default::default()
             }
         }
     }
@@ -6638,6 +6783,7 @@ mod serde_impl {
                 wrapper_version: None,
                 chain_id: Some(value.chain_id),
                 input: value.data,
+                ..Default::default()
             }
         }
     }
@@ -6662,33 +6808,25 @@ mod serde_impl {
             Self {
                 r#type: TxType::Frame,
                 nonce: Some(value.nonce),
-                to: TxKind::Call(value.sender),
+                // Only its frames have a target, a value and data.
+                to: TxKind::Create,
                 from: value.sender,
                 gas: Some(value.max_gas()),
-                value: U256::zero(),
-                // The frame transaction caps its total fee, not a price per gas;
-                // its per-gas share of the budget stands in for the cap here.
-                gas_price: value.max_fee_per_gas_share(),
-                // `GenericTransaction` keeps these as `u64`, and `U256::as_u64`
-                // panics rather than truncating, so saturate: this conversion feeds
-                // RPC and simulation shapes, and a fee this large is unaffordable at
-                // any balance, so the clamp cannot change an outcome.
+                // `GenericTransaction` keeps this as `u64`, and `U256::as_u64` panics rather
+                // than truncating, so saturate: this conversion feeds RPC and simulation
+                // shapes, and a fee this large is unaffordable at any balance, so the clamp
+                // cannot change an outcome.
                 max_priority_fee_per_gas: Some(
                     u64::try_from(value.max_priority_fee_per_gas).unwrap_or(u64::MAX),
                 ),
-                max_fee_per_gas: Some(
-                    u64::try_from(value.max_fee_per_gas_share()).unwrap_or(u64::MAX),
-                ),
-                // Blob gas is paid from the same budget: there is no blob fee cap.
-                max_fee_per_blob_gas: None,
-                access_list: vec![],
-                fee_token: None,
-                authorization_list: None,
                 blob_versioned_hashes: value.blob_versioned_hashes,
-                blobs: vec![],
-                wrapper_version: None,
                 chain_id: Some(value.chain_id),
-                input: Bytes::new(),
+                frames: Some(value.frames.iter().map(FrameEntry::from).collect()),
+                // One budget for all its gas, blob gas included, in place of a price or a cap
+                // per gas.
+                max_fee: Some(value.max_fee),
+                nonce_keys: value.nonce_keys,
+                ..Default::default()
             }
         }
     }
@@ -7161,11 +7299,159 @@ mod tests {
             wrapper_version: None,
             chain_id: Default::default(),
             authorization_list: None,
+            ..Default::default()
         };
         assert_eq!(
             deserialized_generic_transaction,
             serde_json::from_str(generic_transaction).unwrap()
         )
+    }
+
+    /// A frame transaction of a proof frame, a self-verifying frame and a frame that sends
+    /// value, with a blob.
+    fn frame_transaction() -> FrameTransaction {
+        FrameTransaction {
+            chain_id: 9,
+            nonce: 4,
+            sender: Address::repeat_byte(0x11),
+            frames: vec![
+                Frame {
+                    mode: 3,
+                    target: Some(Address::repeat_byte(0x33)),
+                    gas_limit: 7_000,
+                    data: [&[32, 32][..], &[1; 64], &[2; 10]].concat().into(),
+                    ..Default::default()
+                },
+                Frame {
+                    mode: 1,
+                    flags: 3,
+                    gas_limit: 50_000,
+                    ..Default::default()
+                },
+                Frame {
+                    mode: 2,
+                    target: Some(Address::repeat_byte(0x22)),
+                    gas_limit: 80_000,
+                    state_gas_limit: 25_000,
+                    value: U256::from(5),
+                    data: Bytes::from_static(&[1, 2]),
+                    ..Default::default()
+                },
+            ],
+            max_fee: U256::from(u128::MAX),
+            max_priority_fee_per_gas: U256::from(3),
+            blob_versioned_hashes: vec![H256::repeat_byte(1)],
+            ..Default::default()
+        }
+    }
+
+    /// The call object of a frame transaction SHALL name no recipient, carry its frames,
+    /// budget and nonce keys, and describe that same transaction, whatever the defaults.
+    #[test]
+    fn the_call_object_of_a_frame_transaction_describes_it() {
+        let plain = frame_transaction();
+        let with_nonce_keys = FrameTransaction {
+            nonce_keys: vec![U256::one(), U256::MAX],
+            ..frame_transaction()
+        };
+        for tx in [plain, with_nonce_keys] {
+            let generic = GenericTransaction::from(Transaction::FrameTransaction(tx.clone()));
+            assert_eq!(generic.to, TxKind::Create);
+            assert_eq!(generic.from, tx.sender);
+            assert_eq!(generic.max_fee, Some(tx.max_fee));
+            assert_eq!(generic.nonce_keys, tx.nonce_keys);
+            let frames: Vec<Frame> = generic
+                .frames
+                .iter()
+                .flatten()
+                .cloned()
+                .map(Frame::from)
+                .collect();
+            assert_eq!(frames, tx.frames);
+            assert!(generic.is_frame());
+            let read = generic
+                .to_frame_transaction(1, 1, U256::one())
+                .expect("the same transaction");
+            assert_eq!(read, tx);
+        }
+    }
+
+    /// What a frame call object leaves out SHALL take the defaults, and `gas` SHALL bound what
+    /// its frames may use. It reads as the frame transaction JSON does.
+    #[test]
+    fn a_frame_call_object_takes_the_defaults_and_is_bounded_by_its_gas() {
+        let read = |json: serde_json::Value| -> GenericTransaction {
+            serde_json::from_value(json).unwrap()
+        };
+        let object = serde_json::json!({
+            "from": Address::repeat_byte(0x11),
+            "frames": [{
+                "mode": "0x2", "flags": "0x0", "executionGas": "0x155d5",
+                "stateGas": "0x7", "value": "0x1", "data": "0xab",
+            }],
+        });
+        let tx = read(object.clone())
+            .to_frame_transaction(9, 4, U256::from(6))
+            .unwrap();
+        let expected = FrameTransaction {
+            chain_id: 9,
+            nonce: 4,
+            sender: Address::repeat_byte(0x11),
+            frames: vec![Frame {
+                mode: 2,
+                gas_limit: 0x155d5,
+                state_gas_limit: 7,
+                value: U256::one(),
+                data: Bytes::from_static(&[0xab]),
+                ..Default::default()
+            }],
+            max_fee: U256::from(6),
+            ..Default::default()
+        };
+        assert_eq!(tx, expected);
+
+        let with_gas = |gas: u64| {
+            let mut object = object.clone();
+            object["gas"] = format!("{gas:#x}").into();
+            read(object).to_frame_transaction(9, 4, U256::from(6))
+        };
+        let max_gas = expected.max_gas();
+        assert_eq!(with_gas(max_gas).unwrap(), expected);
+        assert_eq!(with_gas(u64::MAX).unwrap(), expected);
+        let error = with_gas(max_gas - 1).unwrap_err().to_string();
+        assert!(error.contains("above the limit"), "{error}");
+
+        // Budgets past 64 bits in all are above every limit but the last.
+        let mut object = object;
+        object["frames"][0]["executionGas"] = "0xffffffffffffffff".into();
+        object["gas"] = "0xfffffffffffffffe".into();
+        let error = read(object).to_frame_transaction(9, 4, U256::zero());
+        assert!(error.is_err());
+    }
+
+    /// A call object is one of a frame transaction only by its type or by a field that no
+    /// other type has, and SHALL read as before without them.
+    #[test]
+    fn only_frame_fields_make_a_frame_call_object() {
+        let read = |json: &str| serde_json::from_str::<GenericTransaction>(json).unwrap();
+        for json in [
+            r#"{"type":"0x6"}"#,
+            r#"{"frames":[]}"#,
+            r#"{"maxFee":"0x0"}"#,
+            r#"{"nonceKeys":["0x0"]}"#,
+        ] {
+            assert!(read(json).is_frame(), "{json}");
+        }
+        for json in [
+            r#"{}"#,
+            r#"{"nonceKeys":[]}"#,
+            r#"{"frames":null,"maxFee":null}"#,
+            r#"{"type":"0x3","blobVersionedHashes":[],"maxFeePerGas":"0x1"}"#,
+        ] {
+            let call = read(json);
+            assert!(!call.is_frame(), "{json}");
+            assert_eq!((call.frames, call.max_fee), (None, None));
+        }
     }
 
     #[test]
@@ -7231,6 +7517,7 @@ mod tests {
             wrapper_version: None,
             chain_id: Default::default(),
             authorization_list: None,
+            ..Default::default()
         };
         assert_eq!(
             deserialized_generic_transaction,

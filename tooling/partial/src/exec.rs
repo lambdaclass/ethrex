@@ -296,7 +296,12 @@ impl Runner {
         tx: &GenericTransaction,
     ) -> Result<Executed<Result<ExecutionResult, EvmError>>, Misses> {
         let mut tx = tx.clone();
-        let gas = tx.gas.unwrap_or_else(|| self.ceiling());
+        let mut gas = tx.gas.unwrap_or_else(|| self.ceiling());
+        // A frame transaction may use what its frames declare, whatever gas the call names, and
+        // is refused above this.
+        if tx.is_frame() {
+            gas = gas.min(self.gas_cap);
+        }
         tx.gas = Some(self.affordable_gas(&tx, gas));
         let result = self.simulate(&tx, ExecutionGasCap::Lifted);
         let read = self.db.finish()?;
@@ -450,6 +455,41 @@ mod tests {
             }
         }
         panic!("discovery did not converge");
+    }
+
+    /// The frames of a frame transaction declare the gas it may use, so a call SHALL be
+    /// refused when that is above the gas cap, also when it names a `gas` above it.
+    #[tokio::test]
+    async fn a_frame_call_is_bounded_by_the_gas_cap() {
+        // 12_000 + 475 of fixed costs and the frame's 50_000.
+        const MAX_GAS: u64 = 62_475;
+        let genesis: Genesis =
+            serde_json::from_str(include_str!("../../../fixtures/genesis/l1-hegota.json")).unwrap();
+        let world = World::new().await;
+        for gas in [None, Some(u64::MAX)] {
+            let tx: GenericTransaction = serde_json::from_value(serde_json::json!({
+                "from": world.signer(0).address,
+                "gas": gas.map(|gas| format!("{gas:#x}")),
+                "frames": [{
+                    "mode": "0x1", "flags": "0x3",
+                    "executionGas": "0xc350", "stateGas": "0x0", "value": "0x0", "data": "0x",
+                }],
+            }))
+            .unwrap();
+            for (gas_cap, reason) in [
+                (MAX_GAS - 1, "above the limit of 62474"),
+                // It runs: its one frame has no signature to approve with.
+                (MAX_GAS, "VERIFY frame did not call APPROVE"),
+            ] {
+                let mut store = Arc::new(Store::new(world.verified(world.head())));
+                let (executed, _) = resolve(&world, &mut store, |store| {
+                    Runner::new(store, genesis.config, gas_cap).call(&tx)
+                })
+                .await;
+                let error = executed.result.unwrap_err().to_string();
+                assert!(error.contains(reason), "{error}");
+            }
+        }
     }
 
     #[tokio::test]

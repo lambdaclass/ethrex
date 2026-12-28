@@ -14,6 +14,9 @@ pub(crate) mod gas_price;
 pub(crate) mod gas_tip_estimator;
 pub(crate) mod max_priority_fee;
 
+#[cfg(test)]
+mod frame_call_tests;
+
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, Ordering},

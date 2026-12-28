@@ -28,8 +28,8 @@ pub struct RpcTransaction {
     from: Address,
     pub hash: H256,
     transaction_index: Option<u64>,
-    /// The `gasPrice` of a frame transaction in a block (see [`Self::with_block_fees`]).
-    /// `None` leaves the one the transaction writes itself, as for every other type.
+    /// The `gasPrice` the transaction has in its block (see [`Self::with_block_fees`]).
+    /// `None` leaves the one the transaction writes itself.
     gas_price: Option<U256>,
 }
 
@@ -64,10 +64,16 @@ impl TryFrom<RpcTransactionFields> for RpcTransaction {
         // A frame transaction is read with its sender, which is `from` here.
         tx.insert("from".to_owned(), serde_json::to_value(from)?);
         let tx = serde_json::from_value(Value::Object(tx))?;
+        // The types whose `gasPrice` depends on the block: the transaction does not hold it.
         let gas_price = match (&tx, gas_price) {
-            (Transaction::FrameTransaction(_), Some(gas_price)) => {
-                Some(serde_json::from_value(gas_price)?)
-            }
+            (
+                Transaction::EIP1559Transaction(_)
+                | Transaction::EIP4844Transaction(_)
+                | Transaction::EIP7702Transaction(_)
+                | Transaction::FeeTokenTransaction(_)
+                | Transaction::FrameTransaction(_),
+                Some(gas_price),
+            ) => serde_json::from_value(gas_price)?,
             _ => None,
         };
         Ok(RpcTransaction {
@@ -95,11 +101,24 @@ impl Serialize for RpcTransaction {
         } = self;
         // The transaction's own fields vary with its type, so the length is not given.
         let mut map = serializer.serialize_map(None)?;
-        match (tx, gas_price) {
-            (Transaction::FrameTransaction(tx), Some(gas_price)) => {
-                tx.serialize_with_gas_price(*gas_price, FlatFields(&mut map))?
+        let fields = FlatFields(&mut map);
+        match (tx, *gas_price) {
+            (Transaction::EIP1559Transaction(tx), Some(gas_price)) => {
+                tx.serialize_with_gas_price(gas_price, fields)?
             }
-            _ => tx.serialize(FlatFields(&mut map))?,
+            (Transaction::EIP4844Transaction(tx), Some(gas_price)) => {
+                tx.serialize_with_gas_price(gas_price, fields)?
+            }
+            (Transaction::EIP7702Transaction(tx), Some(gas_price)) => {
+                tx.serialize_with_gas_price(gas_price, fields)?
+            }
+            (Transaction::FeeTokenTransaction(tx), Some(gas_price)) => {
+                tx.serialize_with_gas_price(gas_price, fields)?
+            }
+            (Transaction::FrameTransaction(tx), Some(gas_price)) => {
+                tx.serialize_with_gas_price(gas_price, fields)?
+            }
+            _ => tx.serialize(fields)?,
         }
         map.serialize_entry("blockNumber", &HexU64Opt(*block_number))?;
         map.serialize_entry("blockHash", block_hash)?;
@@ -131,17 +150,29 @@ impl RpcTransaction {
         })
     }
 
-    /// Prices a frame transaction in a block with these base fees: its `gasPrice` is then
-    /// what `GASPRICE` returned to its frames, as EIP-8141 defines it, or still the most
-    /// its budget pays per gas if the fees leave it invalid there. Every frame transaction
-    /// in a block needs this; the other types keep the `gasPrice` they write themselves.
+    /// Prices the transaction in a block with these base fees: its `gasPrice` is then what
+    /// it pays per gas there, the base fee and the tip its fee cap leaves room for, or, for
+    /// a frame transaction, what `GASPRICE` returned to its frames, as EIP-8141 defines it.
+    /// If the fees leave it invalid in that block, it is still the fee cap, or the most the
+    /// frame transaction's budget pays per gas. Every transaction in a block needs this; the
+    /// types with a gas price of their own keep it. The blob base fee prices only frame
+    /// transactions.
     pub fn with_block_fees(mut self, base_fee_per_gas: Option<u64>, blob_base_fee: U256) -> Self {
-        if let Transaction::FrameTransaction(tx) = &self.tx {
-            let base_fee_per_gas = U256::from(base_fee_per_gas.unwrap_or_default());
-            self.gas_price = tx
-                .fee_budget(base_fee_per_gas, blob_base_fee)
-                .map(|budget| budget.gas_price);
-        }
+        self.gas_price = match &self.tx {
+            Transaction::FrameTransaction(tx) => tx
+                .fee_budget(
+                    U256::from(base_fee_per_gas.unwrap_or_default()),
+                    blob_base_fee,
+                )
+                .map(|budget| budget.gas_price),
+            Transaction::EIP1559Transaction(_)
+            | Transaction::EIP4844Transaction(_)
+            | Transaction::EIP7702Transaction(_)
+            | Transaction::FeeTokenTransaction(_) => self.tx.effective_gas_price(base_fee_per_gas),
+            Transaction::LegacyTransaction(_)
+            | Transaction::EIP2930Transaction(_)
+            | Transaction::PrivilegedL2Transaction(_) => None,
+        };
         self
     }
 
@@ -484,6 +515,7 @@ mod tests {
                     | Transaction::EIP1559Transaction(_)
                     | Transaction::EIP4844Transaction(_)
                     | Transaction::EIP7702Transaction(_)
+                    | Transaction::FeeTokenTransaction(_)
                     | Transaction::FrameTransaction(_)
             )
         }) {
@@ -632,30 +664,106 @@ mod tests {
         }
     }
 
-    /// Block fees SHALL leave the `gasPrice` of every other type as the transaction writes
-    /// it.
+    /// The `gasPrice` a transaction in a block with these base fees is written with, which
+    /// SHALL be its only one.
+    fn gas_price_in_block(tx: Transaction, base_fee: Option<u64>, blob_base_fee: u64) -> String {
+        let tx = RpcTransaction::build_with_sender_and_hash(
+            tx,
+            Some(1),
+            Some(H256::zero()),
+            Some(0),
+            Address::zero(),
+            H256::zero(),
+        )
+        .with_block_fees(base_fee, U256::from(blob_base_fee));
+        let written = serde_json::to_string(&tx).unwrap();
+        assert_eq!(written.matches(r#""gasPrice":"#).count(), 1, "{written}");
+        let json: Value = serde_json::from_str(&written).unwrap();
+        json["gasPrice"].as_str().unwrap().to_owned()
+    }
+
+    /// Block fees SHALL price every type that has a fee cap or a budget at what it pays per
+    /// gas in the block, and leave the gas price of the others.
     #[test]
-    fn block_fees_price_only_frame_transactions() {
-        for tx in transactions() {
-            let is_frame = matches!(tx, Transaction::FrameTransaction(_));
-            let build = || {
-                RpcTransaction::build_with_sender_and_hash(
-                    tx.clone(),
-                    Some(1),
-                    Some(H256::zero()),
-                    Some(0),
-                    Address::zero(),
-                    H256::zero(),
-                )
-            };
-            let unpriced = serde_json::to_string(&build()).unwrap();
-            let priced = build().with_block_fees(Some(7), U256::from(3));
+    fn block_fees_price_the_types_without_a_gas_price_of_their_own() {
+        // In the order of `transactions`, in a block of base fee 7 and blob base fee 3. The
+        // budget of the frame transaction leaves its whole tip of 4.
+        let expected = [
+            ("Legacy", "0x7"),
+            ("Legacy", "0x0"),
+            ("EIP2930", "0x3b9aca00"),
+            ("EIP1559", "0x9"),
+            ("EIP4844", "0x8"),
+            ("EIP7702", "0x8"),
+            ("Privileged", "0x0"),
+            ("FeeToken", "0xa"),
+            ("Frame", "0xb"),
+        ];
+        let transactions = transactions();
+        assert_eq!(transactions.len(), expected.len());
+        for (tx, (tx_type, gas_price)) in transactions.into_iter().zip(expected) {
+            assert_eq!(tx.tx_type().to_string(), tx_type);
+            assert_eq!(gas_price_in_block(tx, Some(7), 3), gas_price, "{tx_type}");
+        }
+    }
+
+    /// The price SHALL stop at the fee cap, and be the cap where there is no price to give: in
+    /// a block whose base fee is above it, as in no valid block, or one without a base fee.
+    #[test]
+    fn the_gas_price_in_a_block_is_at_most_the_fee_cap() {
+        let tx = |max_fee_per_gas, max_priority_fee_per_gas| {
+            Transaction::EIP1559Transaction(EIP1559Transaction {
+                max_fee_per_gas,
+                max_priority_fee_per_gas,
+                ..Default::default()
+            })
+        };
+        for (cap, tip, base_fee, gas_price) in [
+            (100, 2, Some(98), "0x64"),
+            (100, 2, Some(99), "0x64"),
+            (100, 2, Some(100), "0x64"),
+            (100, 2, Some(101), "0x64"),
+            (100, 2, Some(u64::MAX), "0x64"),
+            (100, 2, None, "0x64"),
+            (100, 2, Some(0), "0x2"),
+            (u64::MAX, u64::MAX, Some(u64::MAX), "0xffffffffffffffff"),
+            (u64::MAX, u64::MAX, Some(1), "0xffffffffffffffff"),
+        ] {
             assert_eq!(
-                serde_json::to_string(&priced).unwrap() != unpriced,
-                is_frame,
-                "{unpriced}"
+                gas_price_in_block(tx(cap, tip), base_fee, 3),
+                gas_price,
+                "cap {cap}, tip {tip}, base fee {base_fee:?}"
             );
         }
+    }
+
+    /// A transaction read without a `gasPrice`, or with a null one, SHALL be written with its
+    /// fee cap, and one with a malformed `gasPrice` SHALL be refused.
+    #[test]
+    fn a_missing_gas_price_reads_as_the_fee_cap() {
+        let tx = transactions().swap_remove(3);
+        let tx = RpcTransaction::build_with_sender_and_hash(
+            tx,
+            Some(1),
+            Some(H256::zero()),
+            Some(0),
+            Address::zero(),
+            H256::zero(),
+        );
+        let json = serde_json::to_value(tx.with_block_fees(Some(7), U256::zero())).unwrap();
+        assert_eq!(json["gasPrice"], "0x9");
+        let read = |gas_price: Option<Value>| {
+            let mut json = json.clone();
+            match gas_price {
+                Some(gas_price) => json["gasPrice"] = gas_price,
+                None => drop(json.as_object_mut().unwrap().remove("gasPrice")),
+            }
+            serde_json::from_value::<RpcTransaction>(json)
+                .map(|tx| serde_json::to_value(tx).unwrap()["gasPrice"].clone())
+        };
+        assert_eq!(read(None).unwrap(), "0x64");
+        assert_eq!(read(Some(Value::Null)).unwrap(), "0x64");
+        assert!(read(Some("nine".into())).is_err());
     }
 
     // The execution-apis frame transaction schema names the frame fields `target`, `executionGas`

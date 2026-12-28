@@ -7124,11 +7124,12 @@ mod tests {
         assert!(cache.cached_receipts(&hash_at(1)).is_some());
         assert!(cache.cached_transaction(&two, 1).is_some());
         assert!(cache.cached_transaction(&two, 0).is_some());
-        assert!(cache.cached_transaction(&sibling.hash(), 0).is_none());
+        assert!(cache.cached_transaction(&sibling.hash(), 0).is_some());
         assert!(cache.cached_transaction(&four.hash(), 0).is_none());
         let kept = cache.kept_transactions();
-        // The transactions found by hash, number and index, and canonical hash and index.
-        assert_eq!(kept, 3);
+        // The transactions found by hash, number and index, and block hash and index, block 2
+        // and its sibling being two blocks.
+        assert_eq!(kept, 4);
 
         // Below and at the earliest block with history.
         storage.update_earliest_block_number(5).await.unwrap();

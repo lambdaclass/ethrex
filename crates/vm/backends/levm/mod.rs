@@ -33,7 +33,7 @@ use ethrex_common::types::block_access_list::{
     has_exact_change_code, has_exact_change_nonce, has_exact_change_storage,
 };
 use ethrex_common::types::fee_config::FeeConfig;
-use ethrex_common::types::{AuthorizationTuple, EIP7702Transaction};
+use ethrex_common::types::{AuthorizationTuple, EIP7702Transaction, FrameTransaction};
 #[cfg(feature = "rayon")]
 use ethrex_common::types::{CompactAccountUpdate, TxType};
 #[cfg(feature = "rayon")]
@@ -23394,11 +23394,18 @@ impl LEVM {
         env.disable_execution_gas_cap = !validate;
         env.trace_eth_transfers = trace_eth_transfers;
         if !validate {
-            adjust_disabled_base_fee(&mut env);
+            match tx {
+                Transaction::FrameTransaction(tx) => adjust_disabled_frame_fees(&mut env, tx),
+                _ => adjust_disabled_base_fee(&mut env),
+            }
         }
         // With `validation: false` blob fees are zeroed unless the call prices
-        // them explicitly (mirrors `adjust_disabled_base_fee`'s blob branch).
-        if !validate && tx.max_fee_per_blob_gas().unwrap_or_default().is_zero() {
+        // them explicitly (mirrors `adjust_disabled_base_fee`'s blob branch). The budget
+        // of a frame transaction prices them with the rest of its gas.
+        if !validate
+            && !matches!(tx, Transaction::FrameTransaction(_))
+            && tx.max_fee_per_blob_gas().unwrap_or_default().is_zero()
+        {
             env.base_blob_fee_per_gas = U256::zero();
             env.base_blob_fee_overflow = false;
             env.block_excess_blob_gas = None;
@@ -23691,12 +23698,9 @@ impl LEVM {
         // simulation RPC, the gas allowance included. `block_gas_limit` keeps the block's
         // real value there: the GASLIMIT opcode reads it, so overwriting it would make
         // 0x45 return a number that appears nowhere on chain.
-        let mut env = env_from_generic(tx, block_header, db, vm_type)?;
+        let (mut env, converted_tx) = call_from_generic(tx, block_header, db, vm_type)?;
         env.disable_execution_gas_cap = execution_gas_cap == ExecutionGasCap::Lifted;
 
-        adjust_disabled_base_fee(&mut env);
-
-        let converted_tx = generic_tx_to_transaction(tx)?;
         let mut vm = vm_from_generic(&converted_tx, env, db, vm_type, crypto, stateless_validator)?;
 
         vm.execute()
@@ -24077,21 +24081,19 @@ impl LEVM {
         if berlin_block.is_some_and(|block| header.number < block) {
             return Err(TxValidationError::Type1TxPreFork.into());
         }
-        let mut env = env_from_generic(&tx, header, db, vm_type)?;
-
-        adjust_disabled_base_fee(&mut env);
-
-        let converted_tx = generic_tx_to_transaction(&tx)?;
+        let (env, converted_tx) = call_from_generic(&tx, header, db, vm_type)?;
         let mut vm = vm_from_generic(&converted_tx, env.clone(), db, vm_type, crypto, None)?;
 
-        vm.stateless_execute()?;
-
-        // Execute the tx again, now with the created access list.
+        let mut report = vm.stateless_execute()?;
         tx.access_list = vm.make_access_list();
-        let converted_tx = generic_tx_to_transaction(&tx)?;
-        let mut vm = vm_from_generic(&converted_tx, env, db, vm_type, crypto, None)?;
 
-        let report = vm.stateless_execute()?;
+        // Execute the tx again, now with the created access list. A frame transaction has
+        // none to carry, so what it touched is only reported.
+        if !tx.is_frame() {
+            let converted_tx = generic_tx_to_transaction(&tx)?;
+            let mut vm = vm_from_generic(&converted_tx, env, db, vm_type, crypto, None)?;
+            report = vm.stateless_execute()?;
+        }
 
         Ok((
             report.into(),
@@ -24461,7 +24463,62 @@ fn adjust_disabled_l2_fees(env: &Environment, vm_type: VMType) -> VMType {
     vm_type
 }
 
-pub(crate) fn env_from_generic(
+/// [`adjust_disabled_base_fee`] for a frame transaction, whose `max_fee` prices all its gas,
+/// blob gas included: one that sets no budget runs at no charge, at zero base fees.
+fn adjust_disabled_frame_fees(env: &mut Environment, tx: &FrameTransaction) {
+    if tx.max_fee.is_zero() {
+        env.gas_price = U256::zero();
+        env.base_fee_per_gas = U256::zero();
+        env.base_blob_fee_per_gas = U256::zero();
+        env.base_blob_fee_overflow = false;
+    }
+}
+
+/// The transaction a call object of a simulation RPC describes and the environment it runs
+/// in, for `eth_call`, `eth_estimateGas`, `eth_createAccessList` and `debug_traceCall`.
+pub(crate) fn call_from_generic(
+    tx: &GenericTransaction,
+    header: &BlockHeader,
+    db: &mut GeneralizedDatabase,
+    vm_type: VMType,
+) -> Result<(Environment, Transaction), VMError> {
+    if tx.is_frame() {
+        return frame_call_from_generic(tx, header, db, vm_type);
+    }
+    let mut env = env_from_generic(tx, header, db, vm_type)?;
+    adjust_disabled_base_fee(&mut env);
+    Ok((env, generic_tx_to_transaction(tx)?))
+}
+
+/// [`call_from_generic`] for an EIP-8141 frame transaction, which runs as in a block: none of
+/// the relaxations of [`env_from_generic`] applies to its frames. What the call leaves out
+/// takes a value the transaction can run with, the sender's nonce in the state it runs on
+/// and no fee (see [`adjust_disabled_frame_fees`]). Its gas is what its frames declare, so a
+/// call whose `gas`, which the RPCs bound by their gas cap, does not cover them is invalid.
+fn frame_call_from_generic(
+    tx: &GenericTransaction,
+    header: &BlockHeader,
+    db: &mut GeneralizedDatabase,
+    vm_type: VMType,
+) -> Result<(Environment, Transaction), VMError> {
+    let chain_config = db.store.get_chain_config()?;
+    if chain_config.fork(header.timestamp) < Fork::Hegota {
+        return Err(TxValidationError::FrameTxPreFork.into());
+    }
+    let nonce = match tx.nonce {
+        Some(nonce) => nonce,
+        None => db.get_account(tx.from)?.info.nonce,
+    };
+    let frame_tx = tx
+        .to_frame_transaction(chain_config.chain_id, nonce, U256::zero())
+        .map_err(|err| TxValidationError::InvalidFrameTransactionFormat(err.to_string()))?;
+    let converted_tx = Transaction::FrameTransaction(frame_tx.clone());
+    let mut env = LEVM::setup_env(&converted_tx, frame_tx.sender, header, db, vm_type)?;
+    adjust_disabled_frame_fees(&mut env, &frame_tx);
+    Ok((env, converted_tx))
+}
+
+fn env_from_generic(
     tx: &GenericTransaction,
     header: &BlockHeader,
     db: &GeneralizedDatabase,

@@ -6,6 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use ethrex_common::types::{Receipt, Transaction};
 use ethrex_common::{Address, H256, U256};
 use ethrex_crypto::NativeCrypto;
+use ethrex_rpc::types::receipt::RpcReceiptTxInfo;
 
 use crate::state::Store;
 use crate::verify::{BlockNumHash, VerifiedHeader};
@@ -74,7 +75,20 @@ impl VerifiedReceipt {
         receipt: &Receipt,
         gas_used: u64,
         first_log_index: u64,
+        blob_base_fee: U256,
     ) -> Self {
+        let base_fee_per_gas = header.header().base_fee_per_gas;
+        // As in the receipt served, where a frame transaction's price comes from the fees its
+        // settlement charged. No block holds a transaction without one.
+        let effective_gas_price = RpcReceiptTxInfo::from_transaction(
+            tx.clone(),
+            index,
+            gas_used,
+            blob_base_fee,
+            base_fee_per_gas,
+        )
+        .map(|info| info.effective_gas_price)
+        .unwrap_or_default();
         Self {
             block: header.into(),
             block_timestamp: header.header().timestamp,
@@ -82,9 +96,7 @@ impl VerifiedReceipt {
             tx_hash: tx.hash(&NativeCrypto),
             receipt: receipt.clone(),
             gas_used,
-            effective_gas_price: tx
-                .effective_gas_price(header.header().base_fee_per_gas)
-                .unwrap_or_default(),
+            effective_gas_price,
             first_log_index,
         }
     }
