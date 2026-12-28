@@ -58,7 +58,9 @@ fn describe(pool: &Pool) -> Value {
     }
     if pool.kind == Kind::Maker {
         let maker = MAKERS.iter().find(|(_, address)| *address == pool.address);
-        described["maker"] = json!(maker.map(|(name, _)| name));
+        // Others of the feed go by their address.
+        let name = maker.map_or_else(|| format!("{:#x}", pool.address), |m| m.0.to_owned());
+        described["maker"] = json!(name);
     }
     if let Kind::Ekubo {
         id,
@@ -576,6 +578,10 @@ pub struct SwapRequest {
     slippage_bps: u32,
     /// Unix time. 20 minutes if not given.
     deadline: Option<u64>,
+    /// The transaction's `maxPriorityFeePerGas`, in wei. Some pools charge more to those that pay a
+    /// tip, so the run pays it too.
+    #[serde(default)]
+    priority_fee: U256,
 }
 
 fn usual_slippage() -> u32 {
@@ -615,6 +621,8 @@ impl RpcHandler for SwapRequest {
             recipient: self.recipient,
             slippage: self.slippage_bps,
             deadline: self.deadline,
+            tip: u64::try_from(self.priority_fee)
+                .map_err(|_| RpcErr::BadParams("priorityFee is too large".to_owned()))?,
         };
         let engine = engine(&context)?;
         let transactions = ahead.as_ref().map(|ahead| ahead.transactions);

@@ -3,7 +3,7 @@
 //! Titan serves them as the storage it would write at the front of its next block.
 
 use ethrex_common::{Address, H256, U256, types::AccountUpdate};
-use ethrex_quote_engine::{AheadError, MakerPrices, QuoteEngine};
+use ethrex_quote_engine::{AheadError, MakerPrices, QuoteEngine, Venue as Maker};
 use serde::{Deserialize, Deserializer, de::Error};
 use serde_json::json;
 use std::{
@@ -36,11 +36,26 @@ struct Venues {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Venue {
+    #[serde(default)]
+    maker: String,
+    /// The contract that tells the maker's prices. Often the one that trades too.
+    #[serde(default)]
+    quote_address: Option<Address>,
+    #[serde(default)]
+    priced_addresses: Vec<Address>,
+    #[serde(default)]
+    asset_pairs: Vec<Pair>,
     slot: u64,
     block_number: u64,
     #[serde(default)]
     timestamp: u64,
     state_override: HashMap<Address, Change>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Pair {
+    token_1: Address,
+    token_2: Address,
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,7 +89,18 @@ fn read(answer: &[u8]) -> Result<Option<MakerPrices>, serde_json::Error> {
     venues.retain(|venue| (venue.slot, venue.block_number) == (slot, number));
     venues.sort_by_key(|venue| venue.timestamp);
     let mut changes: BTreeMap<Address, AccountUpdate> = BTreeMap::new();
+    let mut makers = Vec::new();
     for venue in venues {
+        let contracts = venue
+            .quote_address
+            .into_iter()
+            .chain(venue.priced_addresses);
+        let pairs = venue.asset_pairs.iter();
+        makers.push(Maker {
+            name: venue.maker,
+            contracts: contracts.collect(),
+            pairs: pairs.map(|pair| (pair.token_1, pair.token_2)).collect(),
+        });
         for (address, change) in venue.state_override {
             let update = changes
                 .entry(address)
@@ -92,6 +118,7 @@ fn read(answer: &[u8]) -> Result<Option<MakerPrices>, serde_json::Error> {
         number,
         time,
         changes: changes.into_values().collect(),
+        venues: makers,
     }))
 }
 
@@ -176,7 +203,10 @@ mod tests {
         let shared = Address::repeat_byte(7);
         let venue = |slot: u64, timestamp: u64, value: &str| {
             json!({
-                "maker": "someone", "slot": slot, "blockNumber": slot + 100, "timestamp": timestamp,
+                "maker": "someone", "quoteAddress": Address::repeat_byte(8),
+                "pricedAddresses": [shared],
+                "assetPairs": [{ "token_1": Address::repeat_byte(1), "token_2": Address::repeat_byte(2) }],
+                "slot": slot, "blockNumber": slot + 100, "timestamp": timestamp,
                 "stateOverride": { format!("{shared:#x}"): {
                     "nonce": "0x1", "stateDiff": { format!("{:#x}", H256::zero()): value },
                 }},
@@ -195,6 +225,14 @@ mod tests {
             panic!("{prices:?}")
         };
         assert_eq!(change.address, shared);
+        assert_eq!(prices.venues.len(), 2);
+        let maker = &prices.venues[0];
+        assert_eq!(maker.name, "someone");
+        assert_eq!(maker.contracts, [Address::repeat_byte(8), shared]);
+        assert_eq!(
+            maker.pairs,
+            [(Address::repeat_byte(1), Address::repeat_byte(2))]
+        );
         assert_eq!(change.added_storage[&H256::zero()], U256::from(0x0b));
         assert!(read(answer(vec![]).as_bytes()).unwrap().is_none());
         assert!(read(&all.as_bytes()[..all.len() - 5]).is_err());

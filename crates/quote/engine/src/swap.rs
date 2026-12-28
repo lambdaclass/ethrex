@@ -101,6 +101,9 @@ pub struct Order {
     pub slippage: u32,
     /// Unix time.
     pub deadline: Option<u64>,
+    /// What the transaction will pay a builder for each unit of gas, in wei. Some pools charge more
+    /// for it. Only the test runs know: the search goes by the fees without a tip.
+    pub tip: u64,
 }
 
 /// A transaction, and what it did when tried on the state of `snapshot`.
@@ -229,7 +232,7 @@ impl QuoteEngine {
         let run = |changes| {
             let bench = Bench::after(self, &header, changes, ahead.time)?;
             let (token, amount) = (order.token_in, order.amount_in);
-            bench.run(token, amount, sender, data.clone(), gas_limit)
+            bench.run(token, amount, sender, data.clone(), gas_limit, order.tip)
         };
         let (Ok((with, gas)), Ok((without, fallback_gas))) =
             (run(ahead.changes.clone())?, run(Vec::new())?)
@@ -319,7 +322,8 @@ impl QuoteEngine {
                 deadline,
                 &legs,
             );
-            match bench.run(order.token_in, order.amount_in, sender, data.clone(), GAS)? {
+            let (token, amount) = (order.token_in, order.amount_in);
+            match bench.run(token, amount, sender, data.clone(), GAS, order.tip)? {
                 Ok((amount_out, gas)) => {
                     let lacks = match order.sender {
                         Some(sender) => {
@@ -369,7 +373,7 @@ impl QuoteEngine {
                 let least = keep(leg.amount_out, order.slippage);
                 let data = call(&part, least, SOMEONE, deadline, &legs);
                 if !matches!(
-                    bench.run(sold, leg.amount_in, SOMEONE, data, GAS),
+                    bench.run(sold, leg.amount_in, SOMEONE, data, GAS, order.tip),
                     Ok(Ok(_))
                 ) {
                     left_out.push(leg.pool);
@@ -589,9 +593,18 @@ impl<'a> Bench<'a> {
         sender: Address,
         data: Bytes,
         gas: u64,
+        tip: u64,
     ) -> Result<Result<(u128, u64), String>, SwapError> {
-        let (overrides, mut tx) = self.prepare(token, amount, sender, data)?;
+        let (mut overrides, mut tx) = self.prepare(token, amount, sender, data)?;
         tx.gas = Some(gas);
+        if tip > 0 {
+            // Contracts tell the tip from the gas price, which then has to be paid.
+            let base = self.next.base_fee_per_gas.unwrap_or_default();
+            let price = U256::from(base) + U256::from(tip);
+            tx.gas_price = price;
+            let purse = overrides.entry(sender).or_default();
+            purse.balance = Some(value(token, amount) + price * U256::from(gas));
+        }
         let done =
             self.vm(overrides)
                 .simulate_tx_from_generic(&tx, &self.next, ExecutionGasCap::Lifted);
@@ -891,6 +904,7 @@ fn swap_alone(pool: &Pool, zero_for_one: bool, amount: u128) -> Option<(Address,
         recipient: None,
         slippage: 0,
         deadline: None,
+        tip: 0,
     };
     Some((sold, call(&order, 1, SOMEONE, u64::MAX, &legs)))
 }

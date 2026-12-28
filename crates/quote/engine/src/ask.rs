@@ -3,7 +3,9 @@
 //!
 //! Slipstream pools ask their factory for the fee on every swap, and the factory asks a contract
 //! that the exchange can replace. The usual one follows how far the price has moved lately, so
-//! the fee changes with every block even if nobody trades. Fluid pools move with the interest on
+//! the fee changes with every block even if nobody trades. It can also add a tax for transactions
+//! that tip the builder, through a module that is not set on Ethereum (checked on 28 December
+//! 2026). The questions here come without a tip, so quotes would leave such a tax out. Fluid pools move with the interest on
 //! what they lend and borrow, and with a price range that can shift over time.
 
 use crate::{QuoteError, pinned};

@@ -21,7 +21,7 @@ use ethrex_common::{
 use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_quote_engine::{
     Ahead, AheadError, BuildingQuotes, Exchange, Feed, Kind, Lacks, MAKERS, MakerPrices, Order,
-    Pool, QuoteEngine, SWAP_GAS, Snapshot, State, Update, router,
+    Pool, QuoteEngine, SWAP_GAS, Snapshot, State, Update, Venue, router,
     stream::{self, Book},
 };
 use ethrex_storage::{EngineType, Store, backend::ethrexdb_hybrid::EthrexDbHybridBackend};
@@ -1547,6 +1547,7 @@ async fn lista_quotes_equal_real_swaps() {
                 recipient: None,
                 slippage: 0,
                 deadline: None,
+                tip: 0,
             };
             let Some(quote) = pool.quote(amount_in, zero_for_one).filter(|out| *out > 0) else {
                 panic!("no quote for {amount_in}")
@@ -1637,6 +1638,7 @@ async fn quotes_of_relatives_of_v2_equal_real_swaps() {
                     recipient: None,
                     slippage: 0,
                     deadline: None,
+                    tip: 0,
                 };
                 match pool.quote(amount_in, zero_for_one) {
                     Some(quote) => {
@@ -1729,6 +1731,7 @@ fn makers_genesis(file: &Value, alone: bool) -> (Genesis, MakerPrices) {
         number: 1,
         time: 0,
         changes: Vec::new(),
+        venues: Vec::new(),
     };
     for venue in file["feed"]["result"]["venues"].as_array().unwrap() {
         prices.time = 1_606_824_023 + 12 * venue["slot"].as_u64().unwrap();
@@ -1825,6 +1828,7 @@ async fn makers_give_what_mainnet_says() {
             recipient: None,
             slippage: 2,
             deadline: None,
+            tip: 0,
         };
         let swap = engine.swap_after(&order, &makers).unwrap();
         let gain = swap.amount_out as f64 / best as f64 - 1.0;
@@ -1839,6 +1843,79 @@ async fn makers_give_what_mainnet_says() {
         // Without the prices nobody fills it.
         assert!(engine.swap(&order).is_err());
     }
+}
+
+/// A maker that only the feed names is found by trying what the feed says is its.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn makers_that_only_the_feed_names_are_found() {
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(format!("{DATA}makers.json")).unwrap()).unwrap();
+    let (mut genesis, mut prices) = makers_genesis(&file, true);
+    // Sends the token bought: the amount times slot 0, in 1e-18. Half of it if there is a tip.
+    let code = "63a9059cbb60e01b5f52608435600452483a11600101670de0b6b3a76400005f54604435020404602452\
+                5f5f60445f5f6024355af100";
+    let [maker, twin, part] = [0x71, 0x72, 0x73].map(Address::repeat_byte);
+    for place in [maker, twin] {
+        let account = GenesisAccount {
+            code: hex::decode(code).unwrap().into(),
+            storage: BTreeMap::new(),
+            balance: U256::zero(),
+            nonce: 1,
+        };
+        genesis.alloc.insert(place, account);
+        let usdc = genesis.alloc.get_mut(&address(USDC)).unwrap();
+        usdc.storage
+            .insert(slot_of(place.into(), 9), U256::from(9_000_000_000_000u64));
+        let mut price = AccountUpdate::new(place);
+        price
+            .added_storage
+            .insert(H256::zero(), U256::from(9_000_000_000u64));
+        prices.changes.push(price);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis).await;
+    let engine = QuoteEngine::new(chain.store.clone(), &[(address(USDC), address(WETH))]);
+    engine.update().unwrap();
+    let found = |prices: &MakerPrices| {
+        let pools = &engine.price_makers(prices).unwrap().snapshot.pools;
+        let ours = pools.iter().filter(|p| [maker, twin].contains(&p.address));
+        (pools.len(), ours.cloned().collect::<Vec<_>>())
+    };
+    let (named, none) = found(&prices);
+    assert!(named > 2 && none.is_empty(), "{named} {none:?}");
+    // It lists parts that do not trade, and even a token.
+    prices.venues = vec![Venue {
+        name: "New".to_owned(),
+        contracts: vec![part, address(USDC), maker, twin],
+        pairs: vec![(address(WETH), address(USDC))],
+    }];
+    for _ in 0..2 {
+        let (all, ours) = found(&prices);
+        // Both contracts trade, but it is one maker.
+        assert_eq!((all, ours.len()), (named + 1, 1));
+        let sells_weth = ours[0].token0 == address(WETH);
+        assert_eq!(ours[0].quote(E18, sells_weth), Some(9_000_000_000));
+    }
+    // The run of a swap pays the sender's tip, and this maker gives half for that.
+    let makers = engine.price_makers(&prices).unwrap();
+    let [plain, tipped] = [0, 1_000_000_000].map(|tip| {
+        let order = Order {
+            token_in: address(WETH),
+            token_out: address(USDC),
+            amount_in: E18,
+            gas_price: 0.0,
+            sender: None,
+            recipient: None,
+            slippage: 9_990,
+            deadline: None,
+            tip,
+        };
+        engine.swap_after(&order, &makers).unwrap().amount_out
+    });
+    assert!(tipped * 10 < plain * 6, "{plain} {tipped}");
+    // For another pair it is not asked.
+    prices.venues[0].pairs = vec![(address(WETH), Address::repeat_byte(9))];
+    assert_eq!(found(&prices).0, named);
 }
 
 /// A swap through market makers brings a second route for blocks without their prices.
@@ -1885,6 +1962,7 @@ async fn swaps_through_makers_fall_back_to_other_pools() {
         recipient: Some(recipient),
         slippage: 0,
         deadline: None,
+        tip: 0,
     });
     let mut swaps = Vec::new();
     for order in orders {
@@ -2094,6 +2172,7 @@ async fn registries_lead_to_pools_that_give_what_mainnet_says() {
                 recipient: None,
                 slippage: 10,
                 deadline: None,
+                tip: 0,
             };
             // The small pools here cannot take the large trades.
             let Ok(swap) = engine.swap(&order) else {
@@ -2211,6 +2290,7 @@ async fn converters_give_their_own_rates() {
         recipient: None,
         slippage: 1,
         deadline: None,
+        tip: 0,
     };
     for (token_in, token_out, one, rate) in rates {
         for amount in [0.03, 1.0, 77.7, 900.0] {
@@ -2254,6 +2334,7 @@ fn check_swaps(engine: &QuoteEngine, trades: &[(&str, &str, u128)]) -> BTreeMap<
                 recipient: None,
                 slippage: 0,
                 deadline: None,
+                tip: 0,
             };
             let t = Instant::now();
             let swap = engine
@@ -2336,6 +2417,7 @@ fn ahead_of(
             recipient: None,
             slippage: 0,
             deadline: None,
+            tip: 0,
         };
         let swap = engine.swap_after(&order, &ahead).unwrap();
         assert_eq!(swap.amount_out, swap.route.amount_out);
@@ -2858,6 +2940,7 @@ async fn fluid_quotes_follow_the_chain() {
         recipient: Some(recipient),
         slippage: 10,
         deadline: None,
+        tip: 0,
     };
     let swap = engine.swap(&order).unwrap();
     assert!(!swap.undeployed);
@@ -3179,6 +3262,7 @@ async fn pools_with_rules_of_their_own_are_followed_by_trying_them() {
             recipient: None,
             slippage: 1,
             deadline: None,
+            tip: 0,
         };
         let t = Instant::now();
         let swap = engine.swap(&order).unwrap();
@@ -3231,6 +3315,7 @@ fn sell_weth(amount_in: u128) -> Order {
         recipient: None,
         slippage: 0,
         deadline: None,
+        tip: 0,
     }
 }
 
@@ -4268,6 +4353,7 @@ fn check_ekubo(engine: &QuoteEngine) -> usize {
                 recipient: None,
                 slippage: 0,
                 deadline: None,
+                tip: 0,
             };
             let swap = engine.swap(&order);
             let swap = swap.unwrap_or_else(|e| panic!("{zero_for_one} {amount} {out}: {e}"));
@@ -4352,6 +4438,7 @@ async fn ekubo_quotes_follow_the_chain() {
                 recipient: None,
                 slippage: 0,
                 deadline: None,
+                tip: 0,
             };
             let swap = engine.swap(&order);
             let swap = swap.unwrap_or_else(|e| panic!("{settings} {at} {order:?}: {e}"));

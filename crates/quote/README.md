@@ -49,6 +49,7 @@ With `--quote.pairs 0xa0b8…eb48/0xc02a…6cc2,0xa0b8…eb48/0xdac1…1ec7` alo
 - `gasPrice` (wei) or `legCost` (what 120,000 gas cost, in `tokenOut`) leaves out pools that do not earn their gas. Each kind of pool counts with the gas it was measured to take, and a V3 swap with each tick it passes. `gas` in the answer is the estimate for the whole transaction.
 - `after` quotes for the state after transactions in the mempool: `"pending"` for all that fit in the next block, or a list of hashes.
 - `makers: true` counts market makers in. See below.
+- `priorityFee` (wei, only `quote_swap`) has the test run pay that tip. Some contracts charge those who tip more: V4 hooks can, and Slipstream has a tax for it that is not switched on on Ethereum (28 December 2026: `mevTaxModule()` of its fee contract is zero, and pools ask the same fee at any tip). Routes are searched with the fees for no tip, so if that changes, `quote_route` and `quote_exactInput` are too high for transactions that tip a lot, while `quote_swap` with `priorityFee` gives what comes out.
 - `minChangeBps`, for subscriptions, skips changes smaller than that.
 
 ## Streams
@@ -86,6 +87,7 @@ ethrex ... --quote.makers https://eu.data.titanbuilder.xyz/data
 
 The node then runs swaps in those contracts with the new prices in place, as for other pools with rules of their own. Tests compare the quotes with mainnet's answers for six makers: at most 0.01% off.
 
+- 13 makers are known by name and tried for every pair. Any other maker of the feed is taken in too, for the pairs that the feed lists, if one of its contracts fills a swap through the same call as the 13. On 28 December 2026 that added Efficient (wstETH and ETH). Kaliber and Kipseli's new contract refuse that call, so they stay out. If several contracts of a maker trade the same pair, only the one with the closest prices counts, as they may share their money. What does not trade is tried again after 300 blocks.
 - Off by default, and each request has to ask with `makers: true`. If the node has no prices for the next block, it quotes without them.
 - `makerPrices: true` in the answer means the route needs those prices. Titan built 51% of blocks on 25 December 2026, and other blocks can lack them. So `quote_swap` puts a second route without makers in the same transaction. The router runs it when the first one fails, or gives less than the second was to give. `fallback` in the answer has that route, and what the transaction gave when tried without the prices.
 - The second route can split over pools and tokens like any other. A maker that uses up its gas does not stop it. What failed costs its gas all the same, so makers are only used where what they add is worth more than the gas lost in a block without them, taking both kinds of block as equally likely.

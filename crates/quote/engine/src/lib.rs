@@ -59,7 +59,7 @@ use ethrex_quote::{
 use ethrex_storage::{Store, error::StoreError};
 pub use feed::Feed;
 use load::View;
-pub use makers::{MAKERS, MakerPrices};
+pub use makers::{MAKERS, MakerPrices, Venue};
 use many::each;
 pub use pending::{Ahead, AheadError};
 use std::{
@@ -731,6 +731,8 @@ pub struct QuoteEngine {
     slots: Mutex<HashMap<(Address, Bytes), H256>>,
     /// The pools with the makers priced last.
     makers: ArcSwapOption<Ahead>,
+    /// Which contracts of the makers' feed traded when tried.
+    traded: Mutex<makers::Traded>,
     /// The last look at the mempool.
     ahead: Mutex<Option<Look>>,
     /// Whether blocks that the node builds are followed.
@@ -838,6 +840,7 @@ impl QuoteEngine {
             asked: Mutex::default(),
             current: ArcSwapOption::empty(),
             makers: ArcSwapOption::empty(),
+            traded: Mutex::default(),
             changes: watch::Sender::default(),
             known: Mutex::new(known),
             slots: Mutex::default(),
