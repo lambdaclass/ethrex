@@ -10,7 +10,7 @@ use ethrex_quote_engine::{MakerByRequest, Request, Signed};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    sync::{Mutex, PoisonError},
+    sync::{Mutex, PoisonError, TryLockError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::runtime::Handle;
@@ -19,6 +19,8 @@ use tracing::debug;
 const TIMEOUT: Duration = Duration::from_millis(1_500);
 /// Prices this old are asked for again.
 const FRESH: Duration = Duration::from_secs(1);
+/// Orders are asked for one at a time, and this long apart, however many swaps want one.
+const APART: Duration = Duration::from_millis(200);
 /// An order has to stay good for a block at least, in seconds.
 const LEAST: u64 = 12;
 /// Far more than it sends.
@@ -64,6 +66,8 @@ pub struct Euclid {
     client: reqwest::Client,
     runtime: Handle,
     pairs: Mutex<Option<(Instant, Vec<Pair>)>>,
+    /// When it was last asked to sign. Held while it is.
+    signed: Mutex<Option<Instant>>,
 }
 
 impl Euclid {
@@ -71,9 +75,14 @@ impl Euclid {
     pub fn new(url: String, runtime: Handle) -> Result<Self, reqwest::Error> {
         Ok(Self {
             url: url.trim_end_matches('/').to_owned(),
-            client: reqwest::Client::builder().timeout(TIMEOUT).build()?,
+            // What it is told is for this service only.
+            client: reqwest::Client::builder()
+                .timeout(TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
             runtime,
             pairs: Mutex::default(),
+            signed: Mutex::default(),
         })
     }
 
@@ -127,6 +136,16 @@ impl MakerByRequest for Euclid {
     }
 
     fn sign(&self, request: &Request) -> Option<Signed> {
+        // Those who come meanwhile do without.
+        let mut last = match self.signed.try_lock() {
+            Ok(last) => last,
+            Err(TryLockError::Poisoned(last)) => last.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        if last.is_some_and(|at| at.elapsed() < APART) {
+            return None;
+        }
+        *last = Some(Instant::now());
         let question = json!({
             "chain_id": CHAIN,
             "token_in": request.sold,
@@ -214,20 +233,22 @@ fn check(firm: &Firm, request: &Request, now: u64) -> Option<Signed> {
         && data.len() == FILL.len() + 32 * WORDS
         && gives == address(request.bought)
         && takes == address(request.sold)
-        && (filler.is_zero() || filler == address(request.sender))
+        // Without a name here, anybody could fill it.
+        && filler == address(request.sender)
         // Any flag would be in the high bits of the amount.
         && taking == request.amount.into()
         && amount == taking
         && start == U256::from(10 * 32)
         && length == U256::from(65)
         && target == address(request.recipient)
-        && (until == 0 || until >= now.saturating_add(LEAST));
+        // Zero stands for never.
+        && until >= now.saturating_add(LEAST);
     let amount_out = u128::try_from(making).ok().filter(|out| *out > 0)?;
     sound.then(|| Signed {
         to: FILLER,
         data: Bytes::from(data),
         amount_out,
-        until: (until > 0).then_some(until),
+        until,
     })
 }
 
@@ -278,7 +299,7 @@ mod tests {
     fn takes_an_order_only_for_the_trade_asked_for() {
         let (until, now) = (0x6b32a628, 0x6b32a628 - 29);
         let signed = check(&firm(), &request(), now).unwrap();
-        assert_eq!((signed.amount_out, signed.until), (3_072_225, Some(until)));
+        assert_eq!((signed.amount_out, signed.until), (3_072_225, until));
         assert_eq!((signed.to, signed.data.len()), (FILLER, 452));
         // Too late for the next block.
         assert!(check(&firm(), &request(), until - LEAST + 1).is_none());
@@ -306,6 +327,14 @@ mod tests {
             },
         ] {
             assert!(check(&firm(), &wrong, now).is_none(), "{wrong:?}");
+        }
+        // One that anybody may fill, and one that never ends.
+        let blank = |word: usize| {
+            let (call, at) = (firm().calldata, 10 + 64 * word);
+            format!("{}{:064}{}", &call[..at], 0, &call[at + 64..])
+        };
+        for calldata in [blank(4), blank(0)] {
+            assert!(check(&Firm { calldata, ..firm() }, &request(), now).is_none());
         }
         let elsewhere = Firm {
             tx_to: other,

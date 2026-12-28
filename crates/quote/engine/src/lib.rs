@@ -724,6 +724,8 @@ pub struct QuoteEngine {
     /// Whether other tokens are followed when asked for, and how many at a time.
     any: bool,
     max_asked: usize,
+    /// How many settings of pools to keep that are not followed.
+    max_keys: usize,
     asked: Mutex<Asked>,
     current: ArcSwapOption<Snapshot>,
     changes: watch::Sender<()>,
@@ -818,6 +820,12 @@ impl QuoteEngine {
         self
     }
 
+    /// Keeps the settings of at most this many Ekubo pools that it does not follow.
+    pub fn with_keys(mut self, keys: usize) -> Self {
+        self.max_keys = keys;
+        self
+    }
+
     /// An engine for the pools of each token pair. It has no snapshot until the first
     /// successful [`Self::update`].
     pub fn new(store: Store, pairs: &[(Address, Address)]) -> Self {
@@ -841,6 +849,7 @@ impl QuoteEngine {
             core,
             any: false,
             max_asked: asked::most(),
+            max_keys: MAX_KEYS,
             asked: Mutex::default(),
             current: ArcSwapOption::empty(),
             makers: ArcSwapOption::empty(),
@@ -1180,11 +1189,13 @@ impl QuoteEngine {
             }
             let receipts = self.store.get_receipts_for_block_sync(&block.hash)?;
             for (id, key) in self.new_ekubo(block, &receipts, &mut known.ekubo)? {
-                let wanted = key.wanted(&known.pairs);
-                if (wanted || self.any) && known.ekubo.keys.len() < MAX_KEYS {
-                    known.ekubo.keys.insert(id, key);
-                }
-                if !wanted {
+                // Keys of pools that are not taken are only kept while there is room. The others
+                // have to be: a pool without one could be taken twice, and counts nowhere.
+                let room = known.ekubo.keys.len() < self.max_keys;
+                if !key.wanted(&known.pairs) {
+                    if self.any && room {
+                        known.ekubo.keys.insert(id, key);
+                    }
                     continue;
                 }
                 let view = match &view {
@@ -1211,9 +1222,15 @@ impl QuoteEngine {
                 if there.len() >= ekubo::MOST_OF_A_PAIR {
                     match there.into_iter().min() {
                         Some((least, id)) if least < rank => dropped.insert(id),
-                        _ => continue,
+                        _ => {
+                            if room {
+                                known.ekubo.keys.insert(id, key);
+                            }
+                            continue;
+                        }
                     };
                 }
+                known.ekubo.keys.insert(id, key);
                 found.extend(usable(key.load(view))?.flatten());
             }
             for log in receipts.iter().flat_map(|receipt| &receipt.logs) {

@@ -12,15 +12,20 @@
 //! a second route along, without makers, that the router runs when the first gives less.
 
 use crate::{
-    Ahead, AheadError, Kind, Pool, QuoteEngine, Snapshot, State, WETH, as_erc20, ask::NextBlock,
-    hex, pinned, probe::trace, router, swap::Bench,
+    Ahead, AheadError, Kind, Pool, QuoteEngine, Snapshot, State, WETH, as_erc20,
+    ask::NextBlock,
+    hex, pinned,
+    probe::{Others, trace},
+    router,
+    swap::Bench,
 };
 use ethrex_blockchain::vm::ReplayedVmDatabase;
-use ethrex_common::{Address, H160, types::AccountUpdate};
-use ethrex_quote::AnyPool;
+use ethrex_common::{Address, H160, types::AccountUpdate, utils::keccak};
+use ethrex_quote::SampledPool;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     sync::Arc,
+    time::{Duration, Instant},
 };
 use tracing::info;
 
@@ -47,13 +52,47 @@ const THREADS: usize = 8;
 /// Contracts of the feed looked at first in one round, each for one pair. Most of those a feed names
 /// are parts of a maker that do not trade by themselves.
 const NEW: usize = 64;
+/// Contracts of the feed that traded lately, tried in one round, each for one pair.
+const OLD: usize = 256;
+/// Contracts of the feed read in one round. It names some 100.
+const NAMED: usize = 2_000;
 /// Blocks until one that did not trade is tried again.
 const REST: u64 = 300;
+/// Blocks that one that traded can go without. Makers pause for a moment.
+const PAUSE: u64 = 25;
+/// Prices are for one block, so a round that takes longer is of no use.
+const LONGEST: Duration = Duration::from_secs(6);
 /// Answers remembered about which contracts trade.
 const MAX_KNOWN: usize = 20_000;
 
-/// Whether a contract traded a pair, and the block of the last try.
-pub(crate) type Traded = HashMap<(Address, Address, Address), (bool, u64)>;
+/// What became of a contract and a pair.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Tried {
+    /// The block of the last try, and of the last one that went well.
+    at: u64,
+    traded: Option<u64>,
+}
+
+impl Tried {
+    /// Whether it traded lately.
+    fn trades(&self, block: u64) -> bool {
+        self.traded.is_some_and(|at| block <= at + PAUSE)
+    }
+
+    fn rests(&self, block: u64) -> bool {
+        !self.trades(block) && block < self.at + REST
+    }
+}
+
+pub(crate) type Traded = HashMap<(Address, Address, Address), Tried>;
+
+/// A contract to try for one pair.
+struct Candidate {
+    pool: Pool,
+    decimals: [u32; 2],
+    /// Whether there was time for it.
+    tried: bool,
+}
 
 const fn at(address: &[u8]) -> Address {
     H160(hex(address))
@@ -95,28 +134,43 @@ impl QuoteEngine {
         let state = ReplayedVmDatabase::new(state, changes.clone());
         let mut next = NextBlock::over(state, &head);
         let mut pools = Vec::new();
-        for (token0, token1) in &self.traded_pairs(&snapshot, &prices.venues) {
-            let decimals = [*token0, *token1].map(|token| next.decimals(token).unwrap_or(18));
-            for address in self.candidates(&snapshot, &prices.venues, (*token0, *token1)) {
-                let pool = Pool {
+        for (address, (token0, token1)) in self.candidates(&snapshot, &prices.venues) {
+            let decimals = [token0, token1].map(|token| next.decimals(token).unwrap_or(18));
+            pools.push(Candidate {
+                pool: Pool {
                     address,
-                    token0: *token0,
-                    token1: *token1,
+                    token0,
+                    token1,
                     kind: Kind::Maker,
                     state: State::Unknown,
-                };
-                pools.push((pool, decimals));
-            }
+                },
+                decimals,
+                tried: false,
+            });
         }
-        self.limit_new(&mut pools);
+        let started = Instant::now();
+        // Whether the prices still are for the next block.
+        let timely = || {
+            let now = self.current.load();
+            started.elapsed() < LONGEST && now.as_ref().is_some_and(|now| now.hash == snapshot.hash)
+        };
+        let others = Others::new(&snapshot);
         let share = pools.len().div_ceil(THREADS).max(1);
         std::thread::scope(|scope| {
             let threads: Vec<_> = pools
                 .chunks_mut(share)
                 .map(|pools| {
                     scope.spawn(|| {
-                        for (pool, decimals) in pools {
-                            pool.state = trace(&bench, pool, *decimals);
+                        for candidate in pools {
+                            if !timely() {
+                                break;
+                            }
+                            let pool = &mut candidate.pool;
+                            pool.state = trace(&bench, pool, candidate.decimals);
+                            if !self.vetted(pool, snapshot.number) && others.lend_to(&bench, pool) {
+                                pool.state = State::Unknown;
+                            }
+                            candidate.tried = true;
                         }
                     })
                 })
@@ -127,9 +181,8 @@ impl QuoteEngine {
             Ok::<_, crate::QuoteError>(())
         })?;
         self.remember(&pools, &prices.venues, snapshot.number);
-        let priced = pools.into_iter().map(|(pool, _)| pool);
-        let priced = priced.filter(|pool| matches!(pool.state, State::Sampled(_)));
-        let priced = once(priced.collect(), &prices.venues);
+        let priced = pools.into_iter().map(|candidate| candidate.pool);
+        let priced = priced.filter_map(|pool| owned(pool, &prices.venues));
         let all = snapshot.pools.iter().cloned().chain(priced).collect();
         let ahead = Arc::new(Ahead {
             snapshot: Arc::new(Snapshot::new(
@@ -151,7 +204,6 @@ impl QuoteEngine {
 
     /// The pairs always followed, and those of pools followed for others that a maker trades.
     fn traded_pairs(&self, snapshot: &Snapshot, venues: &[Venue]) -> Vec<(Address, Address)> {
-        let ordered = |(a, b): &(Address, Address)| (*a.min(b), *a.max(b));
         let theirs: HashSet<_> = venues.iter().flat_map(|v| &v.pairs).map(ordered).collect();
         let mut pairs = self.pairs.clone();
         let mut seen: HashSet<_> = pairs.iter().copied().collect();
@@ -166,78 +218,98 @@ impl QuoteEngine {
         MAKERS.iter().any(|(_, maker)| *maker == address) && self.pairs.contains(&pair)
     }
 
-    /// The contracts to try for a pair: the makers named here, and those of the feed that say they
-    /// trade it, unless they did not lately.
+    /// The contracts to try, each for a pair: the makers named here for all that is always followed,
+    /// and those of the feed for what it says they trade. Those that did not trade lately rest, and
+    /// only so many are looked at in one round.
     fn candidates(
         &self,
         snapshot: &Snapshot,
         venues: &[Venue],
-        (token0, token1): (Address, Address),
-    ) -> Vec<Address> {
-        let named = MAKERS.iter().map(|(_, address)| *address);
-        let mut found: Vec<Address> = named
-            .filter(|address| self.always(*address, (token0, token1)))
-            .collect();
-        let trades =
-            |pair: &(Address, Address)| *pair == (token0, token1) || *pair == (token1, token0);
+    ) -> Vec<(Address, (Address, Address))> {
+        let pairs = self.traded_pairs(snapshot, venues);
+        let mut found = Vec::new();
+        for pair in &self.pairs {
+            found.extend(MAKERS.iter().map(|(_, address)| (*address, *pair)));
+        }
+        let mut seen: HashSet<_> = found.iter().copied().collect();
         let fixed = self.fixed(snapshot);
         let traded = self.traded.lock().unwrap_or_else(|e| e.into_inner());
-        for venue in venues.iter().filter(|venue| venue.pairs.iter().any(trades)) {
+        let (mut new, mut old, mut read) = (0, 0, 0);
+        for venue in venues {
+            let theirs: HashSet<_> = venue.pairs.iter().map(ordered).collect();
             for address in &venue.contracts {
-                let rests = traded
-                    .get(&(*address, token0, token1))
-                    .is_some_and(|(works, at)| !works && snapshot.number < at + REST);
-                if !rests && !fixed.contains(address) && !found.contains(address) {
-                    found.push(*address);
+                read += 1;
+                if read > NAMED {
+                    return found;
+                }
+                if fixed.contains(address) {
+                    continue;
+                }
+                for pair in pairs.iter().filter(|pair| theirs.contains(pair)) {
+                    let known = traded.get(&(*address, pair.0, pair.1));
+                    if known.is_some_and(|known| known.rests(snapshot.number))
+                        || seen.contains(&(*address, *pair))
+                    {
+                        continue;
+                    }
+                    let trades = known.is_some_and(|known| known.trades(snapshot.number));
+                    let (count, most) = if trades {
+                        (&mut old, OLD)
+                    } else {
+                        (&mut new, NEW)
+                    };
+                    // The turn of the others comes once these rest.
+                    if *count < most {
+                        *count += 1;
+                        seen.insert((*address, *pair));
+                        found.push((*address, *pair));
+                    }
                 }
             }
         }
         found
     }
 
-    /// Leaves out contracts never seen to trade beyond [`NEW`]. Their turn comes once those before
-    /// them rest.
-    fn limit_new(&self, pools: &mut Vec<(Pool, [u32; 2])>) {
+    /// Whether a contract was looked into before, by us or in an earlier round.
+    fn vetted(&self, pool: &Pool, block: u64) -> bool {
         let traded = self.traded.lock().unwrap_or_else(|e| e.into_inner());
-        let mut new = 0;
-        pools.retain(|(pool, _)| {
-            let known = traded.get(&(pool.address, pool.token0, pool.token1));
-            let always = self.always(pool.address, (pool.token0, pool.token1));
-            if always || known.is_some_and(|(works, _)| *works) {
-                return true;
-            }
-            new += 1;
-            new <= NEW
-        });
+        let known = traded.get(&(pool.address, pool.token0, pool.token1));
+        self.always(pool.address, (pool.token0, pool.token1))
+            || known.is_some_and(|known| known.trades(block))
     }
 
     /// Notes which contracts of the feed traded.
-    fn remember(&self, pools: &[(Pool, [u32; 2])], venues: &[Venue], block: u64) {
+    fn remember(&self, pools: &[Candidate], venues: &[Venue], block: u64) {
         let mut traded = self.traded.lock().unwrap_or_else(|e| e.into_inner());
         if traded.len() > MAX_KNOWN {
             traded.clear();
         }
-        for (pool, _) in pools {
+        for pool in pools.iter().filter(|c| c.tried).map(|c| &c.pool) {
             if self.always(pool.address, (pool.token0, pool.token1)) {
                 continue;
             }
-            let works = matches!(pool.state, State::Sampled(_));
-            let key = (pool.address, pool.token0, pool.token1);
-            let before = traded.insert(key, (works, block));
-            if works && !before.is_some_and(|(works, _)| works) {
-                let venue = venues.iter().find(|v| v.contracts.contains(&pool.address));
-                let name = venue.map(|venue| venue.name.as_str()).unwrap_or_default();
-                info!(name, address = ?pool.address, token0 = ?pool.token0, token1 = ?pool.token1, "Market maker found");
+            let known = traded
+                .entry((pool.address, pool.token0, pool.token1))
+                .or_default();
+            known.at = block;
+            if matches!(pool.state, State::Sampled(_)) && known.traded.replace(block).is_none() {
+                info!(name = maker(pool.address, venues), address = ?pool.address, token0 = ?pool.token0, token1 = ?pool.token1, "Market maker found");
             }
         }
     }
 
-    /// What no builder has a say over: tokens, pools and the router.
+    /// What no builder has a say over: tokens, pools with their hooks, and the router.
     fn fixed(&self, snapshot: &Snapshot) -> HashSet<Address> {
         let pools = snapshot.pools.iter();
         let mut fixed: HashSet<Address> = pools
             .flat_map(|pool| [pool.address, pool.token0, pool.token1])
             .collect();
+        // What runs at swaps in pools that others own.
+        fixed.extend(snapshot.pools.iter().filter_map(|pool| match pool.kind {
+            Kind::V4 { hooks, .. } => Some(hooks),
+            Kind::Ekubo { extension, .. } => Some(extension),
+            _ => None,
+        }));
         fixed.extend(&self.core);
         fixed.extend([WETH, router()]);
         fixed
@@ -286,33 +358,85 @@ impl QuoteEngine {
     }
 }
 
-/// One pool for each pair of a maker. Several of its contracts can trade, all with the same money,
-/// which must not count twice. The one with the least between its prices stays.
-fn once(pools: Vec<Pool>, venues: &[Venue]) -> Vec<Pool> {
-    let name = |pool: &Pool| {
-        let venue = venues.iter().find(|v| v.contracts.contains(&pool.address));
-        venue.map_or_else(
-            || format!("{:#x}", pool.address),
-            |venue| venue.name.to_lowercase(),
-        )
+/// Two tokens in the order that pools have them.
+fn ordered((a, b): &(Address, Address)) -> (Address, Address) {
+    (*a.min(b), *a.max(b))
+}
+
+/// Whose contract it is. Feeds write names in their own way, and makers move to new contracts, so
+/// one that starts like a name here is that maker.
+fn maker(address: Address, venues: &[Venue]) -> String {
+    let plain = |name: &str| -> String {
+        let letters = name.chars().filter(|c| c.is_alphanumeric());
+        letters.flat_map(char::to_lowercase).collect()
     };
-    // What is left of a little after going there and back.
-    let worth = |pool: &Pool| {
-        let State::Sampled(curve) = &pool.state else {
-            return 0.0;
-        };
-        let curve = AnyPool::Sampled(curve);
-        curve.price(true) * curve.price(false)
-    };
-    let mut best: BTreeMap<(String, Address, Address), Pool> = BTreeMap::new();
-    for pool in pools {
-        let key = (name(&pool), pool.token0, pool.token1);
-        match best.get(&key) {
-            Some(other) if worth(other) >= worth(&pool) => {}
-            _ => {
-                best.insert(key, pool);
-            }
-        }
+    if let Some((name, _)) = MAKERS.iter().find(|(_, maker)| *maker == address) {
+        return plain(name);
     }
-    best.into_values().collect()
+    let venue = venues.iter().find(|v| v.contracts.contains(&address));
+    let name = venue.map(|venue| plain(&venue.name)).unwrap_or_default();
+    if name.is_empty() {
+        return format!("{address:#x}");
+    }
+    let known = MAKERS.iter().map(|(known, _)| plain(known));
+    known
+        .into_iter()
+        .find(|known| name.starts_with(known.as_str()))
+        .unwrap_or(name)
+}
+
+/// A pool that traded, marked with its maker. All contracts of a maker can pay with the same money,
+/// so a route may use only one of them, for only one pair.
+fn owned(mut pool: Pool, venues: &[Venue]) -> Option<Pool> {
+    let State::Sampled(curve) = &pool.state else {
+        return None;
+    };
+    let owner = keccak(maker(pool.address, venues).as_bytes());
+    let owner = Address::from(owner);
+    pool.state = State::Sampled(Arc::new(SampledPool::clone(curve).owned_by(owner.0)));
+    Some(pool)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contracts_belong_to_their_maker() {
+        let new = Address::repeat_byte;
+        let venue = |name: &str, contract: u8| Venue {
+            name: name.to_owned(),
+            contracts: vec![new(contract)],
+            pairs: Vec::new(),
+        };
+        let venues = [
+            venue("TaurusFi", 1),
+            venue("ElZorro", 2),
+            venue("Some One", 3),
+            venue("", 4),
+            venue("", 5),
+        ];
+        let named = |name: &str| MAKERS.iter().find(|m| m.0 == name).unwrap().1;
+        // A new contract of a maker known here is still that maker, listed or not.
+        assert_eq!(maker(new(1), &venues), maker(named("taurus"), &venues));
+        assert_eq!(maker(new(2), &venues), maker(named("el_zorro"), &[]));
+        assert_eq!(maker(new(3), &venues), "someone");
+        // Without a name each stands for itself.
+        assert_ne!(maker(new(4), &venues), maker(new(5), &venues));
+    }
+
+    #[test]
+    fn a_maker_that_pauses_is_not_forgotten() {
+        let traded = Tried {
+            at: 110,
+            traded: Some(100),
+        };
+        assert!(traded.trades(125) && !traded.rests(125));
+        assert!(traded.rests(126) && !traded.rests(110 + REST));
+        let never = Tried {
+            at: 100,
+            traded: None,
+        };
+        assert!(never.rests(101) && !never.rests(100 + REST));
+    }
 }

@@ -82,7 +82,7 @@ pub const SWAP_GAS: u64 = 90_000;
 /// Routes tried, each without the pools that failed before.
 const TRIES: usize = 4;
 /// Seconds a swap stays good if the caller does not say.
-const PATIENCE: u64 = 20 * 60;
+pub(crate) const PATIENCE: u64 = 20 * 60;
 
 /// The router's address, whether or not it is deployed there.
 pub fn router() -> Address {

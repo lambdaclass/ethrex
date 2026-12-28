@@ -463,7 +463,7 @@ fn invariant_at_once(
     let (count, tokens) = (U256::from(n), n as f64);
     // Steps from above only: the first is at the sum, which is close to `D` in any pool that is not
     // nearly empty of a token.
-    let near = |d: f64| f64::from(sum) <= d * 1.01;
+    let near = |d: U256| f64::from(sum) <= f64::from(d) * 1.01;
     if sum.bit_len() > 120 || less.is_zero() {
         return None;
     }
@@ -479,7 +479,8 @@ fn invariant_at_once(
             break;
         }
     }
-    if !near(close) || close > 2f64.powi(120) {
+    // Not a number fails too.
+    if !(close >= 1.0 && close <= 2f64.powi(120)) {
         return None;
     }
     let mut d = U256::from(close as u128);
@@ -523,7 +524,7 @@ fn invariant_at_once(
             + 4.0 * rounding * (off + last)
             + 1e-9;
         let part = f64::from(left) / whole;
-        if off < size / 200.0 && part >= margin && part <= 1.0 - margin {
+        if off < size / 200.0 && part >= margin && part <= 1.0 - margin && near(next) {
             return Some(next);
         }
         d = next;
@@ -675,6 +676,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Roots just below, on and above whole numbers, where one unit decides.
+    #[test]
+    fn balances_next_to_whole_numbers_are_the_loops_own() {
+        let u = |n: u128| U256::from(n);
+        let odd = 276_153_990_377_032u128;
+        let c = "892967142221630483407928".parse::<U256>().unwrap();
+        let slow = balance_by_steps(u(odd), c, u(odd)).unwrap();
+        assert!(balance_at_once(u(odd), c, u(odd)).is_none_or(|y| y == slow));
+        let (mut seed, mut told) = (9u64, 0);
+        for i in 0..200_000u32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let d = u128::from(seed) << (i % 40) | 1 << 20;
+            let root = d / u128::from(1 + seed % 9) + 1;
+            let b = d / u128::from(1 + seed % 5) + u128::from(seed % 1_000);
+            // `root^2 + (b - d) * root`, less or more by a little.
+            let Some(whole) = (u(root) * (u(root) + u(b))).checked_sub(u(root) * u(d)) else {
+                continue;
+            };
+            for off in 0..12u8 {
+                let near = U256::from(off);
+                for c in [whole.saturating_sub(near), whole + near] {
+                    let fast = balance_at_once(u(b), c, u(d));
+                    let slow = balance_by_steps(u(b), c, u(d));
+                    assert!(
+                        fast.is_none() || fast == slow,
+                        "{b} {c} {d}: {fast:?} {slow:?}"
+                    );
+                    told += usize::from(fast.is_some());
+                }
+            }
+        }
+        assert!(told > 100_000, "{told}");
     }
 
     /// The short ways and the contract's loops, on pools of every size and balance. More rounds with

@@ -440,10 +440,22 @@ impl Source {
 }
 
 /// Where the other pools followed keep their prices.
-struct Others(HashSet<(Address, Option<H256>)>);
+pub(crate) struct Others(HashSet<(Address, Option<H256>)>);
 
 impl Others {
-    fn new(snapshot: &Snapshot) -> Self {
+    /// Whether a pool that has just been tried goes by the state of these: it may fill swaps from
+    /// them, and then the same money would count twice.
+    pub fn lend_to(&self, bench: &Bench, pool: &Pool) -> bool {
+        let State::Sampled(curve) = &pool.state else {
+            return false;
+        };
+        [true, false].into_iter().any(|side| {
+            let amount = curve.max_in(side) / 2;
+            amount > 0 && self.any_in(pool, &bench.reads(pool, side, amount))
+        })
+    }
+
+    pub fn new(snapshot: &Snapshot) -> Self {
         // Vaults and converters are left out: others read them for their rate, which swaps in
         // them do not move.
         let moved = |pool: &&Pool| !matches!(pool.kind, Kind::Vault | Kind::Converter(_));
@@ -795,6 +807,29 @@ impl NextBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pool that gives more further on: the points before that may not be above the line back
+    /// from there, whatever a smooth curve says.
+    #[test]
+    fn filled_points_keep_under_what_the_tries_allow() {
+        let gives = |x: u128| 10u128.pow(15) * x / (10u128.pow(15) + x);
+        let xs = [1u128, 4, 16, 64, 256].map(|x| x * 10u128.pow(12));
+        let smooth = Smooth::through(xs.map(|x| (x, gives(x)))).unwrap();
+        let (from, to) = ((xs[2], gives(xs[2])), (xs[3], gives(xs[3])));
+        let slope = (to.1 - from.1) as f64 / (to.0 - from.0) as f64;
+        // Beyond the stretch the pool gives nearly as much for each unit as within it.
+        let next = (
+            xs[4],
+            to.1 + (slope * 0.999 * (xs[4] - to.0) as f64) as u128,
+        );
+        let mut points = Vec::new();
+        smooth.fill(&[from, to, next], 0, &mut points);
+        assert!(!points.is_empty());
+        let line = |x: u128| to.1 as f64 - slope * 0.999 * (to.0 - x) as f64;
+        for (x, y) in points {
+            assert!(y as f64 <= line(x), "{x}: {y} above {}", line(x));
+        }
+    }
 
     #[test]
     fn tells_pools_that_go_through_others() {

@@ -1895,11 +1895,28 @@ async fn makers_that_only_the_feed_names_are_found() {
     }];
     for _ in 0..2 {
         let (all, ours) = found(&prices);
-        // Both contracts trade, but it is one maker.
-        assert_eq!((all, ours.len()), (named + 1, 1));
+        assert_eq!((all, ours.len()), (named + 2, 2));
         let sells_weth = ours[0].token0 == address(WETH);
         assert_eq!(ours[0].quote(E18, sells_weth), Some(9_000_000_000));
     }
+    // Both contracts trade, but it is one maker: a route takes one of them, for all it needs.
+    let makers = engine.price_makers(&prices).unwrap();
+    let route = makers
+        .snapshot
+        .route(address(WETH), address(USDC), 500 * E18, 0.0);
+    let route = route.unwrap();
+    let legs = route
+        .legs
+        .iter()
+        .map(|leg| makers.snapshot.pools[leg.pool].address);
+    assert_eq!(legs.filter(|a| [maker, twin].contains(a)).count(), 1);
+    // A round without its price does not send it away.
+    let without = MakerPrices {
+        changes: Vec::new(),
+        ..prices.clone()
+    };
+    assert_eq!(found(&without).1.len(), 0);
+    assert_eq!(found(&prices).1.len(), 2);
     // The run of a swap pays the sender's tip, and this maker gives half for that.
     let makers = engine.price_makers(&prices).unwrap();
     let [plain, tipped] = [0, 1_000_000_000].map(|tip| {
@@ -1928,6 +1945,7 @@ struct Signer {
     signs: Arc<AtomicU64>,
     pays: Arc<AtomicU64>,
     asked: Arc<AtomicU64>,
+    until: Arc<AtomicU64>,
 }
 
 impl MakerByRequest for Signer {
@@ -1955,7 +1973,7 @@ impl MakerByRequest for Signer {
                 .concat()
                 .into(),
             amount_out: self.signs.load(Ordering::Relaxed).into(),
-            until: Some(99),
+            until: self.until.load(Ordering::Relaxed),
         })
     }
 }
@@ -2001,12 +2019,21 @@ async fn orders_by_request_have_to_beat_the_route() {
     // Nobody to ask.
     let same = engine.or_by_request(&order, engine.swap(&order)).unwrap();
     assert_eq!((same.data, same.filled), (route.data.clone(), None));
-    let [shows, signs, pays, asked]: [Arc<AtomicU64>; 4] = Default::default();
+    let [shows, signs, pays, asked, until]: [Arc<AtomicU64>; 5] = Default::default();
+    let head = engine.snapshot().unwrap().number;
+    let now = chain
+        .store
+        .get_block_header(head)
+        .unwrap()
+        .unwrap()
+        .timestamp;
+    until.store(now + 30, Ordering::Relaxed);
     engine.ask_maker(Box::new(Signer {
         shows: Arc::clone(&shows),
         signs: Arc::clone(&signs),
         pays: Arc::clone(&pays),
         asked: Arc::clone(&asked),
+        until: Arc::clone(&until),
     }));
     let best = route.amount_out as u64;
     // What it shows, signs for and pays, whether it is asked, and whether that is taken.
@@ -2038,6 +2065,18 @@ async fn orders_by_request_have_to_beat_the_route() {
         } else {
             assert_eq!(swap.data, route.data);
         }
+    }
+    // Better than the route still, but nothing after the sender's deadline: not a late order, and
+    // no question at all once it has passed.
+    for (deadline, asks, taken) in [(now + 40, 1, true), (now + 20, 1, false), (1, 0, false)] {
+        let order = Order {
+            deadline: Some(deadline),
+            ..order
+        };
+        let before = asked.load(Ordering::Relaxed);
+        let swap = engine.or_by_request(&order, engine.swap(&order));
+        assert_eq!(asked.load(Ordering::Relaxed) - before, asks);
+        assert_eq!(swap.is_ok_and(|swap| swap.filled.is_some()), taken);
     }
     // Without a sender there is nobody to sign for.
     let nobody = Order {
@@ -4614,6 +4653,9 @@ async fn empty_pools_do_not_push_out_real_ones() {
         (snapshot.pools.len(), deep.count())
     };
     assert_eq!(real(&engine), (1, 1));
+    // Another that has no room for settings.
+    let full = QuoteEngine::new(chain.store.clone(), &pairs).with_keys(0);
+    full.update().unwrap();
     // `initializePool`, with fees that nobody uses.
     for block in 0..5 {
         let make = |i: u64| {
@@ -4625,8 +4667,10 @@ async fn empty_pools_do_not_push_out_real_ones() {
         head = chain.block(&head, &calls).await;
         chain.commit(&head).await;
         engine.update().unwrap();
+        full.update().unwrap();
     }
     assert_eq!(real(&engine), (100, 1));
+    assert_eq!(real(&full), (100, 1));
     // One that starts now, and finds them all at once.
     let engine = QuoteEngine::new(chain.store.clone(), &pairs);
     engine.update().unwrap();

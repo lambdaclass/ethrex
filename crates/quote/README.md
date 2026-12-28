@@ -87,14 +87,14 @@ ethrex ... --quote.makers https://eu.data.titanbuilder.xyz/data
 
 The node then runs swaps in those contracts with the new prices in place, as for other pools with rules of their own. Tests compare the quotes with mainnet's answers for six makers: at most 0.01% off.
 
-- 13 makers are known by name and tried for every pair. Any other maker of the feed is taken in too, for the pairs that the feed lists, if one of its contracts fills a swap through the same call as the 13. On 28 December 2026 that added Efficient (wstETH and ETH). Kaliber and Kipseli's new contract refuse that call, so they stay out. If several contracts of a maker trade the same pair, only the one with the closest prices counts, as they may share their money. What does not trade is tried again after 300 blocks.
+- 13 makers are known by name and tried for every pair. Any other maker of the feed is taken in too, for the pairs that the feed lists, if one of its contracts fills a swap through the same call as the 13. On 28 December 2026 that added Efficient (wstETH and ETH). Kaliber and Kipseli's new contract refuse that call, so they stay out. A route uses only one contract of a maker, as they may share their money, and none that fills its swaps from pools followed here. What does not trade is tried again after 300 blocks.
 - Off by default, and each request has to ask with `makers: true`. If the node has no prices for the next block, it quotes without them.
 - `makerPrices: true` in the answer means the route needs those prices. Titan built 51% of blocks on 25 December 2026, and other blocks can lack them. So `quote_swap` puts a second route without makers in the same transaction. The router runs it when the first one fails, or gives less than the second was to give. `fallback` in the answer has that route, and what the transaction gave when tried without the prices.
 - The second route can split over pools and tokens like any other. A maker that uses up its gas does not stop it. What failed costs its gas all the same, so makers are only used where what they add is worth more than the gas lost in a block without them, taking both kinds of block as equally likely.
 - `minAmountOut` holds for both routes. Send `gasLimit` along: an estimate on the head's state only sees the second. If no other pool fills the swap, there is no `fallback`, and it reverts in blocks without the prices.
 - What they add, on three blocks of that day, over the best route through 145 pools. Mean over eight pairs of WETH, WBTC, USDC and USDT, after gas at the block's price: 2.0 bps for $1,000, 2.4 for $10,000, 5.7 for $100,000 and 25 for $1,000,000. Next to nothing between USDC and USDT. The 145 pools leave out Curve's pools for unequal tokens, Balancer, Maverick and V4 pools with swap hooks.
 - Makers trade in some blocks of other builders too: of 600 blocks in a row, 58% of Titan's had such a trade, 55% of BuilderNet's and 10% of the rest. Which prices those blocks had is not known ahead.
-- The feed can only change the makers' own contracts here. Changes to tokens, pools or the router are ignored.
+- Changes of the feed to tokens, to the pools followed and their hooks, and to the router are ignored. It can change any other contract, also ones that pools ask for a fee or a rate. That only shows in answers for `makers: true`, so use a feed you trust.
 
 ## A market maker by request
 
@@ -106,9 +106,10 @@ ethrex ... --quote.euclid https://rfq.liquideuclid.com/tycho
 
 a `quote_swap` with `requests: true` and a `sender` looks at the prices that Euclid shows. If they beat the best route, the node asks for a signed order, checks that it is for this trade, runs it on the head's state, and answers with it if it gives more after gas.
 
-- The answer has `order` with the maker and the Unix time `until` which it is good, and no `legs`. `to` is 1inch's fifth router, which the sender has to approve instead of ours. The order pays `amountOut` or fails: it has no second route.
+- The answer has `order` with the maker and the Unix time `until` which it is good, and `legs` is empty. `to` is 1inch's fifth router, which the sender has to approve instead of ours. The order pays `amountOut` or fails: it has no second route. It never lasts longer than `deadline`. A token that takes a fee on transfers delivers less.
 - **Asking tells Euclid of the trade, the sender and the recipient.** So it is off by default, each request has to ask for it, and only trades that its prices would win are told.
-- It is for whole swaps between tokens. Routes do not split over it, `quote_route` leaves it out, and ETH has to be wrapped first.
+- The node asks for one order at a time and at most five a second. Swaps that come meanwhile get their route.
+- It is for whole swaps between tokens, on the head's state: not with `after`. Routes do not split over it, `quote_route` leaves it out, and ETH has to be wrapped first.
 - On 28 December 2026 it had one pair, WETH and USDC, with 10 dollars to be had one way and 4 the other. The prices were 1.3% apart and did not move for half an hour. So it hardly ever wins now.
 
 ## The router

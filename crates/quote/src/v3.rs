@@ -46,6 +46,8 @@ struct Table {
     ticks: Box<[u32]>,
     /// For [`Ranged::short`]: the largest sum of inputs that can end on this stop or one before.
     reach: Box<[u128]>,
+    /// Whether stops before the first are missing, as amounts there have more than 128 bits.
+    cut: bool,
 }
 
 /// One stop of a table being made: what was summed up to there.
@@ -572,6 +574,11 @@ impl<R: Rules> Ranged<R> {
         } else {
             (self.tables.down.end.partition_point(|p| *p > at), done)
         };
+        // Turning back would start before the first stop that is known.
+        let cut = |t: &Table, index: usize| t.cut && index == 0;
+        if cut(&self.tables.down, down) || cut(&self.tables.up, up) {
+            return None;
+        }
         let pool = Self {
             tables: Arc::clone(&self.tables),
             sqrt_price: price,
@@ -674,17 +681,21 @@ impl<R: Rules> Ranged<R> {
         }
     }
 
-    /// The same quote by walking every step, as the contract does. Reference for tests and
-    /// benchmarks.
+    /// The same quote by walking every step from the ticks, as the contract does, without the
+    /// tables. Reference for tests and benchmarks.
     pub fn quote_by_walking(&self, amount_in: u128, zero_for_one: bool) -> Option<u128> {
         if amount_in > R::MOST {
             return None;
         }
-        let (t, index, _) = self.side(zero_for_one);
         let fee = self.fee(zero_for_one);
+        let (tick, mut within) = (self.tick(), self.liquidity()?);
         let (mut price, mut left, mut out) = (self.sqrt_price, amount_in, 0u128);
-        for (end, liquidity) in t.end.iter().zip(&t.liquidity).skip(index) {
-            let end = &end.get();
+        let ahead = |stop: &(i32, i128)| (stop.0 <= tick) == zero_for_one;
+        for (stop, net) in stops::<R>(&self.tables.ticks, zero_for_one)
+            .into_iter()
+            .filter(ahead)
+        {
+            let (end, liquidity) = (&R::price_at(stop)?, &within);
             let (cost, step_out) = R::full_step(price, *end, *liquidity, fee, zero_for_one)?;
             let ends = if R::ROUNDS_BACK {
                 let next = R::partial_step(price, *liquidity, left, fee, zero_for_one);
@@ -705,6 +716,12 @@ impl<R: Rules> Ranged<R> {
             if left == 0 {
                 return Some(out);
             }
+            let net = if zero_for_one {
+                net.checked_neg()?
+            } else {
+                net
+            };
+            within = within.checked_add_signed(net)?;
         }
         None
     }
@@ -729,32 +746,37 @@ fn passes(price: U256, stop: U256, down: bool) -> bool {
     if down { price < stop } else { price > stop }
 }
 
+/// Where swaps stop one way, in travel order: ticks with their net liquidity, and word edges.
+fn stops<R: Rules>(ticks: &Ticks, down: bool) -> Vec<(i32, i128)> {
+    // Word edges: the lowest tick of a word going down, the highest going up.
+    let edge = if down { 0 } else { WORD - 1 };
+    let Ticks {
+        spacing,
+        lo,
+        hi,
+        ref list,
+    } = *ticks;
+    let loaded = |t: i32| t >= lo && t <= hi;
+    let [first_word, last_word] =
+        [lo, hi].map(|tick| (tick.div_euclid(spacing) + R::BIAS).div_euclid(WORD));
+    let mut stops: Vec<(i32, i128)> = list.iter().copied().filter(|(t, _)| loaded(*t)).collect();
+    for word in first_word..=last_word {
+        // The edges of a word can lie past the last tick.
+        let Some(t) = (word * WORD + edge - R::BIAS).checked_mul(spacing) else {
+            continue;
+        };
+        if loaded(t) && list.binary_search_by_key(&t, |(t, _)| *t).is_err() {
+            stops.push((t, 0));
+        }
+    }
+    stops.sort_unstable_by_key(|(t, _)| if down { -*t } else { *t });
+    stops
+}
+
 impl Table {
     /// The table, and the index of the next stop from the current tick.
     fn build<R: Rules>(s: &RangedState<R>, down: bool) -> Option<(Self, usize)> {
-        // Word edges: the lowest tick of a word going down, the highest going up.
-        let edge = if down { 0 } else { WORD - 1 };
-        let Ticks {
-            spacing,
-            lo,
-            hi,
-            ref list,
-        } = *s.ticks;
-        let loaded = |t: i32| t >= lo && t <= hi;
-        let [first_word, last_word] =
-            [lo, hi].map(|tick| (tick.div_euclid(spacing) + R::BIAS).div_euclid(WORD));
-        let mut stops: Vec<(i32, i128)> =
-            list.iter().copied().filter(|(t, _)| loaded(*t)).collect();
-        for word in first_word..=last_word {
-            // The edges of a word can lie past the last tick.
-            let Some(t) = (word * WORD + edge - R::BIAS).checked_mul(spacing) else {
-                continue;
-            };
-            if loaded(t) && list.binary_search_by_key(&t, |(t, _)| *t).is_err() {
-                stops.push((t, 0));
-            }
-        }
-        stops.sort_unstable_by_key(|(t, _)| if down { -*t } else { *t });
+        let stops = stops::<R>(&s.ticks, down);
 
         // Liquidity where the table starts: undo every tick between there and here. Summed
         // first, because undoing them one by one can pass below zero on a valid pool.
@@ -772,6 +794,7 @@ impl Table {
         let mut index = None;
         let mut price = None;
         let mut ticks = 0;
+        let mut cut = false;
         let last = stops.len().saturating_sub(1);
         for (i, (tick, net)) in stops.into_iter().enumerate() {
             let ahead = if down { tick <= s.tick } else { tick > s.tick };
@@ -796,6 +819,7 @@ impl Table {
                 // Amounts beyond 128 bits. Behind us: restart the table here. Ahead: end it.
                 (None, None) => {
                     table.clear();
+                    cut = true;
                     (0, 0)
                 }
                 (None, Some(i)) if i == table.len() => before,
@@ -833,6 +857,7 @@ impl Table {
                 true => table.iter().map(|stop| stop.reach).collect(),
                 false => Box::default(),
             },
+            cut,
         };
         Some((t, index))
     }
@@ -868,6 +893,7 @@ impl Table {
             out: self.out.clone(),
             ticks: self.ticks.clone(),
             reach: reach.into(),
+            cut: self.cut,
         })
     }
 }
@@ -996,6 +1022,71 @@ mod tests {
         assert_eq!(Root::below::<Uniswap>(f64::INFINITY), Root([u64::MAX; 3]));
         assert_eq!(Root::below::<Uniswap>(0.0), Root([0; 3]));
         assert!(Root::new(U256::ONE << 192).is_none());
+    }
+
+    /// Against the walk, which knows nothing of the tables: gaps without liquidity, word edges, and
+    /// pools that come out of swaps.
+    #[test]
+    fn quotes_equal_the_walk_from_the_ticks() {
+        let mut seed = 11u64;
+        let mut random = move |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let (mut compared, mut empty) = (0, 0);
+        for _ in 0..400 {
+            let spacing = [1, 10, 60][random(3) as usize];
+            let mut net: std::collections::BTreeMap<i32, i128> = Default::default();
+            for _ in 0..1 + random(5) {
+                let from = (random(1_600) as i32 - 800) * spacing;
+                let to = from + (1 + random(500) as i32) * spacing;
+                let size = 1i128 << (20 + random(60));
+                *net.entry(from).or_default() += size;
+                *net.entry(to).or_default() -= size;
+            }
+            net.retain(|_, net| *net != 0);
+            let tick = (random(1_600) as i32 - 800) * spacing + random(spacing as u64) as i32;
+            let liquidity = net.range(..=tick).map(|(_, net)| net).sum::<i128>() as u128;
+            empty += usize::from(liquidity == 0);
+            let mut pool = V3Pool::new(&V3State {
+                sqrt_price: sqrt_price_at_tick(tick).unwrap(),
+                tick,
+                liquidity,
+                fees: [500, 3_000],
+                ticks: Arc::new(Ticks {
+                    spacing,
+                    lo: -1_536 * spacing,
+                    hi: 1_535 * spacing,
+                    list: net.into_iter().collect(),
+                }),
+            })
+            .unwrap();
+            for _ in 0..4 {
+                for side in [true, false] {
+                    let near = |stop: u128| [stop.saturating_sub(1), stop, stop + 1];
+                    let stops = pool.stop_costs(side).into_iter().flat_map(near);
+                    let sizes = (0..90).map(|bit| (1u128 << bit) + u128::from(random(99)));
+                    let amounts: Vec<u128> = stops.chain(sizes).filter(|a| *a > 0).collect();
+                    for amount in amounts {
+                        let quote = pool.quote(amount, side);
+                        assert_eq!(
+                            quote,
+                            pool.quote_by_walking(amount, side),
+                            "{amount} {pool:?}"
+                        );
+                        compared += usize::from(quote.is_some());
+                    }
+                }
+                let side = random(2) == 0;
+                let amount = pool.max_in(side) / u128::from(1 + random(9));
+                if let Some((_, after)) = pool.swap(amount.max(1), side) {
+                    pool = after;
+                }
+            }
+        }
+        assert!(compared > 50_000 && empty > 40, "{compared} {empty}");
     }
 
     /// Two positions end below the price, so undoing the first tick alone would leave less

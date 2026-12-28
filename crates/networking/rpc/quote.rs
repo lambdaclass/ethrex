@@ -601,6 +601,12 @@ impl RpcHandler for SwapRequest {
         if request.slippage_bps > 10_000 {
             return Err(RpcErr::BadParams("slippageBps is over 10000".to_owned()));
         }
+        if request.requests && request.after.is_some() {
+            // An order is run on the head's state, so the two could not be compared.
+            return Err(RpcErr::BadParams(
+                "give after or requests, not both".to_owned(),
+            ));
+        }
         Ok(request)
     }
 
@@ -665,6 +671,8 @@ impl RpcHandler for SwapRequest {
             "makerPrices": uses_makers(&swap.snapshot, &swap.route),
         });
         if let Some(filled) = &swap.filled {
+            // Our router has no part in it.
+            answer["routerDeployed"] = Value::Null;
             answer["order"] = json!({
                 "maker": filled.maker,
                 "until": filled.until,
@@ -760,5 +768,6 @@ mod tests {
         assert!(with("after", json!([H256::zero()])).is_ok());
         assert!(with("after", json!("latest")).is_err());
         assert!(with("makers", json!(true)).unwrap().makers);
+        assert!(with("requests", json!(true)).unwrap().requests);
     }
 }
