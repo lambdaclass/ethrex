@@ -78,7 +78,7 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
-use crate::error::StoreError;
+use crate::{error::StoreError, history_router::sync_dir};
 
 pub const HISTORY_FILE_MAGIC: &[u8; 8] = b"ETHXHST1";
 pub const HISTORY_FILE_FOOTER_MAGIC: &[u8; 8] = b"1TSHXHTE";
@@ -851,10 +851,9 @@ impl HistoryFileWriter {
             ))
         })?;
         self.finished = true;
-        if let Some(parent) = self.final_path.parent()
-            && let Ok(dir) = File::open(parent)
-        {
-            let _ = dir.sync_all();
+        match self.final_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent)?,
+            _ => sync_dir(Path::new("."))?,
         }
 
         Ok(HistoryFileWriteSummary {

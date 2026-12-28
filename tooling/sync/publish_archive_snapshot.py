@@ -947,6 +947,15 @@ def used_bytes(path: Path) -> int:
     return 0
 
 
+def sync_to_disk(path: Path) -> None:
+    """Make a file, or the names in a directory, survive a power loss."""
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 class Staging:
     """Directory holding the artifacts of one target block.
 
@@ -973,9 +982,15 @@ class Staging:
         partial = self.directory / f".partial-{name}"
         make(partial)
         digest = sha256_file(partial)
+        # On disk, with what `make` left beside it, before the digest file declares it complete,
+        # and that one before the artifact can be uploaded.
+        sync_to_disk(partial)
         os.replace(partial, final)
+        sync_to_disk(self.directory)
         artifact = Artifact(key, final, final.stat().st_size, digest, True)
         digest_file.write_bytes(artifact.sidecar_bytes())
+        sync_to_disk(digest_file)
+        sync_to_disk(self.directory)
         self._log(f"built {name} ({human_bytes(artifact.size)})")
         return artifact
 
@@ -1173,7 +1188,9 @@ class EthrexNode:
         extra = ("bootstrap_meta.json", "metadata.json")
         compress_tar(rocksdb_members(directory, extra), target, self._level)
         check_zstd(target)
-        shutil.copyfile(directory / "bootstrap_meta.json", target.parent / "bootstrap_meta.json")
+        metadata = target.parent / "bootstrap_meta.json"
+        shutil.copyfile(directory / metadata.name, metadata)
+        sync_to_disk(metadata)
         shutil.rmtree(directory)
 
     def locked(self) -> contextlib.AbstractContextManager[None]:
@@ -3041,6 +3058,28 @@ class PublishTest(PublishCase):
         missing = _test_manifest()["archive_segments"][0]["key"]
         (self.store.root / missing).unlink()
         self.assert_not_published("is not in the bucket", _TestNode(300), "--mode", "full")
+
+    def test_an_artifact_is_on_disk_before_it_is_declared_complete(self) -> None:
+        synced = []
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "staging"
+            digest = directory / ("a.zst" + SIDECAR_SUFFIX)
+
+            def sync(path: Path) -> None:
+                synced.append((path.name, digest.exists()))
+
+            with unittest.mock.patch.object(sys.modules[__name__], "sync_to_disk", sync):
+                staging = Staging(directory, lambda _line: None)
+                staging.build("prefix/a.zst", lambda path: path.write_bytes(b"data") and None)
+        self.assertEqual(
+            synced,
+            [
+                (".partial-a.zst", False),
+                ("staging", False),
+                (digest.name, True),
+                ("staging", True),
+            ],
+        )
 
     def test_an_interrupted_run_resumes_with_the_same_objects(self) -> None:
         node = _TestNode(300)

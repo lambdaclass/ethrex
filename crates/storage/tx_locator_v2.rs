@@ -54,7 +54,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{error::StoreError, utils::crc32c};
+use crate::{error::StoreError, history_router::sync_dir, utils::crc32c};
 
 pub const TX_LOCATOR_V2_MAGIC: &[u8; 8] = b"ETHXTXL2";
 pub const TX_LOCATOR_V2_VERSION: u32 = 2;
@@ -364,9 +364,7 @@ impl CompactTxLocatorV2Builder {
             let _ = fs::remove_file(&tmp_manifest);
             StoreError::Custom(format!("publish {}: {e}", manifest_path.display()))
         })?;
-        if let Ok(d) = File::open(output_dir) {
-            let _ = d.sync_all();
-        }
+        sync_dir(output_dir)?;
         self.finished = true;
         let _ = fs::remove_dir_all(&self.spill_dir);
         Ok(manifest)
