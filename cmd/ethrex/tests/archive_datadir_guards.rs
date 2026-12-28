@@ -568,3 +568,35 @@ fn a_database_is_closed_when_the_command_fails() {
     assert_succeeds(&run);
     assert!(run.text.contains(CLOSED), "{}", run.text);
 }
+
+/// A database without a bytecode file of its own SHALL not be bound to that of the node by a
+/// command that only reads it, whose settings are the node's.
+#[test]
+fn reading_a_database_does_not_bind_it_to_the_bytecode_file_of_the_node() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let base = dir.path().join("data");
+    let chain = fixture("blockchain/l2-loadtest.rlp");
+    let node = ["--storage-backend", "ethrexdb"];
+    let archive_node = ["--storage-backend", "ethrexdb", "--archive"];
+    assert_succeeds(&ethrex(&base, &archive_node, &["import", &chain]));
+
+    let external = dir.path().join("node.code");
+    let settings = [
+        ("ETHREXDB_CODE_SLAB", "1"),
+        (
+            "ETHREXDB_CODE_SLAB_PATH",
+            external.to_str().expect("a UTF-8 path"),
+        ),
+    ];
+    let commands: [&[&str]; 4] = [
+        &["archive", "stats"],
+        &["archive", "verify"],
+        &["archive", "build-tx-locator"],
+        &["export", "/dev/null"],
+    ];
+    for command in commands {
+        let run = ethrex_with_env(&base, &node, command, &settings);
+        assert_succeeds(&run);
+        assert!(!external.exists(), "{command:?} made the node's file");
+    }
+}
