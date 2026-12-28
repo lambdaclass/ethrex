@@ -904,6 +904,11 @@ async fn a_restarted_download_does_not_check_its_headers_again() {
         let checked = store.validate_canonical_chain_contiguous(pivot, state.block_hashes.clone());
         assert!(checked.await.unwrap().is_none());
     }
+    // Then the rows go, and the next attempt gets to the missing header, which a peer can send.
+    store.discard_staged_canonical_hashes().unwrap();
+    assert_eq!(store.staged_canonical_tip(), None);
+    let rows = store.staged_canonical_hashes(5_000, hashes[4_999]).unwrap();
+    assert_eq!(rows, None);
     let header = headers[missing as usize - 1].clone();
     store.add_block_headers(vec![header]).await.unwrap();
     let checked = store.validate_canonical_chain_contiguous(pivot, hashes.clone());

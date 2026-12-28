@@ -7871,6 +7871,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 pre_attach_len,
                 pre_verified_extent,
                 initial_code_slab_digest,
+                checked_stamp,
             ) = {
                 let (mut f, fmeta) = open_regular_nofollow_lock_safe(
                     &code_path,
@@ -7914,6 +7915,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 } else {
                     Ok((None, [0u8; 32]))
                 };
+                let checked_stamp = f.metadata().ok().as_ref().and_then(CodeSlabStamp::of);
                 #[cfg(unix)]
                 {
                     use rustix::fs::{FlockOperation, flock};
@@ -7929,7 +7931,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                     unlock_res?;
                 }
                 let (pre_extent, pre_digest) = pre_scan_res?;
-                (f, pre_len, pre_extent, pre_digest)
+                (f, pre_len, pre_extent, pre_digest, checked_stamp)
             };
             let st = state_store
                 .attach_code_slab(&code_path, DEFAULT_CODE_SLAB_CACHE_BYTES)
@@ -7976,8 +7978,15 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             // CRC32C it finds there. (`scrub_all` would read and hash the whole file again, on one
             // core, which took most of a minute on Mainnet.)
             if let Some(attached_slab) = state_store.code_slab() {
+                // It was unlocked for a moment before it was attached.
+                let now = pinned_code_file
+                    .metadata()
+                    .ok()
+                    .as_ref()
+                    .and_then(CodeSlabStamp::of);
+                let unchanged = now.is_some() && now == checked_stamp;
                 match &pre_verified_extent {
-                    Some((_, codes)) => {
+                    Some((_, codes)) if unchanged => {
                         let missing = codes
                             .par_iter()
                             .find_any(|(hash, (_, len))| {
@@ -7991,7 +8000,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                             )));
                         }
                     }
-                    None => {
+                    _ => {
                         attached_slab.scrub_all().map_err(map_db_err)?;
                     }
                 }
@@ -21946,6 +21955,13 @@ mod tests {
         let check = || verify_code_slab_durable_prefix_readonly(&path, bytes, count, None);
         let digest = check().unwrap();
         assert_eq!(check().unwrap(), digest);
+        // Another test may take or replace the kept check at any time.
+        let stamp = CodeSlabStamp::of(&std::fs::metadata(&path).unwrap());
+        assert!((0..100).any(|_| {
+            check().unwrap();
+            let kept = CheckedCodeSlab::lock();
+            kept.as_ref().is_some_and(|kept| Some(kept.stamp) == stamp)
+        }));
         assert!(verify_code_slab_durable_prefix_readonly(&path, bytes, count + 1, None).is_err());
         let wrong = Some([7; 32]);
         assert!(verify_code_slab_durable_prefix_readonly(&path, bytes, count, wrong).is_err());
