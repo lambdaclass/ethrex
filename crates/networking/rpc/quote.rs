@@ -237,7 +237,7 @@ async fn run_heavy<T: Send + 'static>(
 }
 
 /// [`run_heavy`] with the turn to look up tokens. The work keeps its turn until it is done, also if
-/// the request is dropped before. `None` if there turns out to be nothing left to do.
+/// the request is dropped before. It does nothing if all is `settled` once its turn comes.
 async fn look_up(
     settled: impl FnOnce() -> bool,
     work: impl FnOnce() -> Result<(), RpcErr> + Send + 'static,

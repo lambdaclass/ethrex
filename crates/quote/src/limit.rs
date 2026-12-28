@@ -50,17 +50,18 @@ impl AnyPool<'_> {
         }
     }
 
-    /// A trade that gets at least `price.0` for every `price.1` put in, as input and output, about as
-    /// large as they get. One unit more would get less, or be more than the pool can quote. `None`
-    /// if even the smallest trades get less.
+    /// Looks for a large trade that gets at least `price.0` for every `price.1` put in, as input and
+    /// output. What it returns does get that, and one unit more would get less, or be more than the
+    /// pool can quote.
     ///
-    /// Outputs are whole numbers, and so is what V3 pools leave of an input after the fee. Rounding
-    /// can take what one unit of each token is worth. So where a trade beats the price by less than
-    /// that in all, some amounts are good and others next to them are not. This finds a trade no
-    /// smaller than the largest that beats the price by one unit of output and the output of one unit
-    /// of input. There can be good ones above that, and where none beats it by that much the answer
-    /// can be `None`, although one or the other just makes it. What is missed that way is worth less
-    /// than one unit of each token, so it is not searched for.
+    /// It is a search, without a promise to find the largest such trade, or any: `None` does not
+    /// prove that there is none. It starts from floating point and takes the average price to fall
+    /// as trades grow. So it can miss
+    /// - trades that beat the price by little, where rounding makes amounts next to each other good
+    ///   and bad by turns, or where the two prices are the same in floating point
+    /// - trades of any worth in a pool whose price gets better with size, as samples can have it.
+    ///
+    /// A caller that must not miss a trade has to try amounts itself.
     pub fn trade_at_price(&self, price: (u128, u128), zero_for_one: bool) -> Option<(u128, u128)> {
         let fair = |amount: u128, out: u128| {
             U256::from(out) * U256::from(price.1) >= U256::from(amount) * U256::from(price.0)
@@ -302,7 +303,7 @@ mod tests {
 
     /// Against trying every amount, on pools small enough for that.
     #[test]
-    fn finds_all_that_beat_the_price_by_a_unit() {
+    fn finds_what_beats_the_price_by_a_unit_in_small_pools() {
         let mut seed = 3u64;
         let mut random = move |n: u64| {
             seed = seed
@@ -340,7 +341,7 @@ mod tests {
 
     /// The same for V3 pools, where one unit of input can be worth many of output.
     #[test]
-    fn finds_all_that_beat_the_price_by_a_unit_of_each_in_v3() {
+    fn finds_what_beats_the_price_by_a_unit_of_each_in_v3_pools_of_one_range() {
         let mut seed = 5u64;
         let mut random = move |n: u64| {
             seed = seed
@@ -396,6 +397,47 @@ mod tests {
             }
         }
         assert!(found > 700, "{found}");
+    }
+
+    /// Good trades that the search is known to miss, as its description says. If it finds one some
+    /// day, all the better: then this has to change.
+    #[test]
+    fn misses_some_good_trades() {
+        let missed = |pool: AnyPool, side, input: u128, price: (u128, u128)| {
+            let out = pool.quote(input, side).unwrap();
+            assert!(
+                U256::from(out) * U256::from(price.1) > U256::from(input) * U256::from(price.0)
+            );
+            assert_eq!(pool.trade_at_price(price, side), None);
+        };
+        // The price gets better with size.
+        let points = vec![(3, 2), (1_000_000, 999_999)];
+        let sampled = SampledPool::new([points, vec![]]).unwrap();
+        missed(AnyPool::Sampled(&sampled), true, 1_000_000, (9, 10));
+        // A price at many ticks, where one unit put in is worth 61 million.
+        let tick = -179_315;
+        let v3 = V3Pool::new(&V3State {
+            sqrt_price: sqrt_price_at_tick(tick).unwrap(),
+            tick,
+            liquidity: 134_217_728,
+            fees: [100; 2],
+            ticks: Arc::new(Ticks {
+                spacing: 1,
+                lo: -179_827,
+                hi: -178_803,
+                list: vec![
+                    (-179_320, 134_217_728),
+                    (-179_310, -117_440_512),
+                    (-179_300, 34_342_961_152),
+                    (-179_290, -34_351_349_760),
+                    (-179_280, -4_194_304),
+                    (-179_270, 68_715_282_432),
+                    (-179_260, -68_719_476_736),
+                ],
+            }),
+        })
+        .unwrap();
+        missed(AnyPool::V3(&v3), false, 2_202, (134_274_932_408, 2_202));
     }
 
     /// Close to the price of the smallest trade, only amounts that waste next to nothing of the
