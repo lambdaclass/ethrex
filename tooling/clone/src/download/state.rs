@@ -12,6 +12,7 @@ use ethrexdb::{
     page::PageRef,
     tree::{scan_accounts_in_range, scan_range_leaf_views_bounded_with_jump},
 };
+use rayon::prelude::*;
 use std::{
     collections::{HashSet, VecDeque},
     sync::{Arc, Mutex},
@@ -29,7 +30,7 @@ fn bad(what: impl std::fmt::Display) -> StoreError {
     StoreError::Custom(format!("snapshot state: {what}"))
 }
 
-pub(super) struct ArchiveState {
+pub(crate) struct ArchiveState {
     store: Arc<dyn PageStore>,
     cache: S3FifoPageCache,
     root: PageRef,
@@ -61,6 +62,24 @@ impl ArchiveState {
         self.codes
             .into_inner()
             .unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Code hashes of all accounts in the state file `db`, read in parallel.
+    pub(crate) fn all_codes(
+        db: &Database,
+        store: Arc<dyn PageStore>,
+    ) -> Result<HashSet<H256>, StoreError> {
+        let state = Self::new(db, store)?;
+        (0..=u16::MAX).into_par_iter().try_for_each(|range| {
+            let mut low = H256::zero();
+            low.0[..2].copy_from_slice(&range.to_be_bytes());
+            let mut next = Some(low);
+            while let Some(low) = next {
+                next = state.accounts(low)?.1;
+            }
+            Ok::<_, StoreError>(())
+        })?;
+        Ok(state.into_codes())
     }
 
     /// Accounts from `low` up to the end of its two-byte range, and where to continue if there
@@ -318,7 +337,7 @@ impl Iterator for Slots<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ethrex_common::{constants::EMPTY_KECCAK_HASH, types::Genesis};
+    use ethrex_common::types::Genesis;
     use ethrex_storage::{EngineType, Store};
     use ethrexdb::{BulkConfig, Config, PosixFileStore};
     use std::path::Path;
@@ -373,7 +392,8 @@ mod tests {
                     nonce,
                     balance: ethrexdb::U256::ZERO,
                     storage_root: ethrexdb::EMPTY_TRIE_HASH,
-                    code_hash: ethrexdb::EMPTY_KECCAK_HASH,
+                    // Any distinct value.
+                    code_hash: DbHash(hash.0),
                 },
             ))
         });
@@ -497,7 +517,10 @@ mod tests {
                 .next()
                 .is_some_and(|s| s.is_err())
         );
-        assert_eq!(state.into_codes(), HashSet::from([*EMPTY_KECCAK_HASH]));
+        let codes: HashSet<_> = leaves().iter().map(|(hash, ..)| *hash).collect();
+        assert_eq!(state.into_codes(), codes);
+        let file = Arc::new(PosixFileStore::open_read_only(&path)?);
+        assert_eq!(ArchiveState::all_codes(&crate::open(&path)?, file)?, codes);
         Ok(())
     }
 

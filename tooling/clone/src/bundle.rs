@@ -1,6 +1,7 @@
 //! Offline pure EthrexDB bundle. Only the state file is committed by the execution
 //! root. The caller must also pin the manifest to authenticate history and configuration.
 use super::*;
+use crate::download::state::ArchiveState;
 use ethrex_storage::{
     CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME,
     ETHREXDB_STORE_SCHEMA_VERSION, STORAGE_META_FILENAME, STORE_METADATA_FILENAME, Store,
@@ -10,11 +11,7 @@ use ethrex_storage::{
 };
 use rayon::prelude::*;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
-use std::{
-    collections::{BTreeSet, HashSet},
-    fs,
-    os::unix::fs::OpenOptionsExt,
-};
+use std::{collections::BTreeSet, fs, os::unix::fs::OpenOptionsExt};
 
 #[derive(Args, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -283,14 +280,11 @@ fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
     timed("checked code slab", || {
         Ok(store.verify_snapshot_code_slab()?)
     })?;
-    let mut codes = HashSet::new();
-    let enumerated = timed("listed accounts", || {
-        Ok(store.visit_inline_merkle_v2_accounts(&mut |_, account| {
-            codes.insert(account.code_hash);
-            Ok(())
-        })?)
+    let codes = timed("listed accounts", || {
+        let path = dir.join(ETHREXDB_STATE_FILENAME);
+        let pages = Arc::new(PosixFileStore::open_read_only_shared_lock(&path)?);
+        Ok(ArchiveState::all_codes(&open(&path)?, pages)?)
     })?;
-    ensure!(enumerated, "account enumeration unavailable");
     timed("checked account bytecode", || {
         codes.par_iter().try_for_each(|hash| {
             ensure!(

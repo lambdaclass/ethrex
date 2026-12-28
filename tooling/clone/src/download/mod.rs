@@ -4,7 +4,7 @@ mod anchor;
 mod fetch;
 mod import;
 pub(crate) mod source;
-mod state;
+pub(crate) mod state;
 #[cfg(test)]
 mod tests;
 
