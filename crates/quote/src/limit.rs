@@ -25,7 +25,8 @@ impl AnyPool<'_> {
         self.rate(zero_for_one)
     }
 
-    /// The largest input it can quote. For V3 pools it can be one unit less than that.
+    /// About the largest input it can quote, or zero if it cannot trade that way. A little more can
+    /// fit: for Fluid pools up to a millionth.
     pub fn max_in(&self, zero_for_one: bool) -> u128 {
         match self {
             Self::V3(pool) => pool.max_in(zero_for_one),
@@ -51,12 +52,11 @@ impl AnyPool<'_> {
     }
 
     /// Looks for a large trade that gets at least `price.0` for every `price.1` put in, as input and
-    /// output. What it returns does get that, and one unit more would get less, or be more than the
-    /// pool can quote.
+    /// output. What it returns does get that, and is what [`Self::quote`] says.
     ///
-    /// It is a search, without a promise to find the largest such trade, or any: `None` does not
-    /// prove that there is none. It starts from floating point and takes the average price to fall
-    /// as trades grow. So it can miss
+    /// It is a search, without a promise to find the largest such trade, or any: more can be good
+    /// too, and `None` does not prove that there is none. It starts from floating point and takes the
+    /// average price to fall as trades grow. So it can miss
     /// - trades that beat the price by little, where rounding makes amounts next to each other good
     ///   and bad by turns, or where the two prices are the same in floating point
     /// - trades of any worth in a pool whose price gets better with size, as samples can have it.
@@ -197,7 +197,8 @@ impl AnyPool<'_> {
     }
 }
 
-/// The largest amount that is good, between one that is and one that is not.
+/// A good amount with a bad one right above, between one that is good and one that is not. It is the
+/// largest good one there only if all above the first bad one are bad too.
 fn last(mut good: u128, mut bad: u128, is_good: impl Fn(u128) -> bool) -> u128 {
     while bad - good > 1 {
         let middle = good + (bad - good) / 2;
@@ -468,8 +469,9 @@ mod tests {
         }
     }
 
+    /// So it is in these pools and at these prices, unless the pool ends there. It is no rule.
     #[test]
-    fn one_unit_more_would_get_a_worse_price() {
+    fn one_unit_more_would_get_a_worse_price_here() {
         const UNIT: u128 = 10u128.pow(24);
         each(|name, pool, side| {
             let price = pool.price(side);
