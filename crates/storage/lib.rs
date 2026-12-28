@@ -95,6 +95,8 @@ mod layering;
 pub mod migrations;
 mod recent_headers;
 pub mod reorg_marker;
+#[cfg(feature = "ethrexdb")]
+pub mod repack;
 pub mod rlp;
 pub mod speculative_block;
 pub mod store;
