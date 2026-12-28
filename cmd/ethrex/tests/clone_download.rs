@@ -1628,12 +1628,7 @@ async fn signed_files_are_checked_all_the_same() {
             });
         })
         .await;
-    refused(
-        &server,
-        "allocator",
-        "clone: the snapshot could not be used",
-        false,
-    );
+    refused(&server, "allocator", "leaked/unaccounted page", false);
 
     let server = chain
         .forge("code", async |dir| {
