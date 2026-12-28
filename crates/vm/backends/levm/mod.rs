@@ -23792,11 +23792,23 @@ impl LEVM {
         adjust_disabled_base_fee(&mut env);
 
         let converted_tx = generic_tx_to_transaction(tx)?;
-        let mut vm = vm_from_generic(&converted_tx, env, db, vm_type, crypto, stateless_validator)?;
-
-        vm.execute()
-            .map(|value| value.into())
-            .map_err(VMError::into)
+        // Reuse only cleared, bounded buffers. The database, environment,
+        // transaction and validator remain specific to this simulation.
+        let mut scratch = BlockExecScratchGuard::take_with_caps(4, 64 * 1024);
+        let vm_type = adjust_disabled_l2_fees(&env, vm_type);
+        let mut vm = VM::new_with_scratch(
+            env,
+            db,
+            &converted_tx,
+            LevmCallTracer::disabled(),
+            vm_type,
+            crypto,
+            stateless_validator,
+            scratch.get_mut(),
+        )?;
+        let result = vm.execute();
+        vm.reclaim_into_scratch(scratch.get_mut());
+        result.map(Into::into).map_err(VMError::into)
     }
 
     /// EIP-8141 mempool validation-prefix simulation (local peer policy, never
