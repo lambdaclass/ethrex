@@ -58,7 +58,8 @@ ethrex clone download https://snapshots.example.org/mainnet ./data/mainnet \
 ```
 
 Clone checks the signature, the hash of every chunk, and that the accounts and slots have the
-state root of the finalized block. The publisher alone vouches for everything else: history,
+state root of the finalized block. The publisher alone vouches for everything else: history from
+the block that the command prints on (older bodies or receipts in the files were not checked),
 bytecode, stored Merkle nodes, page allocation, and the blocks above the finalized one, up to
 128, which the node executes when it starts. Whoever holds the signing key can therefore
 harm such a node. Snapshots without a valid signature are skipped. Clone never falls back to
@@ -92,9 +93,11 @@ ethrex clone publish ./objects https://<account>.r2.cloudflarestorage.com/<bucke
    manifest in use cannot be read, nothing is deleted.
 
 An interruption at any point leaves the listed snapshots complete, and the next run continues.
-`--dry-run` only reports. With a snapshot every 12 hours and the defaults, the bucket holds five
-snapshots, and shared chunks only once. The token needs to read, write, list and delete objects.
-Never let two publishers use one address, and use an address without other data.
+`--dry-run` only reports. With a snapshot every 12 hours and the defaults, the bucket holds five to
+seven snapshots, and shared chunks only once. The token needs to read, write, list and delete objects.
+Never let two publishers use one address, and use an address without other data. Snapshots of
+another chain are refused. If `index.json` disappeared, a run deletes nothing and keeps the signed
+snapshots it finds for the grace period.
 
 [`publish.sh`](publish.sh) does a whole run: stop the node, pack and sign, start the node, publish.
 The node is down while packing, about 26 minutes for Mainnet. [`systemd/`](systemd) has a service,

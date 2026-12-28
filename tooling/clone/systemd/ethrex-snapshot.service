@@ -9,6 +9,8 @@ Type=oneshot
 # Holds the settings listed in publish.sh. Readable by root only, as it contains credentials.
 EnvironmentFile=/etc/ethrex-snapshot.env
 ExecStart=/opt/ethrex/tooling/clone/publish.sh
+# Also after a kill, a crash or a stop of this unit.
+ExecStopPost=/opt/ethrex/tooling/clone/publish.sh --start-node
 UMask=0077
 Nice=10
 IOSchedulingClass=idle

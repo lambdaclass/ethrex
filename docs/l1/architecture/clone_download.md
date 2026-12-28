@@ -175,9 +175,10 @@ that publisher's bytes. It is optional and does not replace the anchor.
 
 Rebuilding a Mainnet snapshot costs about as much as everything else together. An operator who
 trusts the publisher can skip it. `pack-dir --signing-key` signs the ID of the directory
-manifest with Ed25519, over the text `ethrex clone snapshot v1`, a line break, the ID and another
-line break. The manifest's hashes fix every byte of every file, and `pack-dir` signs only after
-all its checks of the source passed.
+manifest with Ed25519, over three lines: `ethrex clone snapshot v1`, the ID, and
+`history from <first block with checked body and receipts>`. The manifest's hashes fix every byte
+of every file, and `pack-dir` signs only after all its checks of the source passed. Older bodies
+and receipts may be in the files, but nobody vouches for them.
 
 With `--trusted-key` the client
 
@@ -207,7 +208,8 @@ balances or storage. There is no revocation: operators stop passing the key.
 <base>/index.json        mutable, small, Cache-Control: public, max-age=60
 <base>/<sha256>          immutable: chunks, state manifests, directory manifests
                          Cache-Control: public, max-age=31536000, immutable
-<base>/<sha256>.sig      optional signature of a directory manifest, 128 hexadecimal digits
+<base>/<sha256>.sig      optional signature of a directory manifest: 128 hexadecimal
+                         digits, a space, and the first block with checked history
 ```
 
 Object names stay flat so `pack-dir` output can be uploaded unchanged.
@@ -234,11 +236,14 @@ taken, while packing.
 `clone publish` uploads what the bucket lacks, by listing it and comparing names and sizes. Each
 upload carries its SHA-256, which the server checks. It then lists the bucket again and
 replaces `index.json` only if every object of the snapshot is there. The order of writes is:
-objects, signature, `retired.json`, `index.json`, deletions, `retired.json`.
+objects, signature, `retired.json`, `index.json`, deletions, `retired.json`. Listed snapshots of
+another chain or genesis stop it before the first write.
 
-`retired.json` maps each manifest that left the index to the time it left. It is written before
-the index, so an interruption can leave a listed snapshot in it, which is harmless: being listed
-counts, and the time is set again when the snapshot really leaves. An object is deleted only if
+`retired.json` maps each manifest that left the index to the time it left. Before the index changes,
+everything listed so far is added to it, so an interruption can leave a listed snapshot in it. That
+is harmless: being listed counts, and the time is set again when the snapshot really leaves. If the
+index is gone but objects are there, all signed snapshots count as retired from now on, and that run
+deletes nothing. An object is deleted only if
 
 - its name is a SHA-256, with or without `.sig`,
 - no listed snapshot uses it, nor one that left the index within the grace period, and
@@ -471,6 +476,9 @@ medium and nine low issues. All were accepted and are reflected above, except on
 
 The suggestion to refuse unknown slot schedules was narrowed. The client cannot recognise a
 schedule it does not know, but a wrong slot can only lead to a refusal.
+
+An independent review of signed snapshots and publishing (2026-12-28) found five medium and seven
+low issues, most of them reproduced. All were accepted and fixed.
 
 An independent review of the implementation (2026-12-27) found one blocker, one high, two
 medium and four low issues, most of them reproduced. All were accepted and fixed. The blocker

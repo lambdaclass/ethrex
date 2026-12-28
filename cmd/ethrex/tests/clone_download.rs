@@ -1317,9 +1317,10 @@ fn sign(chain: &Fixture, name: &str) {
     let seed = "d4ee72dbf913584ad5b6d8f1f769f8ad3afe7c28cbf1d4fbe097a88f44755842";
     let seed = hex::decode(seed).unwrap();
     let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
-    let signature = key.sign(format!("ethrex clone snapshot v1\n{manifest}\n").as_bytes());
+    let signed = format!("ethrex clone snapshot v1\n{manifest}\nhistory from 7\n");
+    let signature = key.sign(signed.as_bytes());
     let path = objects.join(format!("{manifest}.sig"));
-    fs::write(path, hex::encode(signature)).unwrap();
+    fs::write(path, format!("{} 7\n", hex::encode(signature))).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1407,7 +1408,14 @@ async fn a_signature_does_not_replace_the_state_root() {
     let trusted = ["--block-hash", &hash, "--trusted-key", TRUSTED_KEY];
     let server = chain.forge("honest", async |_| {}).await;
     sign(&chain, "honest");
-    succeeded(chain.download(&server, "from-honest", &trusted));
+    let result = succeeded(chain.download(&server, "from-honest", &trusted));
+    // As signed, whatever the files say.
+    assert_eq!(result["history_from"], 7);
+    let wanted = [&trusted[..], &["--require-history-from", "6"]].concat();
+    failed(
+        chain.download(&server, "from-later", &wanted),
+        "from block 7 on, not from 6",
+    );
 
     let server = chain
         .forge("state", async |dir| {
@@ -1436,4 +1444,41 @@ async fn a_signature_does_not_replace_the_state_root() {
         chain.download(&server, "from-rewind", &trusted),
         "is invalid",
     );
+}
+
+/// A wrong receipt is not something to sign.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_checked_history_is_signed() {
+    let chain = Fixture::new(TAIL + 1).await;
+    fs::write(chain.path("key.pem"), SIGNING_KEY).unwrap();
+    fs::set_permissions(chain.path("key.pem"), fs::Permissions::from_mode(0o600)).unwrap();
+    let damage = async |number: usize| {
+        let store = Store::new(chain.path("source"), EngineType::EthrexDbPureRust).unwrap();
+        let hash = chain.blocks[number - 1].hash();
+        let mut receipts = store.get_receipts_for_block(&hash).await.unwrap();
+        receipts[0].cumulative_gas_used += 1;
+        store.add_receipts(hash, receipts).await.unwrap();
+        store.shutdown().await.unwrap();
+    };
+    let signatures = |objects: &str| {
+        let files = fs::read_dir(chain.path(objects)).unwrap();
+        let names = files.map(|file| file.unwrap().path());
+        let found: Vec<_> = names
+            .filter(|path| path.extension().is_some_and(|end| end == "sig"))
+            .collect();
+        found
+    };
+    damage(30).await;
+    let args = ["--signing-key", "key.pem"];
+    let packed = chain.run(&[&["pack-dir", "source", "old"], &args[..]].concat(), &[]);
+    assert!(packed.status.success(), "{}", text(&packed));
+    let signature = fs::read_to_string(&signatures("old")[0]).unwrap();
+    assert!(signature.ends_with(" 31\n"), "{signature}");
+
+    damage(SNAPSHOT).await;
+    failed(
+        chain.run(&[&["pack-dir", "source", "new"], &args[..]].concat(), &[]),
+        "clients need the body and receipts",
+    );
+    assert!(signatures("new").is_empty());
 }

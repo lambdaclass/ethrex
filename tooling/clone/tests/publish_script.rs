@@ -1,0 +1,109 @@
+//! `publish.sh` with stand-ins for the node and for `ethrex`.
+#![cfg(target_os = "linux")]
+
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
+};
+
+fn script(dir: &Path) -> Command {
+    let ethrex = dir.join("ethrex");
+    if !ethrex.exists() {
+        let text = "#!/usr/bin/env bash\necho \"$2 ${ETHREX_CLONE_S3_SECRET_ACCESS_KEY:-none}\" >> log\n[ ! -e fail-$2 ] || exit 1\n[ ! -e hang-$2 ] || sleep 60\n[ \"$2\" != pack-dir ] || mkdir -p \"$4\"\n";
+        fs::write(&ethrex, text).unwrap();
+        fs::set_permissions(&ethrex, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut command = Command::new("bash");
+    command
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/publish.sh"))
+        .current_dir(dir)
+        .env("WORK_DIR", dir.join("work"))
+        .env("ETHREX", ethrex)
+        .env("START_RETRY_SECONDS", "0")
+        .env("ETHREX_CLONE_S3_ACCESS_KEY_ID", "id")
+        .env("ETHREX_CLONE_S3_SECRET_ACCESS_KEY", "secret")
+        .env("STOP_NODE", "echo stop ${ETHREX_CLONE_S3_SECRET_ACCESS_KEY:-none} >> log")
+        .env(
+            "START_NODE",
+            "echo start ${ETHREX_CLONE_S3_SECRET_ACCESS_KEY:-none} >> log; [ $(grep -c start log) -gt $(cat refuse 2>/dev/null || echo 0) ]",
+        )
+        .envs([("SOURCE_DIR", "db"), ("BUCKET_URL", "url"), ("SIGNING_KEY", "key")]);
+    command
+}
+
+fn log(dir: &Path) -> Vec<String> {
+    let text = fs::read_to_string(dir.join("log")).unwrap_or_default();
+    fs::remove_file(dir.join("log")).ok();
+    text.lines().map(str::to_owned).collect()
+}
+
+fn run(dir: &Path, args: &[&str]) -> Output {
+    script(dir).args(args).output().unwrap()
+}
+
+#[test]
+fn the_node_always_starts_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let good = ["stop none", "pack-dir none", "start none", "publish secret"];
+    assert!(run(dir, &["--keep", "2"]).status.success());
+    assert_eq!(log(dir), good);
+    assert!(!dir.join("work/objects").exists());
+
+    // It is not stopped just to look.
+    assert_eq!(run(dir, &["--dry-run"]).status.code(), Some(2));
+    assert!(log(dir).is_empty());
+
+    // A failed pack publishes nothing.
+    fs::write(dir.join("fail-pack-dir"), "").unwrap();
+    assert!(!run(dir, &[]).status.success());
+    assert_eq!(log(dir), good[..3]);
+    fs::remove_file(dir.join("fail-pack-dir")).unwrap();
+
+    // Starting is tried again.
+    fs::write(dir.join("refuse"), "2").unwrap();
+    assert!(run(dir, &[]).status.success());
+    let lines = log(dir);
+    assert_eq!(lines.iter().filter(|line| *line == "start none").count(), 3);
+    assert_eq!(lines.last().unwrap(), "publish secret");
+    fs::write(dir.join("refuse"), "100").unwrap();
+    let output = run(dir, &[]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("STILL STOPPED"));
+    fs::remove_file(dir.join("refuse")).unwrap();
+    log(dir);
+
+    // What systemd runs after a kill.
+    assert!(run(dir, &["--start-node"]).status.success());
+    assert_eq!(log(dir), ["start none"]);
+    assert!(run(dir, &["--start-node"]).status.success());
+    assert!(log(dir).is_empty());
+}
+
+#[test]
+fn only_one_run_at_a_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("hang-pack-dir"), "").unwrap();
+    let mut first = script(dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !fs::read_to_string(dir.join("log")).is_ok_and(|log| log.contains("pack-dir")) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(run(dir, &[]).status.code(), Some(75));
+    // Killed outright: the marker is left, and the lock is free.
+    first.kill().unwrap();
+    first.wait().unwrap();
+    assert!(dir.join("work/node-stopped").exists());
+    fs::remove_file(dir.join("hang-pack-dir")).unwrap();
+    assert!(run(dir, &[]).status.success());
+    assert!(!dir.join("work/node-stopped").exists());
+}

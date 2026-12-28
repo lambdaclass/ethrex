@@ -25,6 +25,10 @@ pub(crate) struct Anchor {
 }
 
 impl Anchor {
+    pub(crate) fn is_same_chain(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id && self.genesis_hash == other.genesis_hash
+    }
+
     pub(crate) fn new(
         chain_id: u64,
         genesis: ethrex_common::H256,
@@ -503,15 +507,20 @@ pub(super) fn pack_dir(
     dir.sync_all()?;
     let id = publish(objects, &data)?;
     dir.sync_all()?;
+    if signer.is_none() && index.is_none() {
+        return Ok(id);
+    }
+    // Nothing may be signed or listed before this passed.
+    let header = guard.try_get_latest_block_header()?;
+    let first = timed("checked recent history", || {
+        crate::download::check_history(source, objects, &id, &header)
+    })?;
     if let Some(signer) = signer {
-        signer.sign(objects, &id)?;
+        signer.sign(objects, &id, first)?;
         eprintln!("clone: signed for --trusted-key {}", signer.public_key());
     }
     if let Some(keep) = index {
-        let header = guard.try_get_latest_block_header()?;
-        timed("listed the snapshot", || {
-            crate::download::add_to_index(source, objects, &id, &header, keep)
-        })?;
+        crate::download::add_to_index(objects, &id, &header, keep)?;
     }
     Ok(id)
 }

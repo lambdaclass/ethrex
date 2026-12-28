@@ -12,9 +12,8 @@ use std::{
     path::Path,
 };
 
-/// Turn the downloaded files at `dir` into a checked datadir. Return the first block with body and
-/// receipts.
-pub(super) fn adopt(dir: &Path, files: &[Sidecar], target: &Target<'_>) -> Result<u64> {
+/// Turn the downloaded files at `dir` into a checked datadir.
+pub(super) fn adopt(dir: &Path, files: &[Sidecar], target: &Target<'_>) -> Result<()> {
     fs::set_permissions(dir, Permissions::from_mode(0o700))?;
     keep_only(dir, files)?;
     File::create_new(dir.join(DATADIR_LOCK_FILENAME))?;
@@ -36,7 +35,7 @@ pub(super) fn adopt(dir: &Path, files: &[Sidecar], target: &Target<'_>) -> Resul
         store.get_chain_config() == target.genesis.config,
         "the snapshot was made with another chain configuration. Without --trusted-key the database is built with your own"
     );
-    Ok(store.get_earliest_block_number_sync()?)
+    Ok(())
 }
 
 /// Remove what an earlier attempt may have added. The storage engine would read stray history

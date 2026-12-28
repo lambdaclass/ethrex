@@ -8,7 +8,11 @@ use super::{
     object, parse_index, parse_json, printable,
     source::{FetchError, HttpSource, Source, encode, read_body, timestamp},
 };
-use crate::{Manifest, bundle::Bundle, read_object, sign, timed};
+use crate::{
+    Manifest,
+    bundle::{Anchor, Bundle},
+    read_object, sign, timed,
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::Args;
 use rayon::prelude::*;
@@ -300,12 +304,37 @@ fn ids(index: &Index) -> HashSet<&str> {
 
 pub(crate) fn run(args: &Publish) -> Result<()> {
     let bucket = Bucket::new(HttpSource::new(&args.bucket)?)?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    println!("{}", publish(args, &bucket, now)?);
+    let clock = || Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
+    println!("{}", publish(args, &bucket, &clock)?);
     Ok(())
 }
 
-fn publish(args: &Publish, bucket: &Bucket, now: u64) -> Result<serde_json::Value> {
+/// Refuse to mix chains at one address.
+fn check_chain(bucket: &Bucket, listed: &Index, anchor: &Anchor) -> Result<()> {
+    for id in ids(listed) {
+        let raw = match get_hashed(&bucket.source, id, MAX_MANIFEST, None, &bucket.stop) {
+            // Such a snapshot is lost already, which must not keep new ones away.
+            Err(err) if err.missing => {
+                eprintln!("clone: WARNING: the listed snapshot {id} is missing in the bucket");
+                continue;
+            }
+            answer => answer.with_context(|| format!("read listed snapshot {id}"))?,
+        };
+        let other: Bundle = parse_json(&raw, "directory manifest")?;
+        ensure!(
+            other.anchor.is_same_chain(anchor),
+            "the address holds snapshots of another chain"
+        );
+    }
+    Ok(())
+}
+
+fn publish(
+    args: &Publish,
+    bucket: &Bucket,
+    clock: &dyn Fn() -> Result<u64>,
+) -> Result<serde_json::Value> {
+    let started = clock()?;
     ensure!(
         (1..=MAX_JOBS).contains(&args.jobs) && (1..=MAX_ENTRIES).contains(&args.keep),
         "--jobs and --keep must be between 1 and 64"
@@ -323,6 +352,7 @@ fn publish(args: &Publish, bucket: &Bucket, now: u64) -> Result<serde_json::Valu
     let entry = entry.context("the packed index.json changed")?;
     let read_local = |id: &str| read_object(&args.objects, id, MAX_MANIFEST);
     let wanted = objects_of(&id, read_local)?;
+    let bundle: Bundle = parse_json(&read_local(&id)?, "directory manifest")?;
     let signature_name = sign::object_name(&id);
     let signature = match fs::read(args.objects.join(&signature_name)) {
         Ok(data) => Some(data),
@@ -342,6 +372,7 @@ fn publish(args: &Publish, bucket: &Bucket, now: u64) -> Result<serde_json::Valu
     let old_bytes = old_raw.as_deref().unwrap_or(&empty);
     let new_index = merge(old_bytes, &entry, args.keep)?;
     let old_index: Index = parse_json(old_bytes, "index.json in the bucket")?;
+    check_chain(bucket, &old_index, &bundle.anchor)?;
     let mut retired: Retired = match bucket.read(RETIRED)? {
         Some(raw) => parse_json(&raw, RETIRED)?,
         None => Retired {
@@ -350,15 +381,11 @@ fn publish(args: &Publish, bucket: &Bucket, now: u64) -> Result<serde_json::Valu
         },
     };
     ensure!(retired.version == 1, "unsupported {RETIRED}");
-    for id in ids(&old_index) {
-        retired.snapshots.insert(id.to_owned(), now);
-    }
     let live = ids(&new_index);
-    retired
-        .snapshots
-        .retain(|id, _| !live.contains(id.as_str()));
 
     let stored = bucket.list()?;
+    // Without an index nobody knows what clients were downloading.
+    let index_lost = old_raw.is_none() && stored.keys().any(|name| is_ours(name));
     let missing: Vec<_> = wanted
         .iter()
         .filter(|(name, bytes)| !is_stored(&stored, name, **bytes))
@@ -400,7 +427,21 @@ fn publish(args: &Publish, bucket: &Bucket, now: u64) -> Result<serde_json::Valu
             signature.is_none() || stored.contains_key(&signature_name),
             "the signature is not in the bucket after the upload"
         );
-        // First the record of what leaves the index, so that no interruption can lose it.
+    }
+    // Everything listed until now is recorded before the index changes, so that no interruption
+    // can lose it. What stays listed is taken out again afterwards.
+    let now = clock()?;
+    for id in ids(&old_index) {
+        retired.snapshots.insert(id.to_owned(), now);
+    }
+    if index_lost {
+        for id in stored.keys().filter_map(|name| name.strip_suffix(".sig")) {
+            if stored.contains_key(id) && is_ours(id) {
+                retired.snapshots.entry(id.to_owned()).or_insert(now);
+            }
+        }
+    }
+    if !args.dry_run {
         bucket.put(RETIRED, &serde_json::to_vec_pretty(&retired)?, NO_CACHE)?;
         ensure!(
             bucket.read(INDEX)? == old_raw,
@@ -415,10 +456,21 @@ fn publish(args: &Publish, bucket: &Bucket, now: u64) -> Result<serde_json::Valu
         eprintln!("clone: published {id}");
     }
 
-    let garbage = timed("looked for unused objects", || {
-        collect(args, bucket, &new_index, &retired, (&id, &wanted), now)
-    })
-    .context("clean up. Nothing was deleted")?;
+    let recorded = retired.snapshots.clone();
+    retired
+        .snapshots
+        .retain(|id, _| !live.contains(id.as_str()));
+    let garbage = if index_lost {
+        eprintln!(
+            "clone: there was no index.json although the bucket holds snapshot objects. Nothing is deleted in this run"
+        );
+        Vec::new()
+    } else {
+        timed("looked for unused objects", || {
+            collect(args, bucket, &new_index, &retired, (&id, &wanted), started)
+        })
+        .context("clean up. Nothing was deleted")?
+    };
     let garbage_bytes: u64 = garbage.iter().map(|(_, bytes)| bytes).sum();
     if args.dry_run {
         for (name, _) in &garbage {
@@ -431,11 +483,12 @@ fn publish(args: &Publish, bucket: &Bucket, now: u64) -> Result<serde_json::Valu
         .context(
             "the snapshot is published, but cleaning up is unfinished. The next run continues",
         )?;
-        let count = retired.snapshots.len();
-        retired
-            .snapshots
-            .retain(|_, since| !expired(*since, args.grace_hours, now));
-        if retired.snapshots.len() != count {
+        if !index_lost {
+            retired
+                .snapshots
+                .retain(|_, since| !expired(*since, args.grace_hours, started));
+        }
+        if retired.snapshots != recorded {
             bucket.put(RETIRED, &serde_json::to_vec_pretty(&retired)?, NO_CACHE)?;
         }
     }

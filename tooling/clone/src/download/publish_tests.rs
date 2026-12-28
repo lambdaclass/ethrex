@@ -22,6 +22,8 @@ struct State {
     writes: Vec<(String, String)>,
     /// Refuse every write after this many.
     writes_left: Option<usize>,
+    /// Seconds that pass with each write.
+    seconds_per_write: u64,
     /// Refuse reads of this object.
     unreadable: Option<String>,
 }
@@ -138,6 +140,7 @@ fn answer(mut stream: TcpStream, state: &Mutex<State>) {
         } else {
             state.writes_left = state.writes_left.map(|left| left - 1);
             state.writes.push((method.to_owned(), name.clone()));
+            state.now += state.seconds_per_write;
             if method == "PUT" {
                 let cache = match name.as_str() {
                     RETIRED => NO_CACHE,
@@ -206,6 +209,10 @@ fn list(state: &State, query: &str) -> String {
 
 /// What `pack-dir --index --signing-key` leaves behind for a database with these files.
 fn pack(number: u64, contents: &[&str]) -> (tempfile::TempDir, String) {
+    pack_chain(1, number, contents)
+}
+
+fn pack_chain(chain: u64, number: u64, contents: &[&str]) -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
     let put = |data: &[u8]| {
         fs::write(dir.path().join(digest(data)), data).unwrap();
@@ -224,7 +231,7 @@ fn pack(number: u64, contents: &[&str]) -> (tempfile::TempDir, String) {
         "chunks": [put(state.as_bytes())]});
     let bundle = json!({
         "version": 3,
-        "anchor": {"chain_id": 1, "genesis_hash": "0x", "checkpoint": checkpoint},
+        "anchor": {"chain_id": chain, "genesis_hash": "0x", "checkpoint": checkpoint},
         "state_manifest": put(state.to_string().as_bytes()),
         "files": files,
     });
@@ -256,7 +263,9 @@ fn args(objects: &Path) -> Publish {
 
 fn at(server: &FakeS3, now: u64, args: &Publish) -> Result<serde_json::Value> {
     server.with(|state| state.now = now);
-    publish(args, &server.bucket(), now)
+    publish(args, &server.bucket(), &|| {
+        Ok(server.with(|state| state.now))
+    })
 }
 
 #[test]
@@ -341,6 +350,9 @@ fn unknown_objects_go_only_when_old() -> Result<()> {
     server.with(|state| state.now += 20 * HOUR);
     server.put(&young, b"young");
     let (dir, _) = pack(1, &["a"]);
+    at(&server, START + 25 * HOUR, &args(dir.path()))?;
+    // There was no index, so the first run deletes nothing.
+    assert!(server.has(&old));
     at(&server, START + 25 * HOUR, &args(dir.path()))?;
     assert!(!server.has(&old) && server.has(&young));
     // A leftover that a new snapshot needs is used and stays.
@@ -432,18 +444,86 @@ fn doubt_stops_publishing_or_deleting() -> Result<()> {
     assert_eq!(server.with(|state| state.objects[INDEX].0.clone()), index);
     fs::write(&object, b"new 2")?;
 
-    // If a kept manifest cannot be read, its chunks are unknown and nothing may go.
+    // What is listed has to be of the same chain, so it has to be readable.
     server.with(|state| state.unreadable = Some(packs[1].1.clone()));
+    refused("403", &newest);
+    server.with(|state| state.unreadable = None);
+    refused(
+        "another chain",
+        &args(pack_chain(2, 9, &["other chain"]).0.path()),
+    );
+
+    // If a kept manifest is lost, its chunks are unknown and nothing may go.
+    let lost = server.with(|state| state.objects.remove(&packs[1].1).unwrap());
     let err = format!("{:#}", at(&server, now, &newest).unwrap_err());
     assert!(err.contains("Nothing was deleted"), "{err}");
-    assert_eq!(server.listed(), [packs[2].1.clone(), packs[1].1.clone()]);
     assert!(server.has(&orphan) && server.has(&packs[0].1));
-    server.with(|state| state.unreadable = None);
+    server.with(|state| state.objects.insert(packs[1].1.clone(), lost));
+    assert_eq!(server.listed(), [packs[2].1.clone(), packs[1].1.clone()]);
     at(&server, now, &newest)?;
     assert!(!server.has(&orphan) && server.has(&packs[0].1));
 
     // An older snapshot than those listed would never be offered to anyone.
     refused("newer snapshots", &args(packs[0].0.path()));
+    Ok(())
+}
+
+#[test]
+fn the_grace_period_starts_when_a_snapshot_leaves() -> Result<()> {
+    let server = FakeS3::start();
+    let packs: Vec<_> = (0..4).map(|n| pack(n, &[&format!("new {n}")])).collect();
+    let mut args: Vec<_> = packs.iter().map(|(dir, _)| args(dir.path())).collect();
+    for args in &mut args {
+        args.keep = 1;
+    }
+    at(&server, START, &args[0])?;
+    // The upload takes hours. The first snapshot is listed until its end.
+    server.with(|state| state.seconds_per_write = 3 * HOUR);
+    at(&server, START + 12 * HOUR, &args[1])?;
+    server.with(|state| state.seconds_per_write = 0);
+    at(&server, START + 40 * HOUR, &args[1])?;
+    server.is_complete(&packs[0].1);
+
+    // Listed again, but the index could not be written: the old protection still holds.
+    args[0].keep = 2;
+    let writes = server.with(|state| {
+        state.writes.clear();
+        state.objects[RETIRED].0.clone()
+    });
+    at(&server, START + 41 * HOUR, &args[0])?;
+    let until_index = server.with(|state| {
+        let index = state.writes.iter().position(|(_, name)| name == INDEX);
+        state.objects.insert(RETIRED.into(), (writes, state.now));
+        index.unwrap()
+    });
+    let only_new = fs::read(packs[1].0.path().join(INDEX))?;
+    server.put(INDEX, &only_new);
+    server.with(|state| state.writes_left = Some(until_index));
+    assert!(at(&server, START + 41 * HOUR, &args[0]).is_err());
+    server.with(|state| state.writes_left = None);
+    at(&server, START + 42 * HOUR, &args[2])?;
+    server.is_complete(&packs[0].1);
+    server.is_complete(&packs[1].1);
+    Ok(())
+}
+
+#[test]
+fn a_lost_index_deletes_nothing_at_once() -> Result<()> {
+    let server = FakeS3::start();
+    let packs: Vec<_> = (0..3).map(|n| pack(n, &[&format!("new {n}")])).collect();
+    at(&server, START, &args(packs[0].0.path()))?;
+    at(&server, START + 12 * HOUR, &args(packs[1].0.path()))?;
+    server.with(|state| state.objects.remove(INDEX));
+    let lost = START + 100 * HOUR;
+    let newest = args(packs[2].0.path());
+    for now in [lost, lost + 23 * HOUR] {
+        at(&server, now, &newest)?;
+        server.is_complete(&packs[0].1);
+        server.is_complete(&packs[1].1);
+    }
+    at(&server, lost + 24 * HOUR, &newest)?;
+    assert!(!server.has(&packs[0].1) && !server.has(&packs[1].1));
+    assert_eq!(server.listed(), [packs[2].1.clone()]);
     Ok(())
 }
 

@@ -149,6 +149,8 @@ struct Candidate {
     header: BlockHeader,
     hash: H256,
     bytes: u64,
+    /// First block whose history a trusted publisher checked. Only set with --trusted-key.
+    signed_history: u64,
 }
 
 impl Entry {
@@ -165,6 +167,7 @@ impl Entry {
             hash: header.compute_block_hash(&NativeCrypto),
             header,
             bytes: self.bytes,
+            signed_history: 0,
         })
     }
 }
@@ -470,7 +473,8 @@ fn attempt(
         None => staging.join("build"),
     };
     let attempt = || match args.trusted_key {
-        Some(_) => raw::adopt(&archive, &files, &target),
+        // The files may hold older history, but the publisher did not vouch for it.
+        Some(_) => raw::adopt(&archive, &files, &target).map(|()| chosen.signed_history),
         None => rebuild(&archive, &build, &target),
     };
     let mut result = attempt();
@@ -582,15 +586,16 @@ fn choose(
     .context("read the snapshot index")?;
     let mut candidates = parse_index(&raw)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let usable = |candidate: &Candidate| -> Result<std::result::Result<(), String>> {
+    let usable = |candidate: &mut Candidate| -> Result<std::result::Result<(), String>> {
         let age = now.saturating_sub(candidate.header.timestamp) / 86_400;
         if age >= args.max_age_days.max(1) {
             return Ok(Err(format!("{age} days old, see --max-age-days")));
         }
-        if let Some(key) = &args.trusted_key
-            && let Err(why) = check_signature(source, key, &candidate.manifest)?
-        {
-            return Ok(Err(why));
+        if let Some(key) = &args.trusted_key {
+            match check_signature(source, key, &candidate.manifest)? {
+                Ok(first) => candidate.signed_history = first,
+                Err(why) => return Ok(Err(why)),
+            }
         }
         trust.check(candidate)
     };
@@ -604,7 +609,7 @@ fn choose(
             Some(_) if args.manifest.as_ref().is_some_and(|id| *id != started) => {
                 "--manifest names another one".to_owned()
             }
-            Some(index) => match usable(&candidates[index])? {
+            Some(index) => match usable(&mut candidates[index])? {
                 Ok(()) => {
                     eprintln!("clone: resuming snapshot {started}");
                     return Ok(candidates.swap_remove(index));
@@ -618,7 +623,7 @@ fn choose(
         );
     }
     let rejected = staging.rejected()?;
-    for candidate in candidates {
+    for mut candidate in candidates {
         if args
             .manifest
             .as_ref()
@@ -629,7 +634,7 @@ fn choose(
         let verdict = if rejected.contains(&candidate.manifest) {
             Err("rejected by an earlier run. --discard-partial forgets that".to_owned())
         } else {
-            usable(&candidate)?
+            usable(&mut candidate)?
         };
         let number = candidate.header.number;
         match verdict {
@@ -647,17 +652,20 @@ fn choose(
     bail!("the index has no snapshot that can be used")
 }
 
-/// Whether the publisher with this key signed the manifest. The reason is for the user.
+/// The first block with checked history, if the publisher with this key signed the manifest. The
+/// reason is for the user.
 fn check_signature(
     source: &dyn Source,
     key: &TrustedKey,
     manifest: &str,
-) -> Result<std::result::Result<(), String>> {
+) -> Result<std::result::Result<u64, String>> {
     let name = sign::object_name(manifest);
     let stop = AtomicBool::new(false);
-    match fetch::get_with_retry(source, &name, sign::MAX_SIGNATURE, &stop, |_| Ok(())) {
-        Ok(signature) if key.signed(manifest, &signature) => Ok(Ok(())),
-        Ok(_) => Ok(Err("not signed with --trusted-key".into())),
+    // Some hosts answer with a web page instead of "not found".
+    match fetch::get_with_retry(source, &name, MAX_INDEX, &stop, |_| Ok(())) {
+        Ok(signature) => Ok(key
+            .check(manifest, &signature)
+            .ok_or_else(|| "not signed with --trusted-key".into())),
         Err(err) if !err.retry => Ok(Err(format!("no signature for --trusted-key: {err}"))),
         Err(err) => Err(err).context("read the snapshot's signature"),
     }
@@ -748,18 +756,17 @@ fn manifests(
     Ok(files)
 }
 
-/// Publisher side: check what clients will import, then list the snapshot in `index.json`.
-pub(crate) fn add_to_index(
+/// Publisher side: check what clients will import. Return the first block with valid body and
+/// receipts.
+pub(crate) fn check_history(
     datadir: &Path,
     objects: &Path,
     manifest: &str,
     header: &BlockHeader,
-    keep: usize,
-) -> Result<()> {
-    ensure!(
-        (1..=MAX_ENTRIES).contains(&keep),
-        "keep between 1 and {MAX_ENTRIES} snapshots"
-    );
+) -> Result<u64> {
+    let raw = crate::read_object(objects, manifest, MAX_MANIFEST)?;
+    let bundle: Bundle = serde_json::from_slice(&raw)?;
+    check_logs(&bundle.files)?;
     let history = HistoryArchive::open(datadir)?;
     let mut first = header.number + 1;
     'range: while first > 1 {
@@ -785,11 +792,23 @@ pub(crate) fn add_to_index(
         header.number
     );
     eprintln!("clone: clients can import bodies and receipts from block {first}");
+    Ok(first)
+}
 
+/// Publisher side: list a checked snapshot in `index.json`.
+pub(crate) fn add_to_index(
+    objects: &Path,
+    manifest: &str,
+    header: &BlockHeader,
+    keep: usize,
+) -> Result<()> {
+    ensure!(
+        (1..=MAX_ENTRIES).contains(&keep),
+        "keep between 1 and {MAX_ENTRIES} snapshots"
+    );
     let read = |id: &str| crate::read_object(objects, id, MAX_MANIFEST);
     let bundle: Bundle = serde_json::from_slice(&read(manifest)?)?;
     let state: Manifest = serde_json::from_slice(&read(&bundle.state_manifest)?)?;
-    check_logs(&bundle.files)?;
     let path = objects.join(INDEX);
     let mut index = match fs::read(&path) {
         Ok(raw) => serde_json::from_slice(&raw).context("malformed index.json")?,
@@ -800,7 +819,14 @@ pub(crate) fn add_to_index(
         Err(err) => return Err(err.into()),
     };
     ensure!(index.version == INDEX_VERSION, "unsupported index.json");
-    index.snapshots.retain(|entry| entry.manifest != manifest);
+    // A block that was packed again replaces the older snapshot of it.
+    let mut entries = Vec::new();
+    for entry in index.snapshots {
+        if entry.parse()?.header.number != header.number {
+            entries.push(entry);
+        }
+    }
+    index.snapshots = entries;
     index.snapshots.push(Entry {
         manifest: manifest.to_owned(),
         header: format!("0x{}", hex::encode(header.encode_to_vec())),
