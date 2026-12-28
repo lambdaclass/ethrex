@@ -671,11 +671,13 @@ pub(crate) struct AuthRpcClassifierGate {
     admitted_write_wait_hook: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
-/// Shutdown completion and clean-drain status handle for the Auth-RPC server.
+/// Shutdown completion and clean-drain status handle for the Auth-RPC server and the mempool
+/// prewarmer that its block executor triggers.
 #[derive(Clone, Debug)]
 pub struct AuthRpcShutdownHandle {
     done: CancellationToken,
     clean_drain: Arc<AtomicBool>,
+    prewarmer: Option<ethrex_blockchain::prewarm::PrewarmCancelHandle>,
 }
 
 impl AuthRpcShutdownHandle {
@@ -694,6 +696,26 @@ impl AuthRpcShutdownHandle {
     /// job drained cleanly before teardown finished.
     pub fn drained_cleanly(&self) -> bool {
         self.done.is_cancelled() && self.clean_drain.load(Ordering::Acquire)
+    }
+
+    /// Cancels the prewarm pass that runs and lets no other start, whatever the block executor
+    /// still imports. Does not wait (see [`Self::drain_prewarm`]).
+    pub fn begin_prewarm_shutdown(&self) {
+        if let Some(prewarmer) = &self.prewarmer {
+            prewarmer.begin_shutdown();
+        }
+    }
+
+    /// Stops the prewarmer and waits up to `timeout` for its worker to exit. Returns whether no
+    /// worker is left, which is so from the start on a node that does not prewarm. The worker
+    /// reads the database, so close it, or let the process exit, only afterwards.
+    pub async fn drain_prewarm(&self, timeout: Duration) -> bool {
+        let Some(prewarmer) = self.prewarmer.clone() else {
+            return true;
+        };
+        tokio::task::spawn_blocking(move || prewarmer.drain(timeout))
+            .await
+            .unwrap_or(false)
     }
 }
 
@@ -1753,6 +1775,7 @@ async fn bind_api_inner(
     let (block_worker_channel, _executor) = start_block_executor(blockchain.clone());
     let authrpc_classifier_gate = block_worker_channel.classifier_gate().clone();
     let authrpc_log_drain = block_worker_channel.log_drain().clone();
+    let prewarmer = block_worker_channel.prewarm_cancel.clone();
     let service_context = RpcApiContext {
         storage,
         blockchain,
@@ -1894,6 +1917,7 @@ async fn bind_api_inner(
         ipc: ipc.map(|ipc| (ipc, service_context)),
         authrpc_classifier_gate,
         authrpc_log_drain,
+        prewarmer,
         authrpc_done: CancellationToken::new(),
         consensus_receiver: timer_receiver,
         cancel_token,
@@ -2293,6 +2317,8 @@ pub struct BoundRpc {
     /// shutdown flushes accepted telemetry/performance logs and any pending activation
     /// banner before `authrpc_done` completes.
     authrpc_log_drain: ethrex_blockchain::DeferredLogDrainHandle,
+    /// Stops the mempool prewarmer, if the node runs one.
+    prewarmer: Option<ethrex_blockchain::prewarm::PrewarmCancelHandle>,
     /// Cancelled as soon as Auth-RPC has finished draining connections, handlers,
     /// classifiers, and runtime teardown — independent of public HTTP/WS server shutdown.
     authrpc_done: CancellationToken,
@@ -2327,6 +2353,7 @@ impl BoundRpc {
         AuthRpcShutdownHandle {
             done: self.authrpc_done.clone(),
             clean_drain: self.authrpc_classifier_gate.drained_cleanly_flag(),
+            prewarmer: self.prewarmer.clone(),
         }
     }
 

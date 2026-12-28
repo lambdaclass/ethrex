@@ -4484,11 +4484,10 @@ pub struct BlockchainOptions {
     /// holding a strong reference to this `Blockchain`.
     ///
     /// Test harnesses set this to false. The prewarmer thread does exit on its own
-    /// once its `PrewarmHandle` drops and closes the channel -- nothing is leaked
-    /// -- but it is never joined, so a large test binary creates such threads
-    /// faster than the OS reaps them. No test exercises prewarming, so not
-    /// spawning it is both cheaper and simpler than plumbing a `JoinHandle`
-    /// through `PrewarmHandle` to join it. See `for_test_harness`.
+    /// once its `PrewarmHandle` drops -- nothing is leaked -- but the harnesses do
+    /// not wait for it, so a large test binary creates such threads faster than the
+    /// OS reaps them. Only the tests of the prewarmer and of node shutdown need it.
+    /// See `for_test_harness`.
     pub mempool_prewarm_enabled: bool,
 }
 

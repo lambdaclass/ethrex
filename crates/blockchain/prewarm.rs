@@ -32,11 +32,13 @@ use ethrex_common::types::{BlockHeader, MempoolTransaction};
 use ethrex_common::{Address, U256};
 #[cfg(feature = "rayon")]
 use ethrex_crypto::NativeCrypto;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
 #[cfg(feature = "rayon")]
-use std::time::{Duration, Instant};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+#[cfg(feature = "rayon")]
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(feature = "rayon")]
 use tracing::info;
 use tracing::warn;
@@ -419,12 +421,96 @@ struct PrewarmRequest {
     deadline_unix: u64,
 }
 
-/// Lightweight cloneable cancellation handle for the background inter-slot
-/// [`MempoolPrewarmer`]. Holds only the shared cancel slot (never the request
-/// channel sender), so keeping it alive does not delay worker shutdown.
+/// What the handles of a [`MempoolPrewarmer`] tell its worker, and whether the worker still runs.
+#[cfg_attr(not(feature = "rayon"), allow(dead_code))]
+struct PrewarmState {
+    /// The newest request the worker has not taken yet; a later one replaces it.
+    request: Option<PrewarmRequest>,
+    /// Cancel signal of the most recently triggered pass.
+    current_cancel: Arc<PrewarmCancel>,
+    /// Set once, for good: no pass is triggered afterwards.
+    shutting_down: bool,
+    worker_exited: bool,
+}
+
+/// State shared by the handles of a [`MempoolPrewarmer`] and its worker. One lock covers the
+/// request, its cancel signal and the shutdown flag, so a pass triggered while shutdown begins
+/// is either cancelled by it or never starts.
+#[cfg_attr(not(feature = "rayon"), allow(dead_code))]
+struct PrewarmControl {
+    state: Mutex<PrewarmState>,
+    /// Signalled when a request comes in, when shutdown begins and when the worker exits.
+    changed: Condvar,
+}
+
+impl PrewarmControl {
+    #[cfg(any(feature = "rayon", test))]
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(PrewarmState {
+                request: None,
+                current_cancel: Arc::new(PrewarmCancel::new()),
+                shutting_down: false,
+                worker_exited: false,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, PrewarmState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits up to `idle` for a request, `None` if none comes in. Breaks once shutdown has begun.
+    #[cfg(feature = "rayon")]
+    fn next_request(&self, idle: Duration) -> ControlFlow<(), Option<PrewarmRequest>> {
+        let (mut state, _) = self
+            .changed
+            .wait_timeout_while(self.lock(), idle, |state| {
+                state.request.is_none() && !state.shutting_down
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.shutting_down {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(state.request.take())
+    }
+
+    /// Cancels the pass that runs, drops the one that waits and lets no other in.
+    fn begin_shutdown(&self) -> MutexGuard<'_, PrewarmState> {
+        let mut state = self.lock();
+        state.shutting_down = true;
+        state.request = None;
+        state.current_cancel.cancel();
+        self.changed.notify_all();
+        state
+    }
+}
+
+/// Reports the exit of the worker that holds it, however it exits.
+#[cfg(feature = "rayon")]
+struct PrewarmWorkerExit(Arc<PrewarmControl>);
+
+#[cfg(feature = "rayon")]
+impl Drop for PrewarmWorkerExit {
+    fn drop(&mut self) {
+        self.0.lock().worker_exited = true;
+        self.0.changed.notify_all();
+    }
+}
+
+/// Cloneable handle to cancel the passes of a [`MempoolPrewarmer`] and to stop it. It triggers no
+/// pass, and keeping it alive does not keep the worker alive.
 #[derive(Clone)]
 pub struct PrewarmCancelHandle {
-    current_cancel: Arc<Mutex<Arc<PrewarmCancel>>>,
+    control: Arc<PrewarmControl>,
+}
+
+impl std::fmt::Debug for PrewarmCancelHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrewarmCancelHandle")
+            .finish_non_exhaustive()
+    }
 }
 
 impl PrewarmCancelHandle {
@@ -432,19 +518,41 @@ impl PrewarmCancelHandle {
     /// idle poll sleep immediately so in-flight warming stops competing with an
     /// incoming payload.
     pub fn cancel_current(&self) {
-        if let Ok(flag) = self.current_cancel.lock() {
-            flag.cancel();
-        }
+        self.control.lock().current_cancel.cancel();
+    }
+
+    /// Stops the prewarmer for good: cancels the pass it runs, makes every later
+    /// [`PrewarmHandle::trigger`] do nothing and has the worker drop the state it pins and exit.
+    /// Does not wait for the worker (see [`Self::drain`]).
+    pub fn begin_shutdown(&self) {
+        drop(self.control.begin_shutdown());
+    }
+
+    /// Stops the prewarmer as [`Self::begin_shutdown`] does, and waits up to `timeout` for its
+    /// worker to exit. Returns whether it has: the worker then holds no store and reads none.
+    /// Blocks the calling thread.
+    pub fn drain(&self, timeout: Duration) -> bool {
+        let (state, _) = self
+            .control
+            .changed
+            .wait_timeout_while(self.control.begin_shutdown(), timeout, |state| {
+                !state.worker_exited
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        state.worker_exited
     }
 }
 
+/// Triggers the passes of a [`MempoolPrewarmer`]. Dropping it stops the prewarmer, without
+/// waiting for the worker to exit.
 pub struct PrewarmHandle {
-    sender: mpsc::Sender<PrewarmRequest>,
-    /// Cancel signal of the most recently triggered pass. `trigger` replaces
-    /// it on the single block-executor thread; `cancel_current` may fire it
-    /// from either Auth-RPC ingress (before payload enqueue) or the executor
-    /// thread on dequeue.
-    current_cancel: Arc<Mutex<Arc<PrewarmCancel>>>,
+    control: Arc<PrewarmControl>,
+}
+
+impl Drop for PrewarmHandle {
+    fn drop(&mut self) {
+        drop(self.control.begin_shutdown());
+    }
 }
 
 #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
@@ -456,11 +564,11 @@ fn unix_now() -> u64 {
 }
 
 impl PrewarmHandle {
-    /// Returns a cloneable cancellation-only handle suitable for Auth-RPC ingress
-    /// cancellation without retaining the prewarmer request channel.
+    /// Returns a cloneable handle suitable for Auth-RPC ingress cancellation and for node
+    /// shutdown, neither of which owns the prewarmer.
     pub fn cancel_handle(&self) -> PrewarmCancelHandle {
         PrewarmCancelHandle {
-            current_cancel: Arc::clone(&self.current_cancel),
+            control: Arc::clone(&self.control),
         }
     }
 
@@ -468,26 +576,26 @@ impl PrewarmHandle {
     /// its idle poll sleep immediately so in-flight warming stops competing
     /// with execution and drops its `CachingDatabase` reference promptly.
     pub fn cancel_current(&self) {
-        if let Ok(flag) = self.current_cancel.lock() {
-            flag.cancel();
-        }
+        self.control.lock().current_cancel.cancel();
     }
 
     /// Queues a warming pass for the child of `parent_header` (the newly
     /// imported head), cancelling any previous pass and installing a fresh
-    /// cancel signal as the current one.
+    /// cancel signal as the current one. Does nothing once shutdown has begun.
     pub fn trigger(&self, parent_header: BlockHeader) {
         let cancel = Arc::new(PrewarmCancel::new());
-        if let Ok(mut current) = self.current_cancel.lock() {
-            let prev = std::mem::replace(&mut *current, cancel.clone());
-            prev.cancel();
-        }
         let deadline_unix = next_slot_deadline_unix(parent_header.timestamp);
-        let _ = self.sender.send(PrewarmRequest {
+        let mut state = self.control.lock();
+        if state.shutting_down {
+            return;
+        }
+        std::mem::replace(&mut state.current_cancel, cancel.clone()).cancel();
+        state.request = Some(PrewarmRequest {
             parent_header,
             cancel,
             deadline_unix,
         });
+        self.control.changed.notify_all();
     }
 }
 
@@ -524,57 +632,60 @@ impl MempoolPrewarmer {
         #[cfg(feature = "rayon")]
         {
             let max_workers = prewarm_pool_threads(ethrex_common::utils::effective_fast_cpus());
-            let (sender, receiver) = mpsc::channel::<PrewarmRequest>();
-            std::thread::Builder::new()
-                .name("mempool_prewarmer".to_string())
-                .spawn(move || {
-                    loop {
-                        let req = match receiver
-                            .recv_timeout(Duration::from_secs(PREWARM_IDLE_EVICT_GRACE_SECS))
-                        {
-                            Ok(mut req) => {
-                                // Drain to the newest request; stale ones are already cancelled.
-                                while let Ok(next) = receiver.try_recv() {
-                                    req = next;
-                                }
-                                req
-                            }
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                blockchain
-                                    .prewarmed
-                                    .evict_expired(unix_now(), PREWARM_IDLE_EVICT_GRACE_SECS);
-                                continue;
-                            }
-                            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                // Clear any retained entry off-lock on shutdown so a `Blockchain`
-                                // outliving the worker never keeps a pinned RocksDB snapshot alive.
-                                blockchain.prewarmed.evict_expired(u64::MAX, 0);
-                                break;
-                            }
-                        };
-                        // A panic inside a pass (speculating on arbitrary
-                        // mempool txs) must not kill this loop: the worker is
-                        // the feature — if it dies, every later trigger sends
-                        // to a dropped receiver and prewarming silently
-                        // disables itself for the rest of the process.
-                        if let Err(payload) =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                run_pass(&blockchain, max_workers, req)
-                            }))
-                        {
-                            ethrex_vm::backends::levm::dispose_panic_payload(payload);
-                            warn!("Prewarm pass panicked; worker continuing");
-                        }
-                    }
-                })
-                .inspect_err(|e| warn!("Mempool prewarm disabled: worker spawn failed: {e}"))
-                .ok()?;
-            Some(PrewarmHandle {
-                sender,
-                current_cancel: Arc::new(Mutex::new(Arc::new(PrewarmCancel::new()))),
+            Self::spawn_worker(blockchain, move |blockchain, req| {
+                run_pass(blockchain, max_workers, req)
             })
         }
     }
+
+    #[cfg(feature = "rayon")]
+    fn spawn_worker(
+        blockchain: Arc<Blockchain>,
+        run_pass: impl Fn(&Blockchain, PrewarmRequest) + Send + 'static,
+    ) -> Option<PrewarmHandle> {
+        let control = Arc::new(PrewarmControl::new());
+        let worker_control = Arc::clone(&control);
+        std::thread::Builder::new()
+            .name("mempool_prewarmer".to_string())
+            .spawn(move || {
+                // Reported once `run_worker` has returned, and so dropped its `Blockchain`.
+                let _exit = PrewarmWorkerExit(Arc::clone(&worker_control));
+                run_worker(&worker_control, blockchain, run_pass);
+            })
+            .inspect_err(|e| warn!("Mempool prewarm disabled: worker spawn failed: {e}"))
+            .ok()?;
+        Some(PrewarmHandle { control })
+    }
+}
+
+/// Runs the requested passes one after another until shutdown.
+#[cfg(feature = "rayon")]
+fn run_worker(
+    control: &PrewarmControl,
+    blockchain: Arc<Blockchain>,
+    run_pass: impl Fn(&Blockchain, PrewarmRequest),
+) {
+    let idle = Duration::from_secs(PREWARM_IDLE_EVICT_GRACE_SECS);
+    while let ControlFlow::Continue(request) = control.next_request(idle) {
+        let Some(req) = request else {
+            blockchain
+                .prewarmed
+                .evict_expired(unix_now(), PREWARM_IDLE_EVICT_GRACE_SECS);
+            continue;
+        };
+        // A panic inside a pass (speculating on arbitrary mempool txs) must not kill this
+        // loop: the worker is the feature, and without it prewarming silently disables
+        // itself for the rest of the process.
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_pass(&blockchain, req)))
+        {
+            ethrex_vm::backends::levm::dispose_panic_payload(payload);
+            warn!("Prewarm pass panicked; worker continuing");
+        }
+    }
+    // Clear any retained entry off-lock so a `Blockchain` outliving the worker never keeps a
+    // pinned RocksDB snapshot alive.
+    blockchain.prewarmed.evict_expired(u64::MAX, 0);
 }
 
 #[cfg(feature = "rayon")]
@@ -3393,26 +3504,117 @@ mod tests {
     }
 
     #[test]
-    fn prewarm_cancel_handle_cancels_active_pass_without_retaining_sender() {
-        let (tx, rx) = mpsc::channel::<PrewarmRequest>();
+    fn a_cancel_handle_cancels_the_newest_pass() {
         let handle = PrewarmHandle {
-            sender: tx,
-            current_cancel: Arc::new(Mutex::new(Arc::new(PrewarmCancel::new()))),
+            control: Arc::new(PrewarmControl::new()),
         };
-        let cancel_handle = handle.cancel_handle();
-        let header = BlockHeader::default();
-        handle.trigger(header);
-        let req = rx.recv().unwrap();
-        assert!(!req.cancel.cancelled.load(Ordering::Acquire));
+        let cancelled = || {
+            let state = handle.control.lock();
+            let request = state.request.as_ref().unwrap();
+            request.cancel.cancelled.load(Ordering::Acquire)
+        };
+        handle.trigger(BlockHeader::default());
+        let replaced = handle.control.lock().current_cancel.clone();
+        handle.trigger(BlockHeader::default());
+        assert!(replaced.cancelled.load(Ordering::Acquire));
+        assert!(!cancelled());
 
-        cancel_handle.cancel_current();
-        assert!(req.cancel.cancelled.load(Ordering::Acquire));
+        handle.cancel_handle().cancel_current();
+        assert!(cancelled());
+    }
 
-        // Dropping `PrewarmHandle` closes the request channel even while `PrewarmCancelHandle`
-        // remains alive.
+    /// A chain at the state of its genesis, and a head to prewarm the child of. The child is due
+    /// long after any test ends, so only a cancellation ends a pass for it.
+    #[cfg(feature = "rayon")]
+    async fn chain_and_head() -> (Arc<Blockchain>, BlockHeader) {
+        use ethrex_storage::{EngineType, Store};
+
+        let genesis = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/l1.json"
+        ));
+        let genesis: ethrex_common::types::Genesis = serde_json::from_str(genesis).unwrap();
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis.clone()).await.unwrap();
+        let mut head = genesis.get_block().header;
+        head.hash = Default::default();
+        head.timestamp = unix_now() + 3_600;
+        let blockchain = Blockchain::new(store, crate::BlockchainOptions::default());
+        (Arc::new(blockchain), head)
+    }
+
+    #[cfg(feature = "rayon")]
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Draining SHALL cancel the pass that runs, drop the state it pins and end the worker, and
+    /// no pass SHALL start afterwards.
+    #[cfg(feature = "rayon")]
+    #[tokio::test]
+    async fn draining_ends_a_running_pass_and_its_worker_for_good() {
+        let (blockchain, head) = chain_and_head().await;
+        let handle = MempoolPrewarmer::spawn(blockchain.clone()).expect("prewarming is enabled");
+        let pins_state = || {
+            let slot = blockchain.prewarmed.0.lock().unwrap();
+            slot.as_ref()
+                .is_some_and(|entry| entry.state_view.is_some())
+        };
+        handle.trigger(head.clone());
+        wait_until("the pass pins the state it warms", pins_state);
+        assert_eq!(Arc::strong_count(&blockchain), 2, "the worker holds one");
+
+        let stop = handle.cancel_handle();
+        assert!(stop.drain(Duration::from_secs(20)));
+        assert!(!pins_state());
+        assert_eq!(Arc::strong_count(&blockchain), 1, "no worker is left");
+
+        handle.trigger(head);
+        assert!(handle.control.lock().request.is_none());
+        assert!(stop.drain(Duration::ZERO), "draining twice changes nothing");
+    }
+
+    /// A pass that does not stop SHALL make a drain fail once its time is up, not hang it.
+    #[cfg(feature = "rayon")]
+    #[tokio::test]
+    async fn draining_gives_up_on_a_pass_that_ignores_its_cancellation() {
+        use std::sync::mpsc;
+
+        let (blockchain, head) = chain_and_head().await;
+        let (started, has_started) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let handle = MempoolPrewarmer::spawn_worker(blockchain, move |_, req| {
+            started.send(req.cancel).unwrap();
+            let _ = released.recv();
+        })
+        .unwrap();
+        handle.trigger(head);
+        let cancel = has_started.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(!cancel.is_cancelled());
+
+        let stop = handle.cancel_handle();
+        assert!(!stop.drain(Duration::from_millis(50)));
+        assert!(cancel.is_cancelled());
+
+        drop(release);
+        assert!(stop.drain(Duration::from_secs(20)));
+    }
+
+    /// Dropping the handle that triggers the passes SHALL end an idle worker at once, also while
+    /// a cancel handle is kept.
+    #[cfg(feature = "rayon")]
+    #[tokio::test]
+    async fn dropping_the_handle_ends_an_idle_worker() {
+        let (blockchain, _) = chain_and_head().await;
+        let handle = MempoolPrewarmer::spawn(blockchain).expect("prewarming is enabled");
+        let kept = handle.cancel_handle();
+        assert!(!kept.control.lock().worker_exited);
         drop(handle);
-        assert!(rx.recv().is_err());
-        drop(cancel_handle);
+        wait_until("the worker exits", || kept.control.lock().worker_exited);
     }
 
     #[cfg(feature = "rayon")]

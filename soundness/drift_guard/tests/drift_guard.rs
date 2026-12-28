@@ -25,7 +25,7 @@
 //!      `Store::apply_updates`, `Store::store_single_block_updates_arc_with_parent_state_root`,
 //!      `Store::apply_updates_inner`, `Store::from_backend_inner_with_options` (persist worker),
 //!      `start_block_executor_inner`, `try_execute_payload`, `LeaderClassifierGuard`,
-//!      `run_detached_classifier`, `classify_execution`,
+//!      `run_detached_classifier`, `classify_execution`, `server_shutdown`,
 //!      and `reorg_apply_deep`.
 //! 4. **Bidirectional TLA+ <-> Rust Executable Registry Lock:**
 //!    - Scans `soundness/tla/*.{tla,cfg}`, parses `.cfg` `SPECIFICATION`, typed `CONSTANT`s,
@@ -1804,6 +1804,25 @@ fn protocol_ordering_anchors_new_payload_persistence_and_reorg() {
             ],
         );
     }
+
+    // 5b. Node shutdown: the mempool prewarmer reads the database on a thread nothing else joins,
+    //     so it MUST be stopped before anything is awaited and the store flushed only once it has
+    //     exited.
+    assert_ordered_fn_top_level_stmts(
+        "cmd/ethrex/ethrex.rs",
+        None,
+        "server_shutdown",
+        &[
+            TopLevelExpectation::Unconditional("authrpc_shutdown.begin_prewarm_shutdown();"),
+            TopLevelExpectation::Unconditional("blockchain.begin_payload_build_shutdown().await;"),
+            TopLevelExpectation::DirectStmtPrefix(
+                "let (payload_drained, snap_drained, warm_start_drained, prewarm_drained) = tokio::join!(",
+            ),
+            TopLevelExpectation::DirectStmtPrefix(
+                "let store_shutdown_ok = if authrpc_drained && payload_drained && snap_drained && prewarm_drained {",
+            ),
+        ],
+    );
 
     // 6. Engine API try_execute_payload: AST-structural lock on direct top-level statements,
     //    branches, `join_or_start_with_receiving` closure, and `Role::Leader` async spawn!
