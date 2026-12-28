@@ -486,7 +486,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
     /// `Other`, which precompile `0x0a` maps uniformly to `ParsingInputError`), while needing only
     /// the single `[τ]₂` G2 setup point (`< 0.1 ms`) instead of blocking the first
     /// `engine_newPayload` for ~2 seconds on `c_kzg::ethereum_kzg_settings(8)`'s 4096-point MSM
-    /// precompute table (which is only needed for full blob/cell verification).
+    /// precompute table (used for cell proof generation).
     #[cfg(feature = "blst")]
     fn verify_kzg_proof(
         &self,
@@ -506,7 +506,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
         commitment: &[u8; 48],
         proof: &[u8; 48],
     ) -> Result<(), CryptoError> {
-        let c_kzg_settings = c_kzg::ethereum_kzg_settings(crate::kzg::KZG_PRECOMPUTE);
+        let c_kzg_settings = crate::kzg::verification_settings();
         c_kzg_settings
             .verify_kzg_proof(
                 &(*commitment).into(),
@@ -558,7 +558,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
             .try_into()
             .map_err(|_| CryptoError::InvalidInput("blob must be 131072 bytes"))?;
 
-        let c_kzg_settings = c_kzg::ethereum_kzg_settings(crate::kzg::KZG_PRECOMPUTE);
+        let c_kzg_settings = crate::kzg::verification_settings();
         c_kzg_settings
             .verify_blob_kzg_proof(&blob_arr.into(), &(*commitment).into(), &(*proof).into())
             .map_err(|e| CryptoError::Other(e.to_string()))

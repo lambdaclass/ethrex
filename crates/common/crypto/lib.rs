@@ -39,9 +39,8 @@ pub const NATIVE_BLS_BACKEND: bool = cfg!(feature = "blst");
 /// setup point and `secp256k1`'s global EC precomputation context) at node startup so the first
 /// `engine_newPayload` incurs zero lazy crypto table initialization latency.
 ///
-/// Idempotent and panic-free (`< 1 ms`). Does NOT block on `c-kzg`'s multi-second 4096-point
-/// blob MSM precompute table (which `kzg::warm_up_trusted_setup` still loads off-thread for
-/// mempool/PeerDAS blob validation).
+/// Independent of the c-kzg verification setup loaded by `kzg::warm_up_trusted_setup`
+/// and the lazy FK20 tables for cell proof generation.
 pub fn warm_up_runtime() {
     #[cfg(feature = "blst")]
     bls_blst::warm_up_kzg_g2_setup();
