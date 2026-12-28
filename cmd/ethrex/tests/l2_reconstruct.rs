@@ -184,7 +184,15 @@ async fn publish_import(
     block: &Block,
     publish: bool,
 ) {
-    let (chain, store, sql) = node;
+    import(node, block).await;
+    if publish {
+        publish_block(&node.1, block).await;
+    }
+}
+
+/// Imports `block`, which is durable afterwards.
+#[cfg(unix)]
+async fn import((chain, store, sql): &(Arc<Blockchain>, Store, StoreRollup), block: &Block) {
     let fee = FeeConfig {
         base_fee_vault: Some(Address::repeat_byte(7)),
         ..Default::default()
@@ -194,13 +202,15 @@ async fn publish_import(
         .expect("durable SQL fee");
     chain.add_l2_block(block.clone(), fee).expect("execute");
     store.journal_import(block).expect("sync");
-    if publish {
-        let n = block.header.number;
-        store
-            .forkchoice_update(vec![(n, block.hash())], n, block.hash(), Some(n), Some(n))
-            .await
-            .expect("publish");
-    }
+}
+
+#[cfg(unix)]
+async fn publish_block(store: &Store, block: &Block) {
+    let n = block.header.number;
+    store
+        .forkchoice_update(vec![(n, block.hash())], n, block.hash(), Some(n), Some(n))
+        .await
+        .expect("publish");
 }
 
 #[cfg(unix)]
@@ -414,6 +424,35 @@ async fn assert_l2_recovered(
         batch == head / KILL_BATCH || (head % KILL_BATCH == 0 && batch + 1 == head / KILL_BATCH),
         "{batch} sealed batches at head {head}"
     );
+    assert!(
+        head == 0 || batch >= ledger.last_sealed(),
+        "{batch} sealed batches, but {} were acknowledged",
+        ledger.last_sealed()
+    );
+    let blocks = &branches[usize::from(position.0 == 'B')].1;
+    for number in 1..=batch {
+        let stored = sql
+            .get_batch(number, Fork::Prague)
+            .await
+            .expect("SQL")
+            .expect("batch");
+        let last = &blocks[(number * KILL_BATCH) as usize - 1];
+        assert_eq!(
+            (
+                stored.first_block,
+                stored.last_block,
+                stored.last_block_hash,
+                stored.state_root
+            ),
+            (
+                (number - 1) * KILL_BATCH + 1,
+                number * KILL_BATCH,
+                Some(last.hash()),
+                last.header.state_root
+            ),
+            "batch {number}"
+        );
+    }
     position
 }
 
@@ -450,6 +489,7 @@ async fn random_kill_child() {
             })
             .await
             .expect("seal");
+            ledger.sealed(sealed + 1);
         }
         if head == KILL_BLOCKS && rng.below(2) == 0 {
             break;
@@ -461,6 +501,8 @@ async fn random_kill_child() {
             ledger.attempt((letter, head));
             let genesis = store.get_block_header(0).expect("read").expect("genesis");
             store.begin_l2_rewind(0, &genesis).expect("rewind");
+            // Startup completes it from here on.
+            ledger.ack((letter, head));
             store
                 .forkchoice_update(vec![], 0, genesis.hash(), Some(0), Some(0))
                 .await
@@ -470,9 +512,11 @@ async fn random_kill_child() {
         } else {
             head += 1;
             ledger.attempt((letter, head));
-            publish_import(&node, &blocks[head as usize - 1], true).await;
+            let block = &blocks[head as usize - 1];
+            import(&node, block).await;
+            ledger.ack((letter, head));
+            publish_block(store, block).await;
         }
-        ledger.ack((letter, head));
     }
     if rng.below(2) == 0 {
         store.shutdown().await.expect("shutdown");

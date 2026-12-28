@@ -146,6 +146,36 @@ impl Ledger {
         allowed
     }
 
+    /// Batch `number` is sealed.
+    #[allow(dead_code)] // Only for the L2 test.
+    pub fn sealed(&self, number: u64) {
+        self.append(&format!("sealed {number}"));
+    }
+
+    /// The last batch that was sealed and not reverted by a move to block 0 since.
+    #[allow(dead_code)] // Only for the L2 test.
+    pub fn last_sealed(&self) -> u64 {
+        let mut sealed = 0;
+        for line in self.lines() {
+            if let Some(number) = line.strip_prefix("sealed ") {
+                sealed = number.parse().unwrap();
+            } else if !line.starts_with("try ") && line.ends_with(" 0") {
+                sealed = 0;
+            }
+        }
+        sealed
+    }
+
+    /// The highest block of any branch that was ever attempted.
+    #[allow(dead_code)] // Only for the L1 test.
+    pub fn highest_attempt(&self) -> u64 {
+        self.lines()
+            .iter()
+            .filter_map(|line| line.strip_prefix("try ")?.split(' ').nth(1)?.parse().ok())
+            .max()
+            .unwrap_or(0)
+    }
+
     #[allow(dead_code)] // Only for the L2 test.
     pub fn last_attempt(&self) -> Option<Position> {
         self.lines().iter().rev().find_map(|line| {
@@ -199,7 +229,7 @@ pub fn run_and_kill(
     stats: &mut Stats,
 ) -> bool {
     let starts = ledger.starts() + 1;
-    let log = ledger.path().with_extension("log");
+    let log = ledger.path().with_extension(format!("{starts}.log"));
     let output = File::create(&log).unwrap();
     let (events, delay) = if rng.below(3) == 0 {
         let micros = u64::try_from(boot.as_micros()).unwrap().max(1);
@@ -207,7 +237,12 @@ pub fn run_and_kill(
     } else {
         (
             1 + usize::try_from(rng.below(40)).unwrap(),
-            Duration::from_micros(rng.below(4_000)),
+            // Right after an event, or anywhere in what may be a long batch or reorg.
+            Duration::from_micros(if rng.below(2) == 0 {
+                rng.below(4_000)
+            } else {
+                rng.below(600_000)
+            }),
         )
     };
     let mut process = Command::new(std::env::current_exe().unwrap())
@@ -243,17 +278,22 @@ pub fn run_and_kill(
         );
         std::thread::sleep(Duration::from_micros(200));
     }
-    if finished.is_none() {
+    let sent_kill = finished.is_none();
+    if sent_kill {
         // Fails if it is gone already, which its exit status then shows.
         let _ = process.kill();
     }
     let status = finished.unwrap_or_else(|| process.wait().unwrap());
-    if status.signal() == Some(9) {
+    // One that was failing when the kill arrived counts as failed.
+    let panicked = std::fs::read_to_string(&log)
+        .unwrap()
+        .contains("panicked at");
+    if sent_kill && !panicked && status.signal() == Some(9) {
         stats.record(ledger.since_start(starts).unwrap().is_empty());
         return true;
     }
     assert!(
-        status.success() && ledger.lines().last().is_some_and(|line| line == "done"),
+        !panicked && status.success() && ledger.lines().last().is_some_and(|line| line == "done"),
         "{name}: {status}\nallowed: {:?}\n{}",
         ledger.allowed(),
         std::fs::read_to_string(&log).unwrap()
