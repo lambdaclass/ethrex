@@ -358,17 +358,10 @@ impl HistoryArchive {
         }
         let (mut size, limit) = (0, max_receipts_bytes(header, body.transactions.len()));
         let mut receipts = Vec::with_capacity(body.transactions.len());
-        let keys: Vec<_> = (0..body.transactions.len() as u64)
-            .map(|index| receipt_key(&hash, index))
-            .collect();
-        let keys: Vec<_> = keys.iter().map(Vec::as_slice).collect();
-        for (index, raw) in self
-            .view
-            .multi_get(RECEIPTS_V2, &keys)
-            .into_iter()
-            .enumerate()
-        {
-            let Some(raw) = raw? else {
+        // One at a time: many keys can point to the same large value, so a batch could load far
+        // more than the block's limit before anyone adds it up.
+        for index in 0..body.transactions.len() as u64 {
+            let Some(raw) = self.view.get(RECEIPTS_V2, &receipt_key(&hash, index))? else {
                 return Ok(Err(format!("no receipt {index}")));
             };
             size += raw.len() as u64;
@@ -474,7 +467,58 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ethrex_common::types::{Transaction, compute_transactions_root};
     use ethrex_rlp::encode::encode_length;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Answers every receipt with the same large value and counts what it handed out.
+    struct LargeReceipts {
+        body: Vec<u8>,
+        loaded: AtomicU64,
+    }
+
+    impl StorageReadView for LargeReceipts {
+        fn get(&self, table: &'static str, _: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            if table == BODIES {
+                return Ok(Some(self.body.clone()));
+            }
+            let value = vec![0; 1024 * 1024];
+            self.loaded.fetch_add(value.len() as u64, Ordering::Relaxed);
+            Ok(Some(value))
+        }
+
+        fn prefix_iterator(
+            &self,
+            _: &'static str,
+            _: &[u8],
+        ) -> Result<Box<dyn Iterator<Item = Row> + '_>, StoreError> {
+            Ok(Box::new(std::iter::empty()))
+        }
+    }
+
+    #[test]
+    fn receipts_are_added_up_while_they_load() {
+        let body = BlockBody {
+            transactions: vec![Transaction::EIP1559Transaction(Default::default()); 500],
+            ..Default::default()
+        };
+        let header = BlockHeader {
+            gas_used: 500 * MIN_TRANSACTION_GAS,
+            transactions_root: compute_transactions_root(&body.transactions, &NativeCrypto),
+            ..Default::default()
+        };
+        let view = Arc::new(LargeReceipts {
+            body: BlockBodyRLP::from(body).bytes().clone(),
+            loaded: AtomicU64::new(0),
+        });
+        let archive = HistoryArchive {
+            small: view.clone(),
+            view: view.clone(),
+        };
+        let why = archive.block_data(&header).unwrap().unwrap_err();
+        assert!(why.contains("receipt"), "{why}");
+        assert!(view.loaded.load(Ordering::Relaxed) <= 2 * 1024 * 1024);
+    }
 
     #[test]
     fn bodies_are_measured_before_they_are_decoded() {

@@ -236,14 +236,14 @@ taken, while packing.
 `clone publish` uploads what the bucket lacks, by listing it and comparing names and sizes. Each
 upload carries its SHA-256, which the server checks. It then lists the bucket again and
 replaces `index.json` only if every object of the snapshot is there. The order of writes is:
-objects, signature, `retired.json`, `index.json`, deletions, `retired.json`. Listed snapshots of
+objects, signature, `retired.json`, `index.json`, `retired.json`, deletions, and
+`retired.json` again if entries expired. Listed snapshots of
 another chain or genesis stop it before the first write.
 
 `retired.json` maps each manifest that left the index to the time it left. Before the index changes,
-everything listed so far is added to it, so an interruption can leave a listed snapshot in it. That
-is harmless: being listed counts, and the time is set again when the snapshot really leaves. If the
-index is gone but objects are there, all signed snapshots count as retired from now on, and that run
-deletes nothing. An object is deleted only if
+everything listed so far is added to it without a time. The time is taken after the new index is in
+place, or by the next run if this one stops in between. If the index or `retired.json` is gone but
+objects are there, `uncertain_since` is set, and nothing is deleted for one grace period. An object is deleted only if
 
 - its name is a SHA-256, with or without `.sig`,
 - no listed snapshot uses it, nor one that left the index within the grace period, and
@@ -478,7 +478,11 @@ The suggestion to refuse unknown slot schedules was narrowed. The client cannot 
 schedule it does not know, but a wrong slot can only lead to a refusal.
 
 An independent review of signed snapshots and publishing (2026-12-28) found five medium and seven
-low issues, most of them reproduced. All were accepted and fixed.
+low issues, most of them reproduced. All were accepted and fixed. A review of the whole branch by a
+different model (2026-12-28) found two high, three medium and one low issue, which are fixed as
+well: following links in a resumed directory, loading all receipts of a block before measuring
+them, two ways to shorten the grace period, and a finished download that was reported as a success
+for a request with other options.
 
 An independent review of the implementation (2026-12-27) found one blocker, one high, two
 medium and four low issues, most of them reproduced. All were accepted and fixed. The blocker

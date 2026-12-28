@@ -345,14 +345,12 @@ fn snapshots_come_and_go() -> Result<()> {
 #[test]
 fn unknown_objects_go_only_when_old() -> Result<()> {
     let server = FakeS3::start();
+    let (dir, _) = pack(1, &["a"]);
+    at(&server, START, &args(dir.path()))?;
     let (old, young) = (digest(b"old"), digest(b"young"));
     server.put(&old, b"old");
     server.with(|state| state.now += 20 * HOUR);
     server.put(&young, b"young");
-    let (dir, _) = pack(1, &["a"]);
-    at(&server, START + 25 * HOUR, &args(dir.path()))?;
-    // There was no index, so the first run deletes nothing.
-    assert!(server.has(&old));
     at(&server, START + 25 * HOUR, &args(dir.path()))?;
     assert!(!server.has(&old) && server.has(&young));
     // A leftover that a new snapshot needs is used and stays.
@@ -504,6 +502,44 @@ fn the_grace_period_starts_when_a_snapshot_leaves() -> Result<()> {
     at(&server, START + 42 * HOUR, &args[2])?;
     server.is_complete(&packs[0].1);
     server.is_complete(&packs[1].1);
+    Ok(())
+}
+
+/// Both reproduced by reviewers: neither a lost record nor slow writes may shorten the period.
+#[test]
+fn a_lost_record_or_slow_writes_keep_the_grace_period() -> Result<()> {
+    let server = FakeS3::start();
+    let packs: Vec<_> = (0..3).map(|n| pack(n, &[&format!("new {n}")])).collect();
+    for (round, (dir, _)) in packs.iter().enumerate() {
+        at(&server, START + round as u64 * 12 * HOUR, &args(dir.path()))?;
+    }
+    server.with(|state| state.objects.remove(RETIRED));
+    let newest = args(packs[2].0.path());
+    at(&server, START + 25 * HOUR, &newest)?;
+    at(&server, START + 48 * HOUR, &newest)?;
+    server.is_complete(&packs[0].1);
+    at(&server, START + 49 * HOUR, &newest)?;
+    assert!(!server.has(&packs[0].1));
+
+    let server = FakeS3::start();
+    let mut slow = args(packs[1].0.path());
+    slow.keep = 1;
+    at(&server, START, &args(packs[0].0.path()))?;
+    server.with(|state| state.seconds_per_write = 30);
+    at(&server, START + 12 * HOUR, &slow)?;
+    server.with(|state| state.seconds_per_write = 0);
+    let record = server.with(|state| {
+        let writes = state.writes.iter().rev();
+        assert!(writes.clone().take(2).any(|(_, name)| name == INDEX));
+        serde_json::from_slice::<Retired>(&state.objects[RETIRED].0).unwrap()
+    });
+    // The index was the last write but one.
+    let left = server.with(|state| state.now) - 30;
+    assert_eq!(record.snapshots[&packs[0].1], Some(left));
+    at(&server, left + 24 * HOUR - 1, &slow)?;
+    server.is_complete(&packs[0].1);
+    at(&server, left + 24 * HOUR, &slow)?;
+    assert!(!server.has(&packs[0].1));
     Ok(())
 }
 

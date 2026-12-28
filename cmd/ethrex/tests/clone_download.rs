@@ -393,7 +393,11 @@ fn succeeded(output: Output) -> serde_json::Value {
 fn failed(output: Output, reason: &str) {
     let text = text(&output);
     assert!(!output.status.success(), "{text}");
-    assert!(text.contains(reason), "expected {reason:?} in {text}");
+    let mut reasons = reason.split('|');
+    assert!(
+        reasons.any(|reason| text.contains(reason)),
+        "expected {reason:?} in {text}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -952,21 +956,86 @@ async fn interrupted_downloads_continue() {
         "destination already exists",
     );
     // Only the directory that was being published counts, not another in its place.
-    fs::write(staging.join("publishing"), "1:1").unwrap();
+    let published = fs::metadata(chain.path("copy")).unwrap();
+    let marker = |directory: String| {
+        let request = serde_json::json!({
+            "genesis": format!("{:#x}", chain.genesis.get_block().hash()),
+            "block_hash": trusted, "beacon_urls": [], "manifest": null,
+            "trusted_key": null, "require_history_from": null,
+        });
+        let marker = serde_json::json!({
+            "directory": directory, "request": request, "result": {"block_number": SNAPSHOT},
+        });
+        fs::write(staging.join("publishing"), marker.to_string()).unwrap();
+    };
+    marker("1:1".into());
     failed(
         chain.download(&server, "copy", &anchor),
         "destination already exists",
     );
-    let published = fs::metadata(chain.path("copy")).unwrap();
-    let marker = format!("{}:{}", published.dev(), published.ino());
-    fs::write(staging.join("publishing"), marker).unwrap();
-    let output = chain.download(&server, "copy", &anchor);
-    assert!(output.status.success(), "{}", text(&output));
+    marker(format!("{}:{}", published.dev(), published.ino()));
+    // It says nothing about other requirements.
+    let other = format!("{:#x}", chain.blocks[5].hash());
+    for request in [
+        &["--block-hash", other.as_str()][..],
+        &["--block-hash", &trusted, "--trusted-key", TRUSTED_KEY],
+        &["--block-hash", &trusted, "--require-history-from", "1"],
+    ] {
+        failed(
+            chain.download(&server, "copy", request),
+            "with other options",
+        );
+    }
+    let result = succeeded(chain.download(&server, "copy", &anchor));
+    assert_eq!(result["block_number"], SNAPSHOT);
     assert!(!staging.exists() && chain.path("copy").exists());
+
+    // A resumed directory may not lead elsewhere, or be open to others.
+    fs::remove_dir_all(chain.path("copy")).unwrap();
+    let outside = chain.path("outside");
+    fs::create_dir_all(outside.join("chain_history")).unwrap();
+    fs::write(outside.join("precious"), "data").unwrap();
+    let before = tree(&outside);
+    let private = fs::Permissions::from_mode(0o700);
+    let prepare = |change: &dyn Fn(&Path)| {
+        let _ = fs::remove_dir_all(&staging);
+        fs::create_dir(&staging).unwrap();
+        fs::set_permissions(&staging, private.clone()).unwrap();
+        change(&staging);
+    };
+    let link = |to: &str, at: PathBuf| std::os::unix::fs::symlink(outside.join(to), at).unwrap();
+    for change in [
+        &(|dir: &Path| link("", dir.join("archive"))) as &dyn Fn(&Path),
+        &|dir| {
+            fs::create_dir(dir.join("archive")).unwrap();
+            link("chain_history", dir.join("archive/chain_history"));
+        },
+        &|dir| {
+            fs::create_dir(dir.join("archive")).unwrap();
+            fs::hard_link(outside.join("precious"), dir.join("archive/ethrexdb.dat")).unwrap();
+        },
+        &|dir| {
+            let open = fs::Permissions::from_mode(0o777);
+            fs::set_permissions(dir, open).unwrap();
+        },
+    ] {
+        for extra in [&[][..], &["--trusted-key", TRUSTED_KEY]] {
+            prepare(change);
+            sign(&chain, "honest");
+            let args = [&anchor[..], extra].concat();
+            failed(
+                chain.download(&server, "copy", &args),
+                " of yours|is a link",
+            );
+            assert_eq!(tree(&outside), before);
+        }
+    }
+    fs::remove_dir_all(&staging).unwrap();
+    fs::create_dir(&staging).unwrap();
+    fs::set_permissions(&staging, private.clone()).unwrap();
 
     // Starting over on request.
     fs::create_dir_all(staging.join("archive")).unwrap();
-    fs::remove_dir_all(chain.path("copy")).unwrap();
     fs::write(staging.join("manifest"), "ab".repeat(32)).unwrap();
     let args = [&anchor[..], &["--discard-partial"]].concat();
     succeeded(chain.download(&server, "copy", &args));
@@ -1368,6 +1437,7 @@ async fn signed_snapshots_are_used_as_they_are() {
     fs::create_dir_all(stray.parent().unwrap()).unwrap();
     fs::write(&stray, b"stray").unwrap();
     fs::write(staging.join("archive/ethrex_storage_meta.json"), b"{}").unwrap();
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(staging.join("manifest"), manifest.trim()).unwrap();
 
     let result = succeeded(chain.download(&server, copy, &trusted));

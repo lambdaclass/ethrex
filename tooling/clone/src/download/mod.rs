@@ -274,8 +274,10 @@ impl Staging {
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {
                 let meta = fs::symlink_metadata(&path)?;
                 ensure!(
-                    meta.is_dir() && meta.uid() == rustix::process::geteuid().as_raw(),
-                    "{} is not a directory of yours",
+                    meta.is_dir()
+                        && meta.uid() == rustix::process::geteuid().as_raw()
+                        && meta.mode() & 0o077 == 0,
+                    "{} is not a private directory of yours",
                     path.display()
                 );
             }
@@ -352,6 +354,53 @@ impl Staging {
     }
 }
 
+/// Refuse to write below or clean up a resumed archive that leads anywhere else. Its parent is
+/// private, so nobody else can change it afterwards.
+fn check_archive(archive: &Path) -> Result<()> {
+    let user = rustix::process::geteuid().as_raw();
+    for dir in [archive.to_owned(), archive.join(CHAIN_HISTORY_SUBDIR)] {
+        match fs::symlink_metadata(&dir) {
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            meta => ensure!(
+                meta.as_ref()
+                    .is_ok_and(|meta| meta.is_dir() && meta.uid() == user),
+                "{} is not a directory of yours",
+                dir.display()
+            ),
+        }
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            ensure!(
+                meta.uid() == user && (meta.is_dir() || (meta.is_file() && meta.nlink() == 1)),
+                "{} is a link or not a plain file. Nothing was changed",
+                entry.path().display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Left next to a datadir that is about to be published, in case nothing after that happens.
+#[derive(Serialize, Deserialize)]
+struct Publishing {
+    directory: String,
+    request: serde_json::Value,
+    result: serde_json::Value,
+}
+
+/// What the caller asked to be guaranteed about the result.
+fn request(args: &Download, genesis: &Genesis) -> serde_json::Value {
+    serde_json::json!({
+        "genesis": format!("{:#x}", genesis.get_block().hash()),
+        "block_hash": args.block_hash,
+        "beacon_urls": args.beacon_urls,
+        "manifest": args.manifest,
+        "trusted_key": args.trusted_key.as_ref().map(ToString::to_string),
+        "require_history_from": args.require_history_from,
+    })
+}
+
 fn identity(dir: &Path) -> Result<String> {
     let meta = fs::symlink_metadata(dir)?;
     Ok(format!("{}:{}", meta.dev(), meta.ino()))
@@ -386,12 +435,21 @@ pub(crate) fn run(args: &Download, host: &Host) -> Result<()> {
         let staging = Staging::open(path)?;
         // The marker names the directory that was about to be published.
         let published = identity(&args.destination)?;
+        let marker = staging.read("publishing")?;
+        let marker = marker.and_then(|text| serde_json::from_str::<Publishing>(&text).ok());
+        let marker = marker
+            .filter(|marker| marker.directory == published)
+            .context("destination already exists")?;
         ensure!(
-            staging.read("publishing")? == Some(published),
-            "destination already exists"
+            marker.request == request(args, &genesis),
+            "an earlier download with other options had already created the destination: {}. Repeat it with the same options, or delete {}",
+            marker.result,
+            staging.path.display()
         );
         // Interrupted after publishing. Only the archive is left to remove.
+        File::open(parent(&args.destination))?.sync_all()?;
         staging.delete()?;
+        println!("{}", marker.result);
         eprintln!("clone: the download had already finished, removed its leftovers");
         return Ok(());
     }
@@ -448,6 +506,7 @@ fn attempt(
     )?;
     let total: u64 = files.iter().map(|file| file.bytes).sum();
     let archive = staging.join("archive");
+    check_archive(&archive)?;
     staging.write("manifest", &chosen.manifest)?;
     fs::create_dir_all(archive.join(CHAIN_HISTORY_SUBDIR))?;
     for leftover in ["publishing", "build"] {
@@ -498,20 +557,26 @@ fn attempt(
         );
     }
     import::seal(&build, &target)?;
-    staging.write("publishing", &identity(&build)?)?;
-    renameat_with(CWD, &build, CWD, &args.destination, RenameFlags::NOREPLACE)
-        .context("publish the datadir")?;
-    File::open(parent(&args.destination))
-        .and_then(|dir| dir.sync_all())
-        .context("datadir published, durability unknown")?;
-    Ok(serde_json::json!({
+    let result = serde_json::json!({
         "destination": args.destination,
         "manifest": chosen.manifest,
         "block_number": chosen.header.number,
         "block_hash": format!("{:#x}", chosen.hash),
         "state_root": format!("{:#x}", chosen.header.state_root),
         "history_from": first,
-    }))
+    });
+    let marker = Publishing {
+        directory: identity(&build)?,
+        request: request(args, genesis),
+        result: result.clone(),
+    };
+    staging.write("publishing", &serde_json::to_string(&marker)?)?;
+    renameat_with(CWD, &build, CWD, &args.destination, RenameFlags::NOREPLACE)
+        .context("publish the datadir")?;
+    File::open(parent(&args.destination))
+        .and_then(|dir| dir.sync_all())
+        .context("datadir published, durability unknown")?;
+    Ok(result)
 }
 
 fn rebuild(archive: &Path, build: &Path, target: &Target<'_>) -> Result<u64> {

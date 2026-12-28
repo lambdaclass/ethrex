@@ -74,6 +74,12 @@ impl FromStr for TrustedKey {
     }
 }
 
+impl std::fmt::Display for TrustedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&hex::encode(self.0))
+    }
+}
+
 impl TrustedKey {
     /// The first block with checked history, if `object`, the contents of a signature object, is
     /// this key's for `manifest`.

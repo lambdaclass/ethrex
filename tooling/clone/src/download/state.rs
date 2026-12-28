@@ -305,7 +305,8 @@ impl Slots<'_> {
                 }
                 self.generation = generation;
                 self.next = end.checked_add(1);
-                self.width = self.width.saturating_mul(4);
+                // It can have shrunk to a single prefix.
+                self.width = self.width.max(1).saturating_mul(4);
                 return Ok(());
             }
             self.ready.clear();
@@ -480,6 +481,68 @@ mod tests {
         );
         store.shutdown().await?;
         result
+    }
+
+    /// Only an attacker can put this many slots behind one 8-byte prefix. Ranges shrink to that
+    /// prefix there, and have to grow again to ever reach the last slot.
+    #[test]
+    fn ranges_recover_from_a_single_prefix() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("state.dat");
+        let owner = AccountHash(DbHash([5; 32]));
+        let mut hashes = Vec::new();
+        for prefix in 0..16u64 {
+            for index in 0..2_000u32 {
+                let mut hash = [0; 32];
+                hash[..8].copy_from_slice(&prefix.to_be_bytes());
+                hash[28..].copy_from_slice(&index.to_be_bytes());
+                hashes.push(H256(hash));
+            }
+        }
+        hashes.push(H256([0xff; 32]));
+        let account = ethrexdb::AccountState {
+            nonce: 1,
+            balance: ethrexdb::U256::ZERO,
+            storage_root: ethrexdb::EMPTY_TRIE_HASH,
+            code_hash: ethrexdb::EMPTY_KECCAK_HASH,
+        };
+        ethrexdb::EthrexStateStore::bulk_load_v6_streaming_bounded_path(
+            &path,
+            Config::default(),
+            7,
+            DbHash([7; 32]),
+            None,
+            BulkConfig::default(),
+            [Ok::<_, ethrexdb::BulkError>((owner, account))],
+            |_| {
+                Ok(hashes
+                    .iter()
+                    .map(|hash| Ok((SlotHash(DbHash(hash.0)), ethrexdb::U256([1; 32])))))
+            },
+        )?;
+        let state = archive(&path)?;
+        let mut slots = Slots {
+            state: &state,
+            account: owner,
+            generation: None,
+            next: Some(0),
+            width: u64::MAX,
+            ready: VecDeque::new(),
+        };
+        let mut found = Vec::new();
+        let mut fills = 0;
+        while let Some(start) = slots.next {
+            fills += 1;
+            assert!(
+                fills < 1_000,
+                "stuck at {start:#x} with width {}",
+                slots.width
+            );
+            slots.fill(start)?;
+            found.extend(slots.ready.drain(..).map(|(hash, _)| hash));
+        }
+        assert!(found == hashes);
+        Ok(())
     }
 
     #[test]

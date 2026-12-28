@@ -63,7 +63,11 @@ pub(crate) struct Publish {
 #[serde(deny_unknown_fields)]
 struct Retired {
     version: u8,
-    snapshots: BTreeMap<String, u64>,
+    /// When the index or this record was found missing. Nobody knows then what clients were
+    /// downloading, so nothing is deleted for one grace period.
+    uncertain_since: Option<u64>,
+    /// No time yet for those about to leave. A run that stops there leaves dating them to the next.
+    snapshots: BTreeMap<String, Option<u64>>,
 }
 
 struct Stored {
@@ -127,6 +131,7 @@ impl Bucket {
     /// Everything directly below the prefix.
     fn list(&self) -> Result<HashMap<String, Stored>> {
         let (mut all, mut token) = (HashMap::new(), None::<String>);
+        let mut seen = HashSet::new();
         loop {
             let mut url = self.source.base().clone();
             url.set_path(&self.root);
@@ -155,8 +160,8 @@ impl Bucket {
                 return Ok(all);
             }
             let next = page.next_continuation_token;
-            ensure!(next.is_some() && next != token, "the listing never ends");
-            token = next;
+            let next = next.filter(|next| !next.is_empty() && seen.insert(next.clone()));
+            token = Some(next.context("the listing repeats itself")?);
         }
     }
 
@@ -373,10 +378,12 @@ fn publish(
     let new_index = merge(old_bytes, &entry, args.keep)?;
     let old_index: Index = parse_json(old_bytes, "index.json in the bucket")?;
     check_chain(bucket, &old_index, &bundle.anchor)?;
-    let mut retired: Retired = match bucket.read(RETIRED)? {
-        Some(raw) => parse_json(&raw, RETIRED)?,
+    let old_retired = bucket.read(RETIRED)?;
+    let mut retired: Retired = match &old_retired {
+        Some(raw) => parse_json(raw, RETIRED)?,
         None => Retired {
             version: 1,
+            uncertain_since: None,
             snapshots: BTreeMap::new(),
         },
     };
@@ -384,8 +391,8 @@ fn publish(
     let live = ids(&new_index);
 
     let stored = bucket.list()?;
-    // Without an index nobody knows what clients were downloading.
-    let index_lost = old_raw.is_none() && stored.keys().any(|name| is_ours(name));
+    let lost =
+        (old_raw.is_none() || old_retired.is_none()) && stored.keys().any(|name| is_ours(name));
     let missing: Vec<_> = wanted
         .iter()
         .filter(|(name, bytes)| !is_stored(&stored, name, **bytes))
@@ -429,17 +436,12 @@ fn publish(
         );
     }
     // Everything listed until now is recorded before the index changes, so that no interruption
-    // can lose it. What stays listed is taken out again afterwards.
-    let now = clock()?;
+    // can lose it.
     for id in ids(&old_index) {
-        retired.snapshots.insert(id.to_owned(), now);
+        retired.snapshots.insert(id.to_owned(), None);
     }
-    if index_lost {
-        for id in stored.keys().filter_map(|name| name.strip_suffix(".sig")) {
-            if stored.contains_key(id) && is_ours(id) {
-                retired.snapshots.insert(id.to_owned(), now);
-            }
-        }
+    if lost {
+        retired.uncertain_since = Some(clock()?);
     }
     if !args.dry_run {
         bucket.put(RETIRED, &serde_json::to_vec_pretty(&retired)?, NO_CACHE)?;
@@ -456,13 +458,23 @@ fn publish(
         eprintln!("clone: published {id}");
     }
 
-    let recorded = retired.snapshots.clone();
+    // Clients could pick the old snapshots until this moment.
+    let left = clock()?;
     retired
         .snapshots
         .retain(|id, _| !live.contains(id.as_str()));
-    let garbage = if index_lost {
+    for since in retired.snapshots.values_mut() {
+        since.get_or_insert(left);
+    }
+    if !args.dry_run {
+        bucket.put(RETIRED, &serde_json::to_vec_pretty(&retired)?, NO_CACHE)?;
+    }
+    let is_expired =
+        |since: Option<u64>| since.is_some_and(|since| expired(since, args.grace_hours, started));
+    let garbage = if retired.uncertain_since.is_some() && !is_expired(retired.uncertain_since) {
         eprintln!(
-            "clone: there was no index.json although the bucket holds snapshot objects. Nothing is deleted in this run"
+            "clone: index.json or {RETIRED} had disappeared. Nothing is deleted until {} hours after that was noticed",
+            args.grace_hours
         );
         Vec::new()
     } else {
@@ -483,12 +495,14 @@ fn publish(
         .context(
             "the snapshot is published, but cleaning up is unfinished. The next run continues",
         )?;
-        if !index_lost {
-            retired
-                .snapshots
-                .retain(|_, since| !expired(*since, args.grace_hours, started));
+        let recorded = (retired.uncertain_since, retired.snapshots.len());
+        if is_expired(retired.uncertain_since) {
+            retired.uncertain_since = None;
         }
-        if retired.snapshots != recorded {
+        if retired.uncertain_since.is_none() {
+            retired.snapshots.retain(|_, since| !is_expired(*since));
+        }
+        if (retired.uncertain_since, retired.snapshots.len()) != recorded {
             bucket.put(RETIRED, &serde_json::to_vec_pretty(&retired)?, NO_CACHE)?;
         }
     }
@@ -526,7 +540,7 @@ fn collect(
     let waiting = retired
         .snapshots
         .iter()
-        .filter(|(_, since)| !expired(**since, args.grace_hours, now))
+        .filter(|(_, since)| !since.is_some_and(|since| expired(since, args.grace_hours, now)))
         .map(|(id, _)| id.as_str());
     for id in ids(index).into_iter().chain(waiting) {
         if id == new {

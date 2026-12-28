@@ -96,8 +96,8 @@ An interruption at any point leaves the listed snapshots complete, and the next 
 `--dry-run` only reports. With a snapshot every 12 hours and the defaults, the bucket holds five to
 seven snapshots, and shared chunks only once. The token needs to read, write, list and delete objects.
 Never let two publishers use one address, and use an address without other data. Snapshots of
-another chain are refused. If `index.json` disappeared, a run deletes nothing and keeps the signed
-snapshots it finds for the grace period.
+another chain are refused. If `index.json` or `retired.json` disappeared, nothing is deleted for
+one grace period.
 
 [`publish.sh`](publish.sh) does a whole run: stop the node, pack and sign, start the node, publish.
 The node is down while packing, about 26 minutes for Mainnet. [`systemd/`](systemd) has a service,
