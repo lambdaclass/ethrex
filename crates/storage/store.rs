@@ -9873,6 +9873,13 @@ impl Store {
         Ok(Some(<(u64, H256, bool)>::decode(&raw)?))
     }
 
+    /// Whether an interrupted publication of canonical rows left work for the next startup
+    /// (see [`crate::canonical_staging`]).
+    pub fn has_pending_canonical_staging(&self) -> Result<bool, StoreError> {
+        let view = self.backend.begin_read()?;
+        Ok(canonical_staging::StagingMarker::read(view.as_ref())?.is_some())
+    }
+
     pub fn complete_l2_rewind(&self) -> Result<(), StoreError> {
         self.drain_persist_worker_sync()?;
         let mut tx = self.backend.begin_write()?;

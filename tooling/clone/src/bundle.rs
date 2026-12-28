@@ -8,8 +8,13 @@ use ethrex_storage::{
     store::read_store_schema_version, validate_pure_rust_history_dir_readonly,
     verify_pure_rust_history_readonly,
 };
+use rayon::prelude::*;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
-use std::{collections::BTreeSet, fs, os::unix::fs::OpenOptionsExt};
+use std::{
+    collections::{BTreeSet, HashSet},
+    fs,
+    os::unix::fs::OpenOptionsExt,
+};
 
 #[derive(Args, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -245,6 +250,11 @@ fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
         store.pending_l2_rewind()?.is_none(),
         "unfinished L2 rewind; restart the node to complete it"
     );
+    // The rows it names may be above the head and not canonical.
+    ensure!(
+        !store.has_pending_canonical_staging()?,
+        "unfinished sync publication; start the node, then stop it cleanly"
+    );
     timed("checked history files", || {
         Ok(verify_pure_rust_history_readonly(dir)?)
     })?;
@@ -273,21 +283,23 @@ fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
     timed("checked code slab", || {
         Ok(store.verify_snapshot_code_slab()?)
     })?;
-    let mut seen = std::collections::HashSet::new();
-    let enumerated = timed("checked account bytecode", || {
+    let mut codes = HashSet::new();
+    let enumerated = timed("listed accounts", || {
         Ok(store.visit_inline_merkle_v2_accounts(&mut |_, account| {
-            if seen.insert(account.code_hash)
-                && !store.verify_account_code_integrity(account.code_hash)?
-            {
-                return Err(ethrex_storage::error::StoreError::Custom(format!(
-                    "missing or invalid bytecode {:#x}",
-                    account.code_hash
-                )));
-            }
+            codes.insert(account.code_hash);
             Ok(())
         })?)
     })?;
     ensure!(enumerated, "account enumeration unavailable");
+    timed("checked account bytecode", || {
+        codes.par_iter().try_for_each(|hash| {
+            ensure!(
+                store.verify_account_code_integrity(*hash)?,
+                "missing or invalid bytecode {hash:#x}"
+            );
+            Ok(())
+        })
+    })?;
     Ok((store, anchor, tip))
 }
 

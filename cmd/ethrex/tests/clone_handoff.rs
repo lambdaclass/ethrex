@@ -776,6 +776,29 @@ async fn sealed_contract_storage_survives_pack_and_restore() {
             &format!("{:#x}", block.header.state_root),
         ],
     );
+    // A sync publication cut short leaves this marker until the next start of the node.
+    {
+        use ethrex_storage::{
+            api::{StorageBackend, tables::MISC_VALUES},
+            backend::pure_rust_history::EthrexDbChainHistory,
+        };
+        let history = EthrexDbChainHistory::open(&cwd.join("replayed"), 1 << 20).unwrap();
+        let mut tx = history.begin_write().unwrap();
+        let range = [1_000_u64.to_be_bytes(), 1_001_u64.to_be_bytes()].concat();
+        tx.put(MISC_VALUES, b"canonical_staging_v1", &range)
+            .unwrap();
+        tx.commit().unwrap();
+    }
+    rejected(
+        cwd,
+        &["clone", "pack-dir", "replayed", "objects"],
+        "unfinished sync publication",
+    );
+    {
+        let store = Store::new(cwd.join("replayed"), EngineType::EthrexDbPureRust).unwrap();
+        assert!(!store.has_pending_canonical_staging().unwrap());
+        store.shutdown().await.unwrap();
+    }
     // An interrupted L2 rewind lives in chain history even when its rollup store is elsewhere.
     {
         let store = Store::new(cwd.join("replayed"), EngineType::EthrexDbPureRust).unwrap();

@@ -24,7 +24,8 @@ const HEADERS: usize = 20_000;
 const QUEUED_BATCHES: usize = 4;
 /// Blocks checked and written at once.
 const BLOCKS: usize = 64;
-const CODES: usize = 256;
+/// Contracts written in one synced transaction. At 24 KiB each this is at most 200 MB.
+const CODES: usize = 8192;
 
 pub(super) struct Target<'a> {
     pub(super) genesis: &'a Genesis,
