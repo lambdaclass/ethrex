@@ -3961,6 +3961,15 @@ impl FcuCommitContext {
         self.discard_staged_canonical_rows_locked(&mut self.early_rows.lock());
     }
 
+    /// After startup moved the head to `head`. Rows restored for the old one do not follow it.
+    fn startup_moved_head(&self, head: BlockNumber) {
+        let mut early = self.early_rows.lock();
+        if self.canonical_ceiling.load(Ordering::Acquire) != canonical_staging::NO_CEILING {
+            *early = None;
+            self.canonical_ceiling.store(head, Ordering::Release);
+        }
+    }
+
     /// After a publication failed. Rows staged while the chain is downloaded stay, unless it had
     /// taken them already.
     fn discard_rows_of_failed_publication(&self, early: &mut Option<canonical_staging::EarlyRun>) {
@@ -4442,7 +4451,7 @@ impl FcuCommitContext {
                     .filter(|(number, _)| *number > written);
                 // On any error from here on, the caller deletes what was staged.
                 if reused.is_some() {
-                    canonical_staging::extend(db.as_ref(), reused, missing)?;
+                    canonical_staging::extend(db.as_ref(), reused, None, missing)?;
                 } else {
                     *early = None;
                     canonical_staging::stage(db.as_ref(), missing)?;
@@ -4471,6 +4480,11 @@ impl FcuCommitContext {
             }
 
             canonical_staging::truncate(db.as_ref(), txn.as_mut(), head_number, latest)?;
+            if head_number > latest
+                && self.canonical_ceiling.load(Ordering::Acquire) != canonical_staging::NO_CEILING
+            {
+                canonical_staging::forget_early(txn.as_mut())?;
+            }
 
             let head_key = head_number.to_le_bytes();
             let head_value = encode_h256_rlp_stack(head_hash);
@@ -5839,17 +5853,55 @@ impl Store {
     /// `first` on, while it is still downloading. They must be linked to each other and to those
     /// passed before. Nothing sees them until the publication, which then has fewer to write.
     ///
+    /// `parent` is the parent of the first one. The headers must be stored already, as a sync that
+    /// resumes after a restart takes these rows as proof that they are and that they are linked
+    /// ([`Self::staged_canonical_hashes`]). Rows passed before may be repeated.
+    ///
     /// Returns `false` if the rows do not follow the head or those passed before. Then the
     /// publication writes them.
     pub fn stage_canonical_hashes(
         &self,
         first: BlockNumber,
+        parent: BlockHash,
         hashes: &[BlockHash],
     ) -> Result<bool, StoreError> {
         self.check_fcu_state_determinate()?;
         let ctx = &self.fcu_commit_ctx;
-        ctx.early_rows
-            .stage(self.backend.as_ref(), &ctx.canonical_ceiling, first, hashes)
+        ctx.early_rows.stage(
+            self.backend.as_ref(),
+            &ctx.canonical_ceiling,
+            first,
+            parent,
+            hashes,
+        )
+    }
+
+    /// Deletes the rows of [`Self::stage_canonical_hashes`], after a chain with them turned out not
+    /// to be stored completely, so that the next attempt checks every header. Blocks while it does.
+    pub fn discard_staged_canonical_hashes(&self) -> Result<(), StoreError> {
+        self.fcu_commit_ctx.discard_staged_canonical_rows();
+        self.check_canonical_rows_deleted()
+    }
+
+    /// The highest block passed to [`Self::stage_canonical_hashes`], also by an earlier process.
+    pub fn staged_canonical_tip(&self) -> Option<(BlockNumber, BlockHash)> {
+        self.fcu_commit_ctx.early_rows.tip()
+    }
+
+    /// The chain passed to [`Self::stage_canonical_hashes`], also by an earlier process, up to
+    /// block `number`, if that is the block `hash`: its first height, one above the canonical head,
+    /// and its hashes by ascending height. `None` if the rows do not have that block.
+    ///
+    /// Reads all rows once, tens of millions on Mainnet, so call it on a blocking thread.
+    pub fn staged_canonical_hashes(
+        &self,
+        number: BlockNumber,
+        hash: BlockHash,
+    ) -> Result<Option<(BlockNumber, Vec<BlockHash>)>, StoreError> {
+        self.check_fcu_state_determinate()?;
+        self.fcu_commit_ctx
+            .early_rows
+            .up_to(self.backend.as_ref(), number, hash)
     }
 
     /// Obtain canonical block header
@@ -10179,6 +10231,9 @@ impl Store {
             )?;
         }
         canonical_staging::truncate(self.backend.as_ref(), tx.as_mut(), target_num, rocks_latest)?;
+        if target_num != rocks_latest {
+            canonical_staging::forget_early(tx.as_mut())?;
+        }
         tx.put(
             CANONICAL_BLOCK_HASHES,
             &target_num.to_le_bytes(),
@@ -10215,6 +10270,9 @@ impl Store {
             write_flushed_upto(tx.as_mut(), target_num)?;
         }
         self.commit_startup_head(tx.as_mut())?;
+        if target_num != rocks_latest {
+            self.fcu_commit_ctx.startup_moved_head(target_num);
+        }
 
         if let Some(flushed) = current_flushed
             && flushed > target_num
@@ -11983,15 +12041,18 @@ impl Store {
         allow_disk_root_cache: bool,
         read_only: bool,
     ) -> Result<Self, StoreError> {
-        if !read_only {
-            let discarded = canonical_staging::discard(backend.as_ref())?;
+        let (early_rows, early_rows_ceiling) = if read_only {
+            Default::default()
+        } else {
+            let (rows, head, discarded) = canonical_staging::EarlyRows::restore(backend.as_ref())?;
             if discarded > 0 {
                 warn!(
                     discarded,
                     "Deleted canonical rows above the head, left by an interrupted publication"
                 );
             }
-        }
+            (rows, head)
+        };
         debug!("Initializing Store with {commit_threshold} in-memory diff-layers");
         let (fkv_tx, fkv_rx) = std::sync::mpsc::sync_channel(0);
         let persist_cap = persist_channel_capacity.max(1); // clamp: 0 would be a rendezvous channel
@@ -12154,7 +12215,9 @@ impl Store {
         // Explicit checkpoints, flushes and database copies respect the blocks held for
         // commits too, not only the checkpoints this worker asks for.
         backend.set_inline_merkle_v2_extended_blocks(checkpoint_worker.extended_blocks_source());
-        let canonical_ceiling = Arc::new(AtomicU64::new(canonical_staging::NO_CEILING));
+        let canonical_ceiling = Arc::new(AtomicU64::new(
+            early_rows_ceiling.unwrap_or(canonical_staging::NO_CEILING),
+        ));
         let fcu_commit_ctx = Arc::new(FcuCommitContext {
             backend: backend.clone(),
             latest_block_header: latest_block_header.clone(),
@@ -12182,7 +12245,7 @@ impl Store {
             v2_validated_blocks: v2_validated_blocks.clone(),
             checkpoint_worker: checkpoint_worker.clone(),
             stream_external_commit_hook,
-            early_rows: canonical_staging::EarlyRows::default(),
+            early_rows,
             canonical_ceiling: canonical_ceiling.clone(),
         });
         let mut store = Self {
@@ -21276,6 +21339,9 @@ impl Store {
                 buf.reset_flushed_upto(head);
             }
             crash_point!(AnchorAfterWrite, Some(head), detail);
+            if reanchor && head != latest {
+                self.fcu_commit_ctx.startup_moved_head(head);
+            }
             if reanchor && canonical_staging::defers_truncation(head, latest) {
                 self.fcu_commit_ctx.discard_staged_canonical_rows();
                 self.check_canonical_rows_deleted()?;
