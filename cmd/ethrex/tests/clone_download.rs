@@ -1428,7 +1428,7 @@ async fn a_signature_does_not_replace_the_state_root() {
     let server = chain
         .forge("rewind", async |dir| {
             let store = Store::new(dir, EngineType::EthrexDbPureRust).unwrap();
-            let header = chain.blocks[SNAPSHOT].header.clone();
+            let header = chain.head().header.clone();
             store.begin_l2_rewind(1, &header).unwrap();
             store.shutdown().await.unwrap();
         })
