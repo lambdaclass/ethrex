@@ -305,6 +305,8 @@ impl<R: Rules> Ranged<R> {
         if s.tick < s.ticks.lo || s.tick > s.ticks.hi {
             return None;
         }
+        // Ticks beyond those with a price could overflow on the way to their words.
+        R::price_at(s.ticks.lo).and(R::price_at(s.ticks.hi))?;
         let (down, down_index) = Table::build::<R>(s, true)?;
         let (up, up_index) = Table::build::<R>(s, false)?;
         let pool = Self {

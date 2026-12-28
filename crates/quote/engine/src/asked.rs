@@ -88,8 +88,35 @@ struct Times {
     searched: u64,
 }
 
+/// Blocks for which what has no pool is not looked up again. A new pool shows a little late.
+const BARREN: u64 = 10;
+/// Remembered at most.
+const MAX_BARREN: usize = 4_096;
+
 #[derive(Default)]
-pub(crate) struct Asked(HashMap<Entry, Times>);
+pub(crate) struct Asked {
+    followed: HashMap<Entry, Times>,
+    /// What had no pool, and the block at which it was looked up. Anybody can name tokens that do
+    /// not exist, and two that do often have no pool of their own.
+    barren: HashMap<Entry, u64>,
+}
+
+impl Asked {
+    fn is_barren(&self, entry: &Entry, block: u64) -> bool {
+        let looked = self.barren.get(entry);
+        looked.is_some_and(|at| block.abs_diff(*at) < BARREN)
+    }
+
+    fn note_barren(&mut self, entry: Entry, block: u64) {
+        if self.barren.len() >= MAX_BARREN {
+            self.barren.retain(|_, at| block.abs_diff(*at) < BARREN);
+            if self.barren.len() >= MAX_BARREN {
+                self.barren.clear();
+            }
+        }
+        self.barren.insert(entry, block);
+    }
+}
 
 pub(crate) type Identity = (Address, H256, Address, Address);
 
@@ -122,8 +149,8 @@ impl QuoteEngine {
         self.core.iter().map(|core| ordered(a, *core)).collect()
     }
 
-    /// Whether the snapshot already has the pools to route between two tokens. If not, and it
-    /// follows any token, [`Self::follow_tokens`] gets them.
+    /// Whether the snapshot already has the pools to route between two tokens, or there were none a
+    /// moment ago. If not, and it follows any token, [`Self::follow_tokens`] gets them.
     pub fn follows(&self, a: Address, b: Address) -> bool {
         let Some(snapshot) = self.snapshot().filter(|_| self.any) else {
             return true;
@@ -131,7 +158,10 @@ impl QuoteEngine {
         let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
         let mut all = true;
         for entry in self.entries(a, b) {
-            match asked.0.get_mut(&entry) {
+            if asked.is_barren(&entry, snapshot.number) {
+                continue;
+            }
+            match asked.followed.get_mut(&entry) {
                 Some(times) => {
                     times.asked = Instant::now();
                     all &= snapshot.number.abs_diff(times.searched) < NEXT_SEARCH;
@@ -220,14 +250,16 @@ impl QuoteEngine {
         // Held until the snapshot is out, so that nobody is told of pools that are not in it yet.
         let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
         for (entry, any) in looked {
+            asked.barren.remove(&entry);
             if any {
                 let times = Times {
                     asked: Instant::now(),
                     searched: snapshot.number,
                 };
-                asked.0.insert(entry, times);
+                asked.followed.insert(entry, times);
             } else {
-                asked.0.remove(&entry);
+                asked.followed.remove(&entry);
+                asked.note_barren(entry, snapshot.number);
             }
         }
         if self.forget(&mut asked, known) {
@@ -245,14 +277,17 @@ impl QuoteEngine {
 
     /// Drops what was asked for longest ago, down to [`MAX_ASKED`]. Tells if it dropped any.
     fn forget(&self, asked: &mut Asked, known: &mut crate::Known) -> bool {
-        if asked.0.len() <= self.max_asked {
+        if asked.followed.len() <= self.max_asked {
             return false;
         }
-        let mut by_age: Vec<(Instant, Entry)> =
-            asked.0.iter().map(|(e, times)| (times.asked, *e)).collect();
+        let mut by_age: Vec<(Instant, Entry)> = asked
+            .followed
+            .iter()
+            .map(|(e, times)| (times.asked, *e))
+            .collect();
         by_age.sort_unstable();
         for (_, entry) in &by_age[..by_age.len() - self.max_asked] {
-            asked.0.remove(entry);
+            asked.followed.remove(entry);
             known.pairs.drop(&self.pairs_of(*entry));
         }
         known.probed.keep(&known.pairs);

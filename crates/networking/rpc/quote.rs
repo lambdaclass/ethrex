@@ -1,5 +1,6 @@
 //! `quote_*`: swap quotes from the node's own pool engine (`--quote.pairs`, `--quote.any`).
 
+use crate::eth::{RpcEvmClass, acquire_rpc_evm_permit, spawn_rpc_evm_blocking};
 use crate::subscription_manager::{SubscriptionManagerProtocol, subscription_notification};
 use crate::{RpcApiContext, RpcErr, RpcHandler};
 use ethrex_common::{Address, H256, U256, types::MempoolTransaction};
@@ -12,7 +13,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 use spawned_concurrency::error::ActorError;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::mpsc::Sender;
+use tokio::sync::{Semaphore, mpsc::Sender};
 
 /// The gas that `legCost` is the cost of.
 const LEG_GAS: f64 = 120_000.0;
@@ -214,9 +215,40 @@ enum Pending {
     Pending,
 }
 
+/// Transactions that one request can name.
+const MAX_AFTER: usize = 64;
+
+/// One request at a time looks up new tokens: they would wait for each other in the engine, and with
+/// them the update for the next block.
+static LOOK_UP: Semaphore = Semaphore::const_new(1);
+/// Requests that ask a maker at once. They mostly wait for a network, so they take no slot of those
+/// that run contracts. Others do without.
+static ASK_MAKER: Semaphore = Semaphore::const_new(2);
+/// How long to wait for the turn to look up tokens.
+const QUEUE: Duration = Duration::from_secs(10);
+
+/// Runs what is too long for an async thread, in one of the slots that all public requests share
+/// which run contracts. They leave the engine API its threads.
+async fn run_heavy<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, RpcErr> + Send + 'static,
+) -> Result<T, RpcErr> {
+    let permit = acquire_rpc_evm_permit(RpcEvmClass::Heavy, None, "quote queue timeout").await?;
+    spawn_rpc_evm_blocking(permit, work).await
+}
+
 impl After {
+    fn check(&self) -> Result<(), RpcErr> {
+        match self {
+            Self::These(hashes) if hashes.len() > MAX_AFTER => Err(RpcErr::BadParams(format!(
+                "after takes at most {MAX_AFTER} transactions"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// Runs the transactions, which can take some hundred milliseconds.
     async fn run(&self, context: &RpcApiContext) -> Result<Arc<Ahead>, RpcErr> {
+        self.check()?;
         let engine = engine(context)?;
         let blockchain = Arc::clone(&context.blockchain);
         let after = self.clone();
@@ -244,9 +276,7 @@ impl After {
                     .map_err(|e| RpcErr::ServerError(e.to_string()))
             }
         };
-        tokio::task::spawn_blocking(run)
-            .await
-            .map_err(|e| RpcErr::Internal(e.to_string()))?
+        run_heavy(run).await
     }
 }
 
@@ -263,12 +293,20 @@ async fn follow(engine: &Arc<QuoteEngine>, a: Address, b: Address) -> Result<(),
     if engine.follows(a, b) {
         return Ok(());
     }
+    let turn = tokio::time::timeout(QUEUE, LOOK_UP.acquire()).await;
+    let turn = turn.map_err(|_| RpcErr::ServerError("too many new tokens asked for".to_owned()))?;
+    let _turn = turn.map_err(|e| RpcErr::Internal(e.to_string()))?;
+    // Somebody before may have asked for the same.
+    if engine.follows(a, b) {
+        return Ok(());
+    }
     let engine = Arc::clone(engine);
-    // It reads the state and runs contracts, which is too long for an async thread.
-    tokio::task::spawn_blocking(move || engine.follow_tokens(a, b))
-        .await
-        .map_err(|e| RpcErr::Internal(e.to_string()))?
-        .map_err(|e| RpcErr::Internal(e.to_string()))
+    // It reads the state and runs contracts.
+    run_heavy(move || {
+        let done = engine.follow_tokens(a, b);
+        done.map_err(|e| RpcErr::Internal(e.to_string()))
+    })
+    .await
 }
 
 fn describe_legs(snapshot: &Snapshot, route: &Route) -> Vec<Value> {
@@ -637,22 +675,22 @@ impl RpcHandler for SwapRequest {
         let engine = engine(&context)?;
         let transactions = ahead.as_ref().map(|ahead| ahead.transactions);
         let transactions = transactions.filter(|_| self.after.is_some());
-        // It runs transactions, which is too long for an async thread.
-        let requests = self.requests;
-        let swap = tokio::task::spawn_blocking(move || {
-            let found = match ahead {
-                Some(ahead) => engine.swap_after(&order, &ahead),
-                None => engine.swap(&order),
-            };
-            if requests {
-                engine.or_by_request(&order, found)
-            } else {
-                found
-            }
+        // It runs transactions.
+        let finder = Arc::clone(&engine);
+        let mut swap = run_heavy(move || {
+            Ok(match ahead {
+                Some(ahead) => finder.swap_after(&order, &ahead),
+                None => finder.swap(&order),
+            })
         })
-        .await
-        .map_err(|e| RpcErr::Internal(e.to_string()))?
-        .map_err(|e| match e {
+        .await?;
+        if self.requests
+            && let Ok(_asking) = ASK_MAKER.try_acquire()
+        {
+            let asked = tokio::task::spawn_blocking(move || engine.or_by_request(&order, swap));
+            swap = asked.await.map_err(|e| RpcErr::Internal(e.to_string()))?;
+        }
+        let swap = swap.map_err(|e| match e {
             SwapError::Quote(e) => RpcErr::Internal(e.to_string()),
             e => RpcErr::ServerError(e.to_string()),
         })?;
@@ -767,6 +805,8 @@ mod tests {
         assert!(with("after", json!("pending")).is_ok());
         assert!(with("after", json!([H256::zero()])).is_ok());
         assert!(with("after", json!("latest")).is_err());
+        let after = |count| After::These(vec![H256::zero(); count]).check();
+        assert!(after(MAX_AFTER).is_ok() && after(MAX_AFTER + 1).is_err());
         assert!(with("makers", json!(true)).unwrap().makers);
         assert!(with("requests", json!(true)).unwrap().requests);
     }

@@ -145,7 +145,8 @@ pub const MAX_TICK: i32 = 887_272;
 
 /// `sqrt(1.0001^tick)` as Q64.96, rounded the way Uniswap V3 pools round it.
 pub fn sqrt_price_at_tick(tick: i32) -> Option<U256> {
-    if tick.abs() > MAX_TICK {
+    // The lowest number has no opposite, so `abs` would let it through.
+    if tick.unsigned_abs() > MAX_TICK.unsigned_abs() {
         return None;
     }
     let mut ratio = U256::ONE << 128;
@@ -200,7 +201,15 @@ mod tests {
                 .parse::<U256>()
                 .unwrap()
         );
-        assert!(sqrt_price_at_tick(MAX_TICK + 1).is_none());
+        for tick in [
+            MAX_TICK + 1,
+            -MAX_TICK - 1,
+            i32::MAX,
+            i32::MIN,
+            i32::MIN + 1,
+        ] {
+            assert_eq!(sqrt_price_at_tick(tick), None, "{tick}");
+        }
     }
 
     #[test]

@@ -94,7 +94,7 @@ fn rounded(price: U256, up: bool) -> Option<U256> {
 
 /// The square-root price at a tick, rounded as the contract does.
 pub fn sqrt_price_at_tick(tick: i32) -> Option<U256> {
-    if tick.abs() > MAX_TICK {
+    if tick.unsigned_abs() > MAX_TICK.unsigned_abs() {
         return None;
     }
     let mut ratio = U256::ONE << 128;
@@ -361,6 +361,43 @@ mod tests {
             }
         }
         assert!(near > 100_000, "{near}");
+    }
+
+    #[test]
+    fn ticks_without_a_price_have_none() {
+        assert!(sqrt_price_at_tick(MAX_TICK).is_some() && sqrt_price_at_tick(-MAX_TICK).is_some());
+        for tick in [
+            MAX_TICK + 1,
+            -MAX_TICK - 1,
+            i32::MAX,
+            i32::MIN,
+            i32::MIN + 1,
+        ] {
+            assert_eq!(sqrt_price_at_tick(tick), None, "{tick}");
+        }
+        // Nor is there a pool there, whatever a message says.
+        let state = EkuboState::over_all(U256::ONE << 128, 0, 1 << 40, 0).unwrap();
+        assert!(EkuboPool::new(&state).is_some());
+        for (lo, hi) in [
+            (i32::MIN, MAX_TICK),
+            (-MAX_TICK, i32::MAX),
+            (i32::MIN, i32::MAX),
+        ] {
+            let ticks = Ticks {
+                spacing: 1,
+                lo,
+                hi,
+                list: vec![(i32::MIN, 1), (i32::MAX, -1)],
+            };
+            let ticks = Arc::new(ticks);
+            assert!(
+                EkuboPool::new(&EkuboState {
+                    ticks,
+                    ..state.clone()
+                })
+                .is_none()
+            );
+        }
     }
 
     #[test]

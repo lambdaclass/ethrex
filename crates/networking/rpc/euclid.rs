@@ -10,7 +10,7 @@ use ethrex_quote_engine::{MakerByRequest, Request, Signed};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    sync::{Mutex, PoisonError, TryLockError},
+    sync::{Mutex, TryLockError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::runtime::Handle;
@@ -109,8 +109,12 @@ impl Euclid {
     }
 
     fn pairs(&self) -> Vec<Pair> {
-        // Held meanwhile, so that everybody waits for one answer.
-        let mut held = self.pairs.lock().unwrap_or_else(PoisonError::into_inner);
+        // Those who come while somebody asks do without, rather than wait for a slow answer.
+        let mut held = match self.pairs.try_lock() {
+            Ok(held) => held,
+            Err(TryLockError::Poisoned(held)) => held.into_inner(),
+            Err(TryLockError::WouldBlock) => return Vec::new(),
+        };
         if let Some((at, pairs)) = &*held
             && at.elapsed() < FRESH
         {
@@ -192,7 +196,9 @@ fn about(pair: &Pair, request: &Request, [sold, bought]: [u32; 2]) -> Option<u12
         out += part * rate;
         left -= part;
         if left <= 0.0 {
-            return Some((out * 10f64.powi(bought as i32)) as u128);
+            // A cast would make the largest number of what is none, which beats any route.
+            let out = out * 10f64.powi(bought as i32);
+            return (out.is_finite() && out < 2f64.powi(127)).then_some(out as u128);
         }
     }
     None
@@ -228,7 +234,9 @@ fn check(firm: &Firm, request: &Request, now: u64) -> Option<Signed> {
     };
     let address = |address: Address| U256::from_big_endian(address.as_bytes());
     let until = (info >> 64).low_u64();
-    let sound = firm.tx_to == FILLER
+    // Only a number and the time are in there. The rest would be for the filler's side.
+    let sound = (info >> 128).is_zero()
+        && firm.tx_to == FILLER
         && words.len() == WORDS
         && data.len() == FILL.len() + 32 * WORDS
         && gives == address(request.bought)
@@ -336,6 +344,19 @@ mod tests {
         for calldata in [blank(4), blank(0)] {
             assert!(check(&Firm { calldata, ..firm() }, &request(), now).is_none());
         }
+        let marked = firm().calldata.replacen("0x5a09984300", "0x5a09984380", 1);
+        assert_ne!(marked, firm().calldata);
+        assert!(
+            check(
+                &Firm {
+                    calldata: marked,
+                    ..firm()
+                },
+                &request(),
+                now
+            )
+            .is_none()
+        );
         let elsewhere = Firm {
             tx_to: other,
             ..firm()
@@ -398,6 +419,14 @@ mod tests {
             ),
             None
         );
+        // Absurd prices are no offer, let alone the best there is.
+        for price in ["1e300", "1e308", "1e40"] {
+            let absurd = Pair {
+                bids: vec![[price.to_owned(), "1000".to_owned()]],
+                ..pair.clone()
+            };
+            assert_eq!(about(&absurd, &request(), [18, 36]), None, "{price}");
+        }
         let other = Request {
             bought: Address::repeat_byte(9),
             ..request()

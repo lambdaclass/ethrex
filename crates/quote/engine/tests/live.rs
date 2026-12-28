@@ -4193,6 +4193,30 @@ async fn odd_v4_pools_are_found_late_and_found_again() {
     assert_eq!(there(), 1);
 }
 
+/// What has no pool is not looked up again at once, however often somebody asks, but after a while.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tokens_without_pools_are_not_looked_up_each_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis()).await;
+    let engine = QuoteEngine::for_any_token(chain.store.clone(), &[]);
+    engine.update().unwrap();
+    let [none, other] = [0x91, 0x92].map(Address::repeat_byte);
+    assert!(!engine.follows(none, address(WETH)));
+    engine.follow_tokens(none, address(WETH)).unwrap();
+    let pools = engine.snapshot().unwrap().pools.len();
+    assert!(engine.follows(none, address(WETH)));
+    // That says nothing of another token.
+    assert!(!engine.follows(none, other));
+    let mut head = chain.store.get_block_header(0).unwrap().unwrap();
+    for block in 1..=10 {
+        head = chain.block(&head, &[]).await;
+        chain.commit(&head).await;
+        engine.update().unwrap();
+        assert_eq!(engine.follows(none, address(WETH)), block < 10, "{block}");
+    }
+    assert_eq!(engine.snapshot().unwrap().pools.len(), pools);
+}
+
 /// A token whose answer never changes has no slot that decides it, even if the answer is one of
 /// the values that slots are tried with.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

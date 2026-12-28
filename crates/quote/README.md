@@ -20,7 +20,7 @@ ethrex --http.api eth,quote --ws.enabled --quote.any
 With `--quote.any` the node quotes any token, with nothing to set up. It always follows WETH, USDC, USDT, WBTC and DAI. The first request that names another token looks up its pools with those five, and with the other token of the request, in the node's own state. From then on they are followed block by block like the rest.
 
 - A route goes through those five tokens and the two of the request, never through a token that somebody else asked for.
-- The node follows the 1,000 tokens asked for last, counting two tokens outside the five that are asked for together as one more. A token asked for again after an hour gets its new pools looked up too.
+- The node follows the 1,000 tokens asked for last, counting two tokens outside the five that are asked for together as one more. A token asked for again after an hour gets its new pools looked up too. What had no pool is looked up again after ten blocks.
 - The five are looked up against each other and followed always. To have routes go through more tokens, add them with `--quote.pairs`.
 - On mainnet (Ryzen 9 7950X3D, 26 December 2026) the first request for a token took 40 to 90 ms soon after the node started, and 8 to 40 ms later. After that a route takes about 1 ms over HTTP.
 - V4 pools with unusual settings are known by their events. They are only found if they had one in the last 300 blocks before the node started, or since.
@@ -47,7 +47,7 @@ With `--quote.pairs 0xa0b8…eb48/0xc02a…6cc2,0xa0b8…eb48/0xdac1…1ec7` alo
 ```
 
 - `gasPrice` (wei) or `legCost` (what 120,000 gas cost, in `tokenOut`) leaves out pools that do not earn their gas. Each kind of pool counts with the gas it was measured to take, and a V3 swap with each tick it passes. `gas` in the answer is the estimate for the whole transaction.
-- `after` quotes for the state after transactions in the mempool: `"pending"` for all that fit in the next block, or a list of hashes.
+- `after` quotes for the state after transactions in the mempool: `"pending"` for all that fit in the next block, or a list of at most 64 hashes.
 - `makers: true` counts market makers in. See below.
 - `priorityFee` (wei, only `quote_swap`) has the test run pay that tip. Some contracts charge those who tip more: V4 hooks can, and Slipstream has a tax for it that is not switched on on Ethereum (28 December 2026: `mevTaxModule()` of its fee contract is zero, and pools ask the same fee at any tip). Routes are searched with the fees for no tip, so if that changes, `quote_route` and `quote_exactInput` are too high for transactions that tip a lot, while `quote_swap` with `priorityFee` gives what comes out.
 - `minChangeBps`, for subscriptions, skips changes smaller than that.

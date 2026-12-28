@@ -122,6 +122,14 @@ fn read(answer: &[u8]) -> Result<Option<MakerPrices>, serde_json::Error> {
     }))
 }
 
+fn client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .timeout(TIMEOUT)
+        // Prices are taken from the address that the node was given, and from no other.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
 async fn fetch(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, reqwest::Error> {
     let question = json!({
         "jsonrpc": "2.0", "id": 1, "method": "titan_getPammVenues", "params": [],
@@ -145,7 +153,7 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, reqwest::
 
 /// Keeps the engine's makers at the prices served at `url`, until cancelled.
 pub async fn follow_makers(engine: Arc<QuoteEngine>, url: String, cancel: CancellationToken) {
-    let client = match reqwest::Client::builder().timeout(TIMEOUT).build() {
+    let client = match client() {
         Ok(client) => client,
         Err(error) => {
             warn!(%error, "Market makers are off");
@@ -236,5 +244,34 @@ mod tests {
         assert_eq!(change.added_storage[&H256::zero()], U256::from(0x0b));
         assert!(read(answer(vec![]).as_bytes()).unwrap().is_none());
         assert!(read(&all.as_bytes()[..all.len() - 5]).is_err());
+    }
+
+    /// Prices from another address than the one given are not taken.
+    #[tokio::test]
+    async fn does_not_follow_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let elsewhere = format!("{url}/elsewhere");
+        let server = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            loop {
+                let next = tokio::time::timeout(Duration::from_millis(300), listener.accept());
+                let Ok(Ok((mut stream, _))) = next.await else {
+                    return asked;
+                };
+                let mut question = [0; 1024];
+                let read = stream.read(&mut question).await.unwrap();
+                let question = String::from_utf8_lossy(&question[..read]);
+                asked.push(question.lines().next().unwrap_or_default().to_owned());
+                let answer = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {elsewhere}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let answer = fetch(&client().unwrap(), &url).await;
+        assert!(answer.is_err() || answer.is_ok_and(|answer| answer.is_empty()));
+        assert_eq!(server.await.unwrap(), ["POST / HTTP/1.1"]);
     }
 }
