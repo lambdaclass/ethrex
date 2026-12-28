@@ -21,10 +21,9 @@ use blst::{
     blst_miller_loop_n, blst_p1, blst_p1_add_or_double_affine, blst_p1_affine,
     blst_p1_affine_in_g1, blst_p1_affine_is_inf, blst_p1_affine_on_curve, blst_p1_cneg,
     blst_p1_from_affine, blst_p1_generator, blst_p1_mult, blst_p1_to_affine, blst_p1_uncompress,
-    blst_p1s_mult_pippenger, blst_p1s_mult_pippenger_scratch_sizeof, blst_p2,
-    blst_p2_add_or_double_affine, blst_p2_affine, blst_p2_affine_generator, blst_p2_affine_in_g2,
-    blst_p2_affine_is_inf, blst_p2_affine_on_curve, blst_p2_cneg, blst_p2_from_affine,
-    blst_p2_generator, blst_p2_mult, blst_p2_to_affine, blst_p2_uncompress,
+    blst_p1s_mult_pippenger, blst_p1s_mult_pippenger_scratch_sizeof, blst_p2, blst_p2_affine,
+    blst_p2_affine_generator, blst_p2_affine_in_g2, blst_p2_affine_is_inf, blst_p2_affine_on_curve,
+    blst_p2_from_affine, blst_p2_mult, blst_p2_to_affine, blst_p2_uncompress,
     blst_p2s_mult_pippenger, blst_p2s_mult_pippenger_scratch_sizeof, blst_scalar,
     blst_scalar_fr_check, blst_scalar_from_be_bytes, blst_scalar_from_bendian,
 };
@@ -669,9 +668,60 @@ const KZG_G2_TAU_COMPRESSED: [u8; 96] = hex_literal::hex!(
     "3926c911cceceac9a36851477ba4c60b087041de621000edc98edada20c1def2"
 );
 
+// blst.h specifies 68 Fp6 coefficients per fixed G2 point.
+type MillerLines = [blst::blst_fp6; 68];
+
 struct KzgG2Setup {
-    tau_affine: blst_p2_affine,
-    neg_g2_gen: blst_p2_affine,
+    tau: MillerLines,
+    neg_generator: MillerLines,
+}
+
+fn miller_lines(q: &blst_p2_affine) -> MillerLines {
+    let mut lines = [blst::blst_fp6::default(); 68];
+    // SAFETY: q is initialized and the output has the size required by blst.
+    unsafe { blst::blst_precompute_lines(lines.as_mut_ptr(), q) };
+    lines
+}
+
+/// Fixed-base multiplication for the public KZG evaluation only. The lookup
+/// pattern depends on y and must never be used for private scalars.
+fn kzg_y_g1(y_le: &[u8; 32]) -> blst_p1 {
+    static TABLE: OnceLock<Vec<blst_p1_affine>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        // Row i holds [1..=15] * 16^i * G1. Batch-normalize once (~90 KiB retained).
+        let mut points = Vec::with_capacity(64 * 15);
+        // SAFETY: start with the static generator. Each addition reads initialized
+        // points and writes a distinct result. The pointer list and destination
+        // both have exactly points.len() entries and stay live during conversion.
+        unsafe {
+            let mut base = *blst_p1_generator();
+            for _ in 0..64 {
+                let mut point = base;
+                for _ in 1..16 {
+                    points.push(point);
+                    let mut next = blst_p1::default();
+                    blst::blst_p1_add_or_double(&mut next, &point, &base);
+                    point = next;
+                }
+                base = point;
+            }
+            let ptrs: Vec<_> = points.iter().map(std::ptr::from_ref).collect();
+            let mut out = vec![blst_p1_affine::default(); points.len()];
+            blst::blst_p1s_to_affine(out.as_mut_ptr(), ptrs.as_ptr(), points.len());
+            out
+        }
+    });
+    let mut sum = blst_p1::default();
+    let digits = y_le.iter().flat_map(|b| [b & 15, b >> 4]);
+    for (row, digit) in table.chunks_exact(15).zip(digits) {
+        if digit != 0 {
+            let mut next = blst_p1::default();
+            // SAFETY: sum starts at infinity and all table entries are valid G1 points.
+            unsafe { blst_p1_add_or_double_affine(&mut next, &sum, &row[usize::from(digit) - 1]) };
+            sum = next;
+        }
+    }
+    sum
 }
 
 fn kzg_g2_setup() -> &'static KzgG2Setup {
@@ -690,13 +740,13 @@ fn kzg_g2_setup() -> &'static KzgG2Setup {
             neg
         };
         KzgG2Setup {
-            tau_affine,
-            neg_g2_gen,
+            tau: miller_lines(&tau_affine),
+            neg_generator: miller_lines(&neg_g2_gen),
         }
     })
 }
 
-/// Eagerly initializes the single-point EIP-4844 KZG `[τ]₂` G2 setup (`< 0.1 ms`), avoiding any
+/// Eagerly initializes the single-point EIP-4844 KZG `[τ]₂` G2 setup, avoiding any
 /// lazy first-call cost during `POINT_EVALUATION` precompile execution.
 pub fn warm_up_kzg_g2_setup() {
     std::hint::black_box(kzg_g2_setup());
@@ -717,8 +767,6 @@ pub fn verify_kzg_proof(
     if *z >= BLS_SCALAR_MODULUS_BE || *y >= BLS_SCALAR_MODULUS_BE {
         return Err(CryptoError::InvalidInput("KZG scalar >= BLS modulus"));
     }
-
-    let setup = kzg_g2_setup();
 
     // SAFETY: all input slices have exact fixed lengths (32 / 48 bytes) and all blst structs
     // are properly initialized before being passed by pointer.
@@ -749,72 +797,51 @@ pub fn verify_kzg_proof(
             return Err(CryptoError::InvalidPoint("KZG proof not in G1 subgroup"));
         }
 
-        // P = C - [y]G1
-        let p_aff = if is_zero(y) {
-            c_aff
+        // By bilinearity move [z] from G2 to G1. Both G2 arguments are
+        // now fixed: e(C - [y]G1 + [z]pi, -G2) * e(pi, [tau]G2) == 1.
+        let mut p = if is_zero(y) {
+            p1_from_affine(&c_aff)
         } else {
-            let mut y_g1 = blst_p1::default();
-            blst_p1_mult(
-                &mut y_g1,
-                blst_p1_generator(),
-                y_scalar.b.as_ptr(),
-                SCALAR_BITS,
-            );
-            blst_p1_cneg(&mut y_g1, true);
-            let mut p_proj = blst_p1::default();
-            blst_p1_add_or_double_affine(&mut p_proj, &y_g1, &c_aff);
-            let mut out = blst_p1_affine::default();
-            blst_p1_to_affine(&mut out, &p_proj);
-            out
+            let mut neg_y = kzg_y_g1(&y_scalar.b);
+            blst_p1_cneg(&mut neg_y, true);
+            let mut diff = blst_p1::default();
+            blst_p1_add_or_double_affine(&mut diff, &neg_y, &c_aff);
+            diff
         };
 
-        // Q = [τ]₂ - [z]G2
-        let q_aff = if is_zero(z) {
-            setup.tau_affine
-        } else {
-            let mut z_g2 = blst_p2::default();
-            blst_p2_mult(
-                &mut z_g2,
-                blst_p2_generator(),
-                z_scalar.b.as_ptr(),
-                SCALAR_BITS,
-            );
-            blst_p2_cneg(&mut z_g2, true);
-            let mut q_proj = blst_p2::default();
-            blst_p2_add_or_double_affine(&mut q_proj, &z_g2, &setup.tau_affine);
-            let mut out = blst_p2_affine::default();
-            blst_p2_to_affine(&mut out, &q_proj);
-            out
-        };
-
-        // Pairing check: e(P, -G2) * e(pi, Q) == 1.
-        // Because G1 and G2 have prime order r and the pairing is non-degenerate, e(A, B) == 1
-        // iff A == O or B == O. Handle infinity explicitly so `blst_miller_loop_n` only sees
-        // non-infinity subgroup points.
-        let p_inf = blst_p1_affine_is_inf(&p_aff);
-        let pi_inf = blst_p1_affine_is_inf(&pi_aff);
-        let q_inf = blst_p2_affine_is_inf(&q_aff);
-        if p_inf {
-            return if pi_inf || q_inf {
+        // A validated infinity proof removes both terms containing pi.
+        if blst_p1_affine_is_inf(&pi_aff) {
+            return if blst::blst_p1_is_inf(&p) {
                 Ok(())
             } else {
                 Err(CryptoError::VerificationFailed)
             };
         }
-        if pi_inf || q_inf {
+        if !is_zero(z) {
+            let mut z_pi = blst_p1::default();
+            blst_p1_mult(
+                &mut z_pi,
+                &p1_from_affine(&pi_aff),
+                z_scalar.b.as_ptr(),
+                SCALAR_BITS,
+            );
+            let mut sum = blst_p1::default();
+            blst::blst_p1_add_or_double(&mut sum, &p, &z_pi);
+            p = sum;
+        }
+        // pi and [tau]G2 are nonzero subgroup points, so their pairing
+        // cannot be one when the first pairing is the identity.
+        if blst::blst_p1_is_inf(&p) {
             return Err(CryptoError::VerificationFailed);
         }
 
-        let g2_ptrs = [
-            &setup.neg_g2_gen as *const blst_p2_affine,
-            &q_aff as *const blst_p2_affine,
-        ];
-        let g1_ptrs = [
-            &p_aff as *const blst_p1_affine,
-            &pi_aff as *const blst_p1_affine,
-        ];
+        let setup = kzg_g2_setup();
+        let mut left = blst_fp12::default();
+        let mut right = blst_fp12::default();
+        blst::blst_miller_loop_lines(&mut left, setup.neg_generator.as_ptr(), &p1_to_affine(&p));
+        blst::blst_miller_loop_lines(&mut right, setup.tau.as_ptr(), &pi_aff);
         let mut acc = blst_fp12::default();
-        blst_miller_loop_n(&mut acc, g2_ptrs.as_ptr(), g1_ptrs.as_ptr(), 2);
+        blst::blst_fp12_mul(&mut acc, &left, &right);
         let mut res = blst_fp12::default();
         blst_final_exp(&mut res, &acc);
         if blst_fp12_is_one(&res) {
@@ -828,7 +855,39 @@ pub fn verify_kzg_proof(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blst::{blst_fp_cneg, blst_fp_sqrt, blst_fp2_sqrt};
+    use blst::{
+        blst_fp_cneg, blst_fp_sqrt, blst_fp2_sqrt, blst_p2_add_or_double_affine, blst_p2_generator,
+    };
+
+    #[test]
+    fn kzg_fixed_base_matches_blst() {
+        // Exercise every row, carries across byte boundaries, and dense scalars.
+        for bit in 0..255 {
+            let mut scalar = [0; 32];
+            scalar[bit / 8] = 1 << (bit % 8);
+            check_y(scalar);
+        }
+        check_y([0; 32]);
+        check_y([0x55; 32]);
+        let mut max = BLS_SCALAR_MODULUS_BE;
+        max.reverse();
+        max[0] -= 1;
+        check_y(max);
+
+        fn check_y(scalar: [u8; 32]) {
+            let mut reference = blst_p1::default();
+            // SAFETY: a static G1 generator and 32 bytes for a 255-bit scalar.
+            unsafe {
+                blst_p1_mult(
+                    &mut reference,
+                    blst_p1_generator(),
+                    scalar.as_ptr(),
+                    SCALAR_BITS,
+                )
+            };
+            assert_eq!(p1_to_affine(&kzg_y_g1(&scalar)), p1_to_affine(&reference));
+        }
+    }
 
     fn scalar_bytes(seed: u64) -> [u8; 32] {
         let mut s = [0u8; 32];
