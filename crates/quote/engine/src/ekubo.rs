@@ -58,11 +58,14 @@ const MOST_CALLDATA: usize = 16_384;
 const MOST_TOKENS: usize = 12;
 
 /// Fees, in parts of 2^64, and types that most pools have.
-const USUAL: [[u8; 12]; 16] = [
+const USUAL: [[u8; 12]; 19] = [
     hex(b"000053e2d6238da480000032"),
+    hex(b"0001f75104d551d780000019"),
     hex(b"0001f75104d551d780000064"),
+    hex(b"000346dc5d63886680000032"),
     hex(b"000346dc5d63886680000064"),
     hex(b"000346dc5d638866800000c8"),
+    hex(b"00053e2d6238da3c80000032"),
     hex(b"0005e5f30e7ff58480000032"),
     hex(b"00068db8bac710cb800000c8"),
     hex(b"000d1b71758e2196800000c8"),

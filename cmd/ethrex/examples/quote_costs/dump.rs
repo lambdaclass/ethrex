@@ -34,7 +34,13 @@ fn state(pool: &Pool) -> Option<Value> {
             "spacing": spacing,
             "ticks": &**v3.ticks(),
         }),
-        (State::Ekubo(ekubo), Kind::Ekubo { spacing, .. }) => json!({
+        (
+            State::Ekubo(ekubo),
+            Kind::Ekubo {
+                spacing, extension, ..
+            },
+        ) => json!({
+            "extension": extension,
             "ekuboPrice": format!("{:#x}", ekubo.sqrt_price()),
             "tick": ekubo.tick(),
             "liquidity": ekubo.liquidity()?.to_string(),
