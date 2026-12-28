@@ -469,3 +469,42 @@ fn sender_with_delegation_code_is_rejected_before_prague() {
         }
     }
 }
+
+/// EIP-7843: a transaction that reads the slot number is only reusable in a block with the same
+/// one, so the read must be recorded.
+#[test]
+fn slotnum_is_recorded_as_a_block_environment_read() {
+    let sender = Address::from_low_u64_be(0x100);
+    let contract = Address::from_low_u64_be(0x200);
+    // SLOTNUM; POP; STOP and PUSH1 0; POP; STOP
+    for (code, reads_slot) in [
+        (vec![0x4b, 0x50, 0x00], true),
+        (vec![0x60, 0x00, 0x50, 0x00], false),
+    ] {
+        let mut accounts = FxHashMap::default();
+        accounts.insert(sender, account_with_code(Bytes::new(), 10_000_000));
+        accounts.insert(contract, account_with_code(Bytes::from(code), 0));
+        let mut db = setup_db(accounts);
+        db.tx_reads = Some(Default::default());
+        let mut env = create_environment(sender, 100_000);
+        env.config = EVMConfig::new(
+            Fork::Amsterdam,
+            EVMConfig::canonical_values(Fork::Amsterdam),
+        );
+        let tx = create_legacy_tx(0, 100_000, contract, U256::zero(), Bytes::new());
+        let report = VM::new(
+            env,
+            &mut db,
+            &tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            &NativeCrypto,
+            None,
+        )
+        .unwrap()
+        .execute()
+        .unwrap();
+        assert!(report.is_success());
+        assert_eq!(db.tx_reads.unwrap().env.used_slot_number, reads_slot);
+    }
+}
