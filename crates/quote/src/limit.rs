@@ -10,7 +10,7 @@ use ruint::aliases::U256;
 /// Tries at closing in on a price in floating point. It takes about eight.
 const TRIES: usize = 64;
 /// Steps down to an amount whose output, a whole number, is worth it.
-const SETTLE: usize = 32;
+const SETTLE: usize = 6;
 /// Below this output, one unit of it is a part of the price that counts.
 const COARSE: u128 = 1 << 32;
 /// Close enough to go on with whole numbers.
@@ -59,7 +59,8 @@ impl AnyPool<'_> {
     /// that in all, some amounts are good and others next to them are not. This finds a trade no
     /// smaller than the largest that beats the price by one unit of output and the output of one unit
     /// of input. There can be good ones above that, and where none beats it by that much the answer
-    /// can be `None`, although one or the other just makes it.
+    /// can be `None`, although one or the other just makes it. What is missed that way is worth less
+    /// than one unit of each token, so it is not searched for.
     pub fn trade_at_price(&self, price: (u128, u128), zero_for_one: bool) -> Option<(u128, u128)> {
         let fair = |amount: u128, out: u128| {
             U256::from(out) * U256::from(price.1) >= U256::from(amount) * U256::from(price.0)
