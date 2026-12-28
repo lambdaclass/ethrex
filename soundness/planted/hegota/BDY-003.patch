@@ -1,0 +1,17 @@
+Invariant: BDY-003
+Test: mempool::a_peer_cannot_pass_a_trie_value_off_as_a_frame_transaction
+Profiles: tco
+Expect: BDY-003
+Mutation: A transaction that does not decode is in the transactions root as it is encoded also when that is the trie value of a frame transaction.
+
+diff --git a/crates/common/types/block.rs b/crates/common/types/block.rs
+--- a/crates/common/types/block.rs
++++ b/crates/common/types/block.rs
+@@ -477,7 +477,6 @@
+                 tx.encode_trie_value_into(&mut value_buf).ok()?;
+                 value_buf.as_slice()
+             }
+-            Some(Err(_)) if encoded.len() == FRAME_TX_TRIE_VALUE_LENGTH => return None,
+             _ => encoded,
+         };
+         leaf_hashes.push(trie.leaf_hash_into(idx, value, &mut leaf_buf, crypto));

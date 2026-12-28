@@ -12,17 +12,26 @@
 //! (`MPL-021`). On each new head a transaction whose budget no longer fits the head's
 //! gas limit is evicted (`MPL-022`), and pool pressure evicts a frame transaction of
 //! the subpool under pressure (`MPL-023`) paying the lowest tip at the head's base
-//! fees (`MPL-024`). It needs `ethrex-blockchain` and `ethrex-p2p`, so it runs only
-//! with the `mempool` feature.
+//! fees (`MPL-024`).
+//!
+//! Peers also serve block bodies. One with a transaction that does not decode proves
+//! the block that commits to it invalid (`BDY-001`), and a peer cannot make a valid
+//! block's body do so, neither by wrapping a legacy transaction in a byte string
+//! (`BDY-002`) nor by putting the trie value of a frame transaction in its place
+//! (`BDY-003`).
+//!
+//! It needs `ethrex-blockchain` and `ethrex-p2p`, so it runs only with the `mempool`
+//! feature.
 
 use bytes::Bytes;
 use ethrex_common::{
     Address, H256, U256,
+    constants::{DEFAULT_OMMERS_HASH, EMPTY_WITHDRAWALS_HASH},
     types::{
         APPROVE_EXECUTION, APPROVE_PAYMENT, BYTES_PER_BLOB, BlobsBundle, Block, BlockBody,
         BlockHeader, FIELD_ELEMENTS_PER_BLOB, FRAME_TX_EXPIRY_VERIFIER, FrameMode,
-        FrameTransaction, MempoolTransaction, P2PTransaction, Transaction, WrappedFrameTransaction,
-        kzg_commitment_to_versioned_hash,
+        FrameTransaction, LegacyTransaction, MempoolTransaction, P2PTransaction, Transaction,
+        WrappedFrameTransaction, compute_transactions_root, kzg_commitment_to_versioned_hash,
     },
 };
 use ethrex_crypto::NativeCrypto;
@@ -35,6 +44,7 @@ use ethrex_soundness_hegota::{
     },
     secp_key, secp_proof, self_verify, sign,
 };
+use ethrex_trie::Trie;
 
 /// A sender whose code approves both scopes unconditionally.
 const SENDER: Address = Address::repeat_byte(0x5E);
@@ -588,6 +598,163 @@ fn a_transactions_message_with_a_malformed_frame_transaction_is_malformed() {
             decoded.is_err(),
             "MPL-019 a Transactions message with a malformed {position} frame transaction decoded: {decoded:?}"
         );
+    }
+}
+
+/// The value the transactions trie holds for `tx`, which decodes.
+fn trie_value(tx: &Transaction) -> Vec<u8> {
+    let mut value = Vec::new();
+    tx.encode_trie_value_into(&mut value).expect("a trie value");
+    value
+}
+
+/// The header of a block after Shanghai whose transactions trie holds `values`, and which has
+/// nothing else in its body.
+fn header_of(values: Vec<Vec<u8>>) -> BlockHeader {
+    let leaves = values.into_iter().enumerate();
+    BlockHeader {
+        transactions_root: Trie::compute_hash_from_unsorted_iter(
+            leaves.map(|(index, value)| (index.encode_to_vec(), value)),
+            &NativeCrypto,
+        ),
+        ommers_hash: *DEFAULT_OMMERS_HASH,
+        withdrawals_root: Some(*EMPTY_WITHDRAWALS_HASH),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn an_undecodable_body_proves_the_block_that_commits_to_it_invalid() {
+    use ethrex_soundness_hegota::mempool::{BlockBodies, DecodedBlockBody, RLPxMessage};
+
+    let (valid, _) = variants();
+    let two_to_the_128 = U256::from(u128::MAX) + 1;
+    let mut cut_short = secp_proof(secp_key(0x42).1);
+    cut_short.data = cut_short.data.slice(..5);
+    let undecodable = [
+        ("a claim cut short", frame_tx(SENDER, vec![cut_short])),
+        ("a budget of 2**128", {
+            let mut tx = frame_tx(SENDER, vec![]);
+            tx.max_fee = two_to_the_128;
+            tx
+        }),
+        ("a priority fee of 2**128", {
+            let mut tx = frame_tx(SENDER, vec![]);
+            tx.max_priority_fee_per_gas = two_to_the_128;
+            tx
+        }),
+    ];
+    let other_header = header_of(vec![trie_value(&valid)]);
+    for (what, tx) in undecodable {
+        let tx = Transaction::FrameTransaction(tx);
+        // One without a tree hash is committed to as it is encoded.
+        let header = header_of(vec![trie_value(&valid), tx.encode_canonical_to_vec()]);
+        let body = BlockBody {
+            transactions: vec![valid.clone(), tx],
+            ommers: vec![],
+            withdrawals: Some(vec![]),
+        };
+        let mut message = Vec::new();
+        BlockBodies::new(1, vec![body])
+            .encode(&mut message)
+            .expect("encodable");
+        let decoded = BlockBodies::decode(&message).map(|message| message.block_bodies);
+        let Ok([DecodedBlockBody::UndecodableTransactions(body)]) = decoded.as_deref() else {
+            panic!("BDY-001 a body with {what} is not kept as undecodable: {decoded:?}");
+        };
+        assert_eq!(
+            body.committing_header(&[other_header.clone(), header.clone()]),
+            Some(&header),
+            "BDY-001 a body with {what} does not match the header that commits to it"
+        );
+        assert_eq!(
+            body.committing_header(std::slice::from_ref(&other_header)),
+            None,
+            "BDY-001 a body with {what} matches a header that does not commit to it"
+        );
+    }
+}
+
+#[test]
+fn a_peer_cannot_make_a_valid_blocks_body_prove_it_invalid() {
+    use ethrex_soundness_hegota::mempool::{
+        BlockBodies, DecodedBlockBody, RLPxMessage, snappy_compress,
+    };
+
+    let legacy = Transaction::LegacyTransaction(LegacyTransaction::default());
+    let canonical = legacy.encode_canonical_to_vec();
+    // The transactions trie holds a legacy transaction whole and the payload of a byte
+    // string, so the wrapped transaction has the root of the unwrapped one.
+    let mut wrapped = Vec::new();
+    Bytes::from(canonical).encode(&mut wrapped);
+    let list = |items: &[Vec<u8>]| {
+        let mut encoded = Vec::new();
+        Encoder::new(&mut encoded)
+            .encode_raw(&items.concat())
+            .finish();
+        encoded
+    };
+    let empty_list = || list(&[]);
+    for item in [legacy.encode_to_vec(), wrapped] {
+        let is_wrapped = item != legacy.encode_to_vec();
+        let body = list(&[list(&[item]), empty_list(), empty_list()]);
+        let message = list(&[1u64.encode_to_vec(), list(&[body])]);
+        let decoded = BlockBodies::decode(&snappy_compress(message).expect("compressible"))
+            .map(|message| message.block_bodies);
+        if is_wrapped {
+            assert!(
+                decoded.is_err(),
+                "BDY-002 a valid transaction wrapped in a byte string decoded: {decoded:?}"
+            );
+        } else {
+            assert!(matches!(
+                decoded.as_deref(),
+                Ok([DecodedBlockBody::Valid(_)])
+            ));
+        }
+    }
+}
+
+#[test]
+fn a_peer_cannot_pass_a_trie_value_off_as_a_frame_transaction() {
+    use ethrex_soundness_hegota::mempool::{
+        BlockBodies, DecodedBlockBody, RLPxMessage, snappy_compress,
+    };
+
+    let (valid, _) = variants();
+    let value = trie_value(&valid);
+    let header = header_of(vec![value.clone()]);
+    assert_eq!(
+        compute_transactions_root(std::slice::from_ref(&valid), &NativeCrypto),
+        Ok(header.transactions_root),
+        "the header is of a valid block"
+    );
+    let list = |items: &[Vec<u8>]| {
+        let mut encoded = Vec::new();
+        Encoder::new(&mut encoded)
+            .encode_raw(&items.concat())
+            .finish();
+        encoded
+    };
+    for (item, is_valid) in [(valid.encode_canonical_to_vec(), true), (value, false)] {
+        let mut encoded = Vec::new();
+        Bytes::from(item).encode(&mut encoded);
+        let body = list(&[list(&[encoded]), list(&[]), list(&[])]);
+        let message = list(&[1u64.encode_to_vec(), list(&[body])]);
+        let decoded = BlockBodies::decode(&snappy_compress(message).expect("compressible"))
+            .map(|message| message.block_bodies);
+        match decoded.as_deref() {
+            Ok([DecodedBlockBody::Valid(_)]) => assert!(is_valid, "a trie value decoded"),
+            Ok([DecodedBlockBody::UndecodableTransactions(body)]) => {
+                assert!(!is_valid, "the valid body does not decode: {body:?}");
+                assert_eq!(
+                    body.committing_header(std::slice::from_ref(&header)),
+                    None,
+                    "BDY-003 the trie value of a frame transaction proves a valid block invalid"
+                );
+            }
+            decoded => assert!(!is_valid && decoded.is_err(), "{decoded:?}"),
+        }
     }
 }
 

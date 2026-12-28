@@ -1,7 +1,10 @@
 use super::transaction::RpcTransaction;
 use ethrex_common::{
-    H256, serde_utils,
-    types::{Block, BlockBody, BlockHash, BlockHeader, BlockNumber, Withdrawal},
+    H256, U256, serde_utils,
+    types::{
+        Block, BlockBody, BlockHash, BlockHeader, ChainConfig, Withdrawal,
+        calculate_base_fee_per_blob_gas,
+    },
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::encode::RLPEncode;
@@ -171,19 +174,33 @@ impl TryInto<Block> for RpcBlock {
     }
 }
 
+/// The blob base fee of `header`'s block, which prices the blob gas its receipts report
+/// and the frame transactions in it: at 256 bits, as it has no upper bound.
+pub(crate) fn block_blob_base_fee(header: &BlockHeader, chain_config: &ChainConfig) -> U256 {
+    calculate_base_fee_per_blob_gas(
+        header.excess_blob_gas.unwrap_or_default(),
+        chain_config
+            .get_fork_blob_schedule(header.timestamp)
+            .map(|schedule| schedule.base_fee_update_fraction)
+            .unwrap_or_default(),
+    )
+}
+
 impl RpcBlock {
+    /// `chain_config` prices the full transactions' blob gas (see [`block_blob_base_fee`]).
     pub fn build(
         header: BlockHeader,
         body: BlockBody,
         hash: H256,
         full_transactions: bool,
+        chain_config: &ChainConfig,
     ) -> Result<RpcBlock, RpcErr> {
         // The block's RLP length, measured without copying it.
         let block = Block::new(header, body);
         let size = block.length();
         let Block { header, body } = block;
         let body_wrapper = if full_transactions {
-            BlockBodyWrapper::Full(FullBlockBody::from_body(body, header.number, hash)?)
+            BlockBodyWrapper::Full(FullBlockBody::from_body(body, &header, hash, chain_config)?)
         } else {
             BlockBodyWrapper::OnlyHashes(OnlyHashesBlockBody {
                 transactions: body
@@ -212,16 +229,20 @@ impl RpcBlock {
         header: BlockHeader,
         body: BlockBody,
         hash: H256,
+        chain_config: &ChainConfig,
     ) -> Result<Vec<u8>, RpcErr> {
         // The block's RLP length, measured without copying it.
         let block = Block::new(header, body);
         let size = block.length();
         let Block { header, body } = block;
         let number = header.number;
+        let base_fee_per_gas = header.base_fee_per_gas;
+        let blob_base_fee = block_blob_base_fee(&header, chain_config);
         let uncles: Vec<H256> = body.ommers.iter().map(|ommer| ommer.hash()).collect();
         let withdrawals = body.withdrawals.unwrap_or_default();
         let transactions = map_in_order(body.transactions, |index, tx| {
-            let tx = RpcTransaction::build(tx, Some(number), Some(hash), Some(index))?;
+            let tx = RpcTransaction::build(tx, Some(number), Some(hash), Some(index))?
+                .with_block_fees(base_fee_per_gas, blob_base_fee);
             serde_json::value::to_raw_value(&tx)
                 .map_err(|error| RpcErr::Internal(error.to_string()))
         })?;
@@ -245,18 +266,16 @@ impl RpcBlock {
 impl FullBlockBody {
     pub fn from_body(
         body: BlockBody,
-        block_number: BlockNumber,
+        header: &BlockHeader,
         block_hash: BlockHash,
+        chain_config: &ChainConfig,
     ) -> Result<FullBlockBody, RpcErr> {
+        let blob_base_fee = block_blob_base_fee(header, chain_config);
         let uncles = body.ommers.iter().map(|ommer| ommer.hash()).collect();
         let mut transactions = Vec::with_capacity(body.transactions.len());
         for (index, tx) in body.transactions.into_iter().enumerate() {
-            transactions.push(RpcTransaction::build(
-                tx,
-                Some(block_number),
-                Some(block_hash),
-                Some(index),
-            )?);
+            let tx = RpcTransaction::build(tx, Some(header.number), Some(block_hash), Some(index))?;
+            transactions.push(tx.with_block_fees(header.base_fee_per_gas, blob_base_fee));
         }
         Ok(FullBlockBody {
             transactions,
@@ -363,8 +382,15 @@ mod test {
         };
         let hash = block_header.hash();
 
-        let block = RpcBlock::build(block_header, block_body, hash, true).unwrap();
-        let expected_block = r#"{"hash":"0x94fb81ef7259ad4cef032745a2a5254babe26037f2850d320b872692f7c60178","size":"0x2f7","parentHash":"0x48e29e7357408113a4166e04e9f1aeff0680daa2b97ba93df6512a73ddf7a154","sha3Uncles":"0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347","miner":"0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba","stateRoot":"0x9de6f95cb4ff4ef22a73705d6ba38c4b927c7bca9887ef5d24a734bb863218d9","transactionsRoot":"0x578602b2b7e3a3291c3eefca3a08bc13c0d194f9845a39b6f3bcf843d9fed79d","receiptsRoot":"0x035d56bac3f47246c5eed0e6642ca40dc262f9144b582f058bc23ded72aa72fa","logsBloom":"0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","difficulty":"0x0","number":"0x1","gasLimit":"0x16345785d8a0000","gasUsed":"0xa8de","timestamp":"0x3e8","extraData":"0x","mixHash":"0x0000000000000000000000000000000000000000000000000000000000000000","nonce":"0x0000000000000000","baseFeePerGas":"0x7","withdrawalsRoot":"0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421","blobGasUsed":"0x0","excessBlobGas":"0x0","parentBeaconBlockRoot":"0x0000000000000000000000000000000000000000000000000000000000000000","requestsHash":"0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470","transactions":[{"type":"0x2","nonce":"0x0","to":"0x6177843db3138ae69679a54b95cf345ed759450d","gas":"0xf618","value":"0xaa87bee538000","input":"0x307831353638","maxPriorityFeePerGas":"0x11","maxFeePerGas":"0x4e","gasPrice":"0x4e","accessList":[{"address":"0x6177843db3138ae69679a54b95cf345ed759450d","storageKeys":[]}],"chainId":"0x301824","yParity":"0x0","v":"0x0","r":"0x151ccc02146b9b11adf516e6787b59acae3e76544fdcd75e77e67c6b598ce65d","s":"0x64c5dd5aae2fbb535830ebbdad0234975cd7ece3562013b63ea18cc0df6c97d4","blockNumber":"0x1","blockHash":"0x94fb81ef7259ad4cef032745a2a5254babe26037f2850d320b872692f7c60178","from":"0x35af8ea983a3ba94c655e19b82b932a30d6b9558","hash":"0x0b8c8f37731d9493916b06d666c3fd5dee2c3bbda06dfe866160d717e00dda91","transactionIndex":"0x0"}],"uncles":[],"withdrawals":[]}"#;
+        let block = RpcBlock::build(
+            block_header,
+            block_body,
+            hash,
+            true,
+            &ChainConfig::default(),
+        )
+        .unwrap();
+        let expected_block = r#"{"hash":"0x94fb81ef7259ad4cef032745a2a5254babe26037f2850d320b872692f7c60178","size":"0x2f7","parentHash":"0x48e29e7357408113a4166e04e9f1aeff0680daa2b97ba93df6512a73ddf7a154","sha3Uncles":"0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347","miner":"0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba","stateRoot":"0x9de6f95cb4ff4ef22a73705d6ba38c4b927c7bca9887ef5d24a734bb863218d9","transactionsRoot":"0x578602b2b7e3a3291c3eefca3a08bc13c0d194f9845a39b6f3bcf843d9fed79d","receiptsRoot":"0x035d56bac3f47246c5eed0e6642ca40dc262f9144b582f058bc23ded72aa72fa","logsBloom":"0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","difficulty":"0x0","number":"0x1","gasLimit":"0x16345785d8a0000","gasUsed":"0xa8de","timestamp":"0x3e8","extraData":"0x","mixHash":"0x0000000000000000000000000000000000000000000000000000000000000000","nonce":"0x0000000000000000","baseFeePerGas":"0x7","withdrawalsRoot":"0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421","blobGasUsed":"0x0","excessBlobGas":"0x0","parentBeaconBlockRoot":"0x0000000000000000000000000000000000000000000000000000000000000000","requestsHash":"0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470","transactions":[{"type":"0x2","nonce":"0x0","to":"0x6177843db3138ae69679a54b95cf345ed759450d","gas":"0xf618","value":"0xaa87bee538000","input":"0x307831353638","maxPriorityFeePerGas":"0x11","maxFeePerGas":"0x4e","gasPrice":"0x18","accessList":[{"address":"0x6177843db3138ae69679a54b95cf345ed759450d","storageKeys":[]}],"chainId":"0x301824","yParity":"0x0","v":"0x0","r":"0x151ccc02146b9b11adf516e6787b59acae3e76544fdcd75e77e67c6b598ce65d","s":"0x64c5dd5aae2fbb535830ebbdad0234975cd7ece3562013b63ea18cc0df6c97d4","blockNumber":"0x1","blockHash":"0x94fb81ef7259ad4cef032745a2a5254babe26037f2850d320b872692f7c60178","from":"0x35af8ea983a3ba94c655e19b82b932a30d6b9558","hash":"0x0b8c8f37731d9493916b06d666c3fd5dee2c3bbda06dfe866160d717e00dda91","transactionIndex":"0x0"}],"uncles":[],"withdrawals":[]}"#;
         assert_eq!(serde_json::to_string(&block).unwrap(), expected_block)
     }
 
@@ -392,13 +418,14 @@ mod test {
     /// carries no signature to recover it from.
     fn transaction_of_each_type(index: u64) -> Transaction {
         use ethrex_common::types::{
-            AuthorizationTuple, EIP2930Transaction, EIP4844Transaction, EIP7702Transaction,
-            LegacyTransaction,
+            AuthorizationTuple, EIP2930Transaction, EIP4844Transaction, EIP7702Transaction, Frame,
+            FrameTransaction, LegacyTransaction,
         };
+        let sender = Address::from_low_u64_be(0x5e00 + index);
         let to = Address::from_low_u64_be(index + 1);
         let access_list = vec![(to, vec![H256::from_low_u64_be(index)])];
         let data = Bytes::from(vec![index as u8; (index % 4) as usize]);
-        let transaction = match index % 5 {
+        let transaction = match index % 6 {
             0 => Transaction::LegacyTransaction(LegacyTransaction {
                 nonce: index,
                 gas_price: U256::from(7),
@@ -447,7 +474,7 @@ mod test {
                 blob_versioned_hashes: vec![H256::repeat_byte(1), H256::repeat_byte(2)],
                 ..Default::default()
             }),
-            _ => Transaction::EIP7702Transaction(EIP7702Transaction {
+            4 => Transaction::EIP7702Transaction(EIP7702Transaction {
                 chain_id: 1,
                 nonce: index,
                 max_priority_fee_per_gas: 2,
@@ -466,18 +493,44 @@ mod test {
                 }],
                 ..Default::default()
             }),
+            // With a budget the blob base fee takes most of the priority fee from.
+            _ => Transaction::FrameTransaction(FrameTransaction {
+                chain_id: U256::one(),
+                nonce: index,
+                sender,
+                frames: vec![Frame {
+                    mode: 1,
+                    flags: 3,
+                    target: sender,
+                    gas_limit: 50_000,
+                    data,
+                    ..Default::default()
+                }],
+                max_fee: U256::from(1_300_000),
+                max_priority_fee_per_gas: U256::from(9),
+                blob_versioned_hashes: vec![H256::repeat_byte(1)],
+                ..Default::default()
+            }),
         };
-        let sender = Address::from_low_u64_be(0x5e00 + index);
         let known = match &transaction {
             Transaction::LegacyTransaction(tx) => tx.sender_cache.set(sender),
             Transaction::EIP2930Transaction(tx) => tx.sender_cache.set(sender),
             Transaction::EIP1559Transaction(tx) => tx.sender_cache.set(sender),
             Transaction::EIP4844Transaction(tx) => tx.sender_cache.set(sender),
             Transaction::EIP7702Transaction(tx) => tx.sender_cache.set(sender),
+            Transaction::FrameTransaction(_) => Ok(()),
             _ => unreachable!("the fixture builds no other type"),
         };
         known.unwrap();
         transaction
+    }
+
+    /// A chain with a blob fee market.
+    fn chain_config() -> ChainConfig {
+        ChainConfig {
+            cancun_time: Some(0),
+            ..Default::default()
+        }
     }
 
     /// A block with full transactions serialized in parallel SHALL be byte for byte what
@@ -487,10 +540,12 @@ mod test {
     #[test]
     fn hydrated_blocks_serialize_in_parallel_as_built() {
         use crate::cache::PARALLEL_BUILD_MIN_TXS;
+        let chain_config = chain_config();
         let header = BlockHeader {
             number: 42,
             gas_limit: 30_000_000,
             base_fee_per_gas: Some(7),
+            excess_blob_gas: Some(5_600_000),
             timestamp: 1_700_000_000,
             ..Default::default()
         };
@@ -516,10 +571,17 @@ mod test {
                     withdrawals,
                 };
                 let hash = header.hash();
-                let built = RpcBlock::build(header.clone(), body.clone(), hash, true).unwrap();
+                let built =
+                    RpcBlock::build(header.clone(), body.clone(), hash, true, &chain_config)
+                        .unwrap();
                 let expected = serde_json::to_vec(&built).unwrap();
-                let json =
-                    RpcBlock::serialize_hydrated_in_parallel(header.clone(), body, hash).unwrap();
+                let json = RpcBlock::serialize_hydrated_in_parallel(
+                    header.clone(),
+                    body,
+                    hash,
+                    &chain_config,
+                )
+                .unwrap();
                 assert_eq!(
                     String::from_utf8_lossy(&json),
                     String::from_utf8_lossy(&expected),
@@ -686,6 +748,7 @@ mod test {
     /// block serialized in parallel SHALL match the built one.
     #[test]
     fn blocks_and_headers_serialize_as_with_their_parts_flattened() {
+        let chain_config = chain_config();
         for header in headers_of_each_fork() {
             let hash = header.hash();
             let rpc_header = RpcHeader {
@@ -712,8 +775,14 @@ mod test {
                         withdrawals,
                     };
                     for hydrated in [false, true] {
-                        let block =
-                            RpcBlock::build(header.clone(), body.clone(), hash, hydrated).unwrap();
+                        let block = RpcBlock::build(
+                            header.clone(),
+                            body.clone(),
+                            hash,
+                            hydrated,
+                            &chain_config,
+                        )
+                        .unwrap();
                         let written = serde_json::to_vec(&block).unwrap();
                         let expected = serde_json::to_vec(&FlattenedBlock {
                             hash: block.hash,
@@ -734,6 +803,7 @@ mod test {
                                 header.clone(),
                                 body.clone(),
                                 hash,
+                                &chain_config,
                             )
                             .unwrap();
                             assert_eq!(parallel, written);

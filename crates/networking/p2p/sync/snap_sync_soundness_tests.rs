@@ -802,3 +802,34 @@ async fn superseded_snap_pivot_does_not_leave_unexecuted_body_canonicalizable_by
         "canonical head must remain Q after refusing unexecuted snap pivot P"
     );
 }
+
+/// A pivot whose header commits to an undecodable body is an invalid block, whichever peer is
+/// asked: the fetch SHALL fail on the first answer rather than use up its attempts.
+#[tokio::test]
+async fn a_pivot_with_an_undecodable_body_fails_at_once() {
+    use crate::scripted_peer::{connect, encoded_body, handler, headers_committing_to};
+    use ethrex_blockchain::error::ChainError;
+    use std::sync::atomic::AtomicUsize;
+
+    let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+    let transactions = vec![vec![0x05, 0xc0]];
+    let pivot = headers_committing_to(std::slice::from_ref(&transactions)).remove(0);
+    let peers = handler(&store);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&asked);
+    connect(&peers, &store, 1, vec![], move |_| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        vec![encoded_body(&transactions)]
+    })
+    .await;
+
+    let error = fetch_single_block_body(&pivot, peers, &store, None)
+        .await
+        .expect_err("the pivot is invalid");
+    assert!(
+        matches!(&error, SyncError::Chain(ChainError::InvalidBlock(_))),
+        "{error:?}"
+    );
+    assert!(error.is_recoverable(), "the node goes on");
+    assert_eq!(asked.load(Ordering::Relaxed), 1);
+}

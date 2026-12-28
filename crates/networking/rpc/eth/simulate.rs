@@ -11,8 +11,8 @@ use bytes::Bytes;
 use ethrex_blockchain::{
     Blockchain,
     simulate::{
-        FRAME_CALL_UNSUPPORTED, MAX_SIMULATE_BLOCKS, SimBlockOverrides, SimulatedBlock,
-        SimulatedCallError, SimulationBlockSpec, SimulationError, SimulationRequest,
+        MAX_SIMULATE_BLOCKS, SimBlockOverrides, SimulatedBlock, SimulatedCallError,
+        SimulationBlockSpec, SimulationError, SimulationRequest,
     },
 };
 use ethrex_common::types::{ChainConfig, GenericTransaction};
@@ -28,7 +28,7 @@ use ethrex_rlp::encode::RLPEncode;
 use crate::{
     rpc::{RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{
-        block::{BlockBodyWrapper, FullBlockBody, RpcBlock},
+        block::{BlockBodyWrapper, FullBlockBody, RpcBlock, block_blob_base_fee},
         block_identifier::{BlockIdentifier, BlockIdentifierOrHash},
         block_override::BlockOverrideSet,
         receipt::RpcLog,
@@ -71,41 +71,8 @@ pub struct BlockStateCall {
     pub block_overrides: Option<BlockOverrideSet>,
     #[serde(default)]
     pub state_overrides: Option<StateOverrideSet>,
-    #[serde(default, deserialize_with = "deserialize_calls")]
+    #[serde(default)]
     pub calls: Vec<GenericTransaction>,
-}
-
-/// A block's call objects. One with `frames` describes an EIP-8141 frame transaction,
-/// which cannot be simulated: its [`GenericTransaction`] would drop the frames and
-/// describe another transaction, so it is refused instead of read. Each call is read
-/// from its own JSON text, never from a map of its fields, which would keep the last of
-/// two fields of one name where [`GenericTransaction`] refuses them.
-fn deserialize_calls<'de, D>(deserializer: D) -> Result<Vec<GenericTransaction>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::{Error, IgnoredAny};
-
-    #[derive(Deserialize)]
-    struct Frames {
-        /// Whether the call has `frames`, whatever they hold.
-        #[serde(default, deserialize_with = "present")]
-        frames: bool,
-    }
-    fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-        IgnoredAny::deserialize(deserializer).map(|_| true)
-    }
-
-    Vec::<Box<RawValue>>::deserialize(deserializer)?
-        .into_iter()
-        .map(|call| {
-            let Frames { frames } = serde_json::from_str(call.get()).map_err(D::Error::custom)?;
-            if frames {
-                return Err(D::Error::custom(FRAME_CALL_UNSUPPORTED));
-            }
-            serde_json::from_str(call.get()).map_err(D::Error::custom)
-        })
-        .collect()
 }
 
 /// One simulated block in the response: the `eth_getBlockByHash` shape
@@ -134,7 +101,8 @@ pub struct SimulateCallResult {
     /// Gas consumed before refunds.
     #[serde(with = "serde_utils::u64::hex_str")]
     pub max_used_gas: u64,
-    /// Always serialized; empty for failed calls.
+    /// Always serialized; empty for failed calls, except those of the frames of a frame
+    /// transaction that did not fail.
     pub logs: Vec<RpcLog>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<SimulateCallErrorJson>,
@@ -322,7 +290,9 @@ impl EthSimulateRequest {
                 }
                 let blocks = simulated
                     .into_iter()
-                    .map(|block| build_simulated_block(block, return_full_transactions))
+                    .map(|block| {
+                        build_simulated_block(block, return_full_transactions, &chain_config)
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err(RpcErr::Internal("eth_simulateV1 timeout".to_string()));
@@ -468,6 +438,7 @@ fn block_state_call_to_spec(
 fn build_simulated_block(
     simulated: SimulatedBlock,
     return_full_transactions: bool,
+    chain_config: &ChainConfig,
 ) -> Result<RpcSimulatedBlock, RpcErr> {
     let block_hash = simulated.block.header.hash();
     let block_number = simulated.block.header.number;
@@ -534,6 +505,8 @@ fn build_simulated_block(
         // in simulated transactions — build the full body from the engine's
         // out-of-band senders instead.
         let size = simulated.block.length() as u64;
+        let base_fee_per_gas = simulated.block.header.base_fee_per_gas;
+        let blob_base_fee = block_blob_base_fee(&simulated.block.header, chain_config);
         let transactions = simulated
             .block
             .body
@@ -550,6 +523,7 @@ fn build_simulated_block(
                     simulated.senders.get(index).copied().unwrap_or_default(),
                     hash,
                 )
+                .with_block_fees(base_fee_per_gas, blob_base_fee)
             })
             .collect();
         RpcBlock {
@@ -568,6 +542,7 @@ fn build_simulated_block(
             simulated.block.body,
             block_hash,
             false,
+            chain_config,
         )?
     };
     Ok(RpcSimulatedBlock { block, calls })
@@ -620,7 +595,9 @@ fn validation_error_code(error: &TxValidationError) -> i32 {
         | TxValidationError::Type3TxContractCreation
         | TxValidationError::Type4TxPreFork
         | TxValidationError::Type4TxAuthorizationListIsEmpty
-        | TxValidationError::Type4TxContractCreation => -32602,
+        | TxValidationError::Type4TxContractCreation
+        | TxValidationError::FrameTxPreFork
+        | TxValidationError::InvalidFrameTransactionFormat(_) => -32602,
         // The spec's table has no code for the rest (an explicit gas above the EIP-7825
         // cap, say), and geth answers them from `txValidationError`'s default, which is
         // also an internal error.
@@ -901,7 +878,10 @@ mod tests {
             ],
             senders: vec![Address::zero(), Address::zero()],
         };
-        let value = serde_json::to_value(build_simulated_block(simulated, false).unwrap()).unwrap();
+        let value = serde_json::to_value(
+            build_simulated_block(simulated, false, &ChainConfig::default()).unwrap(),
+        )
+        .unwrap();
 
         // Block fields are flattened at the top level.
         assert_eq!(value["number"], json!("0x65"));
@@ -926,6 +906,57 @@ mod tests {
         assert_eq!(failure["logs"], json!([]));
         assert_eq!(failure["error"]["code"], json!(3));
         assert_eq!(failure["error"]["data"], json!("0xabcd"));
+    }
+
+    /// The full transactions of a simulated block SHALL be priced as those of a stored one:
+    /// a frame transaction at that block's base fee, 7, and blob base fee, 3, which leave
+    /// its budget 1 per gas to tip.
+    #[test]
+    fn a_simulated_block_prices_a_frame_transaction_at_its_base_fees() {
+        use ethrex_common::{
+            U256,
+            types::{Frame, FrameTransaction, Transaction},
+        };
+        let sender = Address::repeat_byte(0x11);
+        // A `max_gas` of 12_000 + 475 + 100_000.
+        let tx = FrameTransaction {
+            sender,
+            frames: vec![Frame {
+                gas_limit: 100_000,
+                ..Default::default()
+            }],
+            max_fee: U256::from(112_475 * 9 - 1 + 131_072 * 3),
+            max_priority_fee_per_gas: U256::from(2),
+            blob_versioned_hashes: vec![H256::repeat_byte(0x01)],
+            ..Default::default()
+        };
+        let header = BlockHeader {
+            base_fee_per_gas: Some(7),
+            // `e ** (4_000_000 / 3_338_477)` is 3.3.
+            excess_blob_gas: Some(4_000_000),
+            ..Default::default()
+        };
+        let body = BlockBody {
+            transactions: vec![Transaction::FrameTransaction(tx)],
+            ..Default::default()
+        };
+        let simulated = SimulatedBlock {
+            block: Block::new(header, body),
+            receipts: vec![],
+            calls: vec![],
+            senders: vec![sender],
+        };
+        let chain_config = ChainConfig {
+            cancun_time: Some(0),
+            ..Default::default()
+        };
+        let simulated = build_simulated_block(simulated, true, &chain_config).unwrap();
+        let json = serde_json::to_value(simulated).unwrap();
+        let tx = &json["transactions"][0];
+        assert_eq!(tx["gas"], "0x1b75b");
+        assert_eq!(tx["gasPrice"], "0x8");
+        assert_eq!(tx["from"], json!(format!("{sender:#x}")));
+        assert_eq!(tx.get("to"), Some(&serde_json::Value::Null));
     }
 
     #[test]
@@ -995,7 +1026,6 @@ mod tests {
 /// are asserted by JSON path rather than whole-body equality).
 #[cfg(test)]
 mod integration_tests {
-    use super::FRAME_CALL_UNSUPPORTED;
     use crate::rpc::map_http_requests;
     use crate::test_utils::{default_context_with_storage, setup_store};
     use crate::utils::{RpcErr, RpcErrorMetadata, RpcRequest};
@@ -1267,35 +1297,6 @@ mod integration_tests {
         }
     }
 
-    /// A call object describing an EIP-8141 frame transaction, by its type or by its
-    /// frames, is refused as invalid params rather than simulated as another
-    /// transaction type.
-    #[tokio::test]
-    async fn a_frame_transaction_call_is_refused() {
-        let sender = "0xc000000000000000000000000000000000000000";
-        for call in [
-            json!({"type": "0x6", "from": sender}),
-            json!({"from": sender, "frames": [{
-                "mode": "0x0",
-                "flags": "0x0",
-                "target": sender,
-                "executionGas": "0x5208",
-                "data": "0x",
-            }]}),
-        ] {
-            let err = simulate(json!([{"blockStateCalls": [{"calls": [call]}]}, "latest"]))
-                .await
-                .unwrap_err();
-            let metadata = RpcErrorMetadata::from(err);
-            assert_eq!(metadata.code, -32602, "{call}");
-            assert!(
-                metadata.message.contains(FRAME_CALL_UNSUPPORTED),
-                "{call}: {}",
-                metadata.message
-            );
-        }
-    }
-
     /// A call object naming a field twice is refused, as `eth_call` refuses it, rather than
     /// simulated by the last of the two: a frame transaction cannot pass for another type
     /// by naming a second one.
@@ -1334,11 +1335,8 @@ mod integration_tests {
             let refused = refused.unwrap_or_else(|| panic!("{fields} was accepted"));
             assert_eq!(refused.code, -32602, "{fields}");
             assert!(refused.message.contains(&duplicate), "{}", refused.message);
-            // `frames` is no field of the call object `eth_call` takes, which ignores it.
-            if field != "frames" {
-                let error = call.unwrap_err().to_string();
-                assert!(error.contains(&duplicate), "{error}");
-            }
+            let error = call.unwrap_err().to_string();
+            assert!(error.contains(&duplicate), "{error}");
         }
         for fields in [
             r#""type": "0x2", "gas": "0x5208""#,

@@ -35,12 +35,14 @@ pub use full::sync_head_executed;
 pub(crate) use full::sync_head_executed_verified;
 
 use crate::metrics::METRICS;
-use crate::peer_handler::{BlockRequestOrder, HeaderFetchOutcome, PeerHandler, PeerHandlerError};
+use crate::peer_handler::{
+    BlockRequestOrder, HeaderFetchOutcome, InvalidCommittedBody, PeerHandler, PeerHandlerError,
+};
 use crate::snap::constants::{EXECUTE_BATCH_SIZE_DEFAULT, MIN_FULL_BLOCKS};
 use crate::utils::delete_leaves_folder_cancellable;
 use ethrex_blockchain::{Blockchain, error::ChainError};
 use ethrex_common::{
-    H256,
+    H256, InvalidBlockError,
     types::{BlockHeader, BlockNumber},
 };
 use ethrex_rlp::error::RLPDecodeError;
@@ -1937,6 +1939,9 @@ pub enum SyncError {
     PeerTableError(#[from] ActorError),
     #[error("Missing fullsync batch")]
     MissingFullsyncBatch,
+    /// A downloaded header or the chain above it claims a height no block can follow.
+    #[error("No block can follow block number {0}")]
+    BlockNumberOverflow(u64),
     #[error("Snap error: {0}")]
     Snap(#[from] crate::snap::SnapError),
     /// The state root produced by BAL replay differs from the block header's state root.
@@ -2033,6 +2038,7 @@ impl SyncError {
             | SyncError::JoinHandle(_)
             | SyncError::CorruptDB
             | SyncError::InvalidRangeReceived
+            | SyncError::BlockNumberOverflow(_)
             | SyncError::BlockNumber(_)
             | SyncError::NoBlocks
             | SyncError::NoBlockHeaders => true,
@@ -2047,6 +2053,14 @@ impl SyncError {
             // PeerHandler handled above by delegation
             SyncError::PeerHandler(_) => unreachable!(),
         }
+    }
+}
+
+impl From<InvalidCommittedBody> for SyncError {
+    fn from(invalid: InvalidCommittedBody) -> Self {
+        Self::Chain(ChainError::InvalidBlock(
+            InvalidBlockError::InvalidTransaction(invalid.to_string()),
+        ))
     }
 }
 

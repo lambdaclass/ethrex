@@ -6,6 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use ethrex_common::types::{Receipt, Transaction};
 use ethrex_common::{Address, H256, U256};
 use ethrex_crypto::NativeCrypto;
+use ethrex_rpc::types::receipt::RpcReceiptTxInfo;
 
 use crate::state::Store;
 use crate::verify::{BlockNumHash, VerifiedHeader};
@@ -35,6 +36,11 @@ pub struct Located {
     pub block: BlockNumHash,
     /// Its index in that block.
     pub index: u64,
+    /// Base fee per gas of that block. Kept with the blob base fee, since the block's header
+    /// can leave the held window before this entry leaves the book.
+    pub base_fee_per_gas: Option<u64>,
+    /// Blob base fee of that block.
+    pub blob_base_fee: U256,
     /// Recovered sender.
     pub sender: Address,
     /// Sender nonce.
@@ -69,7 +75,20 @@ impl VerifiedReceipt {
         receipt: &Receipt,
         gas_used: u64,
         first_log_index: u64,
+        blob_base_fee: U256,
     ) -> Self {
+        let base_fee_per_gas = header.header().base_fee_per_gas;
+        // As in the receipt served, where a frame transaction's price comes from the fees its
+        // settlement charged. No block holds a transaction without one.
+        let effective_gas_price = RpcReceiptTxInfo::from_transaction(
+            tx.clone(),
+            index,
+            gas_used,
+            blob_base_fee,
+            base_fee_per_gas,
+        )
+        .map(|info| info.effective_gas_price)
+        .unwrap_or_default();
         Self {
             block: header.into(),
             block_timestamp: header.header().timestamp,
@@ -77,9 +96,7 @@ impl VerifiedReceipt {
             tx_hash: tx.hash(&NativeCrypto),
             receipt: receipt.clone(),
             gas_used,
-            effective_gas_price: tx
-                .effective_gas_price(header.header().base_fee_per_gas)
-                .unwrap_or_default(),
+            effective_gas_price,
             first_log_index,
         }
     }
@@ -254,9 +271,14 @@ impl TxBook {
         }
     }
 
-    /// Matches pending transactions against the transactions of a verified block. Returns
-    /// the hashes located.
-    pub fn locate(&mut self, block: BlockNumHash, transactions: &[Transaction]) -> Vec<H256> {
+    /// Matches pending transactions against the transactions of the verified block of
+    /// `header`, whose blob base fee is `blob_base_fee`. Returns the hashes located.
+    pub fn locate(
+        &mut self,
+        header: &VerifiedHeader,
+        blob_base_fee: U256,
+        transactions: &[Transaction],
+    ) -> Vec<H256> {
         let mut found = Vec::new();
         for (index, tx) in transactions.iter().enumerate() {
             let hash = tx.hash(&NativeCrypto);
@@ -268,8 +290,10 @@ impl TxBook {
                 continue;
             };
             self.insert_located(Located {
-                block,
+                block: header.into(),
                 index,
+                base_fee_per_gas: header.header().base_fee_per_gas,
+                blob_base_fee,
                 sender: pending.sender,
                 nonce: pending.nonce,
                 tx: pending.tx,

@@ -611,10 +611,15 @@ impl VerifiedReceipts {
         &self.receipts
     }
 
-    /// The receipt view for the transaction at `index`.
+    /// The receipt view for the transaction at `index`, `blob_base_fee` being the block's.
     ///
     /// `None` if `body` is of a different block or `index` is out of range.
-    pub fn receipt(&self, body: &VerifiedBody, index: usize) -> Option<VerifiedReceipt> {
+    pub fn receipt(
+        &self,
+        body: &VerifiedBody,
+        index: usize,
+        blob_base_fee: U256,
+    ) -> Option<VerifiedReceipt> {
         if body.header.hash() != self.header.hash() {
             return None;
         }
@@ -633,6 +638,7 @@ impl VerifiedReceipts {
             receipt,
             receipt.cumulative_gas_used.saturating_sub(prior_gas),
             first_log_index,
+            blob_base_fee,
         ))
     }
 }
@@ -1163,7 +1169,7 @@ mod tests {
         let mut receipts = world.receipts(hash).await;
         assert_eq!(receipts.len(), 1);
         let verified = super::receipts(header.clone(), receipts.clone()).unwrap();
-        let view = verified.receipt(&good, 0).unwrap();
+        let view = verified.receipt(&good, 0, U256::one()).unwrap();
         assert_eq!(view.gas_used(), receipts[0].cumulative_gas_used);
         assert_eq!(view.first_log_index(), 0);
         receipts[0].cumulative_gas_used += 1;

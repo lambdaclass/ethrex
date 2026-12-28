@@ -23,7 +23,7 @@ use ethrex_common::{
     types::{
         AccountInfo, AccountUpdate, Block, BlockBody, BlockHeader, ChainConfig, EIP1559Transaction,
         EIP2930Transaction, EIP4844Transaction, EIP7702Transaction, ELASTICITY_MULTIPLIER, Fork,
-        GenericTransaction, LegacyTransaction, Log, Receipt, Transaction, TxKind, TxType,
+        FrameReceipt, GenericTransaction, LegacyTransaction, Log, Receipt, Transaction, TxKind,
         Withdrawal, bloom_from_logs, calc_excess_blob_gas, calculate_base_fee_per_gas,
         compute_receipts_root, compute_transactions_root, compute_withdrawals_root,
         requests::compute_requests_hash, tx_fields::AuthorizationTuple,
@@ -125,7 +125,8 @@ pub struct SimulatedCallResult {
     /// `gas_used` already; pre-Amsterdam the report carries no pre-refund figure
     /// (`gas_used == gas_spent`), so closing it needs one surfaced.
     pub max_used_gas: u64,
-    /// Interleaved execution + trace-transfer logs; empty for failed calls.
+    /// Interleaved execution + trace-transfer logs; empty for failed calls, except those of
+    /// the frames of a frame transaction that did not fail.
     pub logs: Vec<Log>,
     pub error: Option<SimulatedCallError>,
 }
@@ -596,10 +597,6 @@ impl BlockGasTally {
     }
 }
 
-/// Why `eth_simulateV1` refuses a call that describes an EIP-8141 frame transaction.
-pub const FRAME_CALL_UNSUPPORTED: &str =
-    "EIP-8141 frame transactions (type 0x6) cannot be simulated";
-
 /// `gas_capped` marks calls whose gas was clamped by the request-wide cap.
 fn build_sim_transaction(
     call: &GenericTransaction,
@@ -610,14 +607,6 @@ fn build_sim_transaction(
     budget_remaining: u64,
     evm: &mut ethrex_vm::Evm,
 ) -> Result<(Transaction, Address, bool), SimulationError> {
-    // A call object describes no EIP-8141 frame transaction, which has frames rather
-    // than a recipient and calldata: building another type in its place would simulate a
-    // different transaction.
-    if call.r#type == TxType::Frame {
-        return Err(SimulationError::InvalidParams(
-            FRAME_CALL_UNSUPPORTED.to_string(),
-        ));
-    }
     if let Some(call_chain_id) = call.chain_id
         && call_chain_id != chain_id
     {
@@ -638,6 +627,31 @@ fn build_sim_transaction(
         None => evm.get_account_nonce(sender).map_err(internal)?,
     };
     let remaining_block_gas = gas_tally.remaining(header.gas_limit, fork);
+    if call.is_frame() {
+        if fork < Fork::Hegota {
+            return Err(SimulationError::InvalidTx(
+                TxValidationError::FrameTxPreFork,
+            ));
+        }
+        let tx = call
+            .to_frame_transaction(chain_id, nonce, U256::zero())
+            .map_err(|error| SimulationError::InvalidParams(error.to_string()))?;
+        // Its frames declare the gas it may use, so there is no limit to lower to what is left.
+        let max_gas = tx.max_gas();
+        if !gas_tally.allows(max_gas, header.gas_limit, fork) {
+            return Err(SimulationError::BlockGasLimitReached {
+                requested: max_gas,
+                remaining: remaining_block_gas,
+            });
+        }
+        if max_gas > budget_remaining {
+            return Err(SimulationError::InvalidParams(format!(
+                "the frames take up to {max_gas} gas, above the {budget_remaining} left of the \
+                 RPC gas cap"
+            )));
+        }
+        return Ok((Transaction::FrameTransaction(tx), sender, false));
+    }
     let (gas_limit, gas_capped) = match call.gas {
         Some(gas) => {
             if !gas_tally.allows(gas, header.gas_limit, fork) {
@@ -895,22 +909,32 @@ impl Blockchain {
 
                 // Trace-transfer logs go to the per-call results but must stay
                 // out of receipts, the logs bloom and request extraction.
-                let real_logs: Vec<Log> = if request.trace_transfers {
-                    report
-                        .logs
-                        .iter()
-                        .filter(|log| log.address != TRACE_TRANSFER_ADDRESS)
+                let real_logs = |logs: &[Log]| -> Vec<Log> {
+                    logs.iter()
+                        .filter(|log| {
+                            !request.trace_transfers || log.address != TRACE_TRANSFER_ADDRESS
+                        })
                         .cloned()
                         .collect()
-                } else {
-                    report.logs.clone()
                 };
-                let receipt = Receipt::new(
+                let mut receipt = Receipt::new(
                     tx.tx_type(),
                     report.is_success(),
                     cumulative_gas_spent,
-                    real_logs.clone(),
+                    real_logs(&report.logs),
                 );
+                receipt.payer = report.payer_address;
+                receipt.frame_receipts = report.frame_results.as_ref().map(|frames| {
+                    frames
+                        .iter()
+                        .map(|(status, gas_used, state_gas_used, logs)| FrameReceipt {
+                            status: *status,
+                            gas_used: *gas_used,
+                            state_gas_used: *state_gas_used,
+                            logs: real_logs(logs),
+                        })
+                        .collect()
+                });
 
                 // Pre-EIP-7778 `gas_used` is already post-refund, so the
                 // pre-refund figure is reconstructed from the refund counter.
@@ -946,14 +970,19 @@ impl Blockchain {
                             return_data: Bytes::new(),
                             gas_used: report.gas_spent,
                             max_used_gas,
-                            logs: Vec::new(),
+                            // Those of the frames of a frame transaction that did not fail.
+                            logs: if receipt.logs_count_for_queries() {
+                                report.logs.clone()
+                            } else {
+                                Vec::new()
+                            },
                             error: Some(error),
                         }
                     }
                 };
 
-                if call_result.success {
-                    block_logs.extend(real_logs);
+                if receipt.logs_count_for_queries() {
+                    block_logs.extend(receipt.logs.iter().cloned());
                 }
                 transactions.push(tx);
                 senders.push(sender);

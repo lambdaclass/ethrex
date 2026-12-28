@@ -523,12 +523,18 @@ impl Node {
         }
     }
 
-    /// Estimates the gas `tx` needs.
+    /// Estimates the gas `tx` needs. A frame transaction is refused: each of its frames has
+    /// budgets of its own, which no single gas limit can answer for.
     pub async fn estimate_gas(
         &self,
         tx: GenericTransaction,
         sel: BlockSel,
     ) -> Result<u64, NodeError> {
+        if tx.is_frame() {
+            return Err(NodeError::InvalidTransaction(
+                "eth_estimateGas does not support frame transactions".into(),
+            ));
+        }
         let store = self.shared.pin(sel)?;
         let chain_config = self.shared.chain_config;
         let gas_cap = self.shared.gas_cap;
@@ -546,7 +552,8 @@ impl Node {
     pub async fn submit(&self, raw: &[u8]) -> Result<H256, NodeError> {
         let tx = Transaction::decode_canonical(raw)
             .map_err(|e| NodeError::InvalidTransaction(e.to_string()))?;
-        if matches!(tx, Transaction::EIP4844Transaction(_)) {
+        // Peers would ask for its sidecar, which this node does not hold, whatever its type.
+        if tx.is_blob_carrying() {
             return Err(NodeError::InvalidTransaction(
                 "blob transactions are not relayed by this node".into(),
             ));

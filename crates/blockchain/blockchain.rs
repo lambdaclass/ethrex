@@ -2634,6 +2634,8 @@ pub struct Blockchain {
     /// pass clears it. Managed via [`enter_reorg`](Self::enter_reorg) which
     /// returns a [`ReorgGuard`] RAII that clears the flag on drop.
     reorg_in_progress: AtomicBool,
+    /// Blocks found invalid by [`Self::mark_undecodable`], oldest first.
+    undecodable_blocks: std::sync::Mutex<VecDeque<BlockHash>>,
     /// Work outside the Engine API that writes block state (the execution-witness RPC's
     /// fallback execution) holds this shared, through [`Self::try_hold_off_deep_reorgs`];
     /// a deep-reorg apply pass holds it exclusively before it swaps the layer cache, so
@@ -5019,6 +5021,7 @@ impl Blockchain {
             snap_syncing: AtomicBool::new(false),
             state_sync_active: AtomicBool::new(false),
             reorg_in_progress: AtomicBool::new(false),
+            undecodable_blocks: std::sync::Mutex::default(),
             deep_reorg_gate: Arc::default(),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options: blockchain_opts,
@@ -5064,6 +5067,7 @@ impl Blockchain {
             snap_syncing: AtomicBool::new(false),
             state_sync_active: AtomicBool::new(false),
             reorg_in_progress: AtomicBool::new(false),
+            undecodable_blocks: std::sync::Mutex::default(),
             deep_reorg_gate: Arc::default(),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options,
@@ -5130,6 +5134,7 @@ impl Blockchain {
             snap_syncing: AtomicBool::new(false),
             state_sync_active: AtomicBool::new(false),
             reorg_in_progress: AtomicBool::new(false),
+            undecodable_blocks: std::sync::Mutex::default(),
             deep_reorg_gate: Arc::default(),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options,
@@ -5429,6 +5434,36 @@ impl Blockchain {
     /// short-circuit to SYNCING when this is `true`.
     pub fn is_reorg_in_progress(&self) -> bool {
         self.reorg_in_progress.load(Ordering::Acquire)
+    }
+
+    /// Notes that block `block_hash` is invalid because its header commits to a transaction
+    /// that does not decode.
+    ///
+    /// Its body cannot be stored, so to a forkchoice update it would look like one to fetch,
+    /// every time. The replay of its branch stops at it instead, and answers with the block
+    /// before it, which may not have been executed when the body arrived.
+    pub fn mark_undecodable(&self, block_hash: BlockHash) {
+        /// A forgotten block costs one more fetch of its body.
+        const MAX_UNDECODABLE_BLOCKS: usize = 64;
+        let mut blocks = self
+            .undecodable_blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if blocks.contains(&block_hash) {
+            return;
+        }
+        if blocks.len() >= MAX_UNDECODABLE_BLOCKS {
+            blocks.pop_front();
+        }
+        blocks.push_back(block_hash);
+    }
+
+    /// Whether [`Self::mark_undecodable`] was called for block `block_hash`.
+    pub fn is_undecodable(&self, block_hash: BlockHash) -> bool {
+        self.undecodable_blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&block_hash)
     }
 
     /// Attempts to mark the start of a deep-reorg apply pass. Returns a RAII

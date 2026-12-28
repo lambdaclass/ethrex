@@ -18,6 +18,7 @@ mod new_payload_known_canonical_tests;
 mod precompile_move_tests;
 mod raw_receipts_completeness_tests;
 mod send_raw_transaction_tests;
+mod side_chain_undecodable_body_tests;
 mod state_override_tests;
 mod subscription_manager_tests;
 mod trace_call_tests;

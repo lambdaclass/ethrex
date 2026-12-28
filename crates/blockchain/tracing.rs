@@ -743,9 +743,11 @@ impl Blockchain {
     ///
     /// A stored state is read through the view its readers share ([`StoreVmDatabase::new_with_state_view`]),
     /// and a missing nonce of `transaction` is read from it before the EVM's own cache
-    /// exists, so the read leaves no account behind for a prestate trace to report. A
-    /// replayed state is rebuilt giving up between transactions once `cancel` returns
-    /// true, and the state overrides are laid over the replay's result, never under it.
+    /// exists, so the read leaves no account behind for a prestate trace to report. The EVM
+    /// checks a frame transaction's nonce, so it fills that in itself, from the state the
+    /// call runs on, overrides included. A replayed state is rebuilt giving up between
+    /// transactions once `cancel` returns true, and the state overrides are laid over the
+    /// replay's result, never under it.
     fn call_trace_vm(
         &self,
         state: TraceCallState,
@@ -759,7 +761,7 @@ impl Blockchain {
                 // Built from the real header even under a Block Override Set, so the state
                 // root resolves; the synthetic header only feeds the EVM environment.
                 let vm_db = StoreVmDatabase::new_with_state_view(self.storage.clone(), header)?;
-                if transaction.nonce.is_none() {
+                if transaction.nonce.is_none() && !transaction.is_frame() {
                     transaction.nonce = vm_db
                         .get_account_state(transaction.from)?
                         .map(|account| account.nonce);

@@ -19,10 +19,10 @@ use ethrex_levm::{
     vm::VM,
 };
 
-use crate::backends::levm::{
-    adjust_disabled_base_fee, env_from_generic, generic_tx_to_transaction,
+use crate::{
+    EvmError,
+    backends::levm::{LEVM, call_from_generic},
 };
-use crate::{EvmError, backends::levm::LEVM};
 
 impl LEVM {
     /// Execute all transactions of the block up until a certain transaction specified in `stop_index`.
@@ -704,17 +704,15 @@ fn block_trace_env_config(
 fn prepare_call_env(
     tx: &GenericTransaction,
     block_header: &BlockHeader,
-    db: &GeneralizedDatabase,
+    db: &mut GeneralizedDatabase,
     vm_type: VMType,
 ) -> Result<(Environment, Transaction), EvmError> {
     // `env_from_generic` relaxes the allowance check without touching `block_gas_limit`:
     // a trace must report the same GASLIMIT the traced block executed with.
-    let mut env = env_from_generic(tx, block_header, db, vm_type)?;
+    let (mut env, converted_tx) = call_from_generic(tx, block_header, db, vm_type)?;
     // Like `eth_call`, a traced call spends its whole gas limit on execution after
     // Amsterdam (geth lifts the EIP-8037 execution cap for both).
     env.disable_execution_gas_cap = true;
-    adjust_disabled_base_fee(&mut env);
-    let converted_tx = generic_tx_to_transaction(tx)?;
     Ok((env, converted_tx))
 }
 

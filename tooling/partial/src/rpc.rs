@@ -358,6 +358,7 @@ fn block(node: &Node, sel: BlockSel, full_transactions: bool) -> Result<Value, R
         body,
         header.hash(),
         full_transactions,
+        &node.chain_config(),
     )?;
     serde_json::to_value(block).map_err(|e| RpcErr::Internal(e.to_string()))
 }
@@ -374,47 +375,33 @@ fn transaction(node: &Node, hash: H256) -> Result<Value, RpcErr> {
             usize::try_from(located.index).ok(),
         ),
     };
-    let rpc = RpcTransaction::build(submitted.tx().clone(), block_number, block_hash, index)?;
+    let mut rpc = RpcTransaction::build(submitted.tx().clone(), block_number, block_hash, index)?;
+    if let SubmittedTx::Located(located) = &submitted {
+        rpc = rpc.with_block_fees(located.base_fee_per_gas, located.blob_base_fee);
+    }
     serde_json::to_value(rpc).map_err(|e| RpcErr::Internal(e.to_string()))
 }
 
-/// The transaction fields of the receipt of `tx`, at `index` in the block of `header`
-/// and using `gas_used`: its blob gas is priced at that block's own blob base fee, which
-/// also prices a frame transaction's settlement.
-fn receipt_tx_info(
-    tx: ethrex_common::types::Transaction,
-    index: u64,
-    gas_used: u64,
-    header: &ethrex_common::types::BlockHeader,
-    config: &ethrex_common::types::ChainConfig,
-) -> Result<RpcReceiptTxInfo, RpcErr> {
-    RpcReceiptTxInfo::from_transaction(
-        tx,
-        index,
-        gas_used,
-        crate::node::blob_base_fee(header, config),
-        header.base_fee_per_gas,
-    )
-}
-
+/// The receipt of a submitted transaction, from the transaction book alone: it holds what the
+/// receipt takes from the block, whose header can leave the held window first.
 fn receipt(node: &Node, hash: H256) -> Result<Value, RpcErr> {
-    let Some(receipt) = node.receipt(hash) else {
-        return Ok(Value::Null);
-    };
     let Some(SubmittedTx::Located(located)) = node.transaction(hash) else {
         return Ok(Value::Null);
     };
-    let Ok(header) = node.header(BlockSel::Hash(receipt.block().hash)) else {
+    let Some(receipt) = &located.receipt else {
         return Ok(Value::Null);
     };
-    let tx_info = receipt_tx_info(
+    let tx_info = RpcReceiptTxInfo::from_transaction(
         located.tx.clone(),
         receipt.index(),
         receipt.gas_used(),
-        header.header(),
-        &node.chain_config(),
+        located.blob_base_fee,
+        located.base_fee_per_gas,
     )?;
-    let block_info = RpcReceiptBlockInfo::from_block_header(header.header().clone());
+    let block_info = RpcReceiptBlockInfo {
+        block_hash: receipt.block().hash,
+        block_number: receipt.block().number,
+    };
     let rpc = RpcReceipt::new(
         receipt.receipt().clone(),
         tx_info,
@@ -464,8 +451,19 @@ fn hex_bytes(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain_proofs::ProofMode;
+    use crate::follow::{Follower, Stepped};
+    use crate::light_client::Heads;
+    use crate::node::Shared;
+    use crate::testing::{World, WorldPeers, lc_head_for};
+    use crate::working::WorkingSet;
     use ethrex_common::constants::GAS_PER_BLOB;
-    use ethrex_common::types::{BlockHeader, FrameTransaction, Genesis, Transaction};
+    use ethrex_common::types::{
+        Block, BlockHeader, Frame, FrameReceipt, FrameTransaction, Genesis, Log, Receipt,
+        Transaction, TxType, bloom_from_logs, compute_receipts_root, compute_transactions_root,
+    };
+    use ethrex_crypto::NativeCrypto;
+    use tokio::sync::{Mutex, watch};
 
     /// The blob base fee projected for the next block is an error, not some fee, after a block
     /// whose excess blob gas and blob gas used pass 64 bits: no block can follow it.
@@ -532,16 +530,254 @@ mod tests {
         let max_gas = tx.max_gas();
         tx.max_fee = U256::from(max_gas) * (U256::from(base_fee) + tip)
             + U256::from(GAS_PER_BLOB) * blob_base_fee;
-        let info = receipt_tx_info(
+        let info = RpcReceiptTxInfo::from_transaction(
             Transaction::FrameTransaction(tx),
             0,
             max_gas,
-            &header,
-            &config,
+            blob_base_fee,
+            header.base_fee_per_gas,
         )
         .unwrap();
         assert_eq!(info.blob_gas_price, Some(blob_base_fee));
         assert_eq!(info.blob_gas_used, Some(u64::from(GAS_PER_BLOB)));
         assert_eq!(info.effective_gas_price, U256::from(base_fee) + tip);
+    }
+
+    /// A transaction found in a block and its verified receipt SHALL be answered the same once
+    /// the block's header leaves the held window, since the transaction book holds more blocks
+    /// than the window: with the price per gas and the blob base fee they have there, for a
+    /// frame transaction too.
+    #[tokio::test]
+    async fn located_transactions_and_their_receipts_outlive_their_header() {
+        const BASE_FEE: u64 = 7;
+        const EXCESS_BLOB_GAS: u64 = 50_000_000;
+        // EIP-4844's `fake_exponential(1, 50_000_000, 5_007_716)`.
+        const BLOB_BASE_FEE: u64 = 21_689;
+        // 12_000 + 475 of fixed costs and the frame's 87_525.
+        const MAX_GAS: u64 = 100_000;
+
+        let world = World::new().await;
+        let genesis = world.header(world.head());
+        let genesis_head = lc_head_for(&world, 0);
+        // The budget covers both base fees and leaves 3 of the 5 per gas offered as priority
+        // fee, so the price depends on both.
+        let tx = FrameTransaction {
+            chain_id: U256::from(world.chain_id()),
+            sender: Address::repeat_byte(0x11),
+            frames: vec![Frame {
+                mode: 2,
+                flags: 0,
+                target: Address::repeat_byte(0x11),
+                gas_limit: 87_525,
+                state_gas_limit: 0,
+                value: U256::zero(),
+                data: Bytes::new(),
+            }],
+            max_fee: U256::from(MAX_GAS * (BASE_FEE + 3) + u64::from(GAS_PER_BLOB) * BLOB_BASE_FEE),
+            max_priority_fee_per_gas: U256::from(5),
+            blob_versioned_hashes: vec![H256::repeat_byte(1)],
+            ..Default::default()
+        };
+        let sender = tx.sender;
+        let tx = Transaction::FrameTransaction(tx);
+        // It tips 1 gwei per gas.
+        let transfer = world.transfer(0, 0, Address::repeat_byte(0x22), U256::one());
+        let transfer_sender = world.signer(0).address;
+        let log = |address: u8| Log {
+            address: Address::repeat_byte(address),
+            topics: Vec::new(),
+            data: Bytes::new(),
+        };
+        let transfer_receipt = Receipt::new(TxType::EIP1559, true, 21_000, vec![log(1)]);
+        // It uses all its gas.
+        let receipt = Receipt {
+            payer: Some(sender),
+            frame_receipts: Some(vec![FrameReceipt {
+                status: 1,
+                gas_used: 87_525,
+                state_gas_used: 0,
+                logs: vec![log(2)],
+            }]),
+            ..Receipt::new(TxType::Frame, true, 21_000 + MAX_GAS, vec![log(2)])
+        };
+        let receipts = vec![transfer_receipt, receipt];
+
+        // The block of the transaction, and a later one that does not descend from it.
+        let body = |transactions| BlockBody {
+            transactions,
+            ommers: Vec::new(),
+            withdrawals: Some(Vec::new()),
+        };
+        let including = BlockHeader {
+            hash: Default::default(),
+            parent_hash: genesis.hash(),
+            number: 1,
+            timestamp: genesis.timestamp + 12,
+            transactions_root: compute_transactions_root(
+                &[transfer.clone(), tx.clone()],
+                &NativeCrypto,
+            )
+            .unwrap(),
+            receipts_root: compute_receipts_root(&receipts, &NativeCrypto).unwrap(),
+            logs_bloom: bloom_from_logs(&[log(1), log(2)], &NativeCrypto),
+            base_fee_per_gas: Some(BASE_FEE),
+            excess_blob_gas: Some(EXCESS_BLOB_GAS),
+            ..genesis.clone()
+        };
+        let unrelated = BlockHeader {
+            hash: Default::default(),
+            parent_hash: H256::repeat_byte(2),
+            number: 3,
+            timestamp: genesis.timestamp + 36,
+            ..genesis.clone()
+        };
+        let (including_hash, unrelated_hash) = (including.hash(), unrelated.hash());
+        world
+            .store()
+            .add_blocks(vec![
+                Block::new(including, body(vec![transfer.clone(), tx.clone()])),
+                Block::new(unrelated, body(Vec::new())),
+            ])
+            .await
+            .unwrap();
+        world
+            .store()
+            .add_receipts(including_hash, receipts)
+            .await
+            .unwrap();
+
+        let heads_at = |execution_block_hash| {
+            let mut optimistic = genesis_head;
+            optimistic.execution_block_hash = execution_block_hash;
+            Heads {
+                optimistic,
+                finalized: genesis_head,
+            }
+        };
+        let shared = Shared::new(
+            world.verified(genesis.hash()),
+            WorkingSet::new(1, [], Vec::new()),
+            WorldPeers::new(Arc::new(Mutex::new(world))),
+            serde_json::from_str::<Genesis>(include_str!("../../../fixtures/genesis/l1-bal.json"))
+                .unwrap()
+                .config,
+            30_000_000,
+            ProofMode::Off,
+        );
+        let node = Node::new(Arc::clone(&shared), "test".into());
+        let (heads, heads_rx) = watch::channel(heads_at(including_hash));
+        let mut follower = Follower::new(
+            Arc::clone(&shared),
+            heads_rx,
+            None,
+            None,
+            CancellationToken::new(),
+        );
+        let (tx_hash, transfer_hash) = (tx.hash(&NativeCrypto), transfer.hash(&NativeCrypto));
+        let answer = async |method: &str, hash: H256| {
+            let request = RpcRequest::new(method, Some(vec![json!(hash)]));
+            dispatch(&request, &node).await.unwrap()
+        };
+        let assert_fields = |answer: &Value, fields: &[(&str, Value)]| {
+            for (field, value) in fields {
+                assert_eq!(answer.get(field), Some(value), "{field}: {answer}");
+            }
+        };
+
+        let since = (&node.head()).into();
+        shared.update(|state| state.txs_mut().submit(tx, sender, since));
+        shared.update(|state| state.txs_mut().submit(transfer, transfer_sender, since));
+        let pending = answer("eth_getTransactionByHash", tx_hash).await;
+        assert_eq!(pending["blockHash"], Value::Null);
+        // `max_fee / max_gas`.
+        assert_eq!(pending["gasPrice"], hex_u64(28_438));
+        let pending = answer("eth_getTransactionByHash", transfer_hash).await;
+        assert_eq!(pending["gasPrice"], pending["maxFeePerGas"]);
+        for hash in [tx_hash, transfer_hash] {
+            assert_eq!(answer("eth_getTransactionReceipt", hash).await, Value::Null);
+        }
+
+        assert_eq!(follower.step().await.unwrap(), Stepped::Reanchored);
+        assert!(node.header(BlockSel::Hash(including_hash)).is_ok());
+        let block = [
+            ("blockHash", json!(including_hash)),
+            ("blockNumber", json!("0x1")),
+        ];
+        let transfer_price = BASE_FEE + 1_000_000_000;
+        // It would be 12 at a blob base fee of zero, and 5 at a base fee of zero.
+        let frame_price = BASE_FEE + 3;
+
+        let held = answer("eth_getTransactionByHash", tx_hash).await;
+        assert_fields(&held, &block);
+        assert_fields(
+            &held,
+            &[
+                ("transactionIndex", json!("0x1")),
+                ("from", json!(sender)),
+                ("gas", json!(hex_u64(MAX_GAS))),
+                ("to", Value::Null),
+                ("value", json!("0x0")),
+                ("input", json!("0x")),
+                ("gasPrice", json!(hex_u64(frame_price))),
+            ],
+        );
+        let held_receipt = answer("eth_getTransactionReceipt", tx_hash).await;
+        assert_fields(&held_receipt, &block);
+        assert_fields(
+            &held_receipt,
+            &[
+                ("transactionHash", json!(tx_hash)),
+                ("transactionIndex", json!("0x1")),
+                ("gasUsed", json!(hex_u64(MAX_GAS))),
+                ("effectiveGasPrice", json!(hex_u64(frame_price))),
+                ("blobGasPrice", json!(hex_u64(BLOB_BASE_FEE))),
+                ("blobGasUsed", json!(hex_u64(GAS_PER_BLOB.into()))),
+                ("payer", json!(sender)),
+            ],
+        );
+        assert_eq!(held_receipt["logs"][0]["logIndex"], "0x1");
+        let held_transfer = answer("eth_getTransactionByHash", transfer_hash).await;
+        assert_fields(&held_transfer, &block);
+        assert_fields(
+            &held_transfer,
+            &[
+                ("transactionIndex", json!("0x0")),
+                ("gasPrice", json!(hex_u64(transfer_price))),
+            ],
+        );
+        let held_transfer_receipt = answer("eth_getTransactionReceipt", transfer_hash).await;
+        assert_fields(&held_transfer_receipt, &block);
+        assert_fields(
+            &held_transfer_receipt,
+            &[
+                ("transactionHash", json!(transfer_hash)),
+                ("transactionIndex", json!("0x0")),
+                ("gasUsed", json!(hex_u64(21_000))),
+                ("effectiveGasPrice", json!(hex_u64(transfer_price))),
+            ],
+        );
+        for (hash, price) in [(tx_hash, frame_price), (transfer_hash, transfer_price)] {
+            let receipt = node.receipt(hash).unwrap();
+            assert_eq!(receipt.effective_gas_price(), U256::from(price));
+        }
+
+        heads.send(heads_at(unrelated_hash)).unwrap();
+        assert_eq!(follower.step().await.unwrap(), Stepped::Reanchored);
+        assert!(matches!(
+            node.header(BlockSel::Hash(including_hash)),
+            Err(NodeError::Unsupported { .. })
+        ));
+        for (method, hash, held) in [
+            ("eth_getTransactionByHash", tx_hash, held),
+            ("eth_getTransactionReceipt", tx_hash, held_receipt),
+            ("eth_getTransactionByHash", transfer_hash, held_transfer),
+            (
+                "eth_getTransactionReceipt",
+                transfer_hash,
+                held_transfer_receipt,
+            ),
+        ] {
+            assert_eq!(answer(method, hash).await, held, "{method}");
+        }
     }
 }

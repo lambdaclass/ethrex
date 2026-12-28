@@ -485,10 +485,7 @@ pub fn sample_messages() -> Vec<Message> {
             id: 3,
             block_hashes: vec![hash(1), hash(2)],
         }),
-        Message::BlockBodies(BlockBodies {
-            id: 4,
-            block_bodies: vec![body],
-        }),
+        Message::BlockBodies(BlockBodies::new(4, vec![body])),
         Message::NewPooledTransactionHashes(NewPooledTransactionHashes::from_raw(
             Bytes::from_static(&[0, 2]),
             vec![110, 120],

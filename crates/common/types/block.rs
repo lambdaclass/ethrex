@@ -8,7 +8,7 @@ use crate::{
         BLOB_BASE_COST, DEFAULT_OMMERS_HASH, EMPTY_WITHDRAWALS_HASH, GAS_PER_BLOB,
         MIN_BASE_FEE_PER_BLOB_GAS,
     },
-    types::{FrameHashError, Receipt, Transaction},
+    types::{FRAME_TX_TRIE_VALUE_LENGTH, FrameHashError, Receipt, Transaction, TxType},
 };
 use bytes::Bytes;
 use ethereum_types::Bloom;
@@ -446,6 +446,43 @@ pub fn compute_transactions_root(
         );
     }
     Ok(trie.root(&leaf_hashes, crypto))
+}
+
+/// The transactions root of a list of transactions given in their EIP-2718 encoding, the RLP
+/// list of a legacy transaction or `type || payload`. Equals [`compute_transactions_root`]
+/// for transactions that decode, and is defined for ones that do not, which a header can
+/// commit to as well: the trie holds one of those as it is encoded.
+///
+/// `None` if one that does not decode has the form of the trie value of an EIP-8141 frame
+/// transaction, `FRAME_TX_TYPE || tx_ssz_root` (see [`Transaction::encode_trie_value_into`]).
+/// The root would be the same with the frame transaction in its place, so a header with it
+/// may be that of a valid block.
+pub fn compute_encoded_transactions_root(
+    transactions: &[&[u8]],
+    crypto: &dyn Crypto,
+) -> Option<H256> {
+    if transactions.is_empty() {
+        return Some(*crate::constants::EMPTY_TRIE_HASH);
+    }
+    let trie = ethrex_trie::OrderedTrie::new(transactions.len());
+    let mut value_buf = Vec::with_capacity(FRAME_TX_TRIE_VALUE_LENGTH);
+    let mut leaf_buf = Vec::with_capacity(512);
+    let mut leaf_hashes = Vec::with_capacity(transactions.len());
+    for (idx, encoded) in transactions.iter().enumerate() {
+        // Of every other type the trie holds the encoding, whether it decodes or not.
+        let is_frame = encoded.first() == Some(&(TxType::Frame as u8));
+        let value = match is_frame.then(|| Transaction::decode_canonical(encoded)) {
+            Some(Ok(tx)) => {
+                value_buf.clear();
+                tx.encode_trie_value_into(&mut value_buf).ok()?;
+                value_buf.as_slice()
+            }
+            Some(Err(_)) if encoded.len() == FRAME_TX_TRIE_VALUE_LENGTH => return None,
+            _ => encoded,
+        };
+        leaf_hashes.push(trie.leaf_hash_into(idx, value, &mut leaf_buf, crypto));
+    }
+    Some(trie.root(&leaf_hashes, crypto))
 }
 
 /// The leaf hash of the receipt at `idx`, its trie value (see
@@ -1919,6 +1956,75 @@ mod test {
                 .unwrap(),
         );
         assert_eq!(transactions_root, expected_root);
+    }
+
+    /// The root over encoded transactions SHALL be the root over the transactions, for every
+    /// type and past the trie's one-byte keys.
+    #[test]
+    fn encoded_transactions_root_matches_the_decoded_one() {
+        use crate::types::{
+            EIP1559Transaction, EIP2930Transaction, EIP4844Transaction, EIP7702Transaction,
+            FrameTransaction, LegacyTransaction,
+        };
+        let crypto = ethrex_crypto::NativeCrypto;
+        let types = [
+            Transaction::LegacyTransaction(LegacyTransaction::default()),
+            Transaction::EIP2930Transaction(EIP2930Transaction::default()),
+            Transaction::EIP1559Transaction(EIP1559Transaction::default()),
+            Transaction::EIP4844Transaction(EIP4844Transaction::default()),
+            Transaction::EIP7702Transaction(EIP7702Transaction::default()),
+            Transaction::FrameTransaction(FrameTransaction::default()),
+        ];
+        let blocks = types.iter().map(|tx| vec![tx.clone()]).chain(
+            [0, 6, 15, 16, 130].map(|len| types.iter().cycle().take(len).cloned().collect()),
+        );
+        for transactions in blocks {
+            let encoded: Vec<Vec<u8>> = transactions
+                .iter()
+                .map(Transaction::encode_canonical_to_vec)
+                .collect();
+            let encoded: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+            assert_eq!(
+                compute_encoded_transactions_root(&encoded, &crypto),
+                compute_transactions_root(&transactions, &crypto).ok(),
+                "{} transactions",
+                transactions.len()
+            );
+        }
+    }
+
+    /// A transaction that does not decode SHALL be in the root as it is encoded, next to a
+    /// frame transaction as its SSZ root, unless it has the form of the trie value of one: a
+    /// valid block can have the root that would give, so there SHALL be none.
+    #[test]
+    fn encoded_transactions_root_of_transactions_that_do_not_decode() {
+        let crypto = ethrex_crypto::NativeCrypto;
+        let frame = crate::types::FrameTransaction::default();
+        let trie_value = frame.trie_value().unwrap().to_vec();
+        let encoded = Transaction::FrameTransaction(frame).encode_canonical_to_vec();
+        assert_ne!(encoded, trie_value);
+        // One byte shorter or longer than such a trie value, no transaction that decodes has it.
+        let shorter = trie_value[..trie_value.len() - 1].to_vec();
+        let longer = [&trie_value[..], &[0]].concat();
+        for undecodable in [vec![0x05, 0xc0], vec![0x06], shorter, longer] {
+            assert!(Transaction::decode_canonical(&undecodable).is_err());
+            let values = [&trie_value, &undecodable].into_iter().enumerate();
+            let expected = Trie::compute_hash_from_unsorted_iter(
+                values.map(|(idx, value)| (idx.encode_to_vec(), value.clone())),
+                &crypto,
+            );
+            assert_eq!(
+                compute_encoded_transactions_root(&[&encoded, &undecodable], &crypto),
+                Some(expected),
+                "{undecodable:02x?}"
+            );
+        }
+        for transactions in [&[&trie_value[..]][..], &[&encoded, &trie_value]] {
+            assert_eq!(
+                compute_encoded_transactions_root(transactions, &crypto),
+                None
+            );
+        }
     }
 
     #[test]

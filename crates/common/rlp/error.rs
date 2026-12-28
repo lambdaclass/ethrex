@@ -2,7 +2,7 @@ use alloc::string::String;
 use thiserror::Error;
 
 // TODO: improve errors
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum RLPDecodeError {
     #[error("InvalidLength")]
     InvalidLength,

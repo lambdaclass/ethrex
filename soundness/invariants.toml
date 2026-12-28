@@ -816,6 +816,36 @@ mutation = "planted/hegota/BAL-002.patch"
 diagnostic = "BAL-002"
 
 [[invariant]]
+id = "BDY-001"
+spec = "EIP-8141 §Constraints; devp2p eth §BlockBodies"
+statement = "A served block body with a transaction that does not decode is kept, and proves invalid the block of the header that commits to it, and no other: the trie holds that transaction as it is encoded, next to the frame transactions that decode as their SSZ roots."
+package = "ethrex-soundness-hegota"
+test = "mempool::an_undecodable_body_proves_the_block_that_commits_to_it_invalid"
+profiles = ["tco"]
+mutation = "planted/hegota/BDY-001.patch"
+diagnostic = "BDY-001"
+
+[[invariant]]
+id = "BDY-002"
+spec = "EIP-2718; devp2p eth §BlockBodies"
+statement = "A peer cannot make a valid block's body prove the block invalid: a legacy transaction wrapped in a byte string keeps its trie value, so it makes the message malformed, not the block."
+package = "ethrex-soundness-hegota"
+test = "mempool::a_peer_cannot_make_a_valid_blocks_body_prove_it_invalid"
+profiles = ["tco"]
+mutation = "planted/hegota/BDY-002.patch"
+diagnostic = "BDY-002"
+
+[[invariant]]
+id = "BDY-003"
+spec = "EIP-8141 §Merkleization; devp2p eth §BlockBodies"
+statement = "A peer cannot make a valid block's body prove the block invalid with the 41-byte trie value of a frame transaction in the transaction's place, which does not decode and gives the body the same transactions root."
+package = "ethrex-soundness-hegota"
+test = "mempool::a_peer_cannot_pass_a_trie_value_off_as_a_frame_transaction"
+profiles = ["tco"]
+mutation = "planted/hegota/BDY-003.patch"
+diagnostic = "BDY-003"
+
+[[invariant]]
 id = "EXT-001"
 spec = "EIP-8163"
 statement = "EXTENSION (0xae) halts exactly as INVALID does and hides no JUMPDEST."
