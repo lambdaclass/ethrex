@@ -22,7 +22,7 @@ use bytes::Bytes;
 use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::api::tables::{
     ACCOUNT_CODE_METADATA, ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES,
@@ -6444,6 +6444,8 @@ pub struct EthrexDbHybridBackend<H: ChainHistoryStore = EthrexDbChainHistory> {
     ira_prev_cache_misses: Arc<AtomicU64>,
     ira_buffered_slow_point_reads: Arc<AtomicU64>,
     ira_buffered_prep_us: Arc<AtomicU64>,
+    /// Address of the state store whose worker threads [`Self::place_v2_workers`] has placed.
+    placed_store: AtomicUsize,
     /// Test-only runtime overrides (0 = default, 1 = force off, 2 = force on).
     ira_enabled_override: std::sync::atomic::AtomicU8,
     ira_recommended_override: std::sync::atomic::AtomicU8,
@@ -6967,6 +6969,7 @@ impl EthrexDbHybridBackend<HistorySnapshot> {
             ira_prev_cache_misses: Arc::new(AtomicU64::new(0)),
             ira_buffered_slow_point_reads: Arc::new(AtomicU64::new(0)),
             ira_buffered_prep_us: Arc::new(AtomicU64::new(0)),
+            placed_store: AtomicUsize::new(0),
             ira_enabled_override: std::sync::atomic::AtomicU8::new(0),
             ira_recommended_override: std::sync::atomic::AtomicU8::new(0),
             auto_sflt,
@@ -8354,6 +8357,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             ira_prev_cache_misses: Arc::new(AtomicU64::new(0)),
             ira_buffered_slow_point_reads: Arc::new(AtomicU64::new(0)),
             ira_buffered_prep_us: Arc::new(AtomicU64::new(0)),
+            placed_store: AtomicUsize::new(0),
             ira_enabled_override: std::sync::atomic::AtomicU8::new(0),
             ira_recommended_override: std::sync::atomic::AtomicU8::new(0),
             auto_sflt,
@@ -8639,6 +8643,17 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         self.v2_branch_lock.lock_unless_held()
     }
 
+    /// Keeps EthrexDB's block workers off the block executor's core. They work while the block
+    /// executes, and a busy SMT sibling slows execution down. Once per opened store, at its first
+    /// block, when its threads run and have their names.
+    fn place_v2_workers(&self, store: &Arc<EthrexStateStore>) {
+        let store = Arc::as_ptr(store).addr();
+        if self.placed_store.swap(store, Ordering::Relaxed) != store {
+            let moved = ethrex_common::utils::keep_threads_off_executor_core("ethrexdb-v2-");
+            debug!(moved, "Kept EthrexDB workers off the block executor's core");
+        }
+    }
+
     /// Opens a session committing a child of `(parent_block_number, parent_block_hash,
     /// parent_state_root)`. Unless `may_roll_back`, fails when the parent is not the head rather
     /// than roll back to it, and so never takes the branch lock.
@@ -8673,6 +8688,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             )));
         }
         let store = self.state_store();
+        self.place_v2_workers(&store);
         self.check_rollback_window(&store, block_number)?;
         let parent = self.ensure_parent_head(
             &store,
