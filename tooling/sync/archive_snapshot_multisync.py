@@ -40,6 +40,7 @@ import contextlib
 import dataclasses
 import fcntl
 import functools
+import http.server
 import io
 import json
 import os
@@ -51,6 +52,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import unittest
@@ -63,6 +65,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from publish_archive_snapshot import (
+    MAX_MANIFEST_BYTES,
     NEEDS_MAKE,
     RPC_VARIABLE,
     RedactingParser,
@@ -480,10 +483,19 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
 def http_get_json(url: str, timeout: int = 30) -> dict[str, Any]:
+    """The JSON at ``url``, up to the size a client takes. Redirects count as failures."""
     req = urllib.request.Request(url, headers={"User-Agent": "ethrex-archive-multisync/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as resp:
+        body = resp.read(MAX_MANIFEST_BYTES + 1)
+    if len(body) > MAX_MANIFEST_BYTES:
+        raise RuntimeError(f"the answer is over {MAX_MANIFEST_BYTES} bytes")
+    return json.loads(body.decode("utf-8"))
 
 
 def rpc_call(url: str, method: str, params: Optional[list[Any]] = None, timeout: int = 120) -> Any:
@@ -2005,6 +2017,56 @@ class CryptoAndPlannerTest(unittest.TestCase):
         check_crypto_and_planner()
 
 
+class HttpTest(unittest.TestCase):
+    """The snapshot server decides what the loop is told, not where it goes or how much it reads."""
+
+    def serve(self, answer: Any) -> str:
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                answer(self)
+
+            def log_message(self, *_args: Any) -> None:
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{server.server_port}"
+
+    @staticmethod
+    def send(body: bytes) -> Any:
+        def answer(request: Any) -> None:
+            request.send_response(200)
+            request.end_headers()
+            with contextlib.suppress(OSError):
+                request.wfile.write(body)
+
+        return answer
+
+    def test_a_redirect_is_not_followed(self) -> None:
+        elsewhere = self.serve(self.send(b'{"from": "elsewhere"}'))
+        self.assertEqual(http_get_json(elsewhere), {"from": "elsewhere"})
+
+        def redirect(request: Any) -> None:
+            request.send_response(302)
+            request.send_header("Location", elsewhere)
+            request.end_headers()
+
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            http_get_json(self.serve(redirect))
+        self.assertEqual(caught.exception.code, 302)
+        caught.exception.close()
+
+    def test_an_endless_answer_is_not_read_to_the_end(self) -> None:
+        url = self.serve(self.send(b'"' + b"x" * 100 + b'"'))
+        with unittest.mock.patch.object(sys.modules[__name__], "MAX_MANIFEST_BYTES", 101):
+            with self.assertRaisesRegex(RuntimeError, "over 101 bytes"):
+                http_get_json(url)
+        with unittest.mock.patch.object(sys.modules[__name__], "MAX_MANIFEST_BYTES", 102):
+            self.assertEqual(http_get_json(url), "x" * 100)
+
+
 class DatadirTest(unittest.TestCase):
     def setUp(self) -> None:
         scratch = tempfile.TemporaryDirectory()
@@ -2791,7 +2853,7 @@ class LoopTest(unittest.TestCase):
 
 def run_self_test() -> int:
     suite = unittest.TestSuite()
-    for case in (CryptoAndPlannerTest, DatadirTest, GateTest, LoopTest):
+    for case in (CryptoAndPlannerTest, HttpTest, DatadirTest, GateTest, LoopTest):
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
     result = unittest.TextTestRunner(verbosity=1).run(suite)
     for test, reason in result.skipped:
