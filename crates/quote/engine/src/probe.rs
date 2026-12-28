@@ -10,16 +10,17 @@ use crate::{
     asked::{Identity, Pairs, identity},
     convert, ekubo, find,
     load::{Place, View, read},
+    many::each,
     swap::Bench,
 };
-use ethrex_common::{Address, H256, U256};
+use ethrex_common::{Address, H256, U256, seeded_hash::SeededHashMap};
 use ethrex_quote::SampledPool;
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Instant,
 };
-use tracing::{debug, dispatcher, trace};
+use tracing::{debug, trace};
 
 /// Selectors of `asset()` and `decimals()`.
 const ASSET: [u8; 4] = [0x38, 0xd5, 0x2e, 0x0f];
@@ -27,8 +28,6 @@ const DECIMALS: [u8; 4] = [0x31, 0x3c, 0xe5, 0x67];
 
 /// Pools followed at most: each can take milliseconds.
 const MAX_POOLS: usize = 128;
-/// Pools sampled at once.
-const THREADS: usize = 8;
 /// The first sample is this part of a token, and the next ones each this many times the last.
 const FIRST: u128 = 1_000;
 const STEP: u128 = 4;
@@ -37,6 +36,17 @@ const MAX_STEPS: usize = 20;
 const FAR: f64 = 0.5;
 /// Samples are added until the line between two is this close to what lies between.
 const FINE: f64 = 1e-5;
+/// Samples this close to a line are on it.
+const STRAIGHT: f64 = 1e-7;
+/// A curve is smooth between four samples if they tell a fifth this closely. All five together tell
+/// what lies between much closer than that.
+const SMOOTH: f64 = 2e-6;
+/// Points worked out are put this much under the curve, so that they do not promise too much.
+const UNDER: f64 = 3e-7;
+/// Contracts round, so amounts can be this much off, in the smallest units.
+const UNITS: f64 = 1.5;
+/// Points worked out between two samples at most.
+const MAX_FILLED: usize = 100;
 /// Or until there are this many each way.
 const MAX_SAMPLES: usize = 160;
 /// Blocks until a pool that refused every swap is tried again, if nothing changes before.
@@ -51,8 +61,14 @@ pub(crate) struct Source {
     leans: bool,
     /// The storage the samples read, and what was there.
     watched: Arc<BTreeMap<(Address, H256), U256>>,
+    /// The storage roots of the accounts watched when that was last seen to be so.
+    roots: Arc<BTreeMap<Address, H256>>,
+    /// Whether nothing watched had changed as of a block.
+    checked: Option<(H256, bool)>,
     /// The outcome changes with time alone.
     restless: bool,
+    /// How many swaps it took last time, selling token0 and then token1.
+    tries: [usize; 2],
     sampled_at: Option<u64>,
     decimals: Option<[u32; 2]>,
 }
@@ -92,7 +108,10 @@ impl Known {
             works: false,
             leans: false,
             watched: Arc::default(),
+            roots: Arc::default(),
+            checked: None,
             restless: true,
+            tries: [usize::MAX; 2],
             sampled_at: None,
             decimals: None,
         });
@@ -160,11 +179,18 @@ impl Known {
     }
 
     /// The pools whose curves still hold. Time alone moves some, unless this is the block they
-    /// were sampled in.
-    pub fn settled(&self, view: &View, same_block: bool) -> Result<Vec<Pool>, QuoteError> {
+    /// were sampled in. `at` is the hash of the view's block, if it is one of the chain.
+    pub fn settled(
+        &mut self,
+        view: &View,
+        same_block: bool,
+        at: Option<H256>,
+    ) -> Result<Vec<Pool>, QuoteError> {
         let mut pools = Vec::new();
-        for source in &self.sources {
-            if source.works && (same_block || !source.restless) && source.unchanged(view)? {
+        let mut roots = Roots::default();
+        for source in &mut self.sources {
+            let timely = same_block || !source.restless;
+            if source.works && timely && source.unchanged(view, &mut roots, at)? {
                 pools.push(source.pool.clone());
             }
         }
@@ -203,6 +229,7 @@ impl Known {
         let number = snapshot.number;
         let others = &Others::new(snapshot);
         let mut stale = Vec::new();
+        let mut roots = Roots::default();
         for source in &mut self.sources {
             let holds = match source.sampled_at {
                 None => false,
@@ -211,7 +238,8 @@ impl Known {
                 Some(_) if source.works => !source.restless,
                 Some(at) => number.abs_diff(at) < REST,
             };
-            if !holds || !source.leans && !source.unchanged(view)? {
+            let at = Some(snapshot.hash);
+            if !holds || !source.leans && !source.unchanged(view, &mut roots, at)? {
                 stale.push(source);
             }
         }
@@ -257,46 +285,93 @@ fn sample_all(
     others: &Others,
     go_on: impl Fn() -> bool + Sync,
 ) -> Result<(), QuoteError> {
-    // Threads do not take over where this one logs to, which can be nowhere.
-    let logs = dispatcher::get_default(Clone::clone);
-    // Some take a hundred times longer than others, so each thread takes the next one left.
-    let stale_count = stale.len();
-    let queue = Mutex::new(stale.iter_mut());
-    let next_left = || queue.lock().unwrap_or_else(|e| e.into_inner()).next();
-    let work = || {
-        while go_on()
-            && let Some(source) = next_left()
-        {
-            let started = Instant::now();
-            source.sample(bench, view, others)?;
-            let (pool, took) = (&source.pool, started.elapsed());
-            let State::Sampled(curve) = &pool.state else {
-                trace!(kind = ?pool.kind, address = ?pool.address, ?took, "Refused");
-                continue;
-            };
-            let samples = curve.samples().points.map(|points| points.len());
-            let restless = source.restless;
-            trace!(kind = ?pool.kind, address = ?pool.address, ?samples, restless, ?took, "Sampled");
-        }
-        Ok::<_, QuoteError>(())
-    };
-    let quiet = || dispatcher::with_default(&logs, work);
-    std::thread::scope(|scope| {
-        let threads = THREADS.min(stale_count);
-        let threads: Vec<_> = (0..threads).map(|_| scope.spawn(quiet)).collect();
-        for thread in threads {
-            thread.join().map_err(|_| QuoteError::Panicked)??;
-        }
+    let started = Instant::now();
+    let nothing = || Ok(());
+    // Some hooks hold nothing, and send each swap on through pools that routes use anyway.
+    // Counting both would count the same money twice.
+    let all: Vec<_> = stale.iter_mut().collect();
+    each(all, nothing, |(), source| {
+        let decimals = source.decimals.unwrap_or([18; 2]);
+        source.leans = source.leans_on(bench, others, decimals.map(|n| 10u128.saturating_pow(n)));
         Ok(())
-    })
+    })?;
+    // The two ways apart, those first that took the most tries last time.
+    let mut sides: Vec<_> = stale
+        .iter()
+        .enumerate()
+        .filter(|(_, source)| !source.leans)
+        .flat_map(|(i, source)| [(source.tries[0], i, true), (source.tries[1], i, false)])
+        .collect();
+    sides.sort_unstable_by(|a, b| b.cmp(a));
+    let sampled = &*stale;
+    let sides = each(sides, nothing, |(), (_, i, zero_for_one)| {
+        let source = sampled.get(i).filter(|_| go_on());
+        let side = source.map(|source| {
+            let decimals = source.decimals.unwrap_or([18; 2]);
+            Side::try_all(bench, &source.pool, zero_for_one, decimals)
+        });
+        Ok((i, zero_for_one, side))
+    })?;
+    if !go_on() {
+        return Ok(());
+    }
+    let mut both: Vec<[Side; 2]> = stale.iter().map(|_| Default::default()).collect();
+    for (i, zero_for_one, side) in sides {
+        if let (Some(both), Some(side)) = (both.get_mut(i), side) {
+            both[usize::from(!zero_for_one)] = side;
+        }
+    }
+    let all: Vec<_> = stale.iter_mut().zip(both).collect();
+    each(all, nothing, |(), (source, sides)| {
+        source.take_in(bench, view, sides)
+    })?;
+    let took = started.elapsed();
+    trace!(pools = stale.len(), ?took, "Pools tried");
+    Ok(())
 }
 
 impl Source {
-    fn unchanged(&self, view: &View) -> Result<bool, QuoteError> {
+    /// Whether what is watched still holds what it did. `at` as for [`Known::settled`]: one block
+    /// is looked at once.
+    fn unchanged(
+        &mut self,
+        view: &View,
+        roots: &mut Roots,
+        at: Option<H256>,
+    ) -> Result<bool, QuoteError> {
+        if let (Some(at), Some((block, unchanged))) = (at, self.checked)
+            && at == block
+        {
+            return Ok(unchanged);
+        }
+        let unchanged = self.look(view, roots)?;
+        self.checked = at.map(|at| (at, unchanged));
+        Ok(unchanged)
+    }
+
+    fn look(&mut self, view: &View, roots: &mut Roots) -> Result<bool, QuoteError> {
+        let mut moved = Vec::new();
+        let mut account: Option<(Address, bool)> = None;
         for ((address, slot), value) in &*self.watched {
-            if read(view, *address, *slot)? != *value {
+            let same = match account {
+                Some((last, same)) if last == *address => same,
+                _ => {
+                    // Most accounts have not changed at all, and one read tells.
+                    let root = storage_root(view, roots, *address)?;
+                    let same = root.is_some() && root == self.roots.get(address).copied();
+                    if !same {
+                        moved.extend(root.map(|root| (*address, root)));
+                    }
+                    account = Some((*address, same));
+                    same
+                }
+            };
+            if !same && read(view, *address, *slot)? != *value {
                 return Ok(false);
             }
+        }
+        if !moved.is_empty() {
+            Arc::make_mut(&mut self.roots).extend(moved);
         }
         Ok(true)
     }
@@ -311,41 +386,51 @@ impl Source {
             })
     }
 
-    fn sample(&mut self, bench: &Bench, view: &View, others: &Others) -> Result<(), QuoteError> {
-        let decimals = self.decimals.unwrap_or([18; 2]);
-        // Some hooks hold nothing, and send each swap on through pools that routes use anyway.
-        // Counting both would count the same money twice.
-        self.leans = self.leans_on(bench, others, decimals.map(|n| 10u128.saturating_pow(n)));
+    /// Takes in what a pool gave both ways, and what it goes by.
+    fn take_in(&mut self, bench: &Bench, view: &View, sides: [Side; 2]) -> Result<(), QuoteError> {
         if self.leans {
             self.works = false;
             self.watched = Arc::default();
+            self.roots = Arc::default();
+            self.checked = None;
             self.pool.state = State::Unknown;
             return Ok(());
         }
-        let (state, samples, restless) = trace(bench, &self.pool, decimals);
         // What the smallest and the largest swaps read. The rest read something in between.
         let mut reads = Vec::new();
-        for (side, samples) in samples.iter().enumerate() {
-            let ends = [samples.first(), samples.last()].into_iter().flatten();
+        for (zero_for_one, side) in [true, false].into_iter().zip(&sides) {
+            let ends = [side.curve.first(), side.curve.last()]
+                .into_iter()
+                .flatten();
             let ends: Vec<u128> = ends.map(|sample| sample.0).collect();
             let tried = if ends.is_empty() { vec![FIRST] } else { ends };
             for amount in tried {
-                reads.extend(bench.reads(&self.pool, side == 0, amount));
+                reads.extend(bench.reads(&self.pool, zero_for_one, amount));
             }
         }
+        self.tries = [&sides[0], &sides[1]].map(|side| side.tries);
+        self.restless = sides.iter().any(|side| side.restless);
+        self.pool.state = joined(&self.pool, sides);
+        self.works = matches!(self.pool.state, State::Sampled(_));
+        let (pool, tries, restless) = (&self.pool, self.tries, self.restless);
+        trace!(kind = ?pool.kind, address = ?pool.address, ?tries, restless, works = self.works);
         // The balances of the V4 manager and Balancer's vault change with every other pool. They
         // do not set prices.
         let tokens = [self.pool.token0, self.pool.token1];
         let aside = |address: &Address| {
             matches!(self.pool.kind, Kind::V4 { .. } | Kind::Balancer) && tokens.contains(address)
         };
-        self.watched = Arc::default();
+        let mut watched = BTreeMap::new();
         for (address, slot) in reads.into_iter().filter(|(address, _)| !aside(address)) {
-            Arc::make_mut(&mut self.watched).insert((address, slot), read(view, address, slot)?);
+            watched.insert((address, slot), read(view, address, slot)?);
         }
-        self.restless = restless;
-        self.works = matches!(state, State::Sampled(_));
-        self.pool.state = state;
+        let mut roots = Roots::default();
+        for (address, _) in watched.keys() {
+            storage_root(view, &mut roots, *address)?;
+        }
+        self.watched = Arc::new(watched);
+        self.roots = Arc::new(roots.into_iter().collect());
+        self.checked = None;
         Ok(())
     }
 }
@@ -386,40 +471,169 @@ impl Others {
     }
 }
 
-/// Inputs tried, and what came out.
+/// Storage roots read so far.
+type Roots = SeededHashMap<Address, H256>;
+
+/// The storage root of an account. `None` if a view has changes on top, which it does not tell.
+fn storage_root(
+    view: &View,
+    roots: &mut Roots,
+    account: Address,
+) -> Result<Option<H256>, QuoteError> {
+    if view.changes(&account) {
+        return Ok(None);
+    }
+    if let Some(root) = roots.get(&account) {
+        return Ok(Some(*root));
+    }
+    let root = view.storage_root(account)?;
+    roots.insert(account, root);
+    Ok(Some(root))
+}
+
+/// Inputs, and what came out.
 type Samples = Vec<(u128, u128)>;
 
-/// A pool's curve both ways, or `Unknown` if it refuses every swap. Also the samples behind it,
-/// and whether time alone changes them.
-pub(crate) fn trace(bench: &Bench, pool: &Pool, decimals: [u32; 2]) -> (State, [Samples; 2], bool) {
-    let mut restless = false;
-    let mut gas = [Vec::new(), Vec::new()];
-    let samples = [true, false].map(|zero_for_one| {
-        let side = usize::from(!zero_for_one);
+/// What a pool gave one way.
+#[derive(Default)]
+struct Side {
+    curve: Samples,
+    gas: Vec<(u128, u32)>,
+    /// Time alone changes it.
+    restless: bool,
+    tries: usize,
+}
+
+impl Side {
+    fn try_all(bench: &Bench, pool: &Pool, zero_for_one: bool, decimals: [u32; 2]) -> Self {
         let Some(mut sampler) = bench.sampler(pool, zero_for_one) else {
-            return Vec::new();
+            return Self::default();
         };
-        let samples = explore(|amount| sampler.give(amount), decimals[side]);
-        gas[side] = std::mem::take(&mut sampler.gas);
-        if let Some((amount, out)) = samples.get(samples.len() / 2) {
-            restless |= sampler.give_later(*amount) != Some(*out);
+        let mut tries = 0;
+        let give = |amount| {
+            tries += 1;
+            sampler.give(amount)
+        };
+        let (curve, tried) = explore(give, decimals[usize::from(!zero_for_one)]);
+        let gas = std::mem::take(&mut sampler.gas);
+        let middle = tried.get(tried.len() / 2);
+        let restless =
+            middle.is_some_and(|(amount, out)| sampler.give_later(*amount) != Some(*out));
+        Self {
+            curve,
+            gas,
+            restless,
+            tries,
         }
-        samples
-    });
-    let traced = SampledPool::new(samples.clone()).map(|pool| pool.with_gas(gas));
-    let state = traced.map_or(State::Unknown, |traced| {
+    }
+}
+
+/// A pool's state from what it gave both ways, or `Unknown` if it refuses every swap.
+fn joined(pool: &Pool, sides: [Side; 2]) -> State {
+    let [zero, one] = sides;
+    let traced = SampledPool::new([zero.curve, one.curve]);
+    let traced = traced.map(|traced| traced.with_gas([zero.gas, one.gas]));
+    traced.map_or(State::Unknown, |traced| {
         // V4 pools all live in the manager, but do not move each other.
         let traced = match pool.kind {
             Kind::V4 { .. } => traced,
             _ => traced.owned_by(pool.address.0),
         };
         State::Sampled(Arc::new(traced))
-    });
-    (state, samples, restless)
+    })
 }
 
-/// Finds inputs that tell a pool's curve, from a thousandth of a token up.
-fn explore(mut give: impl FnMut(u128) -> Option<u128>, decimals: u32) -> Vec<(u128, u128)> {
+/// Tries a pool both ways.
+pub(crate) fn trace(bench: &Bench, pool: &Pool, decimals: [u32; 2]) -> State {
+    let sides = [true, false].map(|side| Side::try_all(bench, pool, side, decimals));
+    joined(pool, sides)
+}
+
+/// A smooth stretch of a pool's curve: a polynomial through five of its points. It tells the input
+/// for each unit of output, which is a line where a pool keeps the product of what it holds.
+struct Smooth {
+    /// Inputs are counted in this, to keep numbers small.
+    unit: f64,
+    at: [f64; 5],
+    /// Newton's divided differences.
+    parts: [f64; 5],
+}
+
+impl Smooth {
+    /// `None` if the middle point is not where the other four say. Then something happens within:
+    /// the price passes a tick, or a hook changes its mind.
+    fn through(points: [(u128, u128); 5]) -> Option<Self> {
+        let rising = points
+            .windows(2)
+            .all(|p| p[0].0 < p[1].0 && p[0].1 < p[1].1);
+        if !rising || points[0].1 == 0 {
+            return None;
+        }
+        // The middle one last, so that the others stand without it.
+        let points = [0, 1, 3, 4, 2].map(|i| points[i]);
+        let unit = points[0].0 as f64;
+        let at = points.map(|point| point.0 as f64 / unit);
+        let mut parts = points.map(|point| point.0 as f64 / point.1 as f64);
+        let price = parts[4];
+        for order in 1..5 {
+            for i in (order..5).rev() {
+                parts[i] = (parts[i] - parts[i - 1]) / (at[i] - at[i - order]);
+            }
+        }
+        let smooth = Self { unit, at, parts };
+        // How far the middle point pulled the curve away from the other four.
+        let pull = parts[4] * (0..4).map(|i| at[4] - at[i]).product::<f64>();
+        (pull.abs() / price <= SMOOTH + UNITS / points[4].1 as f64).then_some(smooth)
+    }
+
+    fn at(&self, amount: u128) -> f64 {
+        let x = amount as f64 / self.unit;
+        let terms = self.parts.iter().zip(&self.at).rev();
+        amount as f64 / terms.fold(0.0, |sum, (part, at)| sum * (x - at) + part)
+    }
+
+    /// Points between two of its points, until lines will do. A little under it.
+    fn fill(&self, from: (u128, u128), to: (u128, u128), points: &mut Samples) {
+        let mut stretches = vec![(from, to)];
+        let most = points.len() + MAX_FILLED;
+        while points.len() < most
+            && let Some((from, to)) = stretches.pop()
+        {
+            let Some(middle) = halfway(from, to) else {
+                continue;
+            };
+            let out = self.at(middle);
+            if bends(from, (middle, out), to) {
+                let point = (middle, (out * (1.0 - UNDER) - UNITS) as u128);
+                points.push(point);
+                stretches.extend([(from, point), (point, to)]);
+            }
+        }
+    }
+}
+
+/// The input halfway between two, by ratio.
+fn halfway(from: (u128, u128), to: (u128, u128)) -> Option<u128> {
+    let middle = (from.0 as f64 * to.0 as f64).sqrt() as u128;
+    (from.0 < middle && middle < to.0).then_some(middle)
+}
+
+/// How far a line between two points passes from one between them.
+fn misses(from: (u128, u128), (amount, out): (u128, f64), to: (u128, u128)) -> f64 {
+    let rate = to.1.saturating_sub(from.1) as f64 / to.0.saturating_sub(from.0).max(1) as f64;
+    let line = from.1 as f64 + rate * (amount - from.0) as f64;
+    (out - line).abs()
+}
+
+/// Whether a line between two points will not do for one between them.
+fn bends(from: (u128, u128), point: (u128, f64), to: (u128, u128)) -> bool {
+    misses(from, point, to) > point.1 * FINE + UNITS
+}
+
+/// Finds inputs that tell a pool's curve, from a thousandth of a token up. Gives the curve, and the
+/// part of it that was tried: where a few tries show a curve of the usual sort, the points between
+/// them are worked out.
+fn explore(mut give: impl FnMut(u128) -> Option<u128>, decimals: u32) -> (Samples, Samples) {
     let mut give = |amount| Some((amount, give(amount)?));
     let first = (10u128.saturating_pow(decimals) / FIRST).max(1);
     let rate = |a: (u128, u128), b: (u128, u128)| {
@@ -461,27 +675,55 @@ fn explore(mut give: impl FnMut(u128) -> Option<u128>, decimals: u32) -> Vec<(u1
         };
         amount = more;
     }
-    // Halve each stretch, by ratio, until lines will do.
-    let mut stretches: Vec<_> = samples.windows(2).map(|w| (w[0], w[1])).collect();
+    let mut filled = Vec::new();
+    // Where one lies on the line between its neighbours, there is nothing to look for around it.
+    let straight = |i: usize| match samples.get(i..i + 3) {
+        // Without room for rounding: small amounts are tried on.
+        Some([from, middle, to]) => {
+            misses(*from, (middle.0, middle.1 as f64), *to) <= middle.1 as f64 * STRAIGHT
+        }
+        _ => false,
+    };
+    let stretches = samples.windows(2).enumerate();
+    let stretches = stretches.filter(|(i, _)| !straight(*i) && !(*i > 0 && straight(i - 1)));
+    let mut stretches: Vec<_> = stretches.map(|(_, ends)| (ends[0], ends[1])).collect();
+    // Halve each other stretch, by ratio, until lines will do.
     // The widest first, in case the samples run out.
     stretches.reverse();
     let mut stretches = VecDeque::from(stretches);
     while samples.len() < MAX_SAMPLES
         && let Some((from, to)) = stretches.pop_front()
     {
-        let middle = (from.0 as f64 * to.0 as f64).sqrt() as u128;
-        if middle <= from.0 || middle >= to.0 {
+        let Some(sample) = halfway(from, to).and_then(&mut give) else {
+            continue;
+        };
+        samples.push(sample);
+        if !bends(from, (sample.0, sample.1 as f64), to) {
             continue;
         }
-        let Some(sample) = give(middle) else { continue };
-        samples.push(sample);
-        let line = from.1 as f64 + rate(from, to) * (middle - from.0) as f64;
-        if (sample.1 as f64 - line).abs() > sample.1 as f64 * FINE {
-            stretches.extend([(from, sample), (sample, to)]);
+        // Two more, and it shows whether the points between them have to be tried too.
+        let mut points = vec![from];
+        for (from, to) in [(from, sample), (sample, to)] {
+            if let Some(point) = halfway(from, to).and_then(&mut give) {
+                samples.push(point);
+                points.push(point);
+            }
+            points.push(to);
+        }
+        let curve = points[..].try_into().ok().and_then(Smooth::through);
+        for ends in points.windows(2) {
+            if let Some(curve) = &curve {
+                curve.fill(ends[0], ends[1], &mut filled);
+            } else {
+                stretches.push_back((ends[0], ends[1]));
+            }
         }
     }
     samples.sort_unstable();
-    samples
+    let mut curve = samples.clone();
+    curve.extend(filled);
+    curve.sort_unstable();
+    (curve, samples)
 }
 
 impl NextBlock {
@@ -550,8 +792,19 @@ mod tests {
             let all = e6 * e6;
             (x <= 200_000 * e6 && x > 5_000).then(|| all * x / (all + x))
         };
-        let samples = explore(give, 6);
-        assert!(samples.is_sorted());
+        let mut tries = 0;
+        let counted = |x| {
+            tries += 1;
+            give(x)
+        };
+        let (samples, tried) = explore(counted, 6);
+        assert!(
+            samples.is_sorted() && samples.len() > tried.len(),
+            "{} {}",
+            samples.len(),
+            tried.len()
+        );
+        assert!(tries < 60, "{tries}");
         assert!(samples[0].0 < 20_000 && samples.last().unwrap().0 > 180_000 * e6);
         let pool = SampledPool::new([samples, vec![]]).unwrap();
         for amount in [e6, 300 * e6, 20_000 * e6, 150_000 * e6] {
@@ -562,6 +815,6 @@ mod tests {
                 "{guess} {real}"
             );
         }
-        assert_eq!(explore(|_| None, 18), vec![]);
+        assert_eq!(explore(|_| None, 18), (vec![], vec![]));
     }
 }

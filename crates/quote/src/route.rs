@@ -41,6 +41,9 @@ const SLACK: f64 = 2.0;
 const MAX_ADDS: usize = 4;
 /// Gas to borrow the input of a leg and pay it back, measured.
 const LOAN_GAS: u64 = 40_000;
+/// A pool that offers this many times the usual price, or keeps all but one in this many, takes no
+/// part. There is next to nothing in it, and it would throw the search off.
+const ABSURD: f64 = 1e3;
 /// Room for rounding in a rate used as a limit.
 const ROUNDING: f64 = 1.0 + 1e-9;
 
@@ -271,19 +274,18 @@ pub fn route(
     start: &[f64],
 ) -> Option<Route> {
     let mut search = Search::new(edges, token_in, token_out, amount_in, start)?;
-    let first = search.run(None);
-    if gas_price <= 0.0
-        && let Some((route, _)) = first
-    {
-        return Some(route);
-    }
-    let split = first.map(|found| search.trimmed(found, gas_price));
+    let split = search.run(None).map(|found| match gas_price > 0.0 {
+        true => search.trimmed(found, gas_price),
+        false => found.0,
+    });
     let path = search.best_path(edges, gas_price);
     let Some(path) = path else { return split };
-    if split
-        .as_ref()
-        .is_some_and(|split| split.net(gas_price) >= path.net(gas_price))
-    {
+    // Of two that give the same, the shorter one: the search counts in floating point, and every
+    // swap rounds.
+    if split.as_ref().is_some_and(|split| {
+        let (split_net, path_net) = (split.net(gas_price), path.net(gas_price));
+        split_net > path_net || split_net == path_net && split.gas <= path.gas
+    }) {
         return split;
     }
     // Build on the path, unless splitting is out of the question.
@@ -479,6 +481,13 @@ impl<'a> Search<'a> {
             .filter(|i| sides[*i].tokens.iter().all(|t| price[*t] > 0.0))
             .filter(|i| sides[*i].tokens[0] != sides[*i].tokens[1])
             .filter(|i| !edges[*i].pool.is_empty())
+            .filter(|i| {
+                let Side { tokens, rate, .. } = &sides[*i];
+                // What a unit gives, against what it is worth.
+                let offers = |way: usize| rate[way] * price[tokens[1 - way]] / price[tokens[way]];
+                let best = offers(0).max(offers(1));
+                best > 1.0 / ABSURD && best < ABSURD
+            })
             .collect();
         Some(Self {
             sides,
@@ -1064,6 +1073,82 @@ mod tests {
         };
         assert!(swaps(&free) >= 2);
         assert_eq!(swaps(&owned), 1);
+    }
+
+    /// Anybody can make a pool at any price and fee, with next to nothing in it.
+    #[test]
+    fn absurd_pools_do_no_harm() {
+        use crate::ekubo::{EkuboPool, EkuboState, sqrt_price_at_tick};
+        const USDC: u128 = 1_000_000;
+        let good = [
+            pool(3_000 * E18, 9_000_000 * USDC),
+            pool(500 * E18, 1_502_000 * USDC),
+        ];
+        fn edge(pool: AnyPool<'_>) -> Edge<'_> {
+            Edge {
+                pool,
+                token0: 0,
+                token1: 1,
+                gas: GAS,
+            }
+        }
+        let clean: Vec<Edge> = good.iter().map(|pool| edge(AnyPool::V2(pool))).collect();
+        let prices = resting_prices(&clean);
+        assert!(
+            EkuboPool::new(
+                &EkuboState::over_all(
+                    sqrt_price_at_tick(0).unwrap(),
+                    0,
+                    1 << 24,
+                    u64::MAX - (1 << 20)
+                )
+                .unwrap()
+            )
+            .is_none()
+        );
+        for tick in [
+            -88_000_000,
+            -56_000_000,
+            -30_000_000,
+            -20_000_000,
+            0,
+            40_000_000,
+        ] {
+            for fee in [0, 1 << 40, 1 << 62, 1 << 63] {
+                // Worth ten dollars, one, and next to nothing.
+                let root = (f64::from(tick) / 2.0 * 1.000001f64.ln()).exp();
+                let ten = (1e7 / root).min(3e15 * root);
+                for liquidity in [ten, ten / 10.0, ten / 1e5].map(|l| l as u128 + 1) {
+                    let price = sqrt_price_at_tick(tick).unwrap();
+                    let state = EkuboState::over_all(price, tick, liquidity, fee).unwrap();
+                    let bad = [
+                        EkuboPool::new(&state).unwrap(),
+                        EkuboPool::new(&state).unwrap(),
+                    ];
+                    let mut edges = Vec::new();
+                    edges.extend(good.iter().map(|pool| edge(AnyPool::V2(pool))));
+                    edges.extend(bad.iter().map(|pool| edge(AnyPool::Ekubo(pool))));
+                    let now = resting_prices(&edges);
+                    let off = now[0] / now[1] / (prices[0] / prices[1]) - 1.0;
+                    assert!(off.abs() < 0.01, "{tick} {fee} {liquidity}: {off}");
+                    for (from, to, amount) in
+                        [(0, 1, E18), (1, 0, 40_000 * USDC), (0, 1, E18 / 1_000_000)]
+                    {
+                        for start in [&now[..], &[]] {
+                            for gas_price in [0.0, 1e-6] {
+                                let best = route(&clean, from, to, amount, gas_price, &prices);
+                                let found = route(&edges, from, to, amount, gas_price, start);
+                                let [best, found] = [best, found].map(|r| r.unwrap().amount_out);
+                                assert!(
+                                    found as f64 >= best as f64 * 0.9999,
+                                    "{tick} {fee} {liquidity} {amount}: {found}, not {best}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Pools of the same two tokens.

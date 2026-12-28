@@ -32,6 +32,7 @@ mod find;
 mod fluid;
 mod load;
 mod makers;
+mod many;
 mod pending;
 mod probe;
 mod still;
@@ -1050,7 +1051,10 @@ impl QuoteEngine {
             )
         });
         let same_block = blocks.iter().all(|block| block.logs.is_some()) && next.on_time();
-        pools.extend(known.probed.settled(view, same_block)?);
+        // Blocks with logs of their own are not on the chain.
+        let block = blocks.first().filter(|block| block.logs.is_none());
+        let at = block.map(|block| block.hash);
+        pools.extend(known.probed.settled(view, same_block, at)?);
         let fluid = known.fluid.load(next, view)?;
         done.moved += fluid.len();
         pools.extend(fluid);
@@ -1177,7 +1181,10 @@ impl QuoteEngine {
                         view.insert(view_at(&self.store, &header)?)
                     }
                 };
-                found.extend(usable(key.load(view))?.flatten());
+                let pool = usable(key.load(view))?.flatten();
+                let same = |pool: &&Pool| key.trades(pool);
+                let there = snapshot.pools.iter().chain(&found).filter(same).count();
+                found.extend(pool.filter(|_| there < ekubo::MOST_OF_A_PAIR));
             }
             for log in receipts.iter().flat_map(|receipt| &receipt.logs) {
                 if let Some((pool, tokens, kind)) = known.traded.note(log)
@@ -1246,38 +1253,40 @@ impl QuoteEngine {
         Ok((count, sampled))
     }
 
-    /// The Ekubo pools in a block that were never seen before and whose settings show.
+    /// The Ekubo pools in a block that are not known yet and whose settings show.
     fn new_ekubo(
         &self,
         block: &Block,
         receipts: &[Receipt],
         known: &mut ekubo::Known,
-    ) -> Result<Vec<(H256, ekubo::Key)>, QuoteError> {
-        let mut keys = Vec::new();
+    ) -> Result<BTreeMap<H256, ekubo::Key>, QuoteError> {
+        let mut keys = BTreeMap::new();
         let mut body = None;
+        let mut hashes = ekubo::MOST_HASHES;
         for (i, receipt) in receipts.iter().enumerate() {
+            let mut told = None;
             for log in &receipt.logs {
-                let Some(id) = known.new_id(log) else {
+                let Some(id) = known.new_id(log).filter(|id| !keys.contains_key(id)) else {
                     continue;
                 };
                 if let Some(key) = ekubo::Key::from_initialized(log) {
-                    keys.push((id, key));
+                    keys.insert(id, key);
                     continue;
                 }
-                let body = match &body {
-                    Some(body) => body,
-                    None => body.insert(self.store.get_block_body_by_hash_sync(block.hash)?),
-                };
-                let transaction = body.as_ref().and_then(|body| body.transactions.get(i));
-                let Some(transaction) = transaction else {
-                    continue;
-                };
-                let moved = receipt
-                    .logs
-                    .iter()
-                    .filter(|log| log.topics.first() == Some(&TRANSFER) && log.topics.len() == 3);
-                let tokens: Vec<_> = moved.map(|log| log.address).collect();
-                let key = ekubo::Key::from_calldata(log.address, id, transaction.data(), &tokens);
+                if told.is_none() {
+                    let body = match &body {
+                        Some(body) => body,
+                        None => body.insert(self.store.get_block_body_by_hash_sync(block.hash)?),
+                    };
+                    let transaction = body.as_ref().and_then(|body| body.transactions.get(i));
+                    let moved = receipt.logs.iter().filter(|log| {
+                        log.topics.first() == Some(&TRANSFER) && log.topics.len() == 3
+                    });
+                    let tokens: Vec<_> = moved.map(|log| log.address).collect();
+                    let data = transaction.map(|t| t.data().as_ref()).unwrap_or_default();
+                    told = Some(ekubo::Told::new(data, &tokens, &mut hashes));
+                }
+                let key = told.as_ref().and_then(|told| told.get(log.address, id));
                 keys.extend(key.map(|key| (id, key)));
             }
         }
@@ -1474,7 +1483,7 @@ fn load_all(
         }
     }
     pools.extend(known.fluid.load(&mut next, &view)?);
-    pools.extend(known.probed.settled(&view, false)?);
+    pools.extend(known.probed.settled(&view, false, Some(head.hash()))?);
     Ok(Snapshot::new(head.number, head.hash(), pools, core))
 }
 
@@ -1554,10 +1563,14 @@ fn uniswap(
     let seen = known.ekubo.keys.iter();
     let seen = seen.filter(|(_, key)| key.wanted(&wanted));
     keys.extend(seen.map(|(id, key)| (*id, *key)));
+    let mut there: HashMap<(Address, Address), usize> = HashMap::new();
     for (id, key) in keys {
         if let Some(pool) = usable(key.load(view))?.flatten() {
-            pools.push(pool);
-            known.ekubo.seen.insert(id);
+            let there = there.entry((pool.token0, pool.token1)).or_default();
+            *there += 1;
+            if *there <= ekubo::MOST_OF_A_PAIR {
+                pools.push(pool);
+            }
             known.ekubo.keys.insert(id, key);
         }
     }

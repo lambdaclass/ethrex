@@ -40,6 +40,8 @@ struct Table {
     out: Vec<u128>,
     /// How many of the stops before each one change the liquidity.
     ticks: Vec<u32>,
+    /// For [`Ranged::short`]: the largest sum of inputs that can end on this stop or one before.
+    reach: Vec<u128>,
 }
 
 /// How an exchange moves the price of a pool with liquidity in ranges.
@@ -55,6 +57,11 @@ pub trait Rules: Copy + std::fmt::Debug + Send + Sync + 'static {
     const ROUNDS_BACK: bool;
     /// The largest input the contract can count.
     const MOST: u128;
+    /// With [`Self::ROUNDS_BACK`]: the most that can be left at a stop, fee included, and not get a
+    /// swap past it. Too much does no harm.
+    fn absorbed(_stop: U256, _liquidity: u128, _fee: Self::Fee, _down: bool) -> u128 {
+        0
+    }
 
     /// Whether less than all of an input is a fee.
     fn sane(fee: Self::Fee) -> bool;
@@ -289,8 +296,10 @@ impl<R: Rules> Ranged<R> {
     /// The current tick. A swap down to a tick's price has crossed it, and is below it.
     pub fn tick(&self) -> i32 {
         let tick = R::tick_at(self.sqrt_price);
-        let next = self.tables.up.end.get(self.up.index);
-        tick - i32::from(next == Some(&self.sqrt_price))
+        let up = self.tables.up.end.get(self.up.index);
+        let before = self.down.index.checked_sub(1);
+        let down = before.and_then(|before| self.tables.down.end.get(before));
+        tick - i32::from([up, down].contains(&Some(&self.sqrt_price)))
     }
 
     /// Liquidity in range at the current price.
@@ -385,43 +394,47 @@ impl<R: Rules> Ranged<R> {
         Some((l.out.checked_add(out)?, price, l.done))
     }
 
-    /// The end of a swap that has just enough for its last step, but whose price, once rounded, does
-    /// not pass the stop. `None` if it does.
+    /// Where a swap ends that stays at a stop instead of passing it: its next price is worked out
+    /// first, and rounding can put that back on the stop, whatever is left. `None` if it passes all.
     fn short(&self, l: &Landing, zero_for_one: bool) -> Option<(u128, U256, usize)> {
         let (t, index, step) = self.side(zero_for_one);
-        let sums = |at: usize| {
-            if at == index {
-                return step;
+        // What went in and came out up to each stop, and what is left there, as the table counts.
+        let spent = |at: usize| t.cost.get(at + 1).copied();
+        let paid = t.cost.get(l.done)?.checked_add(l.left)?;
+        let mut found = None;
+        // Nearly always the first look is the last.
+        for last in (index..l.done).rev() {
+            if *t.reach.get(last)? < paid {
+                break;
             }
-            let step = |sums: &[u128]| sums.get(at + 1)?.checked_sub(*sums.get(at)?);
-            Some((step(&t.cost)?, step(&t.out)?))
-        };
-        // Where there is no liquidity, steps cost nothing.
-        let mut last = l.done - 1;
-        while last > index && sums(last)?.0 == 0 {
-            last -= 1;
+            let from = if last == index {
+                self.sqrt_price
+            } else {
+                *t.end.get(last - 1)?
+            };
+            let end = *t.end.get(last)?;
+            let (cost, out) = if last == index {
+                step?
+            } else {
+                (
+                    spent(last)?.checked_sub(*t.cost.get(last)?)?,
+                    t.out.get(last + 1)?.checked_sub(*t.out.get(last)?)?,
+                )
+            };
+            let left = paid.checked_sub(spent(last)?)?.checked_add(cost)?;
+            let fee = self.fee(zero_for_one);
+            let ended = R::partial_step(from, *t.liquidity.get(last)?, left, fee, zero_for_one);
+            let Some((real, price)) = ended else { continue };
+            if passes(price, end, zero_for_one) {
+                continue;
+            }
+            // What came out before this step.
+            let after = t.out.get(l.done)?.checked_sub(*t.out.get(last + 1)?)?;
+            let before = l.out.checked_sub(after)?.checked_sub(out)?;
+            let done = last + usize::from(price == end);
+            found = Some((before.checked_add(real)?, price, done));
         }
-        let (cost, out) = sums(last)?;
-        // Prices are rounded to 94 digits or so, and no step is shorter than a part in 2^21.
-        if l.left > (cost >> 60) + 4 {
-            return None;
-        }
-        let from = if last == index {
-            self.sqrt_price
-        } else {
-            *t.end.get(last - 1)?
-        };
-        let (left, fee) = (l.left.checked_add(cost)?, self.fee(zero_for_one));
-        let (real, price) =
-            R::partial_step(from, *t.liquidity.get(last)?, left, fee, zero_for_one)?;
-        let end = *t.end.get(last)?;
-        let passes = if zero_for_one {
-            price < end
-        } else {
-            price > end
-        };
-        let done = last + usize::from(price == end);
-        (!passes).then_some(((l.out - out).checked_add(real)?, price, done))
+        found
     }
 
     /// Gas that a swap of this size takes beyond the smallest one.
@@ -558,11 +571,23 @@ impl<R: Rules> Ranged<R> {
     /// The same quote by walking every step, as the contract does. Reference for tests and
     /// benchmarks.
     pub fn quote_by_walking(&self, amount_in: u128, zero_for_one: bool) -> Option<u128> {
+        if amount_in > R::MOST {
+            return None;
+        }
         let (t, index, _) = self.side(zero_for_one);
         let fee = self.fee(zero_for_one);
         let (mut price, mut left, mut out) = (self.sqrt_price, amount_in, 0u128);
         for (end, liquidity) in t.end.iter().zip(&t.liquidity).skip(index) {
             let (cost, step_out) = R::full_step(price, *end, *liquidity, fee, zero_for_one)?;
+            let ends = if R::ROUNDS_BACK {
+                let next = R::partial_step(price, *liquidity, left, fee, zero_for_one);
+                next.filter(|(_, next)| !passes(*next, *end, zero_for_one))
+            } else {
+                None
+            };
+            if let Some((step_out, _)) = ends {
+                return out.checked_add(step_out);
+            }
             if cost > left {
                 return out
                     .checked_add(R::partial_step(price, *liquidity, left, fee, zero_for_one)?.0);
@@ -576,6 +601,11 @@ impl<R: Rules> Ranged<R> {
         }
         None
     }
+}
+
+/// Whether a price is past a stop.
+fn passes(price: U256, stop: U256, down: bool) -> bool {
+    if down { price < stop } else { price > stop }
 }
 
 impl Table {
@@ -663,6 +693,12 @@ impl Table {
             ticks += u32::from(net != 0);
             t.cost.push(sums.0);
             t.out.push(sums.1);
+            if R::ROUNDS_BACK {
+                let absorbed = R::absorbed(end, liquidity, s.fees[usize::from(!down)], down);
+                let reach = sums.0.saturating_add(absorbed);
+                t.reach
+                    .push(reach.max(t.reach.last().copied().unwrap_or(0)));
+            }
             price = Some(end);
             liquidity =
                 liquidity.checked_add_signed(if down { net.checked_neg()? } else { net })?;
@@ -686,6 +722,15 @@ impl Table {
             let (step, _) = R::full_step(ends[0], ends[1], *liquidity, fee, down)?;
             cost.push(cost.last()?.checked_add(step)?);
         }
+        let mut reach: Vec<u128> = Vec::new();
+        if R::ROUNDS_BACK {
+            let stops = self.end.iter().zip(&self.liquidity);
+            for ((end, liquidity), cost) in stops.zip(cost.iter().skip(1)) {
+                let absorbed = R::absorbed(*end, *liquidity, fee, down);
+                let last = reach.last().copied().unwrap_or(0);
+                reach.push(cost.saturating_add(absorbed).max(last));
+            }
+        }
         Some(Self {
             end: self.end.clone(),
             root: self.root.clone(),
@@ -693,6 +738,7 @@ impl Table {
             cost,
             out: self.out.clone(),
             ticks: self.ticks.clone(),
+            reach,
         })
     }
 }

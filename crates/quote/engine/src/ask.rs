@@ -36,8 +36,10 @@ pub(crate) fn next_header(head: &BlockHeader) -> BlockHeader {
     }
 }
 
-/// Storage slots that contracts read. `None` if they cannot be told.
-pub(crate) type Heard = Option<Vec<(Address, H256)>>;
+/// What contracts read: accounts, and storage slots of theirs. `None` if it cannot be told.
+pub(crate) type Heard = Option<Vec<Read>>;
+/// An account, or a slot of its storage.
+pub(crate) type Read = (Address, Option<H256>);
 
 pub(crate) struct NextBlock {
     vm: Evm,
@@ -45,7 +47,7 @@ pub(crate) struct NextBlock {
     /// It comes a slot after its parent.
     on_time: bool,
     /// What contracts read, once somebody wants to know. An error if a call did not tell.
-    heard: Option<Result<Vec<(Address, H256)>, ()>>,
+    heard: Option<Result<Vec<Read>, ()>>,
 }
 
 impl NextBlock {
@@ -101,7 +103,8 @@ impl NextBlock {
             match (self.vm.create_access_list(&call, &self.header), &mut *heard) {
                 (Ok((_, list, _)), Ok(heard)) => {
                     for (account, slots) in list {
-                        heard.extend(slots.into_iter().map(|slot| (account, slot)));
+                        heard.push((account, None));
+                        heard.extend(slots.into_iter().map(|slot| (account, Some(slot))));
                     }
                 }
                 _ => *heard = Err(()),

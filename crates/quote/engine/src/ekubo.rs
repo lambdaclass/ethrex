@@ -20,7 +20,7 @@ use ethrex_quote::{
     v3::Ticks,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 
@@ -66,6 +66,14 @@ const MOST_CALLDATA: usize = 16_384;
 /// Tokens of a transaction that one of its pools may be of.
 const MOST_TOKENS: usize = 12;
 
+/// Ids worked out from the calldata of one block at most: a few milliseconds.
+pub(crate) const MOST_HASHES: usize = 20_000;
+/// Times that the settings of a pool are looked for. Not every transaction shows them.
+const MOST_LOOKS: u8 = 5;
+/// Pools of unknown settings remembered at most.
+const MOST_LOOKED: usize = 50_000;
+/// Pools followed for a pair of tokens at most. Anybody can make more.
+pub(crate) const MOST_OF_A_PAIR: usize = 100;
 /// Fee and spacing of V2's busiest pool.
 const USUAL_V2: [[u8; 12]; 1] = [hex(b"000053e2d6238da300000032")];
 /// Fees, in parts of 2^64, and types that most pools of V3 have.
@@ -104,15 +112,70 @@ pub(crate) struct Key {
 pub(crate) struct Known {
     /// The settings of every pool that can be quoted, whatever its tokens.
     pub keys: BTreeMap<H256, Key>,
-    /// Every id looked up.
-    pub seen: HashSet<H256>,
+    /// How often each other id was looked up.
+    looked: HashMap<H256, u8>,
 }
 
 impl Known {
-    /// The pool id in a log, if it is a pool never seen before.
+    /// The pool id in a log, if its settings are not known and worth looking for.
     pub fn new_id(&mut self, log: &Log) -> Option<H256> {
-        let id = pool_in(log)?;
-        self.seen.insert(id).then_some(id)
+        let id = pool_in(log).filter(|id| !self.keys.contains_key(id))?;
+        if self.looked.len() >= MOST_LOOKED && !self.looked.contains_key(&id) {
+            self.looked.clear();
+        }
+        let looked = self.looked.entry(id).or_default();
+        *looked = looked.saturating_add(1);
+        (*looked <= MOST_LOOKS).then_some(id)
+    }
+}
+
+/// The pools whose settings a transaction has in its calldata, by id: somebody has to tell the
+/// contract. Most of what comes out is no pool at all.
+pub(crate) struct Told(HashMap<H256, Key>);
+
+impl Told {
+    /// `tokens` are those that moved in the transaction. `hashes` is how many may still be worked
+    /// out, so that nobody can keep the node busy with calldata made for it.
+    pub fn new(data: &[u8], tokens: &[Address], hashes: &mut usize) -> Self {
+        let mut tokens = tokens.to_vec();
+        tokens.push(Address::zero());
+        tokens.sort_unstable();
+        tokens.dedup();
+        let mut told = HashMap::new();
+        if tokens.len() > MOST_TOKENS {
+            return Self(told);
+        }
+        let data = data.get(..MOST_CALLDATA).unwrap_or(data);
+        // In most places there is something else, that no pool can have. Those without an extension
+        // come first.
+        let configs: BTreeSet<_> = data.windows(32).map(H256::from_slice).collect();
+        for config in configs {
+            for core in [CORE, CORE_V2] {
+                if kind(core, config).is_none() {
+                    continue;
+                }
+                for (i, token0) in tokens.iter().enumerate() {
+                    for token1 in tokens.iter().skip(i + 1) {
+                        let Some(left) = hashes.checked_sub(1) else {
+                            return Self(told);
+                        };
+                        *hashes = left;
+                        let key = Key {
+                            core,
+                            token0: *token0,
+                            token1: *token1,
+                            config,
+                        };
+                        told.insert(key.id(), key);
+                    }
+                }
+            }
+        }
+        Self(told)
+    }
+
+    pub fn get(&self, core: Address, id: H256) -> Option<Key> {
+        self.0.get(&id).filter(|key| key.core == core).copied()
     }
 }
 
@@ -225,38 +288,15 @@ impl Key {
         })
     }
 
-    /// The pool with this id, if the calldata of a transaction has its settings somewhere.
-    /// `tokens` are those that moved in it.
-    pub fn from_calldata(core: Address, id: H256, data: &[u8], tokens: &[Address]) -> Option<Self> {
-        let mut tokens = tokens.to_vec();
-        tokens.push(Address::zero());
-        tokens.sort_unstable();
-        tokens.dedup();
-        if tokens.len() > MOST_TOKENS {
-            return None;
-        }
-        let data = data.get(..MOST_CALLDATA).unwrap_or(data);
-        // In most places there is something else, that no pool can have.
-        let configs = data.windows(32).map(H256::from_slice);
-        let configs: BTreeSet<_> = configs.filter(|c| kind(core, *c).is_some()).collect();
-        configs.into_iter().find_map(|config| {
-            let pairs = tokens.iter().enumerate().flat_map(|(i, token0)| {
-                let later = tokens.get(i + 1..).unwrap_or_default();
-                later.iter().map(|token1| (*token0, *token1))
-            });
-            let mut keys = pairs.map(|(token0, token1)| Self {
-                core,
-                token0,
-                token1,
-                config,
-            });
-            keys.find(|key| key.id() == id)
-        })
-    }
-
     pub fn id(&self) -> H256 {
         let words = [self.token0.into(), self.token1.into(), self.config];
         keccak(words.map(|word: H256| word.0).concat())
+    }
+
+    /// Whether another pool is one of Ekubo's for the same tokens.
+    pub fn trades(&self, pool: &Pool) -> bool {
+        matches!(pool.kind, Kind::Ekubo { .. })
+            && (pool.token0, pool.token1) == (self.token0, self.token1)
     }
 
     /// Whether the pool trades one of our pairs.
@@ -327,7 +367,8 @@ pub(crate) fn load(
 ) -> Result<Option<EkuboPool>, QuoteError> {
     let odd = || QuoteError::Inconsistent(core);
     let (sqrt_price, tick, liquidity) = price(view, core, id)?;
-    if sqrt_price.is_zero() {
+    // Without a price, or sold out: then the tick is one past the last.
+    if sqrt_price.is_zero() || tick.abs() > MAX_TICK {
         return Ok(None);
     }
     if spacing == 0 {
@@ -404,15 +445,43 @@ mod tests {
         data.extend(key.config.0);
         data.extend([3; 9]);
         let tokens = [WETH, USDC];
-        assert_eq!(
-            Key::from_calldata(key.core, key.id(), &data, &tokens),
-            Some(key)
-        );
-        assert_eq!(Key::from_calldata(key.core, key.id(), &data, &[WETH]), None);
-        assert_eq!(
-            Key::from_calldata(key.core, key.id(), &data[..100], &tokens),
-            None
-        );
+        let find = |data: &[u8], tokens: &[Address], mut hashes| {
+            Told::new(data, tokens, &mut hashes).get(key.core, key.id())
+        };
+        assert_eq!(find(&data, &tokens, 1_000), Some(key));
+        assert_eq!(find(&data, &[WETH], 1_000), None);
+        assert_eq!(find(&data[..100], &tokens, 1_000), None);
+        assert_eq!(find(&data, &tokens, 0), None);
+        // Calldata made to look like settings all over takes no more than it may.
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            0x80 + (seed >> 16) as u8 % 6
+        };
+        let hostile: Vec<u8> = (0..16_384).map(|_| noise()).collect();
+        let tokens: Vec<_> = (1..11).map(Address::from_low_u64_be).collect();
+        let mut hashes = 5_000;
+        assert!(Told::new(&hostile, &tokens, &mut hashes).0.len() <= 5_000);
+        assert_eq!(hashes, 0);
+    }
+
+    #[test]
+    fn gives_up_on_pools_that_do_not_show() {
+        let mut known = Known::default();
+        let mut log = Log {
+            address: CORE,
+            topics: vec![],
+            data: vec![7; SWAP_EVENT].into(),
+        };
+        let looks = (0..20).filter(|_| known.new_id(&log).is_some());
+        assert_eq!(looks.count(), usize::from(MOST_LOOKS));
+        for i in 0..60_000u32 {
+            let mut data = vec![0; SWAP_EVENT];
+            data[20..24].copy_from_slice(&i.to_be_bytes());
+            log.data = data.into();
+            known.new_id(&log);
+        }
+        assert!(known.looked.len() <= MOST_LOOKED);
     }
 
     #[test]

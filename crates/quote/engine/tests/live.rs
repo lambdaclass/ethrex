@@ -4247,6 +4247,7 @@ fn check_ekubo(engine: &QuoteEngine) -> usize {
         let mut amounts: Vec<u128> = (1..80).map(|i| 3u128.pow(i) + u128::from(i)).collect();
         for stop in state.stop_costs(zero_for_one).into_iter().take(14) {
             amounts.extend((stop.saturating_sub(2)..stop + 4).chain([stop + stop / 77_777]));
+            amounts.extend((3..45).step_by(3).map(|i| stop + (1 << i)));
         }
         let fits = |amount: &u128| *amount <= most && *amount < 1 << 90;
         for amount in amounts.into_iter().filter(fits) {
@@ -4298,12 +4299,30 @@ async fn ekubo_quotes_follow_the_chain() {
         (-20_256_300, -20_256_250, 5 * E18),
     ];
     let all = [(i32::MIN, i32::MAX, 2 * E18)];
-    for (core, settings, positions) in [
-        (EKUBO, "0020c49ba5e353f8800003e8", &dense[..]),
-        (EKUBO, "000053e2d6238da480000032", &wide),
-        (EKUBO, "00c49ba5e353f7ce00000000", &all),
-        (EKUBO_V2, "000053e2d6238da300000032", &wide),
-        (EKUBO_V2, "000053e2d6238da300000032", &dense),
+    // Prices just over one keep few digits, so much can be left at a stop and be gone.
+    let deep = [
+        (28_400, 28_800, 1 << 86),
+        (20_000, 28_400, E18),
+        (28_800, 40_000, E18),
+    ];
+    let steps = [
+        (28_400, 28_800, 1 << 86),
+        (28_800, 29_200, 1_000),
+        (29_200, 40_000, 1 << 80),
+        (20_000, 28_400, 1 << 70),
+    ];
+    let like = "000346dc5d638866800000c8";
+    for (core, settings, at, positions) in [
+        (EKUBO, "0020c49ba5e353f8800003e8", at, &dense[..]),
+        (EKUBO, "000053e2d6238da480000032", at, &wide),
+        (EKUBO, "00c49ba5e353f7ce00000000", at, &all),
+        (EKUBO, like, 28_600, &deep),
+        (EKUBO, like, 28_600, &steps),
+        // Right on a stop.
+        (EKUBO, like, 28_400, &deep),
+        (EKUBO, like, 28_800, &steps),
+        (EKUBO_V2, "000053e2d6238da300000032", at, &wide),
+        (EKUBO_V2, "000053e2d6238da300000032", at, &dense),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let chain = Chain::new(dir.path(), ekubo_genesis(core, settings, at, positions)).await;
@@ -4320,6 +4339,10 @@ async fn ekubo_quotes_follow_the_chain() {
         ] {
             let (_, before) = ekubo_pool(&engine.snapshot().unwrap());
             let amount = before.max_in(sold == WETH).min(amount);
+            // Too little to move the price, and then the contract pays nothing.
+            if before.quote(amount, sold == WETH) == Some(0) {
+                continue;
+            }
             let order = Order {
                 token_in: address(sold),
                 token_out: address(bought),
@@ -4330,7 +4353,8 @@ async fn ekubo_quotes_follow_the_chain() {
                 slippage: 0,
                 deadline: None,
             };
-            let swap = engine.swap(&order).unwrap();
+            let swap = engine.swap(&order);
+            let swap = swap.unwrap_or_else(|e| panic!("{settings} {at} {order:?}: {e}"));
             let expected = before.swap(amount, sold == WETH).unwrap().1;
             let calls = [(target, hex::encode(&swap.data))];
             let ahead = ahead_of(&chain, &engine, &head, &calls);

@@ -10,7 +10,7 @@
 
 use crate::{
     Exchange, Kind, Known, Pool, QuoteEngine, QuoteError, Snapshot, State, V4_MANAGER,
-    ask::NextBlock, asked::identity, ekubo, limits, load::View, view_at,
+    ask::NextBlock, asked::identity, ekubo, fluid, limits, load::View, many::each, view_at,
 };
 use ethrex_common::{
     Address, H256,
@@ -21,8 +21,8 @@ use std::{
     sync::Arc,
 };
 
-/// Storage slots, in order.
-type Slots = Box<[(Address, H256)]>;
+/// Accounts and storage slots, in order.
+type Slots = Box<[(Address, Option<H256>)]>;
 
 /// What contracts read to tell about pools as of one block.
 #[derive(Clone, Debug, Default)]
@@ -31,6 +31,12 @@ pub(crate) struct Learned {
     at: H256,
     /// `None` where they do not tell: those pools never count as still.
     by_pool: Arc<HashMap<Address, Option<Slots>>>,
+}
+
+/// What contracts are asked about.
+enum Asked<'a> {
+    Fluid(&'a fluid::Source),
+    Pool(&'a Pool),
 }
 
 /// Whether contracts have to be asked about a pool that has a state of its own.
@@ -62,17 +68,21 @@ impl QuoteEngine {
             return Ok(());
         }
         let view = view_at(&self.store, header)?;
-        let mut next = NextBlock::after(&self.store, header)?;
-        let mut by_pool = known.fluid.learn(&mut next, &view)?;
-        for pool in snapshot.pools.iter().filter(asked) {
-            next.listen();
-            if matches!(pool.state, State::V2(_)) {
-                limits(&mut next, &view, pool)?;
-            } else {
-                next.fee(pool.address);
+        let asked = snapshot.pools.iter().filter(asked).map(Asked::Pool);
+        let asked = known.fluid.sources().map(Asked::Fluid).chain(asked);
+        let tools = || NextBlock::after(&self.store, header);
+        let by_pool = each(asked.collect(), tools, |next, asked| match asked {
+            Asked::Fluid(source) => Ok((source.address, source.learn(next, &view)?)),
+            Asked::Pool(pool) => {
+                next.listen();
+                if matches!(pool.state, State::V2(_)) {
+                    limits(next, &view, pool)?;
+                } else {
+                    next.fee(pool.address);
+                }
+                Ok((pool.address, next.heard()))
             }
-            by_pool.insert(pool.address, next.heard());
-        }
+        })?;
         known.learned = Learned {
             at: snapshot.hash,
             by_pool: Arc::new(
@@ -86,7 +96,7 @@ impl QuoteEngine {
     }
 }
 
-fn order(mut slots: Vec<(Address, H256)>) -> Slots {
+fn order(mut slots: Vec<(Address, Option<H256>)>) -> Slots {
     slots.sort_unstable();
     slots.dedup();
     slots.into()

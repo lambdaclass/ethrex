@@ -84,7 +84,7 @@ impl QuoteEngine {
                 .map(|pools| {
                     scope.spawn(|| {
                         for (pool, decimals) in pools {
-                            pool.state = trace(&bench, pool, *decimals).0;
+                            pool.state = trace(&bench, pool, *decimals);
                         }
                     })
                 })

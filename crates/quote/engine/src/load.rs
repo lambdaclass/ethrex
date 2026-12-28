@@ -55,6 +55,8 @@ struct Changes {
     slots: SeededHashMap<H256, U256>,
     /// Its code or all of its storage went or came.
     replaced: bool,
+    /// The account itself changed, such as its ETH.
+    account: bool,
 }
 
 impl View {
@@ -62,8 +64,14 @@ impl View {
         let changes = changes.iter().filter_map(|account| {
             let replaced = account.removed || account.removed_storage || account.code.is_some();
             let slots = account.added_storage.clone();
-            let changed = replaced || !slots.is_empty();
-            changed.then_some((account.address, Changes { slots, replaced }))
+            let itself = replaced || account.info.is_some();
+            let changes = Changes {
+                slots,
+                replaced,
+                account: itself,
+            };
+            let changed = itself || !changes.slots.is_empty();
+            changed.then_some((account.address, changes))
         });
         Self {
             state,
@@ -73,17 +81,28 @@ impl View {
 
     /// Whether the storage or the code of an account changed.
     pub fn changes(&self, account: &Address) -> bool {
-        self.changes.contains_key(account)
+        let changes = self.changes.get(account);
+        changes.is_some_and(|changes| changes.replaced || !changes.slots.is_empty())
     }
 
-    /// Whether one of these slots changed. Slots of one account have to come together.
-    pub fn changes_any(&self, slots: &[(Address, H256)]) -> bool {
+    /// What stands for all storage of an account, before the changes. Zero without an account.
+    pub fn storage_root(&self, account: Address) -> Result<H256, QuoteError> {
+        let state = self.state.account_state(account)?;
+        Ok(state.map(|state| state.storage_root).unwrap_or_default())
+    }
+
+    /// Whether one of these slots changed, or an account itself where there is no slot. Those of one
+    /// account have to come together.
+    pub fn changes_any(&self, slots: &[(Address, Option<H256>)]) -> bool {
         slots.chunk_by(|a, b| a.0 == b.0).any(|slots| {
             let account = slots
                 .first()
                 .and_then(|(account, _)| self.changes.get(account));
             account.is_some_and(|account| {
-                let changed = |(_, slot): &(_, _)| account.slots.contains_key(slot);
+                let changed = |(_, slot): &(_, Option<H256>)| match slot {
+                    Some(slot) => account.slots.contains_key(slot),
+                    None => account.account,
+                };
                 account.replaced || slots.iter().any(changed)
             })
         })
@@ -284,15 +303,19 @@ mod tests {
         let mut gone = AccountUpdate::new(account(2));
         gone.removed = true;
         // Only its balance changed.
-        let richer = AccountUpdate::new(account(3));
+        let mut richer = AccountUpdate::new(account(3));
+        richer.info = Some(Default::default());
         let view = View::new(state.unwrap().unwrap(), &[paid, gone, richer]);
 
         let slots = |slots: &[(u64, u64)]| -> Vec<_> {
-            slots
-                .iter()
-                .map(|(a, s)| (account(*a), index(*s)))
-                .collect()
+            let slot = |(a, s): &(u64, u64)| (account(*a), Some(index(*s)));
+            slots.iter().map(slot).collect()
         };
+        assert!(view.changes_any(&[(account(2), None)]));
+        assert!(view.changes_any(&[(account(3), None)]));
+        assert!(!view.changes_any(&[(account(1), None), (account(4), None)]));
+        assert!([1, 2].iter().all(|a| view.changes(&account(*a))));
+        assert!([3, 4].iter().all(|a| !view.changes(&account(*a))));
         assert!(view.changes_any(&slots(&[(0, 5), (1, 4), (1, 5), (3, 5)])));
         assert!(view.changes_any(&slots(&[(2, 1)])));
         assert!(!view.changes_any(&slots(&[(0, 5), (1, 4), (3, 5), (4, 1)])));

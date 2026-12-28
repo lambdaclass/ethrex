@@ -204,7 +204,9 @@ impl QuoteEngine {
         let complete = snapshot.complete();
         let snapshot = Snapshot::new(snapshot.number, snapshot.hash, pools, &self.core);
         snapshot.complete.store(complete, Ordering::Release);
-        self.publish(&Arc::new(snapshot));
+        let snapshot = Arc::new(snapshot);
+        self.publish(&snapshot);
+        self.ready_for_builder(&snapshot, known)?;
         debug!(?a, ?b, added, took = ?started.elapsed(), "Tokens followed");
         Ok(())
     }

@@ -16,7 +16,7 @@ use ethrex_quote::{
     FluidPool,
     fluid::{FluidState, Limits, Reserves},
 };
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 const FACTORY: Address = H160(hex(b"91716c4eda1fb55e84bf8b4c7085f84285c19085"));
 /// The contract that lends, and holds all tokens.
@@ -49,8 +49,8 @@ const FULL: u64 = 10_000;
 
 /// What never changes about a pool.
 #[derive(Clone, Debug)]
-struct Source {
-    address: Address,
+pub(crate) struct Source {
+    pub address: Address,
     tokens: [Address; 2],
     scale: [(u128, u128); 2],
     /// Slots of the lender: what the pool supplied and borrowed of each token, and the state of
@@ -128,22 +128,8 @@ impl Known {
         self.sources.retain(|source| !which(source.address));
     }
 
-    /// The storage that each pool goes by.
-    pub fn learn(
-        &self,
-        next: &mut NextBlock,
-        view: &View,
-    ) -> Result<HashMap<Address, Heard>, QuoteError> {
-        let learn = |source: &Source| {
-            next.listen();
-            source.load(next, view)?;
-            let slots = next.heard().map(|mut slots| {
-                slots.extend(source.reads());
-                slots
-            });
-            Ok((source.address, slots))
-        };
-        self.sources.iter().map(learn).collect()
+    pub fn sources(&self) -> impl Iterator<Item = &Source> {
+        self.sources.iter()
     }
 
     /// The pools as of the head, without those that cannot trade.
@@ -180,6 +166,16 @@ impl Source {
             borrowed: [slot(12)?, slot(14)?],
             markets: [slot(15)?, slot(16)?],
         })
+    }
+
+    /// The storage that the pool goes by.
+    pub fn learn(&self, next: &mut NextBlock, view: &View) -> Result<Heard, QuoteError> {
+        next.listen();
+        self.load(next, view)?;
+        Ok(next.heard().map(|mut slots| {
+            slots.extend(self.reads().map(|(account, slot)| (account, Some(slot))));
+            slots
+        }))
     }
 
     /// What [`Self::load`] reads by itself.

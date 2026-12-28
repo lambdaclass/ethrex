@@ -52,6 +52,9 @@ impl AnyPool<'_> {
             })
         };
         let most = self.max_in(zero_for_one);
+        if most == 0 {
+            return None;
+        }
         let limit = price.0 as f64 / price.1 as f64;
         let amount = if good(most) {
             most
@@ -243,6 +246,9 @@ mod tests {
         assert_eq!((empty.max_in(true), empty.price(true)), (0, 0.0));
         assert_eq!(empty.trade_at_price((1, 1), true), None);
         assert_eq!(empty.trade_down_to(1.0, true), None);
+        // One that takes nothing one way.
+        let full = V2Pool::new(1, u128::MAX);
+        assert_eq!(AnyPool::V2(&full).trade_at_price((0, 1), false), None);
     }
 
     #[test]

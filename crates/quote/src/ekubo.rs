@@ -138,8 +138,9 @@ impl Rules for Ekubo {
     const ROUNDS_BACK: bool = true;
     const MOST: u128 = i128::MAX as u128;
 
-    fn sane(_: u64) -> bool {
-        true
+    /// The contract takes any fee. Nobody trades at more than half.
+    fn sane(fee: u64) -> bool {
+        fee <= 1 << 63
     }
 
     fn keep(fee: u64) -> f64 {
@@ -188,6 +189,22 @@ impl Rules for Ekubo {
         let end = (Self::MOST + 1, 0);
         let count = |n: U256| u128::try_from(n).ok().filter(|n| *n <= Self::MOST);
         Some(count(input).zip(count(output)).unwrap_or(end))
+    }
+
+    fn absorbed(stop: U256, liquidity: u128, fee: u64, down: bool) -> u128 {
+        // One in the last place of the price just past the stop, or a little more.
+        let place = [2, 34, 66, 98].into_iter().find(|place| {
+            let high: U256 = stop >> *place;
+            high.bit_len() < KEPT
+        });
+        let place = 2f64.powi(place.unwrap_or(98));
+        let (stop, one) = (f64::from(stop), 2f64.powi(128));
+        let input = if down {
+            one / stop * (place / stop)
+        } else {
+            place / one
+        };
+        (input * liquidity as f64 / Self::keep(fee) * 1.01) as u128 + 8
     }
 
     fn partial_step(
@@ -275,6 +292,80 @@ mod tests {
             assert_eq!(sqrt_price_at_tick(at), Some(price), "{at}");
             assert_eq!(Ekubo::tick_at(price), at);
         }
+    }
+
+    /// Close to stops the contract rounds a price back onto them, and what is left is gone. Most of
+    /// all where a price of just over a power of two leaves few digits after the point.
+    #[test]
+    fn quotes_equal_the_walk_of_the_contract() {
+        let mut seed = 5u64;
+        let mut random = move |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut near = 0;
+        for round in 0..400 {
+            let spacing = [1, 50, 200, 4_988][random(4) as usize];
+            let middle = [28_600, 0, -20_256_000, 44_361_000][random(4) as usize];
+            let middle = middle / spacing * spacing;
+            let mut net: std::collections::BTreeMap<i32, i128> = Default::default();
+            let mut liquidity = 0;
+            for _ in 0..1 + random(6) {
+                let size = 1i128 << (8 + random(82));
+                let from = middle + (random(60) as i32 - 40) * spacing;
+                let to = from + (1 + random(50) as i32) * spacing;
+                *net.entry(from).or_default() += size;
+                *net.entry(to).or_default() -= size;
+                if (from..to).contains(&middle) {
+                    liquidity += size as u128;
+                }
+            }
+            net.retain(|_, net| *net != 0);
+            let state = EkuboState {
+                sqrt_price: sqrt_price_at_tick(middle).unwrap(),
+                tick: middle,
+                liquidity,
+                fees: [[0, 1 << 44, 1 << 57][random(3) as usize]; 2],
+                ticks: Arc::new(Ticks {
+                    spacing,
+                    lo: middle - 400 * spacing,
+                    hi: middle + 400 * spacing,
+                    list: net.into_iter().collect(),
+                }),
+            };
+            let mut pool = EkuboPool::new(&state).unwrap();
+            for turn in 0..3 {
+                for side in [true, false] {
+                    let most = pool.max_in(side);
+                    let mut amounts: Vec<u128> = (0..90).map(|i| 1u128 << i).collect();
+                    for stop in pool.stop_costs(side) {
+                        amounts.extend((stop.saturating_sub(3)..stop.saturating_add(9)).chain(
+                            (3..70).map(|i| stop.saturating_add(random(1 << 20).into()) + (1 << i)),
+                        ));
+                    }
+                    for amount in amounts.into_iter().filter(|a| *a > 0 && *a <= most) {
+                        let quote = pool.quote(amount, side);
+                        let walk = pool.quote_by_walking(amount, side);
+                        assert_eq!(quote, walk, "{round} {turn} {side} {amount} {state:?}");
+                        near += 1;
+                    }
+                }
+                // On from wherever a swap ends, on a stop now and then.
+                let side = random(2) == 0;
+                let stops = pool.stop_costs(side);
+                let most = pool.max_in(side);
+                let amount = match stops.first() {
+                    Some(stop) if random(2) == 0 => (*stop).min(most),
+                    _ => most / u128::from(2 + random(1_000)),
+                };
+                if let Some((_, after)) = pool.swap(amount, side) {
+                    pool = after;
+                }
+            }
+        }
+        assert!(near > 100_000, "{near}");
     }
 
     #[test]
