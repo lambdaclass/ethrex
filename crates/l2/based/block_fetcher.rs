@@ -89,11 +89,12 @@ pub struct BlockFetcher {
 }
 
 /// What was read about the commits of batches, for a node that is far behind to go on from there
-/// after a request that failed.
+/// after a request that failed. Forgotten once the node is up to date.
 #[derive(Default)]
 struct Commits {
-    /// The last event of each batch, up to L1 block `scanned_to`.
+    /// The last event of each batch, in the L1 blocks after `scanned_from` up to `scanned_to`.
     events: HashMap<u64, RpcLog>,
+    scanned_from: U256,
     scanned_to: U256,
     /// The number and hash of the latest L1 block then.
     seen_at: (u64, H256),
@@ -103,6 +104,8 @@ struct Commits {
     /// [`BlockFetcher::last_block_of_pruned_batch`], while L1 block `proven_at` is the latest one.
     proven: HashMap<u64, H256>,
     proven_at: H256,
+    /// The last sealed batch, and one before it down to which L1 has others.
+    replaced: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -154,13 +157,16 @@ impl BlockFetcher {
 
     async fn do_fetch(&mut self) -> Result<(), BlockFetcherError> {
         let result = self.fetch_batches().await;
-        if let Err(err) = &result
+        if result.is_ok() {
+            self.commits = Commits::default();
+        } else if let Err(err) = &result
             && !matches!(err, BlockFetcherError::EthClientError(_))
         {
             // It could be the cause, if the RPC nodes answered from different forks of L1 while it
             // was read. Then keeping it would fail every time. A request that failed says nothing
             // about it, and a node that is far behind has to go on from there.
             self.commits = Commits::default();
+            self.last_l1_block_fetched = self.deployment_cursor;
         }
         result
     }
@@ -218,6 +224,14 @@ impl BlockFetcher {
         let sealed = self.last_sealed_batch().await?;
         let start = sealed.min(tip);
         let mut n = start;
+        // Goes on from where a request failed. At worst that is before the last common batch, and the
+        // ones after it are fetched again.
+        if let Some((for_sealed, replaced)) = self.commits.replaced
+            && for_sealed == sealed
+            && self.still_has_seen_block().await?
+        {
+            n = n.min(replaced);
+        }
         loop {
             let mut commitment = ethrex_l2_sdk::committed_batch_at(
                 &self.eth_client,
@@ -254,6 +268,10 @@ impl BlockFetcher {
                 // Sealed batches may be about to go, and RPC nodes also answer for blocks that were
                 // reorganized away.
                 self.check_l1_block(height, anchor).await?;
+                self.commits.replaced = Some((sealed, n));
+                if height > self.commits.seen_at.0 {
+                    self.commits.seen_at = (height, anchor);
+                }
             }
             let Some(_peer) = self.sequencer_state.begin_peer_work() else {
                 return Ok(true);
@@ -284,6 +302,7 @@ impl BlockFetcher {
                         BlockFetcherError::RetrievalError("missing common parent".into())
                     })?;
                     self.rewind_follower(n, &parent).await?;
+                    self.commits.replaced = None;
                     // A previous pass may already have consumed the replacement log.
                     self.last_l1_block_fetched = self.deployment_cursor;
                 }
@@ -321,7 +340,13 @@ impl BlockFetcher {
                 "missing unpruned commitment for batch {n}"
             )));
         }
-        self.scan_commits(view).await?;
+        // The commits after a batch that is sealed can be in blocks that were processed.
+        let after = if n < self.last_sealed_batch().await? {
+            self.deployment_cursor
+        } else {
+            self.last_l1_block_fetched
+        };
+        self.scan_commits(after, view).await?;
         self.commits.proven_at = H256::zero();
         self.commits.proven.clear();
         let mut number = view.verified;
@@ -382,20 +407,30 @@ impl BlockFetcher {
         Ok(commit)
     }
 
-    /// Finds the last event of each batch that commits it, up to the L1 block of `view`. Goes on from
+    /// Whether L1 still has the latest block that anything in `commits` was read for.
+    async fn still_has_seen_block(&self) -> Result<bool, BlockFetcherError> {
+        let (number, hash) = self.commits.seen_at;
+        Ok(!hash.is_zero() && self.has_l1_block(number, hash).await?)
+    }
+
+    /// Finds the last event of each batch that commits it, after L1 block `after` up to the one of
+    /// `view`. Goes on from
     /// where the last scan ended, also if it failed, unless L1 no longer has the block that it was
     /// for: all blocks before one are the same as long as that one is.
-    async fn scan_commits(&mut self, view: &L1View) -> Result<(), BlockFetcherError> {
-        let seen = self.commits.seen_at;
-        let is_new = seen != (view.height, view.anchor);
-        if is_new && !seen.1.is_zero() && !self.has_l1_block(seen.0, seen.1).await? {
+    async fn scan_commits(&mut self, after: U256, view: &L1View) -> Result<(), BlockFetcherError> {
+        let is_new = self.commits.seen_at != (view.height, view.anchor);
+        if (is_new && !self.still_has_seen_block().await?) || self.commits.scanned_from > after {
             self.commits = Commits::default();
+        }
+        if self.commits.scanned_to.is_zero() {
+            self.commits.scanned_from = after;
+            self.commits.scanned_to = after;
         }
         if view.height > self.commits.seen_at.0 {
             self.commits.seen_at = (view.height, view.anchor);
         }
         let end = U256::from(view.height);
-        let mut cursor = self.commits.scanned_to.max(self.deployment_cursor);
+        let mut cursor = self.commits.scanned_to;
         while cursor < end {
             let to = min(cursor + self.fetch_block_step, end);
             debug!("Fetching commits from block {} to {to}", cursor + 1);
@@ -522,7 +557,7 @@ impl BlockFetcher {
             height,
         };
         // All of them first: a commit counts only if no later one replaced it.
-        self.scan_commits(&view).await?;
+        self.scan_commits(self.last_l1_block_fetched, &view).await?;
         let commits = self.commits.events.values();
         let mut commits: Vec<_> = commits
             .filter(|log| U256::from(log.block_number) > self.last_l1_block_fetched)
@@ -634,6 +669,12 @@ impl BlockFetcher {
                 );
                 continue;
             }
+            // The same batch can have been committed by another transaction on another fork.
+            self.check_l1_block(
+                batch_committed_log.block_number,
+                batch_committed_log.block_hash,
+            )
+            .await?;
 
             let Some(_peer_work) = self.sequencer_state.begin_peer_work() else {
                 return Err(BlockFetcherError::RetrievalError(
@@ -1749,6 +1790,57 @@ mod tests {
             }
             assert!(failed > 2);
             assert_has(&node, &batches).await;
+        }
+    }
+
+    /// Also a node that has sealed many batches that L1 replaced gets to the last common one.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn an_interrupted_way_back_to_the_common_batch_goes_on_from_there() {
+        let mut h = harness().await;
+        let batches = committed_batches(&mut h, &[1; 20]).await;
+        // The verified ones have no commitments any more.
+        for verified in [0, 20] {
+            let l1 = l1_with(&h, &batches).await;
+            l1.lock().unwrap().verified = verified;
+            let mut node = new_node(&h, l1.clone(), FeeConfig::default()).await;
+            node.fetch_block_step = 100.into();
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
+            store.add_initial_state(h.genesis().clone()).await.unwrap();
+            node.blockchain = Arc::new(Blockchain::new(
+                store.clone(),
+                node.blockchain.options.clone(),
+            ));
+            node.store = store;
+            let mut parent_hash = h.header(0).hash();
+            for (number, (_, _, blocks)) in (1_u64..).zip(&batches) {
+                let mut own = blocks.first().unwrap().clone();
+                own.header.extra_data = b"own".to_vec().into();
+                own.header.parent_hash = parent_hash;
+                own.header.hash = Default::default();
+                parent_hash = own.hash();
+                node.store_batch(std::slice::from_ref(&own)).await.unwrap();
+                let own = [own];
+                let sealing = node.seal_batch(&own, number.into(), H256::zero());
+                sealing.await.unwrap();
+            }
+
+            l1.lock().unwrap().fails_every = Some(20);
+            let mut failed = 0;
+            while let Err(error) = node.do_fetch().await {
+                assert!(
+                    matches!(error, BlockFetcherError::EthClientError(_)),
+                    "{error}"
+                );
+                failed += 1;
+                assert!(failed < 40, "it makes no progress");
+            }
+            assert!(failed > 2);
+            assert_has(&node, &batches).await;
+            // Nothing stays in memory for a node that is up to date.
+            assert!(node.commits.events.is_empty() && node.commits.read.is_empty());
+            node.store.shutdown().await.unwrap();
         }
     }
 
