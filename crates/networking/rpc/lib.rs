@@ -74,6 +74,7 @@ pub mod ipc;
 #[cfg(not(unix))]
 #[path = "ipc_unsupported.rs"]
 pub mod ipc;
+#[cfg(feature = "quote")]
 mod makers;
 mod mempool;
 mod net;
@@ -95,6 +96,7 @@ pub use cache::RpcResultCache;
 pub use clients::{EngineClient, EthClient};
 #[cfg(feature = "quote")]
 pub use euclid::Euclid;
+#[cfg(feature = "quote")]
 pub use makers::follow_makers;
 
 pub use ipc::{IpcBindError, IpcListener};

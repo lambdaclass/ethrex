@@ -185,8 +185,10 @@ fn check(firm: &Firm, request: &Request, now: u64) -> Option<Signed> {
     let data = hex::decode(firm.calldata.strip_prefix("0x")?).ok()?;
     let words: Vec<U256> = data
         .strip_prefix(&FILL)?
-        .chunks_exact(32)
-        .map(U256::from_big_endian)
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .map(|word| U256::from_big_endian(word))
         .collect();
     let [
         info,
