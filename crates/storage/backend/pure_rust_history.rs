@@ -45,7 +45,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use lru::LruCache;
@@ -542,9 +542,16 @@ const TAINT_TEXT: &[u8] = b"A write to this chain history may not have reached t
 /// Inodes of the directories tainted since this process started.
 static TAINTED_DIRS: Mutex<BTreeSet<(u64, u64)>> = Mutex::new(BTreeSet::new());
 
+/// Whether [`TAINTED_DIRS`] may have any, for writers to look without its lock.
+static ANY_TAINTED: AtomicBool = AtomicBool::new(false);
+
 /// Directories whose next sync of a file reports an error.
 #[cfg(test)]
 static FAIL_SYNC_IN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Directories whose own next sync reports an error.
+#[cfg(test)]
+static FAIL_DIR_SYNC_IN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 impl HistoryDirHandle {
     fn inode(&self) -> Option<(u64, u64)> {
@@ -579,6 +586,7 @@ impl HistoryDirHandle {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(inode);
+            ANY_TAINTED.store(true, Ordering::Release);
         }
         let marker = self.entry_display(TAINT_FILENAME);
         // It counts as soon as it exists, whatever becomes of its text.
@@ -603,13 +611,26 @@ impl HistoryDirHandle {
 
     /// Fails while the directory is tainted.
     fn check_not_tainted(&self) -> Result<(), StoreError> {
-        let in_process = self.inode().is_some_and(|inode| {
-            TAINTED_DIRS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&inode)
-        });
-        if in_process || self.entry_exists(TAINT_FILENAME)? {
+        self.check_not_tainted_since_start()?;
+        self.refuse_if(self.entry_exists(TAINT_FILENAME)?)
+    }
+
+    /// Fails if this process has tainted the directory. For every write and copy, also after a
+    /// failure that left the files as they were: syncs can no longer be trusted.
+    fn check_not_tainted_since_start(&self) -> Result<(), StoreError> {
+        self.refuse_if(
+            ANY_TAINTED.load(Ordering::Acquire)
+                && self.inode().is_some_and(|inode| {
+                    TAINTED_DIRS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(&inode)
+                }),
+        )
+    }
+
+    fn refuse_if(&self, tainted: bool) -> Result<(), StoreError> {
+        if tainted {
             return Err(StoreError::Custom(format!(
                 "a write to {} may not have reached the disk. Reboot or remount the file system, check the storage, and then delete {}",
                 self.path.display(),
@@ -1422,6 +1443,14 @@ impl HistoryDirHandle {
     }
 
     fn sync_dir_entries(&self) -> Result<(), StoreError> {
+        #[cfg(test)]
+        {
+            let mut failing = FAIL_DIR_SYNC_IN.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(index) = failing.iter().position(|dir| *dir == self.path) {
+                failing.remove(index);
+                return Err(StoreError::Custom("injected directory sync failure".into()));
+            }
+        }
         #[cfg(unix)]
         {
             rustix::fs::fsync(&*self.dir_fd).map_err(|e| {
@@ -2480,6 +2509,7 @@ impl WriterState {
         snapshot: &IndexState,
     ) -> Result<(), StoreError> {
         self.check_not_poisoned()?;
+        history_dir.check_not_tainted_since_start()?;
 
         // 0. Verify the full recovery dependency set (lock, dir attachment, `format.id`,
         //    `manifest.bin`, `durable.bin`, all referenced sealed segments, pending segments,
@@ -3361,6 +3391,7 @@ impl PureRustHistoryInner {
             .lock()
             .map_err(|_| StoreError::Custom("chain history writer lock poisoned".to_string()))?;
         writer.check_not_poisoned()?;
+        self.history_dir.check_not_tainted_since_start()?;
 
         if ops.is_empty() {
             if let Some(hook) = pre_commit {
@@ -3702,6 +3733,7 @@ impl PureRustHistoryInner {
         force_flush_mem: bool,
     ) -> Result<(), StoreError> {
         writer.check_not_poisoned()?;
+        self.history_dir.check_not_tainted_since_start()?;
         let snapshot = {
             let idx = self.index.read().map_err(|_| {
                 StoreError::Custom("chain history index read lock poisoned".to_string())
@@ -4416,6 +4448,7 @@ impl StorageBackend for EthrexDbChainHistory {
                 StoreError::Custom("chain history writer lock poisoned".to_string())
             })?;
         writer.check_not_poisoned()?;
+        self.inner.history_dir.check_not_tainted_since_start()?;
 
         // Validate destination and pin its ancestor directory descriptor BEFORE creating ANY
         // directory on disk: rejects non-empty existing directories (including RocksDB or
@@ -4581,6 +4614,7 @@ impl EthrexDbChainHistory {
     ) -> Result<crate::backend::chain_history::StagedHistoryCheckpoint, StoreError> {
         use rustix::fs::{FlockOperation, Mode, OFlags, flock, fstat, fsync, openat};
         writer.check_not_poisoned()?;
+        self.inner.history_dir.check_not_tainted_since_start()?;
         self.inner.compact_manifest_locked(writer)?;
 
         let compacted_index = {
@@ -9561,7 +9595,14 @@ fn verify_indexed_segment_records(
         history_dir.clone(),
         MIN_VALUE_CACHE_BYTES,
     ));
+    // Verified in parts, each in the order of the segments, as Mainnet has tens of millions.
     let mut refs: Vec<ValueLoc> = Vec::new();
+    let mut verify_full_part = |refs: &mut Vec<ValueLoc>| {
+        if refs.len() < SCRUB_PART_RECORDS {
+            return Ok(());
+        }
+        verify_segment_records(history_dir, info, refs, context)
+    };
     let mut total_live_bytes: u64 = 0;
 
     // Collect & validate every live cold segment reference from BOTH `mem` AND every
@@ -9577,6 +9618,7 @@ fn verify_indexed_segment_records(
                     return Ok(false);
                 }
                 refs.push(*loc);
+                verify_full_part(&mut refs)?;
             }
         }
         for sst in tbl.ssts() {
@@ -9590,16 +9632,31 @@ fn verify_indexed_segment_records(
                         return Ok(false);
                     }
                     refs.push(loc);
+                    verify_full_part(&mut refs)?;
                 }
             }
         }
     }
+    verify_segment_records(history_dir, info, &mut refs, context)?;
+    Ok(true)
+}
+
+/// Records whose locations [`verify_indexed_segment_records`] holds at once, 24 bytes each.
+const SCRUB_PART_RECORDS: usize = if cfg!(test) { 300 } else { 8 << 20 };
+
+/// Reads and checks these records, and empties the list.
+fn verify_segment_records(
+    history_dir: &HistoryDirHandle,
+    info: &RecoveryInfo,
+    refs: &mut Vec<ValueLoc>,
+    context: &str,
+) -> Result<(), StoreError> {
     refs.sort_unstable_by_key(|loc| (loc.seg_id, loc.offset));
     refs.dedup();
 
     let mut cur_seg: Option<(u32, File)> = None;
     let mut rec_buf: Vec<u8> = Vec::new();
-    for loc in refs {
+    for loc in refs.drain(..) {
         let seg_file = match cur_seg {
             Some((sid, ref mut f)) if sid == loc.seg_id => f,
             _ => {
@@ -9688,7 +9745,7 @@ fn verify_indexed_segment_records(
             )));
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Validates complete staged checkpoint integrity BEFORE atomic publication:
@@ -12660,15 +12717,47 @@ mod tests {
         TAINTED_DIRS.lock().expect("lock").insert(inode);
         refused();
 
-        // The operator checked the disk, and it can be wiped too.
+        // The operator checked the disk.
         TAINTED_DIRS.lock().expect("lock").remove(&inode);
-        fs::write(&marker, TAINT_TEXT).expect("marker");
-        validate_pure_rust_history_dir_readonly(dir.path(), CHAIN_HISTORY_SUBDIR)
-            .expect("a tainted history can be wiped");
-        fs::remove_file(&marker).expect("remove");
         let db = EthrexDbChainHistory::open(dir.path(), 1024 * 1024).expect("open");
         let view = db.begin_read().expect("read");
         assert!(view.get(HEADERS, b"synced").expect("get").is_some());
+        drop(view);
+        drop(db);
+
+        // Or gives the history up.
+        fs::write(&marker, TAINT_TEXT).expect("marker");
+        validate_pure_rust_history_dir_for_wipe(dir.path(), CHAIN_HISTORY_SUBDIR)
+            .expect("a tainted history can be wiped");
+    }
+
+    /// Also when nothing was lost yet, as the files of a compaction that failed are thrown away.
+    #[test]
+    fn no_write_or_copy_goes_on_after_a_failed_directory_sync() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = EthrexDbChainHistory::open(dir.path(), 1024 * 1024).expect("open");
+        let put = || {
+            let mut tx = db.begin_write()?;
+            tx.put(HEADERS, b"key", &[7; 100])?;
+            tx.commit()
+        };
+        put().expect("put");
+        // So that the next one is of a compaction.
+        db.sync_wal().expect("sync");
+        let path = db.inner.history_dir.path.clone();
+        FAIL_DIR_SYNC_IN.lock().expect("lock").push(path);
+        assert!(db.flush().is_err());
+        assert!(FAIL_DIR_SYNC_IN.lock().expect("lock").is_empty());
+        let copy = tempfile::tempdir().expect("tempdir");
+        for result in [
+            put(),
+            db.sync_wal(),
+            db.flush(),
+            db.create_checkpoint(&copy.path().join("copy")),
+        ] {
+            let err = result.expect_err("it must be refused").to_string();
+            assert!(err.contains("may not have reached the disk"), "{err}");
+        }
     }
 
     #[test]

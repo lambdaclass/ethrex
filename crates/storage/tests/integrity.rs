@@ -1028,6 +1028,22 @@ async fn the_deep_check_reads_the_whole_database() {
     assert!(check(true).is_err(), "accepted a damaged record");
     std::fs::write(&segment, clean).unwrap();
     assert_clean(&check(true).unwrap());
+
+    // Every page after the two roots, unless it is free.
+    let state = dir.path().join("ethrexdb.dat");
+    let clean = std::fs::read(&state).unwrap();
+    let (mut found, mut found_deep) = (0, 0);
+    for page in (2 * 4_096..clean.len()).step_by(4_096) {
+        let mut damaged = clean.clone();
+        damaged[page + 2_000] ^= 1;
+        std::fs::write(&state, damaged).unwrap();
+        found += usize::from(check(false).is_err());
+        found_deep += usize::from(check(true).is_err());
+    }
+    std::fs::write(&state, clean).unwrap();
+    assert_clean(&check(true).unwrap());
+    println!("found {found} and {found_deep}");
+    assert!(found > 0 && found_deep >= found);
 }
 
 #[cfg(feature = "ethrexdb")]
