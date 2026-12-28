@@ -3966,6 +3966,13 @@ impl FcuCommitContext {
         let mut early = self.early_rows.lock();
         if self.canonical_ceiling.load(Ordering::Acquire) != canonical_staging::NO_CEILING {
             *early = None;
+        }
+        self.move_ceiling(head);
+    }
+
+    /// Moves the ceiling, if there is one, to a new head.
+    fn move_ceiling(&self, head: BlockNumber) {
+        if self.canonical_ceiling.load(Ordering::Acquire) != canonical_staging::NO_CEILING {
             self.canonical_ceiling.store(head, Ordering::Release);
         }
     }
@@ -3988,8 +3995,8 @@ impl FcuCommitContext {
                 if discarded > 0 {
                     self.canonical.clear_hashes();
                 }
-                self.canonical_ceiling
-                    .store(canonical_staging::NO_CEILING, Ordering::Release);
+                // The ceiling stays at the head. A reader that began before may still see the rows
+                // in its view of the database, and asks for the ceiling only afterwards.
             }
             Err(err) => {
                 self.fcu_state_indeterminate.store(true, Ordering::SeqCst);
@@ -6083,7 +6090,7 @@ impl Store {
 
     /// The canonical hash of `block_number`, `latest` being the latest header: from memory
     /// when kept there, else read through `txn` and not kept.
-    fn canonical_hash_in(
+    pub(crate) fn canonical_hash_in(
         &self,
         txn: &dyn StorageReadView,
         latest: &BlockHeader,
@@ -15273,6 +15280,7 @@ impl Store {
                             CommitReconcile::ConfirmedLanded => {
                                 // A head that moved far down left its old rows for afterwards.
                                 ctx.discard_staged_canonical_rows_locked(&mut early);
+                                ctx.move_ceiling(head_number);
                                 ctx.canonical.set_forkchoice_numbers(safe, finalized);
                                 ctx.canonical.epoch()
                             }
