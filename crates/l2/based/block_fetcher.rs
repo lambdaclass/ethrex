@@ -224,14 +224,13 @@ impl BlockFetcher {
         let sealed = self.last_sealed_batch().await?;
         let start = sealed.min(tip);
         let mut n = start;
-        // Goes on from where a request failed. At worst that is before the last common batch, and the
-        // ones after it are fetched again.
-        if let Some((for_sealed, replaced)) = self.commits.replaced
-            && for_sealed == sealed
-            && self.still_has_seen_block().await?
-        {
-            n = n.min(replaced);
-        }
+        // Where a request failed. The answers can be of another fork now, so the walk only goes on from
+        // there if L1 has other batches both at the start and right after it.
+        let mut resume_at = self
+            .commits
+            .replaced
+            .filter(|(for_sealed, _)| *for_sealed == sealed);
+        let mut resuming = false;
         loop {
             let mut commitment = ethrex_l2_sdk::committed_batch_at(
                 &self.eth_client,
@@ -264,14 +263,11 @@ impl BlockFetcher {
                     commitment.last_block_hash = last_block;
                 }
             }
-            if n != start {
+            if n != start && !resuming {
                 // Sealed batches may be about to go, and RPC nodes also answer for blocks that were
                 // reorganized away.
                 self.check_l1_block(height, anchor).await?;
                 self.commits.replaced = Some((sealed, n));
-                if height > self.commits.seen_at.0 {
-                    self.commits.seen_at = (height, anchor);
-                }
             }
             let Some(_peer) = self.sequencer_state.begin_peer_work() else {
                 return Ok(true);
@@ -289,6 +285,13 @@ impl BlockFetcher {
             )
             .await?
             {
+                if resuming {
+                    // All from the start on have to be compared after all.
+                    resuming = false;
+                    self.commits.replaced = None;
+                    n = start.saturating_sub(1);
+                    continue;
+                }
                 if n != start {
                     let number = self
                         .rollup_store
@@ -307,6 +310,14 @@ impl BlockFetcher {
                     self.last_l1_block_fetched = self.deployment_cursor;
                 }
                 return Ok(n == tip);
+            }
+            resuming = false;
+            if let Some((_, not_compared)) = resume_at.take()
+                && not_compared.saturating_add(1) < n
+            {
+                resuming = true;
+                n = not_compared.saturating_add(1);
+                continue;
             }
             n = n.checked_sub(1).ok_or_else(|| {
                 BlockFetcherError::WrongBatchCalldata("no common committed genesis".into())
@@ -1790,6 +1801,58 @@ mod tests {
             }
             assert!(failed > 2);
             assert_has(&node, &batches).await;
+        }
+    }
+
+    /// It was on the way back when a request failed, and that was for another fork of L1.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn a_way_back_for_another_fork_drops_no_batches() {
+        let mut h = harness().await;
+        let batches = committed_batches(&mut h, &[1; 5]).await;
+        // How many of its first batches L1 has.
+        for common in [5, 4, 3, 2] {
+            let l1 = l1_with(&h, &batches).await;
+            let mut node = new_node(&h, l1, FeeConfig::default()).await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
+            store.add_initial_state(h.genesis().clone()).await.unwrap();
+            node.blockchain = Arc::new(Blockchain::new(
+                store.clone(),
+                node.blockchain.options.clone(),
+            ));
+            node.store = store;
+            let mut parent_hash = h.header(0).hash();
+            for (number, (_, _, blocks)) in (1_u64..).zip(&batches) {
+                let mut own = blocks.first().unwrap().clone();
+                if number > common {
+                    own.header.extra_data = b"own".to_vec().into();
+                    own.header.parent_hash = parent_hash;
+                    own.header.hash = Default::default();
+                }
+                parent_hash = own.hash();
+                let own = [own];
+                node.store_batch(&own).await.unwrap();
+                let sealing = node.seal_batch(&own, number.into(), H256::zero());
+                sealing.await.unwrap();
+            }
+            node.commits.replaced = Some((5, 1));
+
+            node.do_fetch().await.unwrap();
+
+            assert_has(&node, &batches).await;
+            for (batch, _, _) in &batches {
+                let sealed = node.rollup_store.get_batch(batch.number, Fork::Osaka);
+                let commit_tx = sealed.await.unwrap().unwrap().commit_tx;
+                let was_kept = commit_tx == Some(H256::zero());
+                assert_eq!(
+                    was_kept,
+                    batch.number <= common,
+                    "{common}: {}",
+                    batch.number
+                );
+            }
+            node.store.shutdown().await.unwrap();
         }
     }
 
