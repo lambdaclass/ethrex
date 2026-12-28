@@ -1,0 +1,15 @@
+[profile.default]
+src = "."
+test = "."
+out = "out"
+cache_path = "cache"
+solc_version = "0.8.33"
+evm_version = "cancun"
+optimizer = true
+optimizer_runs = 200
+bytecode_hash = "none"
+cbor_metadata = false
+ast = true
+offline = true
+# All calls of a test are one transaction, so transient storage lasts between them.
+isolate = false

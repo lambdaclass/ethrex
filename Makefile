@@ -21,7 +21,7 @@ lint-l1:
 		--release -- -D warnings
 
 lint-l2:
-	cargo clippy --all-targets -F debug,sync-test,l2,l2-sql \
+	cargo clippy --all-targets -F debug,sync-test,l2,l2-sql,quote \
 		--workspace --exclude ethrex-prover --exclude ethrex-guest-program \
 		--release -- -D warnings
 
@@ -312,6 +312,8 @@ update-cargo-lock: ## 📦 Update Cargo.lock files
 	cargo tree --manifest-path crates/l2/tee/quote-gen/Cargo.toml
 	cargo tree --manifest-path tooling/revm_comparison/Cargo.toml
 	cargo tree --manifest-path tooling/zkevm_bench/Cargo.toml
+	cargo tree --manifest-path tooling/lab/builder/Cargo.toml
+	cargo tree --manifest-path tooling/lab/builder/integration/Cargo.toml
 	cargo tree --manifest-path tooling/Cargo.toml
 	cargo tree --manifest-path tooling/ef_tests/state/Cargo.toml
 
@@ -365,5 +367,7 @@ check-cargo-lock: ## 🔍 Check Cargo.lock files are up to date
 	cargo metadata --locked --manifest-path tooling/revm_comparison/Cargo.toml > /dev/null
 	# zkevm_bench is a standalone workspace (x86-64-only zisk dep); metadata avoids needing the toolchain
 	cargo metadata --locked --manifest-path tooling/zkevm_bench/Cargo.toml > /dev/null
+	cargo metadata --locked --manifest-path tooling/lab/builder/Cargo.toml > /dev/null
+	cargo metadata --locked --manifest-path tooling/lab/builder/integration/Cargo.toml > /dev/null
 	cargo metadata --locked --manifest-path tooling/Cargo.toml > /dev/null
 	cargo metadata --locked --manifest-path tooling/ef_tests/state/Cargo.toml > /dev/null

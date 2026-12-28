@@ -110,6 +110,7 @@ jobs:
       - name: Run cargo clippy
         run: |
           cargo clippy -- -D warnings
+          cargo clippy --lib --bins -F quote -- -D warnings
 
       - name: Run cargo fmt
         run: |
@@ -126,6 +127,34 @@ jobs:
       - name: Run tooling cargo fmt
         run: cargo fmt --all -- --check
         working-directory: tooling
+
+  replay:
+    # ethrex-replay is not a default member, so the lint job does not build it.
+    name: Replay a recorded block
+    runs-on: ubuntu-26.04
+    needs: detect-changes
+    if: ${{ needs.detect-changes.outputs.run_tests == 'true' && github.event_name != 'merge_group' }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+
+      - name: Free Disk Space
+        uses: $/.github/actions/free-disk
+
+      - name: Setup Rust Environment
+        uses: $/.github/actions/setup-rust
+        with:
+          cache-pool: l2
+          components: rustfmt, clippy
+
+      - name: Run cargo clippy
+        run: cargo clippy --profile release-fast -p ethrex-replay-core -p ethrex-replay --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --profile release-fast -p ethrex-replay-core
+
+      - name: Replay
+        run: cargo run --profile release-fast -p ethrex-replay -- block 1265656 --cached --network hoodi --cache-dir fixtures/cache/rpc_prover
 
   storage-integrity:
     # Drift guard for the offline database checker (`ethrex check-db`): its
@@ -206,6 +235,13 @@ jobs:
             export RUST_TEST_THREADS=2
           fi
           cargo test --workspace --features rocksdb --exclude 'ethrex-l2*' --exclude ethrex-prover --exclude ethrex-guest-program
+
+      # Off by default, so the run above leaves them out.
+      - name: Run tests of the quote feature
+        if: ${{ matrix.runner == 'ubuntu-22.04' }}
+        run: |
+          cargo test -p ethrex -p ethrex-rpc --features ethrex/quote quote
+          cargo test -p ethrex-rpc --features quote makers
 
       - name: Run Blockchain EF tests
         if: ${{ github.event_name != 'merge_group' }}

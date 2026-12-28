@@ -2220,6 +2220,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "charming"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88f802d7b8011655a1162e04e6e6849bb57baae3c0ea7026c64ba280d80d1d77"
+dependencies = [
+ "handlebars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3311,7 +3322,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.2",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3645,7 +3656,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3725,6 +3736,7 @@ dependencies = [
  "ethrex-metrics",
  "ethrex-p2p",
  "ethrex-partial",
+ "ethrex-quote-engine",
  "ethrex-repl",
  "ethrex-rlp",
  "ethrex-rpc",
@@ -3831,6 +3843,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethrex-builder"
+version = "35.0.0"
+dependencies = [
+ "ethrex-common",
+ "ethrex-crypto",
+ "ethrex-levm",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "ethrex-common"
 version = "35.0.0"
 dependencies = [
@@ -3929,6 +3951,7 @@ dependencies = [
  "ethrex-blockchain",
  "ethrex-common",
  "ethrex-crypto",
+ "ethrex-quote",
  "ethrex-rlp",
  "ethrex-storage",
  "ethrex-trie",
@@ -3941,6 +3964,7 @@ dependencies = [
  "pbkdf2",
  "rayon",
  "reqwest 0.12.28",
+ "ruint",
  "serde",
  "serde_json",
  "sha2",
@@ -4313,6 +4337,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethrex-quote"
+version = "35.0.0"
+dependencies = [
+ "ruint",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ethrex-quote-engine"
+version = "35.0.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "ethrex-blockchain",
+ "ethrex-common",
+ "ethrex-crypto",
+ "ethrex-levm",
+ "ethrex-quote",
+ "ethrex-storage",
+ "ethrex-vm",
+ "hex",
+ "ruint",
+ "secp256k1 0.30.0",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "ethrex-repl"
 version = "35.0.0"
 dependencies = [
@@ -4328,6 +4385,60 @@ dependencies = [
  "sha3",
  "thiserror 2.0.18",
  "tokio",
+]
+
+[[package]]
+name = "ethrex-replay"
+version = "35.0.0"
+dependencies = [
+ "clap",
+ "ethrex-replay-core",
+ "tikv-jemallocator",
+ "tokio",
+ "tracing",
+ "tracing-subscriber 0.3.23",
+]
+
+[[package]]
+name = "ethrex-replay-core"
+version = "35.0.0"
+dependencies = [
+ "bytes",
+ "charming",
+ "clap",
+ "ethrex-blockchain",
+ "ethrex-common",
+ "ethrex-config",
+ "ethrex-crypto",
+ "ethrex-guest-program",
+ "ethrex-l2",
+ "ethrex-l2-common",
+ "ethrex-l2-rpc",
+ "ethrex-levm",
+ "ethrex-p2p",
+ "ethrex-prover",
+ "ethrex-rlp",
+ "ethrex-rpc",
+ "ethrex-sdk",
+ "ethrex-storage",
+ "ethrex-storage-rollup",
+ "ethrex-trie",
+ "ethrex-vm",
+ "eyre",
+ "futures",
+ "futures-util",
+ "hex",
+ "lazy_static",
+ "libssz",
+ "reqwest 0.12.28",
+ "rkyv",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "sha3",
+ "tokio",
+ "tracing",
+ "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -4361,6 +4472,7 @@ dependencies = [
  "ethrex-l2-common",
  "ethrex-metrics",
  "ethrex-p2p",
+ "ethrex-quote-engine",
  "ethrex-rlp",
  "ethrex-rpc",
  "ethrex-storage",
@@ -4627,7 +4739,7 @@ dependencies = [
 [[package]]
 name = "ethrexdb"
 version = "0.5.0"
-source = "git+https://github.com/lambdaclass/ethrexdb.git?rev=16fadb3c8d875b80984b015278b0b99d6e00079d#16fadb3c8d875b80984b015278b0b99d6e00079d"
+source = "git+https://github.com/lambdaclass/ethrexdb.git?rev=2ad1b338ba594235c9577b7e4327305f2e6e9308#2ad1b338ba594235c9577b7e4327305f2e6e9308"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -5325,6 +5437,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "handlebars"
+version = "4.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "faa67bab9ff362228eb3d00bd024a4965d8231bbb7921167f0cfa66c6626b225"
+dependencies = [
+ "log",
+ "pest",
+ "pest_derive",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "hash32"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5822,7 +5948,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.3",
+ "socket2 0.5.10",
  "system-configuration 0.7.0",
  "tokio",
  "tower-service",
@@ -7435,7 +7561,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8769,6 +8895,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "pest_derive"
+version = "2.8.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11f486f1ea21e6c10ed15d5a7c77165d0ee443402f0780849d1768e7d9d6fe77"
+dependencies = [
+ "pest",
+ "pest_generator",
+]
+
+[[package]]
+name = "pest_generator"
+version = "2.8.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8040c4647b13b210a963c1ed407c1ff4fdfa01c31d6d2a098218702e6664f94f"
+dependencies = [
+ "pest",
+ "pest_meta",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
+]
+
+[[package]]
+name = "pest_meta"
+version = "2.8.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89815c69d36021a140146f26659a81d6c2afa33d216d736dd4be5381a7362220"
+dependencies = [
+ "pest",
+ "sha2",
+]
+
+[[package]]
 name = "petgraph"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9467,7 +9626,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash 2.1.2",
  "rustls 0.23.46",
- "socket2 0.6.3",
+ "socket2 0.5.10",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -9505,7 +9664,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.3",
+ "socket2 0.5.10",
  "tracing",
  "windows-sys 0.59.0",
 ]
@@ -10578,7 +10737,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -10673,7 +10832,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -13243,7 +13402,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

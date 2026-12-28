@@ -2,8 +2,10 @@
 members = [
   "benches",
   "cmd/ethrex",
+  "cmd/ethrex-replay",
   "crates/blockchain",
   "crates/blockchain/dev",
+  "crates/builder",
   "crates/common",
   "crates/common/rlp",
   "crates/common/trie",
@@ -12,6 +14,7 @@ members = [
   "crates/l2/common",
   "crates/l2/prover",
   "crates/prover",
+  "crates/replay",
   "crates/guest-program",
   "crates/l2/sdk",
   "crates/l2/sdk/contract_utils",
@@ -20,6 +23,8 @@ members = [
   "crates/networking/p2p",
   "crates/networking/rpc",
   "crates/storage",
+  "crates/quote",
+  "crates/quote/engine",
   "crates/vm",
   "crates/vm/levm",
   "tooling/runner",
@@ -38,11 +43,14 @@ members = [
 # which is x86-64-only (nasm + x86 asm) and cannot build on arm/macos. Keeping
 # it out of the root workspace keeps default builds, lint and Docker portable.
 # guest-program-v2 is a standalone workspace too, with its own lockfile.
+# tooling/lab/builder checks payloads with a second EVM, REVM, which ethrex must not depend on.
 # fuzz holds the cargo-fuzz targets, which need nightly; see docs/developers/l1/testing/rust.md.
 exclude = [
   "fuzz",
   "crates/guest-program-v2",
   "tooling/revm_comparison",
+  "tooling/lab/builder",
+  "tooling/lab/builder/integration",
   "tooling/zkevm_bench",
 ]
 resolver = "2"
@@ -98,6 +106,8 @@ ethrex-vm = { path = "./crates/vm", version = "35.0.0", default-features = false
 ethrex-levm = { path = "./crates/vm/levm", version = "35.0.0", default-features = false }
 ethrex-trie = { path = "./crates/common/trie", version = "35.0.0" }
 ethrex-rlp = { path = "./crates/common/rlp", version = "35.0.0" }
+ethrex-quote = { path = "./crates/quote", version = "35.0.0", default-features = false }
+ethrex-quote-engine = { path = "./crates/quote/engine", version = "35.0.0", default-features = false }
 ethrex-crypto = { path = "./crates/common/crypto", version = "35.0.0", default-features = false }
 ethrex-metrics = { path = "./crates/blockchain/metrics", version = "35.0.0" }
 ethrex-l2 = { path = "./crates/l2" }
