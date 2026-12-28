@@ -103,16 +103,16 @@ fn only_one_run_at_a_time() {
     // What systemd runs after that refusal must not start the node under the first run, nor under
     // a packing process that outlived its script.
     log(dir);
-    for alive in [true, false] {
-        if !alive {
-            first.kill().unwrap();
-            first.wait().unwrap();
-            assert_eq!(run(dir, &[]).status.code(), Some(75));
-        }
+    let node_stays_stopped = || {
+        assert_eq!(run(dir, &[]).status.code(), Some(75));
         assert!(run(dir, &["--start-node"]).status.success());
         assert!(log(dir).is_empty());
         assert!(dir.join("work/node-stopped").exists());
-    }
+    };
+    node_stays_stopped();
+    first.kill().unwrap();
+    first.wait().unwrap();
+    node_stays_stopped();
     let group = format!("-{}", first.id());
     let killed = Command::new("kill").args(["-KILL", "--", &group]).status();
     assert!(killed.unwrap().success());
