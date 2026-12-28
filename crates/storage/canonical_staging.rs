@@ -13,11 +13,18 @@
 //!   head may be there without being canonical.
 //! - Startup finds the marker after a crash and deletes those rows ([`discard`]) before anything
 //!   else reads the chain, and so does a publication that fails while the process goes on. The
-//!   rows go first and the marker last, so a crash on the way starts over.
+//!   rows go first and the marker last, so a crash on the way starts over. Rows of a chain that is
+//!   still being downloaded are the exception, see below.
 //!
 //! A chain that is still being downloaded can be staged as it arrives ([`EarlyRows`]), so that its
 //! publication only has to add the rows that are missing. Such rows are there for a long time, and
 //! canonical reads go on meanwhile, so the store hides everything above the head from them.
+//!
+//! These rows also say which headers a restarted download has already checked: every batch is
+//! written after its headers, and only once they are known to be linked. So a second record next to
+//! the marker ([`EARLY_ROWS_KEY`]) describes them, and startup keeps and hides rows that it covers
+//! completely ([`EarlyRows::restore`]). Whatever moves the head, publishes or deletes rows also
+//! deletes the record, and then startup deletes the rows as it does those of a publication.
 //!
 //! Batches reach the disk in order: a crash keeps a prefix of them, never a later one alone.
 //!
@@ -30,7 +37,9 @@ use std::sync::{
 };
 
 use ethrex_common::types::{BlockHash, BlockNumber};
-use ethrex_rlp::encode::RLPEncode;
+use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
+
+use rayon::prelude::*;
 
 use crate::{
     api::{
@@ -66,6 +75,9 @@ pub(crate) fn batch_rows() -> usize {
 
 /// Key of the marker in `MISC_VALUES`.
 pub const CANONICAL_STAGING_KEY: &[u8] = b"canonical_staging_v1";
+
+/// Key in `MISC_VALUES` of the record of the rows staged during a download.
+pub const EARLY_ROWS_KEY: &[u8] = b"canonical_early_rows_v1";
 
 /// Heights that may hold rows which are not canonical, where they are above the head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,14 +152,16 @@ pub(crate) fn stage(
     // Startup and failed publications leave no marker. If one is there all the same, the rows it
     // names must not be forgotten when it is replaced.
     discard(backend)?;
-    extend(backend, None, rows)
+    extend(backend, None, None, rows)
 }
 
 /// Like [`stage`], but keeps the rows that `staged` names, which the marker in the database must
-/// name as well.
+/// name as well. Writes `early`, the record of all early rows once these are there, with them. Then
+/// `rows` must fit in one batch.
 pub(crate) fn extend(
     backend: &dyn StorageBackend,
     mut staged: Option<StagingMarker>,
+    early: Option<&EarlyRun>,
     rows: impl Iterator<Item = (BlockNumber, BlockHash)>,
 ) -> Result<(), StoreError> {
     let mut rows = rows.peekable();
@@ -171,6 +185,9 @@ pub(crate) fn extend(
         if let Some(staged) = staged {
             staged.write(tx.as_mut())?;
         }
+        if let Some(early) = early {
+            tx.put(MISC_VALUES, EARLY_ROWS_KEY, &early.encode())?;
+        }
         crash_point!(CanonicalStageBeforeWrite);
         tx.commit()?;
         crash_point!(CanonicalStageAfterWrite);
@@ -189,13 +206,43 @@ pub(crate) const NO_CEILING: BlockNumber = BlockNumber::MAX;
 pub(crate) struct EarlyRows(Mutex<Option<EarlyRun>>);
 
 /// Consecutive rows, from one above the head.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct EarlyRun {
     rows: StagingMarker,
     /// Of all hashes, in order. The last one commits to the others already, as every block names
     /// its parent, so this only has to notice mistakes.
     digest: u64,
     tip: BlockHash,
+    /// Whether the rows on disk are known to be these. A run restored at startup is only the
+    /// record of them.
+    checked: bool,
+}
+
+/// Canonical rows read at once when a download resumes.
+const READ_ROWS: usize = 16_384;
+
+fn read_row(
+    view: &dyn StorageReadView,
+    number: BlockNumber,
+) -> Result<Option<BlockHash>, StoreError> {
+    view.get(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())?
+        .map(|bytes| BlockHash::decode(&bytes).map_err(StoreError::from))
+        .transpose()
+}
+
+/// The rows of `first..=last`, or `None` if one is missing.
+fn read_rows(
+    view: &dyn StorageReadView,
+    first: BlockNumber,
+    last: BlockNumber,
+) -> Result<Option<Vec<BlockHash>>, StoreError> {
+    let count = usize::try_from(last.saturating_sub(first).saturating_add(1))
+        .map_err(|_| StoreError::Custom("too many canonical rows".to_string()))?;
+    (0..count)
+        .into_par_iter()
+        .with_min_len(READ_ROWS)
+        .map(|offset| read_row(view, first + offset as u64))
+        .collect()
 }
 
 fn add_to_digest(digest: u64, hash: &BlockHash) -> u64 {
@@ -203,6 +250,38 @@ fn add_to_digest(digest: u64, hash: &BlockHash) -> u64 {
 }
 
 impl EarlyRun {
+    fn encode(&self) -> [u8; 56] {
+        let mut out = [0; 56];
+        out[..16].copy_from_slice(&self.rows.encode());
+        out[16..24].copy_from_slice(&self.digest.to_be_bytes());
+        out[24..].copy_from_slice(self.tip.as_bytes());
+        out
+    }
+
+    /// The record, unless there is none or it is not one of this version.
+    fn read(view: &dyn StorageReadView) -> Result<Option<Self>, StoreError> {
+        let Some(bytes) = view.get(MISC_VALUES, EARLY_ROWS_KEY)? else {
+            return Ok(None);
+        };
+        let Ok(bytes) = <[u8; 56]>::try_from(bytes.as_slice()) else {
+            return Ok(None);
+        };
+        let number = |at: usize| {
+            let mut buf = [0; 8];
+            buf.copy_from_slice(&bytes[at..at + 8]);
+            u64::from_be_bytes(buf)
+        };
+        Ok(Some(Self {
+            rows: StagingMarker {
+                first: number(0),
+                last: number(8),
+            },
+            digest: number(16),
+            tip: BlockHash::from_slice(&bytes[24..]),
+            checked: false,
+        }))
+    }
+
     /// Whether `chain`, by ascending height, has exactly these rows from the first one on.
     fn is_part_of(&self, chain: impl Iterator<Item = (BlockNumber, BlockHash)>) -> bool {
         let mut digest = 0;
@@ -225,50 +304,148 @@ impl EarlyRows {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Stages the rows of `hashes`, the blocks from `first` on. They must be linked to each other
-    /// and to those staged before, or else be the first ones above the head. Otherwise this returns
-    /// `false`, and the publication has to stage them. Sets `ceiling` to the head.
+    /// At startup: the rows that an interrupted download left, if the record covers all rows above
+    /// the head that the marker names. They must be hidden from then on. Otherwise deletes the
+    /// latter. Returns the rows, the head, and how many heights were deleted.
+    pub(crate) fn restore(
+        backend: &dyn StorageBackend,
+    ) -> Result<(Self, Option<BlockNumber>, u64), StoreError> {
+        let (run, head) = {
+            let view = backend.begin_read()?;
+            let head = read_head(view.as_ref())?;
+            let marker = StagingMarker::read(view.as_ref())?;
+            let run = EarlyRun::read(view.as_ref())?.filter(|run| {
+                Some(run.rows) == marker
+                    && head.and_then(|head| head.checked_add(1)) == Some(run.rows.first)
+            });
+            (run, head)
+        };
+        if run.is_none() {
+            return Ok((Self::default(), None, discard(backend)?));
+        }
+        Ok((Self(Mutex::new(run)), head, 0))
+    }
+
+    /// The staged rows from one above the head up to block `number`, by ascending height, if the
+    /// row of that block is `hash`. The headers of these blocks are stored and linked, from the
+    /// child of the canonical head on.
+    pub(crate) fn up_to(
+        &self,
+        backend: &dyn StorageBackend,
+        number: BlockNumber,
+        hash: BlockHash,
+    ) -> Result<Option<(BlockNumber, Vec<BlockHash>)>, StoreError> {
+        let mut guard = self.lock();
+        let Some(run) = guard.as_mut() else {
+            return Ok(None);
+        };
+        let rows = run.rows;
+        if number < rows.first || number > rows.last {
+            return Ok(None);
+        }
+        let view = backend.begin_read()?;
+        let head = read_head(view.as_ref())?;
+        if head.and_then(|head| head.checked_add(1)) != Some(rows.first)
+            || read_row(view.as_ref(), number)? != Some(hash)
+        {
+            return Ok(None);
+        }
+        let last = if run.checked { number } else { rows.last };
+        let hashes = read_rows(view.as_ref(), rows.first, last)?;
+        if !run.checked {
+            run.checked = hashes.as_ref().is_some_and(|hashes| {
+                run.is_part_of((rows.first..).zip(hashes.iter().copied()))
+            });
+            if !run.checked {
+                // The marker stays, so the publication replaces them.
+                *guard = None;
+                return Ok(None);
+            }
+        }
+        Ok(hashes.map(|mut hashes| {
+            let blocks = usize::try_from(number - rows.first).unwrap_or(usize::MAX);
+            hashes.truncate(blocks.saturating_add(1));
+            (rows.first, hashes)
+        }))
+    }
+
+    /// The highest row.
+    pub(crate) fn tip(&self) -> Option<(BlockNumber, BlockHash)> {
+        self.lock().as_ref().map(|run| (run.rows.last, run.tip))
+    }
+
+    /// Stages the rows of `hashes`, the blocks from `first` on, the first one a child of `parent`.
+    /// They must be linked to each other, and their headers stored. They have to follow the head or
+    /// rows staged before, some of which they may repeat. Otherwise this returns `false`, and the
+    /// publication has to stage them. Sets `ceiling` to the head.
     pub(crate) fn stage(
         &self,
         backend: &dyn StorageBackend,
         ceiling: &AtomicU64,
         first: BlockNumber,
+        parent: BlockHash,
         hashes: &[BlockHash],
     ) -> Result<bool, StoreError> {
-        let mut first = first;
-        for batch in hashes.chunks(batch_rows()) {
+        let (mut first, mut parent) = (first, parent);
+        for mut batch in hashes.chunks(batch_rows()) {
             let mut run = self.lock();
-            let (head, marker) = {
-                let view = backend.begin_read()?;
-                (
-                    read_head(view.as_ref())?,
-                    StagingMarker::read(view.as_ref())?,
-                )
-            };
-            let Some(head) = head else {
+            let view = backend.begin_read()?;
+            let marker = StagingMarker::read(view.as_ref())?;
+            let Some(head) = read_head(view.as_ref())? else {
                 return Ok(false);
             };
-            // If this fails, it is not known what was written, but the marker says what may be.
-            let previous = run
-                .take()
-                .filter(|run| run.rows.first > head && run.rows.last.checked_add(1) == Some(first));
-            if previous.is_none() && head.checked_add(1) != Some(first) {
+            // Rows at or below the head may have been replaced.
+            if run.as_ref().is_some_and(|run| run.rows.first <= head) {
+                *run = None;
+            }
+            // Skip what is there already, as after a restart whose checkpoint is behind the rows.
+            if let Some(rows) = run.as_ref().map(|run| run.rows)
+                && (rows.first..=rows.last).contains(&first)
+            {
+                let last = first
+                    .saturating_add(batch.len() as u64 - 1)
+                    .min(rows.last);
+                let known = read_rows(view.as_ref(), first, last)?;
+                if let Some(known) = known.filter(|known| batch.starts_with(known)) {
+                    let linked = first == rows.first
+                        || read_row(view.as_ref(), first - 1)? == Some(parent);
+                    if !linked {
+                        return Ok(false);
+                    }
+                    parent = known.last().copied().unwrap_or(parent);
+                    batch = &batch[known.len()..];
+                    first = last.saturating_add(1);
+                }
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            let follows = |run: &EarlyRun| {
+                run.rows.last.checked_add(1) == Some(first) && run.tip == parent
+            };
+            let after_head = head.checked_add(1) == Some(first)
+                && read_row(view.as_ref(), head)? == Some(parent);
+            drop(view);
+            if !run.as_ref().is_some_and(follows) && !after_head {
                 return Ok(false);
             }
-            ceiling.store(head, Ordering::Release);
-            let rows = || (first..).zip(batch.iter().copied());
-            extend(backend, marker, rows())?;
-            let mut next = previous.unwrap_or(EarlyRun {
+            // If this fails, it is not known what was written, but the marker says what may be.
+            let mut next = run.take().filter(follows).unwrap_or(EarlyRun {
                 rows: StagingMarker { first, last: first },
                 digest: 0,
-                tip: BlockHash::zero(),
+                tip: parent,
+                checked: true,
             });
+            let rows = || (first..).zip(batch.iter().copied());
             for (number, hash) in rows() {
                 next.rows.last = number;
                 next.digest = add_to_digest(next.digest, &hash);
                 next.tip = hash;
             }
+            ceiling.store(head, Ordering::Release);
+            extend(backend, marker, Some(&next), rows())?;
             first = next.rows.last.saturating_add(1);
+            parent = next.tip;
             *run = Some(next);
         }
         Ok(true)
@@ -288,8 +465,9 @@ pub(crate) fn take_early(
         return Ok(None);
     };
     let rows = run.rows;
-    // Rows between the head and these would be missing.
-    if latest.checked_add(1) != Some(rows.first)
+    // Rows between the head and these would be missing. Those of a run that was not checked may be.
+    if !run.checked
+        || latest.checked_add(1) != Some(rows.first)
         || rows.last > head
         || StagingMarker::read(backend.begin_read()?.as_ref())? != Some(rows)
         || !run.is_part_of(chain)
@@ -302,7 +480,14 @@ pub(crate) fn take_early(
 
 /// Makes staged rows canonical, in the batch that moves the head over them.
 pub(crate) fn publish(tx: &mut dyn StorageWriteBatch) -> Result<(), StoreError> {
-    tx.delete(MISC_VALUES, CANONICAL_STAGING_KEY)
+    tx.delete(MISC_VALUES, CANONICAL_STAGING_KEY)?;
+    forget_early(tx)
+}
+
+/// Deletes the record of early rows, in a batch after which they are no longer all there or no
+/// longer follow the head.
+pub(crate) fn forget_early(tx: &mut dyn StorageWriteBatch) -> Result<(), StoreError> {
+    tx.delete(MISC_VALUES, EARLY_ROWS_KEY)
 }
 
 fn read_head(view: &dyn StorageReadView) -> Result<Option<BlockNumber>, StoreError> {
@@ -321,12 +506,22 @@ fn read_head(view: &dyn StorageReadView) -> Result<Option<BlockNumber>, StoreErr
 /// Deletes the rows above the head that the marker, if there is one, covers, and the marker.
 /// Returns how many heights that was.
 pub(crate) fn discard(backend: &dyn StorageBackend) -> Result<u64, StoreError> {
-    let (marker, head) = {
+    let (marker, early, head) = {
         let view = backend.begin_read()?;
-        let Some(marker) = StagingMarker::read(view.as_ref())? else {
-            return Ok(0);
-        };
-        (marker, read_head(view.as_ref())?)
+        (
+            StagingMarker::read(view.as_ref())?,
+            view.get(MISC_VALUES, EARLY_ROWS_KEY)?.is_some(),
+            read_head(view.as_ref())?,
+        )
+    };
+    // The record goes before the first row does.
+    if early {
+        let mut tx = backend.begin_write()?;
+        forget_early(tx.as_mut())?;
+        tx.commit()?;
+    }
+    let Some(marker) = marker else {
+        return Ok(0);
     };
     // Without a head no row is canonical.
     let mut discarded = 0u64;
@@ -379,6 +574,9 @@ pub(crate) fn truncate(
     head: BlockNumber,
     latest: BlockNumber,
 ) -> Result<(), StoreError> {
+    if head < latest {
+        forget_early(tx)?;
+    }
     if defers_truncation(head, latest) {
         let staged = StagingMarker::read(backend.begin_read()?.as_ref())?;
         return StagingMarker {

@@ -201,6 +201,25 @@ impl SnapBlockSyncState {
         self.speculative_codes.mark_anchored();
     }
 
+    /// Installs `chain`, checked from above genesis up to `pivot` and given newest first.
+    fn install_checked_chain(
+        &mut self,
+        chain: &[(u64, H256)],
+        pivot: &BlockHeader,
+    ) -> Result<(), StoreError> {
+        if chain.len() <= self.block_hashes.len() {
+            return Ok(());
+        }
+        let Some(genesis) = self.store.get_canonical_block_hash_sync(0)? else {
+            return Ok(());
+        };
+        self.block_hashes = chain.iter().rev().map(|(_, hash)| *hash).collect();
+        self.verified_base_parent = Some((0, genesis));
+        self.verified_tip = Some((pivot.number, pivot.hash()));
+        self.verified_contiguous = true;
+        Ok(())
+    }
+
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub(crate) fn contiguity_metadata(
@@ -461,6 +480,7 @@ impl SnapBlockSyncState {
         block_headers_vec: Vec<BlockHeader>,
         checkpoint: H256,
         expected_rev: Option<u64>,
+        kind: HeaderBatch,
     ) -> Result<PersistHeadersOutcome, SyncError> {
         if self.persist_checkpoint {
             // Store the headers before the checkpoint that references them: a
@@ -470,7 +490,14 @@ impl SnapBlockSyncState {
             // authorization under `fcu_lock` before committing the checkpoint so a
             // concurrent superseding FCU can never have a stale checkpoint written over it.
             let wait = Wait::HeaderCommit.start();
-            self.store.add_block_headers(block_headers_vec).await?;
+            match kind {
+                HeaderBatch::Download => {
+                    store_downloaded_headers(&self.store, block_headers_vec).await?
+                }
+                HeaderBatch::PivotRefresh => {
+                    self.store.add_block_headers(block_headers_vec).await?
+                }
+            }
             drop(wait);
             let fcu_guard = self.store.lock_fcu().await;
             if let Some(target) = self.target.as_ref() {
@@ -523,7 +550,12 @@ impl SnapBlockSyncState {
             self.plan_header_contiguity(&block_headers_vec);
         let checkpoint = *block_hashes.last().ok_or(SyncError::InvalidRangeReceived)?;
         match self
-            .persist_headers_and_checkpoint_for_rev(block_headers_vec, checkpoint, expected_rev)
+            .persist_headers_and_checkpoint_for_rev(
+                block_headers_vec,
+                checkpoint,
+                expected_rev,
+                HeaderBatch::Download,
+            )
             .await?
         {
             PersistHeadersOutcome::Persisted(staged_tip) => {
@@ -657,7 +689,12 @@ impl SnapBlockSyncState {
                 self.plan_header_contiguity(&block_headers);
             let checkpoint = *block_hashes.last().ok_or(SyncError::InvalidRangeReceived)?;
             return match self
-                .persist_headers_and_checkpoint_for_rev(block_headers, checkpoint, approved_rev)
+                .persist_headers_and_checkpoint_for_rev(
+                    block_headers,
+                    checkpoint,
+                    approved_rev,
+                    HeaderBatch::PivotRefresh,
+                )
                 .await?
             {
                 PersistHeadersOutcome::Persisted(staged_tip) => {
@@ -970,7 +1007,12 @@ impl SnapBlockSyncState {
             );
         let checkpoint = *new_hashes.last().ok_or(SyncError::InvalidRangeReceived)?;
         match self
-            .persist_headers_and_checkpoint_for_rev(bridge_desc, checkpoint, approved_rev)
+            .persist_headers_and_checkpoint_for_rev(
+                bridge_desc,
+                checkpoint,
+                approved_rev,
+                HeaderBatch::PivotRefresh,
+            )
             .await?
         {
             PersistHeadersOutcome::Persisted(staged_tip) => {
@@ -1005,6 +1047,97 @@ impl SnapBlockSyncState {
             }
         }
     }
+}
+
+/// Why headers are stored.
+#[derive(Clone, Copy)]
+enum HeaderBatch {
+    /// The forward download of the chain.
+    Download,
+    /// A newer pivot. The last blocks may still be reorganized, so their canonical rows wait for
+    /// the publication.
+    PivotRefresh,
+}
+
+/// Stores headers of the forward download. On a node without a canonical chain it also writes
+/// their canonical rows ahead, if the headers are linked to each other and to those before. They
+/// tell a sync that resumes after a restart that this part of the chain has been checked.
+async fn store_downloaded_headers(
+    store: &Store,
+    headers: Vec<BlockHeader>,
+) -> Result<(), StoreError> {
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || {
+        let first = headers
+            .first()
+            .map(|header| (header.number, header.parent_hash))
+            .filter(|_| headers_form_contiguous_chain(&headers));
+        let hashes: Vec<H256> = headers.iter().map(BlockHeader::hash).collect();
+        store.add_block_headers_sync(headers)?;
+        if let Some((first, parent)) = first
+            && store.get_latest_block_number()? == 0
+        {
+            store.stage_canonical_hashes(first, parent, &hashes)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| StoreError::Custom(format!("header write join: {e}")))?
+}
+
+/// Blocks below the pivot whose canonical rows are left to the publication, as they may still be
+/// reorganized.
+const UNSTAGED_TAIL: u64 = 64;
+
+/// Writes the canonical rows of `chain`, checked from its first block above genesis up to the pivot
+/// and given newest first, that are not there yet. So the next restart does not check it again,
+/// also if this process found the headers without these rows.
+async fn stage_checked_chain(
+    store: &Store,
+    chain: &[(u64, H256)],
+) -> Result<(), SyncError> {
+    let Some(&(pivot, _)) = chain.first() else {
+        return Ok(());
+    };
+    let last = pivot.saturating_sub(UNSTAGED_TAIL);
+    // Those up to the highest staged block are there if it is in this chain.
+    let hash_at = |number: u64| {
+        let index = usize::try_from(pivot.checked_sub(number)?).ok()?;
+        chain.get(index).filter(|(n, _)| *n == number).map(|e| e.1)
+    };
+    let (staged, parent) = match store.staged_canonical_tip() {
+        Some((number, hash)) if hash_at(number) == Some(hash) => (number, hash),
+        _ => match store.get_canonical_block_hash_sync(0)? {
+            Some(genesis) => (0, genesis),
+            None => return Ok(()),
+        },
+    };
+    let missing: Vec<H256> = chain
+        .iter()
+        .rev()
+        .filter(|(number, _)| (staged.saturating_add(1)..=last).contains(number))
+        .map(|(_, hash)| *hash)
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        let blocks = missing.len();
+        let written =
+            store.stage_canonical_hashes(staged.saturating_add(1), parent, &missing)?;
+        info!(
+            blocks,
+            written,
+            elapsed_ms = started.elapsed().as_millis(),
+            "Recorded the checked header chain for later restarts"
+        );
+        Ok::<_, StoreError>(())
+    })
+    .await
+    .map_err(|e| StoreError::Custom(format!("canonical row write join: {e}")))??;
+    Ok(())
 }
 
 enum PersistHeadersOutcome {
@@ -1094,7 +1227,9 @@ async fn anchored_history(
     ) -> Result<(), SyncError> {
         let store_bg = store.clone();
         let retained = pw.retained;
-        let first = retained.first().map(|header| header.number);
+        let first = retained
+            .first()
+            .map(|header| (header.number, header.parent_hash));
         let batch_hashes = pw.batch_hashes;
         let checkpoint = batch_hashes.last().copied();
         // Offload the synchronous RLP-encoding + chain history WriteBatch commit to the blocking pool
@@ -1104,8 +1239,8 @@ async fn anchored_history(
             store_bg.add_block_headers_sync(retained)?;
             // Writing the canonical rows of the whole chain takes about a minute on Mainnet, which
             // would otherwise pass at the end of the sync, when nothing else is left to do.
-            if let Some(first) = first {
-                store_bg.stage_canonical_hashes(first, &batch_hashes)?;
+            if let Some((first, parent)) = first {
+                store_bg.stage_canonical_hashes(first, parent, &batch_hashes)?;
             }
             Ok::<_, StoreError>(batch_hashes)
         })
@@ -2797,7 +2932,7 @@ async fn sequential_snap(
                 // contiguity so `ensure_contiguous_pivot_chain` stays O(1) instead of rescanning
                 // 26M+ headers one-by-one from chain history.
                 let wait = Wait::HeaderCommit.start();
-                store.add_block_headers(headers_vec).await?;
+                store_downloaded_headers(&store, headers_vec).await?;
                 drop(wait);
                 block_sync_state.apply_header_contiguity(
                     &batch_hashes,
@@ -2924,6 +3059,12 @@ async fn sequential_snap(
             }
             return Ok(());
         };
+        if !uncommitted_escalation && anchor_height == 0 && store.get_latest_block_number()? == 0 {
+            // A resumed sync only had the headers downloaded since. With all of them the
+            // publication checks the chain in parallel instead of walking back to genesis.
+            block_sync_state.install_checked_chain(&verified_chain, &pivot_header)?;
+            stage_checked_chain(&store, &verified_chain).await?;
+        }
         let approved_rev = match target
             .resolve_eligibility_outside_lock_detailed(
                 &store,
@@ -7608,7 +7749,10 @@ async fn promote_staged_fullsync_headers(
 ///   `prefix_tip` matches `pivot_header`, and `prefix_base_parent` is already canonical in `store`,
 ///   returns `numbers_and_hashes` immediately with ZERO database header reloads (even for millions
 ///   of headers).
-/// - **Resumed checkpoint / rehydration path:** Walks locally stored headers in bounded
+/// - **Resumed download:** the canonical rows written ahead during the download, also by an earlier
+///   process, stand for headers that are stored and linked down to the canonical head, so once the
+///   chain reaches one of them the rest is read from there ([`Store::staged_canonical_hashes`]).
+/// - **Rehydration path:** Without such rows, walks locally stored headers in bounded
 ///   `spawn_blocking` batches of 4,096 (checking cancellation and `fcu_epoch` between batches,
 ///   with NO arbitrary 65,536 ceiling on locally stored headers so restarts at checkpoint 500,000+
 ///   succeed cleanly). Network P2P fetches are bounded separately (`MAX_REBUILD_P2P_BATCHES = 32`)
@@ -7702,6 +7846,10 @@ async fn ensure_contiguous_pivot_chain(
     let mut p2p_batches: usize = 0;
     const LOCAL_REHYDRATE_BATCH: usize = 4_096;
     const MAX_REBUILD_P2P_BATCHES: usize = 32;
+    const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
+    let started = Instant::now();
+    let first_num = expected_num;
+    let mut last_progress = started;
 
     loop {
         if target.is_cancelled() || store.fcu_epoch() != target.target_fcu_epoch {
@@ -7730,6 +7878,34 @@ async fn ensure_contiguous_pivot_chain(
         }
         if p2p_hit {
             continue;
+        }
+
+        let (rows_store, rows_num, rows_hash) = (store.clone(), expected_num, cursor);
+        let staged = tokio::task::spawn_blocking(move || {
+            rows_store.staged_canonical_hashes(rows_num, rows_hash)
+        })
+        .await
+        .map_err(|e| {
+            SyncError::Store(ethrex_storage::error::StoreError::Custom(e.to_string()))
+        })??;
+        if let Some((first, hashes)) = staged {
+            info!(
+                blocks = hashes.len(),
+                walked = first_num.saturating_sub(expected_num),
+                elapsed_ms = started.elapsed().as_millis(),
+                "Resumed the header chain that was checked while it was downloaded"
+            );
+            rebuilt.extend((first..).zip(hashes).collect::<Vec<_>>().into_iter().rev());
+            return Ok(Some((rebuilt, first.saturating_sub(1))));
+        }
+        if last_progress.elapsed() >= PROGRESS_INTERVAL {
+            last_progress = Instant::now();
+            info!(
+                checked = first_num.saturating_sub(expected_num),
+                remaining = expected_num,
+                elapsed_s = started.elapsed().as_secs(),
+                "Checking the stored header chain below the snap pivot"
+            );
         }
 
         // Walk up to `LOCAL_REHYDRATE_BATCH` locally stored headers on a blocking worker thread
