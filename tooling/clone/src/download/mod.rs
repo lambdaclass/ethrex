@@ -791,6 +791,10 @@ pub(crate) fn check_history(
         "clients need the body and receipts of block {}",
         header.number
     );
+    // Genesis needs neither.
+    if first == 1 {
+        first = 0;
+    }
     eprintln!("clone: clients can import bodies and receipts from block {first}");
     Ok(first)
 }
