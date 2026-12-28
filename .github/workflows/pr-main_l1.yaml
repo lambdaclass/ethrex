@@ -213,10 +213,12 @@ jobs:
             -p ethrex-rpc -p ethrex-p2p -- -D warnings
 
       # A filter or a feature gate that matches nothing passes without running a test, so a test
-      # binary that runs none is an error.
+      # binary that runs none is an error. Raise the file-descriptor soft limit and cap storage
+      # test parallelism so concurrent RocksDB + tx_locator_v2 (256 buckets) tests do not hit EMFILE.
       - name: Run archive and storage safety tests
         shell: bash
         run: |
+          ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn)" || true
           run_tests() {
             local log="$RUNNER_TEMP/archive-safety.log"
             cargo test --locked "$@" 2>&1 | tee "$log"
@@ -225,7 +227,7 @@ jobs:
               exit 1
             fi
           }
-          run_tests -p ethrex-storage --features rocksdb,ethrexdb --lib
+          run_tests -p ethrex-storage --features rocksdb,ethrexdb --lib -- --test-threads=8
           run_tests -p ethrex --features archive,ethrexdb \
             --test archive_datadir_guards --test ethrexdb_default_cutover --test storage_crash_matrix
           run_tests -p ethrex --features archive,ethrexdb --lib archive
