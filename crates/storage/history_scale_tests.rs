@@ -845,7 +845,7 @@ async fn a_restart_before_the_publication_is_harmless() {
 async fn damaged_or_outdated_download_rows_are_not_resumed() {
     let headers = header_chain_at(17, CRASH_BLOCKS);
     let tip = (6_000, headers[5_999].hash());
-    for case in ["missing row", "other row", "bad record"] {
+    for case in ["missing row", "other row", "bad record", "other marker"] {
         let dir = tempfile::tempdir().unwrap();
         let store = open(dir.path()).await;
         store.add_block_headers_sync(headers.clone()).unwrap();
@@ -857,9 +857,15 @@ async fn damaged_or_outdated_download_rows_are_not_resumed() {
             "other row" => tx
                 .put(CANONICAL_BLOCK_HASHES, &row, &tip.1.encode_to_vec())
                 .unwrap(),
-            _ => tx
+            "bad record" => tx
                 .put(MISC_VALUES, canonical_staging::EARLY_ROWS_KEY, b"short")
                 .unwrap(),
+            _ => StagingMarker {
+                first: 1,
+                last: 6_001,
+            }
+            .write(tx.as_mut())
+            .unwrap(),
         }
         tx.commit().unwrap();
         drop(tx);
@@ -889,20 +895,24 @@ async fn a_crash_with_rows_staged_during_a_download_never_shows_a_partial_chain(
     let headers = header_chain(CRASH_BLOCKS);
     let base = tempfile::tempdir().unwrap();
     datadir_before_publication(base.path(), &headers).await;
-    for (crash_at, published) in [
-        ("canonical-stage-before-write:2", false),
-        ("canonical-stage-after-write:2", false),
+    for (crash_at, published, kept) in [
+        ("canonical-stage-before-write:2", false, 4_000),
+        ("canonical-stage-after-write:2", false, 8_000),
         // The rows that the publication adds.
-        ("canonical-stage-before-write:4", false),
-        ("canonical-stage-after-write:4", false),
-        ("forkchoice-before-write:1", false),
-        ("forkchoice-after-write:1", true),
+        ("canonical-stage-before-write:4", false, 12_000),
+        ("canonical-stage-after-write:4", false, 0),
+        ("forkchoice-before-write:1", false, 0),
+        ("forkchoice-after-write:1", true, 0),
     ] {
         let dir = tempfile::tempdir().unwrap();
         copy_dir(base.path(), dir.path());
         let mut command = child("publication_child", dir.path(), crash_at);
         command.env(CRASH_EARLY, "1");
         crash_child(command, crash_at);
+        let reopened = tempfile::tempdir().unwrap();
+        copy_dir(dir.path(), reopened.path());
+        let tip = open(reopened.path()).await.staged_canonical_tip();
+        assert_eq!(tip.map_or(0, |(tip, _)| tip), kept, "{crash_at}");
         recover(
             dir.path(),
             &headers,

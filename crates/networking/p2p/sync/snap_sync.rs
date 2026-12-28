@@ -8490,6 +8490,12 @@ async fn preauthorize_ethrexdb_snap_pivot(
             pivot_hash = %format!("{:#x}", pivot_header.hash()),
             "Skipping EthrexDB snap pivot activation: could not establish contiguous canonical header chain"
         );
+        // Otherwise the next cycle would take the same rows for a checked chain, and end here again.
+        // Without them it walks the chain and downloads the headers that are missing.
+        let rows_store = store.clone();
+        tokio::task::spawn_blocking(move || rows_store.discard_staged_canonical_hashes())
+            .await
+            .map_err(|e| StoreError::Custom(format!("canonical row deletion join: {e}")))??;
         return Ok(None);
     };
     let validate_ms = u64::try_from(val_t0.elapsed().as_millis()).unwrap_or(u64::MAX);

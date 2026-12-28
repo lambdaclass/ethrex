@@ -3961,6 +3961,15 @@ impl FcuCommitContext {
         self.discard_staged_canonical_rows_locked(&mut self.early_rows.lock());
     }
 
+    /// After startup moved the head to `head`. Rows restored for the old one do not follow it.
+    fn startup_moved_head(&self, head: BlockNumber) {
+        let mut early = self.early_rows.lock();
+        if self.canonical_ceiling.load(Ordering::Acquire) != canonical_staging::NO_CEILING {
+            *early = None;
+            self.canonical_ceiling.store(head, Ordering::Release);
+        }
+    }
+
     /// After a publication failed. Rows staged while the chain is downloaded stay, unless it had
     /// taken them already.
     fn discard_rows_of_failed_publication(&self, early: &mut Option<canonical_staging::EarlyRun>) {
@@ -5865,6 +5874,13 @@ impl Store {
             parent,
             hashes,
         )
+    }
+
+    /// Deletes the rows of [`Self::stage_canonical_hashes`], after a chain with them turned out not
+    /// to be stored completely, so that the next attempt checks every header. Blocks while it does.
+    pub fn discard_staged_canonical_hashes(&self) -> Result<(), StoreError> {
+        self.fcu_commit_ctx.discard_staged_canonical_rows();
+        self.check_canonical_rows_deleted()
     }
 
     /// The highest block passed to [`Self::stage_canonical_hashes`], also by an earlier process.
@@ -10211,6 +10227,9 @@ impl Store {
             )?;
         }
         canonical_staging::truncate(self.backend.as_ref(), tx.as_mut(), target_num, rocks_latest)?;
+        if target_num != rocks_latest {
+            canonical_staging::forget_early(tx.as_mut())?;
+        }
         tx.put(
             CANONICAL_BLOCK_HASHES,
             &target_num.to_le_bytes(),
@@ -10247,6 +10266,9 @@ impl Store {
             write_flushed_upto(tx.as_mut(), target_num)?;
         }
         self.commit_startup_head(tx.as_mut())?;
+        if target_num != rocks_latest {
+            self.fcu_commit_ctx.startup_moved_head(target_num);
+        }
 
         if let Some(flushed) = current_flushed
             && flushed > target_num
@@ -21320,6 +21342,9 @@ impl Store {
                 buf.reset_flushed_upto(head);
             }
             crash_point!(AnchorAfterWrite, Some(head), detail);
+            if reanchor && head != latest {
+                self.fcu_commit_ctx.startup_moved_head(head);
+            }
             if reanchor && canonical_staging::defers_truncation(head, latest) {
                 self.fcu_commit_ctx.discard_staged_canonical_rows();
                 self.check_canonical_rows_deleted()?;
