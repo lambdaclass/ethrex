@@ -540,6 +540,14 @@ pub async fn init_l2(
             "Active snap-serving blocking work did not finish within L2 shutdown drain budget"
         );
     }
+    // The witness builder has a thread of its own that nothing else joins: left running, it would
+    // still use the database while the process exits.
+    let witness_blockchain = Arc::clone(&blockchain);
+    if let Err(err) =
+        tokio::task::spawn_blocking(move || witness_blockchain.shutdown_witness_worker()).await
+    {
+        tracing::error!("Failed to stop the execution witness builds: {err}");
+    }
     if let Some(ref p2p_ctx) = p2p_context {
         let peer_handler = peer_handler.ok_or_eyre("Peer handler not initialized")?;
         stop_discovery_at_shutdown(p2p_ctx, &shared_local_node).await;
