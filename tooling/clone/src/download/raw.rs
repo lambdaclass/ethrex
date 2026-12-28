@@ -4,7 +4,7 @@
 //! hashes that the database keeps next to the accounts and slots, see the design document.
 use super::{Sidecar, Target, bad, check_history, check_logs};
 use crate::{bundle, timed};
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use ethrex_storage::{CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_STATE_FILENAME};
 use std::{
     collections::HashSet,
@@ -12,6 +12,10 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::Path,
 };
+
+/// The storage engine reports damage and a lack of memory or file handles alike. The files are what
+/// the publisher signed, so do not blame them, and keep the download.
+const UNSURE: &str = "the files are the ones that were signed, but checking them failed. If this happens again and is no local problem, start over with --discard-partial and name another snapshot with --manifest";
 
 /// Turn the downloaded files at `dir` into a checked datadir. `history_from` is the first block
 /// whose body and receipts the publisher claims to have checked.
@@ -38,7 +42,7 @@ pub(super) fn adopt(
 
 fn check_state(dir: &Path, target: &Target<'_>, deep: bool) -> Result<()> {
     let path = dir.join(ETHREXDB_STATE_FILENAME);
-    let db = crate::open(&path).map_err(bad)?;
+    let db = crate::open(&path).context(UNSURE)?;
     let head = db.durable_head().block;
     if (head.number, head.hash.0) != (target.header.number, target.hash.0) {
         return Err(bad("the state is of another block"));
@@ -46,13 +50,15 @@ fn check_state(dir: &Path, target: &Target<'_>, deep: bool) -> Result<()> {
     let root = if deep {
         // Includes the other branch.
         timed("checked state pages and root", || {
-            db.scrub_all_pages().map_err(bad)
+            db.scrub_all_pages().context(UNSURE)
         })?;
         head.state_root
     } else {
-        timed("audited state pages", || db.audit_allocator().map_err(bad))?;
+        timed("audited state pages", || {
+            db.audit_allocator().context(UNSURE)
+        })?;
         timed("recomputed state root", || {
-            db.verify_inline_merkle_v2().map_err(bad)
+            db.verify_inline_merkle_v2().context(UNSURE)
         })?
     };
     if root.0 != target.header.state_root.0 {
@@ -66,7 +72,7 @@ fn check_state(dir: &Path, target: &Target<'_>, deep: bool) -> Result<()> {
 /// History files, all headers back to genesis, stored bodies and receipts, and the bytecode of every
 /// account.
 fn check_rest(dir: &Path, target: &Target<'_>, history_from: u64) -> Result<()> {
-    let (store, anchor, _) = bundle::mount(dir).map_err(bad)?;
+    let (store, anchor, _) = bundle::mount(dir).context(UNSURE)?;
     let expected = bundle::Anchor::new(
         target.genesis.config.chain_id,
         target.genesis.get_block().hash(),
@@ -77,7 +83,7 @@ fn check_rest(dir: &Path, target: &Target<'_>, history_from: u64) -> Result<()> 
         return Err(bad("the database is of another chain or block"));
     }
     let first = timed("checked recent history", || {
-        check_history(dir, target.header, history_from).map_err(bad)
+        check_history(dir, target.header, history_from).context(UNSURE)
     })?;
     if first > history_from {
         return Err(bad(format!(

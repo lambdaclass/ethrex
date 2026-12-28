@@ -241,19 +241,25 @@ impl Trust {
         ))
     }
 
-    /// Time of the newest finalized slot that a beacon node reports.
-    fn finalized_time(&self) -> Option<u64> {
+    /// Time of the newest finalized slot that a beacon node reports. One of them has to. With
+    /// --block-hash there is only the local clock.
+    fn finalized_time(&self) -> Result<Option<u64>> {
         let Self::Beacon(nodes) = self else {
-            return None;
+            return Ok(None);
         };
-        let times = nodes.iter().filter_map(|node| match node.finalized_time() {
-            Ok(time) => Some(time),
-            Err(err) => {
-                eprintln!("clone: measuring the snapshot's age with the local clock only: {err:#}");
-                None
+        let (mut newest, mut failure) = (None, None);
+        for node in nodes {
+            match node.finalized_time() {
+                Ok(time) => newest = newest.max(Some(time)),
+                Err(err) => failure = Some(err),
             }
-        });
-        times.max()
+        }
+        match failure {
+            Some(err) if newest.is_none() => {
+                Err(err).context("no beacon node says what its newest finalized slot is")
+            }
+            _ => Ok(newest),
+        }
     }
 
     /// Whether the candidate's block is final. The reason is for the user.
@@ -681,14 +687,14 @@ fn choose(
     let mut candidates = parse_index(&raw)?;
     // A local clock that is behind must not make an old snapshot look new.
     let clock = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let now = clock.max(trust.finalized_time().unwrap_or_default());
+    let now = clock.max(trust.finalized_time()?.unwrap_or_default());
     let usable = |candidate: &mut Candidate| -> Result<std::result::Result<(), String>> {
         let age = now.saturating_sub(candidate.header.timestamp) / 86_400;
         if age >= args.max_age_days.max(1) {
             return Ok(Err(format!("{age} days old, see --max-age-days")));
         }
         if let Some(key) = &args.trusted_key {
-            match check_signature(source, key, &candidate.manifest, own)? {
+            match check_signature(source, key, candidate, own, args.require_history_from)? {
                 Ok(first) => candidate.signed_history = first,
                 Err(why) => return Ok(Err(why)),
             }
@@ -754,14 +760,15 @@ fn choose(
 fn check_signature(
     source: &dyn Source,
     key: &TrustedKey,
-    manifest: &str,
+    candidate: &Candidate,
     (config, data_epoch): (&ChainConfig, Option<&str>),
+    history_wanted: Option<u64>,
 ) -> Result<std::result::Result<u64, String>> {
-    let name = sign::object_name(manifest);
+    let name = sign::object_name(&candidate.manifest);
     let stop = AtomicBool::new(false);
     // Some hosts answer with a web page instead of "not found".
     match fetch::get_with_retry(source, &name, MAX_INDEX, &stop, |_| Ok(())) {
-        Ok(signature) => Ok(match key.check(manifest, &signature) {
+        Ok(signature) => Ok(match key.check(&candidate.manifest, &signature) {
             None => Err("not signed with --trusted-key".into()),
             Some(statement) if statement.chain_config != *config => Err(
                 "made with another chain configuration. Without --trusted-key the database is built with your own".into(),
@@ -771,7 +778,15 @@ fn check_signature(
                 "made under data epoch {:?}, but this node uses {data_epoch:?}. Without --trusted-key the database is built anew",
                 statement.data_epoch
             )),
-            Some(statement) => Ok(statement.history_from),
+            Some(statement) if statement.history_from > candidate.header.number => {
+                Err("the publisher checked no history".into())
+            }
+            Some(statement) => match (statement.history_from, history_wanted) {
+                (first, Some(wanted)) if first > wanted => Err(format!(
+                    "it has bodies and receipts from block {first} on, not from {wanted}"
+                )),
+                (first, _) => Ok(first),
+            },
         }),
         Err(err) if !err.retry => Ok(Err(format!("no signature for --trusted-key: {err}"))),
         Err(err) => Err(err).context("read the snapshot's signature"),

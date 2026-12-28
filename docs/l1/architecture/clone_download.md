@@ -186,7 +186,8 @@ With `--trusted-key` the client
    or data epoch than its own, and never falls back to rebuilding. A node discards a datadir of
    another epoch, so its own epoch must not be written over older data,
 2. still requires the block to be finalized and recent. The age is measured against the local clock
-   or the newest finalized slot, whichever is later. An older signed snapshot within
+   or the newest finalized slot, whichever is later. At least one beacon node has to report that
+   slot. With `--block-hash` there is only the local clock. An older signed snapshot within
    `--max-age-days` can still be served by a hostile host. The command prints the age,
 3. downloads and hashes the files as usual, and removes any other file from the directory,
 4. audits the page allocator, and recomputes the state root and all storage roots from the accounts
@@ -194,7 +195,9 @@ With `--trusted-key` the client
 5. at the same time checks the files as `pack-dir` does: checksums of the history, every header back to
    genesis, stored bodies, the bytecode file and the bytecode of every account, no unfinished
    rewind or publication. It also checks the receipts as far back as the publisher claims,
-6. writes its own node record, syncs all files and renames the directory into place.
+6. deletes and remembers the snapshot only for a clear contradiction to the block or the
+   statement. Other failures of these checks can have local causes, so the download is kept,
+7. writes its own node record, syncs all files and renames the directory into place.
 
 `--deep-verify` also decodes everything stored next to the accounts and slots and checks its
 structure. It takes several minutes more.

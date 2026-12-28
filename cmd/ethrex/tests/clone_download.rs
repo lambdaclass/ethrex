@@ -363,6 +363,9 @@ fn beacon(genesis_time: u64, blocks: &[Block]) -> String {
                 serde_json::json!({"data": {"genesis_time": genesis_time.to_string()}})
             }
             "/eth/v1/config/spec" => serde_json::json!({"data": {"SECONDS_PER_SLOT": "12"}}),
+            "/eth/v1/beacon/headers/finalized" => serde_json::json!({
+                "data": {"header": {"message": {"slot": headers.len().to_string()}}}
+            }),
             path => {
                 let slot = path.strip_prefix("/eth/v1/beacon/blinded_blocks/")?;
                 let header = headers.get(slot.parse::<usize>().ok()?.checked_sub(1)?)?;
@@ -1547,8 +1550,9 @@ async fn a_signature_does_not_replace_the_state_root() {
     sign(&chain, "rewind", 0);
     failed(
         chain.download(&server, "from-rewind", &trusted),
-        "is invalid",
+        "unfinished L2 rewind",
     );
+    assert!(!chain.path("from-rewind").exists());
 }
 
 /// A wrong receipt is not something to sign.
@@ -1598,13 +1602,16 @@ async fn signed_files_are_checked_all_the_same() {
     let hash = format!("{:#x}", chain.head().hash());
     let trusted = ["--block-hash", &hash, "--trusted-key", TRUSTED_KEY];
     let open = |dir: PathBuf| Store::new(dir, EngineType::EthrexDbPureRust).unwrap();
-    let refused = |server: &str, name: &str, reason: &str| {
+    // Only what surely contradicts the block is deleted.
+    let refused = |server: &str, name: &str, reason: &str, sure: bool| {
         sign(&chain, name, 0);
         let destination = format!("from-{name}");
         let output = chain.download(server, &destination, &trusted);
         assert!(text(&output).contains(reason), "{name}: {}", text(&output));
-        failed(output, "is invalid");
+        failed(output, if sure { "is invalid" } else { "was kept" });
         assert!(!chain.path(&destination).exists());
+        let archive = format!(".ethrex-clone-download-{destination}/archive");
+        assert_eq!(chain.path(&archive).exists(), !sure);
     };
 
     // A page that nobody owns. The accounts and slots are all right.
@@ -1625,6 +1632,7 @@ async fn signed_files_are_checked_all_the_same() {
         &server,
         "allocator",
         "clone: the snapshot could not be used",
+        false,
     );
 
     let server = chain
@@ -1636,7 +1644,7 @@ async fn signed_files_are_checked_all_the_same() {
             fs::write(path, file).unwrap();
         })
         .await;
-    refused(&server, "code", "odeSlab");
+    refused(&server, "code", "odeSlab", false);
 
     let server = chain
         .forge("header", async |dir| {
@@ -1650,7 +1658,7 @@ async fn signed_files_are_checked_all_the_same() {
             store.shutdown().await.unwrap();
         })
         .await;
-    refused(&server, "header", "headers lead from genesis");
+    refused(&server, "header", "headers lead from genesis", false);
 
     let server = chain
         .forge("receipt", async |dir| {
@@ -1662,7 +1670,7 @@ async fn signed_files_are_checked_all_the_same() {
             store.shutdown().await.unwrap();
         })
         .await;
-    refused(&server, "receipt", "it is good from 31 only");
+    refused(&server, "receipt", "it is good from 31 only", true);
 
     // What cannot fit this node is refused before the download.
     let server = chain.forge("other", async |_| {}).await;
@@ -1682,4 +1690,38 @@ async fn signed_files_are_checked_all_the_same() {
         statement["data_epoch"] = serde_json::Value::Null;
     });
     early("data epoch");
+    sign(&chain, "other", SNAPSHOT as u64 + 1);
+    early("checked no history");
+}
+
+/// Too few file handles look like damaged files. The download must survive that at any point.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lack_of_file_handles_keeps_a_signed_download() {
+    let chain = Fixture::new(TAIL + 1).await;
+    let hash = format!("{:#x}", chain.head().hash());
+    let server = chain.forge("honest", async |_| {}).await;
+    sign(&chain, "honest", 0);
+    let staging = chain.path(".ethrex-clone-download-copy");
+    let mut failed_checks = 0;
+    for limit in (12..1_024).step_by(4) {
+        let output = Command::new("bash")
+            .args(["-c", "ulimit -n $0 && exec \"$@\"", &limit.to_string()])
+            .args([env!("CARGO_BIN_EXE_ethrex"), "clone", "download", &server])
+            .args(["copy", "--network", "genesis.json", "--jobs", "1"])
+            .args(["--max-age-days", "100000", "--block-hash", &hash])
+            .args(["--trusted-key", TRUSTED_KEY])
+            .current_dir(chain.tmp.path())
+            .env("ETHREXDB_IO_BACKEND", "posix")
+            .output()
+            .unwrap();
+        if output.status.success() {
+            assert!(failed_checks > 0, "no limit made the checks fail");
+            return;
+        }
+        let text = text(&output);
+        assert!(!text.contains("is invalid"), "limit {limit}: {text}");
+        assert!(!staging.join("rejected").exists(), "limit {limit}");
+        failed_checks += usize::from(text.contains("but checking them failed"));
+    }
+    panic!("the download never succeeded");
 }
