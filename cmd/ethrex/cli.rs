@@ -2646,6 +2646,14 @@ pub async fn check_db(
     if is_memory_datadir(datadir) || !has_valid_db(datadir) {
         return Err(eyre::eyre!("no ethrex database found at {datadir:?}"));
     }
+    #[cfg(not(feature = "ethrexdb"))]
+    {
+        let _ = opts;
+        Err(eyre::eyre!(
+            "check-db needs a binary built with the `ethrexdb` feature"
+        ))
+    }
+    #[cfg(feature = "ethrexdb")]
     {
         info!("Checking database at {datadir:?} (read-only)");
         let path = datadir.to_path_buf();

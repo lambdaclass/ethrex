@@ -250,7 +250,7 @@ fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
     // The rows it names may be above the head and not canonical.
     ensure!(
         !store.has_pending_canonical_staging()?,
-        "unfinished sync publication; start the node, then stop it cleanly"
+        "unfinished sync publication; let the node finish syncing, then stop it cleanly"
     );
     timed("checked history files", || {
         Ok(verify_pure_rust_history_readonly(dir)?)
