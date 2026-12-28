@@ -241,6 +241,11 @@ class R2Settings:
             RCLONE_CONFIG_R2_PROVIDER="Cloudflare",
             RCLONE_CONFIG_R2_REGION="auto",
             RCLONE_CONFIG_R2_NO_CHECK_BUCKET="true",
+            # R2 answers an upload with a version id, and rclone 1.60 then sends a HEAD with
+            # `?versionId=` for the object, which R2 refuses with 501 NotImplemented. That HEAD
+            # only confirms the size, which `Publisher.verify_objects` checks for every object
+            # before the manifest lists it.
+            RCLONE_CONFIG_R2_NO_HEAD="true",
             RCLONE_CONFIG_R2_ENDPOINT=self._values["R2_ENDPOINT_URL"],
             RCLONE_CONFIG_R2_ACCESS_KEY_ID=self._values["R2_ACCESS_KEY_ID"],
             RCLONE_CONFIG_R2_SECRET_ACCESS_KEY=self._values["R2_SECRET_ACCESS_KEY"],
@@ -2802,6 +2807,14 @@ class SecretsTest(unittest.TestCase):
             self.assertIn("--dry-run", arguments)
             self.assertNotIn("api-key-value", printed + arguments)
             self.assertEqual(found, url)
+
+    def test_rclone_sends_no_version_id_to_the_bucket(self) -> None:
+        ambient = {"RCLONE_CONFIG_R2_NO_HEAD": "false", "RCLONE_S3_VERSIONS": "true"}
+        with unittest.mock.patch.dict(os.environ, ambient):
+            environ = load_r2_env(None, self.VALUES).rclone_environ()
+        self.assertEqual(environ["RCLONE_CONFIG_R2_NO_HEAD"], "true")
+        # With versions on, listings and downloads would send version ids too.
+        self.assertNotIn("RCLONE_S3_VERSIONS", environ)
 
     def test_rclone_failures_are_redacted(self) -> None:
         settings = load_r2_env(None, self.VALUES)
