@@ -2187,7 +2187,8 @@ fn run_reorg_replay(
 ) -> Result<(), InvalidForkChoice> {
     #[cfg(feature = "metrics")]
     let mut first_block = true;
-    for (number, block_hash) in replay_iter {
+    let mut replay = replay_iter.into_iter();
+    while let Some((number, block_hash)) = replay.next() {
         let mut block = match handle.block_on(store.get_block_by_hash(block_hash))? {
             Some(b) => b,
             // A body this node does not hold is missing data, not proof that the branch
@@ -2213,10 +2214,17 @@ fn run_reorg_replay(
             // `parent_hash` is the last block we replayed successfully (or the
             // pivot for the first iteration), i.e. the deepest still-valid head
             // on the new chain; normalize PoW ancestors to zero per Engine API.
-            return Err(map_chain_error_for_fcu(
-                e,
-                engine_latest_valid_hash(store, parent_hash),
-            ));
+            let error = map_chain_error_for_fcu(e, engine_latest_valid_hash(store, parent_hash));
+            if matches!(error, InvalidForkChoice::InvalidAncestor(_)) {
+                let descendants = replay.map(|(_, hash)| hash).collect();
+                handle.block_on(record_invalid_branch(
+                    store,
+                    block_hash,
+                    descendants,
+                    parent_hash,
+                ));
+            }
+            return Err(error);
         }
         #[cfg(feature = "metrics")]
         if let Some(start) = reconcile_start {
@@ -2230,6 +2238,39 @@ fn run_reorg_replay(
         }
     }
     Ok(())
+}
+
+/// Records a side-chain block whose replay proved it invalid, and the blocks replayed after it,
+/// as `engine_newPayload` does: the next payload on that branch is answered `INVALID` instead of
+/// being stashed, and the next update to it does not replay it all again.
+///
+/// Such a record outlives the request and rejects the branch for good. So it is only made for a
+/// block that this node never executed: one that it did validate and that fails now, as when the
+/// node returns to a chain that it left, tells of a wrongly rebuilt state, not of a bad block.
+async fn record_invalid_branch(
+    store: &Store,
+    bad_block: BlockHash,
+    descendants: Vec<BlockHash>,
+    latest_valid: BlockHash,
+) {
+    let recorded = async {
+        if !store.try_is_block_stashed_accepted(bad_block)? {
+            warn!(%bad_block, "deep-reorg: a block that was not stashed unexecuted failed its replay; not recording it as invalid");
+            return Ok(());
+        }
+        let invalid = std::iter::once(bad_block).chain(descendants);
+        store
+            .set_latest_valid_ancestors(invalid, latest_valid)
+            .await?;
+        if let Some(block) = store.get_block_by_hash(bad_block).await? {
+            store.add_bad_block(block).await?;
+        }
+        Ok::<_, StoreError>(())
+    };
+    // The answer is INVALID either way. Without the record the branch is replayed again.
+    if let Err(error) = recorded.await {
+        error!(%bad_block, %error, "deep-reorg: failed to record an invalid branch");
+    }
 }
 
 /// Undoes a deep-reorg pass that does not publish its head: puts back the current chain's
