@@ -1682,9 +1682,12 @@ fn state_file_bytes(datadir: &Path) -> u64 {
     std::fs::metadata(datadir.join("ethrexdb.dat")).map_or(0, |meta| meta.len())
 }
 
-/// Bytes of the EthrexDB bytecode file, 0 when the database has none.
+/// Bytes of bytecode records in the EthrexDB bytecode file, 0 when the database has none. A new
+/// file already has its header.
 fn code_file_bytes(datadir: &Path) -> u64 {
-    std::fs::metadata(datadir.join("ethrexdb.code")).map_or(0, |meta| meta.len())
+    const FILE_HEADER_BYTES: u64 = 64;
+    std::fs::metadata(datadir.join("ethrexdb.code"))
+        .map_or(0, |meta| meta.len().saturating_sub(FILE_HEADER_BYTES))
 }
 
 /// Owns an atomically created temporary directory and removes only that directory on drop.

@@ -5779,7 +5779,9 @@ pub fn warm_up_execution_runtime() {
     #[cfg(feature = "rayon")]
     {
         std::hint::black_box(read_ahead_pool());
-        std::hint::black_box(read_ahead_fetch_pool());
+        for lane in 0..READ_AHEAD_THREADS {
+            std::hint::black_box(read_ahead_fetch_pool(lane));
+        }
         // On `<= 7`-CPU hosts (`wave2_pool_threads <= 1`), warm blocks run Wave-2 inline on
         // `warmer-coord` without needing `wave2_rewarm_pool`; keep it lazy there so low-core
         // nodes avoid eagerly spawning an unused persistent Rayon thread (while remaining
@@ -5836,27 +5838,31 @@ const PARALLEL_FETCH_MIN_SLOTS: usize = 96;
 #[cfg(feature = "rayon")]
 const PARALLEL_FETCH_CHUNK_SLOTS: usize = 48;
 
-/// Threads that fetch parts of a read-ahead's slots, kept for the life of the process. The store
+/// Threads that fetch parts of a read-ahead's slots, kept for the life of the process. Each
+/// read-ahead thread (`lane`) has its own, so a long fetch for a warm run never holds up the one
+/// execution waits for. The store
 /// has all reads of a batch in flight at once, but one thread then checks and decodes every page,
 /// about 10 µs for each key in all: 4 ms for 400 slots, while execution waits for them.
 ///
 /// `None` on hosts with fewer than 8 fast CPUs, whose cores the warmer keeps busy, and when the
 /// pool cannot be built. A fetch then stays on its thread.
 #[cfg(feature = "rayon")]
-fn read_ahead_fetch_pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    if let Some(pool) = POOL.get() {
+fn read_ahead_fetch_pool(lane: usize) -> Option<&'static rayon::ThreadPool> {
+    static POOLS: [std::sync::OnceLock<Option<rayon::ThreadPool>>; READ_AHEAD_THREADS] =
+        [const { std::sync::OnceLock::new() }; READ_AHEAD_THREADS];
+    let slot = POOLS.get(lane)?;
+    if let Some(pool) = slot.get() {
         return pool.as_ref();
     }
     let threads = (ethrex_common::utils::effective_fast_cpus() / 4).min(6);
     ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
-        POOL.get_or_init(|| {
+        slot.get_or_init(|| {
             if threads < 2 {
                 return None;
             }
             let mut builder = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
-                .thread_name(|i| format!("ahead-fetch-{i}"));
+                .thread_name(move |i| format!("ahead-fetch-{lane}-{i}"));
             if let Some(hook) = PERSISTENT_WORKER_START_HOOK.get().copied() {
                 builder = builder.start_handler(move |_| hook());
             }
@@ -14816,7 +14822,7 @@ fn fetch_misses(
     let fetch_slots = |store: &Arc<dyn Database>, slots: Vec<(Address, H256)>| {
         if in_dedicated_pool
             && slots.len() >= PARALLEL_FETCH_MIN_SLOTS
-            && let Some(pool) = read_ahead_fetch_pool()
+            && let Some(pool) = rayon::current_thread_index().and_then(read_ahead_fetch_pool)
         {
             fetch_slots_in_parallel(pool, store, &slots, measure_io, stopped, &|len, counts| {
                 attempted_slots.fetch_add(len, Ordering::Relaxed);
@@ -15021,6 +15027,7 @@ fn fetch_slots_in_parallel(
                 if stopped() {
                     return None;
                 }
+                let _worker_pin = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
                 let counts = store.prefetch_storage_batched(chunk, measure_io).ok();
                 let read = counts.is_some();
                 attempted(chunk.len(), counts);

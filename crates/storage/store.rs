@@ -32185,7 +32185,11 @@ pub fn verify_pgo_seed_db_read_only(
             )));
         }
         drop(view);
+        #[cfg(feature = "ethrexdb")]
         let durable = Store::open_read_only(path)?.inline_merkle_v2_durable_head_block();
+        // Without EthrexDB there is no state to check, so no seed is accepted.
+        #[cfg(not(feature = "ethrexdb"))]
+        let durable: Option<(BlockNumber, H256, H256)> = None;
         let tip = (
             expected_tip_number,
             expected_tip_hash,

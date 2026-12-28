@@ -6444,8 +6444,8 @@ pub struct EthrexDbHybridBackend<H: ChainHistoryStore = EthrexDbChainHistory> {
     ira_prev_cache_misses: Arc<AtomicU64>,
     ira_buffered_slow_point_reads: Arc<AtomicU64>,
     ira_buffered_prep_us: Arc<AtomicU64>,
-    /// Address of the state store whose worker threads [`Self::place_v2_workers`] has placed.
-    placed_store: AtomicUsize,
+    /// Fence generation whose state store had its workers placed by [`Self::place_v2_workers`].
+    placed_generation: AtomicU64,
     /// Test-only runtime overrides (0 = default, 1 = force off, 2 = force on).
     ira_enabled_override: std::sync::atomic::AtomicU8,
     ira_recommended_override: std::sync::atomic::AtomicU8,
@@ -6535,6 +6535,14 @@ const EAGER_SPEC_MIN_FAST_CPUS: usize = 24;
 /// replaces the account's queued one, and a result is only used if it was computed from exactly
 /// the block's final writes.
 const EAGER_V2_MAX_SUBMITS: u32 = 64;
+/// Slots that a block's storage submissions past the default limit may hash again in all. Each
+/// covers every slot its contract has written so far, so a contract with thousands of them that
+/// many transactions touch would otherwise cost far more than its writes. A Mainnet block of
+/// 1,000 written slots uses a fraction.
+const EAGER_V2_REHASH_SLOTS: usize = 65_536;
+/// Workers that may run during execution on such hosts. The other two of 16 stay free for the
+/// final root, which waits for the workers it hands parts to.
+const EAGER_V2_WORKERS: usize = 14;
 
 /// How much of a block's root v2 sessions work out while the block still executes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6543,7 +6551,7 @@ struct SpecLimits {
     storage: u32,
     /// Submissions per account without storage writes.
     account: u32,
-    /// [`Config::exec_spec_worker_cap`]: `Some(0)` lets every worker run during execution.
+    /// [`Config::exec_spec_worker_cap`].
     workers: Option<usize>,
 }
 
@@ -6553,7 +6561,7 @@ impl SpecLimits {
             Self {
                 storage: EAGER_V2_MAX_SUBMITS,
                 account: EAGER_V2_MAX_SUBMITS,
-                workers: Some(0),
+                workers: Some(EAGER_V2_WORKERS),
             }
         } else {
             Self {
@@ -6561,6 +6569,24 @@ impl SpecLimits {
                 account: DEFAULT_V2_MAX_ACCT_SUBMITS,
                 workers: None,
             }
+        }
+    }
+
+    /// Whether `delta`'s contract may be submitted once more. Past the default limit, that takes
+    /// all its slots from `rehash_slots_left`.
+    fn admit_storage(self, delta: &V2SessionDelta, rehash_slots_left: &mut usize) -> bool {
+        if delta.spec_submits < self.storage.min(DEFAULT_V2_MAX_SPEC_SUBMITS) {
+            return true;
+        }
+        if delta.spec_submits >= self.storage {
+            return false;
+        }
+        match rehash_slots_left.checked_sub(delta.slots.len()) {
+            Some(left) => {
+                *rehash_slots_left = left;
+                true
+            }
+            None => false,
         }
     }
 
@@ -7021,7 +7047,7 @@ impl EthrexDbHybridBackend<HistorySnapshot> {
             ira_prev_cache_misses: Arc::new(AtomicU64::new(0)),
             ira_buffered_slow_point_reads: Arc::new(AtomicU64::new(0)),
             ira_buffered_prep_us: Arc::new(AtomicU64::new(0)),
-            placed_store: AtomicUsize::new(0),
+            placed_generation: AtomicU64::new(u64::MAX),
             ira_enabled_override: std::sync::atomic::AtomicU8::new(0),
             ira_recommended_override: std::sync::atomic::AtomicU8::new(0),
             auto_sflt,
@@ -8410,7 +8436,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             ira_prev_cache_misses: Arc::new(AtomicU64::new(0)),
             ira_buffered_slow_point_reads: Arc::new(AtomicU64::new(0)),
             ira_buffered_prep_us: Arc::new(AtomicU64::new(0)),
-            placed_store: AtomicUsize::new(0),
+            placed_generation: AtomicU64::new(u64::MAX),
             ira_enabled_override: std::sync::atomic::AtomicU8::new(0),
             ira_recommended_override: std::sync::atomic::AtomicU8::new(0),
             auto_sflt,
@@ -8699,9 +8725,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
     /// Keeps EthrexDB's block workers off the block executor's core. They work while the block
     /// executes, and a busy SMT sibling slows execution down. Once per opened store, at its first
     /// block, when its threads run and have their names.
-    fn place_v2_workers(&self, store: &Arc<EthrexStateStore>) {
-        let store = Arc::as_ptr(store).addr();
-        if self.placed_store.swap(store, Ordering::Relaxed) != store {
+    fn place_v2_workers(&self, generation: u64) {
+        if self.placed_generation.swap(generation, Ordering::Relaxed) != generation {
             let moved = ethrex_common::utils::keep_threads_off_executor_core("ethrexdb-v2-");
             debug!(moved, "Kept EthrexDB workers off the block executor's core");
         }
@@ -8741,7 +8766,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             )));
         }
         let store = self.state_store();
-        self.place_v2_workers(&store);
+        self.place_v2_workers(fence_guard.generation);
         self.check_rollback_window(&store, block_number)?;
         let parent = self.ensure_parent_head(
             &store,
@@ -8774,6 +8799,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             batch_acct_deltas: Vec::with_capacity(64),
             batch_spec_jobs: Vec::with_capacity(16),
             spec_limits: SpecLimits::for_host(),
+            rehash_slots_left: EAGER_V2_REHASH_SLOTS,
             prepared_update: None,
             io_mode: self.io_mode,
             ira_cold_recommended: Arc::clone(&self.ira_cold_recommended),
@@ -16719,6 +16745,8 @@ struct EthrexDbV2Session<'a> {
     batch_acct_deltas: Vec<(AccountHash, Option<AccountState>)>,
     batch_spec_jobs: Vec<V2ContractSpecJob>,
     spec_limits: SpecLimits,
+    /// What is left of [`EAGER_V2_REHASH_SLOTS`].
+    rehash_slots_left: usize,
     /// Pre-materialized [`FlatBlockUpdate`] built in pure memory by [`Self::prepare_finish`]
     /// while overlapping with Core-0 post-execution validation before `v2_commit_gate`.
     prepared_update: Option<FlatBlockUpdate>,
@@ -16877,8 +16905,10 @@ impl EthrexDbV2Session<'_> {
             }
 
             if storage_touched_wave {
-                let can_spec =
-                    !delta.was_removed_earlier && delta.spec_submits < self.spec_limits.storage;
+                let can_spec = !delta.was_removed_earlier
+                    && self
+                        .spec_limits
+                        .admit_storage(delta, &mut self.rehash_slots_left);
                 let pending_wiped = std::mem::take(&mut delta.pending_wiped);
                 let pending_slots = std::mem::take(&mut delta.pending_slots);
 
@@ -16899,8 +16929,10 @@ impl EthrexDbV2Session<'_> {
                 // `submit_contract_update_owned` (empty incremental slots) so its cumulative
                 // `staged_slots` and updated account header stay synchronized.
                 if !delta.was_removed_earlier
-                    && delta.spec_submits < self.spec_limits.storage
                     && let Some(st) = delta.info
+                    && self
+                        .spec_limits
+                        .admit_storage(delta, &mut self.rehash_slots_left)
                 {
                     self.batch_spec_jobs
                         .push((acct_hash, Some(st), false, Vec::new()));
@@ -19876,6 +19908,36 @@ mod tests {
     }
 
     #[test]
+    fn eager_submissions_stop_at_the_slot_budget() {
+        let limits = SpecLimits::for_fast_cpus(EAGER_SPEC_MIN_FAST_CPUS);
+        let mut delta = V2SessionDelta::default();
+        for i in 0..1_000u64 {
+            let mut slot = [0u8; 32];
+            slot[..8].copy_from_slice(&i.to_be_bytes());
+            delta.slots.insert(SlotHash(H256(slot)), None);
+        }
+        let mut left = 2_500;
+        // The default submissions are free, and two more fit in the budget.
+        let mut admitted = 0;
+        while limits.admit_storage(&delta, &mut left) {
+            delta.spec_submits += 1;
+            admitted += 1;
+        }
+        assert_eq!(admitted, DEFAULT_V2_MAX_SPEC_SUBMITS + 2);
+        assert_eq!(left, 500);
+        // A contract with fewer slots still fits, up to the submission limit.
+        delta.slots.clear();
+        while limits.admit_storage(&delta, &mut left) {
+            delta.spec_submits += 1;
+        }
+        assert_eq!(delta.spec_submits, EAGER_V2_MAX_SUBMITS);
+        // Small hosts never go past the default.
+        let small = SpecLimits::for_fast_cpus(8);
+        delta.spec_submits = DEFAULT_V2_MAX_SPEC_SUBMITS;
+        assert!(!small.admit_storage(&delta, &mut left));
+    }
+
+    #[test]
     fn eager_root_work_is_for_large_hosts() {
         let small = SpecLimits::for_fast_cpus(EAGER_SPEC_MIN_FAST_CPUS - 1);
         assert_eq!(small.storage, DEFAULT_V2_MAX_SPEC_SUBMITS);
@@ -19883,7 +19945,7 @@ mod tests {
         assert_eq!(small.workers, None);
         let large = SpecLimits::for_fast_cpus(EAGER_SPEC_MIN_FAST_CPUS);
         assert_eq!(large.storage, EAGER_V2_MAX_SUBMITS);
-        assert_eq!(large.workers, Some(0));
+        assert_eq!(large.workers, Some(EAGER_V2_WORKERS));
     }
 
     #[test]
