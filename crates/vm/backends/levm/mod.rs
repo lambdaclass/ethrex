@@ -5418,6 +5418,14 @@ impl Database for SpeculativeForwardDb {
 #[cfg(feature = "rayon")]
 const READ_AHEAD_AFTER_COLD_READS: u32 = 16;
 
+/// The same for a heavy warming run ([`wave1_read_ahead_trigger`]), which has to stay ahead of
+/// execution. Execution repeats at once the reads the warming run has already waited for, so on a
+/// long chain of dependent cold reads it soon catches up, and both then read the same keys one by
+/// one. On Mainnet blocks with 85 µs reads, the 16th slow read came about when execution reached
+/// the transaction, too late to help, and the 4th about 1.6 ms earlier.
+#[cfg(feature = "rayon")]
+const WAVE1_READ_AHEAD_AFTER_COLD_READS: u32 = 4;
+
 /// Most transactions of one block read ahead.
 #[cfg(feature = "rayon")]
 const MAX_READ_AHEAD_TXS: usize = 16;
@@ -5771,6 +5779,7 @@ pub fn warm_up_execution_runtime() {
     #[cfg(feature = "rayon")]
     {
         std::hint::black_box(read_ahead_pool());
+        std::hint::black_box(read_ahead_fetch_pool());
         // On `<= 7`-CPU hosts (`wave2_pool_threads <= 1`), warm blocks run Wave-2 inline on
         // `warmer-coord` without needing `wave2_rewarm_pool`; keep it lazy there so low-core
         // nodes avoid eagerly spawning an unused persistent Rayon thread (while remaining
@@ -5814,6 +5823,44 @@ fn read_ahead_pool() -> Option<&'static rayon::ThreadPool> {
                     None
                 }
             }
+        })
+    })?
+    .as_ref()
+}
+
+/// Slots from which a read-ahead's fetch is split over [`read_ahead_fetch_pool`].
+#[cfg(feature = "rayon")]
+const PARALLEL_FETCH_MIN_SLOTS: usize = 96;
+
+/// Slots each part of a split fetch reads in one batched call.
+#[cfg(feature = "rayon")]
+const PARALLEL_FETCH_CHUNK_SLOTS: usize = 48;
+
+/// Threads that fetch parts of a read-ahead's slots, kept for the life of the process. The store
+/// has all reads of a batch in flight at once, but one thread then checks and decodes every page,
+/// about 10 µs for each key in all: 4 ms for 400 slots, while execution waits for them.
+///
+/// `None` on hosts with fewer than 8 fast CPUs, whose cores the warmer keeps busy, and when the
+/// pool cannot be built. A fetch then stays on its thread.
+#[cfg(feature = "rayon")]
+fn read_ahead_fetch_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    if let Some(pool) = POOL.get() {
+        return pool.as_ref();
+    }
+    let threads = (ethrex_common::utils::effective_fast_cpus() / 4).min(6);
+    ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
+        POOL.get_or_init(|| {
+            if threads < 2 {
+                return None;
+            }
+            let mut builder = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|i| format!("ahead-fetch-{i}"));
+            if let Some(hook) = PERSISTENT_WORKER_START_HOOK.get().copied() {
+                builder = builder.start_handler(move |_| hook());
+            }
+            builder.build().ok()
         })
     })?
     .as_ref()
@@ -6192,7 +6239,7 @@ fn chain_lookahead_candidates<'a>(
         .take(MAX_CHAIN_LOOKAHEAD)
 }
 
-/// The position an eligible heavy warming run posts after [`READ_AHEAD_AFTER_COLD_READS`]
+/// The position an eligible heavy warming run posts after [`WAVE1_READ_AHEAD_AFTER_COLD_READS`]
 /// slow reads. The run must hold a publishing or unchecked warming guard while watched.
 #[cfg(feature = "rayon")]
 fn wave1_read_ahead_trigger(
@@ -6548,13 +6595,14 @@ impl ReadAhead {
     }
 
     /// Posts a heavy warming transaction to the secondary read-ahead slot without
-    /// clobbering Core 0's `posted` slot or drawing on Core 0's budgets.
-    fn post_wave1(&self, position: usize) {
-        if self.overlay.done.load(Ordering::Acquire)
-            || self.is_core0_active_or_past(position)
-            || self.posted_wave1.load(Ordering::Acquire) != NO_POSITION
-        {
-            return;
+    /// clobbering Core 0's `posted` slot or drawing on Core 0's budgets. Returns `false` when
+    /// another transaction holds the slot, so that posting again later may succeed.
+    fn post_wave1(&self, position: usize) -> bool {
+        if self.overlay.done.load(Ordering::Acquire) || self.is_core0_active_or_past(position) {
+            return true;
+        }
+        if self.posted_wave1.load(Ordering::Acquire) != NO_POSITION {
+            return false;
         }
         // `AtomicUsize::try_update` is not yet stabilized in `rust-toolchain.toml` (1.93.0).
         #[allow(deprecated)]
@@ -6565,7 +6613,7 @@ impl ReadAhead {
             })
             .is_ok();
         if !admitted {
-            return;
+            return true;
         }
         if self
             .posted_wave1
@@ -6573,10 +6621,11 @@ impl ReadAhead {
             .is_err()
         {
             self.wave1_triggers_left.fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         }
         self.stats.wave1_posted.fetch_add(1, Ordering::Relaxed);
         self.wake_all();
+        true
     }
 
     fn take_core0_posted(&self) -> Option<usize> {
@@ -7335,9 +7384,8 @@ pub(crate) fn timed_store_read<T>(read: impl FnOnce() -> T) -> T {
         }) if cold && !posted.get() => {
             let n = slow_reads.get().saturating_add(1);
             slow_reads.set(n);
-            if n == READ_AHEAD_AFTER_COLD_READS {
-                posted.set(true);
-                read_ahead.post_wave1(*position);
+            if n >= WAVE1_READ_AHEAD_AFTER_COLD_READS {
+                posted.set(read_ahead.post_wave1(*position));
             }
         }
         Some(ReadAheadWatcher::Wave1 { .. }) | None => {}
@@ -14766,6 +14814,19 @@ fn fetch_misses(
     }
 
     let fetch_slots = |store: &Arc<dyn Database>, slots: Vec<(Address, H256)>| {
+        if in_dedicated_pool
+            && slots.len() >= PARALLEL_FETCH_MIN_SLOTS
+            && let Some(pool) = read_ahead_fetch_pool()
+        {
+            fetch_slots_in_parallel(pool, store, &slots, measure_io, stopped, &|len, counts| {
+                attempted_slots.fetch_add(len, Ordering::Relaxed);
+                attempted_keys.fetch_add(len, Ordering::Relaxed);
+                if let Some(counts) = counts {
+                    sample_counts(counts);
+                }
+            });
+            return;
+        }
         for chunk in slots.chunks(FETCH_CHUNK_KEYS) {
             if stopped() {
                 return;
@@ -14936,6 +14997,36 @@ fn fetch_misses(
         accounts: total_accounts.saturating_sub(attempted_accounts.load(Ordering::Relaxed)),
         keys: total_charged_keys.saturating_sub(attempted_keys.load(Ordering::Relaxed)),
     }
+}
+
+/// Reads `slots` through `store` in parts of [`PARALLEL_FETCH_CHUNK_SLOTS`] on `pool`, until
+/// `stopped` holds or a part fails. Tells `attempted` the length of every part it reads, and its
+/// read counts when it succeeds.
+#[cfg(feature = "rayon")]
+fn fetch_slots_in_parallel(
+    pool: &rayon::ThreadPool,
+    store: &Arc<dyn Database>,
+    slots: &[(Address, H256)],
+    measure_io: bool,
+    stopped: &(dyn Fn() -> bool + Sync),
+    attempted: &(
+         dyn Fn(usize, Option<ethrex_common::utils::backend_read_metrics::BatchReadCounts>) + Sync
+     ),
+) {
+    use rayon::prelude::*;
+    pool.install(|| {
+        let _ = slots
+            .par_chunks(PARALLEL_FETCH_CHUNK_SLOTS)
+            .try_for_each(|chunk| {
+                if stopped() {
+                    return None;
+                }
+                let counts = store.prefetch_storage_batched(chunk, measure_io).ok();
+                let read = counts.is_some();
+                attempted(chunk.len(), counts);
+                read.then_some(())
+            });
+    });
 }
 
 /// Non-generic merkleizer channel sink allowing [`LEVM::execute_block_pipeline`] (legacy
@@ -35561,6 +35652,37 @@ mod read_ahead_retry_tests {
         assert_eq!(stat(&read_ahead.stats.rounds), 1);
     }
 
+    /// A warming run SHALL post after [`WAVE1_READ_AHEAD_AFTER_COLD_READS`] slow reads. While
+    /// another transaction holds the slot it SHALL try again at each slow read, and once.
+    #[test]
+    fn a_warming_run_posts_early_and_retries_while_the_slot_is_taken() {
+        let slow_read =
+            || timed_store_read(|| std::thread::sleep(std::time::Duration::from_micros(150)));
+        let results = WarmedTxs::new(8);
+        let read_ahead = &results.read_ahead;
+        let posted = || read_ahead.posted_wave1.load(Ordering::Acquire);
+
+        let _watch = ReadAheadWatch::start_wave1(&results, Some(5));
+        for _ in 1..WAVE1_READ_AHEAD_AFTER_COLD_READS {
+            slow_read();
+        }
+        timed_store_read(|| ());
+        assert_eq!(posted(), NO_POSITION);
+        assert!(read_ahead.post_wave1(3));
+        slow_read();
+        assert_eq!(posted(), 3);
+
+        let (position, guard) = read_ahead.take_posted().expect("transaction 3");
+        assert_eq!(position, 3);
+        slow_read();
+        assert_eq!(posted(), 5);
+        drop(guard);
+        assert!(matches!(read_ahead.take_posted(), Some((5, Some(_)))));
+        slow_read();
+        assert_eq!(posted(), NO_POSITION, "posted once");
+        assert_eq!(stat(&read_ahead.stats.wave1_posted), 2);
+    }
+
     /// Reactive read-ahead arms only for eligible heavy warming runs.
     #[test]
     fn wave1_read_ahead_arms_on_eligible_heavy_transactions() {
@@ -35793,6 +35915,39 @@ mod read_ahead_retry_tests {
         assert_eq!(core0_discovered, vec![1, 2, 3, 4, 5]);
         assert_eq!(count, 5);
         assert_eq!(stat(&results.read_ahead.stats.chain_txs), 5);
+    }
+
+    /// A split fetch SHALL leave every slot in the block's cache with the value a single read
+    /// finds, and SHALL read and count nothing once it is told to stop.
+    #[test]
+    fn a_split_fetch_caches_every_slot_and_stops_when_told() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .expect("pool");
+        let slots: Vec<(Address, H256)> = (0..(3 * PARALLEL_FETCH_CHUNK_SLOTS as u64 + 5))
+            .map(|i| (PACKED_LOOP, H256::from_low_u64_be(i)))
+            .collect();
+        let single = cache(PACKED_LOOP);
+        let split = cache(PACKED_LOOP);
+        let attempted = AtomicUsize::new(0);
+        let count = |len: usize, counts: Option<_>| {
+            assert!(counts.is_some());
+            attempted.fetch_add(len, Ordering::Relaxed);
+        };
+
+        fetch_slots_in_parallel(&pool, &split, &slots, false, &|| true, &count);
+        assert_eq!(attempted.load(Ordering::Relaxed), 0);
+        assert_eq!(split.cached_storage_value(slots[0].0, slots[0].1), None);
+
+        fetch_slots_in_parallel(&pool, &split, &slots, false, &|| false, &count);
+        assert_eq!(attempted.load(Ordering::Relaxed), slots.len());
+        for &(address, key) in &slots {
+            assert_eq!(
+                split.cached_storage_value(address, key),
+                Some(single.get_storage_value(address, key).expect("slot")),
+            );
+        }
     }
 
     /// When a read-ahead round is preempted before issuing its fetch batches, any unattempted
