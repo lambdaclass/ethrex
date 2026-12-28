@@ -6751,6 +6751,28 @@ mod payload_lifecycle_tests {
                 assert!(empty_res.block_access_list.is_some());
                 assert!(empty_res.payload.header.block_access_list_hash.is_some());
             }
+            // Empty transaction lists still change state. A bad root must
+            // fail before storage and leave the parent usable for the valid block.
+            let mut invalid = empty_res.payload.clone();
+            invalid.header.state_root = genesis_header.state_root;
+            invalid.header.hash.take();
+            let invalid_hash = invalid.hash();
+            assert_ne!(invalid_hash, empty_res.payload.hash());
+            assert!(
+                blockchain
+                    .add_block_pipeline(invalid, empty_res.block_access_list.clone().map(Arc::new))
+                    .is_err()
+            );
+            assert!(
+                store
+                    .get_block_header_by_hash(invalid_hash)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                store.get_latest_block_header().hash(),
+                genesis_header.hash()
+            );
             blockchain
                 .add_block_pipeline(
                     empty_res.payload.clone(),

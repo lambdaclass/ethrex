@@ -9,6 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 from statistics import median
+import signal
 import sys
 from tempfile import TemporaryDirectory
 import time
@@ -56,7 +57,10 @@ def run(h, args, work):
     clients = {}
     processes = {}
     try:
-        for name, port, auth in [("blood", 19855, 19855), ("ethrex", 19906, 19907)]:
+        order = [("blood", 19855, 19855), ("ethrex", 19906, 19907)]
+        if args.ethrex_first:
+            order.reverse()
+        for name, port, auth in order:
             data = work / name
             data.mkdir()
             secret = data / "jwt.hex"
@@ -85,6 +89,10 @@ def run(h, args, work):
             value = rpc(url, method, params, *pos, **kw)
             if method.startswith("engine_"):
                 samples[url].append((time.perf_counter_ns() - start) / 1e6)
+            elif method == "eth_getBlockByNumber":
+                height = (len(next(iter(samples.values()))) - 1) // 2
+                if value["hash"].lower() != payloads[height - 1]["payload"]["blockHash"].lower():
+                    raise RuntimeError(f"{url} wrong canonical hash at {height}")
             return value
 
         h.rpc = timed
@@ -119,7 +127,16 @@ def run(h, args, work):
                     if stats["errors"] or not stats["ok"]:
                         raise RuntimeError(stats)
                     row[f"{label}_{n}_rps"] = stats["per_sec"]
-            h.stop(processes[name])
+
+        # Keep both imported clients running for all RPC measurements.
+        for name, proc in processes.items():
+            h.stop(proc)
+            result[name]["exit"] = proc.returncode
+            if proc.returncode != 0 and not (name == "blood" and proc.returncode == -signal.SIGTERM):
+                raise RuntimeError(f"{name} unexpected shutdown status {proc.returncode}")
+        for name, client in clients.items():
+            row = result[name]
+            url = client["http"]
             for conn in h._CONNECTIONS.values():
                 conn.close()
             h._CONNECTIONS.clear()
@@ -130,7 +147,8 @@ def run(h, args, work):
             time.sleep(3)
             status = Path(f"/proc/{proc.pid}/status").read_text()
             row["idle_mib"] = int(status.split("VmRSS:")[1].split()[0]) / 1024
-        print(json.dumps(result), flush=True)
+        print(json.dumps(dict(binary=args.ethrex.name, p2p=args.p2p,
+                              ethrex_first=args.ethrex_first, **result)), flush=True)
     except Exception:
         for log in work.glob("*.log"):
             print(log, log.read_text(errors="replace")[-1500:], file=sys.stderr)
@@ -145,6 +163,7 @@ if __name__ == "__main__":
     parser.add_argument("blood", type=Path)
     parser.add_argument("ethrex", type=Path)
     parser.add_argument("--p2p", action="store_true")
+    parser.add_argument("--ethrex-first", action="store_true")
     parser.add_argument("--seconds", type=float, default=2)
     args = parser.parse_args()
     sys.path.insert(0, str(args.blood.resolve() / "bench"))

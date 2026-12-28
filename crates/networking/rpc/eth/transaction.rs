@@ -2060,6 +2060,46 @@ mod simulation_gas_cap_tests {
         u64::try_from(word).expect("fits a u64")
     }
 
+    #[tokio::test]
+    async fn simulations_clear_worker_scratch_after_success_revert_and_halt() {
+        let ctx = default_context_with_storage(store_from(OSAKA_GENESIS).await).await;
+        let header = ctx.storage.get_latest_block_header();
+        let tx = serde_json::from_value(call_object(Some("0x100000"))).unwrap();
+        // Run synchronously on one thread so all calls use the same scratch slot.
+        let simulate = |code: &str| {
+            let state = super::convert_state_overrides(
+                Some(serde_json::from_value(overrides(code)).unwrap()),
+                &ctx.blockchain,
+                &ctx.storage.get_chain_config(),
+                &header,
+            )
+            .unwrap();
+            super::simulate_tx_with_overrides(
+                &tx,
+                &header,
+                None,
+                ctx.storage.clone(),
+                ctx.blockchain.clone(),
+                state.as_ref(),
+                super::ExecutionGasCap::Lifted,
+            )
+        };
+        // TSTORE(0, 42), MSTORE(32, 42), expand beyond the retention cap.
+        for end in ["00", "5f5ffd", "fe"] {
+            let result = simulate(&format!("0x602a5f5d602a6020525f6201000052{end}"));
+            match end {
+                "00" => assert!(result.is_ok()),
+                "5f5ffd" => assert!(matches!(result, Err(RpcErr::Revert { .. }))),
+                _ => assert!(matches!(result, Err(RpcErr::Halt { .. }))),
+            }
+            // Return TLOAD(0) followed by the untouched second memory word.
+            assert_eq!(
+                simulate("0x5f5c5f5260405ff3").unwrap().output().as_ref(),
+                &[0; 64]
+            );
+        }
+    }
+
     /// `eth_call` runs with `min(gas, cap)`, so the gas it reports at entry is the cap
     /// minus the intrinsic cost however much the request asks for.
     #[tokio::test]
