@@ -962,6 +962,7 @@ async fn interrupted_downloads_continue() {
     let marker = |directory: String| {
         let request = serde_json::json!({
             "genesis": format!("{:#x}", chain.genesis.get_block().hash()),
+            "config": chain.genesis.config, "max_age_days": 100_000, "max_size_gb": 1_024,
             "block_hash": trusted, "beacon_urls": [], "manifest": null,
             "trusted_key": null, "require_history_from": null,
         });
@@ -978,16 +979,22 @@ async fn interrupted_downloads_continue() {
     marker(format!("{}:{}", published.dev(), published.ino()));
     // It says nothing about other requirements.
     let other = format!("{:#x}", chain.blocks[5].hash());
-    for request in [
-        &["--block-hash", other.as_str()][..],
-        &["--block-hash", &trusted, "--trusted-key", TRUSTED_KEY],
-        &["--block-hash", &trusted, "--require-history-from", "1"],
-    ] {
-        failed(
-            chain.download(&server, "copy", request),
-            "with other options",
-        );
-    }
+    let refused = |request: &[&str]| {
+        let output = chain.download(&server, "copy", request);
+        failed(output, "with other options");
+    };
+    refused(&["--block-hash", &other]);
+    refused(&["--block-hash", &trusted, "--trusted-key", TRUSTED_KEY]);
+    refused(&["--block-hash", &trusted, "--require-history-from", "1"]);
+    refused(&["--block-hash", &trusted, "--max-size-gb", "0"]);
+    // The chain ID is not part of the genesis hash.
+    let path = chain.path("genesis.json");
+    let original = fs::read(&path).unwrap();
+    let mut changed: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    changed["config"]["chainId"] = 1_730.into();
+    fs::write(&path, changed.to_string()).unwrap();
+    refused(&anchor);
+    fs::write(&path, original).unwrap();
     let result = succeeded(chain.download(&server, "copy", &anchor));
     assert_eq!(result["block_number"], SNAPSHOT);
     assert!(!staging.exists() && chain.path("copy").exists());
