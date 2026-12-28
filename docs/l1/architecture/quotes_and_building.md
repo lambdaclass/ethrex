@@ -138,7 +138,16 @@ From `cmd/ethrex/examples/quote_costs`, on a copy of a Mainnet database of 179 G
 
 **What the builder pays is lost in the noise.** Compared build by build at the same height, without the first and coldest round, the followed builder took 0.07% and 0.20% longer than the other two (95% of resamples between -0.1% and 0.5%). The other two differ by 0.16%. Against a second run of the same blocks with nobody followed, that makes some 70 to 80 µs, about what the small database shows, but here it is a quarter of a percent of a build.
 
-**The quotes take far longer than there**, 25 ms and not 0.3, as there are 1,200 pools and not a handful. That is on another thread. For a builder in the node it is the time from a block to the first quote on it, and it comes before every new build at most once a second. Where the 21 ms go has not been looked into.
+**The quotes take far longer than there**, 25 ms and not 0.3, as there are 1,200 pools and not a handful. That is on another thread. For a builder in the node it is the time from a block to the first quote on it, and it comes before every new build at most once a second.
+
+**Since then** only what a block touched is worked out again. Two thirds of the 21 ms went into reading once more what pools known by trying swaps had read. On the same database, with about 1,240 pools, medians over the next 6 heights:
+
+| | Then | Now |
+|---|---|---|
+| `after_block` | 20.0 ms | 0.95 ms |
+| `with_all_pools`: the touched pools that have to be tried again, 5 of them | left out | 36 ms |
+| First quotes on a confirmed block | 25.9 ms | 4.4 ms |
+| `QuoteEngine::update`, with all pools | 130 ms | 49 ms |
 
 ## What comes next
 
