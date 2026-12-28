@@ -473,9 +473,19 @@ async fn recover(dir: &Path, headers: &[BlockHeader], published: bool, context: 
         );
     }
     let store = open(dir).await;
-    assert_eq!(marker(&store), None, "{context}");
     assert_eq!(store.get_latest_block_number().unwrap(), head, "{context}");
-    assert_eq!(canonical_rows(&store), head as usize, "{context}");
+    // Only the rows of a download stay, all of them, and hidden.
+    if let Some((tip, hash)) = store.staged_canonical_tip() {
+        assert!(!published, "{context}");
+        assert_eq!(hash, headers[tip as usize - 1].hash(), "{context}");
+        assert_eq!(canonical_rows(&store), tip as usize, "{context}");
+        let (first, hashes) = store.staged_canonical_hashes(tip, hash).unwrap().unwrap();
+        assert_eq!((first, hashes.len()), (1, tip as usize), "{context}");
+        assert!(headers.iter().zip(&hashes).all(|(h, hash)| h.hash() == *hash));
+    } else {
+        assert_eq!(marker(&store), None, "{context}");
+        assert_eq!(canonical_rows(&store), head as usize, "{context}");
+    }
     if !published {
         assert_eq!(
             store.inline_merkle_v2_head_root(),
@@ -677,7 +687,7 @@ async fn a_failed_publication_leaves_nothing_and_can_be_repeated() {
 fn stage(store: &Store, headers: &[BlockHeader]) -> bool {
     let hashes: Vec<_> = headers.iter().map(|header| header.hash()).collect();
     store
-        .stage_canonical_hashes(headers[0].number, &hashes)
+        .stage_canonical_hashes(headers[0].number, headers[0].parent_hash, &hashes)
         .unwrap()
 }
 
@@ -765,10 +775,61 @@ async fn rows_staged_for_another_chain_are_replaced() {
     }
 }
 
-/// The rows staged first may be there without the ones after them, or without any publication.
+/// A restart keeps the rows of a download, and the next process goes on from them.
 #[tokio::test]
-async fn startup_deletes_rows_staged_during_a_download() {
+async fn a_restart_keeps_rows_staged_during_a_download() {
     let headers = header_chain_at(8, CRASH_BLOCKS);
+    let other = header_chain_at(15, CRASH_BLOCKS);
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    store.add_block_headers_sync(headers.clone()).unwrap();
+    assert!(stage(&store, &headers[..7_000]));
+    store.shutdown().await.unwrap();
+    drop(store);
+
+    let store = open(dir.path()).await;
+    let tip = headers[6_999].hash();
+    assert_eq!(store.staged_canonical_tip(), Some((7_000, tip)));
+    assert_hidden(&store, &headers).await;
+    // Neither a gap, nor other blocks, nor a block that is not linked to the last row.
+    assert!(!stage(&store, &headers[7_100..7_200]));
+    assert!(!stage(&store, &other[6_900..7_100]));
+    assert!(!stage(&store, &other[7_000..7_100]));
+    assert_eq!(store.staged_canonical_tip(), Some((7_000, tip)));
+    assert_eq!(canonical_rows(&store), 7_000);
+    let staged = |number: usize, chain: &[BlockHeader]| {
+        store
+            .staged_canonical_hashes(number as u64, chain[number - 1].hash())
+            .unwrap()
+    };
+    assert_eq!(staged(6_500, &other), None);
+    assert_eq!(staged(7_001, &headers), None);
+    // The checkpoint of the download may be behind the rows, also before they were checked.
+    assert!(stage(&store, &headers[6_400..9_000]));
+    for number in [6_500, 1, 9_000] {
+        let (first, hashes) = staged(number, &headers).unwrap();
+        assert_eq!(first, 1);
+        let expected: Vec<_> = headers[..number].iter().map(|h| h.hash()).collect();
+        assert_eq!(hashes, expected);
+    }
+    // Writing this row again would fail.
+    let written = headers[100].hash();
+    canonical_staging::FAIL_AT.lock().unwrap().push(written);
+    publish_with_pivot(&store, &headers).await.unwrap();
+    assert_eq!(marker(&store), None);
+    assert_eq!(store.staged_canonical_tip(), None);
+    assert_eq!(canonical_rows(&store), CRASH_BLOCKS as usize);
+    store.shutdown().await.unwrap();
+    drop(store);
+    let store = open(dir.path()).await;
+    assert_eq!(store.get_latest_block_number().unwrap(), CRASH_BLOCKS);
+    assert_eq!(canonical_rows(&store), CRASH_BLOCKS as usize);
+}
+
+/// Publishing right after a restart, without reading the rows first.
+#[tokio::test]
+async fn a_restart_before_the_publication_is_harmless() {
+    let headers = header_chain_at(16, CRASH_BLOCKS);
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path()).await;
     store.add_block_headers_sync(headers.clone()).unwrap();
@@ -776,6 +837,50 @@ async fn startup_deletes_rows_staged_during_a_download() {
     store.shutdown().await.unwrap();
     drop(store);
     recover(dir.path(), &headers, false, "staged during the download").await;
+}
+
+/// Rows that are not all there, or do not follow the head any more, must not be taken for a chain
+/// that was checked.
+#[tokio::test]
+async fn damaged_or_outdated_download_rows_are_not_resumed() {
+    let headers = header_chain_at(17, CRASH_BLOCKS);
+    let tip = (6_000, headers[5_999].hash());
+    for case in ["missing row", "other row", "bad record"] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path()).await;
+        store.add_block_headers_sync(headers.clone()).unwrap();
+        assert!(stage(&store, &headers[..6_000]));
+        let mut tx = store.backend_for_test().begin_write().unwrap();
+        let row = 3_000u64.to_le_bytes();
+        match case {
+            "missing row" => tx.delete(CANONICAL_BLOCK_HASHES, &row).unwrap(),
+            "other row" => tx
+                .put(CANONICAL_BLOCK_HASHES, &row, &tip.1.encode_to_vec())
+                .unwrap(),
+            _ => tx
+                .put(MISC_VALUES, canonical_staging::EARLY_ROWS_KEY, b"short")
+                .unwrap(),
+        }
+        tx.commit().unwrap();
+        drop(tx);
+        store.shutdown().await.unwrap();
+        drop(store);
+
+        let store = open(dir.path()).await;
+        assert_eq!(
+            store.staged_canonical_hashes(tip.0, tip.1).unwrap(),
+            None,
+            "{case}"
+        );
+        assert_eq!(store.staged_canonical_tip(), None, "{case}");
+        assert_hidden(&store, &headers).await;
+        publish_pivot(&store, &headers).await.unwrap();
+        assert_eq!(canonical_rows(&store), CRASH_BLOCKS as usize, "{case}");
+        for header in headers.iter().step_by(499) {
+            let hash = store.get_canonical_block_hash_sync(header.number).unwrap();
+            assert_eq!(hash, Some(header.hash()), "{case}");
+        }
+    }
 }
 
 /// A process that dies while it stages rows during the download, or while it publishes with them.
@@ -828,11 +933,17 @@ async fn staged_rows_are_not_reused_once_the_head_has_moved() {
         }
         for to in moves {
             let from = store.get_latest_block_number().unwrap();
+            let moved = from != to;
             let chain = (from + 1..=to).map(|number| (number, hash(number)));
             store
                 .forkchoice_update(chain.collect(), to, hash(to), None, None)
                 .await
                 .unwrap();
+            if moved {
+                // Else a restart would take the rows for a complete chain.
+                let key = canonical_staging::EARLY_ROWS_KEY.to_vec();
+                assert_eq!(store.read(MISC_VALUES, key).unwrap(), None);
+            }
             if to == 5 && staged_from == 6 {
                 assert!(stage(&store, staged));
             }
