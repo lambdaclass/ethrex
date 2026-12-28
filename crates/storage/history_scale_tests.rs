@@ -481,7 +481,12 @@ async fn recover(dir: &Path, headers: &[BlockHeader], published: bool, context: 
         assert_eq!(canonical_rows(&store), tip as usize, "{context}");
         let (first, hashes) = store.staged_canonical_hashes(tip, hash).unwrap().unwrap();
         assert_eq!((first, hashes.len()), (1, tip as usize), "{context}");
-        assert!(headers.iter().zip(&hashes).all(|(h, hash)| h.hash() == *hash));
+        assert!(
+            headers
+                .iter()
+                .zip(&hashes)
+                .all(|(h, hash)| h.hash() == *hash)
+        );
     } else {
         assert_eq!(marker(&store), None, "{context}");
         assert_eq!(canonical_rows(&store), head as usize, "{context}");
@@ -859,7 +864,10 @@ async fn an_ambiguous_publication_of_download_rows_shows_them() {
     store.add_block_headers_sync(headers.clone()).unwrap();
     assert!(stage(&store, &headers[..12_000]));
     let head = headers.last().unwrap().hash();
-    canonical_staging::FAIL_AFTER_COMMIT.lock().unwrap().push(head);
+    canonical_staging::FAIL_AFTER_COMMIT
+        .lock()
+        .unwrap()
+        .push(head);
     publish_pivot(&store, &headers).await.unwrap();
     for header in headers.iter().step_by(1_111).chain(headers.last()) {
         let hash = store.get_canonical_block_hash_sync(header.number).unwrap();
@@ -878,6 +886,32 @@ async fn a_restart_before_the_publication_is_harmless() {
     store.shutdown().await.unwrap();
     drop(store);
     recover(dir.path(), &headers, false, "staged during the download").await;
+}
+
+/// Damage in any byte of a row must be found when the rows are read again.
+#[tokio::test]
+async fn a_row_damaged_in_any_part_is_not_resumed() {
+    let headers = header_chain_at(20, 50);
+    let tip = (50, headers[49].hash());
+    for byte in 0..32 {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path()).await;
+        store.add_block_headers_sync(headers.clone()).unwrap();
+        assert!(stage(&store, &headers));
+        let mut hash = headers[24].hash();
+        hash.0[byte] ^= 1;
+        let mut tx = store.backend_for_test().begin_write().unwrap();
+        let row = 25u64.to_le_bytes();
+        tx.put(CANONICAL_BLOCK_HASHES, &row, &hash.encode_to_vec())
+            .unwrap();
+        tx.commit().unwrap();
+        drop(tx);
+        store.shutdown().await.unwrap();
+        drop(store);
+        let store = open(dir.path()).await;
+        let staged = store.staged_canonical_hashes(tip.0, tip.1).unwrap();
+        assert_eq!(staged, None, "byte {byte}");
+    }
 }
 
 /// Rows that are not all there, or do not follow the head any more, must not be taken for a chain
