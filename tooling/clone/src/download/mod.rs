@@ -61,15 +61,18 @@ const MAX_WAL: u64 = 512 * 1024 * 1024;
 /// A network's genesis and the name of its directory inside a node's `--datadir`.
 pub type Network = (Genesis, Option<String>);
 
+/// A data epoch, if there is one.
+pub type Epoch = Result<Option<String>>;
+
 /// What the program around this library knows about networks and its own settings.
 pub struct Host {
     /// Resolve a network name or genesis path.
     pub network: fn(&str) -> Result<Network>,
     /// The data epoch a new node would record in this datadir.
-    pub data_epoch: Box<dyn Fn(&Path) -> Result<Option<String>> + Send + Sync>,
+    pub data_epoch: Box<dyn Fn(&Path) -> Epoch + Send + Sync>,
     /// The data epoch that the user's settings ask for. A node refuses or resets a datadir that
     /// has another one, or none. Without this setting it keeps what a datadir has.
-    pub requested_epoch: Box<dyn Fn() -> Result<Option<String>> + Send + Sync>,
+    pub requested_epoch: Box<dyn Fn() -> Epoch + Send + Sync>,
 }
 
 impl Default for Host {
