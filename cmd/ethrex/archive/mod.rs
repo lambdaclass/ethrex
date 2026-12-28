@@ -472,54 +472,56 @@ impl ImportEra1Command {
         )
         .await
         .map_err(|error| eyre::eyre!("Failed to open the database: {error}"))?;
-        wait_for_flat_key_values(&store, true).await?;
-        let blockchain = init_blockchain(
-            store.clone(),
-            BlockchainOptions {
-                r#type: BlockchainType::L1,
-                ..Default::default()
-            },
-        );
-        // The state of the blocks above the disk edge was left in memory by the last run.
-        regenerate_head_state(&store, &blockchain).await?;
+        let imported = async {
+            wait_for_flat_key_values(&store, true).await?;
+            let blockchain = init_blockchain(
+                store.clone(),
+                BlockchainOptions {
+                    r#type: BlockchainType::L1,
+                    ..Default::default()
+                },
+            );
+            // The state of the blocks above the disk edge was left in memory by the last run.
+            regenerate_head_state(&store, &blockchain).await?;
 
-        let options = Era1ImportOptions {
-            // Files of a public network carry its name; a custom genesis names its own.
-            network: matches!(network, Network::PublicNetwork(_)).then(|| network.to_string()),
-            max_block: self.max_block,
-            expected_accumulators,
-        };
-        info!(
-            dir = %self.dir.display(),
-            datadir = %datadir.display(),
-            archive = %archive_path.display(),
-            mode = %archive.mode(),
-            "Importing era1 files"
-        );
-        let cancel = CancellationToken::new();
-        let ctrl_c = {
-            let cancel = cancel.clone();
-            tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    info!("Stopping the import after the current block");
-                    cancel.cancel();
-                }
-            })
-        };
-        let result = import_era1_dir(
-            &store,
-            &blockchain,
-            &self.dir,
-            &options,
-            Some(&archive),
-            &cancel,
-        )
+            let options = Era1ImportOptions {
+                // Files of a public network carry its name; a custom genesis names its own.
+                network: matches!(network, Network::PublicNetwork(_)).then(|| network.to_string()),
+                max_block: self.max_block,
+                expected_accumulators,
+            };
+            info!(
+                dir = %self.dir.display(),
+                datadir = %datadir.display(),
+                archive = %archive_path.display(),
+                mode = %archive.mode(),
+                "Importing era1 files"
+            );
+            let cancel = CancellationToken::new();
+            let ctrl_c = {
+                let cancel = cancel.clone();
+                tokio::spawn(async move {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        info!("Stopping the import after the current block");
+                        cancel.cancel();
+                    }
+                })
+            };
+            let result = import_era1_dir(
+                &store,
+                &blockchain,
+                &self.dir,
+                &options,
+                Some(&archive),
+                &cancel,
+            )
+            .await;
+            ctrl_c.abort();
+            Ok(result?)
+        }
         .await;
-        ctrl_c.abort();
         // Flush what was imported, the head included, whether or not the import failed.
-        let shutdown = store.shutdown().await;
-        let summary = result?;
-        shutdown?;
+        let summary = with_shutdown(&store, imported).await?;
         println!(
             "{} blocks imported from {} era1 files; head {}{}",
             summary.blocks_imported,
@@ -746,93 +748,96 @@ impl ImportEraCommand {
         archive.set_bulk_ingest(!disable_bulk);
         let store_config = store_config(opts, Some(archive.clone()));
         let genesis = network.get_genesis()?;
-        // Whether a database with a chain is there to resume: its head is then anchored to
-        // what is on disk, and the state of its blocks above the disk edge executed again.
-        let mut resumed = false;
-        let store = if self.from == 0 {
-            let store = init_store_with_config_and_backend(
-                &datadir,
-                genesis,
-                store_config,
-                backend_override,
-            )
-            .await
-            .map_err(|error| eyre::eyre!("Failed to open the database: {error}"))?;
-            wait_for_flat_key_values(&store, true).await?;
-            resumed = true;
-            store
+        let config = genesis.config;
+        let mut store = if self.from == 0 {
+            init_store_with_config_and_backend(&datadir, genesis, store_config, backend_override)
+                .await
         } else {
-            // The checkpoint brings the state and the head: the database starts empty, with
-            // only the network's chain configuration, unless a stopped run of this era left
-            // its chain there.
-            let mut store = open_store_with_backend(&datadir, backend_override, store_config)
-                .map_err(|error| eyre::eyre!("Failed to open the database: {error}"))?;
-            store.set_chain_config(&genesis.config).await?;
-            if started.is_some() {
-                match store.load_initial_state().await {
-                    Ok(()) => resumed = true,
-                    Err(StoreError::MissingLatestBlockNumber) => {}
-                    Err(error) => {
-                        return Err(eyre::eyre!("Failed to load the era's database: {error}"));
+            open_store_with_backend(&datadir, backend_override, store_config)
+        }
+        .map_err(|error| eyre::eyre!("Failed to open the database: {error}"))?;
+        let done = async {
+            // Whether a database with a chain is there to resume: its head is then anchored to
+            // what is on disk, and the state of its blocks above the disk edge executed again.
+            let mut resumed = false;
+            if self.from == 0 {
+                wait_for_flat_key_values(&store, true).await?;
+                resumed = true;
+            } else {
+                // The checkpoint brings the state and the head: the database starts empty, with
+                // only the network's chain configuration, unless a stopped run of this era left
+                // its chain there.
+                store.set_chain_config(&config).await?;
+                if started.is_some() {
+                    match store.load_initial_state().await {
+                        Ok(()) => resumed = true,
+                        Err(StoreError::MissingLatestBlockNumber) => {}
+                        Err(error) => {
+                            return Err(eyre::eyre!("Failed to load the era's database: {error}"));
+                        }
                     }
                 }
             }
-            store
-        };
-        let blockchain = init_blockchain(
-            store.clone(),
-            BlockchainOptions {
-                r#type: BlockchainType::L1,
-                ..Default::default()
-            },
-        );
-        if resumed {
-            regenerate_head_state(&store, &blockchain).await?;
-        }
+            let blockchain = init_blockchain(
+                store.clone(),
+                BlockchainOptions {
+                    r#type: BlockchainType::L1,
+                    ..Default::default()
+                },
+            );
+            if resumed {
+                regenerate_head_state(&store, &blockchain).await?;
+            }
 
-        let mut source = self.block_source(&network, expected_accumulators).await?;
-        let options = EraOptions {
-            from: self.from,
-            to: self.to,
-            checkpoint: self.checkpoint.clone(),
-            expected_end_block_hash: self.expected_end_hash,
-        };
-        info!(
-            era1_dir = ?self.era1_dir,
-            blocks_file = ?self.blocks_file,
-            source_datadir = ?self.source_datadir,
-            datadir = %datadir.display(),
-            from = self.from,
-            to = self.to,
-            resuming = started.is_some(),
-            mode = %archive.mode(),
-            "Running an era"
-        );
-        let cancel = CancellationToken::new();
-        let ctrl_c = {
-            let cancel = cancel.clone();
-            tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    info!("Stopping the era after the current blocks; run it again to resume");
-                    cancel.cancel();
-                }
-            })
-        };
-        let result = import_era_from_source(
-            &store,
-            &blockchain,
-            source.as_mut(),
-            &options,
-            Some(&archive),
-            &datadir,
-            &cancel,
-        )
+            let (mut source, source_store) =
+                self.block_source(&network, expected_accumulators).await?;
+            let options = EraOptions {
+                from: self.from,
+                to: self.to,
+                checkpoint: self.checkpoint.clone(),
+                expected_end_block_hash: self.expected_end_hash,
+            };
+            info!(
+                era1_dir = ?self.era1_dir,
+                blocks_file = ?self.blocks_file,
+                source_datadir = ?self.source_datadir,
+                datadir = %datadir.display(),
+                from = self.from,
+                to = self.to,
+                resuming = started.is_some(),
+                mode = %archive.mode(),
+                "Running an era"
+            );
+            let cancel = CancellationToken::new();
+            let ctrl_c = {
+                let cancel = cancel.clone();
+                tokio::spawn(async move {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        info!("Stopping the era after the current blocks; run it again to resume");
+                        cancel.cancel();
+                    }
+                })
+            };
+            let result = import_era_from_source(
+                &store,
+                &blockchain,
+                source.as_mut(),
+                &options,
+                Some(&archive),
+                &datadir,
+                &cancel,
+            )
+            .await;
+            ctrl_c.abort();
+            drop(source);
+            let result = result.map_err(|error| eyre::eyre!("The era failed: {error}"));
+            match source_store {
+                Some(source_store) => with_shutdown(&source_store, result).await,
+                None => result,
+            }
+        }
         .await;
-        ctrl_c.abort();
-        drop(source);
-        let shutdown = store.shutdown().await;
-        let manifest = result.map_err(|error| eyre::eyre!("The era failed: {error}"))?;
-        shutdown?;
+        let manifest = with_shutdown(&store, done).await?;
         println!(
             "era after block {} through block {} done: state {:#x} at block {} ({:#x})",
             manifest.start_block,
@@ -845,12 +850,13 @@ impl ImportEraCommand {
     }
 
     /// The era's blocks: the era1 files, the block files or the other node's database, or the
-    /// era1 files up to the last block they hold and the other source after it.
+    /// era1 files up to the last block they hold and the other source after it. With the other
+    /// node's database, which the caller shuts down.
     async fn block_source(
         &self,
         network: &Network,
         expected_accumulators: Option<Vec<H256>>,
-    ) -> eyre::Result<Box<dyn BlockSource>> {
+    ) -> eyre::Result<(Box<dyn BlockSource>, Option<Store>)> {
         let era1 = self
             .era1_dir
             .as_ref()
@@ -869,6 +875,7 @@ impl ImportEraCommand {
             })
             .transpose()
             .map_err(|error| eyre::eyre!("Failed to read the era1 files: {error}"))?;
+        let mut source_store = None;
         let other: Option<Box<dyn BlockSource>> =
             match (&self.erae_dir, &self.blocks_file, &self.source_datadir) {
                 (Some(dir), _, _) => {
@@ -899,32 +906,36 @@ impl ImportEraCommand {
                             dir.display()
                         )
                     })?;
+                    source_store = Some(source.clone());
                     Some(Box::new(StoreBlockSource::new(source)))
                 }
                 (None, None, None) => None,
             };
-        match (era1, other) {
+        let source: eyre::Result<Box<dyn BlockSource>> = match (era1, other) {
             (Some(mut era1), Some(other)) => {
                 // The era1 files end where history files end, at the Merge on a public
                 // network: the other source gives the blocks after their last one.
-                let split = era1
-                    .last_block()
-                    .map_err(|error| eyre::eyre!("Failed to read the era1 files: {error}"))?;
-                info!(
-                    split,
-                    "Blocks up to {split} from the era1 files, and after it from the other source"
-                );
-                Ok(Box::new(CompositeBlockSource::new(
-                    Box::new(era1),
-                    split,
-                    other,
-                )))
+                era1.last_block()
+                    .map_err(|error| eyre::eyre!("Failed to read the era1 files: {error}"))
+                    .map(|split| {
+                        info!(
+                            split,
+                            "Blocks up to {split} from the era1 files, and after it from the other source"
+                        );
+                        Box::new(CompositeBlockSource::new(Box::new(era1), split, other))
+                            as Box<dyn BlockSource>
+                    })
             }
             (Some(era1), None) => Ok(Box::new(era1)),
             (None, Some(other)) => Ok(other),
             (None, None) => Err(eyre::eyre!(
                 "an era needs its blocks: give --era1-dir, --erae-dir, --blocks-file or --source-datadir"
             )),
+        };
+        match (source, source_store) {
+            (Ok(source), source_store) => Ok((source, source_store)),
+            (Err(error), Some(source_store)) => with_shutdown(&source_store, Err(error)).await,
+            (Err(error), None) => Err(error),
         }
     }
 }
@@ -1865,171 +1876,162 @@ impl BackfillJoinCommand {
             .backfill_archive_dir
             .clone()
             .unwrap_or_else(|| self.backfill_datadir.join("archive"));
-        if !has_valid_db(&self.backfill_datadir) {
-            return with_shutdown(
-                &target_store,
-                Err(eyre::eyre!(
+        let body = async {
+            if !has_valid_db(&self.backfill_datadir) {
+                return Err(eyre::eyre!(
                     "no backfill database at {}",
                     self.backfill_datadir.display()
-                )),
-            )
-            .await;
-        }
-        if !bf_archive_path.is_dir() {
-            return with_shutdown(
-                &target_store,
-                Err(eyre::eyre!(
+                ));
+            }
+            if !bf_archive_path.is_dir() {
+                return Err(eyre::eyre!(
                     "no backfill archive at {}",
                     bf_archive_path.display()
-                )),
-            )
-            .await;
-        }
-
-        let bf_archive = Arc::new(
-            RocksDbArchiveStore::open_existing(&bf_archive_path).map_err(|error| {
-                eyre::eyre!(
-                    "Failed to open backfill archive at {}: {error}",
-                    bf_archive_path.display()
-                )
-            })?,
-        );
-        let (backend_override, _) = resolve_archive_backend(&self.opts)?;
-        let bf_store_config = other_store_config(&self.opts, Some(bf_archive.clone()));
-        let bf_store =
-            open_store_with_backend(&self.backfill_datadir, backend_override, bf_store_config)
-                .map_err(|error| {
+                ));
+            }
+            let bf_archive = Arc::new(
+                RocksDbArchiveStore::open_existing(&bf_archive_path).map_err(|error| {
                     eyre::eyre!(
-                        "Failed to open backfill database at {}: {error}",
-                        self.backfill_datadir.display()
+                        "Failed to open backfill archive at {}: {error}",
+                        bf_archive_path.display()
                     )
-                })?;
-        let network = get_network(&self.opts);
-        let genesis = network.get_genesis()?;
+                })?,
+            );
+            let (backend_override, _) = resolve_archive_backend(&self.opts)?;
+            let genesis = get_network(&self.opts).get_genesis()?;
+            let bf_store_config = other_store_config(&self.opts, Some(bf_archive.clone()));
+            let mut bf_store =
+                open_store_with_backend(&self.backfill_datadir, backend_override, bf_store_config)
+                    .map_err(|error| {
+                        eyre::eyre!(
+                            "Failed to open backfill database at {}: {error}",
+                            self.backfill_datadir.display()
+                        )
+                    })?;
+            let joined = async {
+                bf_store
+                    .add_initial_state(genesis)
+                    .await
+                    .map_err(|error| eyre::eyre!("Failed to load backfill database: {error}"))?;
 
-        let body = async {
-            let mut bf_store = bf_store;
-            bf_store
-                .add_initial_state(genesis)
-                .await
-                .map_err(|error| eyre::eyre!("Failed to load backfill database: {error}"))?;
-
-            // Cryptographically verify the backfill store's durable state matches the live
-            // archive's recorded SnapSync pivot `(block_number, block_hash, state_root)`.
-            let bf_end_state_root = if let Some((bf_num, bf_hash, bf_root)) =
-                bf_store.inline_merkle_v2_durable_head_block()
-            {
-                if bf_num != pivot_base.block_number || bf_hash != pivot_base.block_hash {
+                // Cryptographically verify the backfill store's durable state matches the live
+                // archive's recorded SnapSync pivot `(block_number, block_hash, state_root)`.
+                let bf_end_state_root = if let Some((bf_num, bf_hash, bf_root)) =
+                    bf_store.inline_merkle_v2_durable_head_block()
+                {
+                    if bf_num != pivot_base.block_number || bf_hash != pivot_base.block_hash {
+                        return Err(eyre::eyre!(
+                            "backfill durable head is block {bf_num} ({bf_hash:#x}), expected pivot \
+                             block {} ({:#x})",
+                            pivot_base.block_number,
+                            pivot_base.block_hash
+                        ));
+                    }
+                    bf_root
+                } else {
+                    let snap = bf_store.disk_snapshot()?;
+                    if snap.edge_block != Some(pivot_base.block_number)
+                        || snap.edge_hash != Some(pivot_base.block_hash)
+                    {
+                        return Err(eyre::eyre!(
+                            "backfill disk edge is ({:?}, {:?}), expected pivot block {} ({:#x})",
+                            snap.edge_block,
+                            snap.edge_hash,
+                            pivot_base.block_number,
+                            pivot_base.block_hash
+                        ));
+                    }
+                    snap.view
+                        .state_root()
+                        .or_else(|| {
+                            bf_store
+                                .get_block_header(pivot_base.block_number)
+                                .ok()
+                                .flatten()
+                                .map(|h| h.state_root)
+                        })
+                        .ok_or_else(|| {
+                            eyre::eyre!(
+                                "backfill database has no header or state_root at pivot block {}",
+                                pivot_base.block_number
+                            )
+                        })?
+                };
+                if bf_end_state_root != pivot_base.state_root {
                     return Err(eyre::eyre!(
-                        "backfill durable head is block {bf_num} ({bf_hash:#x}), expected pivot \
-                         block {} ({:#x})",
+                        "backfill state_root {bf_end_state_root:#x} at pivot block {} does not match \
+                         target pivot state_root {:#x}",
                         pivot_base.block_number,
-                        pivot_base.block_hash
+                        pivot_base.state_root
                     ));
                 }
-                bf_root
-            } else {
-                let snap = bf_store.disk_snapshot()?;
-                if snap.edge_block != Some(pivot_base.block_number)
-                    || snap.edge_hash != Some(pivot_base.block_hash)
+                // Validate archive compatibility and genesis-through-pivot bounds BEFORE mutating
+                // the target main database.
+                if bf_archive.schema() != target_archive.schema()
+                    || bf_archive.mode() != target_archive.mode()
+                    || bf_archive.trie_stride() != target_archive.trie_stride()
                 {
                     return Err(eyre::eyre!(
-                        "backfill disk edge is ({:?}, {:?}), expected pivot block {} ({:#x})",
-                        snap.edge_block,
-                        snap.edge_hash,
-                        pivot_base.block_number,
-                        pivot_base.block_hash
+                        "backfill archive ({}, layout v{}, stride {:?}) does not match target archive \
+                         ({}, layout v{}, stride {:?})",
+                        bf_archive.mode(),
+                        bf_archive.schema().version(),
+                        bf_archive.trie_stride(),
+                        target_archive.mode(),
+                        target_archive.schema().version(),
+                        target_archive.trie_stride(),
                     ));
                 }
-                snap.view
-                    .state_root()
-                    .or_else(|| {
-                        bf_store
-                            .get_block_header(pivot_base.block_number)
-                            .ok()
-                            .flatten()
-                            .map(|h| h.state_root)
-                    })
-                    .ok_or_else(|| {
-                        eyre::eyre!(
-                            "backfill database has no header or state_root at pivot block {}",
-                            pivot_base.block_number
-                        )
-                    })?
-            };
-            if bf_end_state_root != pivot_base.state_root {
-                return Err(eyre::eyre!(
-                    "backfill state_root {bf_end_state_root:#x} at pivot block {} does not match \
-                     target pivot state_root {:#x}",
+                if bf_archive.oldest_archived_block()? != Some(0)
+                    || bf_archive.highest_archived_block()? != Some(pivot_base.block_number)
+                {
+                    return Err(eyre::eyre!(
+                        "backfill archive coverage ({:?}..={:?}) must be exactly 0..={}",
+                        bf_archive.oldest_archived_block()?,
+                        bf_archive.highest_archived_block()?,
+                        pivot_base.block_number
+                    ));
+                }
+
+                // Cryptographically verify every historical header, parent link, body commitment,
+                // receipt completeness/root, and transaction index entry across `0..=P` BEFORE
+                // writing a single row to the target store or archive.
+                bf_store
+                    .verify_history_range(0, pivot_base.block_number, pivot_base.block_hash)
+                    .await?;
+
+                // Durably fence live node startup BEFORE mutating the target store or archive so an
+                // interrupted join can never expose partial history or confuse frontier reconciliation.
+                target_store.set_pending_backfill_join(
                     pivot_base.block_number,
-                    pivot_base.state_root
-                ));
+                    pivot_base.block_hash,
+                    pivot_base.state_root,
+                )?;
+
+                // Import pre-pivot historical blocks, receipts, tx locations, and contract bytecodes
+                // (including EthrexDB CodeSlab entries) BEFORE publishing expanded archive bounds,
+                // then atomically publish `earliest_block_number=0` + `tx_index_floor=0` once the
+                // verified archive join is durable, and clear the outer join fence LAST.
+                let main_entries = target_store
+                    .import_history_from(&bf_store, 0, pivot_base.block_number)
+                    .await?;
+                target_store.flush_code_slab()?;
+                target_store.flush_all_cfs()?;
+
+                let archive_entries = target_archive.prepend_verified_backfill(
+                    &bf_archive,
+                    bf_end_state_root,
+                    pivot_base.block_hash,
+                    pivot_base.state_root,
+                )?;
+                target_store.publish_backfill_history_bounds(0, 0).await?;
+                target_store.flush_all_cfs()?;
+                target_archive.clear_pending_earliest_floor()?;
+                target_store.clear_pending_backfill_join()?;
+                Ok((archive_entries, main_entries))
             }
-            // Validate archive compatibility and genesis-through-pivot bounds BEFORE mutating
-            // the target main database.
-            if bf_archive.schema() != target_archive.schema()
-                || bf_archive.mode() != target_archive.mode()
-                || bf_archive.trie_stride() != target_archive.trie_stride()
-            {
-                return Err(eyre::eyre!(
-                    "backfill archive ({}, layout v{}, stride {:?}) does not match target archive \
-                     ({}, layout v{}, stride {:?})",
-                    bf_archive.mode(),
-                    bf_archive.schema().version(),
-                    bf_archive.trie_stride(),
-                    target_archive.mode(),
-                    target_archive.schema().version(),
-                    target_archive.trie_stride(),
-                ));
-            }
-            if bf_archive.oldest_archived_block()? != Some(0)
-                || bf_archive.highest_archived_block()? != Some(pivot_base.block_number)
-            {
-                return Err(eyre::eyre!(
-                    "backfill archive coverage ({:?}..={:?}) must be exactly 0..={}",
-                    bf_archive.oldest_archived_block()?,
-                    bf_archive.highest_archived_block()?,
-                    pivot_base.block_number
-                ));
-            }
-
-            // Cryptographically verify every historical header, parent link, body commitment,
-            // receipt completeness/root, and transaction index entry across `0..=P` BEFORE
-            // writing a single row to the target store or archive.
-            bf_store
-                .verify_history_range(0, pivot_base.block_number, pivot_base.block_hash)
-                .await?;
-
-            // Durably fence live node startup BEFORE mutating the target store or archive so an
-            // interrupted join can never expose partial history or confuse frontier reconciliation.
-            target_store.set_pending_backfill_join(
-                pivot_base.block_number,
-                pivot_base.block_hash,
-                pivot_base.state_root,
-            )?;
-
-            // Import pre-pivot historical blocks, receipts, tx locations, and contract bytecodes
-            // (including EthrexDB CodeSlab entries) BEFORE publishing expanded archive bounds,
-            // then atomically publish `earliest_block_number=0` + `tx_index_floor=0` once the
-            // verified archive join is durable, and clear the outer join fence LAST.
-            let main_entries = target_store
-                .import_history_from(&bf_store, 0, pivot_base.block_number)
-                .await?;
-            target_store.flush_code_slab()?;
-            target_store.flush_all_cfs()?;
-
-            let archive_entries = target_archive.prepend_verified_backfill(
-                &bf_archive,
-                bf_end_state_root,
-                pivot_base.block_hash,
-                pivot_base.state_root,
-            )?;
-            target_store.publish_backfill_history_bounds(0, 0).await?;
-            target_store.flush_all_cfs()?;
-            target_archive.clear_pending_earliest_floor()?;
-            target_store.clear_pending_backfill_join()?;
-            let bf_shutdown = bf_store.shutdown().await;
-            bf_shutdown?;
+            .await;
+            let (archive_entries, main_entries) = with_shutdown(&bf_store, joined).await?;
 
             let highest = target_archive.highest_archived_block()?;
             println!(
@@ -2088,13 +2090,12 @@ impl AnchorPivotCommand {
         let mut store =
             open_store_with_backend(&datadir, backend_override, store_config(opts, None))
                 .map_err(|error| eyre::eyre!("Failed to open the database: {error}"))?;
-        store
-            .set_chain_config(&network.get_genesis()?.config)
-            .await?;
-        store.load_initial_state().await?;
-
-        let archive = open_archive_store(opts, &archive_dir)?;
         let body = async {
+            store
+                .set_chain_config(&network.get_genesis()?.config)
+                .await?;
+            store.load_initial_state().await?;
+            let archive = open_archive_store(opts, &archive_dir)?;
             let (block_number, block_hash, state_root) =
                 store.anchor_archive_at_current_head(&archive)?;
             println!(
@@ -2108,7 +2109,6 @@ impl AnchorPivotCommand {
             Ok(())
         }
         .await;
-        drop(archive);
         with_shutdown(&store, body).await
     }
 }
@@ -2322,36 +2322,34 @@ impl SnapshotSyncCommand {
             let mut store =
                 open_restored_store(&datadir, backend_override, store_config(opts, None))
                     .map_err(|error| eyre::eyre!("Failed to open restored database: {error}"))?;
-            store.set_chain_config(&genesis.config).await?;
-            store.load_initial_state().await?;
-            let anchored = match open_archive_store(opts, &archive_dir) {
-                Ok(tip) => restore
-                    .anchor(
-                        &store,
-                        tip,
-                        genesis.config.chain_id,
-                        genesis.get_block().hash(),
-                    )
-                    .await
-                    .map_err(eyre::Error::from),
-                Err(error) => Err(error),
-            };
+            let anchored = async {
+                store.set_chain_config(&genesis.config).await?;
+                store.load_initial_state().await?;
+                let tip = open_archive_store(opts, &archive_dir)?;
+                let genesis_hash = genesis.get_block().hash();
+                let restored = restore
+                    .anchor(&store, tip, genesis.config.chain_id, genesis_hash)
+                    .await?;
+                Ok(restored)
+            }
+            .await;
             with_shutdown(&store, anchored).await?
         };
 
         // 6. Fail-closed end-to-end reopen check across mounted segments + tip + mounted history!
         let (reopened_store, reopened_archive, _) = open_for_inspection(opts).await?;
-        let lowest = reopened_archive.oldest_archived_block()?;
-        let highest = reopened_archive.highest_archived_block()?;
         let mounted = reopened_archive.mounted_segments().len();
         let mounted_history_cov = reopened_store.mounted_history().map(|m| m.coverage());
-        if history_plan.is_some() && mounted_history_cov.is_none() {
-            let _ = reopened_store.shutdown().await;
-            return Err(eyre::eyre!(
-                "chain history was published but failed to auto-mount on reopen inspection"
-            ));
-        }
-        with_shutdown(&reopened_store, Ok(())).await?;
+        let range = || {
+            if history_plan.is_some() && mounted_history_cov.is_none() {
+                return Err(eyre::eyre!(
+                    "chain history was published but failed to auto-mount on reopen inspection"
+                ));
+            }
+            let lowest = reopened_archive.oldest_archived_block()?;
+            Ok((lowest, reopened_archive.highest_archived_block()?))
+        };
+        let (lowest, highest) = with_shutdown(&reopened_store, range()).await?;
         drop(reopened_archive);
         drop(reopened_store);
         restore.finish()?;
@@ -2417,12 +2415,17 @@ async fn open_era_datadir(
             .map(|archive| archive as Arc<dyn ArchiveBackend>),
     );
     let (backend_override, _) = resolve_archive_backend(opts)?;
+    let genesis = network.get_genesis()?;
     let mut store = open_store_with_backend(&datadir, backend_override, store_config)
         .map_err(|error| eyre::eyre!("Failed to open the database: {error}"))?;
-    store
-        .set_chain_config(&network.get_genesis()?.config)
-        .await?;
-    store.load_initial_state().await?;
+    let loaded = async {
+        store.set_chain_config(&genesis.config).await?;
+        Ok(store.load_initial_state().await?)
+    }
+    .await;
+    if loaded.is_err() {
+        with_shutdown(&store, loaded).await?;
+    }
     Ok((store, archive))
 }
 
@@ -2848,38 +2851,39 @@ impl BuildTxLocatorCommand {
         let network = get_network(&self.opts);
         let datadir = settled_datadir(&self.opts, &network)?;
         let (backend_override, _) = resolve_archive_backend(&self.opts)?;
-        let mut store =
-            open_store_with_backend(&datadir, backend_override, store_config(&self.opts, None))
-                .map_err(|e| eyre::eyre!("Failed to open store: {e}"))?;
-        store
-            .set_chain_config(&network.get_genesis()?.config)
-            .await?;
-        store.load_initial_state().await?;
-        let head = store.get_latest_block_number()?;
-        let to = self.to.unwrap_or(head).min(head);
-        if self.from > to {
-            let _ = store.shutdown().await;
-            return Err(eyre::eyre!("empty block range {}..={to}", self.from));
-        }
+        let genesis = network.get_genesis()?;
         let out_dir = self.output.unwrap_or_else(|| datadir.join("tx_locator"));
-        let spill_dir = out_dir.with_extension(format!("spill.{}", std::process::id()));
-        let mut builder = CompactTxLocatorV2Builder::new(&spill_dir)?;
-        for blk in self.from..=to {
-            let body = store.get_block_body(blk).await?.ok_or_else(|| {
-                eyre::eyre!(
-                    "missing canonical block body at height {blk} (refusing incomplete tx locator over {}..={to})",
-                    self.from
-                )
-            })?;
-            let hashes: Vec<H256> = body
-                .transactions
-                .iter()
-                .map(|tx| tx.hash(&ethrex_crypto::NativeCrypto))
-                .collect();
-            builder.push_block(blk, &hashes)?;
+        let config = store_config(&self.opts, None);
+        let mut store = open_store_with_backend(&datadir, backend_override, config)
+            .map_err(|e| eyre::eyre!("Failed to open store: {e}"))?;
+        let built = async {
+            store.set_chain_config(&genesis.config).await?;
+            store.load_initial_state().await?;
+            let head = store.get_latest_block_number()?;
+            let to = self.to.unwrap_or(head).min(head);
+            if self.from > to {
+                return Err(eyre::eyre!("empty block range {}..={to}", self.from));
+            }
+            let spill_dir = out_dir.with_extension(format!("spill.{}", std::process::id()));
+            let mut builder = CompactTxLocatorV2Builder::new(&spill_dir)?;
+            for blk in self.from..=to {
+                let body = store.get_block_body(blk).await?.ok_or_else(|| {
+                    eyre::eyre!(
+                        "missing canonical block body at height {blk} (refusing incomplete tx locator over {}..={to})",
+                        self.from
+                    )
+                })?;
+                let hashes: Vec<H256> = body
+                    .transactions
+                    .iter()
+                    .map(|tx| tx.hash(&ethrex_crypto::NativeCrypto))
+                    .collect();
+                builder.push_block(blk, &hashes)?;
+            }
+            Ok(builder.finish(&out_dir)?)
         }
-        let manifest = builder.finish(&out_dir)?;
-        store.shutdown().await?;
+        .await;
+        let manifest = with_shutdown(&store, built).await?;
         println!(
             "built compact tx locator V2 at {} for blocks {}..={}: {} txs in {} ({:.1} B/tx)",
             out_dir.display(),
@@ -2996,12 +3000,20 @@ impl ExportHistoryCommand {
                 other_store_config(&self.opts, None),
             )
             .map_err(|e| eyre::eyre!("Failed to open store: {e}"))?;
-            store.set_chain_config(&genesis.config).await?;
-            store.load_initial_state().await?;
-            let seg =
-                export_history_segment_from_store(&store, from_blk, to_blk, &self.output, &cfg)?;
-            store.shutdown().await?;
-            vec![seg]
+            let exported = async {
+                store.set_chain_config(&genesis.config).await?;
+                store.load_initial_state().await?;
+                let segment = export_history_segment_from_store(
+                    &store,
+                    from_blk,
+                    to_blk,
+                    &self.output,
+                    &cfg,
+                )?;
+                Ok(vec![segment])
+            }
+            .await;
+            with_shutdown(&store, exported).await?
         };
 
         let json = serde_json::to_string_pretty(&segments)?;
@@ -3045,26 +3057,32 @@ impl PruneHistoryCommand {
         let mut store =
             open_store_with_backend(&datadir, backend_override, store_config(&self.opts, None))
                 .map_err(|e| eyre::eyre!("Failed to open store: {e}"))?;
-        store.set_chain_config(&genesis.config).await?;
-        store.load_initial_state().await?;
-        let head = store.get_latest_block_number()?;
-        let profile = HistoryRetentionProfile::parse(&self.retention)?;
-        let Some(barrier) = resolve_prune_barrier(
-            &profile,
-            head,
-            self.below_cl_window,
-            &genesis.config,
-            &std::collections::BTreeMap::new(),
-        )?
-        else {
-            store.shutdown().await?;
+        let pruned = async {
+            store.set_chain_config(&genesis.config).await?;
+            store.load_initial_state().await?;
+            let head = store.get_latest_block_number()?;
+            let profile = HistoryRetentionProfile::parse(&self.retention)?;
+            let Some(barrier) = resolve_prune_barrier(
+                &profile,
+                head,
+                self.below_cl_window,
+                &genesis.config,
+                &std::collections::BTreeMap::new(),
+            )?
+            else {
+                return Ok(None);
+            };
+            let report = store
+                .prune_mounted_history(&datadir, barrier, self.dry_run)
+                .await?;
+            Ok(Some(report))
+        }
+        .await;
+        let Some(report) = with_shutdown(&store, pruned).await? else {
             println!("retention policy `all` keeps all history; nothing to prune");
             return Ok(());
         };
-        let report = store
-            .prune_mounted_history(&datadir, barrier, self.dry_run)
-            .await;
-        match with_shutdown(&store, report.map_err(eyre::Error::from)).await? {
+        match report {
             None => {
                 println!(
                     "no mounted chain_history generation found under {}",
