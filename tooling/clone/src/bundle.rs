@@ -1,7 +1,7 @@
 //! Offline pure EthrexDB bundle. Only the state file is committed by the execution
 //! root. The caller must also pin the manifest to authenticate history and configuration.
 use super::*;
-use crate::download::state::ArchiveState;
+use crate::{download::state::ArchiveState, sign::Signer};
 use ethrex_storage::{
     CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME,
     ETHREXDB_STORE_SCHEMA_VERSION, STORAGE_META_FILENAME, STORE_METADATA_FILENAME, Store,
@@ -234,9 +234,9 @@ pub(crate) fn check_layout(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-// Keep this guard alive throughout capture. Strict mount takes the same shared
-// datadir lock as the RPC replica and checks canonical history against the DB.
-fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
+/// Open a stopped datadir read-only, unless the node left something unfinished in it. This takes
+/// the same shared datadir lock as the RPC replica.
+pub(crate) fn attach(dir: &Path) -> Result<Store> {
     check_layout(dir)?;
     let (store, backend) =
         Store::open_read_only_strict_with_config(dir, StoreConfig::default(), None)?;
@@ -252,6 +252,13 @@ fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
         !store.has_pending_canonical_staging()?,
         "unfinished sync publication; let the node finish syncing, then stop it cleanly"
     );
+    store.verify_v2_genesis_compatibility()?;
+    Ok(store)
+}
+
+// Keep this guard alive throughout capture. It checks canonical history against the DB.
+fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
+    let store = attach(dir)?;
     timed("checked history files", || {
         Ok(verify_pure_rust_history_readonly(dir)?)
     })?;
@@ -262,7 +269,6 @@ fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
         number,
         hash: format!("{hash:#x}"),
     };
-    store.verify_v2_genesis_compatibility()?;
     let header = store.try_get_latest_block_header()?;
     let genesis = store
         .get_canonical_block_hash_sync(0)?
@@ -447,15 +453,20 @@ pub(super) fn local(source: &Path, destination: &Path, expected: &Trust) -> Resu
                 );
             }
             Ok(())
-        })?;
-        verify(&snapshot, &expected.anchor.checkpoint)
+        })
     })
 }
 
 /// Pack a stopped datadir. With `index`, also list the snapshot in `index.json` for downloads and
-/// keep that many of the newest entries.
-pub(super) fn pack_dir(source: &Path, objects: &Path, index: Option<usize>) -> Result<String> {
+/// keep that many of the newest entries. With `signing_key`, sign it.
+pub(super) fn pack_dir(
+    source: &Path,
+    objects: &Path,
+    index: Option<usize>,
+    signing_key: Option<&Path>,
+) -> Result<String> {
     outside_source(source, objects)?;
+    let signer = signing_key.map(Signer::read).transpose()?;
     let (guard, anchor, _) = mount(source)?;
     let state_manifest = pack(&source.join(ETHREXDB_STATE_FILENAME), objects)?;
     let state: Manifest =
@@ -492,6 +503,10 @@ pub(super) fn pack_dir(source: &Path, objects: &Path, index: Option<usize>) -> R
     dir.sync_all()?;
     let id = publish(objects, &data)?;
     dir.sync_all()?;
+    if let Some(signer) = signer {
+        signer.sign(objects, &id)?;
+        eprintln!("clone: signed for --trusted-key {}", signer.public_key());
+    }
     if let Some(keep) = index {
         let header = guard.try_get_latest_block_header()?;
         timed("listed the snapshot", || {
@@ -529,12 +544,18 @@ pub(super) fn restore_dir(
 ) -> Result<()> {
     let bundle = read_bundle(objects, id, expected)?;
     stage(destination, expected, |dir| {
-        restore(
+        let mut state = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join(ETHREXDB_STATE_FILENAME))?;
+        assemble_state(
             objects,
             &bundle.state_manifest,
-            &dir.join(ETHREXDB_STATE_FILENAME),
+            &mut state,
             &expected.anchor.checkpoint,
         )?;
+        drop(state);
         timed("restored sidecars", || {
             for f in bundle.files {
                 let mut file = File::create_new(dir.join(f.name))?;
@@ -600,12 +621,16 @@ fn stage(
         timed("rewound replay tail", || rewind_staging(dir))?;
         let (guard, anchor, tip) = mount(dir)?;
         expected.check(&guard, &anchor, &tip)?;
-        verify(&dir.join(ETHREXDB_STATE_FILENAME), &anchor.checkpoint)?;
         File::open(dir.join(CHAIN_HISTORY_SUBDIR))?.sync_all()?;
     } else {
         expected.check(&guard, &anchor, &tip)?;
         drop(guard);
     }
+    // The only full audit, of exactly the bytes that get published.
+    verify(
+        &dir.join(ETHREXDB_STATE_FILENAME),
+        &expected.anchor.checkpoint,
+    )?;
     File::open(dir)?.sync_all()?;
     renameat_with(CWD, dir, CWD, destination, RenameFlags::NOREPLACE)?;
     let _ = staging.keep();

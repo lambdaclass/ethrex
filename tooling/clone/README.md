@@ -45,6 +45,35 @@ To publish, add `--index` to `pack-dir`. It checks what clients will import and
 lists the newest three snapshots (`--keep`) in `objects/index.json`. Upload the
 other objects first and `index.json` last, with any S3 tool.
 
+### Signed snapshots
+
+If you trust the publisher, give their public key with `--trusted-key`. Clone then uses the
+downloaded files as the new datadir instead of building new databases from them. This takes a
+fraction of the time and half the disk space.
+
+```sh
+ethrex clone download https://snapshots.example.org/mainnet ./data/mainnet \
+  --network mainnet --beacon-url https://my-synced-beacon-node.example.org \
+  --trusted-key <64 hexadecimal digits>
+```
+
+Clone checks the signature, the hash of every chunk, and that the accounts and slots have the
+state root of the finalized block. The publisher alone vouches for everything else: history,
+bytecode, stored Merkle nodes, page allocation, and the blocks above the finalized one, up to
+128, which the node executes when it starts. Whoever holds the signing key can therefore
+harm such a node. Snapshots without a valid signature are skipped. Clone never falls back to
+building the databases.
+
+A publisher creates a key once and signs while packing. `pack-dir` prints the public key.
+
+```sh
+(umask 077; openssl genpkey -algorithm ed25519 -out clone-key.pem)
+ethrex clone pack-dir "$SOURCE_DIR" ./objects --index --signing-key clone-key.pem
+```
+
+The signature is the object `<manifest ID>.sig`. Upload it with the other objects, before
+`index.json`. Keep the private key off the snapshot host.
+
 ## Local directory clone (Linux)
 
 Build `cargo build --locked -p ethrex --features ethrexdb` from the workspace
@@ -72,7 +101,7 @@ trust or recompute the state root.
 
 Supply a trusted genesis JSON file for the complete chain configuration.
 If history is ahead, local clone and restore rewind the private staged copy
-to the durable anchor by default. They reopen and verify it before publication.
+to the durable anchor by default. They reopen and audit it after that, before publication.
 The source stays read-only. To retain a replay tail, independently authenticate
 its tip and supply `--replay-tip-hash`. A wrong hash fails closed. Verifying a
 directory that still has a replay tail also requires this hash. A rewind changes

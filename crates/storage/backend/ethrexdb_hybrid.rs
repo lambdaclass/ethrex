@@ -12191,13 +12191,11 @@ fn prepare_verified_code_slab_index_before_attach(
         .as_ref()
         .and_then(CodeSlabStamp::of);
     let mut records = match CheckedCodeSlab::lock().take() {
-        Some(known) if Some(known.stamp) == stamp && known.end == strict_prefix_end => {
-            CodeRecords {
-                offset: known.end,
-                digest: known.digest,
-                entries: known.entries,
-            }
-        }
+        Some(known) if Some(known.stamp) == stamp && known.end == strict_prefix_end => CodeRecords {
+            offset: known.end,
+            digest: known.digest,
+            entries: known.entries,
+        },
         _ => CodeRecords::new(CODE_HEADER_LEN as u64, floor_codes),
     };
     let mut reader = &*pinned_code_file;

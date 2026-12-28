@@ -26,6 +26,9 @@ manifest. Those formats do not change.
 4. **The source is an interface with one operation, "get this object, at most this many
    bytes".** HTTP and S3 are the only implementations.
 
+5. **An operator may trust a publisher instead** (`--trusted-key`). Decision 1 then does not
+   apply. See [Signed snapshots](#signed-snapshots).
+
 Decision 1 is the important one. The existing `restore-dir` checks a directory and then
 uses it. That suits a trusted local capture, but its documented gaps (receipts, history
 metadata, stored Merkle anchors) would be open doors when the bytes come from a stranger.
@@ -168,11 +171,42 @@ record, for example, would make it reject a valid chain.
 A pinned `--manifest <id>` from a channel the operator trusts limits decoder exposure to
 that publisher's bytes. It is optional and does not replace the anchor.
 
+### Signed snapshots
+
+Rebuilding a Mainnet snapshot costs about as much as everything else together. An operator who
+trusts the publisher can skip it. `pack-dir --signing-key` signs the ID of the directory
+manifest with Ed25519, over the text `ethrex clone snapshot v1`, a line break, the ID and another
+line break. The manifest's hashes fix every byte of every file, and `pack-dir` signs only after
+all its checks of the source passed.
+
+With `--trusted-key` the client
+
+1. skips index entries without a valid signature by that key, and never falls back to rebuilding,
+2. still requires the block to be finalized and recent, which also limits replaying old
+   signed snapshots,
+3. downloads and hashes the files as usual, and removes any other file from the directory,
+4. recomputes the state root and all storage roots from the accounts and slots,
+5. opens the database read-only, refuses unfinished rewinds or publications, and compares head,
+   genesis and chain configuration,
+6. writes its own node record, syncs all files and renames the directory into place.
+
+| | Default | `--trusted-key` |
+|---|---|---|
+| Accounts and slots | finalized block | finalized block |
+| Headers, bodies, receipts, lookups | finalized block | publisher |
+| Contract code | finalized block | publisher |
+| Stored Merkle nodes, page allocator, indexes | built locally | publisher |
+| Blocks above the snapshot's block (up to 128) | left out | publisher, then executed by the node when it starts |
+
+A stolen signing key can thus plant wrong bytecode or history in nodes that trust it, but not wrong
+balances or storage. There is no revocation: operators stop passing the key.
+
 ## Bucket layout
 
 ```text
 <base>/index.json        mutable, small, Cache-Control: no-cache
 <base>/<sha256>          immutable: chunks, state manifests, directory manifests
+<base>/<sha256>.sig      optional signature of a directory manifest, 128 hexadecimal digits
 ```
 
 Object names stay flat so `pack-dir` output can be uploaded unchanged.
@@ -397,6 +431,8 @@ once it has a network source. That is separate work.
   left to the tests of EthrexDB's allocator audit.
 - Crafted index files that hide a missing header or never seem to end.
 - Local faults, which must not condemn a good snapshot.
+- Signed snapshots: missing, foreign and valid signatures, a signed wrong state, a signed
+  unfinished rewind, leftovers of an earlier attempt, and a node that catches up from the result.
 - A real node that starts from the result with default settings and catches up from a second
   node over devp2p.
 - Outside this repository's tests: end to end through a local S3 server with signed requests.

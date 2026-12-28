@@ -47,11 +47,16 @@ enum Command {
         /// How many of the newest snapshots index.json lists.
         #[arg(long, default_value_t = 3, requires = "index")]
         keep: usize,
+        /// Sign the snapshot with this Ed25519 key, a private PKCS#8 PEM file, so that clients
+        /// that trust the key can use its files directly.
+        #[arg(long)]
+        signing_key: Option<PathBuf>,
     },
     /// Build a new datadir from a snapshot on an untrusted web or S3 host.
     ///
     /// Only a finalized block hash is trusted, from your own synced beacon node or from
-    /// --block-hash. Everything downloaded is checked against it. Set
+    /// --block-hash. Everything downloaded is checked against it. With --trusted-key the files of
+    /// a snapshot signed by that publisher are used as they are, which is faster. Set
     /// ETHREX_CLONE_S3_ACCESS_KEY_ID and ETHREX_CLONE_S3_SECRET_ACCESS_KEY for a private bucket.
     #[cfg(all(feature = "datadir", target_os = "linux"))]
     Download(Box<download::Download>),
@@ -277,6 +282,24 @@ fn pack(source: &Path, objects: &Path) -> Result<String> {
 }
 
 fn restore(objects: &Path, id: &str, destination: &Path, expected: &Checkpoint) -> Result<()> {
+    ensure!(!destination.try_exists()?, "destination already exists");
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    assemble_state(objects, id, tmp.as_file_mut(), expected)?;
+    verify(tmp.path(), expected)?;
+    tmp.persist_noclobber(destination)?;
+    File::open(parent)
+        .and_then(|f| f.sync_all())
+        .context("destination published, durability unknown")?;
+    Ok(())
+}
+
+/// Write the state file of a manifest. Only the chunk hashes are checked, so the caller still has
+/// to audit the result.
+fn assemble_state(objects: &Path, id: &str, out: &mut File, expected: &Checkpoint) -> Result<()> {
     let manifest: Manifest = serde_json::from_slice(&read_object(objects, id, MAX_MANIFEST)?)?;
     ensure!(
         manifest.version == 1 && manifest.checkpoint == *expected,
@@ -288,22 +311,10 @@ fn restore(objects: &Path, id: &str, destination: &Path, expected: &Checkpoint) 
             && manifest.bytes.div_ceil(CHUNK as u64) == manifest.chunks.len() as u64,
         "invalid snapshot length"
     );
-    ensure!(!destination.try_exists()?, "destination already exists");
-    let parent = destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut tmp = NamedTempFile::new_in(parent)?;
     timed("restored state", || {
-        assemble(objects, &mut tmp, manifest.bytes, manifest.chunks)?;
-        Ok(tmp.as_file().sync_all()?)
-    })?;
-    verify(tmp.path(), expected)?;
-    tmp.persist_noclobber(destination)?;
-    File::open(parent)
-        .and_then(|f| f.sync_all())
-        .context("destination published, durability unknown")?;
-    Ok(())
+        assemble(objects, out, manifest.bytes, manifest.chunks)?;
+        Ok(out.sync_all()?)
+    })
 }
 
 fn assemble(
@@ -330,6 +341,8 @@ fn assemble(
 mod bundle;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
 mod download;
+#[cfg(all(feature = "datadir", target_os = "linux"))]
+mod sign;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
 pub use download::Host;
 
@@ -369,9 +382,15 @@ impl CloneCommand {
                 objects,
                 index,
                 keep,
+                signing_key,
             } => println!(
                 "{}",
-                bundle::pack_dir(&source, &objects, index.then_some(keep))?
+                bundle::pack_dir(
+                    &source,
+                    &objects,
+                    index.then_some(keep),
+                    signing_key.as_deref()
+                )?
             ),
             // On its own thread: the caller may be inside an async runtime, where neither the
             // blocking HTTP client nor another runtime can be used.

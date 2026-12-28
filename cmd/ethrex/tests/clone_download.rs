@@ -1302,3 +1302,140 @@ async fn local_faults_do_not_condemn_a_snapshot() {
     succeeded(chain.run(&args, &[("http_proxy", &proxy), ("all_proxy", &proxy)]));
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
+
+/// Example key of RFC 8410, section 10.3.
+const SIGNING_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC
+-----END PRIVATE KEY-----
+";
+const TRUSTED_KEY: &str = "19bf44096984cdfe8541bac167dc3b96c85086aa30b6b6cb0c5c38ad703166e1";
+
+/// Sign the snapshot that `forge` published as `name`, as a publisher whose checks failed would.
+fn sign(chain: &Fixture, name: &str) {
+    let objects = chain.path(&format!("{name}-objects"));
+    let index = fs::read(objects.join("index.json")).unwrap();
+    let index: serde_json::Value = serde_json::from_slice(&index).unwrap();
+    let manifest = index["snapshots"][0]["manifest"].as_str().unwrap();
+    let seed = "d4ee72dbf913584ad5b6d8f1f769f8ad3afe7c28cbf1d4fbe097a88f44755842";
+    let seed = hex::decode(seed).unwrap();
+    let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+    let signature = key.sign(format!("ethrex clone snapshot v1\n{manifest}\n").as_bytes());
+    let path = objects.join(format!("{manifest}.sig"));
+    fs::write(path, hex::encode(signature)).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_snapshots_are_used_as_they_are() {
+    let chain = Fixture::new(TIP).await;
+    let head = format!("{:#x}", chain.head().hash());
+    fs::write(chain.path("key.pem"), SIGNING_KEY).unwrap();
+    let pack = |extra: &[&str]| {
+        let args = [&["pack-dir", "source", "objects", "--index"], extra].concat();
+        chain.run(&args, &[])
+    };
+    fs::set_permissions(chain.path("key.pem"), fs::Permissions::from_mode(0o644)).unwrap();
+    failed(pack(&["--signing-key", "key.pem"]), "chmod 600");
+    assert!(!chain.path("objects").exists());
+    fs::set_permissions(chain.path("key.pem"), fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Without a signature by that key there is no silent return to the slow way.
+    let packed = pack(&[]);
+    assert!(packed.status.success(), "{}", text(&packed));
+    let server = serve(chain.path("objects"));
+    let anchor = ["--block-hash", head.as_str()];
+    let trusted = [&anchor[..], &["--trusted-key", TRUSTED_KEY]].concat();
+    fs::create_dir(chain.path("node")).unwrap();
+    let copy = "node/chain-1729";
+    failed(chain.download(&server, copy, &trusted), "no signature");
+    let packed = pack(&["--signing-key", "key.pem"]);
+    assert!(packed.status.success(), "{}", text(&packed));
+    assert!(text(&packed).contains(TRUSTED_KEY));
+    let other = "11".repeat(32);
+    let wrong = [&anchor[..], &["--trusted-key", &other]].concat();
+    failed(chain.download(&server, copy, &wrong), "not signed with");
+    // The signature does not replace the finalized block.
+    let elsewhere = format!("{:#x}", chain.blocks[5].hash());
+    let wrong = ["--block-hash", &elsewhere, "--trusted-key", TRUSTED_KEY];
+    failed(
+        chain.download(&server, copy, &wrong),
+        "not the block given with --block-hash",
+    );
+    assert_eq!(fs::read_dir(chain.path("node")).unwrap().count(), 0);
+
+    // An earlier attempt was cut short and left more than the snapshot has.
+    let manifest = String::from_utf8(packed.stdout.clone()).unwrap();
+    let staging = chain.path("node/.ethrex-clone-download-chain-1729");
+    let stray = staging.join("archive/chain_history/seg-009999.dat");
+    fs::create_dir_all(stray.parent().unwrap()).unwrap();
+    fs::write(&stray, b"stray").unwrap();
+    fs::write(staging.join("archive/ethrex_storage_meta.json"), b"{}").unwrap();
+    fs::write(staging.join("manifest"), manifest.trim()).unwrap();
+
+    let result = succeeded(chain.download(&server, copy, &trusted));
+    assert_eq!(result["block_number"], SNAPSHOT);
+    assert_eq!(result["history_from"], 0);
+    assert!(!staging.exists());
+    let datadir = chain.path(copy);
+    let mode = fs::metadata(&datadir).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    let contents = |dir: &Path| -> Vec<_> {
+        let skipped = ["ethrexdb.dat", "ethrex_storage_meta.json", "LOCK"];
+        tree(dir)
+            .into_iter()
+            .map(|(path, data)| (path.strip_prefix(dir).unwrap().to_owned(), data))
+            .filter(|(path, _)| {
+                let name = path.to_str().unwrap();
+                !skipped.contains(&name) && !name.ends_with(".tmp") && !name.ends_with(".cidx")
+            })
+            .collect()
+    };
+    let (copied, original) = (contents(&datadir), contents(&chain.path("source")));
+    let names = |files: &[(PathBuf, Vec<u8>)]| -> Vec<_> {
+        files.iter().map(|(path, _)| path.clone()).collect()
+    };
+    assert_eq!(names(&copied), names(&original));
+    assert!(copied == original, "history or bytecode differ");
+    let record = read_storage_meta_checked(&datadir).unwrap().unwrap();
+    assert_eq!(record.sync_mode.as_deref(), Some("snap"));
+    assert_eq!(record.data_epoch.as_deref(), Some(COMPILED_DATA_EPOCH));
+    catch_up(&chain).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signature_does_not_replace_the_state_root() {
+    let chain = Fixture::new(TAIL + 1).await;
+    let head = chain.head();
+    let hash = format!("{:#x}", head.hash());
+    let trusted = ["--block-hash", &hash, "--trusted-key", TRUSTED_KEY];
+    let server = chain.forge("honest", async |_| {}).await;
+    sign(&chain, "honest");
+    succeeded(chain.download(&server, "from-honest", &trusted));
+
+    let server = chain
+        .forge("state", async |dir| {
+            let path = dir.join("ethrexdb.dat");
+            fs::remove_file(&path).unwrap();
+            forge_state(&path, head);
+        })
+        .await;
+    sign(&chain, "state");
+    let output = chain.download(&server, "from-state", &trusted);
+    assert!(text(&output).contains("do not have the trusted state root"));
+    failed(output, "is invalid");
+    assert!(!chain.path("from-state").exists());
+
+    // An unfinished rewind must not reach the new node either.
+    let server = chain
+        .forge("rewind", async |dir| {
+            let store = Store::new(dir, EngineType::EthrexDbPureRust).unwrap();
+            let header = chain.blocks[SNAPSHOT].header.clone();
+            store.begin_l2_rewind(1, &header).unwrap();
+            store.shutdown().await.unwrap();
+        })
+        .await;
+    sign(&chain, "rewind");
+    failed(
+        chain.download(&server, "from-rewind", &trusted),
+        "is invalid",
+    );
+}

@@ -14,8 +14,10 @@ datadir = [
   "dep:ethrex-rlp",
   "dep:ethrex-storage",
   "dep:hmac",
+  "dep:pem",
   "dep:rayon",
   "dep:reqwest",
+  "dep:ring",
   "dep:rustix",
   "dep:tokio",
   "dep:url",
@@ -25,6 +27,8 @@ datadir = [
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time"], optional = true }
 ethrex-crypto = { workspace = true, optional = true }
 ethrex-rlp = { workspace = true, optional = true }
+pem = { version = "3.0", optional = true }
+ring = { version = "0.17", optional = true }
 hmac = { version = "0.12", optional = true }
 rayon = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["blocking"], optional = true }

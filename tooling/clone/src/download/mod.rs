@@ -3,6 +3,7 @@
 mod anchor;
 mod fetch;
 mod import;
+mod raw;
 pub(crate) mod source;
 pub(crate) mod state;
 #[cfg(test)]
@@ -11,7 +12,9 @@ mod tests;
 use crate::{
     CHUNK, MAX_MANIFEST, Manifest,
     bundle::{self, Bundle, Sidecar},
-    object, timed,
+    object,
+    sign::{self, TrustedKey},
+    timed,
 };
 use anchor::{Answer, BeaconNode, ask_all};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -100,6 +103,10 @@ pub(crate) struct Download {
     /// Allow plain http to a beacon node on another machine.
     #[arg(long, requires = "beacon_urls")]
     allow_insecure_beacon: bool,
+    /// Use the files of a snapshot signed with this Ed25519 key as they are, instead of building
+    /// new databases from them. This trusts the publisher for everything but the state itself.
+    #[arg(long)]
+    trusted_key: Option<TrustedKey>,
     /// Use only this snapshot from the index.
     #[arg(long)]
     manifest: Option<String>,
@@ -442,7 +449,11 @@ fn attempt(
     for leftover in ["publishing", "build"] {
         staging.remove(leftover)?;
     }
-    let rebuilt = total + total / 20 + GB;
+    // A signed snapshot becomes the datadir. Otherwise the datadir is built next to the archive.
+    let rebuilt = match args.trusted_key {
+        Some(_) => GB,
+        None => total + total / 20 + GB,
+    };
     require_space(
         &staging.path,
         fetch::missing_bytes(&archive, &files) + rebuilt,
@@ -453,16 +464,23 @@ fn attempt(
     .context("the download is incomplete. Run the same command again to resume it")?;
     require_space(&staging.path, rebuilt)?;
 
-    let build = staging.join("build");
-    let mut result = rebuild(&archive, &build, &target);
+    let build = match args.trusted_key {
+        Some(_) => archive.clone(),
+        None => staging.join("build"),
+    };
+    let attempt = || match args.trusted_key {
+        Some(_) => raw::adopt(&archive, &files, &target),
+        None => rebuild(&archive, &build, &target),
+    };
+    let mut result = attempt();
     if let Err(err) = &result
         && err.downcast_ref::<BadSnapshot>().is_some()
     {
         // A passing shortage of memory or file handles looks the same. The snapshot's own faults
         // come back.
-        eprintln!("clone: rebuilding failed, trying once more: {err:#}");
+        eprintln!("clone: the snapshot could not be used, trying once more: {err:#}");
         staging.remove("build")?;
-        result = rebuild(&archive, &build, &target);
+        result = attempt();
     }
     let first = match result {
         Ok(first) => first,
@@ -510,7 +528,8 @@ fn explain(
     manifest: &str,
 ) -> anyhow::Error {
     if err.downcast_ref::<BadSnapshot>().is_none() {
-        return err.context("rebuilding failed, the download was kept for another try");
+        return err
+            .context("the snapshot could not be used, the download was kept for another try");
     }
     match fetch::is_intact(archive, files) {
         Ok(true) => {
@@ -567,6 +586,11 @@ fn choose(
         if age >= args.max_age_days.max(1) {
             return Ok(Err(format!("{age} days old, see --max-age-days")));
         }
+        if let Some(key) = &args.trusted_key
+            && let Err(why) = check_signature(source, key, &candidate.manifest)?
+        {
+            return Ok(Err(why));
+        }
         trust.check(candidate)
     };
     if args.discard_partial {
@@ -620,6 +644,22 @@ fn choose(
         }
     }
     bail!("the index has no snapshot that can be used")
+}
+
+/// Whether the publisher with this key signed the manifest. The reason is for the user.
+fn check_signature(
+    source: &dyn Source,
+    key: &TrustedKey,
+    manifest: &str,
+) -> Result<std::result::Result<(), String>> {
+    let name = sign::object_name(manifest);
+    let stop = AtomicBool::new(false);
+    match fetch::get_with_retry(source, &name, sign::MAX_SIGNATURE, &stop, |_| Ok(())) {
+        Ok(signature) if key.signed(manifest, &signature) => Ok(Ok(())),
+        Ok(_) => Ok(Err("not signed with --trusted-key".into())),
+        Err(err) if !err.retry => Ok(Err(format!("no signature for --trusted-key: {err}"))),
+        Err(err) => Err(err).context("read the snapshot's signature"),
+    }
 }
 
 /// Entries by block number, newest first.

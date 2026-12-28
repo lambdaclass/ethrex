@@ -33,6 +33,16 @@ fn cli(cwd: &Path, args: &[&str]) -> String {
 }
 
 /// Fail for the stated reason, not merely with a nonzero exit.
+/// The full audit takes 11 minutes on Mainnet. It has to come after the rewind, and only there.
+fn audited_once(cwd: &Path, args: &[&str]) {
+    let output = run(cwd, args);
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{log}");
+    let (before, after) = log.split_once("rewound replay tail").unwrap();
+    assert_eq!(before.matches("checked state pages").count(), 0, "{log}");
+    assert_eq!(after.matches("checked state pages").count(), 1, "{log}");
+}
+
 fn rejected(cwd: &Path, args: &[&str], reason: &str) {
     let out = run(cwd, args);
     let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
@@ -258,7 +268,7 @@ async fn handoff(seal: bool) {
         protect(&source, true);
         let mut rewind = local;
         rewind[3] = "local-rewound";
-        cli(cwd, &[rewind.as_slice(), &anchor[..12]].concat());
+        audited_once(cwd, &[rewind.as_slice(), &anchor[..12]].concat());
         protect(&source, false);
     }
     let slab = source.join("ethrexdb.code");
@@ -338,7 +348,7 @@ async fn handoff(seal: bool) {
     if !seal {
         let mut rewind = restore;
         rewind[4] = "restored-rewound";
-        cli(cwd, &[rewind.as_slice(), &anchor[..12]].concat());
+        audited_once(cwd, &[rewind.as_slice(), &anchor[..12]].concat());
         for path in ["local-rewound", "restored-rewound"] {
             let info: serde_json::Value = serde_json::from_str(&cli(
                 cwd,
