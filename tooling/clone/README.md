@@ -139,7 +139,8 @@ body it checks the transaction, ommer and withdrawal commitments. All replay
 bodies and those within the retained history range must be present.
 This requires complete canonical headers and can be expensive on long chains.
 A node killed under load can fail with incomplete history. Start it on the
-source, let it reconcile, stop it cleanly, then retry. A snap-synced node whose
+source, let it reconcile, stop it cleanly, then retry. The same applies when
+capture reports an unfinished sync publication or L2 rewind. A snap-synced node whose
 earliest block was recorded wrongly fails with a missing body. It corrects this
 only after reaching the head, so run it with a consensus client until then.
 The directory commands do not re-execute all historical blocks, compare receipts
