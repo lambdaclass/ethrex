@@ -13,7 +13,10 @@ use crate::{
     ask::{NextBlock, next_header},
     building::quietly,
     load::View,
-    pinned, pinned_apart, still,
+    pinned, pinned_apart,
+    probe::{Source, sample_again},
+    still,
+    swap::Bench,
 };
 use ethrex_blockchain::{
     mempool::{Mempool, PendingTxFilter},
@@ -55,6 +58,8 @@ pub struct Ahead {
     /// The block they are in, if the node has built it. What is tried on top must not show
     /// outside then.
     pub(crate) built: Option<BlockHeader>,
+    /// Pools known by trying them that the transactions touched. Left out of the snapshot.
+    pub(crate) lost: Vec<Source>,
     /// The same pools without market makers, if this has any.
     pub(crate) without_makers: Option<Arc<Snapshot>>,
 }
@@ -116,9 +121,55 @@ impl QuoteEngine {
     /// they changed.
     ///
     /// It tells what is in the block, so it must not be served outside the node, and it logs
-    /// nothing. Code that wants it all the time has [`crate::BuildingQuotes`].
+    /// nothing. See [`Self::with_all_pools`] for what it leaves out. Code that wants it all the time has [`crate::BuildingQuotes`].
     pub fn after_block(&self, built: &PayloadBuildResult) -> Result<Ahead, AheadError> {
         self.ahead_of_block(built).map(|(_, ahead)| ahead)
+    }
+
+    /// The same with the pools that are known by trying them and that the block touched, which
+    /// [`Self::after_block`] leaves out: trying them again can take many times as long as all the
+    /// rest. `None` if there are none. Fails if there is another head by now.
+    pub fn with_all_pools(&self, ahead: &Ahead) -> Result<Option<Ahead>, AheadError> {
+        let base = self.snapshot().ok_or(AheadError::NotReady)?;
+        if base.hash != ahead.snapshot.hash {
+            return Err(AheadError::OtherParent(ahead.snapshot.number));
+        }
+        self.try_lost(&base, ahead, || true)
+    }
+
+    /// As [`Self::with_all_pools`], until `go_on` says no.
+    pub(crate) fn try_lost(
+        &self,
+        base: &Snapshot,
+        ahead: &Ahead,
+        go_on: impl Fn() -> bool + Sync,
+    ) -> Result<Option<Ahead>, AheadError> {
+        let Some(built) = ahead.built.as_ref().filter(|_| !ahead.lost.is_empty()) else {
+            return Ok(None);
+        };
+        quietly(|| {
+            let head = self.header(base)?;
+            let bench = Bench::in_block(self, &head, ahead, built)?;
+            let view = self.store.unshared_state_view(head.state_root);
+            let view = view.map_err(QuoteError::from)?;
+            let view = view.ok_or(QuoteError::StateUnavailable(head.number))?;
+            let view = View::new(view, &ahead.changes);
+            let old = &ahead.snapshot;
+            let found = sample_again(ahead.lost.clone(), &bench, &view, old, go_on)?;
+            Ok(found.map(|found| {
+                let mut pools = old.pools.clone();
+                pools.extend(found);
+                Ahead {
+                    snapshot: Arc::new(Snapshot::new(old.number, old.hash, pools, &self.core)),
+                    transactions: ahead.transactions,
+                    changes: ahead.changes.clone(),
+                    time: ahead.time,
+                    built: ahead.built.clone(),
+                    lost: Vec::new(),
+                    without_makers: None,
+                }
+            }))
+        })
     }
 
     /// [`Self::after_block`], and the snapshot it started from.
@@ -280,6 +331,7 @@ impl QuoteEngine {
             changes,
             time: None,
             built,
+            lost: std::mem::take(&mut known.probed.lost),
             without_makers: None,
         })
     }

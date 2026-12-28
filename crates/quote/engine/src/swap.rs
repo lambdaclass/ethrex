@@ -556,7 +556,7 @@ impl<'a> Bench<'a> {
     }
 
     /// In a block that the node has built, after its transactions.
-    fn in_block(
+    pub fn in_block(
         engine: &'a QuoteEngine,
         head: &BlockHeader,
         ahead: &Ahead,

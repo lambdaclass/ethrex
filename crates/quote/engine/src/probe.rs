@@ -19,7 +19,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
-use tracing::{debug, trace};
+use tracing::{debug, dispatcher, trace};
 
 /// Selectors of `asset()` and `decimals()`.
 const ASSET: [u8; 4] = [0x38, 0xd5, 0x2e, 0x0f];
@@ -43,7 +43,7 @@ const MAX_SAMPLES: usize = 160;
 const REST: u64 = 300;
 
 #[derive(Clone, Debug)]
-struct Source {
+pub(crate) struct Source {
     /// The pool, with its last curve if it has one.
     pool: Pool,
     works: bool,
@@ -62,6 +62,8 @@ pub(crate) struct Known {
     sources: Vec<Source>,
     /// How many to follow beyond [`MAX_POOLS`].
     pub extra: usize,
+    /// Those whose curves [`Self::hold`] found to hold no more.
+    pub lost: Vec<Source>,
 }
 
 impl Known {
@@ -163,7 +165,7 @@ impl Known {
     }
 
     /// Those of `had`, pools with a curve, whose curves hold after some changes to the block they
-    /// were given for. Forgets all of `had`.
+    /// were given for. The others of `had` are lost. Follows none of `had` from then on.
     pub fn hold(
         &mut self,
         view: &View,
@@ -171,17 +173,15 @@ impl Known {
         had: &HashSet<Identity>,
     ) -> HashSet<Identity> {
         let mut held = HashSet::new();
-        self.sources.retain(|source| {
-            let identity = identity(&source.pool);
-            if !had.contains(&identity) {
-                return true;
-            }
+        let known = |source: &mut Source| had.contains(&identity(&source.pool));
+        for source in self.sources.extract_if(.., known) {
             let timely = same_block || !source.restless;
             if source.works && timely && !view.moves(&source.watched) {
-                held.insert(identity);
+                held.insert(identity(&source.pool));
+            } else {
+                self.lost.push(source);
             }
-            false
-        });
+        }
         held
     }
 
@@ -215,37 +215,73 @@ impl Known {
                 source.decimals = Some(tokens.map(|token| next.decimals(token).unwrap_or(18)));
             }
         }
-        // Some take a hundred times longer than others, so each thread takes the next one left.
-        let queue = Mutex::new(stale.iter_mut());
-        let next_left = || queue.lock().unwrap_or_else(|e| e.into_inner()).next();
-        std::thread::scope(|scope| {
-            let work = || {
-                while let Some(source) = next_left() {
-                    let started = Instant::now();
-                    source.sample(bench, view, others)?;
-                    let (pool, took) = (&source.pool, started.elapsed());
-                    let State::Sampled(curve) = &pool.state else {
-                        trace!(kind = ?pool.kind, address = ?pool.address, ?took, "Refused");
-                        continue;
-                    };
-                    let samples = curve.samples().points.map(|points| points.len());
-                    let restless = source.restless;
-                    trace!(kind = ?pool.kind, address = ?pool.address, ?samples, restless, ?took, "Sampled");
-                }
-                Ok::<_, QuoteError>(())
-            };
-            let threads: Vec<_> = (0..THREADS).map(|_| scope.spawn(work)).collect();
-            for thread in threads {
-                thread.join().map_err(|_| QuoteError::Panicked)??;
-            }
-            Ok::<_, QuoteError>(())
-        })?;
+        sample_all(&mut stale, bench, view, others, || true)?;
         for source in &mut stale {
             source.sampled_at = Some(number);
         }
         let working = stale.iter().filter(|source| source.works);
         Ok(working.map(|source| source.pool.clone()).collect())
     }
+}
+
+/// Samples these pools as they are on the state of `bench`, which is that of `view`, and gives those
+/// that work. `None` if `go_on` said no before the end.
+pub(crate) fn sample_again(
+    mut sources: Vec<Source>,
+    bench: &Bench,
+    view: &View,
+    snapshot: &Snapshot,
+    go_on: impl Fn() -> bool + Sync,
+) -> Result<Option<Vec<Pool>>, QuoteError> {
+    let mut all: Vec<_> = sources.iter_mut().collect();
+    sample_all(&mut all, bench, view, &Others::new(snapshot), &go_on)?;
+    if !go_on() {
+        return Ok(None);
+    }
+    let working = sources.into_iter().filter(|source| source.works);
+    Ok(Some(working.map(|source| source.pool).collect()))
+}
+
+/// Samples pools until `go_on` says no.
+fn sample_all(
+    stale: &mut [&mut Source],
+    bench: &Bench,
+    view: &View,
+    others: &Others,
+    go_on: impl Fn() -> bool + Sync,
+) -> Result<(), QuoteError> {
+    // Threads do not take over where this one logs to, which can be nowhere.
+    let logs = dispatcher::get_default(Clone::clone);
+    // Some take a hundred times longer than others, so each thread takes the next one left.
+    let stale_count = stale.len();
+    let queue = Mutex::new(stale.iter_mut());
+    let next_left = || queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+    let work = || {
+        while go_on()
+            && let Some(source) = next_left()
+        {
+            let started = Instant::now();
+            source.sample(bench, view, others)?;
+            let (pool, took) = (&source.pool, started.elapsed());
+            let State::Sampled(curve) = &pool.state else {
+                trace!(kind = ?pool.kind, address = ?pool.address, ?took, "Refused");
+                continue;
+            };
+            let samples = curve.samples().points.map(|points| points.len());
+            let restless = source.restless;
+            trace!(kind = ?pool.kind, address = ?pool.address, ?samples, restless, ?took, "Sampled");
+        }
+        Ok::<_, QuoteError>(())
+    };
+    let quiet = || dispatcher::with_default(&logs, work);
+    std::thread::scope(|scope| {
+        let threads = THREADS.min(stale_count);
+        let threads: Vec<_> = (0..threads).map(|_| scope.spawn(quiet)).collect();
+        for thread in threads {
+            thread.join().map_err(|_| QuoteError::Panicked)??;
+        }
+        Ok(())
+    })
 }
 
 impl Source {

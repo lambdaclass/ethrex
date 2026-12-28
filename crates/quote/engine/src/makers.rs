@@ -108,6 +108,7 @@ impl QuoteEngine {
             changes,
             time: Some(prices.time),
             built: None,
+            lost: Vec::new(),
             without_makers: Some(snapshot),
         });
         self.makers.store(Some(Arc::clone(&ahead)));
@@ -152,6 +153,7 @@ impl QuoteEngine {
             changes: self.allowed(&snapshot, &makers.changes),
             built: None,
             time: makers.time,
+            lost: Vec::new(),
             without_makers: Some(snapshot),
         });
         // Newer prices stay.

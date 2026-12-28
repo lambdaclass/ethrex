@@ -10,6 +10,7 @@ use arc_swap::ArcSwapOption;
 use ethrex_blockchain::built_blocks::{BuiltBlock, BuiltBlockFeed};
 use ethrex_common::H256;
 use std::sync::{Arc, atomic::Ordering};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{Dispatch, dispatcher, warn};
 
@@ -19,6 +20,9 @@ pub struct Building {
     pub block: H256,
     /// Routes and swaps can be asked of it as of any other. See [`QuoteEngine::swap_after`].
     pub ahead: Arc<Ahead>,
+    /// Whether all pools are there. Quotes come first without those that are known by trying swaps
+    /// and that the block touched, and again once they have been tried.
+    pub complete: bool,
     built: Arc<BuiltBlock>,
     /// The confirmed pools it started from.
     base: Arc<Snapshot>,
@@ -64,6 +68,29 @@ impl BuildingQuotes {
         holds.then_some(building)
     }
 
+    /// The same quotes with all pools, if they are still wanted by then.
+    fn with_all_pools(&self, building: &Building) -> Option<Building> {
+        let wanted = || {
+            let base = self.engine.snapshot();
+            building.built.is_current()
+                && !building.stop.is_cancelled()
+                && base.is_some_and(|base| Arc::ptr_eq(&base, &building.base))
+        };
+        let ahead = self
+            .engine
+            .try_lost(&building.base, &building.ahead, wanted);
+        // Without them there is what there was.
+        let ahead = ahead.ok().flatten()?;
+        Some(Building {
+            block: building.block,
+            ahead: Arc::new(ahead),
+            complete: true,
+            built: Arc::clone(&building.built),
+            base: Arc::clone(&building.base),
+            stop: building.stop.clone(),
+        })
+    }
+
     /// Follows the builder until cancelled.
     pub async fn run(self: Arc<Self>, mut blocks: BuiltBlockFeed, cancel: CancellationToken) {
         let _forget = Forget(&self);
@@ -73,6 +100,9 @@ impl BuildingQuotes {
         let mut built: Option<Arc<BuiltBlock>> = None;
         // The snapshot that the quotes for `built` started from.
         let mut done: Option<Arc<Snapshot>> = None;
+        // The same quotes with the pools that take longer. Dropped when there is something newer:
+        // the work ends by itself then.
+        let mut rest: Option<JoinHandle<Option<Building>>> = None;
         loop {
             let ended = async {
                 match &built {
@@ -80,15 +110,32 @@ impl BuildingQuotes {
                     None => std::future::pending().await,
                 }
             };
+            let tried = async {
+                match &mut rest {
+                    Some(rest) => rest.await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 () = cancel.cancelled() => return,
+                tried = tried => {
+                    rest = None;
+                    match tried {
+                        Ok(Some(all)) if self.latest().is_some_and(|b| b.block == all.block) => {
+                            self.latest.store(Some(Arc::new(all)));
+                        }
+                        Ok(_) => {}
+                        Err(_) => warn!("Quoting inside the node failed unexpectedly"),
+                    }
+                    continue;
+                }
                 block = blocks.next() => (built, done) = (Some(block), None),
                 changed = changes.changed() => if changed.is_err() { return },
                 () = ended => built = None,
             }
             let Some(block) = built.as_ref().filter(|block| block.is_current()) else {
                 // Do not hold on to a large block that is of no use any more.
-                (built, done) = (None, None);
+                (built, done, rest) = (None, None, None);
                 self.latest.store(None);
                 continue;
             };
@@ -111,6 +158,7 @@ impl BuildingQuotes {
                 }
                 let (base, ahead) = engine.ahead_of_block(&block.result)?;
                 Ok::<_, AheadError>(Some(Building {
+                    complete: ahead.lost.is_empty(),
                     block: block.result.payload.header.hash(),
                     ahead: Arc::new(ahead),
                     built: block,
@@ -122,7 +170,18 @@ impl BuildingQuotes {
                 Ok(_) if cancel.is_cancelled() => return,
                 Ok(Ok(Some(building))) => {
                     done = Some(Arc::clone(&building.base));
-                    self.latest.store(Some(Arc::new(building)));
+                    let building = Arc::new(building);
+                    self.latest.store(Some(Arc::clone(&building)));
+                    rest = None;
+                    if !building.complete
+                        && let Some(work) = blocks.begin_work().await
+                    {
+                        let quotes = Arc::clone(&self);
+                        rest = Some(tokio::task::spawn_blocking(move || {
+                            let _work = work;
+                            quotes.with_all_pools(&building)
+                        }));
+                    }
                 }
                 // The next block or the next change tries again.
                 Ok(Ok(None) | Err(_)) => {}

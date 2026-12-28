@@ -42,14 +42,14 @@ There are two ways to quote for the state after transactions that are in no bloc
 - `after` and `after_mempool` run the transactions themselves, on the head's state.
 - `after_block` takes a block that the node has built. The builder already has the logs and the changes that `after` works out, so nothing runs twice. It refuses a block whose parent is not the block of the quotes.
 
-Both end in the same step: move the pools that the logs name, and put the changes under later trials. The tests build the same transactions both ways and compare all pools and a tried swap, for each kind of pool that the chain tests cover.
+Both end in the same step: move the pools that the logs name, and put the changes under later trials. For a built block most pools are not looked at. The engine knows which storage each pool goes by, and the block tells what it changed. What contracts read to tell about Fluid's pools, Slipstream's fees and Ring's limits is learned once for each head. The tests build the same transactions both ways and compare all pools and a tried swap, for each kind of pool that the chain tests cover.
 
 ### Following the builder
 
 With quotes on (`--quote.any` or `--quote.pairs`), the node quotes on the blocks it builds for its validator:
 
 1. `initiate_payload_build` and its rebuild loop leave each block they keep in `crates/blockchain/built_blocks.rs`. The builder never waits for the quotes. Only the latest block counts: one that was not picked up in time is dropped, and so are the quotes on it.
-2. `BuildingQuotes::run` takes the block and runs `after_block` on a thread of its own. If the engine does not have the pools of the parent yet, it tries again once it does.
+2. `BuildingQuotes::run` takes the block and runs `after_block` on a thread of its own. If the engine does not have the pools of the parent yet, it tries again once it does. Pools that are known by trying swaps, and that the block touched, are left out at first. They are tried again on the state of the block, and then the quotes come once more with all pools: `Building::complete` tells which it is.
 3. Code in the node asks `BuildingQuotes::latest`. It answers while that block is the latest, its build goes on, and the engine's snapshot is the one the quotes started from. After `engine_getPayload`, at the end of the slot, or with a new head there is nothing.
 
 Nothing in the node asks yet. This is for a block builder that runs inside it.

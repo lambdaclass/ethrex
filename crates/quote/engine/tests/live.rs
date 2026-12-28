@@ -3103,15 +3103,56 @@ async fn pools_with_rules_of_their_own_are_followed_by_trying_them() {
         vec![sale(2, USDC, 5_000 * usdc), sale(1, WETH, 5 * E18)],
     ];
     let mut all = 0;
+    let mut again = 0;
     for calls in steps {
         let ahead = ahead_of(&chain, &engine, &head, &calls);
+        // The block that comes next, as its builder has it: the pools it trades in are tried again.
+        let view = chain.store.state_view(head.state_root).unwrap().unwrap();
+        let nonce = view.account_state(sender()).unwrap().unwrap().nonce;
+        let txs = calls.iter().zip(nonce..);
+        let txs = txs.map(|((to, data), nonce)| chain.sign(nonce, to, data));
+        let built = engine
+            .after_block(&chain.build(&head, txs.collect()))
+            .unwrap();
+        let full = engine.with_all_pools(&built).unwrap();
+        let known = engine.snapshot().unwrap().pools.len();
+        let there = |ahead: &Ahead| ahead.snapshot.pools.len();
+        assert!(there(&built) <= known);
+        assert_eq!(full.is_some(), there(&built) < known);
         head = chain.block(&head, &calls).await;
         chain.commit(&head).await;
         let t = Instant::now();
         let update = engine.update().unwrap();
         let took = t.elapsed();
         same_pools(&engine, &ahead);
-        assert_eq!(engine.snapshot().unwrap().pools.len(), 4);
+        let now = engine.snapshot().unwrap();
+        assert_eq!(now.pools.len(), 4);
+        if let Some(full) = full {
+            assert_eq!(there(&full), known);
+            for pool in &full.snapshot.pools {
+                let same = |p: &&Pool| {
+                    (p.address, p.kind, p.token0) == (pool.address, pool.kind, pool.token0)
+                };
+                let real = now.pools.iter().find(same).unwrap();
+                for (side, amount) in [
+                    (true, E18),
+                    (false, E18),
+                    (true, 1_000_000_000),
+                    (false, 1_000_000_000),
+                ] {
+                    let quotes = [real, pool].map(|pool| pool.quote(amount, side));
+                    if let [Some(real), Some(ours)] = quotes {
+                        let off = ours as f64 / real as f64 - 1.0;
+                        assert!(
+                            off.abs() < 1e-4,
+                            "{:?} {side} {amount}: {ours} {real}",
+                            pool.kind
+                        );
+                        again += 1;
+                    }
+                }
+            }
+        }
         let (swaps, under, over) = check_probed(&chain, &file, &engine, &head);
         println!(
             "{} calls: {update:?} in {took:?}, at most {under:.1e} under and {over:.1e} over",
@@ -3120,7 +3161,8 @@ async fn pools_with_rules_of_their_own_are_followed_by_trying_them() {
         assert!(under < 1e-4 && over < 1e-4);
         all += swaps;
     }
-    println!("sampled quotes compared with real swaps: {all}");
+    println!("sampled quotes compared with real swaps: {all}, before the block landed: {again}");
+    assert!(again > 20, "{again}");
     for (token_in, token_out, amount) in [
         (USDC, WETH, 200_000 * usdc),
         (ETH, USDC, 50 * E18),
@@ -3672,6 +3714,57 @@ async fn only_the_node_sees_the_block_being_built() {
 
     // Nothing is left when the node stops following.
 
+    stop.cancel();
+    following.await.unwrap();
+    assert!(building.latest().is_none());
+}
+
+/// Quotes on the block being built come first without the pools that have to be tried again, and
+/// then with them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pools_to_try_again_follow_the_first_quotes() {
+    let file = probe_file();
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), probe_genesis(&file)).await;
+    let head = chain.store.get_block_header(0).unwrap().unwrap();
+    let engine = Arc::new(QuoteEngine::new(
+        chain.store.clone(),
+        &[(address(USDC), address(WETH))],
+    ));
+    engine.update().unwrap();
+    let target: &'static str = hex::encode(router()).leak();
+    let id = file["pools"][1]["id"].as_str().unwrap();
+    let call = probe_call(&file, id, USDC, 100_000_000);
+    // A swap gives the pool away.
+    let head = chain.block(&head, &[(target, call.clone())]).await;
+    chain.commit(&head).await;
+    engine.update().unwrap();
+    assert_eq!(engine.snapshot().unwrap().pools.len(), 1);
+
+    let feed = chain.blockchain.follow_built_blocks().unwrap();
+    let building = Arc::new(BuildingQuotes::new(Arc::clone(&engine)));
+    let stop = tokio_util::sync::CancellationToken::new();
+    let following = tokio::spawn(Arc::clone(&building).run(feed, stop.clone()));
+    wait_in(&chain.blockchain, chain.sign(1, target, &call));
+    Arc::clone(&chain.blockchain)
+        .initiate_payload_build(chain.template(&head, 1), 1)
+        .await
+        .unwrap();
+    let latest = eventually("all pools", || {
+        let latest = building.latest().filter(|b| b.ahead.transactions == 1)?;
+        let pools = latest.ahead.snapshot.pools.len();
+        assert_eq!(pools, usize::from(latest.complete));
+        latest.complete.then_some(latest)
+    })
+    .await;
+    // The swap in the block moved the price.
+    let quote = |snapshot: &Snapshot| {
+        let pool = &snapshot.pools[0];
+        pool.quote(E18, pool.token1 == address(USDC))
+    };
+    let [before, after] = [&engine.snapshot().unwrap(), &latest.ahead.snapshot].map(|s| quote(s));
+    assert!(before.is_some() && after.is_some(), "{before:?} {after:?}");
+    assert_ne!(before, after);
     stop.cancel();
     following.await.unwrap();
     assert!(building.latest().is_none());
