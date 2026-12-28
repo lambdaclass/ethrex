@@ -185,7 +185,8 @@ With `--trusted-key` the client
 1. skips index entries without a valid signature by that key, or with another chain configuration
    or data epoch than its own, and never falls back to rebuilding. The new datadir records the
    publisher's epoch. Nodes that were started with an explicit `--storage-backend`, or in full
-   sync, have none. That is accepted unless `ETHREX_DATA_EPOCH` is set,
+   sync, have none. That is accepted unless `ETHREX_DATA_EPOCH` or the settings file asks for
+   an epoch,
 2. still requires the block to be finalized and recent. The age is measured against the local clock
    or the newest finalized slot, whichever is later. At least one beacon node has to report that
    slot. With `--block-hash` there is only the local clock. An older signed snapshot within

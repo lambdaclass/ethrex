@@ -1441,22 +1441,37 @@ pub enum Subcommand {
     PartialStatefulNode(crate::partial::PartialCommand),
 }
 
-/// Run `ethrex clone` with this binary's networks and the data epoch that a new node would get.
+/// Run `ethrex clone` with this binary's networks and the data epoch that a new node with these
+/// settings would get.
 #[cfg(feature = "ethrexdb")]
-pub fn run_clone(command: ethrex_clone::CloneCommand) -> eyre::Result<()> {
+pub fn run_clone(
+    command: ethrex_clone::CloneCommand,
+    self_heal: &crate::config::SelfHealConfig,
+) -> eyre::Result<()> {
+    use crate::labs_self_heal::{
+        requested_data_epoch_from_env_or_config, resolve_l1_storage_policy_with_config,
+    };
+    let (policy_config, epoch_config) = (self_heal.clone(), self_heal.clone());
     let host = ethrex_clone::Host {
         network: |name| {
             let network = Network::from(name);
             Ok((network.get_genesis()?, network.datadir_suffix()))
         },
-        data_epoch: |datadir| {
+        data_epoch: Box::new(move |datadir| {
             let mode = SyncMode::Snap;
-            let policy = crate::labs_self_heal::resolve_l1_storage_policy(
-                datadir, false, None, &mode, false,
+            let policy = resolve_l1_storage_policy_with_config(
+                datadir,
+                false,
+                None,
+                &mode,
+                false,
+                &policy_config,
             )?;
             Ok(policy.data_epoch)
-        },
-        requested_epoch: || Ok(crate::labs_self_heal::requested_data_epoch_from_env_strict()?),
+        }),
+        requested_epoch: Box::new(move || {
+            Ok(requested_data_epoch_from_env_or_config(&epoch_config)?)
+        }),
     };
     command.run_with(host).map_err(|err| eyre::eyre!("{err:#}"))
 }
@@ -1465,7 +1480,7 @@ impl Subcommand {
     pub async fn run(self, opts: &Options) -> eyre::Result<()> {
         #[cfg(feature = "ethrexdb")]
         if let Self::Clone(command) = self {
-            return run_clone(command);
+            return run_clone(command, &opts.self_heal_config);
         }
         let network = get_network(opts);
         // For subcommands that touch a network-suffixed datadir, parse and validate `genesis`

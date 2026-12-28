@@ -1706,6 +1706,44 @@ async fn signed_files_are_checked_all_the_same() {
     let output = chain.run(&args, &[("ETHREX_DATA_EPOCH", COMPILED_DATA_EPOCH)]);
     failed(output, "data epoch");
     assert!(!chain.path(".ethrex-clone-download-from-other").exists());
+
+    // The settings file counts as well, and the environment comes first, as for the node.
+    fs::write(
+        chain.path("ethrex.toml"),
+        "[storage.self_heal]\ndata_epoch = \"from-file\"\n",
+    )
+    .unwrap();
+    let with_file = |args: &[&str], epoch: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ethrex"));
+        command
+            .current_dir(chain.tmp.path())
+            .env_clear()
+            .env("HOME", chain.tmp.path())
+            .env("ETHREXDB_IO_BACKEND", "posix")
+            .args(["--config", "ethrex.toml", "clone"])
+            .args(args);
+        if let Some(epoch) = epoch {
+            command.env("ETHREX_DATA_EPOCH", epoch);
+        }
+        command.output().unwrap()
+    };
+    failed(with_file(&args, None), "this node uses Some(\"from-file\")");
+    let output = with_file(&args, Some("from-env"));
+    failed(output, "this node uses Some(\"from-env\")");
+    let common = &args[3..args.len() - 2];
+    for (name, epoch) in [("from-file", None), ("from-env", Some("from-env"))] {
+        let rebuild = [&["download", &server, name], common].concat();
+        succeeded(with_file(&rebuild, epoch));
+        let record = read_storage_meta_checked(&chain.path(name))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.data_epoch.as_deref(), Some(name));
+    }
+    sign_as(&chain, "other", |statement| {
+        statement["data_epoch"] = "from-file".into();
+    });
+    succeeded(with_file(&args, None));
+    fs::remove_dir_all(chain.path("from-other")).unwrap();
     sign(&chain, "other", SNAPSHOT as u64 + 1);
     early("checked no history");
 }

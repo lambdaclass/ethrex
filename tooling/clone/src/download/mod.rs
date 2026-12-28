@@ -66,10 +66,10 @@ pub struct Host {
     /// Resolve a network name or genesis path.
     pub network: fn(&str) -> Result<Network>,
     /// The data epoch a new node would record in this datadir.
-    pub data_epoch: fn(&Path) -> Result<Option<String>>,
+    pub data_epoch: Box<dyn Fn(&Path) -> Result<Option<String>> + Send + Sync>,
     /// The data epoch that the user's settings ask for. A node refuses or resets a datadir that
     /// has another one, or none. Without this setting it keeps what a datadir has.
-    pub requested_epoch: fn() -> Result<Option<String>>,
+    pub requested_epoch: Box<dyn Fn() -> Result<Option<String>> + Send + Sync>,
 }
 
 impl Default for Host {
@@ -80,8 +80,8 @@ impl Default for Host {
                 let name = format!("chain-{}", genesis.config.chain_id);
                 Ok((genesis, Some(name)))
             },
-            data_epoch: |_| Ok(None),
-            requested_epoch: || Ok(None),
+            data_epoch: Box::new(|_| Ok(None)),
+            requested_epoch: Box::new(|| Ok(None)),
         }
     }
 }
