@@ -301,7 +301,8 @@ The results count the Hegota subtrees only; the first four commands also run the
 | P2P transaction encoding, payload hashes and pooled responses | `crates/networking/p2p/rlpx/eth/transactions.rs`, `crates/networking/p2p/rlpx/eth/eth72/transactions.rs` |
 | Peer handling and admission quanta | `crates/networking/p2p/rlpx/connection/server.rs`, `crates/networking/p2p/rlpx/tx_admission.rs` |
 | Transaction broadcasting | `crates/networking/p2p/tx_broadcaster.rs` |
-| Receipt gas prices and fee-history rewards | `crates/networking/rpc/types/receipt.rs`, `crates/networking/rpc/eth/block.rs` (`receipt_blob_base_fee`), `crates/networking/rpc/eth/fee_market.rs` |
+| Transaction JSON and its gas prices | `crates/common/types/transaction.rs`, `crates/networking/rpc/types/transaction.rs`, `crates/networking/rpc/types/block.rs` (`block_blob_base_fee`), `crates/networking/rpc/eth/transaction.rs` |
+| Receipt gas prices and fee-history rewards | `crates/networking/rpc/types/receipt.rs`, `crates/networking/rpc/types/block.rs` (`block_blob_base_fee`), `crates/networking/rpc/eth/fee_market.rs` |
 | EIP-8483 contracts | `crates/vm/system_contracts.rs`, `fixtures/genesis/l1-hegota.json` |
 | Block access list cap | `crates/common/validation.rs` (`max_bal_items`), `crates/common/constants.rs` |
 | Invariants and kill matrix | `soundness/hegota/`, `soundness/invariants.toml`, `soundness/planted/check_hegota.sh`, `soundness/planted/hegota/` |

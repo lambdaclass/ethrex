@@ -5330,17 +5330,19 @@ mod serde_impl {
     #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
     #[serde(rename_all = "camelCase")]
     pub struct FrameEntry {
-        #[serde(with = "crate::serde_utils::u64::hex_str")]
-        pub mode: u64,
-        #[serde(with = "crate::serde_utils::u64::hex_str")]
-        pub flags: u64,
+        #[serde(with = "crate::serde_utils::u8::hex_str")]
+        pub mode: u8,
+        #[serde(with = "crate::serde_utils::u8::hex_str")]
+        pub flags: u8,
+        /// Omitted for a frame without an explicit target, which resolves to the
+        /// sender. Omitted and null both read as none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub target: Option<Address>,
         #[serde(with = "crate::serde_utils::u64::hex_str")]
         pub execution_gas: u64,
-        #[serde(default, with = "crate::serde_utils::u64::hex_str")]
+        #[serde(with = "crate::serde_utils::u64::hex_str")]
         pub state_gas: u64,
         #[serde(
-            default,
             serialize_with = "serialize_u256_hex",
             deserialize_with = "crate::serde_utils::u256::deser_hex_str"
         )]
@@ -5356,8 +5358,8 @@ mod serde_impl {
     impl From<&Frame> for FrameEntry {
         fn from(value: &Frame) -> FrameEntry {
             FrameEntry {
-                mode: value.mode as u64,
-                flags: value.flags as u64,
+                mode: value.mode,
+                flags: value.flags,
                 target: value.target,
                 execution_gas: value.gas_limit,
                 state_gas: value.state_gas_limit,
@@ -5370,8 +5372,8 @@ mod serde_impl {
     impl From<FrameEntry> for Frame {
         fn from(entry: FrameEntry) -> Frame {
             Frame {
-                mode: entry.mode as u8,
-                flags: entry.flags as u8,
+                mode: entry.mode,
+                flags: entry.flags,
                 target: entry.target,
                 gas_limit: entry.execution_gas,
                 state_gas_limit: entry.state_gas,
@@ -5642,21 +5644,47 @@ mod serde_impl {
         where
             S: serde::Serializer,
         {
-            let mut s = serializer.serialize_struct("FrameTransaction", 9)?;
+            self.serialize_with_gas_price(self.max_fee_per_gas_share(), serializer)
+        }
+    }
+
+    impl FrameTransaction {
+        /// Serializes the transaction with `gas_price` as its `gasPrice`: the most its
+        /// budget pays per gas while it is in no block, which is what its [`Serialize`]
+        /// gives, and what `GASPRICE` returns in the block that includes it.
+        pub fn serialize_with_gas_price<S>(
+            &self,
+            gas_price: U256,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            let fields = 12 + usize::from(!self.nonce_keys.is_empty());
+            let mut s = serializer.serialize_struct("FrameTransaction", fields)?;
             s.serialize_field("type", &TxType::Frame)?;
             s.serialize_field("chainId", &format!("{:#x}", self.chain_id))?;
-            // `nonceKeys` carries the reserved, always empty, nonce key list.
             s.serialize_field("nonce", &format!("{:#x}", self.nonce))?;
-            s.serialize_field(
-                "nonceKeys",
-                &self
-                    .nonce_keys
-                    .iter()
-                    .map(|key| format!("{key:#x}"))
-                    .collect::<Vec<_>>(),
-            )?;
-            // The sender is not serialized here: the RPC transaction object
+            // The fields every transaction object has. A frame transaction has no
+            // recipient, value or input of its own: each frame names its target, value
+            // and data. The sender is not serialized here: the RPC transaction object
             // carries it as `from`, as for every other transaction type.
+            s.serialize_field("gas", &format!("{:#x}", self.max_gas()))?;
+            s.serialize_field("to", &None::<Address>)?;
+            s.serialize_field("value", &U256::zero())?;
+            s.serialize_field("input", "0x")?;
+            s.serialize_field("gasPrice", &format!("{gas_price:#x}"))?;
+            // The reserved nonce key list, which must be empty for now.
+            if !self.nonce_keys.is_empty() {
+                s.serialize_field(
+                    "nonceKeys",
+                    &self
+                        .nonce_keys
+                        .iter()
+                        .map(|key| format!("{key:#x}"))
+                        .collect::<Vec<_>>(),
+                )?;
+            }
             s.serialize_field(
                 "frames",
                 &self.frames.iter().map(FrameEntry::from).collect::<Vec<_>>(),
@@ -5739,9 +5767,13 @@ mod serde_impl {
                             serde::de::Error::custom(format!("Couldn't Deserialize FeeToken {e}"))
                         })
                 }
-                TxType::Frame => Err(serde::de::Error::custom(
-                    "Frame transaction JSON deserialization not supported",
-                )),
+                TxType::Frame => {
+                    FrameTransaction::deserialize(serde::de::value::MapDeserializer::new(iter))
+                        .map(Transaction::FrameTransaction)
+                        .map_err(|e| {
+                            serde::de::Error::custom(format!("Couldn't Deserialize Frame {e}"))
+                        })
+                }
             }
         }
     }
@@ -5792,6 +5824,36 @@ mod serde_impl {
     {
         let value = deserialize_field::<U256, D>(map, key)?;
         u64::try_from(value).map_err(|_| D::Error::custom(format!("{key} value overflows u64")))
+    }
+
+    fn deserialize_field_or_default<'de, T, D>(
+        map: &mut HashMap<String, serde_json::Value>,
+        key: &str,
+    ) -> Result<T, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+        T: serde::de::DeserializeOwned + Default,
+    {
+        if map.contains_key(key) {
+            deserialize_field::<T, D>(map, key)
+        } else {
+            Ok(T::default())
+        }
+    }
+
+    /// A fee of a frame transaction, below 2**128 as its RLP decoder requires.
+    fn deserialize_frame_fee<'de, D>(
+        map: &mut HashMap<String, serde_json::Value>,
+        key: &str,
+    ) -> Result<U256, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let fee = deserialize_field::<U256, D>(map, key)?;
+        if fee > U256::from(u128::MAX) {
+            return Err(D::Error::custom(format!("{key} value exceeds 128 bits")));
+        }
+        Ok(fee)
     }
 
     impl<'de> Deserialize<'de> for LegacyTransaction {
@@ -6025,6 +6087,52 @@ mod serde_impl {
                 signature_s: deserialize_field::<U256, D>(&mut map, "s")?,
                 ..Default::default()
             })
+        }
+    }
+
+    /// Reads the fields the transaction is made of, with the bounds its RLP decoder puts
+    /// on them. The rest of its JSON (`gas`, `gasPrice`, `to`, `value` and `input`)
+    /// follows from those, so it is not read.
+    impl<'de> Deserialize<'de> for FrameTransaction {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            let mut map = <HashMap<String, serde_json::Value>>::deserialize(deserializer)?;
+            // The RPC transaction object names the sender `from`.
+            let from = deserialize_field_or_default::<Option<Address>, D>(&mut map, "from")?;
+            let sender = deserialize_field_or_default::<Option<Address>, D>(&mut map, "sender")?;
+            let sender = match (from, sender) {
+                (Some(from), Some(sender)) if from != sender => {
+                    return Err(D::Error::custom("from and sender are different addresses"));
+                }
+                (Some(sender), _) | (None, Some(sender)) => sender,
+                (None, None) => return Err(D::Error::custom("Missing field: from")),
+            };
+            let tx = FrameTransaction {
+                chain_id: deserialize_u64_field::<D>(&mut map, "chainId")?,
+                nonce_keys: deserialize_field_or_default::<Vec<U256>, D>(&mut map, "nonceKeys")?,
+                nonce: deserialize_u64_field::<D>(&mut map, "nonce")?,
+                sender,
+                frames: deserialize_field::<Vec<FrameEntry>, D>(&mut map, "frames")?
+                    .into_iter()
+                    .map(Frame::from)
+                    .collect(),
+                max_fee: deserialize_frame_fee::<D>(&mut map, "maxFee")?,
+                max_priority_fee_per_gas: deserialize_frame_fee::<D>(
+                    &mut map,
+                    "maxPriorityFeePerGas",
+                )?,
+                blob_versioned_hashes: deserialize_field_or_default::<Vec<H256>, D>(
+                    &mut map,
+                    "blobVersionedHashes",
+                )?,
+                ..Default::default()
+            };
+            // As when decoding RLP, a transaction that cannot be hashed is never read.
+            tx.check_claims()
+                .map_err(|err| D::Error::custom(format!("Frame proof claim: {err}")))?;
+            Ok(tx)
         }
     }
 
@@ -7782,6 +7890,199 @@ mod tests {
             frames[0].get("data").unwrap().as_str().unwrap().len(),
             2 + 2 * tx.frames[0].data.len()
         );
+    }
+
+    /// `tx`'s JSON with its sender as `from`, as the RPC transaction object holds it.
+    fn frame_tx_json(tx: &FrameTransaction) -> serde_json::Value {
+        let mut json = serde_json::to_value(tx).unwrap();
+        json["from"] = serde_json::json!(format!("{:#x}", tx.sender));
+        json
+    }
+
+    /// Every frame transaction that decodes SHALL read back from its JSON as the same
+    /// transaction, down to the hash of its encoding: the official vectors, and one with
+    /// frames with and without a target, a value, blobs and nonce keys.
+    #[test]
+    fn frame_transactions_read_back_from_json() {
+        let vectors: Vec<serde_json::Value> =
+            serde_json::from_str(TRANSACTION_HASH_VECTORS).unwrap();
+        let mut txs: Vec<FrameTransaction> = vectors
+            .iter()
+            .filter(|vector| {
+                !INVALID_TRANSACTION_HASH_VECTORS.contains(&vector["name"].as_str().unwrap())
+            })
+            .map(decode_vector)
+            .collect();
+        assert_eq!(txs.len(), 11);
+        let mut every_field = make_test_frame_tx_with_proof();
+        every_field.frames[1].target = None;
+        every_field.frames[2].value = U256::from(u64::MAX) + 1;
+        every_field.frames[2].state_gas_limit = u64::MAX;
+        every_field.nonce_keys = vec![U256::zero(), U256::MAX];
+        every_field.max_fee = U256::from(u128::MAX);
+        every_field.max_priority_fee_per_gas = U256::from(u128::MAX);
+        every_field.blob_versioned_hashes = vec![H256::repeat_byte(1), H256::repeat_byte(2)];
+        txs.push(every_field);
+
+        for tx in txs {
+            let json = frame_tx_json(&tx);
+            let read: FrameTransaction = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(read, tx);
+            assert_eq!(
+                read.payload_hash(&NativeCrypto),
+                tx.payload_hash(&NativeCrypto)
+            );
+            assert_eq!(
+                serde_json::from_value::<Transaction>(json).unwrap(),
+                Transaction::FrameTransaction(tx)
+            );
+        }
+    }
+
+    /// The fields a frame transaction's JSON may leave out SHALL read as empty when they
+    /// are, and the sender SHALL read from `from` or `sender`.
+    #[test]
+    fn frame_transaction_json_reads_with_its_optional_fields_left_out() {
+        let mut tx = make_test_frame_tx();
+        tx.frames[0].target = None;
+        let json = frame_tx_json(&tx);
+        assert!(json["frames"][0].get("target").is_none());
+        assert!(json.get("nonceKeys").is_none());
+        assert_eq!(json["blobVersionedHashes"], serde_json::json!([]));
+
+        let read = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut json = json.clone();
+            edit(&mut json);
+            serde_json::from_value::<FrameTransaction>(json).unwrap()
+        };
+        let remove = |json: &mut serde_json::Value, key: &str| {
+            json.as_object_mut().unwrap().remove(key).unwrap()
+        };
+        assert_eq!(read(&|_| ()), tx);
+        assert_eq!(read(&|json| json["nonceKeys"] = serde_json::json!([])), tx);
+        assert_eq!(read(&|json| drop(remove(json, "blobVersionedHashes"))), tx);
+        assert_eq!(
+            read(&|json| json["frames"][0]["target"] = serde_json::Value::Null),
+            tx
+        );
+        assert_eq!(
+            read(&|json| {
+                let from = remove(json, "from");
+                json["sender"] = from;
+            }),
+            tx
+        );
+        assert_eq!(read(&|json| json["sender"] = json["from"].clone()), tx);
+        // Nothing the transaction implies is needed to read it.
+        assert_eq!(
+            read(&|json| {
+                for key in ["gas", "gasPrice", "to", "value", "input"] {
+                    remove(json, key);
+                }
+            }),
+            tx
+        );
+        // The largest mode and flags are read as they are, as from RLP.
+        let largest = read(&|json| {
+            json["frames"][0]["mode"] = serde_json::json!("0xff");
+            json["frames"][0]["flags"] = serde_json::json!("0xff");
+        });
+        assert_eq!(
+            (largest.frames[0].mode, largest.frames[0].flags),
+            (255, 255)
+        );
+    }
+
+    /// A frame transaction's JSON with a field missing, malformed or past the width it has
+    /// in the transaction SHALL be rejected, never read as another transaction.
+    #[test]
+    fn malformed_frame_transaction_json_is_rejected() {
+        use serde_json::{Value, json};
+        let tx = make_test_frame_tx_with_proof();
+        let valid = frame_tx_json(&tx);
+        assert_eq!(
+            serde_json::from_value::<FrameTransaction>(valid.clone()).unwrap(),
+            tx
+        );
+        let rejected = |what: &str, expected: &str, edit: &dyn Fn(&mut Value)| {
+            let mut json = valid.clone();
+            edit(&mut json);
+            assert_ne!(json, valid, "{what}: nothing changed");
+            for error in [
+                serde_json::from_value::<FrameTransaction>(json.clone()).map(drop),
+                serde_json::from_value::<Transaction>(json).map(drop),
+            ] {
+                let error = error.expect_err(what).to_string();
+                assert!(error.contains(expected), "{what}: {error}");
+            }
+        };
+
+        // 2**8 would be read as DEFAULT, and 2**8 + 3 as flags that approve, if truncated.
+        for (key, value) in [("mode", "0x100"), ("flags", "0x103")] {
+            rejected(key, "Failed to deserialize u8 value", &|json| {
+                json["frames"][1][key] = json!(value)
+            });
+        }
+        let two_pow_64 = json!("0x10000000000000000");
+        for key in ["executionGas", "stateGas"] {
+            rejected(key, "Failed to deserialize u64 value", &|json| {
+                json["frames"][1][key] = two_pow_64.clone()
+            });
+        }
+        for key in ["chainId", "nonce"] {
+            rejected(key, &format!("{key} value overflows u64"), &|json| {
+                json[key] = two_pow_64.clone()
+            });
+        }
+        let two_pow_128 = json!("0x100000000000000000000000000000000");
+        for key in ["maxFee", "maxPriorityFeePerGas"] {
+            rejected(key, &format!("{key} value exceeds 128 bits"), &|json| {
+                json[key] = two_pow_128.clone()
+            });
+        }
+        for key in [
+            "chainId",
+            "nonce",
+            "from",
+            "frames",
+            "maxFee",
+            "maxPriorityFeePerGas",
+        ] {
+            rejected(key, &format!("Missing field: {key}"), &|json| {
+                json.as_object_mut().unwrap().remove(key).unwrap();
+            });
+        }
+        for key in ["mode", "flags", "executionGas", "stateGas", "value", "data"] {
+            rejected(key, &format!("missing field `{key}`"), &|json| {
+                let frame = json["frames"][1].as_object_mut().unwrap();
+                frame.remove(key).unwrap();
+            });
+        }
+        rejected("two senders", "from and sender are different", &|json| {
+            json["sender"] = json!(format!("{:#x}", Address::repeat_byte(0x5e)))
+        });
+        // The key length of a claim is 32 to 64.
+        rejected("claim", "Frame proof claim", &|json| {
+            json["frames"][0]["data"] = json!("0x1f20")
+        });
+        for (key, value) in [
+            ("target", json!("0x1234")),
+            ("value", json!("0xzz")),
+            ("data", json!("0x0")),
+            ("mode", json!(1)),
+        ] {
+            rejected(key, "", &|json| json["frames"][1][key] = value.clone());
+        }
+        for (key, value) in [
+            ("frames", Value::Null),
+            ("nonceKeys", json!("0x1")),
+            ("nonceKeys", Value::Null),
+            ("blobVersionedHashes", json!(["0x01"])),
+            ("blobVersionedHashes", Value::Null),
+            ("from", json!("0x1234")),
+        ] {
+            rejected(key, "", &|json| json[key] = value.clone());
+        }
     }
 
     fn make_frame_tx_with_gas_limits(limits: Vec<u64>) -> FrameTransaction {

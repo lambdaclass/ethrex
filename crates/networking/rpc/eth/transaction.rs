@@ -9,6 +9,7 @@ use crate::{
     response::RpcOutput,
     rpc::{RawRpcHandler, RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{
+        block::block_blob_base_fee,
         block_identifier::{BlockIdentifier, BlockIdentifierOrHash, BlockTag},
         receipt::RpcReceipt,
         transaction::{RpcTransaction, SendRawTransactionRequest},
@@ -270,13 +271,14 @@ impl TypedRpcHandler for GetTransactionByBlockNumberAndIndexRequest {
         else {
             return Ok(None);
         };
-        let tx = RpcTransaction::build(
+        mined_transaction(
+            &context.storage,
             tx,
-            Some(block_number),
-            Some(block_hash),
-            Some(self.transaction_index),
-        )?;
-        Ok(Some(tx))
+            block_number,
+            block_hash,
+            self.transaction_index,
+        )
+        .map(Some)
     }
 }
 
@@ -337,8 +339,7 @@ async fn serialized_transaction(
         else {
             return Ok(None);
         };
-        let transaction =
-            RpcTransaction::build(transaction, Some(number), Some(block_hash), Some(index))?;
+        let transaction = mined_transaction(&storage, transaction, number, block_hash, index)?;
         block::serialize_result(&transaction).map(Some)
     })
     .await?;
@@ -348,6 +349,29 @@ async fn serialized_transaction(
             .insert_transaction(block_hash, index, json.clone());
     }
     Ok(json)
+}
+
+/// `transaction`, at `index` in block `block_hash`, number `number`, as the transaction
+/// getters answer it. The block's header is read only for a frame transaction, the one type
+/// whose `gasPrice` they give at the block's base fees.
+fn mined_transaction(
+    storage: &Store,
+    transaction: Transaction,
+    number: BlockNumber,
+    block_hash: BlockHash,
+    index: usize,
+) -> Result<RpcTransaction, RpcErr> {
+    let is_frame = matches!(transaction, Transaction::FrameTransaction(_));
+    let transaction =
+        RpcTransaction::build(transaction, Some(number), Some(block_hash), Some(index))?;
+    if !is_frame {
+        return Ok(transaction);
+    }
+    let header = storage
+        .get_block_header_by_hash(block_hash)?
+        .ok_or_else(|| RpcErr::Internal(format!("Header of block {block_hash:#x} not found")))?;
+    let blob_base_fee = block_blob_base_fee(&header, &storage.get_chain_config());
+    Ok(transaction.with_block_fees(header.base_fee_per_gas, blob_base_fee))
 }
 
 /// The transaction at `index` of canonical block `number`, with the block's hash, decoding
@@ -426,13 +450,14 @@ impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
         else {
             return Ok(None);
         };
-        let tx = RpcTransaction::build(
+        mined_transaction(
+            &context.storage,
             tx,
-            Some(block_number),
-            Some(self.block),
-            Some(self.transaction_index),
-        )?;
-        Ok(Some(tx))
+            block_number,
+            self.block,
+            self.transaction_index,
+        )
+        .map(Some)
     }
 }
 
@@ -518,12 +543,7 @@ impl TypedRpcHandler for GetTransactionByHashRequest {
             else {
                 return Ok(None);
             };
-            RpcTransaction::build(
-                tx,
-                Some(block_number),
-                Some(block_hash),
-                Some(index as usize),
-            )?
+            mined_transaction(storage, tx, block_number, block_hash, index as usize)?
         } else {
             let Some(tx) = context
                 .blockchain
@@ -1440,6 +1460,260 @@ fn get_transaction_data(rpc_req_params: &Option<Vec<Box<RawValue>>>) -> Result<V
         .strip_prefix("0x")
         .ok_or(RpcErr::BadParams("Params are note 0x prefixed".to_owned()))?;
     hex::decode(str_data).map_err(|error| RpcErr::BadParams(error.to_string()))
+}
+
+/// EIP-8141 frame transactions as the transaction and block getters answer them.
+#[cfg(test)]
+mod frame_transaction_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::{
+        eth::block::{GetBlockByHashRequest, GetBlockByNumberRequest},
+        test_utils::context_without_p2p,
+    };
+    use ethrex_common::types::{Block, BlockBody, Frame, FrameTransaction, Genesis};
+    use ethrex_crypto::NativeCrypto;
+    use ethrex_storage::EngineType;
+    use serde_json::json;
+
+    const SENDER: Address = Address::repeat_byte(0x11);
+
+    /// A frame transaction with a `max_gas` of 167_986: `12_000 + 2 * 475` of fixed costs,
+    /// 36 of data and 155_000 of budgets. It tips at most 2 per gas.
+    fn frame_transaction(nonce: u64, max_fee: u64, blobs: usize) -> Transaction {
+        Transaction::FrameTransaction(FrameTransaction {
+            chain_id: 1,
+            nonce,
+            sender: SENDER,
+            frames: vec![
+                Frame {
+                    mode: 1,
+                    flags: 3,
+                    gas_limit: 50_000,
+                    ..Default::default()
+                },
+                Frame {
+                    mode: 2,
+                    target: Some(Address::repeat_byte(0x22)),
+                    gas_limit: 80_000,
+                    state_gas_limit: 25_000,
+                    data: Bytes::from_static(&[0, 1, 2]),
+                    ..Default::default()
+                },
+            ],
+            max_fee: U256::from(max_fee),
+            max_priority_fee_per_gas: U256::from(2),
+            blob_versioned_hashes: vec![H256::repeat_byte(0x01); blobs],
+            ..Default::default()
+        })
+    }
+
+    /// A frame transaction of each kind the `gasPrice` tells apart, with that price in a
+    /// block of base fee 7 and blob base fee 3, where `max_gas` costs 1_175_902.
+    fn priced_transactions() -> Vec<(Transaction, &'static str)> {
+        vec![
+            // The budget leaves 562_202 for the tip, over 3 per gas: it tips its 2.
+            (frame_transaction(0, 1_738_104, 0), "0x9"),
+            // A blob takes 393_216 of that, leaving 168_986: it tips 1.
+            (frame_transaction(1, 1_738_104, 1), "0x8"),
+            // The budget is below the base fees, as in no valid block: what it pays per gas.
+            (frame_transaction(2, 1_000_000, 0), "0x5"),
+        ]
+    }
+
+    /// A store on the Hegota genesis whose canonical block 1 holds `transactions`, at base
+    /// fee 7 and blob base fee 3, with that block's hash.
+    async fn store_with_block(transactions: Vec<Transaction>) -> (Store, BlockHash) {
+        let genesis: Genesis =
+            serde_json::from_str(include_str!("../../../../fixtures/genesis/l1-hegota.json"))
+                .unwrap();
+        let mut store = Store::new("test-store", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        let header = BlockHeader {
+            parent_hash: H256::repeat_byte(1),
+            number: 1,
+            timestamp: 1_800_000_000,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(7),
+            // `e ** (5_600_000 / 5_007_716)` is 3.05.
+            excess_blob_gas: Some(5_600_000),
+            blob_gas_used: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            block_blob_base_fee(&header, &store.get_chain_config()),
+            U256::from(3)
+        );
+        let body = BlockBody {
+            transactions,
+            ommers: vec![],
+            withdrawals: None,
+        };
+        let block = Block::new(header, body);
+        let hash = block.hash();
+        store.add_block(block).await.unwrap();
+        store
+            .forkchoice_update(vec![], 1, hash, None, None)
+            .await
+            .unwrap();
+        (store, hash)
+    }
+
+    /// The text a public endpoint answers `method` with.
+    async fn raw(context: &RpcApiContext, method: &str, params: &Value) -> String {
+        let request = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        }))
+        .unwrap();
+        match crate::rpc::dispatch_public_request(&request, context.clone())
+            .await
+            .unwrap()
+        {
+            RpcOutput::Raw(raw) => String::from_utf8(raw.to_vec()).unwrap(),
+            RpcOutput::Value(value) => panic!("{method} answered with a tree: {value}"),
+        }
+    }
+
+    /// What `method` answers, which SHALL be the same text built and from the result cache,
+    /// and as the typed handler builds it.
+    async fn answer<R>(context: &RpcApiContext, method: &str, params: Value) -> String
+    where
+        R: TypedRpcHandler,
+        R::Output: Serialize,
+    {
+        let context = crate::test_utils::with_fresh_caches(context);
+        let built = raw(&context, method, &params).await;
+        assert_eq!(raw(&context, method, &params).await, built, "{method}");
+        let params = params
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|param| serde_json::value::to_raw_value(param).unwrap())
+            .collect();
+        let typed = R::parse(&Some(params)).unwrap();
+        let typed = typed.handle_typed(context.clone()).await.unwrap();
+        assert_eq!(serde_json::to_string(&typed).unwrap(), built, "{method}");
+        built
+    }
+
+    /// Every getter of a transaction in a block SHALL answer a frame transaction with what
+    /// `GASPRICE` returns in that block as its one `gasPrice`, and with the rest of the
+    /// fields of a transaction object, which name no recipient.
+    #[tokio::test]
+    async fn frame_transactions_in_a_block_are_priced_at_its_base_fees() {
+        let priced = priced_transactions();
+        let transactions = priced.iter().map(|(tx, _)| tx.clone()).collect();
+        let (store, block_hash) = store_with_block(transactions).await;
+        let context = context_without_p2p(store);
+        let block_hash = format!("{block_hash:#x}");
+
+        let mut answers = Vec::new();
+        for (index, (tx, gas_price)) in priced.iter().enumerate() {
+            let hash = format!("{:#x}", tx.hash(&NativeCrypto));
+            let index = format!("{index:#x}");
+            let by_hash = answer::<GetTransactionByHashRequest>(
+                &context,
+                "eth_getTransactionByHash",
+                json!([hash]),
+            )
+            .await;
+            let by_number_and_index = answer::<GetTransactionByBlockNumberAndIndexRequest>(
+                &context,
+                "eth_getTransactionByBlockNumberAndIndex",
+                json!(["0x1", index]),
+            )
+            .await;
+            let by_hash_and_index = answer::<GetTransactionByBlockHashAndIndexRequest>(
+                &context,
+                "eth_getTransactionByBlockHashAndIndex",
+                json!([block_hash, index]),
+            )
+            .await;
+            assert_eq!(by_number_and_index, by_hash);
+            assert_eq!(by_hash_and_index, by_hash);
+
+            assert_eq!(by_hash.matches(r#""gasPrice":"#).count(), 1, "{by_hash}");
+            let json: Value = serde_json::from_str(&by_hash).unwrap();
+            assert_eq!(json["gasPrice"], *gas_price, "{by_hash}");
+            assert_eq!(json["gas"], "0x29032");
+            assert_eq!(json.get("to"), Some(&Value::Null));
+            assert_eq!(json["value"], "0x0");
+            assert_eq!(json["input"], "0x");
+            assert_eq!(json["from"], format!("{SENDER:#x}"));
+            assert_eq!(json["blockHash"], block_hash);
+            assert!(json.get("sender").is_none());
+            answers.push(by_hash);
+        }
+
+        let by_number = answer::<GetBlockByNumberRequest>(
+            &context,
+            "eth_getBlockByNumber",
+            json!(["0x1", true]),
+        )
+        .await;
+        let by_hash = answer::<GetBlockByHashRequest>(
+            &context,
+            "eth_getBlockByHash",
+            json!([block_hash, true]),
+        )
+        .await;
+        assert_eq!(by_hash, by_number);
+        // The block holds each transaction as the transaction getters answer it.
+        let transactions = format!(r#""transactions":[{}]"#, answers.join(","));
+        assert!(by_number.contains(&transactions), "{by_number}");
+    }
+
+    /// A pending frame transaction SHALL be answered with the most its budget pays per gas
+    /// as its `gasPrice`, by hash and in the contents of the pool, and summarized there as
+    /// a transaction without a recipient.
+    #[tokio::test]
+    async fn a_pending_frame_transaction_is_priced_by_its_budget() {
+        use ethrex_common::types::MempoolTransaction;
+        let (store, _) = store_with_block(vec![]).await;
+        let context = context_without_p2p(store);
+        let tx = frame_transaction(0, 1_738_104, 1);
+        let hash = tx.hash(&NativeCrypto);
+        context
+            .blockchain
+            .mempool
+            .add_transaction(
+                hash,
+                SENDER,
+                MempoolTransaction::new(tx, SENDER),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let request = GetTransactionByHashRequest {
+            transaction_hash: hash,
+        };
+        let pending = request.handle(context.clone()).await.unwrap();
+        assert_eq!(pending["gasPrice"], "0xa");
+        assert_eq!(pending["gas"], "0x29032");
+        assert_eq!(pending.get("to"), Some(&Value::Null));
+        assert_eq!(pending["blockHash"], Value::Null);
+        let answered = match request.handle_raw(context.clone()).await.unwrap() {
+            RpcOutput::Raw(raw) => serde_json::from_slice(&raw).unwrap(),
+            RpcOutput::Value(value) => value,
+        };
+        assert_eq!(answered, pending);
+
+        let sender = format!("{SENDER:#x}");
+        let content = crate::mempool::content(context.clone()).unwrap();
+        assert_eq!(content["pending"][&sender]["0"], pending);
+        let params = vec![serde_json::value::to_raw_value(&sender).unwrap()];
+        let content_from = crate::mempool::content_from(&Some(params), context.clone()).unwrap();
+        assert_eq!(content_from["pending"]["0"], pending);
+        let inspected = crate::mempool::inspect(context.clone()).unwrap();
+        assert_eq!(
+            inspected["pending"][&sender]["0"],
+            "contract creation: 0 wei + 167986 gas × 10 wei"
+        );
+    }
 }
 
 #[cfg(test)]

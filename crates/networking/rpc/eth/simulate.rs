@@ -28,7 +28,7 @@ use ethrex_rlp::encode::RLPEncode;
 use crate::{
     rpc::{RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{
-        block::{BlockBodyWrapper, FullBlockBody, RpcBlock},
+        block::{BlockBodyWrapper, FullBlockBody, RpcBlock, block_blob_base_fee},
         block_identifier::{BlockIdentifier, BlockIdentifierOrHash},
         block_override::BlockOverrideSet,
         receipt::RpcLog,
@@ -289,7 +289,9 @@ impl EthSimulateRequest {
                 }
                 let blocks = simulated
                     .into_iter()
-                    .map(|block| build_simulated_block(block, return_full_transactions))
+                    .map(|block| {
+                        build_simulated_block(block, return_full_transactions, &chain_config)
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err(RpcErr::Internal("eth_simulateV1 timeout".to_string()));
@@ -435,6 +437,7 @@ fn block_state_call_to_spec(
 fn build_simulated_block(
     simulated: SimulatedBlock,
     return_full_transactions: bool,
+    chain_config: &ChainConfig,
 ) -> Result<RpcSimulatedBlock, RpcErr> {
     let block_hash = simulated.block.header.hash();
     let block_number = simulated.block.header.number;
@@ -501,6 +504,8 @@ fn build_simulated_block(
         // in simulated transactions — build the full body from the engine's
         // out-of-band senders instead.
         let size = simulated.block.length() as u64;
+        let base_fee_per_gas = simulated.block.header.base_fee_per_gas;
+        let blob_base_fee = block_blob_base_fee(&simulated.block.header, chain_config);
         let transactions = simulated
             .block
             .body
@@ -517,6 +522,7 @@ fn build_simulated_block(
                     simulated.senders.get(index).copied().unwrap_or_default(),
                     hash,
                 )
+                .with_block_fees(base_fee_per_gas, blob_base_fee)
             })
             .collect();
         RpcBlock {
@@ -535,6 +541,7 @@ fn build_simulated_block(
             simulated.block.body,
             block_hash,
             false,
+            chain_config,
         )?
     };
     Ok(RpcSimulatedBlock { block, calls })
@@ -867,7 +874,10 @@ mod tests {
             ],
             senders: vec![Address::zero(), Address::zero()],
         };
-        let value = serde_json::to_value(build_simulated_block(simulated, false).unwrap()).unwrap();
+        let value = serde_json::to_value(
+            build_simulated_block(simulated, false, &ChainConfig::default()).unwrap(),
+        )
+        .unwrap();
 
         // Block fields are flattened at the top level.
         assert_eq!(value["number"], json!("0x65"));
@@ -892,6 +902,57 @@ mod tests {
         assert_eq!(failure["logs"], json!([]));
         assert_eq!(failure["error"]["code"], json!(3));
         assert_eq!(failure["error"]["data"], json!("0xabcd"));
+    }
+
+    /// The full transactions of a simulated block SHALL be priced as those of a stored one:
+    /// a frame transaction at that block's base fee, 7, and blob base fee, 3, which leave
+    /// its budget 1 per gas to tip.
+    #[test]
+    fn a_simulated_block_prices_a_frame_transaction_at_its_base_fees() {
+        use ethrex_common::{
+            U256,
+            types::{Frame, FrameTransaction, Transaction},
+        };
+        let sender = Address::repeat_byte(0x11);
+        // A `max_gas` of 12_000 + 475 + 100_000.
+        let tx = FrameTransaction {
+            sender,
+            frames: vec![Frame {
+                gas_limit: 100_000,
+                ..Default::default()
+            }],
+            max_fee: U256::from(112_475 * 9 - 1 + 131_072 * 3),
+            max_priority_fee_per_gas: U256::from(2),
+            blob_versioned_hashes: vec![H256::repeat_byte(0x01)],
+            ..Default::default()
+        };
+        let header = BlockHeader {
+            base_fee_per_gas: Some(7),
+            // `e ** (4_000_000 / 3_338_477)` is 3.3.
+            excess_blob_gas: Some(4_000_000),
+            ..Default::default()
+        };
+        let body = BlockBody {
+            transactions: vec![Transaction::FrameTransaction(tx)],
+            ..Default::default()
+        };
+        let simulated = SimulatedBlock {
+            block: Block::new(header, body),
+            receipts: vec![],
+            calls: vec![],
+            senders: vec![sender],
+        };
+        let chain_config = ChainConfig {
+            cancun_time: Some(0),
+            ..Default::default()
+        };
+        let simulated = build_simulated_block(simulated, true, &chain_config).unwrap();
+        let json = serde_json::to_value(simulated).unwrap();
+        let tx = &json["transactions"][0];
+        assert_eq!(tx["gas"], "0x1b75b");
+        assert_eq!(tx["gasPrice"], "0x8");
+        assert_eq!(tx["from"], json!(format!("{sender:#x}")));
+        assert_eq!(tx.get("to"), Some(&serde_json::Value::Null));
     }
 
     #[test]

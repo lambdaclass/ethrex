@@ -10,7 +10,7 @@ use crate::{
     response::{HexQuantity, RpcOutput},
     rpc::{RawRpcHandler, RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{
-        block::{RpcBlock, RpcHeader},
+        block::{RpcBlock, RpcHeader, block_blob_base_fee},
         block_identifier::{BlockIdentifier, BlockIdentifierOrHash, BlockTag},
         receipt::{RpcReceipt, RpcReceiptBlockInfo, RpcReceiptTxInfo},
     },
@@ -19,7 +19,7 @@ use crate::{
 use ethrex_common::{
     H256, U256,
     types::{
-        Block, BlockBody, BlockHash, BlockHeader, BlockNumber, Receipt, Transaction,
+        Block, BlockBody, BlockHash, BlockHeader, BlockNumber, ChainConfig, Receipt, Transaction,
         calculate_base_fee_per_blob_gas,
     },
 };
@@ -106,7 +106,8 @@ impl TypedRpcHandler for GetBlockByNumberRequest {
         let Some((header, body)) = block_parts(storage, hash).await? else {
             return Ok(None);
         };
-        RpcBlock::build(header, body, hash, self.hydrated).map(Some)
+        let chain_config = storage.get_chain_config();
+        RpcBlock::build(header, body, hash, self.hydrated, &chain_config).map(Some)
     }
 }
 
@@ -172,7 +173,8 @@ impl TypedRpcHandler for GetBlockByHashRequest {
         let Some((header, body)) = block_parts(storage, self.block).await? else {
             return Ok(None);
         };
-        RpcBlock::build(header, body, self.block, self.hydrated).map(Some)
+        let chain_config = storage.get_chain_config();
+        RpcBlock::build(header, body, self.block, self.hydrated, &chain_config).map(Some)
     }
 }
 
@@ -722,13 +724,15 @@ async fn serialized_block(
 ) -> Result<RpcOutput, RpcErr> {
     let build = async {
         let storage = &context.storage;
+        let chain_config = storage.get_chain_config();
         let reader = storage.clone();
         let read_and_built = run_build(context, false, move || {
             let Some(header) = reader.get_block_header_by_hash(hash)? else {
                 return Ok(BlockRead::MissingHeader);
             };
             match reader.get_block_body_by_hash_sync(hash)? {
-                Some(body) => serialize_block(header, body, hash, hydrated).map(BlockRead::Built),
+                Some(body) => serialize_block(header, body, hash, hydrated, &chain_config)
+                    .map(BlockRead::Built),
                 None => Ok(BlockRead::MissingBody(Box::new(header))),
             }
         })
@@ -744,7 +748,7 @@ async fn serialized_block(
         };
         let inline = body.transactions.is_empty();
         run_build(context, inline, move || {
-            serialize_block(header, body, hash, hydrated)
+            serialize_block(header, body, hash, hydrated, &chain_config)
         })
         .await
         .map(Some)
@@ -762,11 +766,12 @@ fn serialize_block(
     body: BlockBody,
     hash: BlockHash,
     hydrated: bool,
+    chain_config: &ChainConfig,
 ) -> Result<Bytes, RpcErr> {
     if hydrated {
-        RpcBlock::serialize_hydrated_in_parallel(header, body, hash).map(Bytes::from)
+        RpcBlock::serialize_hydrated_in_parallel(header, body, hash, chain_config).map(Bytes::from)
     } else {
-        serialize_result(&RpcBlock::build(header, body, hash, false)?)
+        serialize_result(&RpcBlock::build(header, body, hash, false, chain_config)?)
     }
 }
 
@@ -851,7 +856,7 @@ fn block_receipts_json(storage: &Store, hash: BlockHash) -> Result<BlockReceipts
         return BlockReceiptsJson::serialize::<RpcReceipt>(&[])
             .map(|json| BlockReceiptsRead::Built(Arc::new(json)));
     }
-    let blob_base_fee = receipt_blob_base_fee(&header, storage);
+    let blob_base_fee = block_blob_base_fee(&header, &storage.get_chain_config());
     let mut receipts = receipts?;
     let expected = body.transactions.len();
     // Only as many receipts count as the block has transactions, as when they were read up
@@ -940,19 +945,6 @@ pub(crate) fn serialize_result<T: serde::Serialize>(value: &T) -> Result<Bytes, 
     Ok(Bytes::from(json))
 }
 
-/// The blob base fee of `header`'s block, as its receipts report it: at 256 bits, as it
-/// has no upper bound.
-fn receipt_blob_base_fee(header: &BlockHeader, storage: &Store) -> U256 {
-    let config = storage.get_chain_config();
-    calculate_base_fee_per_blob_gas(
-        header.excess_blob_gas.unwrap_or_default(),
-        config
-            .get_fork_blob_schedule(header.timestamp)
-            .map(|schedule| schedule.base_fee_update_fraction)
-            .unwrap_or_default(),
-    )
-}
-
 /// Fetches the RPC receipts of every transaction in a block (for `eth_getBlockReceipts`).
 pub async fn get_all_block_rpc_receipts(
     header: BlockHeader,
@@ -985,7 +977,7 @@ async fn block_receipts_of(
     if header.parent_hash.is_zero() {
         return Ok(None);
     }
-    let blob_base_fee = receipt_blob_base_fee(header, storage);
+    let blob_base_fee = block_blob_base_fee(header, &storage.get_chain_config());
     let receipts = storage
         .get_receipts_for_block_from_index(&header.hash(), 0, Some(tx_count))
         .await?;
@@ -1115,7 +1107,7 @@ async fn rpc_receipt_of(
     if header.parent_hash.is_zero() {
         return Ok(None);
     }
-    let blob_base_fee = receipt_blob_base_fee(&header, storage);
+    let blob_base_fee = block_blob_base_fee(&header, &storage.get_chain_config());
     let base_fee_per_gas = header.base_fee_per_gas;
     let block_number = header.number;
     let block_hash = header.hash();
@@ -1682,12 +1674,25 @@ mod tests {
 
         for hydrated in [false, true] {
             let expected = serde_json::to_vec(
-                &RpcBlock::build(block.header.clone(), block.body.clone(), hash, hydrated).unwrap(),
+                &RpcBlock::build(
+                    block.header.clone(),
+                    block.body.clone(),
+                    hash,
+                    hydrated,
+                    &store.get_chain_config(),
+                )
+                .unwrap(),
             )
             .unwrap();
             let before = pool_dispatches();
-            let built =
-                serialize_block(block.header.clone(), block.body.clone(), hash, hydrated).unwrap();
+            let built = serialize_block(
+                block.header.clone(),
+                block.body.clone(),
+                hash,
+                hydrated,
+                &store.get_chain_config(),
+            )
+            .unwrap();
             assert_eq!(built, expected, "hydrated: {hydrated}");
             assert_eq!(
                 pool_dispatches() - before,
@@ -1835,7 +1840,14 @@ mod tests {
 
         for hydrated in [false, true] {
             let expected = serde_json::to_vec(
-                &RpcBlock::build(block.header.clone(), block.body.clone(), hash, hydrated).unwrap(),
+                &RpcBlock::build(
+                    block.header.clone(),
+                    block.body.clone(),
+                    hash,
+                    hydrated,
+                    &store.get_chain_config(),
+                )
+                .unwrap(),
             )
             .unwrap();
             for _ in 0..2 {
@@ -1931,6 +1943,7 @@ mod tests {
                 sibling.body.clone(),
                 sibling_hash,
                 false,
+                &store.get_chain_config(),
             )
             .unwrap(),
         )

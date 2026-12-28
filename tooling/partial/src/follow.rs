@@ -18,7 +18,7 @@ use crate::chain_proofs::{ChainProofs, ProofMode};
 use crate::fetch::{self, CONCURRENCY};
 use crate::light_client::Heads;
 use crate::light_client::beacon_api::BeaconApi;
-use crate::node::{NodeError, ProofSummary, Shared};
+use crate::node::{NodeError, ProofSummary, Shared, blob_base_fee};
 use crate::state::{Key, Plan, State};
 use crate::verify::{Proven, TrustedHash, VerifiedHeader};
 
@@ -350,12 +350,16 @@ impl Follower {
                 match fetch::bodies(peers.as_ref(), candidates).await {
                     Ok(bodies) => {
                         for body in bodies {
-                            let header = body.header().clone();
+                            let header = body.header();
                             self.searched.insert(header.hash());
+                            let blob_base_fee =
+                                blob_base_fee(header.header(), self.shared.chain_config());
                             self.shared.update(|state| {
-                                state
-                                    .txs_mut()
-                                    .locate((&header).into(), &body.body().transactions);
+                                state.txs_mut().locate(
+                                    header,
+                                    blob_base_fee,
+                                    &body.body().transactions,
+                                );
                             });
                         }
                     }

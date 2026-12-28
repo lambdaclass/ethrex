@@ -35,6 +35,11 @@ pub struct Located {
     pub block: BlockNumHash,
     /// Its index in that block.
     pub index: u64,
+    /// Base fee per gas of that block. Kept with the blob base fee, since the block's header
+    /// can leave the held window before this entry leaves the book.
+    pub base_fee_per_gas: Option<u64>,
+    /// Blob base fee of that block.
+    pub blob_base_fee: U256,
     /// Recovered sender.
     pub sender: Address,
     /// Sender nonce.
@@ -254,9 +259,14 @@ impl TxBook {
         }
     }
 
-    /// Matches pending transactions against the transactions of a verified block. Returns
-    /// the hashes located.
-    pub fn locate(&mut self, block: BlockNumHash, transactions: &[Transaction]) -> Vec<H256> {
+    /// Matches pending transactions against the transactions of the verified block of
+    /// `header`, whose blob base fee is `blob_base_fee`. Returns the hashes located.
+    pub fn locate(
+        &mut self,
+        header: &VerifiedHeader,
+        blob_base_fee: U256,
+        transactions: &[Transaction],
+    ) -> Vec<H256> {
         let mut found = Vec::new();
         for (index, tx) in transactions.iter().enumerate() {
             let hash = tx.hash(&NativeCrypto);
@@ -268,8 +278,10 @@ impl TxBook {
                 continue;
             };
             self.insert_located(Located {
-                block,
+                block: header.into(),
                 index,
+                base_fee_per_gas: header.header().base_fee_per_gas,
+                blob_base_fee,
                 sender: pending.sender,
                 nonce: pending.nonce,
                 tx: pending.tx,

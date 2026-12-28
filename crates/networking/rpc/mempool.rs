@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
-use ethrex_common::{Address, types::TxKind};
+use ethrex_common::{
+    Address,
+    types::{Transaction, TxKind},
+};
 use ethrex_crypto::NativeCrypto;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
@@ -109,7 +112,13 @@ pub fn inspect(context: RpcApiContext) -> Result<Value, RpcErr> {
     for tx in transactions {
         let sender = tx.sender(&NativeCrypto)?;
         let gas_price = tx.gas_price();
-        let summary = match tx.to() {
+        // A frame transaction has no recipient, for which `Transaction::to` answers its
+        // sender. It is summarized as any other transaction without one.
+        let to = match &tx {
+            Transaction::FrameTransaction(_) => TxKind::Create,
+            _ => tx.to(),
+        };
+        let summary = match to {
             TxKind::Call(to) => format!(
                 "{to:#x}: {} wei + {} gas × {} wei",
                 tx.value(),
