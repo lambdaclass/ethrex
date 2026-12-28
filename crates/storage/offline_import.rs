@@ -494,6 +494,14 @@ mod tests {
         ) -> Result<Box<dyn Iterator<Item = Row> + '_>, StoreError> {
             Ok(Box::new(std::iter::empty()))
         }
+
+        fn first_key(&self, _: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(None)
+        }
+
+        fn last_key(&self, _: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(None)
+        }
     }
 
     #[test]

@@ -393,6 +393,10 @@ struct Publishing {
 fn request(args: &Download, genesis: &Genesis) -> serde_json::Value {
     serde_json::json!({
         "genesis": format!("{:#x}", genesis.get_block().hash()),
+        // Chain ID and later forks are not part of the genesis hash.
+        "config": genesis.config,
+        "max_age_days": args.max_age_days,
+        "max_size_gb": args.max_size_gb,
         "block_hash": args.block_hash,
         "beacon_urls": args.beacon_urls,
         "manifest": args.manifest,
