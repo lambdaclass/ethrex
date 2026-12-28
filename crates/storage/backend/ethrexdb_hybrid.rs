@@ -7911,11 +7911,11 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                         pre_len,
                         persisted_code_slab_floor,
                     )
-                    .map(|(bytes, codes, digest)| (Some((bytes, codes)), digest))
+                    .map(|(bytes, codes, digest, index)| (Some((bytes, codes)), digest, index))
                 } else {
-                    Ok((None, [0u8; 32]))
+                    Ok((None, [0u8; 32], None))
                 };
-                let checked_stamp = CodeSlabStamp::with_index(&f, &code_path);
+                let code_stamp = f.metadata().ok().as_ref().and_then(CodeSlabStamp::of);
                 #[cfg(unix)]
                 {
                     use rustix::fs::{FlockOperation, flock};
@@ -7930,7 +7930,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                     }
                     unlock_res?;
                 }
-                let (pre_extent, pre_digest) = pre_scan_res?;
+                let (pre_extent, pre_digest, index_stamp) = pre_scan_res?;
+                let checked_stamp = code_stamp.zip(index_stamp);
                 (f, pre_len, pre_extent, pre_digest, checked_stamp)
             };
             let st = state_store
@@ -12074,7 +12075,7 @@ fn prepare_verified_code_slab_index_before_attach(
     pinned_code_file: &mut std::fs::File,
     pre_len: u64,
     floor: Option<(u64, u64, Option<[u8; 32]>)>,
-) -> Result<(u64, CodeEntries, [u8; 32]), StoreError> {
+) -> Result<(u64, CodeEntries, [u8; 32], Option<CodeSlabStamp>), StoreError> {
     use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
     const CODE_MAGIC: &[u8; 8] = b"EDBCODE1";
     const CODE_VERSION: u32 = 1;
@@ -12152,11 +12153,13 @@ fn prepare_verified_code_slab_index_before_attach(
         .as_ref()
         .and_then(CodeSlabStamp::of);
     let mut records = match CheckedCodeSlab::lock().take() {
-        Some(known) if Some(known.stamp) == stamp && known.end == strict_prefix_end => CodeRecords {
-            offset: known.end,
-            digest: known.digest,
-            entries: known.entries,
-        },
+        Some(known) if Some(known.stamp) == stamp && known.end == strict_prefix_end => {
+            CodeRecords {
+                offset: known.end,
+                digest: known.digest,
+                entries: known.entries,
+            }
+        }
         _ => CodeRecords::new(CODE_HEADER_LEN as u64, floor_codes),
     };
     let mut reader = &*pinned_code_file;
@@ -12337,7 +12340,6 @@ fn prepare_verified_code_slab_index_before_attach(
             tmp_path.display()
         ))
     })?;
-    drop(tmp_file);
     std::fs::rename(&tmp_path, &index_path).map_err(|e| {
         StoreError::Custom(format!(
             "failed publishing CodeSlab index {} -> {}: {e}",
@@ -12351,7 +12353,13 @@ fn prepare_verified_code_slab_index_before_attach(
         fsync_dir(parent)?;
     }
 
-    Ok((valid_end, entries, digest))
+    // Of the file written here, whatever has its name by now.
+    let index_stamp = tmp_file
+        .metadata()
+        .ok()
+        .as_ref()
+        .and_then(CodeSlabStamp::of);
+    Ok((valid_end, entries, digest, index_stamp))
 }
 
 /// Cryptographically proves that a staged checkpoint `ethrexdb.code` file descriptor matches the
@@ -14517,6 +14525,21 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         })
     }
 
+    fn last_block_in_l2_journal(&self, path: &Path) -> Result<Option<u64>, StoreError> {
+        // Its creation was interrupted before it had any block.
+        if std::fs::symlink_metadata(path)?.len() == 0 {
+            return Ok(None);
+        }
+        let store = self.state_store();
+        let database = store.database();
+        let identity = ethrexdb::block_journal::JournalIdentity {
+            db_uuid: database.db_uuid(),
+            genesis_hash: database.genesis_hash(),
+        };
+        let journal = ethrexdb::BlockJournal::open_read_only(path, identity).map_err(map_db_err)?;
+        Ok(journal.head().map(|head| head.number))
+    }
+
     fn attach_l2_journal(
         &self,
         path: &Path,
@@ -14957,6 +14980,33 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         }
         if let Some(slab) = existing_store.code_slab() {
             slab.scrub_all().map_err(map_db_err)?;
+        }
+        Ok(())
+    }
+
+    fn audit_state_pages(&self, deep: bool) -> Result<(), StoreError> {
+        let store = self.state_store();
+        let database = store.database();
+        if deep {
+            let report = database.scrub_all_pages().map_err(map_db_err)?;
+            info!(
+                live_pages = report.live_tree_pages,
+                free_pages = report.free_or_quarantined_pages,
+                anchors = report.merkle_anchors_verified,
+                alternate_root_valid = report.alternate_root_valid,
+                "Checked every page of the state file"
+            );
+            return Ok(());
+        }
+        let audit = database.audit_allocator().map_err(map_db_err)?;
+        let known =
+            audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages;
+        // The first two pages are the roots.
+        if known != audit.next_id.saturating_sub(2) {
+            return Err(StoreError::Custom(format!(
+                "state file: {known} of {} pages are in use or free",
+                audit.next_id.saturating_sub(2)
+            )));
         }
         Ok(())
     }
@@ -21985,8 +22035,20 @@ mod tests {
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.write_all_at(&[9; 100], bytes).unwrap();
         for _ in 0..2 {
-            let (end, entries, prepared) = prepare().unwrap();
-            assert_eq!((end, entries.len() as u64, prepared), (bytes, count, digest));
+            let (end, entries, prepared, index) = prepare().unwrap();
+            // The index is known by the file that was written, not by its name.
+            let stamps = || CodeSlabStamp::with_index(&file, &path).unwrap();
+            assert_eq!(Some(stamps().1.inode), index.map(|index| index.inode));
+            assert!(Some(stamps().1) == index);
+            let index_path = CodeSlab::index_path_for(&path);
+            let copy = dir.path().join("copy");
+            std::fs::copy(&index_path, &copy).unwrap();
+            std::fs::rename(&copy, &index_path).unwrap();
+            assert!(Some(stamps().1) != index);
+            assert_eq!(
+                (end, entries.len() as u64, prepared),
+                (bytes, count, digest)
+            );
             assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes);
             for code in &codes {
                 let (offset, len) = entries[&ethrex_common::utils::keccak(code).0];
