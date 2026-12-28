@@ -3,7 +3,7 @@
 
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
     path::Path,
     process::{Command, Output, Stdio},
     time::{Duration, Instant},
@@ -91,6 +91,7 @@ fn only_one_run_at_a_time() {
     let mut first = script(dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -99,10 +100,25 @@ fn only_one_run_at_a_time() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(run(dir, &[]).status.code(), Some(75));
-    // Killed outright: the marker is left, and the lock is free.
-    first.kill().unwrap();
-    first.wait().unwrap();
-    assert!(dir.join("work/node-stopped").exists());
+    // What systemd runs after that refusal must not start the node under the first run, nor under
+    // a packing process that outlived its script.
+    log(dir);
+    for alive in [true, false] {
+        if !alive {
+            first.kill().unwrap();
+            first.wait().unwrap();
+            assert_eq!(run(dir, &[]).status.code(), Some(75));
+        }
+        assert!(run(dir, &["--start-node"]).status.success());
+        assert!(log(dir).is_empty());
+        assert!(dir.join("work/node-stopped").exists());
+    }
+    let group = format!("-{}", first.id());
+    let killed = Command::new("kill").args(["-KILL", "--", &group]).status();
+    assert!(killed.unwrap().success());
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(run(dir, &["--start-node"]).status.success());
+    assert_eq!(log(dir), ["start none"]);
     fs::remove_file(dir.join("hang-pack-dir")).unwrap();
     assert!(run(dir, &[]).status.success());
     assert!(!dir.join("work/node-stopped").exists());

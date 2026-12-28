@@ -20,16 +20,19 @@ set -euo pipefail
 mkdir -p "$WORK_DIR"
 marker=$WORK_DIR/node-stopped
 
-# Only the last step needs the credentials. A node must not inherit them, nor the lock.
+# Held by this script and by packing, which can survive it. A running node must not hold it.
+exec 9>>"$WORK_DIR/publish.lock"
+
+# Only the last step needs the credentials.
 without_credentials() {
   env -u ETHREX_CLONE_S3_ACCESS_KEY_ID -u ETHREX_CLONE_S3_SECRET_ACCESS_KEY \
-    -u ETHREX_CLONE_S3_SESSION_TOKEN "$@" 9>&-
+    -u ETHREX_CLONE_S3_SESSION_TOKEN "$@"
 }
 start_node() {
   [ -e "$marker" ] || return 0
   local attempt
   for attempt in 1 2 3 4 5; do
-    if without_credentials bash -c "$START_NODE"; then
+    if without_credentials bash -c "$START_NODE" 9>&-; then
       rm -f "$marker"
       return 0
     fi
@@ -40,6 +43,8 @@ start_node() {
   return 1
 }
 if [ "${1:-}" = --start-node ]; then
+  # Whoever holds the lock needs the node stopped and starts it later.
+  flock -n 9 || exit 0
   start_node
   exit
 fi
@@ -53,7 +58,6 @@ for option in "$@"; do
   fi
 done
 ethrex=${ETHREX:-ethrex}
-exec 9>>"$WORK_DIR/publish.lock"
 flock -n 9 || { echo "publish.sh: another run is still working" >&2; exit 75; }
 objects=$WORK_DIR/objects
 rm -rf "$objects"
@@ -61,7 +65,7 @@ rm -rf "$objects"
 trap start_node EXIT
 trap 'exit 1' HUP INT TERM
 : > "$marker"
-without_credentials bash -c "$STOP_NODE"
+without_credentials bash -c "$STOP_NODE" 9>&-
 # Signs only after all checks of the database passed.
 without_credentials "$ethrex" clone pack-dir "$SOURCE_DIR" "$objects" --index \
   --signing-key "$SIGNING_KEY" >&2

@@ -437,7 +437,7 @@ fn publish(
     if index_lost {
         for id in stored.keys().filter_map(|name| name.strip_suffix(".sig")) {
             if stored.contains_key(id) && is_ours(id) {
-                retired.snapshots.entry(id.to_owned()).or_insert(now);
+                retired.snapshots.insert(id.to_owned(), now);
             }
         }
     }
