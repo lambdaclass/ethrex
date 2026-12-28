@@ -395,16 +395,6 @@ impl Pool {
         }
     }
 
-    /// Whether a log is about this pool.
-    fn wrote(&self, log: &Log) -> bool {
-        log.address == self.address
-            && match self.kind {
-                Kind::V4 { id, .. } => log.topics.get(1) == Some(&id),
-                Kind::Ekubo { id, .. } => ekubo::pool_in(log) == Some(id),
-                _ => true,
-            }
-    }
-
     /// What the smallest swap takes in the router, measured on the exchanges' own contracts.
     /// Pools with rules of their own tell theirs with each sample.
     fn gas(&self) -> u32 {
@@ -967,9 +957,18 @@ impl QuoteEngine {
     ) -> Result<(Vec<Pool>, Update), QuoteError> {
         let mut done = Update::default();
         let mut pools = old.to_vec();
-        let resized = self.resized(blocks, &pools)?;
+        // The bloom of a full block has most pools in it. Receipts tell which it is about.
+        let told = self.told(blocks)?;
+        let touched = |on_bloom: &dyn Fn(&Bloom) -> bool, on_told: &dyn Fn(&Told) -> bool| {
+            let mut all = blocks.iter().zip(&told);
+            all.any(|(block, told)| match told {
+                Some(told) => on_told(told),
+                None => on_bloom(&block.bloom),
+            })
+        };
+        let resized = Self::resized(blocks, &told, &pools);
         for (i, pool) in pools.iter_mut().enumerate() {
-            if !blocks.iter().any(|block| pool.named_in(&block.bloom)) {
+            if !touched(&|bloom| pool.named_in(bloom), &|told| told.names(pool)) {
                 continue;
             }
             pool.state = match &pool.state {
@@ -1026,8 +1025,11 @@ impl QuoteEngine {
             };
         }
         for source in &mut known.curve.sources {
-            let named = |block: &Block| names(&block.bloom, source.address.as_bytes());
-            if !source.restless() && !blocks.iter().any(named) {
+            let address = source.address;
+            let named = touched(&|bloom| names(bloom, address.as_bytes()), &|told| {
+                told.accounts.contains(&address)
+            });
+            if !source.restless() && !named {
                 continue;
             }
             let stable = usable(source.load(view, next.time()))?.flatten();
@@ -1089,42 +1091,40 @@ impl QuoteEngine {
         Ok(Some(blocks))
     }
 
-    /// Pools whose liquidity changed in `blocks`. The bloom rules most blocks out; receipts
-    /// settle the rest. Without receipts, every pool the block touched counts.
-    fn resized(&self, blocks: &[Block], pools: &[Pool]) -> Result<HashSet<usize>, QuoteError> {
+    /// Pools whose liquidity changed in `blocks`. Without receipts, every pool the block touched
+    /// counts, if anybody's liquidity did.
+    fn resized(blocks: &[Block], told: &[Option<Told>], pools: &[Pool]) -> HashSet<usize> {
         let mut resized = HashSet::new();
-        for block in blocks {
-            let kinds = [
-                MINT,
-                BURN,
-                v4::MODIFY_LIQUIDITY,
-                ekubo::POSITION_UPDATED,
-                ekubo::POSITION_UPDATED_V2,
-            ];
-            let touched: Vec<usize> = (0..pools.len())
-                .filter(|i| pools[*i].named_in(&block.bloom))
-                .collect();
-            if touched.is_empty() || !kinds.iter().any(|kind| names(&block.bloom, &kind.0)) {
-                continue;
-            }
-            let receipts = match block.logs {
-                Some(_) => Vec::new(),
-                None => self.store.get_receipts_for_block_sync(&block.hash)?,
+        for (block, told) in blocks.iter().zip(told) {
+            let told = match (told, &block.logs) {
+                (Some(told), _) => told,
+                (None, Some(logs)) => &Told::new(logs),
+                (None, None) => {
+                    let any = SIZE_EVENTS.iter().any(|kind| names(&block.bloom, &kind.0));
+                    let touched = |i: &usize| any && pools[*i].named_in(&block.bloom);
+                    resized.extend((0..pools.len()).filter(touched));
+                    continue;
+                }
             };
-            let unknown = receipts.is_empty() && block.logs.is_none();
-            let changes: Vec<&Log> = receipts
-                .iter()
-                .flat_map(|receipt| &receipt.logs)
-                .chain(block.logs.iter().flatten())
-                .filter(|log| log.topics.first().is_some_and(|t| kinds.contains(t)))
-                .collect();
-            resized.extend(
-                touched
-                    .into_iter()
-                    .filter(|i| unknown || changes.iter().any(|log| pools[*i].wrote(log))),
-            );
+            if !told.resized.is_empty() {
+                resized.extend((0..pools.len()).filter(|i| told.resizes(&pools[*i])));
+            }
         }
-        Ok(resized)
+        resized
+    }
+
+    /// What blocks of the chain say. `None` for those without receipts, and for those with logs of
+    /// their own: what changed in them is known better already.
+    fn told(&self, blocks: &[Block]) -> Result<Vec<Option<Told>>, QuoteError> {
+        let told = |block: &Block| {
+            if block.logs.is_some() {
+                return Ok(None);
+            }
+            let receipts = self.store.get_receipts_for_block_sync(&block.hash)?;
+            let logs = receipts.iter().flat_map(|receipt| &receipt.logs);
+            Ok((!receipts.is_empty()).then(|| Told::new(logs)))
+        };
+        blocks.iter().map(told).collect()
     }
 
     /// Up to `depth` blocks ending at `head`.
@@ -1347,6 +1347,63 @@ struct Block {
     bloom: Bloom,
     /// For transactions not in a block yet. A block has them in its receipts.
     logs: Option<Vec<Log>>,
+}
+
+/// Events of liquidity that came or went.
+const SIZE_EVENTS: [H256; 5] = [
+    MINT,
+    BURN,
+    v4::MODIFY_LIQUIDITY,
+    ekubo::POSITION_UPDATED,
+    ekubo::POSITION_UPDATED_V2,
+];
+
+/// What logs are about.
+#[derive(Default)]
+struct Told {
+    accounts: HashSet<Address>,
+    /// Pools that share a contract.
+    ids: HashSet<H256>,
+    /// Pools whose liquidity changed: their contract, and their id or zero.
+    resized: HashSet<(Address, H256)>,
+}
+
+impl Told {
+    fn new<'a>(logs: impl IntoIterator<Item = &'a Log>) -> Self {
+        let mut told = Self::default();
+        for log in logs {
+            told.accounts.insert(log.address);
+            let id = if log.address == V4_MANAGER {
+                log.topics.get(1).copied()
+            } else {
+                ekubo::pool_in(log)
+            };
+            told.ids.extend(id);
+            if log
+                .topics
+                .first()
+                .is_some_and(|kind| SIZE_EVENTS.contains(kind))
+            {
+                told.resized.insert((log.address, id.unwrap_or_default()));
+            }
+        }
+        told
+    }
+
+    fn names(&self, pool: &Pool) -> bool {
+        match pool.kind {
+            Kind::V4 { id, .. } | Kind::Ekubo { id, .. } => self.ids.contains(&id),
+            _ => self.accounts.contains(&pool.address),
+        }
+    }
+
+    fn resizes(&self, pool: &Pool) -> bool {
+        let id = match pool.kind {
+            Kind::V4 { id, .. } | Kind::Ekubo { id, .. } => id,
+            _ => H256::zero(),
+        };
+        self.resized.contains(&(pool.address, id))
+    }
 }
 
 impl From<&BlockHeader> for Block {

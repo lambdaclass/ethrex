@@ -4,7 +4,7 @@
 //! Prices are units of the token bought for each unit of the token sold, after the fee, in the
 //! smallest units of both.
 
-use crate::{AnyPool, math::float_below, route::Near};
+use crate::{AnyPool, math::float_below, route::Near, v2::MAX_RESERVE};
 use ruint::aliases::U256;
 
 /// Tries at closing in on a price in floating point. It takes about eight.
@@ -31,6 +31,13 @@ impl AnyPool<'_> {
             // These have no end but that of their numbers, or of what is there to be paid.
             Self::V2(_) | Self::Stable { .. } => {
                 let fits = |amount: u128| self.quote(amount, zero_for_one).is_some();
+                if let Self::V2(pool) = self {
+                    let has = [pool.reserve1, pool.reserve0][usize::from(zero_for_one)];
+                    let most = MAX_RESERVE.saturating_sub(has);
+                    if fits(most) {
+                        return most;
+                    }
+                }
                 let Some(top) = (0..128).rev().map(|bit| 1 << bit).find(|top| fits(*top)) else {
                     return 0;
                 };
@@ -51,44 +58,43 @@ impl AnyPool<'_> {
                 U256::from(out) * U256::from(price.1) >= U256::from(amount) * U256::from(price.0)
             })
         };
-        let most = self.max_in(zero_for_one);
-        if most == 0 {
-            return None;
+        if price.0 == 0 {
+            let most = self.max_in(zero_for_one);
+            return Some((most, self.quote(most, zero_for_one)?));
         }
         let limit = price.0 as f64 / price.1 as f64;
-        let amount = if good(most) {
-            most
+        if self.price(zero_for_one) <= limit {
+            return None;
+        }
+        // More than the pool can quote is not good either, so its end needs no looking for.
+        let guess = (self.near(limit, zero_for_one) as u128).max(1);
+        let step = |i: u32| (guess >> 45).max(1).saturating_mul(1 << i.min(100));
+        let (mut low, mut high) = (guess, guess);
+        let amount = if good(guess) {
+            let above = (0..128).map(|i| guess.saturating_add(step(i)));
+            for amount in above {
+                high = amount;
+                if !good(amount) {
+                    break;
+                }
+                low = amount;
+            }
+            last(low, high, good)
         } else {
-            if self.price(zero_for_one) <= limit {
-                return None;
+            let below = (0..128).map_while(|i| guess.checked_sub(step(i)));
+            // From one down to nothing, which is no trade.
+            for amount in below.chain([0]) {
+                low = amount;
+                if amount == 0 || good(amount) {
+                    break;
+                }
+                high = amount;
             }
-            let guess = (self.near(limit, zero_for_one) as u128).clamp(1, most);
-            let step = |i: u32| (guess >> 45).max(1).saturating_mul(1 << i.min(100));
-            if good(guess) {
-                let above = |i| guess.saturating_add(step(i)).min(most);
-                let mut low = guess;
-                let high = (0..128).map(above).find(|amount| {
-                    let good = good(*amount);
-                    if good {
-                        low = *amount;
-                    }
-                    !good
-                })?;
-                last(low, high, good)
-            } else {
-                let mut high = guess;
-                let low = (0..128)
-                    .map_while(|i| guess.checked_sub(step(i)).filter(|amount| *amount > 0))
-                    .find(|amount| {
-                        let good = good(*amount);
-                        if !good {
-                            high = *amount;
-                        }
-                        good
-                    })?;
-                last(low, high, good)
-            }
+            last(low, high, good)
         };
+        if amount == 0 {
+            return None;
+        }
         Some((amount, self.quote(amount, zero_for_one)?))
     }
 
@@ -105,7 +111,11 @@ impl AnyPool<'_> {
             return None;
         }
         let trade = self.trade_to(price, zero_for_one, &Near::default());
-        let amount = (trade.input as u128).min(self.max_in(zero_for_one));
+        let amount = trade.input as u128;
+        if let Some(out) = self.quote(amount, zero_for_one) {
+            return Some((amount, out));
+        }
+        let amount = amount.min(self.max_in(zero_for_one));
         Some((amount, self.quote(amount, zero_for_one)?))
     }
 

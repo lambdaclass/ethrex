@@ -7,7 +7,7 @@
 use crate::{route::Trade, wire};
 use ruint::aliases::U256;
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
+use std::{cmp::Ordering, sync::OnceLock};
 
 const FEE_UNIT: u64 = 10_000_000_000;
 const RATE_UNIT: u64 = 1_000_000_000_000_000_000;
@@ -37,7 +37,7 @@ pub struct StableState {
     pub legacy: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct StablePool {
     state: StableState,
     /// Balances in the common unit.
@@ -47,7 +47,16 @@ pub struct StablePool {
     /// Amount of each token worth `D`.
     whole: Vec<f64>,
     /// How each token turns into each other one, by `from * n + to`.
-    curves: Vec<Curve>,
+    /// Worked out when asked for: a pool that came out of a swap is seldom asked for all.
+    curves: Vec<OnceLock<Curve>>,
+    shares: Vec<f64>,
+}
+
+/// The rest follows from the state.
+impl std::fmt::Debug for StablePool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("StablePool").field(&self.state).finish()
+    }
 }
 
 impl StablePool {
@@ -73,9 +82,9 @@ impl StablePool {
         let d = invariant(&state, &scaled)?;
         let size = f64::from(d);
         let shares: Vec<f64> = scaled.iter().map(|x| f64::from(*x) / size).collect();
-        let sides = (0..n * n).map(|i| Curve::new(&state, &shares, i / n, i % n));
         Some(Self {
-            curves: sides.collect(),
+            curves: vec![OnceLock::new(); n * n],
+            shares,
             whole: state
                 .rates
                 .iter()
@@ -236,7 +245,8 @@ impl StablePool {
     }
 
     fn curve(&self, from: usize, to: usize) -> &Curve {
-        &self.curves[from * self.whole.len() + to]
+        self.curves[from * self.whole.len() + to]
+            .get_or_init(|| Curve::new(&self.state, &self.shares, from, to))
     }
 }
 

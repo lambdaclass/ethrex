@@ -188,15 +188,17 @@ impl Known {
         same_block: bool,
         at: Option<H256>,
     ) -> Result<Vec<Pool>, QuoteError> {
-        let mut pools = Vec::new();
-        let mut roots = Roots::default();
-        for source in &mut self.sources {
-            let timely = same_block || !source.restless;
-            if source.works && timely && source.unchanged(view, &mut roots, at)? {
-                pools.push(source.pool.clone());
-            }
-        }
-        Ok(pools)
+        let timely = |source: &&mut Source| source.works && (same_block || !source.restless);
+        let sources = self.sources.iter_mut().filter(timely).collect();
+        let pools = each(
+            sources,
+            || Ok(Roots::default()),
+            |roots, source| {
+                let unchanged = source.unchanged(view, roots, at)?;
+                Ok(unchanged.then(|| source.pool.clone()))
+            },
+        )?;
+        Ok(pools.into_iter().flatten().collect())
     }
 
     /// Those of `had`, pools with a curve, whose curves hold after some changes to the block they
