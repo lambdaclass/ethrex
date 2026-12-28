@@ -6,10 +6,11 @@
 
 use crate::{
     Kind, Pool, QuoteError, State,
-    ask::{Heard, NextBlock},
+    ask::{Heard, More, NextBlock},
     asked::Pairs,
     hex,
     load::{View, index, low, mapping, read},
+    many::each,
 };
 use ethrex_common::{Address, H160, H256, U256};
 use ethrex_quote::{
@@ -133,12 +134,25 @@ impl Known {
     }
 
     /// The pools as of the head, without those that cannot trade.
-    pub fn load(&self, next: &mut NextBlock, view: &View) -> Result<Vec<Pool>, QuoteError> {
-        let mut pools = Vec::with_capacity(self.sources.len());
-        for source in &self.sources {
-            pools.extend(source.load(next, view)?);
-        }
-        Ok(pools)
+    pub fn load(
+        &self,
+        next: &mut NextBlock,
+        view: &View,
+        more: Option<More>,
+    ) -> Result<Vec<Pool>, QuoteError> {
+        let pools = match more {
+            Some(more) => {
+                let sources = self.sources.iter().collect();
+                each(sources, more, |next, source: &Source| {
+                    source.load(next, view)
+                })?
+            }
+            None => {
+                let pools = self.sources.iter().map(|source| source.load(next, view));
+                pools.collect::<Result<_, _>>()?
+            }
+        };
+        Ok(pools.into_iter().flatten().collect())
     }
 }
 

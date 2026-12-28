@@ -313,7 +313,7 @@ impl QuoteEngine {
                 bloom,
                 logs: Some(logs),
             }];
-            let followed = self.follow(pools, &blocks, &view, &mut asked, known);
+            let followed = self.follow(pools, &blocks, &view, &mut asked, None, known);
             followed.map(|(pools, _)| pools)
         };
         let pools = if let Some(built) = &built {

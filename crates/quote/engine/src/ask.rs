@@ -36,6 +36,9 @@ pub(crate) fn next_header(head: &BlockHeader) -> BlockHeader {
     }
 }
 
+/// Makes more of the same [`NextBlock`], for threads of their own.
+pub(crate) type More<'a> = &'a (dyn Fn() -> Result<NextBlock, QuoteError> + Sync);
+
 /// What contracts read: accounts, and storage slots of theirs. `None` if it cannot be told.
 pub(crate) type Heard = Option<Vec<Read>>;
 /// An account, or a slot of its storage.

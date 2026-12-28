@@ -40,7 +40,7 @@ mod swap;
 mod v4;
 
 use arc_swap::ArcSwapOption;
-use ask::{NextBlock, next_header};
+use ask::{More, NextBlock, next_header};
 pub use asked::CORE;
 use asked::{Asked, Pairs};
 pub use building::{Building, BuildingQuotes};
@@ -60,6 +60,7 @@ use ethrex_storage::{Store, error::StoreError};
 pub use feed::Feed;
 use load::View;
 pub use makers::{MAKERS, MakerPrices};
+use many::each;
 pub use pending::{Ahead, AheadError};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -942,7 +943,9 @@ impl QuoteEngine {
         };
         let view = view_at(&self.store, &head)?;
         let mut next = NextBlock::after(&self.store, &head)?;
-        let (pools, mut done) = self.follow(&old.pools, &blocks, &view, &mut next, known)?;
+        let more = || NextBlock::after(&self.store, &head);
+        let (pools, mut done) =
+            self.follow(&old.pools, &blocks, &view, &mut next, Some(&more), known)?;
         let snapshot = Arc::new(Snapshot::new(head.number, hash, pools, &self.core));
         self.publish(&snapshot);
         self.ready_for_builder(&snapshot, known)?;
@@ -952,13 +955,14 @@ impl QuoteEngine {
     }
 
     /// The pools after some blocks, or some transactions, from what they were before. `view` is
-    /// the state then, and `next` answers on top of it.
+    /// the state then, and `next` answers on top of it. `more` lets it ask on several threads.
     fn follow(
         &self,
         old: &[Pool],
         blocks: &[Block],
         view: &View,
         next: &mut NextBlock,
+        more: Option<More>,
         known: &mut Known,
     ) -> Result<(Vec<Pool>, Update), QuoteError> {
         let mut done = Update::default();
@@ -1041,7 +1045,7 @@ impl QuoteEngine {
                 pools.extend(source.pools(known.pairs.list(), &stable));
             }
         }
-        set_fees(next, &mut pools);
+        set_fees(next, &mut pools, more)?;
         set_limits(next, view, &mut pools)?;
         // Fluid and sampled pools come back below. Unknown now are those that cannot be used.
         pools.retain(|pool| {
@@ -1055,7 +1059,7 @@ impl QuoteEngine {
         let block = blocks.first().filter(|block| block.logs.is_none());
         let at = block.map(|block| block.hash);
         pools.extend(known.probed.settled(view, same_block, at)?);
-        let fluid = known.fluid.load(next, view)?;
+        let fluid = known.fluid.load(next, view, more)?;
         done.moved += fluid.len();
         pools.extend(fluid);
         Ok((pools, done))
@@ -1399,7 +1403,11 @@ fn view_with(
 
 /// Gives the pools with moving fees the ones of the next block. A pool that does not tell its
 /// fee cannot be quoted, and is dropped.
-fn set_fees(next: &mut NextBlock, pools: &mut Vec<Pool>) {
+fn set_fees(
+    next: &mut NextBlock,
+    pools: &mut Vec<Pool>,
+    more: Option<More>,
+) -> Result<(), QuoteError> {
     let moving = |pool: &Pool| {
         matches!(
             pool.kind,
@@ -1409,12 +1417,19 @@ fn set_fees(next: &mut NextBlock, pools: &mut Vec<Pool>) {
             }
         )
     };
+    let asked = pools.iter().filter(|pool| moving(pool));
+    let asked: Vec<_> = asked.map(|pool| pool.address).collect();
+    let fees = match more {
+        Some(more) => each(asked, more, |next, pool| Ok(next.fee(pool)))?,
+        None => asked.into_iter().map(|pool| next.fee(pool)).collect(),
+    };
+    let mut fees = fees.into_iter();
     pools.retain_mut(|pool| {
         if !moving(pool) {
             return true;
         }
         let (Some(now), Kind::V3 { fee, .. }, State::V3(v3)) =
-            (next.fee(pool.address), &mut pool.kind, &mut pool.state)
+            (fees.next().flatten(), &mut pool.kind, &mut pool.state)
         else {
             warn!(pool = ?pool.address, "Pool left out: it does not tell its fee");
             return false;
@@ -1428,6 +1443,7 @@ fn set_fees(next: &mut NextBlock, pools: &mut Vec<Pool>) {
         }
         true
     });
+    Ok(())
 }
 
 /// Ring's wrapped form of a token, or zero.
@@ -1474,6 +1490,7 @@ fn load_all(
 ) -> Result<Snapshot, QuoteError> {
     let view = view_at(store, head)?;
     let mut next = NextBlock::after(store, head)?;
+    let more = || NextBlock::after(store, head);
     let pairs = known.pairs.list().to_vec();
     let mut pools = uniswap(&view, &mut next, &pairs, known)?;
     for source in &mut known.curve.sources {
@@ -1482,7 +1499,7 @@ fn load_all(
             pools.extend(source.pools(&pairs, &Arc::new(pool)));
         }
     }
-    pools.extend(known.fluid.load(&mut next, &view)?);
+    pools.extend(known.fluid.load(&mut next, &view, Some(&more))?);
     pools.extend(known.probed.settled(&view, false, Some(head.hash()))?);
     Ok(Snapshot::new(head.number, head.hash(), pools, core))
 }
@@ -1541,7 +1558,7 @@ fn uniswap(
             }
         }
     }
-    set_fees(next, &mut pools);
+    set_fees(next, &mut pools, None)?;
     set_limits(next, view, &mut pools)?;
     let usual = pairs.iter().flat_map(v4::Key::usual);
     let mut keys: BTreeMap<H256, v4::Key> = usual.map(|key| (key.id(), key)).collect();
