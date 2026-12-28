@@ -66,7 +66,10 @@ use std::{
 use ethrex_common::{
     H256,
     constants::EMPTY_KECCAK_HASH,
-    types::{AccountState, BlockBody, BlockHeader, Code},
+    types::{
+        AccountState, BlockBody, BlockHeader, Code, normalize_legacy_withdrawals,
+        validate_historical_block_body,
+    },
 };
 use ethrex_crypto::{NativeCrypto, keccak::keccak_hash};
 use ethrex_rlp::decode::RLPDecode;
@@ -220,6 +223,9 @@ pub struct IntegrityOptions {
     /// Scan the canonical chain: hashes, headers, numbers and parent links. The head
     /// pointers and the head state are checked either way.
     pub chain: bool,
+    /// Also read what takes long and is not needed to start: every record and index block of the
+    /// chain history, and the anchors of the state tree.
+    pub deep: bool,
     /// First block of the canonical-chain scan. Defaults to the earliest stored block.
     pub chain_from: Option<u64>,
     /// Skip storage tries and storage flat entries.
@@ -241,6 +247,7 @@ impl Default for IntegrityOptions {
             trie: true,
             flat: true,
             chain: true,
+            deep: false,
             chain_from: None,
             accounts_only: false,
             account_range: None,
@@ -299,7 +306,8 @@ pub enum ProblemKind {
     BrokenParentLink,
     /// A block that must be re-executed to rebuild the head state has no stored body.
     MissingBody,
-    /// A body of a block that must be re-executed does not decode.
+    /// A body of a block that must be re-executed does not decode, or is not the one its header
+    /// commits to.
     CorruptBody,
     /// A state-history journal entry does not decode, or names a block that disagrees
     /// with its key.
@@ -417,7 +425,11 @@ impl Store {
     /// node's datadir, or a test that reopens after a simulated crash). Returns `Err`
     /// only when the check itself cannot run; inconsistencies are in the report.
     pub fn check_integrity(&self, opts: &IntegrityOptions) -> Result<IntegrityReport, StoreError> {
-        check_backend(self.backend_for_integrity().as_ref(), opts)
+        let mut report = check_backend(self.backend_for_integrity().as_ref(), opts)?;
+        if opts.deep {
+            scrub_history(self.db_path(), &mut report)?;
+        }
+        Ok(report)
     }
 }
 
@@ -431,7 +443,25 @@ pub fn check_history_read_only(
         path,
         &Default::default(),
     )?;
-    check_backend(&backend, opts)
+    let mut report = check_backend(&backend, opts)?;
+    if opts.deep {
+        scrub_history(path, &mut report)?;
+    }
+    Ok(report)
+}
+
+/// Reads every index block and filter, and every record they name, of the chain history at
+/// `path`, if there is one there.
+fn scrub_history(path: &std::path::Path, report: &mut IntegrityReport) -> Result<(), StoreError> {
+    let started = Instant::now();
+    if let Some(health) = crate::backend::pure_rust_history::scrub_pure_rust_history(path)? {
+        report.notes.push(format!(
+            "chain history: checked the CRC32C of {} index files and of every record they name in {} segments",
+            health.sst_count, health.segment_count
+        ));
+        report.timings.push(("history scrub", started.elapsed()));
+    }
+    Ok(())
 }
 
 fn check_backend(
@@ -443,12 +473,17 @@ fn check_backend(
         let (_, _, durable) = backend
             .inline_merkle_v2_durable_head_block()
             .ok_or_else(|| StoreError::Custom("missing durable EthrexDB head".into()))?;
-        if (opts.trie || opts.flat) && backend.verify_inline_merkle_v2()? != Some(durable) {
+        // The deep audit recomputes the root itself, and compares it with the durable one.
+        if (opts.trie || opts.flat)
+            && !opts.deep
+            && backend.verify_inline_merkle_v2()? != Some(durable)
+        {
             return Err(StoreError::Custom(
                 "EthrexDB verification disagrees with durable head".into(),
             ));
         }
         if opts.trie || opts.flat {
+            backend.audit_state_pages(opts.deep)?;
             backend.scrub_code_slab_on_disk()?;
             backend.verify_live_account_code()?;
         }
@@ -1194,7 +1229,7 @@ fn check_head(
 }
 
 /// Checks the blocks the node re-executes on start, `from + 1..=to`: each has a body
-/// that decodes and a header that extends the block below.
+/// that its header commits to, and a header that extends the block below.
 fn check_replay_range(
     view: &dyn StorageReadView,
     opts: &IntegrityOptions,
@@ -1210,6 +1245,7 @@ fn check_replay_range(
             parent = None;
             continue;
         };
+        let header = stored_header(view, hash)?;
         match view.get(BODIES, &block_hash_key(hash))? {
             None => sink.report(
                 ProblemKind::MissingBody,
@@ -1219,20 +1255,32 @@ fn check_replay_range(
                 "block must be re-executed to rebuild the head state but has no body",
             ),
             Some(raw) => {
-                if let Err(e) = BlockBody::decode(&raw) {
+                let problem = match (BlockBody::decode(&raw), &header) {
+                    (Err(e), _) => Some(format!("does not decode: {e}")),
+                    (Ok(mut body), Some(Ok(header))) => {
+                        // As the node does before it executes the block again.
+                        normalize_legacy_withdrawals(header, &mut body);
+                        validate_historical_block_body(header, &body, &NativeCrypto)
+                            .err()
+                            .map(|e| format!("is not the one its header commits to: {e}"))
+                    }
+                    // Reported with the header.
+                    (Ok(_), _) => None,
+                };
+                if let Some(problem) = problem {
                     sink.report(
                         ProblemKind::CorruptBody,
                         location.clone(),
                         Some(hash),
                         None,
-                        format!("block must be re-executed but its body does not decode: {e}"),
+                        format!("block must be re-executed but its body {problem}"),
                     );
                 }
             }
         }
         // With the chain scan on, it reports broken links once for the whole range.
         if !opts.chain
-            && let (Some(parent), Some(Ok(header))) = (parent, stored_header(view, hash)?)
+            && let (Some(parent), Some(Ok(header))) = (parent, header)
             && header.parent_hash != parent
         {
             sink.report(

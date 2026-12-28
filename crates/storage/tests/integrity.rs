@@ -13,9 +13,13 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use ethrex_common::{
     Address, H256, U256,
-    types::{AccountState, Block, BlockBody, BlockHeader, Genesis, GenesisAccount},
+    constants::DEFAULT_OMMERS_HASH,
+    types::{
+        AccountState, Block, BlockBody, BlockHeader, Genesis, GenesisAccount,
+        compute_transactions_root,
+    },
 };
-use ethrex_crypto::keccak::keccak_hash;
+use ethrex_crypto::{NativeCrypto, keccak::keccak_hash};
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::{
     EngineType, Store,
@@ -121,6 +125,8 @@ async fn build_store_with(engine: EngineType, path: &str, blocks: u64, stale_sta
             } else {
                 genesis_header.state_root
             },
+            transactions_root: compute_transactions_root(&[], &NativeCrypto),
+            ommers_hash: *DEFAULT_OMMERS_HASH,
             ..Default::default()
         };
         let block = Block::new(header.clone(), BlockBody::default());
@@ -791,6 +797,44 @@ async fn corrupt_replay_body_is_caught() {
     );
 }
 
+/// A body that decodes, but of another block.
+#[tokio::test]
+async fn a_replay_body_of_another_block_is_caught() {
+    use ethrex_common::types::{EIP1559Transaction, Transaction};
+    let ommer = BlockHeader::default();
+    let transaction = Transaction::EIP1559Transaction(EIP1559Transaction::default());
+    for body in [
+        BlockBody {
+            transactions: vec![transaction],
+            ..Default::default()
+        },
+        BlockBody {
+            ommers: vec![ommer],
+            ..Default::default()
+        },
+        BlockBody {
+            withdrawals: Some(vec![]),
+            ..Default::default()
+        },
+    ] {
+        let store = build_store_with(EngineType::InMemory, "", 3, true).await;
+        let hash = store.get_block_header(2).unwrap().unwrap().hash();
+        store
+            .write(BODIES, hash.encode_to_vec(), body.encode_to_vec())
+            .unwrap();
+        let report = check(&store);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.kind == ProblemKind::CorruptBody
+                    && p.location == Location::Block { number: 2 }
+                    && p.detail.contains("commits to")),
+            "{report}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn missing_header_is_caught() {
     let store = build_store(3).await;
@@ -995,6 +1039,44 @@ async fn pure_database_passes_and_rejects_truncated_state() {
     drop(store);
     std::fs::write(dir.path().join("ethrexdb.dat"), b"truncated").unwrap();
     assert!(ethrex_storage::integrity::check_history_read_only(dir.path(), &opts()).is_err());
+}
+
+/// What the default check does not read: a page of the state file that nothing uses, and a record of
+/// the chain history.
+#[cfg(feature = "ethrexdb")]
+#[tokio::test]
+async fn the_deep_check_reads_the_whole_database() {
+    use ethrex_storage::api::tables::RECEIPTS_V2;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut store =
+            Store::new(dir.path().to_str().unwrap(), EngineType::EthrexDbPureRust).unwrap();
+        store.add_initial_state(genesis()).await.unwrap();
+        // Values this long go to a segment.
+        store
+            .write(RECEIPTS_V2, vec![5; 40], vec![0xab; 1_000])
+            .unwrap();
+        store.shutdown().await.unwrap();
+    }
+    let check = |deep| {
+        let opts = IntegrityOptions { deep, ..opts() };
+        ethrex_storage::integrity::check_history_read_only(dir.path(), &opts)
+    };
+    assert_clean(&check(false).unwrap());
+    let report = check(true).unwrap();
+    assert_clean(&report);
+    assert!(report.notes.iter().any(|note| note.contains("CRC32C")));
+
+    let segment = dir.path().join("chain_history/seg-000000.dat");
+    let clean = std::fs::read(&segment).unwrap();
+    let at = clean.windows(100).position(|w| w == [0xab; 100]).unwrap();
+    let mut damaged = clean.clone();
+    damaged[at + 500] ^= 1;
+    std::fs::write(&segment, damaged).unwrap();
+    assert_clean(&check(false).unwrap());
+    assert!(check(true).is_err(), "accepted a damaged record");
+    std::fs::write(&segment, clean).unwrap();
+    assert_clean(&check(true).unwrap());
 }
 
 #[cfg(feature = "ethrexdb")]

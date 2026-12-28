@@ -7719,6 +7719,11 @@ async fn ensure_contiguous_pivot_chain(
                             .filter(|hdr| hdr.hash() == cur),
                         None => None,
                     };
+                    // The store takes the hash from the key. One that does not match is asked for
+                    // again, as the publication would refuse it every time.
+                    let header_opt = header_opt.filter(|header| {
+                        header.compute_block_hash(&ethrex_common::NativeCrypto) == cur
+                    });
                     let Some(header) = header_opt else {
                         return Ok(LocalBatchOutcome::MissingLocal {
                             chunk,

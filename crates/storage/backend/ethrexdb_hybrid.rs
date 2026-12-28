@@ -7920,7 +7920,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                     )
                     .map(|(b, c, d)| (Some((b, c)), d))
                 } else {
-                    Ok((None, [0u8; 32]))
+                    Ok((None, [0u8; 32], None))
                 };
                 #[cfg(unix)]
                 {
@@ -12214,7 +12214,6 @@ fn prepare_verified_code_slab_index_before_attach(
             tmp_path.display()
         ))
     })?;
-    drop(tmp_file);
     std::fs::rename(&tmp_path, &index_path).map_err(|e| {
         StoreError::Custom(format!(
             "failed publishing CodeSlab index {} -> {}: {e}",
@@ -14394,6 +14393,21 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         })
     }
 
+    fn last_block_in_l2_journal(&self, path: &Path) -> Result<Option<u64>, StoreError> {
+        // Its creation was interrupted before it had any block.
+        if std::fs::symlink_metadata(path)?.len() == 0 {
+            return Ok(None);
+        }
+        let store = self.state_store();
+        let database = store.database();
+        let identity = ethrexdb::block_journal::JournalIdentity {
+            db_uuid: database.db_uuid(),
+            genesis_hash: database.genesis_hash(),
+        };
+        let journal = ethrexdb::BlockJournal::open_read_only(path, identity).map_err(map_db_err)?;
+        Ok(journal.head().map(|head| head.number))
+    }
+
     fn attach_l2_journal(
         &self,
         path: &Path,
@@ -14839,6 +14853,33 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         }
         if let Some(slab) = existing_store.code_slab() {
             slab.scrub_all().map_err(map_db_err)?;
+        }
+        Ok(())
+    }
+
+    fn audit_state_pages(&self, deep: bool) -> Result<(), StoreError> {
+        let store = self.state_store();
+        let database = store.database();
+        if deep {
+            let report = database.scrub_all_pages().map_err(map_db_err)?;
+            info!(
+                live_pages = report.live_tree_pages,
+                free_pages = report.free_or_quarantined_pages,
+                anchors = report.merkle_anchors_verified,
+                alternate_root_valid = report.alternate_root_valid,
+                "Checked every page of the state file"
+            );
+            return Ok(());
+        }
+        let audit = database.audit_allocator().map_err(map_db_err)?;
+        let known =
+            audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages;
+        // The first two pages are the roots.
+        if known != audit.next_id.saturating_sub(2) {
+            return Err(StoreError::Custom(format!(
+                "state file: {known} of {} pages are in use or free",
+                audit.next_id.saturating_sub(2)
+            )));
         }
         Ok(())
     }

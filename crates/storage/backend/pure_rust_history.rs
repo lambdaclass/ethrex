@@ -37,7 +37,7 @@
 //! tiers and in steps, so a commit never waits for a table to be rewritten.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 #[cfg(not(unix))]
 use std::fs::OpenOptions;
@@ -498,6 +498,97 @@ pub(super) struct HistoryDirHandle {
     path: PathBuf,
     #[cfg(unix)]
     dir_fd: Arc<rustix::fd::OwnedFd>,
+}
+
+/// Left in `chain_history/` when the kernel reported that a write did not reach the disk. Linux
+/// reports that once, and can keep the pages in memory, marked clean: the next process would read
+/// records that the disk does not have, and its own syncs would succeed. EthrexDB does the same for
+/// its bytecode file. The marker is written to storage that just failed, so this process also
+/// remembers ([`TAINTED_DIRS`]).
+const TAINT_FILENAME: &str = "writeback.taint";
+const TAINT_TEXT: &[u8] = b"A write to this chain history may not have reached the disk.\n\
+    Stop the node, reboot or remount the file system, check the storage, and then\n\
+    delete this file. If the node does not start after that, sync again.\n";
+
+/// Inodes of the directories tainted since this process started.
+static TAINTED_DIRS: Mutex<BTreeSet<(u64, u64)>> = Mutex::new(BTreeSet::new());
+
+/// Directories whose next sync of a file reports an error.
+#[cfg(test)]
+static FAIL_SYNC_IN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+impl HistoryDirHandle {
+    fn inode(&self) -> Option<(u64, u64)> {
+        #[cfg(unix)]
+        {
+            let stat = rustix::fs::fstat(&*self.dir_fd).ok()?;
+            Some(crate::store::unix_file_id_from_stat(&stat))
+        }
+        #[cfg(not(unix))]
+        None
+    }
+
+    /// Syncs a file whose contents are, or will be, relied on after a restart.
+    fn sync_file(&self, file: &File) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            let mut failing = FAIL_SYNC_IN.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(index) = failing.iter().position(|dir| *dir == self.path) {
+                failing.remove(index);
+                let err = io::Error::other("injected sync failure");
+                self.taint(&err);
+                return Err(err);
+            }
+        }
+        file.sync_all().inspect_err(|err| self.taint(err))
+    }
+
+    /// Records that what was written here may not be on disk.
+    fn taint(&self, err: &dyn fmt::Display) {
+        if let Some(inode) = self.inode() {
+            TAINTED_DIRS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(inode);
+        }
+        let marker = self.entry_display(TAINT_FILENAME);
+        // It counts as soon as it exists, whatever becomes of its text.
+        let written = match self.entry_exists(TAINT_FILENAME) {
+            Ok(true) => Ok(()),
+            _ => self
+                .create_new_rw(TAINT_FILENAME)
+                .and_then(|mut file| {
+                    file.write_all(TAINT_TEXT)
+                        .and_then(|()| file.sync_all())
+                        .map_err(|e| StoreError::Custom(e.to_string()))
+                })
+                .and_then(|()| self.sync_dir_entries()),
+        };
+        tracing::error!(
+            %err,
+            marker = %marker.display(),
+            marker_error = written.err().map(|e| e.to_string()),
+            "A write to the chain history may not have reached the disk. It cannot be opened again until the marker is deleted, see its text"
+        );
+    }
+
+    /// Fails while the directory is tainted.
+    fn check_not_tainted(&self) -> Result<(), StoreError> {
+        let in_process = self.inode().is_some_and(|inode| {
+            TAINTED_DIRS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&inode)
+        });
+        if in_process || self.entry_exists(TAINT_FILENAME)? {
+            return Err(StoreError::Custom(format!(
+                "a write to {} may not have reached the disk. Reboot or remount the file system, check the storage, and then delete {}",
+                self.path.display(),
+                self.entry_display(TAINT_FILENAME).display()
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for HistoryDirHandle {
@@ -982,7 +1073,7 @@ impl HistoryDirHandle {
                     meta.len()
                 )));
             }
-            f.sync_all().map_err(|e| {
+            self.sync_file(&f).map_err(|e| {
                 StoreError::Custom(format!(
                     "failed fsyncing {}: {e}",
                     self.entry_display(name).display()
@@ -1019,7 +1110,7 @@ impl HistoryDirHandle {
                 .map_err(|e| {
                     StoreError::Custom(format!("failed opening {} for fsync: {e}", disp.display()))
                 })?;
-            f.sync_all()
+            self.sync_file(&f)
                 .map_err(|e| StoreError::Custom(format!("failed fsyncing {}: {e}", disp.display())))
         }
     }
@@ -1298,6 +1389,10 @@ impl HistoryDirHandle {
     }
 
     fn fsync_dir(&self) -> Result<(), StoreError> {
+        self.sync_dir_entries().inspect_err(|err| self.taint(err))
+    }
+
+    fn sync_dir_entries(&self) -> Result<(), StoreError> {
         #[cfg(unix)]
         {
             rustix::fs::fsync(&*self.dir_fd).map_err(|e| {
@@ -2107,7 +2202,7 @@ impl WriterState {
             }
             // Fsync rotating segment BEFORE removing it from `dirty_segments`.
             if self.dirty_segments.contains(&self.active_seg_id) {
-                if let Err(e) = self.active_seg_file.sync_all() {
+                if let Err(e) = history_dir.sync_file(&self.active_seg_file) {
                     let msg = format!(
                         "failed to fsync rotating segment seg-{:06}.dat: {e}",
                         self.active_seg_id
@@ -2374,8 +2469,8 @@ impl WriterState {
         dirty_ids.sort_unstable();
         for seg_id in dirty_ids {
             let res: Result<(), StoreError> = if seg_id == self.active_seg_id {
-                self.active_seg_file
-                    .sync_all()
+                history_dir
+                    .sync_file(&self.active_seg_file)
                     .map_err(|e| StoreError::Custom(e.to_string()))
             } else {
                 let (exp_id, min_len) = self
@@ -2449,7 +2544,7 @@ impl WriterState {
                 let msg = format!("failed writing WAL sync barrier seq={seq}: {e}");
                 return Err(self.poison(msg));
             }
-            if let Err(e) = self.active_wal_file.sync_all() {
+            if let Err(e) = history_dir.sync_file(&self.active_wal_file) {
                 let msg = format!("failed to fsync WAL wal-{:06}.log: {e}", self.active_wal_id);
                 return Err(self.poison(msg));
             }
@@ -2877,12 +2972,14 @@ impl EthrexDbChainHistory {
                                     history_dir_handle.entry_display(&active_seg_name).display()
                                 ))
                             })?;
-                        active_seg_file.sync_all().map_err(|e| {
-                            StoreError::Custom(format!(
-                                "failed fsyncing active segment {} after tail reclaim: {e}",
-                                history_dir_handle.entry_display(&active_seg_name).display()
-                            ))
-                        })?;
+                        history_dir_handle
+                            .sync_file(&active_seg_file)
+                            .map_err(|e| {
+                                StoreError::Custom(format!(
+                                    "failed fsyncing active segment {} after tail reclaim: {e}",
+                                    history_dir_handle.entry_display(&active_seg_name).display()
+                                ))
+                            })?;
                         Ok(())
                     })();
                     let _ = flock(&active_seg_file, FlockOperation::Unlock);
@@ -3015,12 +3112,14 @@ impl EthrexDbChainHistory {
                         history_dir_handle.entry_display(&active_wal_name).display()
                     ))
                 })?;
-            active_wal_file.sync_all().map_err(|e| {
-                StoreError::Custom(format!(
-                    "failed fsyncing recovered WAL {}: {e}",
-                    history_dir_handle.entry_display(&active_wal_name).display()
-                ))
-            })?;
+            history_dir_handle
+                .sync_file(&active_wal_file)
+                .map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed fsyncing recovered WAL {}: {e}",
+                        history_dir_handle.entry_display(&active_wal_name).display()
+                    ))
+                })?;
             verify_recovery_files(new_wal_len)?;
             last_durable_identity = write_durable_mark_atomic(
                 &history_dir_handle,
@@ -3038,12 +3137,14 @@ impl EthrexDbChainHistory {
             active_wal_len = new_wal_len;
             next_seq = new_next_seq;
         } else if recovery.needs_recovery_durable_mark_update {
-            active_wal_file.sync_all().map_err(|e| {
-                StoreError::Custom(format!(
-                    "failed fsyncing recovered WAL {}: {e}",
-                    history_dir_handle.entry_display(&active_wal_name).display()
-                ))
-            })?;
+            history_dir_handle
+                .sync_file(&active_wal_file)
+                .map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed fsyncing recovered WAL {}: {e}",
+                        history_dir_handle.entry_display(&active_wal_name).display()
+                    ))
+                })?;
             verify_recovery_files(active_wal_len)?;
             last_durable_identity = write_durable_mark_atomic(
                 &history_dir_handle,
@@ -3059,12 +3160,14 @@ impl EthrexDbChainHistory {
                 None,
             )?;
         } else if recovery.replayed_any_wal_frames {
-            active_wal_file.sync_all().map_err(|e| {
-                StoreError::Custom(format!(
-                    "failed fsyncing recovered WAL {}: {e}",
-                    history_dir_handle.entry_display(&active_wal_name).display()
-                ))
-            })?;
+            history_dir_handle
+                .sync_file(&active_wal_file)
+                .map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed fsyncing recovered WAL {}: {e}",
+                        history_dir_handle.entry_display(&active_wal_name).display()
+                    ))
+                })?;
             verify_recovery_files(active_wal_len)?;
         }
 
@@ -5570,6 +5673,20 @@ pub struct PureRustHistoryHealth {
 pub fn inspect_pure_rust_history_readonly(
     datadir: &Path,
 ) -> Result<Option<PureRustHistoryHealth>, StoreError> {
+    inspect_history(datadir, Some(MAX_READONLY_FULL_SEGMENT_CRC_BYTES))
+}
+
+/// [`inspect_pure_rust_history_readonly`] that always reads every record, however many there are.
+pub fn scrub_pure_rust_history(
+    datadir: &Path,
+) -> Result<Option<PureRustHistoryHealth>, StoreError> {
+    inspect_history(datadir, None)
+}
+
+fn inspect_history(
+    datadir: &Path,
+    max_segment_bytes: Option<u64>,
+) -> Result<Option<PureRustHistoryHealth>, StoreError> {
     let history_dir = datadir.join(CHAIN_HISTORY_SUBDIR);
     let history_dir_handle = match fs::symlink_metadata(&history_dir) {
         Ok(meta) => {
@@ -5606,7 +5723,7 @@ pub fn inspect_pure_rust_history_readonly(
                 &history_dir_handle,
                 &index,
                 &rec,
-                Some(MAX_READONLY_FULL_SEGMENT_CRC_BYTES),
+                max_segment_bytes,
                 "read-only health check",
             )?;
             let segment_count = rec.seg_physical_lengths.len();
@@ -5687,6 +5804,7 @@ fn is_known_pure_rust_history_entry_name(name: &str) -> bool {
             | "manifest.bin.tmp"
             | DURABLE_MARK_FILENAME
             | "durable.bin.tmp"
+            | TAINT_FILENAME
     ) || is_canonical_u32_name(name, "seg-", ".dat").is_some()
         || is_canonical_u64_name(name, "wal-", ".log").is_some()
         || is_canonical_u64_name(name, "idx-", ".sst").is_some()
@@ -8658,6 +8776,7 @@ fn load_and_recover_state(
     history_dir: &HistoryDirHandle,
     allow_tail_truncate: bool,
 ) -> Result<(IndexState, RecoveryInfo), StoreError> {
+    history_dir.check_not_tainted()?;
     // Verify format identity, `manifest.bin`, and `durable.bin` strictly via `history_dir`.
     let format_id_identity = verify_format_id_with_identity(history_dir)?;
 
@@ -9289,7 +9408,7 @@ fn load_and_recover_state(
                         wdisp.display()
                     ))
                 })?;
-                wal_file.sync_all().map_err(|e| {
+                history_dir.sync_file(&wal_file).map_err(|e| {
                     StoreError::Custom(format!(
                         "failed fsyncing truncated WAL {}: {e}",
                         wdisp.display()
@@ -12373,6 +12492,111 @@ mod tests {
             !hdir.join("idx-000099.sst").exists(),
             "orphan pre-publish SST must be reclaimed on flush"
         );
+    }
+
+    /// Damage in any part of an index file or record, however much there is to read.
+    #[test]
+    fn a_scrub_has_no_size_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = EthrexDbChainHistory::open_with_sst_tuning_for_test(
+            dir.path(),
+            1024 * 1024,
+            DEFAULT_SEGMENT_ROTATE_BYTES,
+            100,
+            64 * 1024,
+        )
+        .expect("open");
+        for batch in 0..10u32 {
+            let mut tx = db.begin_write().expect("tx");
+            for i in 0..100u32 {
+                let key = [batch.to_be_bytes(), i.to_be_bytes()].concat();
+                tx.put(HEADERS, &key, &[7; 200]).expect("put");
+            }
+            tx.commit().expect("commit");
+        }
+        db.flush().expect("flush");
+        drop(db);
+        let limited = || inspect_history(dir.path(), Some(1_000));
+        let health = scrub_pure_rust_history(dir.path()).expect("clean");
+        let health = health.expect("a history");
+        assert!(health.full_segment_crc_verified && health.sst_count > 0);
+        let health = limited().expect("clean").expect("a history");
+        assert!(!health.full_segment_crc_verified);
+
+        let history = dir.path().join(CHAIN_HISTORY_SUBDIR);
+        for entry in fs::read_dir(history).expect("history") {
+            let path = entry.expect("entry").path();
+            let is_sst = path.extension().is_some_and(|ext| ext == "sst");
+            let is_segment = path.ends_with("seg-000000.dat");
+            if !is_sst && !is_segment {
+                continue;
+            }
+            let clean = fs::read(&path).expect("read");
+            // Not the last bytes of the index file, which every start reads.
+            for at in [20, clean.len() / 3, clean.len() / 2, clean.len() * 4 / 5] {
+                let mut damaged = clean.clone();
+                damaged[at] ^= 0x10;
+                fs::write(&path, &damaged).expect("write");
+                assert!(
+                    scrub_pure_rust_history(dir.path()).is_err(),
+                    "{} at {at} of {}",
+                    path.display(),
+                    clean.len()
+                );
+            }
+            fs::write(&path, &clean).expect("write");
+        }
+        scrub_pure_rust_history(dir.path()).expect("clean again");
+    }
+
+    /// A failed sync must also stop the next process, which could read what the disk lost from memory.
+    #[test]
+    fn a_history_with_a_failed_sync_is_not_opened_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let history = dir.path().join(CHAIN_HISTORY_SUBDIR);
+        let put = |db: &EthrexDbChainHistory, key: &[u8]| {
+            let mut tx = db.begin_write().expect("tx");
+            tx.put(HEADERS, key, &[7; 100]).expect("put");
+            tx.commit().expect("commit");
+        };
+        let db = EthrexDbChainHistory::open(dir.path(), 1024 * 1024).expect("open");
+        put(&db, b"synced");
+        db.flush().expect("flush");
+        put(&db, b"lost");
+        let tainted_path = db.inner.history_dir.path.clone();
+        FAIL_SYNC_IN.lock().expect("lock").push(tainted_path);
+        let inode = db.inner.history_dir.inode().expect("inode");
+        assert!(db.sync_wal().is_err());
+        assert!(db.sync_wal().is_err(), "the writer goes on");
+        drop(db);
+
+        let marker = history.join(TAINT_FILENAME);
+        assert_eq!(fs::read(&marker).expect("marker"), TAINT_TEXT);
+        let refused = || {
+            let open = EthrexDbChainHistory::open(dir.path(), 1024 * 1024).err();
+            let inspect = inspect_pure_rust_history_readonly(dir.path()).err();
+            for err in [open, inspect] {
+                let err = err.expect("it must be refused").to_string();
+                assert!(err.contains("may not have reached the disk"), "{err}");
+            }
+        };
+        refused();
+        // In another process, and in this one if the marker could not be written.
+        assert!(TAINTED_DIRS.lock().expect("lock").remove(&inode));
+        refused();
+        fs::remove_file(&marker).expect("remove");
+        TAINTED_DIRS.lock().expect("lock").insert(inode);
+        refused();
+
+        // The operator checked the disk, and it can be wiped too.
+        TAINTED_DIRS.lock().expect("lock").remove(&inode);
+        fs::write(&marker, TAINT_TEXT).expect("marker");
+        validate_pure_rust_history_dir_readonly(dir.path(), CHAIN_HISTORY_SUBDIR)
+            .expect("a tainted history can be wiped");
+        fs::remove_file(&marker).expect("remove");
+        let db = EthrexDbChainHistory::open(dir.path(), 1024 * 1024).expect("open");
+        let view = db.begin_read().expect("read");
+        assert!(view.get(HEADERS, b"synced").expect("get").is_some());
     }
 
     #[test]
