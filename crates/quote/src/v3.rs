@@ -21,7 +21,10 @@ use crate::{
 };
 use ruint::aliases::U256;
 use serde::{Deserialize, Serialize};
-use std::{cell::Cell, sync::Arc};
+use std::{
+    cell::Cell,
+    sync::{Arc, OnceLock},
+};
 
 const FEE_UNIT: u32 = 1_000_000;
 const WORD: i32 = 256;
@@ -116,17 +119,45 @@ pub fn v4_fees(pool: u32, protocol: u32) -> Fees {
 /// bits, which no quote can reach.
 type Step = Option<(u128, u128)>;
 
-/// The next stop in one direction. `step` is `None` until someone works it out: after a swap,
-/// most callers use one direction or neither.
-#[derive(Clone, Copy, Debug)]
+/// The next stop in one direction. `step` is worked out when first asked for: after a swap or a new
+/// price, most callers use one direction or neither.
+#[derive(Clone, Debug)]
 struct Next {
     index: usize,
-    step: Option<Step>,
+    step: OnceLock<PackedStep>,
+}
+
+/// A [`Step`] in halves, which pack closer than whole numbers. All ones for `None`: no step has
+/// amounts that large.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PackedStep([u64; 4]);
+
+impl PackedStep {
+    const NONE: Self = Self([u64::MAX; 4]);
+
+    fn new(step: Step) -> Self {
+        step.map_or(Self::NONE, |(input, output)| {
+            Self([
+                input as u64,
+                (input >> 64) as u64,
+                output as u64,
+                (output >> 64) as u64,
+            ])
+        })
+    }
+
+    fn get(self) -> Step {
+        let [a, b, c, d] = self.0.map(u128::from);
+        (self != Self::NONE).then_some((b << 64 | a, d << 64 | c))
+    }
 }
 
 impl Next {
     fn new(index: usize) -> Self {
-        Self { index, step: None }
+        Self {
+            index,
+            step: OnceLock::new(),
+        }
     }
 }
 
@@ -217,20 +248,28 @@ impl<R: Rules> Ranged<R> {
         Some(pool.prepared())
     }
 
-    /// Works out both next steps now. Worth it when a pool that came out of a swap will be
-    /// quoted many times.
-    pub fn prepared(mut self) -> Self {
-        self.down.step = Some(self.side(true).2);
-        self.up.step = Some(self.side(false).2);
+    /// Works out both next steps now, rather than in the first quotes.
+    pub fn prepared(self) -> Self {
+        self.side(true);
+        self.side(false);
         self
     }
 
     /// The same pool at a price read from the chain, sharing the tables. `None` if the price is
     /// outside them or `liquidity` disagrees with them: the pool has to be loaded again.
     pub fn moved_to(&self, sqrt_price: U256, tick: i32, liquidity: u128) -> Option<Self> {
-        let at = R::price_at(tick)?;
-        let down = self.tables.down.end.partition_point(|p| *p > at);
-        let up = self.tables.up.end.partition_point(|p| *p <= at);
+        let (downs, ups) = (&self.tables.down.end, &self.tables.up.end);
+        // Most swaps end before the next stop, so the place of the last price often still holds.
+        let mut down = place(downs, self.down.index, |stop| *stop > sqrt_price);
+        let mut up = place(ups, self.up.index, |stop| *stop <= sqrt_price);
+        // The price of a stop is also that of a swap down to it, which has crossed it. The tick
+        // tells the two apart.
+        let on = |stops: &[U256], i: usize| stops.get(i) == Some(&sqrt_price);
+        if on(downs, down) || up.checked_sub(1).is_some_and(|i| on(ups, i)) {
+            let at = R::price_at(tick)?;
+            down = downs.partition_point(|stop| *stop > at);
+            up = ups.partition_point(|stop| *stop <= at);
+        }
         // Before the first stop of a table, stops may be missing.
         if down == 0 || up == 0 {
             return None;
@@ -242,7 +281,7 @@ impl<R: Rules> Ranged<R> {
             up: Next::new(up),
         };
         let agrees = |t: &Table, i: usize| t.liquidity.get(i) == Some(&liquidity);
-        (agrees(&self.tables.down, down) && agrees(&self.tables.up, up)).then(|| pool.prepared())
+        (agrees(&self.tables.down, down) && agrees(&self.tables.up, up)).then_some(pool)
     }
 
     /// The same pool charging other fees. Costs a step per tick, but no reads. `None` if that
@@ -267,11 +306,11 @@ impl<R: Rules> Ranged<R> {
 
     fn side(&self, zero_for_one: bool) -> (&Table, usize, Step) {
         let (t, next) = if zero_for_one {
-            (&self.tables.down, self.down)
+            (&self.tables.down, &self.down)
         } else {
-            (&self.tables.up, self.up)
+            (&self.tables.up, &self.up)
         };
-        let step = next.step.unwrap_or_else(|| {
+        let step = || {
             let (end, liquidity) = (t.end.get(next.index)?, t.liquidity.get(next.index)?);
             R::full_step(
                 self.sqrt_price,
@@ -280,8 +319,9 @@ impl<R: Rules> Ranged<R> {
                 self.fee(zero_for_one),
                 zero_for_one,
             )
-        });
-        (t, next.index, step)
+        };
+        let step = next.step.get_or_init(|| PackedStep::new(step()));
+        (t, next.index, step.get())
     }
 
     pub fn sqrt_price(&self) -> U256 {
@@ -456,7 +496,7 @@ impl<R: Rules> Ranged<R> {
     pub fn swap(&self, amount_in: u128, zero_for_one: bool) -> Option<(u128, Self)> {
         let l = self.land(amount_in, zero_for_one)?;
         let (out, price, done) = self.finish(&l, zero_for_one)?;
-        let index = if zero_for_one { self.down } else { self.up }.index;
+        let index = if zero_for_one { &self.down } else { &self.up }.index;
         if price == self.sqrt_price && done == index {
             return Some((out, self.clone())); // Too small to move the price.
         }
@@ -600,6 +640,20 @@ impl<R: Rules> Ranged<R> {
             }
         }
         None
+    }
+}
+
+/// How many of the first stops are `before` a price, given that all others are not. `guess` is
+/// looked at first.
+fn place(stops: &[U256], guess: usize, before: impl Fn(&U256) -> bool) -> usize {
+    let holds = guess
+        .checked_sub(1)
+        .is_none_or(|i| stops.get(i).is_some_and(&before))
+        && !stops.get(guess).is_some_and(&before);
+    if holds {
+        guess
+    } else {
+        stops.partition_point(before)
     }
 }
 
