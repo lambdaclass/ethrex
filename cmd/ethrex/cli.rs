@@ -3437,6 +3437,19 @@ async fn export_blocks_with_backend_and_config(
     let store = load_store_with_config_and_backend(datadir, store_config, effective_backend)
         .await
         .map_err(|err| eyre::eyre!("Failed to load Store due to: {err}"))?;
+    let exported = export_blocks_of_store(&store, path, first_number, last_number).await;
+    let shutdown = store.shutdown().await;
+    exported?;
+    Ok(shutdown?)
+}
+
+/// Writes the blocks of an open `store`, which the caller shuts down, to the file at `path`.
+async fn export_blocks_of_store(
+    store: &Store,
+    path: &str,
+    first_number: Option<u64>,
+    last_number: Option<u64>,
+) -> eyre::Result<()> {
     let start = first_number.unwrap_or_default();
 
     // If we have no latest block then we don't have any blocks to export

@@ -510,3 +510,61 @@ fn an_import_leaves_its_head_on_disk() {
         }
     }
 }
+
+/// A command that opens a database SHALL flush and close it whichever way it ends, also when it
+/// fails before it has done anything.
+#[test]
+fn a_database_is_closed_when_the_command_fails() {
+    const CLOSED: &str = "EthrexDB graceful shutdown checkpoint flush completed";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let base = dir.path().join("data");
+    let chain = fixture("blockchain/l2-loadtest.rlp");
+    let node = ["--storage-backend", "ethrexdb"];
+    let archive_node = ["--storage-backend", "ethrexdb", "--archive"];
+    assert_succeeds(&ethrex(&base, &archive_node, &["import", &chain]));
+
+    let empty = dir.path().join("empty");
+    fs::create_dir(&empty).expect("create");
+    let empty = empty.to_str().expect("a UTF-8 path");
+    let failing: [(&[&str], &str); 6] = [
+        (&["import-era1", empty], "no .era1 files"),
+        (
+            &[
+                "import-era",
+                "--from",
+                "0",
+                "--to",
+                "9",
+                "--era1-dir",
+                empty,
+            ],
+            "Failed to read the era1 files",
+        ),
+        (
+            &["export-checkpoint", "--block", "99", "--out", empty],
+            "99",
+        ),
+        (&["build-tx-locator", "--from", "99"], "empty block range"),
+        (
+            &[
+                "export-history",
+                "--from-block",
+                "0",
+                "--to-block",
+                "99",
+                "--output",
+                empty,
+            ],
+            "missing canonical hash",
+        ),
+        (&["prune-history", "--retention", "nonsense"], "nonsense"),
+    ];
+    for (command, reason) in failing {
+        let run = ethrex(&base, &node, &[&["archive"], command].concat());
+        assert_refused(&run, reason);
+        assert!(run.text.contains(CLOSED), "{command:?}: {}", run.text);
+    }
+    let run = ethrex(&base, &node, &["export", "/dev/null"]);
+    assert_succeeds(&run);
+    assert!(run.text.contains(CLOSED), "{}", run.text);
+}

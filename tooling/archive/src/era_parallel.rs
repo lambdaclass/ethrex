@@ -2493,13 +2493,13 @@ pub async fn merge_eras(
         closed?;
     }
     let target = open_store(&out.db)?;
-    target.load_initial_state().await?;
     let is_v2 = target.is_inline_merkle_v2();
     // On legacy RocksDB, earlier stores stay open until archive merge reads their trie tables.
     // On EthrexDB v6 (`is_v2`), legacy trie tables are empty so each source closes immediately.
     let mut sources: Vec<Store> = Vec::with_capacity(if is_v2 { 0 } else { eras.len() - 1 });
     let mut main_entries = 0u64;
     let merged = async {
+        target.load_initial_state().await?;
         // Verify the last era's durable endpoint, seam continuity, and full history BEFORE mutating.
         starts_where_ended(&target, eras.len() - 1)?;
         verify_store_durable_endpoint(
