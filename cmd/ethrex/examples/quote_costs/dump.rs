@@ -15,7 +15,7 @@ const PARTS: [u128; 3] = [100_000, 1_000, 20];
 /// What tells pools apart: V4's share an address, and Curve's are seen once per pair.
 fn name(pool: &Pool) -> String {
     match pool.kind {
-        Kind::V4 { id, .. } => format!("{id:#x}"),
+        Kind::V4 { id, .. } | Kind::Ekubo { id, .. } => format!("{id:#x}"),
         _ => format!("{:#x}", pool.address),
     }
 }
@@ -34,6 +34,14 @@ fn state(pool: &Pool) -> Option<Value> {
             "spacing": spacing,
             "ticks": &**v3.ticks(),
         }),
+        (State::Ekubo(ekubo), Kind::Ekubo { spacing, .. }) => json!({
+            "ekuboPrice": format!("{:#x}", ekubo.sqrt_price()),
+            "tick": ekubo.tick(),
+            "liquidity": ekubo.liquidity()?.to_string(),
+            "fee": ekubo.fees()[0].to_string(),
+            "spacing": spacing,
+            "ticks": &**ekubo.ticks(),
+        }),
         (State::Stable(stable), Kind::Curve { tokens }) => {
             json!({ "tokens": tokens, "stable": stable.state() })
         }
@@ -49,6 +57,8 @@ fn size(pool: &Pool, zero_for_one: bool) -> u128 {
         (State::V2(v2), _) => [v2.reserve0, v2.reserve1][side],
         (State::V3(v3), _) => v3.max_in(zero_for_one),
         (State::Fluid(fluid), _) => fluid.max_in(zero_for_one),
+        // Pools over all prices have no end that means anything.
+        (State::Ekubo(ekubo), _) => ekubo.max_in(zero_for_one).min(10u128.pow(24)),
         (State::Stable(stable), Kind::Curve { tokens }) => {
             let balances = &stable.state().balances;
             balances.get(tokens[side]).copied().unwrap_or(0)
@@ -133,6 +143,20 @@ impl Topics {
     }
 
     fn swap(&self, pool: &Pool, log: &Log) -> Option<Swapped> {
+        if log.topics.is_empty() && matches!(pool.kind, Kind::Ekubo { .. }) {
+            // Amounts of 128 bits, by what the pool gets.
+            let amount = |at: usize| {
+                let bytes = log.data.get(at..at + 16)?.try_into().ok()?;
+                Some(i128::from_be_bytes(bytes))
+            };
+            let (zero, one) = (amount(52)?, amount(68)?);
+            let (sold, bought) = if zero > 0 { (zero, one) } else { (one, zero) };
+            return (sold > 0 && bought < 0).then(|| Swapped {
+                zero_for_one: zero > 0,
+                amount_in: U256::from(sold.unsigned_abs()),
+                amount_out: U256::from(bought.unsigned_abs()),
+            });
+        }
         let topic = *log.topics.first()?;
         let word = |i: usize| Some(U256::from_big_endian(log.data.get(32 * i..32 * (i + 1))?));
         if topic == self.v2 {
@@ -200,7 +224,11 @@ pub fn swaps(to: &mut impl Write, before: &Snapshot, logs: &[&Log]) -> eyre::Res
     // By address, and for V4 by pool.
     let mut first: HashMap<(Address, Option<H256>), Vec<&Log>> = HashMap::new();
     for log in logs {
-        let id = log.topics.get(1).copied();
+        let id = match log.topics.get(1) {
+            // Ekubo's have the pool in their data.
+            None if log.data.len() == 116 => log.data.get(20..52).map(H256::from_slice),
+            id => id.copied(),
+        };
         for key in [(log.address, None), (log.address, id)] {
             let seen = first.entry(key).or_default();
             if seen.len() < 2 {
@@ -210,7 +238,7 @@ pub fn swaps(to: &mut impl Write, before: &Snapshot, logs: &[&Log]) -> eyre::Res
     }
     for pool in &before.pools {
         let id = match pool.kind {
-            Kind::V4 { id, .. } => Some(id),
+            Kind::V4 { id, .. } | Kind::Ekubo { id, .. } => Some(id),
             _ => None,
         };
         let Some(seen) = first.get(&(pool.address, id)) else {

@@ -498,6 +498,7 @@ impl Chain {
                 0,
             ),
             Kind::Curve { .. }
+            | Kind::Ekubo { .. }
             | Kind::Fluid { .. }
             | Kind::Vault
             | Kind::CurveTried { .. }
@@ -3998,4 +3999,235 @@ fn print_shares(name: &str, took: &mut [Duration]) {
     let at =
         |share: usize| took[(took.len() * share / 100).min(took.len() - 1)].as_secs_f64() * 1e6;
     println!("{name},{:.2},{:.2},{:.2}", at(50), at(90), at(99));
+}
+
+/// Ekubo's core contract, which holds its pools.
+const EKUBO: &str = "00000000000014aa86c5d3c41765bb24e11bd701";
+
+/// The usual chain with only one pool of ETH and USDC, in the real core contract of Ekubo, and the
+/// router. `settings` are fee and type. Positions are two ticks and their liquidity.
+fn ekubo_genesis(settings: &str, tick: i32, positions: &[(i32, i32, u128)]) -> Genesis {
+    let mut genesis = genesis();
+    for list in [
+        "5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f",
+        "1f98431c8ad98523631ae4a59f267346ea31f984",
+        V4_MANAGER,
+        V4_POSITIONS,
+    ] {
+        genesis
+            .alloc
+            .get_mut(&address(list))
+            .unwrap()
+            .storage
+            .clear();
+    }
+    let config = format!("{:040}{settings}", 0);
+    let key = format!("{ETH:0>64}{USDC:0>64}{config}");
+    let id = U256::from_big_endian(&keccak(hex::decode(key).unwrap()).0);
+    let price = ethrex_quote::ekubo::sqrt_price_at_tick(tick).unwrap();
+    let float = (0..4u128)
+        .map(|s| (s, price >> (2 + 32 * s as usize)))
+        .find(|(_, rest): &(u128, ruint::aliases::U256)| rest.bit_len() <= 94)
+        .map(|(s, rest)| s << 94 | rest.to::<u128>())
+        .unwrap();
+    let mut storage = BTreeMap::new();
+    let spacing = i32::from_str_radix(&settings[17..], 16).unwrap();
+    let past = |slot: U256, n: i32| {
+        let size = U256::from(n.unsigned_abs());
+        if n < 0 {
+            slot.overflowing_sub(size).0
+        } else {
+            slot.overflowing_add(size).0
+        }
+    };
+    let offset = |text| {
+        id.overflowing_add(U256::from_str_radix(text, 16).unwrap())
+            .0
+    };
+    let ticks = offset("435a5eb89a296820174331cf5a3902d9fca683928d56726d8e7acd6efb28c568");
+    let bitmap = offset("3def450d0010a2fef515ce5eba4b363b5a0f42fdd4c53e1c737975db05a2e3a5");
+    let mut active = 0;
+    let mut nets: BTreeMap<i32, (i128, u128)> = BTreeMap::new();
+    for (lower, upper, liquidity) in positions {
+        if (*lower..*upper).contains(&tick) {
+            active += liquidity;
+        }
+        if spacing == 0 {
+            continue;
+        }
+        for (tick, net) in [
+            (*lower, *liquidity as i128),
+            (*upper, -(*liquidity as i128)),
+        ] {
+            assert_eq!(tick % spacing, 0);
+            let at = nets.entry(tick).or_default();
+            (at.0, at.1) = (at.0 + net, at.1 + liquidity);
+            let bit = tick / spacing + 89_421_695;
+            *storage
+                .entry(past(bitmap, bit / 256))
+                .or_insert(U256::zero()) |= U256::one() << (bit % 256);
+        }
+    }
+    for (tick, (net, gross)) in nets {
+        storage.insert(
+            past(ticks, tick),
+            U256::from(gross) << 128 | U256::from(net as u128),
+        );
+    }
+    let state = U256::from(float) << 160 | U256::from(tick as u32) << 128 | U256::from(active);
+    storage.insert(id, state);
+    let core: Value =
+        serde_json::from_slice(&std::fs::read(format!("{DATA}ekubo-core.json")).unwrap()).unwrap();
+    let deploy = |code: &str, storage, ether: u128| GenesisAccount {
+        code: hex::decode(code).unwrap().into(),
+        storage,
+        balance: U256::from(ether),
+        nonce: 1,
+    };
+    let core = deploy(unhex(&core["code"]), storage, 1_000_000 * E18);
+    genesis.alloc.insert(address(EKUBO), core);
+    let deployed = include_str!("../contracts/Router.hex").trim();
+    genesis
+        .alloc
+        .insert(router(), deploy(deployed, BTreeMap::new(), 0));
+    // What sellers bring as WETH has to be there as ETH.
+    genesis.alloc.get_mut(&address(WETH)).unwrap().balance = U256::one() << 100;
+    let slots = &mut genesis.alloc.get_mut(&address(USDC)).unwrap().storage;
+    slots.insert(slot_of(address(EKUBO).into(), 9), U256::one() << 100);
+    for (token, allowances) in [(WETH, 4), (USDC, 10)] {
+        let by_spender = H256(slot_of(address(EXECUTOR).into(), allowances).to_big_endian());
+        let slot = keccak([H256::from(router()).0, by_spender.0].concat());
+        let token = genesis.alloc.get_mut(&address(token)).unwrap();
+        token
+            .storage
+            .insert(U256::from_big_endian(&slot.0), U256::one() << 100);
+    }
+    genesis
+}
+
+/// The one pool of such a chain.
+fn ekubo_pool(snapshot: &Snapshot) -> (Pool, ethrex_quote::EkuboPool) {
+    let [pool] = &snapshot.pools[..] else {
+        panic!("{} pools", snapshot.pools.len());
+    };
+    let State::Ekubo(state) = &pool.state else {
+        panic!("{pool:?}");
+    };
+    (pool.clone(), state.clone())
+}
+
+/// Swaps of all sizes through the router and the real contract, those that end just before, on and
+/// just after each stop too. Returns how many.
+fn check_ekubo(engine: &QuoteEngine) -> usize {
+    check_client(engine);
+    let snapshot = engine.snapshot().unwrap();
+    let (pool, state) = ekubo_pool(&snapshot);
+    let mut swaps = 0;
+    for zero_for_one in [true, false] {
+        let most = state.max_in(zero_for_one);
+        let mut amounts: Vec<u128> = (1..80).map(|i| 3u128.pow(i) + u128::from(i)).collect();
+        for stop in state.stop_costs(zero_for_one).into_iter().take(14) {
+            amounts.extend((stop.saturating_sub(2)..stop + 4).chain([stop + stop / 77_777]));
+        }
+        let fits = |amount: &u128| *amount <= most && *amount < 1 << 90;
+        for amount in amounts.into_iter().filter(fits) {
+            let Some(out) = pool.quote(amount, zero_for_one).filter(|out| *out > 0) else {
+                continue;
+            };
+            let (sold, bought) = if zero_for_one {
+                (WETH, USDC)
+            } else {
+                (USDC, WETH)
+            };
+            let order = Order {
+                token_in: address(sold),
+                token_out: address(bought),
+                amount_in: amount,
+                gas_price: 0.0,
+                sender: None,
+                recipient: None,
+                slippage: 0,
+                deadline: None,
+            };
+            let swap = engine.swap(&order);
+            let swap = swap.unwrap_or_else(|e| panic!("{zero_for_one} {amount} {out}: {e}"));
+            assert_eq!(swap.route.legs.len(), 1);
+            assert_eq!(
+                (swap.amount_out, swap.route.amount_out),
+                (out, out),
+                "{zero_for_one} {amount}"
+            );
+            swaps += 1;
+        }
+    }
+    swaps
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ekubo_quotes_follow_the_chain() {
+    let at = -20_256_288;
+    let dense = [
+        (-20_300_000, -20_200_000, 4 * E18 / 10),
+        (-20_260_000, -20_250_000, 9 * E18 / 10),
+        (-20_257_000, -20_256_000, 3 * E18),
+        (-20_290_000, -20_258_000, E18 / 5),
+        // Nothing between this one and the first.
+        (-20_900_000, -20_350_000, E18 / 2),
+    ];
+    let wide = [
+        (-20_400_000, -20_100_000, 6 * E18 / 10),
+        (-20_256_300, -20_256_250, 5 * E18),
+    ];
+    let all = [(i32::MIN, i32::MAX, 2 * E18)];
+    for (settings, positions) in [
+        ("0020c49ba5e353f8800003e8", &dense[..]),
+        ("000053e2d6238da480000032", &wide),
+        ("00c49ba5e353f7ce00000000", &all),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = Chain::new(dir.path(), ekubo_genesis(settings, at, positions)).await;
+        let mut head = chain.store.get_block_header(0).unwrap().unwrap();
+        let engine = QuoteEngine::new(chain.store.clone(), &[(address(USDC), address(WETH))]);
+        engine.update().unwrap();
+        let mut swaps = check_ekubo(&engine);
+        let target: &'static str = hex::encode(router()).leak();
+        for (sold, bought, amount) in [
+            (WETH, USDC, 3 * E18),
+            (USDC, WETH, 700_000_000_000),
+            (WETH, USDC, 900 * E18),
+            (USDC, WETH, 77_000),
+        ] {
+            let (_, before) = ekubo_pool(&engine.snapshot().unwrap());
+            let amount = before.max_in(sold == WETH).min(amount);
+            let order = Order {
+                token_in: address(sold),
+                token_out: address(bought),
+                amount_in: amount,
+                gas_price: 0.0,
+                sender: Some(address(EXECUTOR)),
+                recipient: None,
+                slippage: 0,
+                deadline: None,
+            };
+            let swap = engine.swap(&order).unwrap();
+            let expected = before.swap(amount, sold == WETH).unwrap().1;
+            let calls = [(target, hex::encode(&swap.data))];
+            let ahead = ahead_of(&chain, &engine, &head, &calls);
+            head = chain.block(&head, &calls).await;
+            chain.commit(&head).await;
+            let update = engine.update().unwrap();
+            assert_eq!((update.moved, update.loaded), (1, 0));
+            let real = pools(&engine.snapshot().unwrap(), true);
+            assert_eq!(real, pools(&ahead.snapshot, true));
+            let (_, now) = ekubo_pool(&engine.snapshot().unwrap());
+            assert_eq!(now.sqrt_price(), expected.sqrt_price());
+            assert_eq!(
+                (now.tick(), now.liquidity()),
+                (expected.tick(), expected.liquidity())
+            );
+            swaps += check_ekubo(&engine);
+        }
+        println!("{settings}: {swaps} swaps");
+        assert!(swaps > 400, "{swaps}");
+    }
 }

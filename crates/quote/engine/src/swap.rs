@@ -49,6 +49,7 @@ const CONVERTER: u8 = 8;
 const BALANCER: u8 = 9;
 const MAVERICK: u8 = 10;
 const CURVE_UNEQUAL: u8 = 11;
+const EKUBO: u8 = 12;
 const FORWARD: u8 = 0x80;
 const LOAN: u8 = 0x40;
 /// Marks two routes, the second for when the first does not work out.
@@ -437,6 +438,7 @@ fn encode(pools: &[Pool], route: &Route, token_in: Address, amount_in: u128) -> 
                 hooks,
                 ..
             } => (V4, fee, spacing as u32, hooks),
+            Kind::Ekubo { extension, .. } => (EKUBO, 0, 0, extension),
             Kind::Curve { .. } => {
                 let (from, to) = pool.turned(leg.zero_for_one)?;
                 (CURVE, from as u32, to as u32, Address::zero())
@@ -467,7 +469,17 @@ fn encode(pools: &[Pool], route: &Route, token_in: Address, amount_in: u128) -> 
         let direction = if leg.zero_for_one { FORWARD } else { 0 };
         let loan = if leg.borrowed { LOAN } else { 0 };
         legs.push(kind | direction | loan);
-        legs.extend(pool.address.0);
+        legs.extend(match pool.kind {
+            Kind::Ekubo { fee, spacing, .. } => {
+                // The contract is always the same, so the rest of the settings goes there.
+                let ranges = if spacing == 0 { 0 } else { 1 << 31 };
+                let mut place = [0; 20];
+                place[..8].copy_from_slice(&fee.to_be_bytes());
+                place[8..12].copy_from_slice(&(ranges | spacing.unsigned_abs()).to_be_bytes());
+                place
+            }
+            _ => pool.address.0,
+        });
         legs.extend(sold.0);
         legs.extend(bought.0);
         legs.extend(leg.amount_in.to_be_bytes());

@@ -14,6 +14,7 @@ pub mod v2;
 pub mod v3;
 mod wire;
 
+pub use ekubo::EkuboPool;
 pub use fluid::FluidPool;
 pub use route::{AnyPool, Edge, Leg, Route, rate, resting_prices, route, route_that_fits};
 pub use sampled::SampledPool;

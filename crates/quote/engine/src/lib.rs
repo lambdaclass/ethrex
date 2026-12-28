@@ -12,6 +12,9 @@
 //! settings. So the engine tries the usual settings, and then learns ids from the events of
 //! recent and new blocks. The V4 position manager remembers the settings behind an id.
 //!
+//! Ekubo V3 is found the same way. Nobody remembers its settings, but the transactions that swap
+//! tell them.
+//!
 //! Curve pools come from the list its factory keeps for each token pair, which is read again
 //! now and then, and from a short list of older pools. Fluid's factory numbers its pools.
 //!
@@ -23,6 +26,7 @@ mod asked;
 mod building;
 mod convert;
 mod curve;
+mod ekubo;
 mod feed;
 mod find;
 mod fluid;
@@ -44,11 +48,12 @@ pub use convert::Converter;
 use ethrex_blockchain::vm::StoreVmDatabase;
 use ethrex_common::{
     Address, Bloom, BloomInput, H256,
-    types::{AccountUpdate, BlockHeader, Log},
+    types::{AccountUpdate, BlockHeader, Log, Receipt},
 };
 pub use ethrex_quote::{AnyPool, Leg, Route, stream};
 use ethrex_quote::{
-    Edge, FluidPool, SampledPool, StablePool, V2Pool, V3Pool, rate, resting_prices, route_that_fits,
+    Edge, EkuboPool, FluidPool, SampledPool, StablePool, V2Pool, V3Pool, rate, resting_prices,
+    route_that_fits,
 };
 use ethrex_storage::{Store, error::StoreError};
 pub use feed::Feed;
@@ -85,6 +90,11 @@ const MINT: H256 = H256(hex(
 /// `keccak("Burn(address,int24,int24,uint128,uint256,uint256)")`
 const BURN: H256 = H256(hex(
     b"0c396cd989a39f4459b5fa1aed6a9a8dcdbc45908acfd67e028cd568da98982c",
+));
+
+/// `keccak("Transfer(address,address,uint256)")`
+const TRANSFER: H256 = H256(hex(
+    b"ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
 ));
 
 /// V4 uses address zero for ETH itself. Quotes count it as WETH, one for one.
@@ -284,6 +294,13 @@ pub enum Kind {
         spacing: i32,
         hooks: Address,
     },
+    /// `fee` in parts of 2^64. A spacing of zero means that the liquidity is over all prices.
+    Ekubo {
+        id: H256,
+        fee: u64,
+        spacing: i32,
+        extension: Address,
+    },
     /// A Curve pool of tokens of about equal value, seen through two of its tokens. `tokens`
     /// says which, as its `exchange` counts them.
     Curve {
@@ -315,6 +332,7 @@ pub enum State {
     V2(V2Pool),
     /// V3 or V4: without hooks they swap the same way.
     V3(V3Pool),
+    Ekubo(EkuboPool),
     /// Shared by every pair of the pool.
     Stable(Arc<StablePool>),
     Fluid(Arc<FluidPool>),
@@ -326,7 +344,7 @@ pub enum State {
 
 #[derive(Clone, Debug)]
 pub struct Pool {
-    /// For V4 this is the pool manager, which all its pools share.
+    /// For V4 and Ekubo this is the contract that all their pools share.
     pub address: Address,
     pub token0: Address,
     pub token1: Address,
@@ -353,6 +371,7 @@ impl Pool {
                 Exchange::Ring => "ring_swap",
             },
             Kind::V4 { .. } => "uniswap_v4",
+            Kind::Ekubo { .. } => "ekubo_v3",
             Kind::Curve { .. } => "curve_stableswap",
             Kind::Fluid { .. } => "fluid_dex",
             Kind::Vault => "erc4626",
@@ -378,6 +397,7 @@ impl Pool {
         log.address == self.address
             && match self.kind {
                 Kind::V4 { id, .. } => log.topics.get(1) == Some(&id),
+                Kind::Ekubo { id, .. } => ekubo::pool_in(log) == Some(id),
                 _ => true,
             }
     }
@@ -399,6 +419,7 @@ impl Pool {
             } => 220_000,
             Kind::V3 { .. } => 75_000,
             Kind::V4 { .. } => 85_000,
+            Kind::Ekubo { .. } => 75_000,
             Kind::Curve { .. }
             | Kind::Vault
             | Kind::CurveTried { .. }
@@ -416,6 +437,7 @@ impl Pool {
         Some(match &self.state {
             State::V2(pool) => AnyPool::V2(pool),
             State::V3(pool) => AnyPool::V3(pool),
+            State::Ekubo(pool) => AnyPool::Ekubo(pool),
             State::Fluid(pool) => AnyPool::Fluid(pool),
             State::Sampled(pool) => AnyPool::Sampled(pool),
             State::Stable(pool) => {
@@ -435,6 +457,7 @@ impl Pool {
         match &self.state {
             State::V2(pool) => pool.quote(amount_in, zero_for_one),
             State::V3(pool) => pool.quote(amount_in, zero_for_one),
+            State::Ekubo(pool) => pool.quote(amount_in, zero_for_one),
             State::Fluid(pool) => pool.quote(amount_in, zero_for_one),
             State::Sampled(pool) => pool.quote(amount_in, zero_for_one),
             State::Unknown => None,
@@ -466,6 +489,10 @@ impl Pool {
             State::V3(pool) => {
                 let (out, pool) = pool.swap(amount_in, zero_for_one)?;
                 (out, State::V3(pool))
+            }
+            State::Ekubo(pool) => {
+                let (out, pool) = pool.swap(amount_in, zero_for_one)?;
+                (out, State::Ekubo(pool))
             }
             State::Stable(pool) => {
                 let (from, to) = self.turned(zero_for_one)?;
@@ -729,6 +756,7 @@ struct Known {
     /// Every pair followed, those asked for too.
     pairs: Pairs,
     v4: v4::Known,
+    ekubo: ekubo::Known,
     curve: curve::Known,
     fluid: fluid::Known,
     probed: probe::Known,
@@ -744,6 +772,7 @@ impl Known {
         Self {
             pairs: self.pairs.clone(),
             v4: v4::Known::default(),
+            ekubo: ekubo::Known::default(),
             curve: self.curve.clone(),
             fluid: self.fluid.clone(),
             probed: self.probed.clone(),
@@ -936,6 +965,30 @@ impl QuoteEngine {
                         None => usable(load::v3(view, &place))?.map_or(State::Unknown, State::V3),
                     }
                 }
+                State::Ekubo(old) => {
+                    let Kind::Ekubo {
+                        id,
+                        fee,
+                        spacing,
+                        extension,
+                    } = pool.kind
+                    else {
+                        continue;
+                    };
+                    let (price, tick, liquidity) = ekubo::price(view, id)?;
+                    let moved = (!resized.contains(&i))
+                        .then(|| old.moved_to(price, tick, liquidity))
+                        .flatten();
+                    if let Some(moved) = moved {
+                        // Its contract logs for all its pools, so most did not move.
+                        done.moved += usize::from(moved.sqrt_price() != old.sqrt_price());
+                        State::Ekubo(moved)
+                    } else {
+                        done.loaded += 1;
+                        let pool = ekubo::load(view, id, (extension, fee, spacing));
+                        usable(pool)?.flatten().map_or(State::Unknown, State::Ekubo)
+                    }
+                }
                 State::V2(_) => {
                     done.moved += 1;
                     let Kind::V2 { exchange } = pool.kind else {
@@ -1011,7 +1064,7 @@ impl QuoteEngine {
     fn resized(&self, blocks: &[Block], pools: &[Pool]) -> Result<HashSet<usize>, QuoteError> {
         let mut resized = HashSet::new();
         for block in blocks {
-            let kinds = [MINT, BURN, v4::MODIFY_LIQUIDITY];
+            let kinds = [MINT, BURN, v4::MODIFY_LIQUIDITY, ekubo::POSITION_UPDATED];
             let touched: Vec<usize> = (0..pools.len())
                 .filter(|i| pools[*i].named_in(&block.bloom))
                 .collect();
@@ -1076,10 +1129,28 @@ impl QuoteEngine {
             known.searched = Some(snapshot.number);
         }
         for block in blocks {
-            if !names(&block.bloom, V4_MANAGER.as_bytes()) {
+            let singletons = [V4_MANAGER, ekubo::CORE];
+            if !singletons.iter().any(|a| names(&block.bloom, a.as_bytes())) {
                 continue;
             }
             let receipts = self.store.get_receipts_for_block_sync(&block.hash)?;
+            for (id, key) in self.new_ekubo(block, &receipts, &mut known.ekubo)? {
+                let wanted = key.wanted(&known.pairs);
+                if wanted || self.any && known.ekubo.keys.len() < MAX_KEYS {
+                    known.ekubo.keys.insert(id, key);
+                }
+                if !wanted {
+                    continue;
+                }
+                let view = match &view {
+                    Some(view) => view,
+                    None => {
+                        let header = self.header(snapshot)?;
+                        view.insert(view_at(&self.store, &header)?)
+                    }
+                };
+                found.extend(usable(key.load(view))?.flatten());
+            }
             for log in receipts.iter().flat_map(|receipt| &receipt.logs) {
                 let Some(id) = known.v4.new_id(log) else {
                     continue;
@@ -1140,6 +1211,44 @@ impl QuoteEngine {
             self.publish(&Arc::new(snapshot));
         }
         Ok((count, sampled))
+    }
+
+    /// The Ekubo pools in a block that were never seen before and whose settings show.
+    fn new_ekubo(
+        &self,
+        block: &Block,
+        receipts: &[Receipt],
+        known: &mut ekubo::Known,
+    ) -> Result<Vec<(H256, ekubo::Key)>, QuoteError> {
+        let mut keys = Vec::new();
+        let mut body = None;
+        for (i, receipt) in receipts.iter().enumerate() {
+            for log in &receipt.logs {
+                let Some(id) = known.new_id(log) else {
+                    continue;
+                };
+                if let Some(key) = ekubo::Key::from_initialized(log) {
+                    keys.push((id, key));
+                    continue;
+                }
+                let body = match &body {
+                    Some(body) => body,
+                    None => body.insert(self.store.get_block_body_by_hash_sync(block.hash)?),
+                };
+                let transaction = body.as_ref().and_then(|body| body.transactions.get(i));
+                let Some(transaction) = transaction else {
+                    continue;
+                };
+                let moved = receipt
+                    .logs
+                    .iter()
+                    .filter(|log| log.topics.first() == Some(&TRANSFER) && log.topics.len() == 3);
+                let tokens: Vec<_> = moved.map(|log| log.address).collect();
+                let key = ekubo::Key::from_calldata(id, transaction.data(), &tokens);
+                keys.extend(key.map(|key| (id, key)));
+            }
+        }
+        Ok(keys)
     }
 
     /// Follows the canonical head until cancelled.
@@ -1405,6 +1514,18 @@ fn uniswap(
             pools.push(pool);
             known.v4.seen.insert(id);
             known.v4.keys.insert(id, key);
+        }
+    }
+    let usual = pairs.iter().flat_map(ekubo::Key::usual);
+    let mut keys: BTreeMap<H256, ekubo::Key> = usual.map(|key| (key.id(), key)).collect();
+    let seen = known.ekubo.keys.iter();
+    let seen = seen.filter(|(_, key)| key.wanted(&wanted));
+    keys.extend(seen.map(|(id, key)| (*id, *key)));
+    for (id, key) in keys {
+        if let Some(pool) = usable(key.load(view))?.flatten() {
+            pools.push(pool);
+            known.ekubo.seen.insert(id);
+            known.ekubo.keys.insert(id, key);
         }
     }
     Ok(pools)

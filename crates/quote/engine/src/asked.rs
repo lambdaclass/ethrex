@@ -96,7 +96,7 @@ pub(crate) type Identity = (Address, H256, Address, Address);
 /// What makes two pools the same, whatever their state.
 pub(crate) fn identity(pool: &Pool) -> Identity {
     let id = match pool.kind {
-        Kind::V4 { id, .. } => id,
+        Kind::V4 { id, .. } | Kind::Ekubo { id, .. } => id,
         _ => H256::zero(),
     };
     (pool.address, id, pool.token0, pool.token1)

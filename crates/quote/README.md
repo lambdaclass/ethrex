@@ -67,7 +67,7 @@ With `--quote.pairs 0xa0b8…eb48/0xc02a…6cc2,0xa0b8…eb48/0xdac1…1ec7` alo
 ```
 
 - `added` pools come with their protocol, address, tokens and state, and get a number for the rest of the subscription. `changed` ones come with their new state, and `removed` is a list of numbers.
-- The state is one of `v2`, `v3` (V4 too), `curve`, `fluid` and `sampled`. A `v3` state without `ticks` has the ones it had before. Its fields are documented in `ethrex_quote::stream`.
+- The state is one of `v2`, `v3` (V4 too), `ekubo`, `curve`, `fluid` and `sampled`. A `v3` or `ekubo` state without `ticks` has the ones it had before. Its fields are documented in `ethrex_quote::stream`.
 - A message holds the difference to the last one sent, whatever happened in between. After a reorg, or when the client was too slow for some blocks, there is nothing to undo and nothing to ask again.
 - `complete` marks the last message of a block. Until then, pools that the node knows by trying swaps in them can be missing.
 - Market makers are left out, as their prices are for one block.
@@ -102,7 +102,7 @@ The node then runs swaps in those contracts with the new prices in place, as for
 
 | Exact, to the last unit | By trying swaps |
 |---|---|
-| Uniswap V2, V3, V4; SushiSwap V2, V3; PancakeSwap V2, V3; Lista; Ring Swap; Slipstream; Curve StableSwap; Fluid | V4 pools whose hooks change swaps; ERC-4626 vaults; Curve pools for tokens of unequal value, or with rates that other contracts set; Balancer V2; Maverick V2; staking with Lido (wstETH), ether.fi (weETH) and Rocket Pool (rETH); Sky's DAI, USDS and USDC at par; market makers |
+| Uniswap V2, V3, V4; SushiSwap V2, V3; PancakeSwap V2, V3; Lista; Ring Swap; Slipstream; Curve StableSwap; Fluid; Ekubo V3 with liquidity in ranges or over all prices, with the oracle extension or one that stays out of swaps | V4 pools whose hooks change swaps; ERC-4626 vaults; Curve pools for tokens of unequal value, or with rates that other contracts set; Balancer V2; Maverick V2; staking with Lido (wstETH), ether.fi (weETH) and Rocket Pool (rETH); Sky's DAI, USDS and USDC at par; market makers |
 
 For the second kind the node runs swaps in the pool and joins the results with lines. It watches the storage those swaps read and tries again when some of it changes. In the tests such quotes are at most 0.01% under what the pool gives. `quote_pools` marks them as `sampled`.
 

@@ -25,6 +25,7 @@ impl AnyPool<'_> {
     pub fn max_in(&self, zero_for_one: bool) -> u128 {
         match self {
             Self::V3(pool) => pool.max_in(zero_for_one),
+            Self::Ekubo(pool) => pool.max_in(zero_for_one),
             Self::Fluid(pool) => pool.max_in(zero_for_one),
             Self::Sampled(pool) => pool.max_in(zero_for_one),
             // These have no end but that of their numbers, or of what is there to be paid.

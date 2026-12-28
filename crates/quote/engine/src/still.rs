@@ -10,7 +10,7 @@
 
 use crate::{
     Exchange, Kind, Known, Pool, QuoteEngine, QuoteError, Snapshot, State, V4_MANAGER,
-    ask::NextBlock, asked::identity, limits, load::View, view_at,
+    ask::NextBlock, asked::identity, ekubo, limits, load::View, view_at,
 };
 use ethrex_common::{
     Address, H256,
@@ -106,8 +106,11 @@ pub(crate) fn split(
 ) -> (Vec<Option<Pool>>, Vec<Pool>) {
     let mut told = HashSet::new();
     let mut told_v4 = HashSet::new();
+    let mut told_ekubo = HashSet::new();
     for log in logs {
-        if log.address == V4_MANAGER {
+        if log.address == ekubo::CORE {
+            told_ekubo.extend(ekubo::pool_in(log));
+        } else if log.address == V4_MANAGER {
             told_v4.extend(log.topics.get(1).copied());
         } else {
             told.insert(log.address);
@@ -149,6 +152,7 @@ pub(crate) fn split(
             (State::Fluid(_), _) => same(pool.address),
             (State::Stable(_), _) => curves.contains(&pool.address),
             (_, Kind::V4 { id, .. }) => !told_v4.contains(&id),
+            (_, Kind::Ekubo { id, .. }) => !told_ekubo.contains(&id),
             _ => !told.contains(&pool.address) && (!asks(pool) || same(pool.address)),
         };
         if !still && !matches!(pool.state, State::Sampled(_)) {

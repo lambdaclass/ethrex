@@ -42,6 +42,7 @@ fn describe(pool: &Pool) -> Value {
         } => 2_500,
         Kind::V2 { .. } => 3_000,
         Kind::V3 { fee, .. } | Kind::V4 { fee, .. } | Kind::Fluid { fee } => fee,
+        Kind::Ekubo { fee, .. } => (fee as f64 / 2f64.powi(64) * 1e6).round() as u32,
         _ => 0,
     };
     let mut described = json!({
@@ -58,6 +59,19 @@ fn describe(pool: &Pool) -> Value {
     if pool.kind == Kind::Maker {
         let maker = MAKERS.iter().find(|(_, address)| *address == pool.address);
         described["maker"] = json!(maker.map(|(name, _)| name));
+    }
+    if let Kind::Ekubo {
+        id,
+        spacing,
+        extension,
+        fee,
+    } = pool.kind
+    {
+        described["id"] = json!(id);
+        described["tickSpacing"] = json!(spacing);
+        described["extension"] = json!(extension);
+        // As the contract takes it, in parts of 2^64.
+        described["fee"] = json!(format!("{fee:#x}"));
     }
     if let Kind::V4 {
         id, spacing, hooks, ..

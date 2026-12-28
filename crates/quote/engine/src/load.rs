@@ -165,6 +165,7 @@ impl Place {
             Kind::V2 { .. }
             | Kind::Curve { .. }
             | Kind::Fluid { .. }
+            | Kind::Ekubo { .. }
             | Kind::Vault
             | Kind::CurveTried { .. }
             | Kind::Balancer
@@ -205,6 +206,7 @@ pub(crate) fn price(view: &View, at: &Place) -> Result<Price, QuoteError> {
         Kind::V2 { .. }
         | Kind::Curve { .. }
         | Kind::Fluid { .. }
+        | Kind::Ekubo { .. }
         | Kind::Vault
         | Kind::CurveTried { .. }
         | Kind::Balancer

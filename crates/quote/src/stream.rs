@@ -6,8 +6,9 @@
 //! client was too slow for some blocks: there is nothing to undo, and nothing to ask again.
 
 use crate::{
-    AnyPool, Edge, FluidPool, Route, SampledPool, StablePool, V2Pool, V3Pool, fluid::FluidState,
-    route_that_fits, sampled::Samples, stable::StableState, v3::Fees, v3::Ticks, v3::V3State, wire,
+    AnyPool, Edge, EkuboPool, FluidPool, Route, SampledPool, StablePool, V2Pool, V3Pool,
+    ekubo::EkuboState, fluid::FluidState, route_that_fits, sampled::Samples, stable::StableState,
+    v3::Fees, v3::Ticks, v3::V3State, wire,
 };
 use ruint::aliases::U256;
 use serde::{Deserialize, Serialize};
@@ -79,6 +80,23 @@ pub struct About {
     pub token_indexes: Option<[usize; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v4: Option<V4Key>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ekubo: Option<EkuboKey>,
+}
+
+/// What it takes to call an Ekubo pool.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EkuboKey {
+    #[serde(with = "wire")]
+    pub id: [u8; 32],
+    /// In parts of 2^64.
+    #[serde(with = "wire")]
+    pub fee: u64,
+    /// Zero for liquidity over all prices.
+    pub tick_spacing: i32,
+    #[serde(with = "wire")]
+    pub extension: [u8; 20],
 }
 
 /// What it takes to call a Uniswap V4 pool.
@@ -101,6 +119,7 @@ pub enum State {
     V2(V2),
     /// Uniswap V3, V4 without hooks, and those like them.
     V3(V3),
+    Ekubo(Ekubo),
     /// Curve pools of tokens of about equal value.
     Curve(StableState),
     Fluid(Box<FluidState>),
@@ -157,6 +176,34 @@ impl From<&V3Pool> for V3 {
     }
 }
 
+/// As [`V3`], with prices of 128 binary digits and a fee in parts of 2^64.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ekubo {
+    #[serde(with = "wire")]
+    pub sqrt_price: U256,
+    pub tick: i32,
+    #[serde(with = "wire")]
+    pub liquidity: u128,
+    #[serde(with = "wire")]
+    pub fee: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticks: Option<Arc<Ticks>>,
+}
+
+impl From<&EkuboPool> for Ekubo {
+    /// With its ticks.
+    fn from(pool: &EkuboPool) -> Self {
+        Self {
+            sqrt_price: pool.sqrt_price(),
+            tick: pool.tick(),
+            liquidity: pool.liquidity().unwrap_or_default(),
+            fee: pool.fees()[0],
+            ticks: Some(Arc::clone(pool.ticks())),
+        }
+    }
+}
+
 /// A message that does not fit what came before it. Subscribe again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BadUpdate {
@@ -187,6 +234,7 @@ pub struct Pool {
 enum Curve {
     V2(V2Pool),
     V3(V3Pool),
+    Ekubo(EkuboPool),
     /// Shared by the pairs of a pool, so that a route swaps in it only once.
     Stable(Arc<StablePool>, [usize; 2]),
     Fluid(Box<FluidPool>),
@@ -199,6 +247,7 @@ impl Pool {
         match &self.curve {
             Curve::V2(pool) => AnyPool::V2(pool),
             Curve::V3(pool) => AnyPool::V3(pool),
+            Curve::Ekubo(pool) => AnyPool::Ekubo(pool),
             Curve::Fluid(pool) => AnyPool::Fluid(pool),
             Curve::Sampled(pool) => AnyPool::Sampled(pool),
             Curve::Stable(pool, [token0, token1]) => AnyPool::Stable {
@@ -288,6 +337,26 @@ impl Book {
                     None => Arc::new(StablePool::new(state)?),
                 };
                 Curve::Stable(stable, tokens)
+            }
+            State::Ekubo(state) => {
+                let ticks = match (state.ticks, old) {
+                    (Some(ticks), _) => ticks,
+                    (None, Some(Curve::Ekubo(old))) => {
+                        let moved = old.moved_to(state.sqrt_price, state.tick, state.liquidity);
+                        if let Some(moved) = moved {
+                            return Some(Curve::Ekubo(moved));
+                        }
+                        Arc::clone(old.ticks())
+                    }
+                    (None, _) => return None,
+                };
+                Curve::Ekubo(EkuboPool::new(&EkuboState {
+                    sqrt_price: state.sqrt_price,
+                    tick: state.tick,
+                    liquidity: state.liquidity,
+                    fees: [state.fee; 2],
+                    ticks,
+                })?)
             }
             State::V3(V3 {
                 sqrt_price,

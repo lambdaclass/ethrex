@@ -15,7 +15,7 @@
 //! The search uses floating point. The amounts it returns are then quoted exactly, so rounding
 //! can cost a sliver of the optimum but never gives a wrong output.
 
-use crate::{FluidPool, SampledPool, StablePool, V2Pool, V3Pool, v3::Stretch};
+use crate::{EkuboPool, FluidPool, SampledPool, StablePool, V2Pool, V3Pool, v3::Stretch};
 use std::{cell::Cell, ops::Range};
 
 /// Largest value left over in a token, relative to the trade. The loss grows with its square.
@@ -48,6 +48,7 @@ const ROUNDING: f64 = 1.0 + 1e-9;
 pub enum AnyPool<'a> {
     V2(&'a V2Pool),
     V3(&'a V3Pool),
+    Ekubo(&'a EkuboPool),
     Fluid(&'a FluidPool),
     Sampled(&'a SampledPool),
     /// Two tokens of a pool, by position. Edges that share a pool must share the reference, so
@@ -83,6 +84,7 @@ impl AnyPool<'_> {
         match self {
             Self::V2(p) => p.quote(amount_in, zero_for_one),
             Self::V3(p) => p.quote(amount_in, zero_for_one),
+            Self::Ekubo(p) => p.quote(amount_in, zero_for_one),
             Self::Fluid(p) => p.quote(amount_in, zero_for_one),
             Self::Sampled(p) => p.quote(amount_in, zero_for_one),
             Self::Stable {
@@ -100,6 +102,7 @@ impl AnyPool<'_> {
     fn gas(&self, amount_in: u128, zero_for_one: bool) -> u32 {
         match self {
             Self::V3(p) => p.gas(amount_in, zero_for_one),
+            Self::Ekubo(p) => p.gas(amount_in, zero_for_one),
             Self::Sampled(p) => p.gas(amount_in, zero_for_one),
             Self::V2(_) | Self::Fluid(_) | Self::Stable { .. } => 0,
         }
@@ -110,6 +113,7 @@ impl AnyPool<'_> {
         match self {
             Self::V2(p) => p.reserve0 == 0 || p.reserve1 == 0,
             Self::V3(p) => p.max_in(true) == 0 && p.max_in(false) == 0,
+            Self::Ekubo(p) => p.max_in(true) == 0 && p.max_in(false) == 0,
             Self::Fluid(p) => p.max_in(true) == 0 && p.max_in(false) == 0,
             Self::Sampled(p) => p.max_in(true) == 0 && p.max_in(false) == 0,
             Self::Stable { .. } => false,
@@ -129,6 +133,7 @@ impl AnyPool<'_> {
         match self {
             Self::V2(p) => p.rate(zero_for_one),
             Self::V3(p) => p.rate(zero_for_one),
+            Self::Ekubo(p) => p.rate(zero_for_one),
             Self::Fluid(p) => p.rate(zero_for_one),
             Self::Sampled(p) => p.rate(zero_for_one),
             Self::Stable {
@@ -146,6 +151,7 @@ impl AnyPool<'_> {
         match self {
             Self::V2(p) => p.trade_to(rate, zero_for_one),
             Self::V3(p) => p.trade_to(rate, zero_for_one, &near.stretch),
+            Self::Ekubo(p) => p.trade_to(rate, zero_for_one, &near.stretch),
             Self::Fluid(p) => p.trade_to(rate, zero_for_one),
             Self::Sampled(p) => p.trade_to(rate, zero_for_one),
             Self::Stable {
