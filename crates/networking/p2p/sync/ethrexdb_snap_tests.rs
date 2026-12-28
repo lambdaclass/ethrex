@@ -7685,6 +7685,122 @@ async fn streaming_v6_bulk_coordinator_overlaps_rebuilds_dirty_shard_and_verifie
     assert_eq!(got_07, state_07);
 }
 
+/// A giant contract that was downloaded in part and cleared leaves its slots and their tombstones in
+/// staging. The database must be built from what was downloaded afterwards, whether the shard was
+/// merged meanwhile or not, and also after a restart that allows fewer runs.
+#[tokio::test]
+async fn cleared_slots_left_in_staging_do_not_reach_the_database() {
+    use super::flat_staging::{
+        ACCOUNT_HASH_CACHE_DEPTH, SnapFlatStaging, StreamingV6BulkCoordinator,
+    };
+
+    const OLD_SLOTS: u64 = 260_000;
+    let giant = H256::repeat_byte(0x11);
+    let other = H256::repeat_byte(0x12);
+    let slot = |i: u64| keccak(i.to_be_bytes());
+    // Some slots of the first download are there again, with other values, and some are not.
+    let new_slots: BTreeMap<H256, U256> = (OLD_SLOTS - 3_000..OLD_SLOTS + 3_000)
+        .map(|i| (slot(i), U256::from(i + 7)))
+        .collect();
+    let mut trie = ethrex_trie::Trie::new_temp();
+    for (slot, value) in &new_slots {
+        let value = ethrex_rlp::encode::RLPEncode::encode_to_vec(value);
+        trie.insert(slot.as_bytes().to_vec(), value).unwrap();
+    }
+    let account = AccountState {
+        nonce: 1,
+        balance: U256::one(),
+        storage_root: trie.hash_no_commit(&ethrex_crypto::NativeCrypto),
+        code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+    };
+
+    // At most `merge_to` runs are left, so that merges include the old slots and their tombstones,
+    // with and without older runs below them.
+    for (writes, restart, merge_to) in [
+        (0, false, 256),
+        (300, false, 256),
+        (150, true, 256),
+        (20, false, 3),
+        (20, false, 2),
+        (20, false, 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("staging");
+        let mut staging = SnapFlatStaging::open_fresh(path.clone()).unwrap();
+        staging.storage_run_limit = 256;
+        staging
+            .write_account_batch(1, vec![(giant, account), (other, account)])
+            .unwrap();
+        for half in [0..OLD_SLOTS / 2, OLD_SLOTS / 2..OLD_SLOTS] {
+            let slots = half.map(|i| (giant, slot(i), U256::one()));
+            staging.write_storage_batch(1, slots.collect()).unwrap();
+        }
+        staging
+            .clear_accounts_storage_for_replacement_batch(1, &[giant])
+            .unwrap();
+        // Enough small runs for merges, one for every slot first.
+        let slots: Vec<_> = new_slots.iter().map(|(s, v)| (*s, *v)).collect();
+        for &(slot, value) in slots.iter().take(writes) {
+            staging
+                .write_storage_batch(1, vec![(giant, slot, value), (other, slot, value)])
+                .unwrap();
+        }
+        for account in [giant, other] {
+            let slots = slots.iter().map(|&(slot, value)| (account, slot, value));
+            staging.write_storage_batch(1, slots.collect()).unwrap();
+        }
+        if restart {
+            let runs = staging.storage_shard_run_count(1).unwrap();
+            assert!(runs > 48, "{runs}");
+            staging
+                .commit_manifest(
+                    H256::zero(),
+                    true,
+                    1,
+                    H256::zero(),
+                    H256::zero(),
+                    &Default::default(),
+                )
+                .unwrap();
+            drop(staging);
+            let (reopened, progress) = SnapFlatStaging::open_or_resume_cancellable(
+                path,
+                H256::zero(),
+                &Default::default(),
+            )
+            .unwrap();
+            assert!(progress.is_some());
+            staging = reopened;
+            staging.storage_run_limit = 48;
+            let (slot, value) = slots[0];
+            staging
+                .write_storage_batch(1, vec![(other, slot, value)])
+                .unwrap();
+            assert!(staging.storage_shard_run_count(1).unwrap() <= 48);
+        }
+        staging
+            .compact_storage_shard_to_run_limit(1, merge_to)
+            .unwrap();
+        assert!(staging.storage_shard_run_count(1).unwrap() <= merge_to);
+        let staging = Arc::new(staging);
+        let (root, _) = staging
+            .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+            .unwrap();
+        let store = Store::new(dir.path().join("db"), EngineType::EthrexDbHybrid).unwrap();
+        let coordinator =
+            StreamingV6BulkCoordinator::open_burst_only(store, staging, root).unwrap();
+        // Building fails unless every storage root matches its account.
+        let (staged, _) = coordinator
+            .finish_with_stats(1, keccak(b"pivot"), root, None)
+            .unwrap();
+        assert_eq!(
+            staged.computed_root(),
+            root,
+            "{writes} writes, {restart}, {merge_to}"
+        );
+    }
+}
+
 /// Byte-shards are built while siblings of the same top-nibble shard are still being written and
 /// compacted. Sibling writes must neither fail nor invalidate those builds.
 #[tokio::test]
@@ -7705,7 +7821,9 @@ async fn streaming_v6_bulk_coordinator_builds_byte_shards_while_siblings_downloa
         EngineType::EthrexDbHybrid,
     )
     .expect("open EthrexDB store");
-    let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
+    let mut staging = SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open");
+    staging.storage_run_limit = 48;
+    let staging = Arc::new(staging);
 
     let account_key = |byte: u8| {
         let mut key = [0x33u8; 32];
@@ -8319,9 +8437,32 @@ impl RotatingChain {
 
     /// The store holds exactly the second pivot: its chain, state, bytecodes and body.
     async fn assert_synced(&self, store: &Store) {
+        assert_eq!(
+            store.get_latest_block_number().unwrap(),
+            self.second_pivot.number
+        );
+        self.assert_synced_and_executed(store).await;
+        assert!(
+            store
+                .get_block_body(self.second_pivot.number)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// The store holds the second pivot, and maybe some of the blocks above it, which full sync
+    /// executed. They do not change the state.
+    async fn assert_synced_and_executed(&self, store: &Store) {
         let pivot = &self.second_pivot;
-        assert_eq!(store.get_latest_block_number().unwrap(), pivot.number);
-        for number in 1..=pivot.number {
+        let head = store.get_latest_block_number().unwrap();
+        assert!((pivot.number..=Self::HEAD).contains(&head), "head {head}");
+        let head_hash = store.get_canonical_block_hash(head).await.unwrap().unwrap();
+        assert_eq!(
+            store.inline_merkle_v2_head_block(),
+            Some((head, head_hash, pivot.state_root))
+        );
+        for number in 1..=head {
             assert_eq!(
                 store.get_canonical_block_hash(number).await.unwrap(),
                 self.server_store
@@ -8339,12 +8480,15 @@ impl RotatingChain {
             store.clone(),
             pivot.state_root
         ));
+        // Snap sync downloads bodies from its pivot on, which may be a later block.
+        let mut bodies = Vec::new();
+        for number in pivot.number..=head {
+            bodies.push(store.get_block_body(number).await.unwrap().is_some());
+        }
         assert!(
-            store
-                .get_block_body_by_hash(pivot.hash())
-                .await
-                .unwrap()
-                .is_some()
+            bodies.is_sorted() && bodies.last() == Some(&true),
+            "bodies from {} on: {bodies:?}",
+            pivot.number
         );
     }
 }
@@ -8519,6 +8663,163 @@ async fn sigkill_at_snap_sync_boundaries_recovers() {
             assert!(has_checkpoint, "{point}: nothing to resume");
         }
     }
+}
+
+/// Kills a syncing node at random moments, several times per datadir, so also while it resumes from
+/// an earlier kill. Nothing may be live before a pivot is published, a published pivot must be
+/// complete, and the last process has to finish the sync. `ETHREX_KILL_SEED` picks the run and
+/// `ETHREX_KILLS` its length.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sigkill_at_random_moments_of_snap_sync_recovers() {
+    use std::os::unix::process::ExitStatusExt;
+
+    const DATADIR: &str = "ETHREX_SNAP_KILL_DIR";
+    const NOW: &str = "ETHREX_SNAP_KILL_NOW";
+    const POINT_LOG: &str = "ETHREX_SNAP_POINT_LOG";
+    const STARTED: &str = "node_started";
+    const SYNCED: &str = "node_synced";
+
+    if let Ok(datadir) = std::env::var(DATADIR) {
+        let now = std::env::var(NOW).unwrap().parse().unwrap();
+        let chain = RotatingChain::new(now, 600).await;
+        super::crash_point(STARTED);
+        chain.sync_as_restarted_node(Path::new(&datadir)).await;
+        super::crash_point(SYNCED);
+        return;
+    }
+
+    let number = |name, default| std::env::var(name).map_or(default, |v| v.parse().unwrap());
+    let seed: u64 = number("ETHREX_KILL_SEED", 1);
+    let kills: u64 = number("ETHREX_KILLS", 8);
+    // SplitMix64.
+    let mut state = seed.wrapping_mul(0xd134_2543_de82_ef95);
+    let mut below = |n: u64| {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % n
+    };
+
+    // Starts a node and kills it this long after it opened its database, if it gets that far.
+    // Returns the time it took to sync, or `None` if it was killed.
+    let run = async |name: &str, datadir: &Path, now: u64, kill_after: Option<Duration>| {
+        let points = datadir.with_extension("points");
+        let _ = std::fs::remove_file(&points);
+        let log = datadir.with_extension("log");
+        let output = std::fs::File::create(&log).unwrap();
+        let mut process = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sync::ethrexdb_snap_tests::sigkill_at_random_moments_of_snap_sync_recovers",
+                "--nocapture",
+            ])
+            .env(DATADIR, datadir)
+            .env(NOW, now.to_string())
+            .env(POINT_LOG, &points)
+            // The chain is too short for a node to use snap sync on it otherwise.
+            .env("MIN_FULL_BLOCKS", "1")
+            .stdout(output.try_clone().unwrap())
+            .stderr(output)
+            .spawn()
+            .unwrap();
+        while process.try_wait().unwrap().is_none()
+            && !std::fs::read_to_string(&points).is_ok_and(|p| p.contains(STARTED))
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let started = std::time::Instant::now();
+        let status =
+            match tokio::time::timeout(kill_after.unwrap_or(Duration::MAX), process.wait()).await {
+                Ok(status) => status.unwrap(),
+                Err(_) => {
+                    let _ = process.start_kill();
+                    process.wait().await.unwrap()
+                }
+            };
+        if kill_after.is_some() && status.signal() == Some(9) {
+            return None;
+        }
+        assert!(
+            status.success(),
+            "{name}: {status}\n{}",
+            std::fs::read_to_string(&log).unwrap()
+        );
+        Some(started.elapsed())
+    };
+
+    let (mut killed, mut resumed, mut published, mut datadirs) = (0, 0, 0, 0);
+    let mut duration = Duration::ZERO;
+    while killed < kills {
+        // Left behind on a failure.
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("ethrex-kill-snap-{seed}-{datadirs}-"))
+            .tempdir()
+            .unwrap()
+            .keep();
+        let datadir = dir.join("node");
+        let now = current_unix_time();
+        let chain = RotatingChain::new(now, 600).await;
+        if datadirs == 0 {
+            duration = run("undisturbed", &dir.join("undisturbed"), now, None)
+                .await
+                .unwrap();
+        }
+        let rounds = 1 + below(6);
+        for round in 0..rounds {
+            let name = format!(
+                "seed {seed} datadir {datadirs} round {round} in {}",
+                dir.display()
+            );
+            let micros = u64::try_from(duration.as_micros()).unwrap();
+            let kill_after = Duration::from_micros(below(micros));
+            let done = run(&name, &datadir, now, Some(kill_after)).await;
+            if done.is_none() {
+                killed += 1;
+            }
+            let has_checkpoint = datadir
+                .join(super::flat_staging::FLAT_STAGING_DIR_NAME)
+                .join("manifest.bin")
+                .exists();
+            resumed += u64::from(has_checkpoint);
+            // Otherwise the next process is the first to open what this one left.
+            if done.is_some() || below(3) == 0 {
+                let store = chain.open_client(&datadir).await;
+                store
+                    .reconcile_v2_head_on_startup(true)
+                    .unwrap_or_else(|err| panic!("{name}: startup: {err}"));
+                if store.get_latest_block_number().unwrap() == 0 {
+                    assert!(done.is_none(), "{name}: nothing was published");
+                    assert_ne!(
+                        store.inline_merkle_v2_head_root(),
+                        Some(chain.second_pivot.state_root),
+                        "{name}: state is live without its chain"
+                    );
+                } else {
+                    published += 1;
+                    chain.assert_synced_and_executed(&store).await;
+                }
+            }
+            if done.is_some() {
+                break;
+            }
+        }
+        let name = format!("seed {seed} datadir {datadirs} in {}", dir.display());
+        run(&name, &datadir, now, None).await.unwrap();
+        let store = chain.open_client(&datadir).await;
+        store
+            .reconcile_v2_head_on_startup(true)
+            .unwrap_or_else(|err| panic!("{name}: startup: {err}"));
+        chain.assert_synced_and_executed(&store).await;
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+        datadirs += 1;
+    }
+    eprintln!(
+        "random kills: seed {seed}: {killed} kills on {datadirs} datadirs, {resumed} left a \
+         checkpoint, {published} intermediate checks found a published pivot, sync {duration:?}"
+    );
 }
 
 /// A bulk storage round is cut short for a pivot refresh while a request is still outstanding and a
@@ -9001,6 +9302,9 @@ async fn bulk_storage_without_builders_releases_the_cycle_barrier() {
 /// `V6_OVERLAP_SHARDS` (default 16) to pack all contracts into the first top-nibble shards. Mainnet
 /// has about 100M slots per shard, enough for each byte-shard to span more runs than bulk
 /// ingestion reads without compacting.
+/// `V6_OVERLAP_RUN_LIMITS=48,256` compares limits of runs per shard instead, with byte-shards
+/// released one by one, the time to clear a contract of `V6_OVERLAP_LARGE` slots (default 3M) from
+/// the first shard and to save a checkpoint, and the bytes written to disk.
 /// Run: `cargo test --release -p ethrex-p2p --features ethrexdb,test-utils --lib
 /// bench_v6_overlap_release_granularity -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -9056,14 +9360,43 @@ async fn bench_v6_overlap_release_granularity() {
         })
         .collect();
 
-    for (run, per_byte) in [false, true, true, false, false, true]
-        .into_iter()
-        .enumerate()
-    {
+    let large_slots = env("V6_OVERLAP_LARGE", 3_000_000);
+    let mut variants: Vec<(bool, Option<usize>)> = [false, true, true, false, false, true]
+        .map(|per_byte| (per_byte, None))
+        .to_vec();
+    if let Ok(limits) = std::env::var("V6_OVERLAP_RUN_LIMITS") {
+        let limits = limits.split(',').map(|limit| limit.parse().unwrap());
+        variants = limits.map(|limit| (true, Some(limit))).collect();
+    }
+    let written_mib = || {
+        let io = std::fs::read_to_string("/proc/self/io").unwrap();
+        let bytes = io.lines().find_map(|l| l.strip_prefix("write_bytes: "));
+        bytes.unwrap().parse::<u64>().unwrap() >> 20
+    };
+    for (run, (per_byte, run_limit)) in variants.into_iter().enumerate() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Store::new(dir.path().join("db"), EngineType::EthrexDbHybrid).expect("store");
-        let staging =
-            Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("staging"));
+        let mut staging = SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("staging");
+        let written_before = written_mib();
+        // In the byte-shard of the first shard that is released last.
+        let large = H256::repeat_byte(0x0f);
+        if let Some(limit) = run_limit {
+            staging.storage_run_limit = limit;
+            for part in 0..large_slots.div_ceil(200_000) {
+                let slots = (0..200_000u64).map(|i| {
+                    (
+                        large,
+                        keccak([part, i].map(u64::to_be_bytes).concat()),
+                        U256::one(),
+                    )
+                });
+                staging
+                    .write_storage_batch(0, slots.collect())
+                    .expect("large");
+            }
+        }
+        let staging = Arc::new(staging);
+        let clear_ms = std::sync::atomic::AtomicU64::new(0);
         let mut keys: Vec<Vec<H256>> = Vec::with_capacity(SHARD_COUNT);
         for (shard, batch) in partition_accounts_by_shard(accounts.clone())
             .into_iter()
@@ -9094,7 +9427,7 @@ async fn bench_v6_overlap_release_granularity() {
                 std::thread::scope(|scope| {
                     for (offset, shard_keys) in wave_keys.iter().enumerate() {
                         let (staging, coord, slots) = (&staging, &coord, &slots);
-                        let write_ms = &write_ms;
+                        let (write_ms, clear_ms) = (&write_ms, &clear_ms);
                         scope.spawn(move || {
                             let shard = wave * WAVE + offset;
                             let batches = shard_keys.len().div_ceil(CONTRACTS_PER_BATCH);
@@ -9117,6 +9450,16 @@ async fn bench_v6_overlap_release_granularity() {
                                     wave_start + wave_time.mul_f64((i + 1) as f64 / batches as f64);
                                 std::thread::sleep(due.saturating_duration_since(Instant::now()));
                                 let last = i + 1 == batches;
+                                if last && shard == 0 && run_limit.is_some() {
+                                    let started = Instant::now();
+                                    staging
+                                        .clear_accounts_storage_for_replacement_batch(0, &[large])
+                                        .expect("clear");
+                                    clear_ms.store(
+                                        started.elapsed().as_millis() as u64,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                }
                                 let passed = if last {
                                     16
                                 } else if per_byte {
@@ -9140,9 +9483,24 @@ async fn bench_v6_overlap_release_granularity() {
             }
         });
         let download_ms = start.elapsed().as_millis();
-        let tail = Instant::now();
         let mut coord = coord.into_inner().unwrap();
         coord.pause_bg_workers_async().await.expect("pause");
+        let commit = Instant::now();
+        if run_limit.is_some() {
+            staging
+                .commit_manifest(
+                    H256::zero(),
+                    true,
+                    1,
+                    H256::zero(),
+                    root,
+                    &Default::default(),
+                )
+                .expect("checkpoint");
+        }
+        let commit_ms = commit.elapsed().as_millis();
+        let staging_written = written_mib() - written_before;
+        let tail = Instant::now();
         let (staged, stats) = tokio::task::spawn_blocking(move || {
             coord.finish_with_stats(100, keccak(b"overlap-bench"), root, None)
         })
@@ -9157,7 +9515,8 @@ async fn bench_v6_overlap_release_granularity() {
         let p99 = write_ms[write_ms.len() * 99 / 100];
         let max = write_ms.last().copied().unwrap_or_default();
         eprintln!(
-            "v6_overlap run={run} release={} slots={} download_ms={download_ms} tail_ms={tail_ms} write_p99_ms={p99} write_max_ms={max} writes_over_1s={slow} pre_built={} burst={} dirty={}",
+            "v6_overlap run={run} run_limit={run_limit:?} clear_ms={} commit_ms={commit_ms} written_before_tail_mib={staging_written} release={} slots={} download_ms={download_ms} tail_ms={tail_ms} write_p99_ms={p99} write_max_ms={max} writes_over_1s={slow} pre_built={} burst={} dirty={}",
+            clear_ms.load(std::sync::atomic::Ordering::Relaxed),
             if per_byte { "byte" } else { "top" },
             accounts.len() * SLOTS_PER_CONTRACT,
             stats.pre_built_shards,
