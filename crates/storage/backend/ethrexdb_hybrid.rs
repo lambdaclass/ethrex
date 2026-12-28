@@ -7940,7 +7940,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 } else {
                     Ok((None, [0u8; 32]))
                 };
-                let checked_stamp = f.metadata().ok().as_ref().and_then(CodeSlabStamp::of);
+                let checked_stamp = CodeSlabStamp::with_index(&f, &code_path);
                 #[cfg(unix)]
                 {
                     use rustix::fs::{FlockOperation, flock};
@@ -7999,16 +7999,12 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             verify_code_slab_aux_paths_safe(&code_path)?;
             // The attached `.cidx` index must have exactly the records that were just checked, so a
             // stale or substituted one with the same number of them can never hide committed codes.
-            // An offset that is wrong is found by the read, which checks the hash, length and
-            // CRC32C it finds there. (`scrub_all` would read and hash the whole file again, on one
+            // Offsets are not compared: they are right if nobody wrote to the index since it was
+            // made from those records, and reads check what they find there. (`scrub_all` would read and hash the whole file again, on one
             // core, which took most of a minute on Mainnet.)
             if let Some(attached_slab) = state_store.code_slab() {
                 // It was unlocked for a moment before it was attached.
-                let now = pinned_code_file
-                    .metadata()
-                    .ok()
-                    .as_ref()
-                    .and_then(CodeSlabStamp::of);
+                let now = CodeSlabStamp::with_index(&pinned_code_file, &code_path);
                 let unchanged = now.is_some() && now == checked_stamp;
                 match &pre_verified_extent {
                     Some((_, codes)) if unchanged => {
@@ -11911,6 +11907,15 @@ impl CodeSlabStamp {
     #[cfg(not(unix))]
     fn of(_: &std::fs::Metadata) -> Option<Self> {
         None
+    }
+
+    /// Of the bytecode file and its index.
+    fn with_index(file: &std::fs::File, code_path: &Path) -> Option<(Self, Self)> {
+        let index = ethrexdb::CodeSlab::index_path_for(code_path);
+        Some((
+            Self::of(&file.metadata().ok()?)?,
+            Self::of(&std::fs::symlink_metadata(index).ok()?)?,
+        ))
     }
 
     /// Whether the last write is so long ago that another one from now on gets a later time, which

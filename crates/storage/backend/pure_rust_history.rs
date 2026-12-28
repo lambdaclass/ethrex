@@ -2749,6 +2749,7 @@ impl EthrexDbChainHistory {
                 dir_handle,
                 IndexState::default(),
                 RecoveryInfo {
+                    manifest_version: MANIFEST_VERSION,
                     min_wal_id: 0,
                     active_seg_id: 0,
                     active_wal_id: 0,
@@ -3121,7 +3122,9 @@ impl EthrexDbChainHistory {
         #[cfg(not(unix))]
         fsync_dir(datadir)?;
 
-        let manifest_clean = active_wal_len == 0 && !recovery.replayed_any_wal_frames;
+        let old_manifest = recovery.manifest_version < MANIFEST_VERSION;
+        let manifest_clean =
+            active_wal_len == 0 && !recovery.replayed_any_wal_frames && !old_manifest;
         let cache_budget = block_cache_size.clamp(MIN_VALUE_CACHE_BYTES, MAX_VALUE_CACHE_BYTES);
         let sst_cache_budget =
             block_cache_size.clamp(MIN_VALUE_CACHE_BYTES, DEFAULT_SST_BLOCK_CACHE_BYTES);
@@ -3134,7 +3137,7 @@ impl EthrexDbChainHistory {
             sst_cache_budget,
         ));
 
-        Ok(Self {
+        let history = Self {
             inner: Arc::new(PureRustHistoryInner {
                 datadir: datadir.to_path_buf(),
                 history_dir: history_dir_handle,
@@ -3176,7 +3179,23 @@ impl EthrexDbChainHistory {
                 active_snapshots: AtomicUsize::new(0),
                 exclusive_datadir_lock: std::sync::OnceLock::new(),
             }),
-        })
+        };
+        if old_manifest {
+            // Binaries that wrote this version know neither the canonical rows that may be staged
+            // above the head nor the marker for them, and would take such rows for canonical. They
+            // refuse the current version, so it has to be on disk before the first of those rows.
+            // Otherwise that takes until the next compaction.
+            let mut writer = history.inner.writer.lock().map_err(|_| {
+                StoreError::Custom("chain history writer lock poisoned".to_string())
+            })?;
+            history.inner.compact_manifest_locked(&mut writer)?;
+            tracing::info!(
+                from = recovery.manifest_version,
+                to = MANIFEST_VERSION,
+                "Upgraded the chain history manifest; older versions of ethrex can no longer open this database"
+            );
+        }
+        Ok(history)
     }
 
     pub(crate) fn value_cache_stats(&self) -> (usize, usize) {
@@ -7896,6 +7915,7 @@ struct ManifestMeta {
     next_seq: u64,
     active_seg_id: u32,
     next_sst_id: u64,
+    version: u32,
 }
 
 fn decode_manifest(bytes: &[u8]) -> Result<(IndexState, ManifestMeta), StoreError> {
@@ -8069,6 +8089,7 @@ fn decode_manifest(bytes: &[u8]) -> Result<(IndexState, ManifestMeta), StoreErro
     Ok((
         index,
         ManifestMeta {
+            version,
             next_wal_id,
             next_seq,
             active_seg_id,
@@ -8684,6 +8705,7 @@ fn verify_format_id_with_identity(
 }
 
 struct RecoveryInfo {
+    manifest_version: u32,
     min_wal_id: u64,
     active_seg_id: u32,
     active_wal_id: u64,
@@ -9406,6 +9428,7 @@ fn load_and_recover_state(
     Ok((
         index,
         RecoveryInfo {
+            manifest_version: meta.version,
             min_wal_id,
             active_seg_id,
             active_wal_id,
@@ -12562,6 +12585,10 @@ mod tests {
 
             let reopened = EthrexDbChainHistory::open(dir.path(), 1024 * 1024)
                 .expect("open v2 datadir cleanly");
+            // The version is new before anything is written, so that older binaries refuse it.
+            let manifest = dir.path().join(CHAIN_HISTORY_SUBDIR).join("manifest.bin");
+            let mraw = fs::read(manifest).expect("read manifest after open");
+            assert_eq!(mraw[4..8], MANIFEST_VERSION.to_le_bytes());
             let r = reopened.begin_read().expect("read");
             assert_eq!(
                 r.get(HEADERS, b"v2-inline").expect("get").as_deref(),

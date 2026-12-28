@@ -351,6 +351,11 @@ impl EarlyRows {
             return Ok(None);
         }
         let last = if run.checked { number } else { rows.last };
+        // Minutes for the whole chain.
+        tracing::info!(
+            blocks = last.saturating_sub(rows.first).saturating_add(1),
+            "Reading the header chain that was checked while it was downloaded"
+        );
         let hashes = read_rows(view.as_ref(), rows.first, last)?;
         if !run.checked {
             run.checked = hashes.as_ref().is_some_and(|hashes| {

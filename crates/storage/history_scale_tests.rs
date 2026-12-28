@@ -826,6 +826,47 @@ async fn a_restart_keeps_rows_staged_during_a_download() {
     assert_eq!(canonical_rows(&store), CRASH_BLOCKS as usize);
 }
 
+/// A reader whose view of the database is from before the rows were deleted.
+#[tokio::test]
+async fn rows_stay_hidden_from_old_views_when_they_are_deleted() {
+    let headers = header_chain_at(18, CRASH_BLOCKS);
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    store.add_block_headers_sync(headers.clone()).unwrap();
+    assert!(stage(&store, &headers[..6_000]));
+    let view = store.backend_for_test().begin_read().unwrap();
+    store.discard_staged_canonical_hashes().unwrap();
+    assert_eq!(canonical_rows(&store), 0);
+    let row = view.get(CANONICAL_BLOCK_HASHES, &400u64.to_le_bytes());
+    assert!(row.unwrap().is_some(), "the view is older");
+    let genesis = Genesis::default().get_block().header;
+    let hash = store.canonical_hash_in(view.as_ref(), &genesis, 400);
+    assert_eq!(hash.unwrap(), None);
+    // The chain can still be staged and published.
+    assert!(stage(&store, &headers[..6_000]));
+    publish_pivot(&store, &headers).await.unwrap();
+    let hash = store.get_canonical_block_hash_sync(400).unwrap();
+    assert_eq!(hash, Some(headers[399].hash()));
+}
+
+/// The publication's commit reports an error although it was written. The chain is canonical then,
+/// and none of it may stay hidden.
+#[tokio::test]
+async fn an_ambiguous_publication_of_download_rows_shows_them() {
+    let headers = header_chain_at(19, CRASH_BLOCKS);
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    store.add_block_headers_sync(headers.clone()).unwrap();
+    assert!(stage(&store, &headers[..12_000]));
+    let head = headers.last().unwrap().hash();
+    canonical_staging::FAIL_AFTER_COMMIT.lock().unwrap().push(head);
+    publish_pivot(&store, &headers).await.unwrap();
+    for header in headers.iter().step_by(1_111).chain(headers.last()) {
+        let hash = store.get_canonical_block_hash_sync(header.number).unwrap();
+        assert_eq!(hash, Some(header.hash()), "block {}", header.number);
+    }
+}
+
 /// Publishing right after a restart, without reading the rows first.
 #[tokio::test]
 async fn a_restart_before_the_publication_is_harmless() {
