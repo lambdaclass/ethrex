@@ -113,10 +113,13 @@ pub(crate) fn allowed(name: &str) -> bool {
 }
 
 /// The node's own record of a datadir. Its `full` sync mode bars automatic resets. Its data epoch
-/// lets an operator's explicit setting be compared, so a copy must keep both.
+/// lets an operator's explicit setting be compared, so a copy must keep both. The types are the
+/// node's: it refuses to start on a record that it cannot decode.
 #[derive(Deserialize)]
 struct NodeRecord {
     backend: String,
+    #[serde(rename = "data_epoch")]
+    _data_epoch: Option<String>,
     sync_mode: Option<String>,
     chain_id: Option<u64>,
     genesis_hash: Option<String>,
@@ -577,9 +580,7 @@ fn stage(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let staging = tempfile::Builder::new()
-        .prefix(".ethrex-clone-restore-")
-        .tempdir_in(parent)?;
+    let staging = private_dir(parent, ".ethrex-clone-restore-")?;
     let dir = staging.path();
     let history = dir.join(CHAIN_HISTORY_SUBDIR);
     fs::create_dir(&history)?;
@@ -686,6 +687,7 @@ mod tests {
         check_node_record(tmp.path(), &anchor())?;
         for good in [
             r#"{"backend":"ethrexdb-pure"}"#,
+            r#"{"backend":"ethrexdb-pure","data_epoch":null}"#,
             r#"{"backend":"ethrexdb-pure","data_epoch":"e1","sync_mode":"full","chain_id":1,"genesis_hash":"genesis"}"#,
         ] {
             fs::write(&path, good)?;
@@ -695,6 +697,8 @@ mod tests {
             "",
             r#"{"sync_mode":"full"}"#,
             r#"{"backend":"rocksdb"}"#,
+            r#"{"backend":"ethrexdb-pure","data_epoch":123}"#,
+            r#"{"backend":"ethrexdb-pure","data_epoch":"a","data_epoch":"b"}"#,
             r#"{"backend":"ethrexdb-pure","sync_mode":"l2"}"#,
             r#"{"backend":"ethrexdb-pure","chain_id":2}"#,
             r#"{"backend":"ethrexdb-pure","genesis_hash":"other"}"#,

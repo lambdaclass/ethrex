@@ -21,7 +21,9 @@ use ethrex_config::networks::Network;
 use ethrex_fork::{ForkConfig, ForkEngine};
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::{EngineType, Store};
-use std::{fs, path::Path, process::Command, sync::Arc, time::Duration};
+use std::{
+    fs, os::unix::fs::PermissionsExt, path::Path, process::Command, sync::Arc, time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 fn cli(cwd: &Path, args: &[&str]) -> String {
@@ -62,7 +64,6 @@ async fn replay_requires_a_trusted_tip() {
 
 /// Clear or restore owner write access on the database files, leaving directories alone.
 fn protect(dir: &Path, on: bool) {
-    use std::os::unix::fs::PermissionsExt;
     for dir in [dir.to_path_buf(), dir.join("chain_history")] {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -236,6 +237,12 @@ async fn handoff(seal: bool) {
     }
     let mut foreign = record.clone();
     foreign.chain_id = Some(genesis.config.chain_id + 1);
+    // The node could not start on this, although backend, network and mode are right.
+    let mut unreadable = serde_json::to_value(&record).unwrap();
+    unreadable["data_epoch"] = 123.into();
+    let meta = source.join("ethrex_storage_meta.json");
+    fs::write(&meta, unreadable.to_string()).unwrap();
+    rejected(cwd, &pack, "invalid ethrex_storage_meta.json");
     write_storage_meta(&source, &foreign).unwrap();
     rejected(cwd, &pack, "ethrex_storage_meta.json disagrees");
     write_storage_meta(&source, &record).unwrap();
@@ -411,6 +418,9 @@ async fn handoff(seal: bool) {
     }
     for copy in copies {
         let copy = cwd.join(copy);
+        // Raw database files can hold leftover data, so nobody else may read them.
+        let mode = fs::metadata(&copy).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{copy:?}");
         assert_eq!(
             read_storage_meta_checked(&copy).unwrap().as_ref(),
             Some(&record)

@@ -223,22 +223,32 @@ fn publish_chunks(objects: &Path, file: &mut impl Read, bytes: u64) -> Result<Ve
     Ok(chunks)
 }
 
-// Persist each new directory entry before an object ID can escape to the caller.
+/// A temporary directory that only its owner can enter, whatever the umask. A rename keeps
+/// the mode.
+fn private_dir(parent: &Path, prefix: &str) -> Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(tempfile::Builder::new()
+        .prefix(prefix)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)?)
+}
+
+/// Create the object directory and make its name durable before an object ID can reach the caller.
 fn prepare_objects(objects: &Path) -> Result<()> {
-    let mut created = Vec::new();
-    for path in objects.ancestors() {
-        if path.as_os_str().is_empty() || path.try_exists()? {
-            break;
-        }
-        created.push(path);
-    }
     std::fs::create_dir_all(objects)?;
-    for path in created {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        File::open(parent)?.sync_all()?;
+    sync_path(objects, &mut |dir| File::open(dir)?.sync_all())
+}
+
+/// Sync the directories that hold the entries of `path`. An existing directory says nothing about
+/// that: an earlier run may have stopped between creating it and syncing its parent.
+fn sync_path(path: &Path, sync: &mut dyn FnMut(&Path) -> std::io::Result<()>) -> Result<()> {
+    let path = path.canonicalize()?;
+    for (depth, parent) in path.ancestors().skip(1).enumerate() {
+        match sync(parent) {
+            // Directories further up can belong to others. This program did not create those.
+            Err(err) if depth > 0 && err.kind() == std::io::ErrorKind::PermissionDenied => break,
+            result => result.with_context(|| format!("sync {}", parent.display()))?,
+        }
     }
     Ok(())
 }
@@ -246,9 +256,7 @@ fn prepare_objects(objects: &Path) -> Result<()> {
 fn pack(source: &Path, objects: &Path) -> Result<String> {
     let db = open(source)?;
     prepare_objects(objects)?;
-    let staging = tempfile::Builder::new()
-        .prefix(".ethrex-clone-pack-")
-        .tempdir_in(objects)?;
+    let staging = private_dir(objects, ".ethrex-clone-pack-")?;
     let snapshot = staging.path().join("state.dat");
     timed("captured state", || Ok(db.snapshot_to_file(&snapshot)?))?;
     drop(db);
@@ -463,6 +471,55 @@ mod tests {
             block_hash: format!("0x{}", hex::encode(block.hash.0)),
             state_root: format!("0x{}", hex::encode(block.state_root.0)),
         })
+    }
+
+    #[test]
+    fn staging_is_for_the_owner_only() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let staging = private_dir(tmp.path(), ".staging-")?;
+        // The default is 0777 less the umask.
+        assert_eq!(
+            staging.path().metadata()?.permissions().mode() & 0o777,
+            0o700
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn existing_object_directories_are_synced_too() -> Result<()> {
+        use std::io::{Error, ErrorKind};
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let objects = root.join("a/b/objects");
+        // As an interrupted run leaves it: created, but no parent synced.
+        std::fs::create_dir_all(&objects)?;
+        let mut synced = Vec::new();
+        sync_path(&objects, &mut |dir| {
+            synced.push(dir.to_owned());
+            Ok(())
+        })?;
+        assert_eq!(
+            synced[..3],
+            [root.join("a/b"), root.join("a"), root.clone()]
+        );
+        assert_eq!(synced.last(), Some(&PathBuf::from("/")));
+
+        // A failing sync must not be reported as success, except above what this program made.
+        assert!(sync_path(&objects, &mut |_| Err(ErrorKind::PermissionDenied.into())).is_err());
+        assert!(
+            sync_path(&objects, &mut |dir| match dir == root {
+                true => Err(Error::other("disk")),
+                false => Ok(()),
+            })
+            .is_err()
+        );
+        sync_path(&objects, &mut |dir| match dir == root {
+            true => Err(ErrorKind::PermissionDenied.into()),
+            false => Ok(()),
+        })?;
+        prepare_objects(&objects)?;
+        prepare_objects(&root.join("new/objects"))
     }
 
     #[test]
