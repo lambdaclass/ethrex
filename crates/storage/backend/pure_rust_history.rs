@@ -498,6 +498,8 @@ pub(super) struct HistoryDirHandle {
     path: PathBuf,
     #[cfg(unix)]
     dir_fd: Arc<rustix::fd::OwnedFd>,
+    /// Whether a sync of anything in the directory failed, for all clones.
+    tainted: Arc<AtomicBool>,
 }
 
 /// Left in `chain_history/` when the kernel reported that a write did not reach the disk. Linux
@@ -512,9 +514,6 @@ const TAINT_TEXT: &[u8] = b"A write to this chain history may not have reached t
 
 /// Inodes of the directories tainted since this process started.
 static TAINTED_DIRS: Mutex<BTreeSet<(u64, u64)>> = Mutex::new(BTreeSet::new());
-
-/// Whether [`TAINTED_DIRS`] may have any, for writers to look without its lock.
-static ANY_TAINTED: AtomicBool = AtomicBool::new(false);
 
 /// Directories whose next sync of a file reports an error.
 #[cfg(test)]
@@ -552,12 +551,12 @@ impl HistoryDirHandle {
 
     /// Records that what was written here may not be on disk.
     fn taint(&self, err: &dyn fmt::Display) {
+        self.tainted.store(true, Ordering::Release);
         if let Some(inode) = self.inode() {
             TAINTED_DIRS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(inode);
-            ANY_TAINTED.store(true, Ordering::Release);
         }
         let marker = self.entry_display(TAINT_FILENAME);
         // It counts as soon as it exists, whatever becomes of its text.
@@ -582,22 +581,27 @@ impl HistoryDirHandle {
 
     /// Fails while the directory is tainted.
     fn check_not_tainted(&self) -> Result<(), StoreError> {
-        self.check_not_tainted_since_start()?;
-        self.refuse_if(self.entry_exists(TAINT_FILENAME)?)
+        self.check_not_tainted_here()?;
+        let inode = self.inode();
+        if cfg!(unix) && inode.is_none() {
+            return Err(StoreError::Custom(format!(
+                "failed to identify {}",
+                self.path.display()
+            )));
+        }
+        let by_another_handle = inode.is_some_and(|inode| {
+            TAINTED_DIRS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&inode)
+        });
+        self.refuse_if(by_another_handle || self.entry_exists(TAINT_FILENAME)?)
     }
 
-    /// Fails if this process has tainted the directory. For every write and copy, also after a
+    /// Fails if this handle has tainted the directory. For every write and copy, also after a
     /// failure that left the files as they were: syncs can no longer be trusted.
-    fn check_not_tainted_since_start(&self) -> Result<(), StoreError> {
-        self.refuse_if(
-            ANY_TAINTED.load(Ordering::Acquire)
-                && self.inode().is_some_and(|inode| {
-                    TAINTED_DIRS
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .contains(&inode)
-                }),
-        )
+    fn check_not_tainted_here(&self) -> Result<(), StoreError> {
+        self.refuse_if(self.tainted.load(Ordering::Acquire))
     }
 
     fn refuse_if(&self, tainted: bool) -> Result<(), StoreError> {
@@ -640,6 +644,7 @@ impl HistoryDirHandle {
             Ok(Self {
                 path: path.to_path_buf(),
                 dir_fd: Arc::new(fd),
+                tainted: Default::default(),
             })
         }
         #[cfg(not(unix))]
@@ -658,6 +663,7 @@ impl HistoryDirHandle {
             }
             Ok(Self {
                 path: path.to_path_buf(),
+                tainted: Default::default(),
             })
         }
     }
@@ -684,6 +690,7 @@ impl HistoryDirHandle {
         Ok(Self {
             path: display_path.to_path_buf(),
             dir_fd: Arc::new(fd),
+            tainted: Default::default(),
         })
     }
 
@@ -692,6 +699,7 @@ impl HistoryDirHandle {
         Self {
             path,
             dir_fd: Arc::new(fd),
+            tainted: Default::default(),
         }
     }
 
@@ -700,6 +708,7 @@ impl HistoryDirHandle {
         Self {
             path,
             dir_fd: Arc::clone(&self.dir_fd),
+            tainted: Arc::clone(&self.tainted),
         }
     }
 
@@ -2480,7 +2489,7 @@ impl WriterState {
         snapshot: &IndexState,
     ) -> Result<(), StoreError> {
         self.check_not_poisoned()?;
-        history_dir.check_not_tainted_since_start()?;
+        history_dir.check_not_tainted_here()?;
 
         // 0. Verify the full recovery dependency set (lock, dir attachment, `format.id`,
         //    `manifest.bin`, `durable.bin`, all referenced sealed segments, pending segments,
@@ -3343,7 +3352,7 @@ impl PureRustHistoryInner {
             .lock()
             .map_err(|_| StoreError::Custom("chain history writer lock poisoned".to_string()))?;
         writer.check_not_poisoned()?;
-        self.history_dir.check_not_tainted_since_start()?;
+        self.history_dir.check_not_tainted_here()?;
 
         if ops.is_empty() {
             if let Some(hook) = pre_commit {
@@ -3685,7 +3694,7 @@ impl PureRustHistoryInner {
         force_flush_mem: bool,
     ) -> Result<(), StoreError> {
         writer.check_not_poisoned()?;
-        self.history_dir.check_not_tainted_since_start()?;
+        self.history_dir.check_not_tainted_here()?;
         let snapshot = {
             let idx = self.index.read().map_err(|_| {
                 StoreError::Custom("chain history index read lock poisoned".to_string())
@@ -4400,7 +4409,7 @@ impl StorageBackend for EthrexDbChainHistory {
                 StoreError::Custom("chain history writer lock poisoned".to_string())
             })?;
         writer.check_not_poisoned()?;
-        self.inner.history_dir.check_not_tainted_since_start()?;
+        self.inner.history_dir.check_not_tainted_here()?;
 
         // Validate destination and pin its ancestor directory descriptor BEFORE creating ANY
         // directory on disk: rejects non-empty existing directories (including RocksDB or
@@ -4566,7 +4575,7 @@ impl EthrexDbChainHistory {
     ) -> Result<crate::backend::chain_history::StagedHistoryCheckpoint, StoreError> {
         use rustix::fs::{FlockOperation, Mode, OFlags, flock, fstat, fsync, openat};
         writer.check_not_poisoned()?;
-        self.inner.history_dir.check_not_tainted_since_start()?;
+        self.inner.history_dir.check_not_tainted_here()?;
         self.inner.compact_manifest_locked(writer)?;
 
         let compacted_index = {
@@ -12673,6 +12682,7 @@ mod tests {
         // So that the next one is of a compaction.
         db.sync_wal().expect("sync");
         let path = db.inner.history_dir.path.clone();
+        let inode = db.inner.history_dir.inode().expect("inode");
         FAIL_DIR_SYNC_IN.lock().expect("lock").push(path);
         assert!(db.flush().is_err());
         assert!(FAIL_DIR_SYNC_IN.lock().expect("lock").is_empty());
@@ -12686,6 +12696,9 @@ mod tests {
             let err = result.expect_err("it must be refused").to_string();
             assert!(err.contains("may not have reached the disk"), "{err}");
         }
+        // Without the registry this handle still refuses. Another directory can get the inode.
+        assert!(TAINTED_DIRS.lock().expect("lock").remove(&inode));
+        put().expect_err("it must be refused");
     }
 
     #[test]
