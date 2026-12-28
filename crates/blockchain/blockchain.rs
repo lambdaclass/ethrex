@@ -3470,6 +3470,7 @@ struct FcuMaintenanceState {
 struct ValidatedTxHeadContext {
     header_no: BlockNumber,
     header: BlockHeader,
+    fork: Fork,
     chain_id: u64,
     is_frame_tx: bool,
     tx_cost: U256,
@@ -12391,6 +12392,7 @@ impl Blockchain {
         Ok(Some(ValidatedTxHeadContext {
             header_no,
             header,
+            fork,
             chain_id: config.chain_id,
             is_frame_tx,
             tx_cost,
@@ -12424,7 +12426,9 @@ impl Blockchain {
 
             // EIP-3607: reject txs from senders with deployed code, unless
             // the code is an EIP-7702 delegation designation (the account is
-            // still an EOA in spirit, just pointing at delegate code).
+            // still an EOA in spirit, just pointing at delegate code). Before
+            // Prague there are no delegations and the same bytes are ordinary
+            // code, so execution rejects the sender too.
             //
             // Frame transactions are exempt: EIP-8141 ("Transaction
             // origination") explicitly does NOT apply the EIP-3607 restriction
@@ -12442,7 +12446,9 @@ impl Blockchain {
                     .storage
                     .get_code_metadata(sender_acc_info.code_hash)?
                     .map(|m| m.length);
-                let is_delegation = if metadata_len == Some(EIP7702_DELEGATED_CODE_LEN as u64) {
+                let is_delegation = if ctx.fork >= Fork::Prague
+                    && metadata_len == Some(EIP7702_DELEGATED_CODE_LEN as u64)
+                {
                     // Metadata says the code is delegation-shaped; if the
                     // bytecode is then missing from the store, the DB is
                     // inconsistent — surface that as `StoreError` instead of

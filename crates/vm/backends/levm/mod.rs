@@ -28128,9 +28128,15 @@ mod reuse_tests {
         let w_none = make_prewarmed(BlockEnvReads::default());
         let mut diff_slot = real_header.clone();
         diff_slot.slot_number = Some(7);
+        let mut next_slot = real_header.clone();
+        next_slot.slot_number = Some(8);
+        let mut w_slot7 = make_prewarmed(w_slot.env_reads);
+        w_slot7.prewarm_env.as_mut().unwrap().slot_number = Some(7);
         for (w, header, fork, expected) in [
             (&w_slot, &real_header, evm_cfg.fork, true),
             (&w_slot, &diff_slot, evm_cfg.fork, false),
+            (&w_slot7, &diff_slot, evm_cfg.fork, true),
+            (&w_slot7, &next_slot, evm_cfg.fork, false),
             (&w_none, &diff_slot, evm_cfg.fork, true),
             (&w_none, &real_header, Fork::Osaka, false),
         ] {
