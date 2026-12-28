@@ -42,9 +42,52 @@ struct Table {
     ticks: Vec<u32>,
 }
 
+/// How an exchange moves the price of a pool with liquidity in ranges.
+pub trait Rules: Copy + std::fmt::Debug + Send + Sync + 'static {
+    /// The part of an input that is a fee.
+    type Fee: Copy + std::fmt::Debug + PartialEq + Send + Sync;
+    /// Binary digits of a square-root price after the point.
+    const DIGITS: i32;
+    /// Added to a tick, in spacings, to find its word of the bitmap.
+    const BIAS: i32;
+    /// Whether an input that is just enough to reach a stop can end before it. Where the next price
+    /// is worked out first, and rounded, it can.
+    const ROUNDS_BACK: bool;
+    /// The largest input the contract can count.
+    const MOST: u128;
+
+    /// Whether less than all of an input is a fee.
+    fn sane(fee: Self::Fee) -> bool;
+    /// What is left after the fee, as a share.
+    fn keep(fee: Self::Fee) -> f64;
+    fn price_at(tick: i32) -> Option<U256>;
+    /// The highest tick whose price is not above this one.
+    fn tick_at(price: U256) -> i32;
+    /// `(input including fee, output)` for moving the price all the way to `end`.
+    fn full_step(
+        price: U256,
+        end: U256,
+        liquidity: u128,
+        fee: Self::Fee,
+        down: bool,
+    ) -> Option<(u128, u128)>;
+    /// `(output, new price)` of a step that runs out of input before its end price.
+    fn partial_step(
+        price: U256,
+        liquidity: u128,
+        left: u128,
+        fee: Self::Fee,
+        down: bool,
+    ) -> Option<(u128, U256)>;
+}
+
+/// Uniswap V3 and V4, and those that copied them.
+#[derive(Clone, Copy, Debug)]
+pub struct Uniswap;
+
 #[derive(Debug)]
-struct Tables {
-    fees: Fees,
+struct Tables<R: Rules> {
+    fees: [R::Fee; 2],
     ticks: Arc<Ticks>,
     down: Table,
     up: Table,
@@ -80,10 +123,15 @@ impl Next {
     }
 }
 
+/// A Uniswap V3 or V4 pool.
+pub type V3Pool = Ranged<Uniswap>;
+/// Its state as read from storage.
+pub type V3State = RangedState<Uniswap>;
+
 /// A pool at one price. Cloning and swapping share the tables.
 #[derive(Clone, Debug)]
-pub struct V3Pool {
-    tables: Arc<Tables>,
+pub struct Ranged<R: Rules> {
+    tables: Arc<Tables<R>>,
     sqrt_price: U256,
     down: Next,
     up: Next,
@@ -103,11 +151,11 @@ pub struct Ticks {
 
 /// Pool state as read from storage.
 #[derive(Clone, Debug)]
-pub struct V3State {
+pub struct RangedState<R: Rules> {
     pub sqrt_price: U256,
     pub tick: i32,
     pub liquidity: u128,
-    pub fees: Fees,
+    pub fees: [R::Fee; 2],
     pub ticks: Arc<Ticks>,
 }
 
@@ -136,20 +184,18 @@ pub(crate) struct Stretch {
     gas: u32,
 }
 
-impl V3Pool {
+impl<R: Rules> Ranged<R> {
     /// `None` if the state is inconsistent.
-    pub fn new(s: &V3State) -> Option<Self> {
-        if s.ticks.spacing <= 0
-            || s.fees.iter().any(|fee| *fee >= FEE_UNIT)
-            || s.sqrt_price.is_zero()
+    pub fn new(s: &RangedState<R>) -> Option<Self> {
+        if s.ticks.spacing <= 0 || !s.fees.iter().all(|fee| R::sane(*fee)) || s.sqrt_price.is_zero()
         {
             return None;
         }
         if s.tick < s.ticks.lo || s.tick > s.ticks.hi {
             return None;
         }
-        let (down, down_index) = Table::build(s, true)?;
-        let (up, up_index) = Table::build(s, false)?;
+        let (down, down_index) = Table::build::<R>(s, true)?;
+        let (up, up_index) = Table::build::<R>(s, false)?;
         let pool = Self {
             tables: Arc::new(Tables {
                 fees: s.fees,
@@ -175,7 +221,7 @@ impl V3Pool {
     /// The same pool at a price read from the chain, sharing the tables. `None` if the price is
     /// outside them or `liquidity` disagrees with them: the pool has to be loaded again.
     pub fn moved_to(&self, sqrt_price: U256, tick: i32, liquidity: u128) -> Option<Self> {
-        let at = sqrt_price_at_tick(tick)?;
+        let at = R::price_at(tick)?;
         let down = self.tables.down.end.partition_point(|p| *p > at);
         let up = self.tables.up.end.partition_point(|p| *p <= at);
         // Before the first stop of a table, stops may be missing.
@@ -194,16 +240,16 @@ impl V3Pool {
 
     /// The same pool charging other fees. Costs a step per tick, but no reads. `None` if that
     /// takes the amounts beyond 128 bits: the pool has to be loaded again.
-    pub fn with_fees(&self, fees: Fees) -> Option<Self> {
-        if fees.iter().any(|fee| *fee >= FEE_UNIT) {
+    pub fn with_fees(&self, fees: [R::Fee; 2]) -> Option<Self> {
+        if !fees.iter().all(|fee| R::sane(*fee)) {
             return None;
         }
         let pool = Self {
             tables: Arc::new(Tables {
                 fees,
                 ticks: Arc::clone(&self.tables.ticks),
-                down: self.tables.down.with_fee(fees[0], true)?,
-                up: self.tables.up.with_fee(fees[1], false)?,
+                down: self.tables.down.with_fee::<R>(fees[0], true)?,
+                up: self.tables.up.with_fee::<R>(fees[1], false)?,
             }),
             sqrt_price: self.sqrt_price,
             down: Next::new(self.down.index),
@@ -220,7 +266,7 @@ impl V3Pool {
         };
         let step = next.step.unwrap_or_else(|| {
             let (end, liquidity) = (t.end.get(next.index)?, t.liquidity.get(next.index)?);
-            full_step(
+            R::full_step(
                 self.sqrt_price,
                 *end,
                 *liquidity,
@@ -242,7 +288,7 @@ impl V3Pool {
 
     /// The current tick. A swap down to a tick's price has crossed it, and is below it.
     pub fn tick(&self) -> i32 {
-        let tick = tick_at_sqrt_price(self.sqrt_price);
+        let tick = R::tick_at(self.sqrt_price);
         let next = self.tables.up.end.get(self.up.index);
         tick - i32::from(next == Some(&self.sqrt_price))
     }
@@ -263,7 +309,7 @@ impl V3Pool {
         let rest = || t.cost.last()?.checked_sub(*t.cost.get(index + 1)?);
         step.zip(rest())
             .and_then(|((cost, _), rest)| cost.checked_add(rest))
-            .map_or(0, |total| total.saturating_sub(1))
+            .map_or(0, |total| total.saturating_sub(1).min(R::MOST))
     }
 
     /// Inputs that end exactly on each stop ahead, nearest first.
@@ -275,11 +321,14 @@ impl V3Pool {
         t.cost
             .iter()
             .skip(index + 1)
-            .filter_map(|c| first.checked_add(c - base))
+            .filter_map(|c| first.checked_add(c - base).filter(|c| *c <= R::MOST))
             .collect()
     }
 
     fn land(&self, amount_in: u128, zero_for_one: bool) -> Option<Landing> {
+        if amount_in > R::MOST {
+            return None;
+        }
         let (t, index, step) = self.side(zero_for_one);
         let (first_cost, first_out) = step?;
         if amount_in < first_cost {
@@ -305,29 +354,74 @@ impl V3Pool {
         })
     }
 
-    /// `(output, price after)` once `land` has found where the input runs out.
-    fn finish(&self, l: &Landing, zero_for_one: bool) -> Option<(u128, U256)> {
+    /// `(output, price after, steps completed)` once `land` has found where the input runs out.
+    fn finish(&self, l: &Landing, zero_for_one: bool) -> Option<(u128, U256, usize)> {
         let (t, index) = if zero_for_one {
             (&self.tables.down, self.down.index)
         } else {
             (&self.tables.up, self.up.index)
         };
+        if R::ROUNDS_BACK
+            && l.done > index
+            && let Some(short) = self.short(l, zero_for_one)
+        {
+            return Some(short);
+        }
         let price = if l.done == index {
             self.sqrt_price
         } else {
             *t.end.get(l.done - 1)?
         };
         if l.left == 0 {
-            return Some((l.out, price));
+            return Some((l.out, price, l.done));
         }
-        let (out, price) = partial_step(
+        let (out, price) = R::partial_step(
             price,
             *t.liquidity.get(l.done)?,
             l.left,
             self.fee(zero_for_one),
             zero_for_one,
         )?;
-        Some((l.out.checked_add(out)?, price))
+        Some((l.out.checked_add(out)?, price, l.done))
+    }
+
+    /// The end of a swap that has just enough for its last step, but whose price, once rounded, does
+    /// not pass the stop. `None` if it does.
+    fn short(&self, l: &Landing, zero_for_one: bool) -> Option<(u128, U256, usize)> {
+        let (t, index, step) = self.side(zero_for_one);
+        let sums = |at: usize| {
+            if at == index {
+                return step;
+            }
+            let step = |sums: &[u128]| sums.get(at + 1)?.checked_sub(*sums.get(at)?);
+            Some((step(&t.cost)?, step(&t.out)?))
+        };
+        // Where there is no liquidity, steps cost nothing.
+        let mut last = l.done - 1;
+        while last > index && sums(last)?.0 == 0 {
+            last -= 1;
+        }
+        let (cost, out) = sums(last)?;
+        // Prices are rounded to 94 digits or so, and no step is shorter than a part in 2^21.
+        if l.left > (cost >> 60) + 4 {
+            return None;
+        }
+        let from = if last == index {
+            self.sqrt_price
+        } else {
+            *t.end.get(last - 1)?
+        };
+        let (left, fee) = (l.left.checked_add(cost)?, self.fee(zero_for_one));
+        let (real, price) =
+            R::partial_step(from, *t.liquidity.get(last)?, left, fee, zero_for_one)?;
+        let end = *t.end.get(last)?;
+        let passes = if zero_for_one {
+            price < end
+        } else {
+            price > end
+        };
+        let done = last + usize::from(price == end);
+        (!passes).then_some(((l.out - out).checked_add(real)?, price, done))
     }
 
     /// Gas that a swap of this size takes beyond the smallest one.
@@ -348,17 +442,17 @@ impl V3Pool {
     /// Output for an exact input, and the pool after that swap. Shares the tables.
     pub fn swap(&self, amount_in: u128, zero_for_one: bool) -> Option<(u128, Self)> {
         let l = self.land(amount_in, zero_for_one)?;
-        let (out, price) = self.finish(&l, zero_for_one)?;
+        let (out, price, done) = self.finish(&l, zero_for_one)?;
         let index = if zero_for_one { self.down } else { self.up }.index;
-        if price == self.sqrt_price && l.done == index {
+        if price == self.sqrt_price && done == index {
             return Some((out, self.clone())); // Too small to move the price.
         }
         // Turning back, the next stop may be the one just crossed: a step of zero length that
         // restores its liquidity.
         let (down, up) = if zero_for_one {
-            (l.done, self.tables.up.end.partition_point(|p| *p < price))
+            (done, self.tables.up.end.partition_point(|p| *p < price))
         } else {
-            (self.tables.down.end.partition_point(|p| *p > price), l.done)
+            (self.tables.down.end.partition_point(|p| *p > price), done)
         };
         let pool = Self {
             tables: Arc::clone(&self.tables),
@@ -369,21 +463,21 @@ impl V3Pool {
         Some((out, pool))
     }
 
-    pub fn fees(&self) -> Fees {
+    pub fn fees(&self) -> [R::Fee; 2] {
         self.tables.fees
     }
 
-    fn fee(&self, zero_for_one: bool) -> u32 {
+    fn fee(&self, zero_for_one: bool) -> R::Fee {
         self.tables.fees[usize::from(!zero_for_one)]
     }
 
     fn keep(&self, zero_for_one: bool) -> f64 {
-        1.0 - f64::from(self.fee(zero_for_one)) / f64::from(FEE_UNIT)
+        R::keep(self.fee(zero_for_one))
     }
 
     /// Approximate output per unit of input for the first unit, after the fee.
     pub(crate) fn rate(&self, zero_for_one: bool) -> f64 {
-        let price = root(self.sqrt_price).powi(2);
+        let price = root::<R>(self.sqrt_price).powi(2);
         self.keep(zero_for_one) * if zero_for_one { price } else { 1.0 / price }
     }
 
@@ -430,7 +524,7 @@ impl V3Pool {
         }
         .max(index);
         let (from, input, output) = if passed == index {
-            (root(self.sqrt_price), 0.0, 0.0)
+            (root::<R>(self.sqrt_price), 0.0, 0.0)
         } else {
             let Some((cost, out)) = step else {
                 return Stretch::default();
@@ -468,10 +562,10 @@ impl V3Pool {
         let fee = self.fee(zero_for_one);
         let (mut price, mut left, mut out) = (self.sqrt_price, amount_in, 0u128);
         for (end, liquidity) in t.end.iter().zip(&t.liquidity).skip(index) {
-            let (cost, step_out) = full_step(price, *end, *liquidity, fee, zero_for_one)?;
+            let (cost, step_out) = R::full_step(price, *end, *liquidity, fee, zero_for_one)?;
             if cost > left {
                 return out
-                    .checked_add(partial_step(price, *liquidity, left, fee, zero_for_one)?.0);
+                    .checked_add(R::partial_step(price, *liquidity, left, fee, zero_for_one)?.0);
             }
             left -= cost;
             out = out.checked_add(step_out)?;
@@ -486,7 +580,7 @@ impl V3Pool {
 
 impl Table {
     /// The table, and the index of the next stop from the current tick.
-    fn build(s: &V3State, down: bool) -> Option<(Self, usize)> {
+    fn build<R: Rules>(s: &RangedState<R>, down: bool) -> Option<(Self, usize)> {
         // Word edges: the lowest tick of a word going down, the highest going up.
         let edge = if down { 0 } else { WORD - 1 };
         let Ticks {
@@ -496,12 +590,15 @@ impl Table {
             ref list,
         } = *s.ticks;
         let loaded = |t: i32| t >= lo && t <= hi;
-        let first_word = lo.div_euclid(spacing).div_euclid(WORD);
-        let last_word = hi.div_euclid(spacing).div_euclid(WORD);
+        let [first_word, last_word] =
+            [lo, hi].map(|tick| (tick.div_euclid(spacing) + R::BIAS).div_euclid(WORD));
         let mut stops: Vec<(i32, i128)> =
             list.iter().copied().filter(|(t, _)| loaded(*t)).collect();
         for word in first_word..=last_word {
-            let t = (word * WORD + edge) * spacing;
+            // The edges of a word can lie past the last tick.
+            let Some(t) = (word * WORD + edge - R::BIAS).checked_mul(spacing) else {
+                continue;
+            };
             if loaded(t) && list.binary_search_by_key(&t, |(t, _)| *t).is_err() {
                 stops.push((t, 0));
             }
@@ -533,11 +630,11 @@ impl Table {
             if ahead && index.is_none() {
                 index = Some(t.end.len());
             }
-            let end = sqrt_price_at_tick(tick)?;
+            let end = R::price_at(tick)?;
             // The first stop has no step before it.
             let sums = price
                 .map_or(Some((0, 0)), |p| {
-                    full_step(p, end, liquidity, s.fees[usize::from(!down)], down)
+                    R::full_step(p, end, liquidity, s.fees[usize::from(!down)], down)
                 })
                 .and_then(|(c, o)| {
                     Some((
@@ -560,7 +657,7 @@ impl Table {
                 (None, Some(_)) => break,
             };
             t.end.push(end);
-            t.root.push(root(end));
+            t.root.push(root::<R>(end));
             t.liquidity.push(liquidity);
             t.ticks.push(ticks);
             ticks += u32::from(net != 0);
@@ -583,10 +680,10 @@ impl Table {
         })
     }
 
-    fn with_fee(&self, fee: u32, down: bool) -> Option<Self> {
+    fn with_fee<R: Rules>(&self, fee: R::Fee, down: bool) -> Option<Self> {
         let mut cost = vec![0u128; self.cost.len().min(2)];
         for (ends, liquidity) in self.end.windows(2).zip(self.liquidity.get(1..)?) {
-            let (step, _) = full_step(ends[0], ends[1], *liquidity, fee, down)?;
+            let (step, _) = R::full_step(ends[0], ends[1], *liquidity, fee, down)?;
             cost.push(cost.last()?.checked_add(step)?);
         }
         Some(Self {
@@ -600,8 +697,8 @@ impl Table {
     }
 }
 
-fn root(sqrt_price: U256) -> f64 {
-    f64::from(sqrt_price) / 2f64.powi(96)
+fn root<R: Rules>(sqrt_price: U256) -> f64 {
+    f64::from(sqrt_price) / 2f64.powi(R::DIGITS)
 }
 
 /// Token0 between two prices, `lo <= hi`.
@@ -625,56 +722,78 @@ fn amount1(lo: U256, hi: U256, liquidity: u128, round_up: bool) -> Option<U256> 
     }
 }
 
-/// `(input including fee, output)` for moving the price all the way to `end`.
-fn full_step(
-    price: U256,
-    end: U256,
-    liquidity: u128,
-    fee: u32,
-    down: bool,
-) -> Option<(u128, u128)> {
-    let (input, output) = if down {
-        (
-            amount0(end, price, liquidity, true)?,
-            amount1(end, price, liquidity, false)?,
-        )
-    } else {
-        (
-            amount1(price, end, liquidity, true)?,
-            amount0(price, end, liquidity, false)?,
-        )
-    };
-    let fee_paid = mul_div_up(input, U256::from(fee), U256::from(FEE_UNIT - fee))?;
-    Some((
-        u128::try_from(input.checked_add(fee_paid)?).ok()?,
-        u128::try_from(output).ok()?,
-    ))
-}
+impl Rules for Uniswap {
+    type Fee = u32;
+    const DIGITS: i32 = 96;
+    const BIAS: i32 = 0;
+    const ROUNDS_BACK: bool = false;
+    const MOST: u128 = u128::MAX;
 
-/// `(output, new price)` of a step that runs out of input before its end price.
-fn partial_step(
-    price: U256,
-    liquidity: u128,
-    left: u128,
-    fee: u32,
-    down: bool,
-) -> Option<(u128, U256)> {
-    let input = U256::from(left) * U256::from(FEE_UNIT - fee) / U256::from(FEE_UNIT);
-    let (output, next) = if down {
-        let scaled = U256::from(liquidity) << 96;
-        let den = input.checked_mul(price).and_then(|p| p.checked_add(scaled));
-        let next = match den {
-            Some(den) => mul_div_up(scaled, price, den)?,
-            None => div_up(scaled, scaled.checked_div(price)?.checked_add(input)?)?,
+    fn sane(fee: u32) -> bool {
+        fee < FEE_UNIT
+    }
+
+    fn keep(fee: u32) -> f64 {
+        1.0 - f64::from(fee) / f64::from(FEE_UNIT)
+    }
+
+    fn price_at(tick: i32) -> Option<U256> {
+        sqrt_price_at_tick(tick)
+    }
+
+    fn tick_at(price: U256) -> i32 {
+        tick_at_sqrt_price(price)
+    }
+
+    fn full_step(
+        price: U256,
+        end: U256,
+        liquidity: u128,
+        fee: u32,
+        down: bool,
+    ) -> Option<(u128, u128)> {
+        let (input, output) = if down {
+            (
+                amount0(end, price, liquidity, true)?,
+                amount1(end, price, liquidity, false)?,
+            )
+        } else {
+            (
+                amount1(price, end, liquidity, true)?,
+                amount0(price, end, liquidity, false)?,
+            )
         };
-        (amount1(next, price, liquidity, false)?, next)
-    } else {
-        // `input` is at most 128 bits, so the shift cannot overflow.
-        let shifted: U256 = input << 96;
-        let next = price.checked_add(shifted.checked_div(U256::from(liquidity))?)?;
-        (amount0(price, next, liquidity, false)?, next)
-    };
-    Some((u128::try_from(output).ok()?, next))
+        let fee_paid = mul_div_up(input, U256::from(fee), U256::from(FEE_UNIT - fee))?;
+        Some((
+            u128::try_from(input.checked_add(fee_paid)?).ok()?,
+            u128::try_from(output).ok()?,
+        ))
+    }
+
+    fn partial_step(
+        price: U256,
+        liquidity: u128,
+        left: u128,
+        fee: u32,
+        down: bool,
+    ) -> Option<(u128, U256)> {
+        let input = U256::from(left) * U256::from(FEE_UNIT - fee) / U256::from(FEE_UNIT);
+        let (output, next) = if down {
+            let scaled = U256::from(liquidity) << 96;
+            let den = input.checked_mul(price).and_then(|p| p.checked_add(scaled));
+            let next = match den {
+                Some(den) => mul_div_up(scaled, price, den)?,
+                None => div_up(scaled, scaled.checked_div(price)?.checked_add(input)?)?,
+            };
+            (amount1(next, price, liquidity, false)?, next)
+        } else {
+            // `input` is at most 128 bits, so the shift cannot overflow.
+            let shifted: U256 = input << 96;
+            let next = price.checked_add(shifted.checked_div(U256::from(liquidity))?)?;
+            (amount0(price, next, liquidity, false)?, next)
+        };
+        Some((u128::try_from(output).ok()?, next))
+    }
 }
 
 #[cfg(test)]
