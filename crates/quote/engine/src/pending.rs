@@ -27,12 +27,12 @@ use ethrex_common::{
     Address, Bloom, BloomInput, H256, U256,
     types::{
         AccountInfo, AccountUpdate, BlockHeader, ELASTICITY_MULTIPLIER, Log, MempoolTransaction,
-        calculate_base_fee_per_gas,
+        Transaction, calculate_base_fee_per_gas,
     },
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_storage::StateView;
-use ethrex_vm::{Evm, VmDatabase};
+use ethrex_vm::{Evm, VmDatabase, check_2d_gas_allowance};
 use std::{
     collections::{BTreeMap, BinaryHeap, HashSet},
     sync::Arc,
@@ -76,6 +76,38 @@ pub enum AheadError {
     OtherBlock(u64),
     #[error("block {0} is not built on the block of the quotes")]
     OtherParent(u64),
+}
+
+/// The gas left in a block, counted as the builder does. From Amsterdam on, gas for new state has a
+/// limit of its own, and refunds do not make room.
+struct Room {
+    amsterdam: bool,
+    limit: u64,
+    regular: u64,
+    state: u64,
+}
+
+impl Room {
+    /// Whether a transaction may use all it asks for.
+    fn fits(&self, transaction: &Transaction) -> bool {
+        if self.amsterdam {
+            check_2d_gas_allowance(transaction, self.regular, self.state, self.limit).is_ok()
+        } else {
+            let used = self.regular + self.state;
+            transaction.gas_limit() <= self.limit.saturating_sub(used)
+        }
+    }
+
+    /// Counts what one used, `state` of it for new state. Tells if there was room.
+    fn take(&mut self, used: u64, state: u64) -> bool {
+        let regular = self.regular.saturating_add(used.saturating_sub(state));
+        let state = self.state.saturating_add(state);
+        if self.amsterdam && regular.max(state) > self.limit {
+            return false;
+        }
+        (self.regular, self.state) = (regular, state);
+        true
+    }
 }
 
 impl QuoteEngine {
@@ -232,11 +264,20 @@ impl QuoteEngine {
         let mut vm = Evm::new_for_l1(state.clone(), Arc::new(NativeCrypto));
         let mut logs = Vec::new();
         let mut gas = 0;
+        let mut room = Room {
+            amsterdam: self
+                .store
+                .get_chain_config()
+                .is_amsterdam_activated(next.timestamp),
+            limit: next.gas_limit,
+            regular: 0,
+            state: 0,
+        };
         let mut ran = 0;
         let mut stuck = HashSet::new();
         for pending in transactions {
             let (transaction, sender) = (pending.transaction(), pending.sender());
-            let full = gas + transaction.gas_limit() > next.gas_limit;
+            let full = !room.fits(transaction);
             if !all {
                 if started.elapsed() > PATIENCE {
                     break;
@@ -254,6 +295,17 @@ impl QuoteEngine {
                 ));
             }
             match vm.execute_tx(transaction, &next, &mut gas, sender) {
+                // It took more than there is, which only shows afterwards.
+                Ok((_, report)) if !room.take(report.gas_used, report.state_gas_used) => {
+                    vm.undo_last_tx()
+                        .map_err(|error| QuoteError::Vm(error.to_string()))?;
+                    if all {
+                        let reason = "the block is full".to_owned();
+                        let hash = transaction.hash(&NativeCrypto);
+                        return Err(AheadError::CannotRun(hash, reason));
+                    }
+                    stuck.insert(sender);
+                }
                 Ok((receipt, _)) => {
                     logs.extend(receipt.logs);
                     ran += 1;
@@ -481,5 +533,34 @@ mod tests {
             .map(|t| (t.sender().0[0], t.transaction().nonce()))
             .collect();
         assert_eq!(order, [(2, 7), (1, 0), (1, 1), (2, 8)]);
+    }
+
+    #[test]
+    fn room_is_counted_as_the_builder_does() {
+        let asks = |gas_limit| {
+            Transaction::EIP1559Transaction(EIP1559Transaction {
+                gas_limit,
+                ..Default::default()
+            })
+        };
+        let mut before = Room {
+            amsterdam: false,
+            limit: 100,
+            regular: 0,
+            state: 0,
+        };
+        assert!(before.take(60, 0));
+        assert!(before.fits(&asks(40)) && !before.fits(&asks(41)));
+        // New state has as much room again, but what a transaction asks for has to fit in both.
+        let mut room = Room {
+            amsterdam: true,
+            ..before
+        };
+        (room.regular, room.state) = (0, 0);
+        assert!(room.take(90, 70));
+        assert_eq!((room.regular, room.state), (20, 70));
+        assert!(room.fits(&asks(30)) && !room.fits(&asks(31)));
+        assert!(!room.take(31, 31));
+        assert_eq!((room.regular, room.state), (20, 70));
     }
 }

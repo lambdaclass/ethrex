@@ -49,6 +49,9 @@ struct Table {
     /// The stop before the first, if that and all before it are left out because amounts there have
     /// more than 128 bits. Prices up to there cannot be placed.
     start: Option<Root>,
+    /// The stop after the last, and the liquidity on the way there, if getting to it takes amounts of
+    /// more than 128 bits. A swap can still end before it.
+    beyond: Option<(Root, u128)>,
 }
 
 /// One stop of a table being made: what was summed up to there.
@@ -180,8 +183,8 @@ pub fn v4_fees(pool: u32, protocol: u32) -> Fees {
     })
 }
 
-/// Input and output to reach the next stop from the current price. `None` when they exceed 128
-/// bits, which no quote can reach.
+/// Input and output to reach the next stop from the current price. `None` if there is none, or
+/// when they exceed 128 bits: no quote gets there, but one can end before it.
 type Step = Option<(u128, u128)>;
 
 /// The next stop in one direction. `step` is worked out when first asked for: after a swap or a new
@@ -267,6 +270,8 @@ struct Landing {
     done: usize,
     left: u128,
     out: u128,
+    /// Whether nobody knows if what is left gets to the next stop.
+    open: bool,
 }
 
 /// Part of a pool with the same liquidity all along, for the route search. Prices are square
@@ -349,7 +354,7 @@ impl<R: Rules> Ranged<R> {
             down: Next::new(down),
             up: Next::new(up),
         };
-        let agrees = |t: &Table, i: usize| t.liquidity.get(i) == Some(&liquidity);
+        let agrees = |t: &Table, i: usize| t.step(i).is_some_and(|(_, there)| there == liquidity);
         (agrees(&self.tables.down, down) && agrees(&self.tables.up, up)).then_some(pool)
     }
 
@@ -373,6 +378,7 @@ impl<R: Rules> Ranged<R> {
         Some(pool.prepared())
     }
 
+    #[inline]
     fn side(&self, zero_for_one: bool) -> (&Table, usize, Step) {
         let (t, next) = if zero_for_one {
             (&self.tables.down, &self.down)
@@ -380,11 +386,11 @@ impl<R: Rules> Ranged<R> {
             (&self.tables.up, &self.up)
         };
         let step = || {
-            let (end, liquidity) = (t.end.get(next.index)?, t.liquidity.get(next.index)?);
+            let (end, liquidity) = t.step(next.index)?;
             R::full_step(
                 self.sqrt_price,
                 end.get(),
-                *liquidity,
+                liquidity,
                 self.fee(zero_for_one),
                 zero_for_one,
             )
@@ -414,17 +420,24 @@ impl<R: Rules> Ranged<R> {
 
     /// Liquidity in range at the current price.
     pub fn liquidity(&self) -> Option<u128> {
-        self.tables
-            .down
-            .liquidity
-            .get(self.down.index)
-            .or_else(|| self.tables.up.liquidity.get(self.up.index))
-            .copied()
+        let down = self.tables.down.step(self.down.index);
+        let next = down.or_else(|| self.tables.up.step(self.up.index));
+        next.map(|(_, liquidity)| liquidity)
     }
 
-    /// Largest input this pool can quote from the ticks it was given.
+    /// Largest input this pool can quote from the ticks it was given, or one less.
     pub fn max_in(&self, zero_for_one: bool) -> u128 {
         let (t, index, step) = self.side(zero_for_one);
+        // Where a swap has to stop on the way, only trying tells how far it gets.
+        if t.beyond.is_some() || step.is_none() && t.step(index).is_some() {
+            let fits = |amount: u128| self.quote(amount, zero_for_one).is_some();
+            let (mut good, mut bad) = (0, R::MOST);
+            while bad - good > 1 {
+                let middle = good + (bad - good) / 2;
+                *if fits(middle) { &mut good } else { &mut bad } = middle;
+            }
+            return good;
+        }
         let rest = || t.cost.last()?.checked_sub(*t.cost.get(index + 1)?);
         step.zip(rest())
             .and_then(|((cost, _), rest)| cost.checked_add(rest))
@@ -444,36 +457,74 @@ impl<R: Rules> Ranged<R> {
             .collect()
     }
 
+    #[inline]
     fn land(&self, amount_in: u128, zero_for_one: bool) -> Option<Landing> {
         if amount_in > R::MOST {
             return None;
         }
         let (t, index, step) = self.side(zero_for_one);
-        let (first_cost, first_out) = step?;
+        let Some((first_cost, first_out)) = step else {
+            // Too much to get to the next stop, if there is one.
+            return t.step(index).map(|_| Landing {
+                done: index,
+                left: amount_in,
+                out: 0,
+                open: true,
+            });
+        };
         if amount_in < first_cost {
             return Some(Landing {
                 done: index,
                 left: amount_in,
                 out: 0,
+                open: false,
             });
         }
         let base = index + 1;
-        let target = (amount_in - first_cost).checked_add(*t.cost.get(base)?)?;
+        let rest = amount_in - first_cost;
+        let Some(target) = rest.checked_add(*t.cost.get(base)?) else {
+            return self.land_far(rest, first_out, zero_for_one);
+        };
         // First entry >= target. Equal means the input runs out exactly there.
         let at = base + t.cost.get(base..)?.partition_point(|c| *c < target);
-        let done = if *t.cost.get(at)? == target {
-            at
-        } else {
-            at - 1
+        let Some(cost) = t.cost.get(at) else {
+            return self.land_far(rest, first_out, zero_for_one);
         };
+        let done = if *cost == target { at } else { at - 1 };
         Some(Landing {
             done,
             left: target - t.cost.get(done)?,
             out: (t.out.get(done)? - t.out.get(base)?).checked_add(first_out)?,
+            open: false,
+        })
+    }
+
+    /// The same past the next stop, where the sums from the start of the table are too large or end.
+    #[cold]
+    fn land_far(&self, rest: u128, first_out: u128, zero_for_one: bool) -> Option<Landing> {
+        let (t, index, _) = self.side(zero_for_one);
+        let base = index + 1;
+        let ahead = t.cost.get(base..)?;
+        let from = *ahead.first()?;
+        let at = ahead.partition_point(|cost| *cost - from < rest);
+        let done = match ahead.get(at) {
+            Some(cost) if *cost - from == rest => base + at,
+            Some(_) => base + at - 1,
+            None => {
+                t.beyond?;
+                base + at - 1
+            }
+        };
+        Some(Landing {
+            done,
+            left: rest - (t.cost.get(done)? - from),
+            out: (t.out.get(done)? - t.out.get(base)?).checked_add(first_out)?,
+            open: done == t.end.len(),
         })
     }
 
     /// `(output, price after, steps completed)` once `land` has found where the input runs out.
+    #[inline]
     fn finish(&self, l: &Landing, zero_for_one: bool) -> Option<(u128, U256, usize)> {
         let (t, index) = if zero_for_one {
             (&self.tables.down, self.down.index)
@@ -494,14 +545,31 @@ impl<R: Rules> Ranged<R> {
         if l.left == 0 {
             return Some((l.out, price, l.done));
         }
-        let (out, price) = R::partial_step(
-            price,
-            *t.liquidity.get(l.done)?,
-            l.left,
-            self.fee(zero_for_one),
-            zero_for_one,
-        )?;
+        let fee = self.fee(zero_for_one);
+        if l.open {
+            return self.finish_open(l, price, zero_for_one);
+        }
+        let liquidity = *t.liquidity.get(l.done)?;
+        let (out, price) = R::partial_step(price, liquidity, l.left, fee, zero_for_one)?;
         Some((l.out.checked_add(out)?, price, l.done))
+    }
+
+    /// The last step where the amounts to its stop are too much to count. They can still end the swap,
+    /// or not: then nobody knows what comes after.
+    #[cold]
+    fn finish_open(
+        &self,
+        l: &Landing,
+        price: U256,
+        zero_for_one: bool,
+    ) -> Option<(u128, U256, usize)> {
+        let (t, _, _) = self.side(zero_for_one);
+        let (end, liquidity) = t.step(l.done)?;
+        let fee = self.fee(zero_for_one);
+        let (out, price) = R::partial_step(price, liquidity, l.left, fee, zero_for_one)?;
+        let end = end.get();
+        let short = price != end && !passes(price, end, zero_for_one);
+        Some((l.out.checked_add(out).filter(|_| short)?, price, l.done))
     }
 
     /// Where a swap ends that stays at a stop instead of passing it: its next price is worked out
@@ -699,7 +767,12 @@ impl<R: Rules> Ranged<R> {
             .filter(ahead)
         {
             let (end, liquidity) = (&R::price_at(stop)?, &within);
-            let (cost, step_out) = R::full_step(price, *end, *liquidity, fee, zero_for_one)?;
+            let Some((cost, step_out)) = R::full_step(price, *end, *liquidity, fee, zero_for_one)
+            else {
+                let (last, next) = R::partial_step(price, *liquidity, left, fee, zero_for_one)?;
+                let short = next != *end && !passes(next, *end, zero_for_one);
+                return out.checked_add(last).filter(|_| short);
+            };
             let ends = if R::ROUNDS_BACK {
                 let next = R::partial_step(price, *liquidity, left, fee, zero_for_one);
                 next.filter(|(_, next)| !passes(*next, *end, zero_for_one))
@@ -798,6 +871,7 @@ impl Table {
         let mut price = None;
         let mut ticks = 0;
         let mut start = None;
+        let mut beyond = None;
         let last = stops.len().saturating_sub(1);
         for (i, (tick, net)) in stops.into_iter().enumerate() {
             let ahead = if down { tick <= s.tick } else { tick > s.tick };
@@ -808,21 +882,41 @@ impl Table {
                 continue;
             }
             let end = R::price_at(tick)?;
-            let before = table
-                .last()
-                .map_or((0, 0), |before| (before.cost, before.out));
             // The first stop has no step before it.
-            let sums = price
-                .map_or(Some((0, 0)), |p| {
-                    R::full_step(p, end, liquidity, s.fees[usize::from(!down)], down)
-                })
-                .and_then(|(c, o)| Some((before.0.checked_add(c)?, before.1.checked_add(o)?)));
+            let step = price.map_or(Some((0, 0)), |p| {
+                R::full_step(p, end, liquidity, s.fees[usize::from(!down)], down)
+            });
+            let add = |table: &[Stop]| {
+                let before = table.last().map_or((0, 0), |stop| (stop.cost, stop.out));
+                let (cost, out) = step?;
+                Some((before.0.checked_add(cost)?, before.1.checked_add(out)?))
+            };
+            let mut sums = add(&table);
+            // It can be what lies behind us that makes the sums too large. Then they start here.
+            if sums.is_none()
+                && step.is_some()
+                && let Some(i @ 1..) = index.filter(|i| *i < table.len())
+            {
+                start = Some(table[i - 1].end);
+                table.drain(..i);
+                index = Some(0);
+                let (cost, out) = (table[0].cost, table[0].out);
+                for stop in &mut table {
+                    stop.cost -= cost;
+                    stop.out -= out;
+                    stop.reach = stop.reach.saturating_sub(cost);
+                }
+                sums = add(&table);
+            }
             let (cost, out) = match (sums, index) {
                 (Some(sums), _) => sums,
                 // Amounts beyond 128 bits. Ahead: end the table. Behind us, or on the way we are on:
                 // start it again here. We may be past most of that way, so what is left of it is
                 // worked out from the price.
-                (None, Some(i)) if i < table.len() => break,
+                (None, Some(i)) if i < table.len() => {
+                    beyond = Some((Root::new(end)?, liquidity));
+                    break;
+                }
                 (None, _) => {
                     table.clear();
                     index = index.map(|_| 0);
@@ -863,8 +957,17 @@ impl Table {
                 false => Box::default(),
             },
             start,
+            beyond,
         };
         Some((t, index))
+    }
+
+    /// A stop and the liquidity on the way to it.
+    fn step(&self, index: usize) -> Option<(Root, u128)> {
+        let there = self.end.get(index).zip(self.liquidity.get(index));
+        there
+            .map(|(end, liquidity)| (*end, *liquidity))
+            .or_else(|| self.beyond.filter(|_| index == self.end.len()))
     }
 
     /// Whether a price is past all that was left out of the table.
@@ -905,6 +1008,7 @@ impl Table {
             ticks: self.ticks.clone(),
             reach: reach.into(),
             start: self.start,
+            beyond: self.beyond,
         })
     }
 }
@@ -914,6 +1018,7 @@ fn root<R: Rules>(sqrt_price: U256) -> f64 {
 }
 
 /// Token0 between two prices, `lo <= hi`.
+#[inline]
 fn amount0(lo: U256, hi: U256, liquidity: u128, round_up: bool) -> Option<U256> {
     let scaled = U256::from(liquidity) << 96;
     let diff = hi.checked_sub(lo)?;
@@ -925,6 +1030,7 @@ fn amount0(lo: U256, hi: U256, liquidity: u128, round_up: bool) -> Option<U256> 
 }
 
 /// Token1 between two prices, `lo <= hi`.
+#[inline]
 fn amount1(lo: U256, hi: U256, liquidity: u128, round_up: bool) -> Option<U256> {
     let (l, diff, q96) = (U256::from(liquidity), hi.checked_sub(lo)?, U256::ONE << 96);
     if round_up {
@@ -982,6 +1088,7 @@ impl Rules for Uniswap {
         ))
     }
 
+    #[inline]
     fn partial_step(
         price: U256,
         liquidity: u128,
@@ -1100,6 +1207,36 @@ mod tests {
         assert!(compared > 50_000 && empty > 40, "{compared} {empty}");
     }
 
+    /// A swap that ends long before a stop that takes more than 128 bits to get to.
+    #[test]
+    fn swaps_can_end_before_a_stop_too_far_to_count() {
+        let liquidity = 10u128.pow(33);
+        let pool = V3Pool::new(&V3State {
+            sqrt_price: sqrt_price_at_tick(400_000).unwrap(),
+            tick: 400_000,
+            liquidity,
+            fees: [3_000; 2],
+            ticks: Arc::new(Ticks {
+                spacing: 60,
+                lo: 384_000,
+                hi: 414_660,
+                list: vec![
+                    (399_900, liquidity as i128),
+                    (400_080, -(liquidity as i128)),
+                ],
+            }),
+        })
+        .unwrap();
+        // Worked out apart from this code, with whole numbers of any size.
+        let out = Some(234_210_253_085_485_460_883_084_708_064);
+        assert_eq!(pool.quote(1_000_000_000_000, true), out);
+        assert_eq!(pool.quote_by_walking(1_000_000_000_000, true), out);
+        let most = pool.max_in(true);
+        assert!(most > 1_000_000_000_000);
+        assert!(pool.quote(most, true).is_some());
+        assert_eq!(pool.quote(most + 1, true), None);
+    }
+
     /// Steps of more than 128 bits. The one that the price is in must not count as free once the
     /// price has left it, as a table that is used again would have it.
     #[test]
@@ -1144,12 +1281,13 @@ mod tests {
             let mut place = || middle + random(300) as i32 * spacing - 30_000 + random(200) as i32;
             let (from, to) = (state(place()), state(place()));
             let pool = V3Pool::new(&from).unwrap();
-            let mut others = Vec::new();
+            // New tables answer all that the contract does.
+            let mut others = vec![(pool.clone(), true), (V3Pool::new(&to).unwrap(), true)];
             // A table used again says what a new one does, or nothing.
             match pool.moved_to(to.sqrt_price, to.tick, to.liquidity) {
                 Some(pool) => {
                     moved += 1;
-                    others.push(pool);
+                    others.push((pool, false));
                 }
                 None => none += 1,
             }
@@ -1158,22 +1296,26 @@ mod tests {
                 for part in [1, 2, 1_000] {
                     if let Some((_, after)) = pool.swap((most / part).max(1), side) {
                         turned += 1;
-                        others.push(after);
+                        others.push((after, false));
                     }
                 }
             }
-            for other in others {
+            for (other, new) in others {
                 for side in [true, false] {
                     for bit in (0..127).step_by(3) {
                         let amount = 1u128 << bit;
-                        if let Some(out) = other.quote(amount, side) {
-                            assert_eq!(
-                                Some(out),
-                                other.quote_by_walking(amount, side),
-                                "{other:?}"
-                            );
-                            compared += 1;
-                        }
+                        let quote = other.quote(amount, side);
+                        let walk = other.quote_by_walking(amount, side);
+                        // One used again can end where a new one goes on.
+                        let table = [&other.tables.up, &other.tables.down][usize::from(side)];
+                        let ended = !new && quote.is_none() && table.beyond.is_some();
+                        assert!(
+                            ended || quote == walk,
+                            "{amount} {side} {quote:?} {walk:?} {table:?} {:?} {:?}",
+                            other.down,
+                            other.up
+                        );
+                        compared += usize::from(quote.is_some());
                     }
                 }
             }

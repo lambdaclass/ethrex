@@ -534,7 +534,6 @@ fn selector(signature: &str) -> [u8; 4] {
 pub(crate) struct Bench<'a> {
     engine: &'a QuoteEngine,
     state: ReplayedVmDatabase<StoreVmDatabase>,
-    head: u64,
     next: BlockHeader,
     /// It has changes that are in no block yet.
     ahead: bool,
@@ -561,7 +560,6 @@ impl<'a> Bench<'a> {
             ahead: !changes.is_empty(),
             engine,
             state: ReplayedVmDatabase::new(state, changes),
-            head: head.number,
             next,
         })
     }
@@ -579,15 +577,22 @@ impl<'a> Bench<'a> {
                 pinned_apart(&engine.store, head)?,
                 ahead.changes.clone(),
             ),
-            // So that contracts get the hash of its parent.
-            head: built.number,
             next: built.clone(),
             ahead: true,
         })
     }
 
+    fn overlaid(
+        &self,
+        overrides: Overrides,
+    ) -> OverlaidVmDatabase<ReplayedVmDatabase<StoreVmDatabase>> {
+        // Blocks from this one on have no hash yet. Its parent has one.
+        let first = self.next.number;
+        OverlaidVmDatabase::new(self.state.clone(), Arc::new(overrides), first)
+    }
+
     fn vm(&self, overrides: Overrides) -> Evm {
-        let state = OverlaidVmDatabase::new(self.state.clone(), Arc::new(overrides), self.head);
+        let state = self.overlaid(overrides);
         Evm::new_for_l1(state, Arc::new(NativeCrypto))
     }
 
@@ -721,7 +726,7 @@ impl<'a> Bench<'a> {
     pub fn sampler(&self, pool: &Pool, zero_for_one: bool) -> Option<Sampler> {
         let (overrides, mut tx) = self.alone(pool, zero_for_one, MOST).ok()?;
         tx.gas = Some(SWAP_GAS + SAMPLE_GAS);
-        let state = OverlaidVmDatabase::new(self.state.clone(), Arc::new(overrides), self.head);
+        let state = self.overlaid(overrides);
         let state: DynVmDatabase = Box::new(state);
         Some(Sampler {
             state: Arc::new(CachingDatabase::new(Arc::new(state), true)),

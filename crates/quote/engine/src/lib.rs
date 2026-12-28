@@ -972,6 +972,25 @@ impl QuoteEngine {
         more: Option<More>,
         known: &mut Known,
     ) -> Result<(Vec<Pool>, Update), QuoteError> {
+        // What is noted of Curve's pools belongs to the pools that come out. Without those, the next
+        // try starts from the old ones.
+        let curve = known.curve.clone();
+        let followed = self.follow_on(old, blocks, view, next, more, known);
+        if followed.is_err() {
+            known.curve = curve;
+        }
+        followed
+    }
+
+    fn follow_on(
+        &self,
+        old: &[Pool],
+        blocks: &[Block],
+        view: &View,
+        next: &mut NextBlock,
+        more: Option<More>,
+        known: &mut Known,
+    ) -> Result<(Vec<Pool>, Update), QuoteError> {
         let mut done = Update::default();
         let mut pools = old.to_vec();
         // The bloom of a full block has most pools in it. Receipts tell which it is about.
@@ -1168,6 +1187,11 @@ impl QuoteEngine {
     ) -> Result<(usize, usize), QuoteError> {
         let mut found: Vec<Pool> = Vec::new();
         let mut dropped = HashSet::new();
+        let ids = snapshot.pools.iter().filter_map(|pool| match pool.kind {
+            Kind::V4 { id, .. } | Kind::Ekubo { id, .. } => Some(id),
+            _ => None,
+        });
+        let mut present: HashSet<H256> = ids.collect();
         let mut view = None;
         let since = |searched: u64| snapshot.number.abs_diff(searched);
         if known.searched.is_none_or(|n| since(n) >= NEXT_SEARCH) {
@@ -1188,7 +1212,25 @@ impl QuoteEngine {
                 continue;
             }
             let receipts = self.store.get_receipts_for_block_sync(&block.hash)?;
-            for (id, key) in self.new_ekubo(block, &receipts, &mut known.ekubo)? {
+            let mut keys = self.new_ekubo(block, &receipts, &mut known.ekubo)?;
+            // Pools that a reorg took away and a later block brought back, and those that had to make
+            // room and may be worth it now.
+            for id in receipts
+                .iter()
+                .flat_map(|r| &r.logs)
+                .filter_map(ekubo::pool_in)
+            {
+                if !present.contains(&id)
+                    && let Some(key) = known.ekubo.keys.get(&id)
+                    && key.wanted(&known.pairs)
+                {
+                    keys.insert(id, *key);
+                }
+            }
+            for (id, key) in keys {
+                if !present.insert(id) {
+                    continue;
+                }
                 // Keys of pools that are not taken are only kept while there is room. The others
                 // have to be: a pool without one could be taken twice, and counts nowhere.
                 let room = known.ekubo.keys.len() < self.max_keys;
@@ -1239,9 +1281,17 @@ impl QuoteEngine {
                 {
                     known.probed.add(pool, tokens, kind);
                 }
-                let Some(id) = known.v4.new_id(log) else {
+                let Some(id) = v4::pool_in(log).filter(|id| !present.contains(id)) else {
                     continue;
                 };
+                let old = known.v4.keys.get(&id).copied();
+                if old.is_some_and(|key| !key.wanted(&known.pairs) || !key.plain()) {
+                    continue;
+                }
+                let told = v4::Key::from_initialize(log);
+                if old.is_none() && told.is_none() && !known.v4.worth_a_look(id) {
+                    continue;
+                }
                 let view = match &view {
                     Some(view) => view,
                     None => {
@@ -1249,7 +1299,8 @@ impl QuoteEngine {
                         view.insert(view_at(&self.store, &header)?)
                     }
                 };
-                let key = match v4::Key::from_initialize(log) {
+                // Blocks come newest first, so the log that describes a pool can come last.
+                let key = match old.or(told) {
                     Some(key) => Some(key),
                     None => v4::Key::from_position_manager(view, id)?,
                 };
@@ -1268,6 +1319,7 @@ impl QuoteEngine {
                     let (address, tokens, kind) = key.describe();
                     known.probed.add(address, tokens, kind);
                 } else if let Some(pool) = usable(key.load(view))?.flatten() {
+                    present.insert(id);
                     found.push(pool);
                 }
             }
@@ -1675,7 +1727,6 @@ fn uniswap(
             known.probed.add(address, tokens, kind);
         } else if let Some(pool) = usable(key.load(view))?.flatten() {
             pools.push(pool);
-            known.v4.seen.insert(id);
             known.v4.keys.insert(id, key);
         }
     }

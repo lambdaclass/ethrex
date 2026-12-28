@@ -4112,6 +4112,87 @@ async fn swaps_in_the_block_being_built_run_under_its_header() {
     assert!(engine.swap_after(&order, &ahead).is_err());
 }
 
+/// The next block has a parent, and contracts can ask for its hash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn swaps_in_the_next_block_see_the_hash_of_the_head() {
+    // Takes ETH only where the parent has a hash.
+    let picky = "2424242424242424242424242424242424242424";
+    let mut genesis = genesis();
+    let account = GenesisAccount {
+        code: hex::decode("600143034015600a57005b5f5ffd").unwrap().into(),
+        storage: BTreeMap::new(),
+        balance: U256::zero(),
+        nonce: 1,
+    };
+    genesis.alloc.insert(address(picky), account);
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis).await;
+    let pairs = [(address(WETH), address(USDC))];
+    let engine = QuoteEngine::new(chain.store.clone(), &pairs);
+    engine.update().unwrap();
+    let order = Order {
+        token_in: address(USDC),
+        token_out: address(ETH),
+        amount_in: 1_000_000_000,
+        recipient: Some(address(picky)),
+        ..sell_weth(0)
+    };
+    engine.swap(&order).unwrap();
+}
+
+/// Pools with settings that only their first log tells: one that trades before the engine gets to
+/// that log, and one that a reorg takes away and a later block brings back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn odd_v4_pools_are_found_late_and_found_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis()).await;
+    let start = chain.store.get_block_header(0).unwrap().unwrap();
+    let pairs = [(address(WETH), address(USDC))];
+    let engine = QuoteEngine::new(chain.store.clone(), &pairs);
+    engine.update().unwrap();
+    let odd = (1_234, 17);
+    let there = || {
+        let pools = &engine.snapshot().unwrap().pools;
+        let ours = |p: &&ethrex_quote_engine::Pool| matches!(p.kind, Kind::V4 { fee, spacing, .. } if (fee, spacing) == odd);
+        pools.iter().filter(ours).count()
+    };
+    let pools = &engine.snapshot().unwrap().pools;
+    let price = pools
+        .iter()
+        .find_map(|pool| match (&pool.kind, &pool.state) {
+            (Kind::V4 { .. }, State::V3(state)) => Some(state.sqrt_price()),
+            _ => None,
+        });
+    let price = price.unwrap();
+    let tick = tick_near(price) / odd.1 * odd.1;
+    let make = || {
+        let key = v4_key(odd.0, odd.1);
+        vec![(V4_MANAGER, format!("6276cbbe{key}{price:064x}"))]
+    };
+    let fill = || {
+        let range = (tick - 20 * odd.1, tick + 20 * odd.1);
+        vec![(V4_EXECUTOR, v4_mint(odd, price, range, E18))]
+    };
+    // Both blocks at once: the newer one only has the id.
+    let one = chain.block(&start, &make()).await;
+    chain.commit(&one).await;
+    let two = chain.block(&one, &fill()).await;
+    chain.commit(&two).await;
+    engine.update().unwrap();
+    assert_eq!(there(), 1);
+    // Another branch without it, and then with it again.
+    let mut other = chain.block(&start, &[]).await;
+    chain.commit(&other).await;
+    engine.update().unwrap();
+    assert_eq!(there(), 0);
+    for calls in [make(), fill()] {
+        other = chain.block(&other, &calls).await;
+        chain.commit(&other).await;
+        engine.update().unwrap();
+    }
+    assert_eq!(there(), 1);
+}
+
 /// A token whose answer never changes has no slot that decides it, even if the answer is one of
 /// the values that slots are tried with.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

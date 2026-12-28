@@ -9,6 +9,10 @@ use ruint::aliases::U256;
 
 /// Tries at closing in on a price in floating point. It takes about eight.
 const TRIES: usize = 64;
+/// Steps down to an amount whose output, a whole number, is worth it.
+const SETTLE: usize = 32;
+/// Below this output, one unit of it is a part of the price that counts.
+const COARSE: u128 = 1 << 32;
 /// Close enough to go on with whole numbers.
 const CLOSE: f64 = 1e-13;
 
@@ -46,17 +50,20 @@ impl AnyPool<'_> {
         }
     }
 
-    /// The largest trade that gets at least `price.0` for every `price.1` put in, as input and
-    /// output. One unit more would get less, or be more than the pool can quote. `None` if even
-    /// the smallest trades get less.
+    /// A trade that gets at least `price.0` for every `price.1` put in, as input and output, about as
+    /// large as they get. One unit more would get less, or be more than the pool can quote. `None`
+    /// if even the smallest trades get less.
     ///
-    /// Trades so small that rounding eats much of them do not count.
+    /// Outputs are whole numbers, so close to the price some amounts are good and others next to
+    /// them are not: a slightly larger trade can be good again. Trades so small that rounding eats
+    /// much of them do not count.
     pub fn trade_at_price(&self, price: (u128, u128), zero_for_one: bool) -> Option<(u128, u128)> {
+        let fair = |amount: u128, out: u128| {
+            U256::from(out) * U256::from(price.1) >= U256::from(amount) * U256::from(price.0)
+        };
         let good = |amount: u128| {
             let out = self.quote(amount, zero_for_one);
-            out.is_some_and(|out| {
-                U256::from(out) * U256::from(price.1) >= U256::from(amount) * U256::from(price.0)
-            })
+            out.is_some_and(|out| fair(amount, out))
         };
         if price.0 == 0 {
             let most = self.max_in(zero_for_one);
@@ -69,18 +76,45 @@ impl AnyPool<'_> {
         // More than the pool can quote is not good either, so its end needs no looking for.
         let guess = (self.near(limit, zero_for_one) as u128).max(1);
         let step = |i: u32| (guess >> 45).max(1).saturating_mul(1 << i.min(100));
-        let (mut low, mut high) = (guess, guess);
-        let amount = if good(guess) {
-            let above = (0..128).map(|i| guess.saturating_add(step(i)));
-            for amount in above {
-                high = amount;
-                if !good(amount) {
+        // The most that can go in for what an amount gives. An amount is good if that is no less, and
+        // no good amount below it is more than that either. So going down from one such amount to
+        // the next misses none.
+        let worth = |amount: u128| {
+            let out = self.quote(amount, zero_for_one)?;
+            let most = U256::from(out) * U256::from(price.1) / U256::from(price.0);
+            Some(u128::try_from(most).unwrap_or(u128::MAX))
+        };
+        let settle = |mut amount: u128| {
+            for _ in 0..SETTLE {
+                let most = worth(amount)?;
+                if most >= amount || most == 0 {
+                    return (most >= amount).then_some(amount);
+                }
+                amount = most;
+            }
+            None
+        };
+        // Up from a good amount until one is not.
+        let climb = |from: u128| {
+            let (mut low, mut high) = (from, from);
+            for i in 0..128 {
+                high = from.saturating_add(step(i));
+                if !good(high) {
                     break;
                 }
-                low = amount;
+                low = high;
             }
             last(low, high, good)
+        };
+        let first = self.quote(guess, zero_for_one);
+        let coarse = first.is_some_and(|out| out < COARSE);
+        let amount = if first.is_some_and(|out| fair(guess, out)) {
+            climb(guess)
+        } else if let Some(settled) = coarse.then(|| settle(guess)).flatten() {
+            // Rounding spoils most amounts around here, so a plain search could miss the good ones.
+            climb(settled)
         } else {
+            let (mut low, mut high) = (guess, guess);
             let below = (0..128).map_while(|i| guess.checked_sub(step(i)));
             // From one down to nothing, which is no trade.
             for amount in below.chain([0]) {
@@ -259,6 +293,34 @@ mod tests {
         // One that takes nothing one way.
         let full = V2Pool::new(1, u128::MAX);
         assert_eq!(AnyPool::V2(&full).trade_at_price((0, 1), false), None);
+    }
+
+    /// Close to the price of the smallest trade, only amounts that waste next to nothing of the
+    /// last unit of output are good.
+    #[test]
+    fn finds_trades_between_those_that_rounding_spoils() {
+        let pool = V2Pool::new(10u128.pow(24), 10u128.pow(12));
+        let pool = AnyPool::V2(&pool);
+        let price = (996_999, E18);
+        let (input, output) = pool.trade_at_price(price, true).unwrap();
+        assert_eq!(pool.quote(input, true), Some(output));
+        assert!(
+            U256::from(output) * U256::from(price.1) >= U256::from(input) * U256::from(price.0)
+        );
+        // What a search over all outputs finds is 1.006e18.
+        assert!(input > E18 / 10 * 9, "{input}");
+        // The same the other way, and for limits ever closer.
+        for near in [1e-4, 1e-6, 3e-7] {
+            for side in [true, false] {
+                let limit = pool.price(side) * (1.0 - near);
+                let price = ((limit * 1e24) as u128, 10u128.pow(24));
+                let (input, output) = pool.trade_at_price(price, side).unwrap();
+                assert!(
+                    U256::from(output) * U256::from(price.1)
+                        >= U256::from(input) * U256::from(price.0)
+                );
+            }
+        }
     }
 
     #[test]

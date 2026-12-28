@@ -155,12 +155,33 @@ impl QuoteEngine {
             return Ok(());
         };
         let known = &mut *guard;
-        let header = self.header(&snapshot)?;
+        let pairs = known.pairs.clone();
+        let done = self.look_up(a, b, &snapshot, known);
+        if done.is_err() {
+            // As if nobody had asked.
+            known.pairs = pairs;
+            known.probed.keep(&known.pairs);
+        }
+        done?;
+        debug!(?a, ?b, took = ?started.elapsed(), "Tokens followed");
+        Ok(())
+    }
+
+    fn look_up(
+        &self,
+        a: Address,
+        b: Address,
+        snapshot: &Arc<Snapshot>,
+        known: &mut crate::Known,
+    ) -> Result<(), QuoteError> {
+        let header = self.header(snapshot)?;
         let view = view_at(&self.store, &header)?;
         let mut next = NextBlock::after(&self.store, &header)?;
         let mut pools = snapshot.pools.clone();
         let mut have: HashSet<_> = pools.iter().map(identity).collect();
         let mut added = 0;
+        // Others only get to know once the pools are there for them.
+        let mut looked = Vec::new();
         let time = next_header(&header).timestamp;
         for entry in self.entries(a, b) {
             let pairs = self.pairs_of(entry);
@@ -174,18 +195,13 @@ impl QuoteEngine {
             pools.extend(found);
             // An address without pools must not push out a token that has some.
             let on = |pool: &Pool| pairs.contains(&ordered(pool.token0, pool.token1));
-            let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
-            if pools.iter().any(on) || known.probed.trades(on) {
+            let any = pools.iter().any(on) || known.probed.trades(on);
+            if any {
                 known.pairs.add(&pairs);
-                let times = Times {
-                    asked: Instant::now(),
-                    searched: snapshot.number,
-                };
-                asked.0.insert(entry, times);
             } else {
-                asked.0.remove(&entry);
                 known.pairs.drop(&pairs);
             }
+            looked.push((entry, any));
         }
         let bench = Bench::new(self, &header)?;
         let now = Snapshot::new(snapshot.number, snapshot.hash, pools, &self.core);
@@ -196,7 +212,20 @@ impl QuoteEngine {
             pools.push(pool);
             added += 1;
         }
-        if self.forget(known) {
+        // Held until the snapshot is out, so that nobody is told of pools that are not in it yet.
+        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        for (entry, any) in looked {
+            if any {
+                let times = Times {
+                    asked: Instant::now(),
+                    searched: snapshot.number,
+                };
+                asked.0.insert(entry, times);
+            } else {
+                asked.0.remove(&entry);
+            }
+        }
+        if self.forget(&mut asked, known) {
             pools.retain(|pool| known.pairs.has(pool.token0, pool.token1));
         } else if added == 0 {
             return Ok(());
@@ -206,14 +235,12 @@ impl QuoteEngine {
         snapshot.complete.store(complete, Ordering::Release);
         let snapshot = Arc::new(snapshot);
         self.publish(&snapshot);
-        self.ready_for_builder(&snapshot, known)?;
-        debug!(?a, ?b, added, took = ?started.elapsed(), "Tokens followed");
-        Ok(())
+        drop(asked);
+        self.ready_for_builder(&snapshot, known)
     }
 
     /// Drops what was asked for longest ago, down to [`MAX_ASKED`]. Tells if it dropped any.
-    fn forget(&self, known: &mut crate::Known) -> bool {
-        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+    fn forget(&self, asked: &mut Asked, known: &mut crate::Known) -> bool {
         if asked.0.len() <= self.max_asked {
             return false;
         }
