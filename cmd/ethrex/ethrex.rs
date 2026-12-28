@@ -81,6 +81,7 @@ async fn server_shutdown(
     // synchronously on SIGTERM BEFORE awaiting payload-builder async mutexes, so in-flight
     // `engine_newPayload` calls drain cleanly while background work unwinds in parallel.
     blockchain.begin_warm_start_shutdown();
+    authrpc_shutdown.begin_prewarm_shutdown();
     cancel_token.cancel();
     p2p_context.begin_snap_serving_shutdown();
     blockchain.begin_payload_build_shutdown().await;
@@ -115,13 +116,16 @@ async fn server_shutdown(
     // start. In-memory trie diff-layers are intentionally left uncommitted and
     // re-executed on the next start (see `Store::shutdown`).
     // Wait in parallel for all payload-builder workers and runtime-independent blocking
-    // closures, plus all admitted blocking snap serving jobs, to exit before flushing
-    // storage. Enforce Auth-RPC, payload-builder, and snap-serving drain results at the
-    // flush boundary so `store.shutdown()` does not overlap those drained subsystems.
-    let (payload_drained, snap_drained, warm_start_drained) = tokio::join!(
+    // closures, plus all admitted blocking snap serving jobs and the mempool prewarmer, to
+    // exit before flushing storage. Enforce Auth-RPC, payload-builder, snap-serving and
+    // prewarmer drain results at the flush boundary so `store.shutdown()` does not overlap
+    // those drained subsystems. The prewarmer has a thread of its own that nothing else joins:
+    // left running, it would still read the database while the process exits.
+    let (payload_drained, snap_drained, warm_start_drained, prewarm_drained) = tokio::join!(
         blockchain.cancel_and_drain_payload_builds(Duration::from_secs(5)),
         p2p_context.drain_snap_serving(Duration::from_secs(5)),
         blockchain.drain_warm_start_db_reads(Duration::from_secs(5)),
+        authrpc_shutdown.drain_prewarm(Duration::from_secs(5)),
     );
     if !payload_drained {
         tracing::error!(
@@ -138,7 +142,13 @@ async fn server_shutdown(
             "Active read-only warm-start DB reads did not finish within shutdown drain budget; proceeding with database durability flush"
         );
     }
-    let store_shutdown_ok = if authrpc_drained && payload_drained && snap_drained {
+    if !prewarm_drained {
+        tracing::error!(
+            "The mempool prewarmer did not stop within shutdown drain budget; skipping database flush to avoid overlapping live storage access"
+        );
+    }
+    let store_shutdown_ok = if authrpc_drained && payload_drained && snap_drained && prewarm_drained
+    {
         info!("Flushing database to disk...");
         match store.shutdown_preserving_reorg_lag().await {
             Ok(()) => true,
@@ -162,6 +172,7 @@ async fn server_shutdown(
         payload_drained,
         snap_drained,
         warm_start_drained,
+        prewarm_drained,
         store_shutdown_ok,
         canonical_head,
         durable_head,
@@ -518,12 +529,18 @@ mod tests {
     use super::*;
 
     /// A node that keeps nothing on disk has no config to store at shutdown,
-    /// but its discovery must stop all the same.
+    /// but its discovery and its mempool prewarmer must stop all the same.
     #[tokio::test]
-    async fn shutdown_stops_discovery_of_an_in_memory_node() {
+    async fn shutdown_stops_discovery_and_prewarming_of_an_in_memory_node() {
         use clap::Parser as _;
         use std::{future::Future, task::Poll};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+        // The options name the port, as nothing tells which one a `0` got.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http = probe.local_addr().unwrap();
+        drop(probe);
+        let http_port = http.port().to_string();
         let dir = tempfile::tempdir().unwrap();
         let datadir = dir.path().join("memory");
         let jwt_secret = dir.path().join("jwt.hex");
@@ -541,7 +558,7 @@ mod tests {
             "--http.addr",
             "127.0.0.1",
             "--http.port",
-            "0",
+            &http_port,
             "--authrpc.addr",
             "127.0.0.1",
             "--authrpc.port",
@@ -566,6 +583,16 @@ mod tests {
         ) = init_l1(cli.opts, None).await.unwrap();
         assert!(is_memory_datadir(&datadir));
 
+        // A request whose body never comes is served until the process exits, and with it lives
+        // the block executor, which would otherwise end the prewarmer by ending itself.
+        let mut unfinished = tokio::net::TcpStream::connect(http).await.unwrap();
+        let request =
+            "POST / HTTP/1.1\r\nHost: node\r\nContent-Length: 9\r\nExpect: 100-continue\r\n\r\n";
+        unfinished.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = [0; 25];
+        unfinished.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 100 Continue\r\n\r\n");
+
         server_shutdown(
             &datadir,
             &cancel_token,
@@ -578,6 +605,13 @@ mod tests {
             true,
         )
         .await;
+
+        assert!(blockchain.options.mempool_prewarm_enabled);
+        assert!(
+            authrpc_shutdown.drain_prewarm(Duration::ZERO).await,
+            "the prewarmer must have exited already"
+        );
+        drop(unfinished);
 
         // Polled once: only a server that has already exited can answer.
         let mut stopped = std::pin::pin!(p2p_context.stop_discovery(Duration::from_secs(5)));
