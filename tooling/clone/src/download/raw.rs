@@ -6,6 +6,7 @@ use super::{Sidecar, Target, bad, check_history, check_logs};
 use crate::{bundle, timed};
 use anyhow::{Context, Result, anyhow};
 use ethrex_storage::{CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_STATE_FILENAME};
+use ethrexdb::{DbError, DiffError};
 use std::{
     collections::HashSet,
     fs::{self, File, Permissions},
@@ -16,6 +17,8 @@ use std::{
 /// The storage engine reports damage and a lack of memory or file handles alike. The files are what
 /// the publisher signed, so do not blame them, and keep the download.
 const UNSURE: &str = "the files are the ones that were signed, but checking them failed. If this happens again and is no local problem, start over with --discard-partial and name another snapshot with --manifest";
+
+const WRONG_ROOT: &str = "the accounts and slots do not have the trusted state root";
 
 /// Turn the downloaded files at `dir` into a checked datadir. `history_from` is the first block
 /// whose body and receipts the publisher claims to have checked.
@@ -40,6 +43,16 @@ pub(super) fn adopt(
     history
 }
 
+/// Only a wrong root is surely not a local problem.
+fn classify(err: DbError) -> anyhow::Error {
+    match err {
+        DbError::Diff(
+            DiffError::StateRootMismatch { .. } | DiffError::StorageRootMismatch { .. },
+        ) => bad(WRONG_ROOT),
+        err => anyhow::Error::from(err).context(UNSURE),
+    }
+}
+
 fn check_state(dir: &Path, target: &Target<'_>, deep: bool) -> Result<()> {
     let path = dir.join(ETHREXDB_STATE_FILENAME);
     let db = crate::open(&path).context(UNSURE)?;
@@ -50,7 +63,7 @@ fn check_state(dir: &Path, target: &Target<'_>, deep: bool) -> Result<()> {
     let root = if deep {
         // Includes the other branch.
         timed("checked state pages and root", || {
-            db.scrub_all_pages().context(UNSURE)
+            db.scrub_all_pages().map_err(classify)
         })?;
         head.state_root
     } else {
@@ -58,13 +71,11 @@ fn check_state(dir: &Path, target: &Target<'_>, deep: bool) -> Result<()> {
             db.audit_allocator().context(UNSURE)
         })?;
         timed("recomputed state root", || {
-            db.verify_inline_merkle_v2().context(UNSURE)
+            db.verify_inline_merkle_v2().map_err(classify)
         })?
     };
     if root.0 != target.header.state_root.0 {
-        return Err(bad(
-            "the accounts and slots do not have the trusted state root",
-        ));
+        return Err(bad(WRONG_ROOT));
     }
     Ok(())
 }

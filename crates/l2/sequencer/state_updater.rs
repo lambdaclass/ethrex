@@ -271,16 +271,28 @@ impl StateUpdater {
                         | StateUpdaterError::MissingData(_)),
                     ) => result = Err(err),
                     Err(err) => return Err(err),
-                    Ok(()) => {}
+                    // Without the committed batch there is nothing of it to go back to.
+                    Ok(_) => {}
                 }
             }
 
             if new_status == SequencerStatus::Sequencing {
                 info!("Starting sequencing as lead sequencer.");
-                if let Err(err) = self.revert_uncommitted_state().await {
-                    // The status doesn't change, so nothing else lets peer work begin again.
-                    self.sequencer_state.new_status(current_state);
-                    return Err(err);
+                match self.revert_uncommitted_state().await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        // A batch was committed after the check above. Blocks built without it
+                        // would not be in the chain of L1, so it has to be fetched first.
+                        info!("Not sequencing yet: L1 has a batch that this node doesn't have.");
+                        self.blockchain.set_not_synced();
+                        self.sequencer_state.new_status(SequencerStatus::Syncing);
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        // The status doesn't change, so nothing else lets peer work begin again.
+                        self.sequencer_state.new_status(current_state);
+                        return Err(err);
+                    }
                 }
             }
 
@@ -369,11 +381,12 @@ impl StateUpdater {
     }
 
     /// Goes back to the last batch committed on L1, if the node has it: removes the batches after it
-    /// from the rollup store, and makes its last block the head of the chain.
+    /// from the rollup store, and makes its last block the head of the chain. Returns whether the
+    /// node has it.
     ///
     /// Fails without changing anything if L1 doesn't say which one it is, or if the local batch with
     /// its number isn't that one.
-    async fn revert_uncommitted_state(&self) -> Result<(), StateUpdaterError> {
+    async fn revert_uncommitted_state(&self) -> Result<bool, StateUpdaterError> {
         // As above, `get_last_committed_batch` could return 0 for a contract that isn't there.
         let committed =
             get_last_committed_batch_commitment(&self.eth_client, self.on_chain_proposer_address)
@@ -388,7 +401,7 @@ impl StateUpdater {
         else {
             // Node is not up to date. There is no uncommitted state to revert.
             info!("No uncommitted state to revert. Node is not up to date.");
-            return Ok(());
+            return Ok(false);
         };
 
         let Some(last_block) = committed_blocks.last() else {
@@ -444,7 +457,7 @@ impl StateUpdater {
             self.store.complete_l2_rewind()?;
         }
 
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -522,6 +535,8 @@ pub(super) mod tests {
         Batch(u64),
         /// The batch with this number isn't the one that the node has.
         Another(u64),
+        /// As `Batch`, in a block that is reorganized away as soon as it was read.
+        Reorged(u64),
         /// Only the number of the batch can be read, and who the leader is.
         OnlyNumber(u64),
         /// A call to an address without code succeeds, and returns nothing.
@@ -548,8 +563,13 @@ pub(super) mod tests {
                 ("eth_blockNumber", _) => Ok(json!(format!("{last_l2_block:#x}"))),
                 (_, CommittedOnL1::Unavailable)
                 | ("eth_getBlockByNumber", CommittedOnL1::OnlyNumber(_)) => Err("unavailable"),
-                ("eth_getBlockByNumber", _) => {
-                    let header = BlockHeader::default();
+                ("eth_getBlockByNumber", committed) => {
+                    let latest = request.pointer("/params/0") == Some(&json!("latest"));
+                    let is_reorged = matches!(committed, CommittedOnL1::Reorged(_)) && !latest;
+                    let header = BlockHeader {
+                        gas_used: is_reorged.into(),
+                        ..Default::default()
+                    };
                     let hash = header.hash();
                     Ok(json!(
                         RpcBlock::build(header, BlockBody::empty(), hash, false).unwrap()
@@ -559,9 +579,9 @@ pub(super) mod tests {
                 ("eth_call", committed) => {
                     let (number, is_another) = match committed {
                         CommittedOnL1::Another(number) => (number, true),
-                        CommittedOnL1::Batch(number) | CommittedOnL1::OnlyNumber(number) => {
-                            (number, false)
-                        }
+                        CommittedOnL1::Batch(number)
+                        | CommittedOnL1::OnlyNumber(number)
+                        | CommittedOnL1::Reorged(number) => (number, false),
                         _ => unreachable!("handled above"),
                     };
                     let to = request.pointer("/params/0/to").unwrap();
@@ -857,7 +877,7 @@ pub(super) mod tests {
 
             // The second time there is nothing left to revert.
             for _ in 0..2 {
-                updater.revert_uncommitted_state().await.unwrap();
+                assert!(updater.revert_uncommitted_state().await.unwrap());
 
                 assert_eq!(sealed_batches(&updater).await, expected);
                 assert_eq!(canonical_blocks(&updater).await, blocks);
@@ -897,7 +917,63 @@ pub(super) mod tests {
 
         // It doesn't have this one, so there is nothing to compare.
         *l1.lock().unwrap() = CommittedOnL1::Batch(3);
-        updater.revert_uncommitted_state().await.unwrap();
+        assert!(!updater.revert_uncommitted_state().await.unwrap());
+        assert_eq!(sealed_batches(&updater).await, sealed);
+        assert_eq!(canonical_blocks(&updater).await, blocks);
+    }
+
+    /// The former leader can commit a batch right before its turn ends, after this node compared its
+    /// batches with L1.
+    #[tokio::test]
+    async fn based_node_does_not_sequence_without_a_batch_committed_meanwhile() {
+        let l1 = Arc::new(Mutex::new(CommittedOnL1::Batch(1)));
+        let mut updater = based_node(&[Peer, Peer], l1.clone()).await;
+        let blocks = canonical_blocks(&updater).await;
+        // It has the blocks of the second batch, but the batch only later.
+        let rollup_store = updater.rollup_store.clone();
+        let second = rollup_store.get_batch(2, Fork::Osaka).await.unwrap();
+        rollup_store.revert_to_batch(1).await.unwrap();
+        // Holds the update between the two.
+        let peer_work = updater.sequencer_state.begin_peer_work().unwrap();
+        let state = updater.sequencer_state.clone();
+        let update = tokio::spawn(async move {
+            updater.update_state().await.unwrap();
+            updater
+        });
+        while state.accepts_peer_work() {
+            sleep(PEER_WORK_CHECK_INTERVAL).await;
+        }
+        *l1.lock().unwrap() = CommittedOnL1::Batch(2);
+        drop(peer_work);
+
+        let mut updater = update.await.unwrap();
+        assert_eq!(state.status(), SequencerStatus::Syncing);
+        assert!(state.begin_peer_work().is_some());
+        assert_eq!(canonical_blocks(&updater).await, blocks);
+
+        // It goes on once it has the batch, and follows first.
+        updater.update_state().await.unwrap();
+        assert_eq!(state.status(), SequencerStatus::Syncing);
+        rollup_store.seal_batch(second.unwrap()).await.unwrap();
+        for status in [SequencerStatus::Following, SequencerStatus::Sequencing] {
+            updater.update_state().await.unwrap();
+            assert_eq!(state.status(), status);
+        }
+        assert_eq!(canonical_blocks(&updater).await, blocks);
+    }
+
+    /// What is committed in a block that L1 dropped says nothing about the chain it has now.
+    #[tokio::test]
+    async fn based_node_does_not_sequence_from_a_block_that_l1_dropped() {
+        let l1 = Arc::new(Mutex::new(CommittedOnL1::Reorged(1)));
+        let mut updater = based_node(&[Peer, Peer], l1.clone()).await;
+        let sealed = sealed_batches(&updater).await;
+        let blocks = canonical_blocks(&updater).await;
+
+        updater.update_state().await.unwrap_err();
+        updater.revert_uncommitted_state().await.unwrap_err();
+        assert_eq!(updater.sequencer_state.status(), SequencerStatus::Following);
+        assert!(updater.sequencer_state.begin_peer_work().is_some());
         assert_eq!(sealed_batches(&updater).await, sealed);
         assert_eq!(canonical_blocks(&updater).await, blocks);
     }

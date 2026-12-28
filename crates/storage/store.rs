@@ -9792,6 +9792,12 @@ impl Store {
         self.backend.inline_merkle_v2_head_block()
     }
 
+    /// The last block in the journal at `path`, `None` if it has none. Neither attaches nor changes
+    /// the journal, whose blocks can be ahead of the chain after a crash.
+    pub fn last_block_in_l2_journal(&self, path: &Path) -> Result<Option<BlockNumber>, StoreError> {
+        self.backend.last_block_in_l2_journal(path)
+    }
+
     /// Attaches the journal at `path`, and returns the blocks in it that are after the state's
     /// head, for the caller to execute them again. `create` makes a new one if there is none.
     pub fn attach_l2_journal(&self, path: &Path, create: bool) -> Result<Vec<Block>, StoreError> {

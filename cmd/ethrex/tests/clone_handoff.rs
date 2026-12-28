@@ -809,6 +809,15 @@ async fn sealed_contract_storage_survives_pack_and_restore() {
         assert!(!store.has_pending_canonical_staging().unwrap());
         store.shutdown().await.unwrap();
     }
+    // The storage engine leaves this when a disk error may have lost writes.
+    let taint = cwd.join("replayed/chain_history/writeback.taint");
+    fs::write(&taint, "").unwrap();
+    rejected(
+        cwd,
+        &["clone", "pack-dir", "replayed", "objects"],
+        "lost writes",
+    );
+    fs::remove_file(&taint).unwrap();
     // An interrupted L2 rewind lives in chain history even when its rollup store is elsewhere.
     {
         let store = Store::new(cwd.join("replayed"), EngineType::EthrexDbPureRust).unwrap();

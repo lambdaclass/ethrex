@@ -852,7 +852,9 @@ async fn a_restarted_download_does_not_check_its_headers_again() {
             );
             assert!(staged.unwrap());
         } else {
-            store_downloaded_headers(&store, batch.to_vec()).await.unwrap();
+            store_downloaded_headers(&store, batch.to_vec())
+                .await
+                .unwrap();
         }
     }
     // Headers that are not linked get no rows.
@@ -860,7 +862,10 @@ async fn a_restarted_download_does_not_check_its_headers_again() {
     unlinked.remove(5);
     store_downloaded_headers(&store, unlinked).await.unwrap();
     assert_eq!(store.staged_canonical_tip(), Some((6_000, hashes[5_999])));
-    store.add_block_headers(headers[6_000..].to_vec()).await.unwrap();
+    store
+        .add_block_headers(headers[6_000..].to_vec())
+        .await
+        .unwrap();
 
     let pivot = headers.last().unwrap();
     for (restart, staged) in [(1, 6_000), (2, 10_000 - UNSTAGED_TAIL)] {
@@ -913,4 +918,48 @@ async fn a_restarted_download_does_not_check_its_headers_again() {
     store.add_block_headers(vec![header]).await.unwrap();
     let checked = store.validate_canonical_chain_contiguous(pivot, hashes.clone());
     assert_eq!(checked.await.unwrap().unwrap().hashes(), hashes);
+
+    // Nor does the walk take a stored header that is not the one its key says. It asks a peer for
+    // it, and here there is none.
+    let walk = async || {
+        let epoch = store.fcu_epoch();
+        let shared = Arc::new(arc_swap::ArcSwap::from_pointee(SyncTargetState {
+            rev: 1,
+            epoch,
+            head: pivot.hash(),
+            is_explicit_fcu: true,
+        }));
+        let guard = SyncTargetGuard::with_shared_target(epoch, 1, pivot.hash(), true, shared);
+        let state = {
+            let mut state = SnapBlockSyncState::new(store.clone());
+            state.seed_single_pivot(pivot);
+            state
+        };
+        ensure_contiguous_pivot_chain(
+            &store,
+            None,
+            &guard,
+            pivot,
+            state.numbers_and_hashes_for_pivot(pivot),
+            state.verified_contiguous,
+            state.verified_tip,
+            state.verified_base_parent,
+            false,
+        )
+        .await
+        .unwrap()
+    };
+    assert_eq!(walk().await.expect("the whole chain").0.len(), 10_000);
+    let mut damaged = headers[4_999].clone();
+    damaged.gas_used = 1;
+    damaged.hash = Default::default();
+    use ethrex_rlp::encode::RLPEncode as _;
+    store
+        .write(
+            ethrex_storage::api::tables::HEADERS,
+            hashes[4_999].encode_to_vec(),
+            damaged.encode_to_vec(),
+        )
+        .unwrap();
+    assert!(walk().await.is_none());
 }

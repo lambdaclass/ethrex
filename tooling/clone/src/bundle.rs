@@ -7,10 +7,10 @@ use crate::{
 };
 use ethrex_storage::{
     CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME,
-    ETHREXDB_STORE_SCHEMA_VERSION, STORAGE_META_FILENAME, STORE_METADATA_FILENAME, Store,
-    StoreConfig, configured_external_code_slab_paths, is_pure_rust_history_snapshot_file,
-    store::read_store_schema_version, validate_pure_rust_history_dir_readonly,
-    verify_pure_rust_history_readonly,
+    ETHREXDB_STORE_SCHEMA_VERSION, HISTORY_TAINT_FILENAME, STORAGE_META_FILENAME,
+    STORE_METADATA_FILENAME, Store, StoreConfig, configured_external_code_slab_paths,
+    is_pure_rust_history_snapshot_file, store::read_store_schema_version,
+    validate_pure_rust_history_dir_readonly, verify_pure_rust_history_readonly,
 };
 use rayon::prelude::*;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -230,6 +230,12 @@ pub(crate) fn check_layout(dir: &Path) -> Result<()> {
         }
     }
     validate_pure_rust_history_dir_readonly(dir, CHAIN_HISTORY_SUBDIR)?;
+    ensure!(
+        !dir.join(CHAIN_HISTORY_SUBDIR)
+            .join(HISTORY_TAINT_FILENAME)
+            .try_exists()?,
+        "the history lost writes after a disk error ({HISTORY_TAINT_FILENAME}), see the node's log"
+    );
     ensure!(
         read_store_schema_version(dir)? == Some(ETHREXDB_STORE_SCHEMA_VERSION),
         "incompatible database schema"

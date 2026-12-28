@@ -650,6 +650,13 @@ pub trait StorageBackend: Debug + Send + Sync {
         None
     }
 
+    /// The last block in the L2 journal at `path`, which is not attached and stays as it is.
+    fn last_block_in_l2_journal(&self, _path: &std::path::Path) -> Result<Option<u64>, StoreError> {
+        Err(StoreError::Custom(
+            "this backend has no L2 journal".to_string(),
+        ))
+    }
+
     /// Optional sequencer WAL. Only a writable EthrexDB instance can attach one.
     fn attach_l2_journal(
         &self,
@@ -1231,6 +1238,13 @@ pub trait StorageBackend: Debug + Send + Sync {
     /// snap-sync reconciliation tokens and staged pivot handles strictly to the originating store).
     fn backend_instance_token(&self) -> Option<std::sync::Arc<()>> {
         None
+    }
+
+    /// Offline-only: reads every page of the state file and checks that each one is used exactly
+    /// once or free. `deep` also checks the anchors and recomputes the state root, which includes
+    /// [`Self::verify_inline_merkle_v2`]. No-op on backends without such a file.
+    fn audit_state_pages(&self, _deep: bool) -> Result<(), StoreError> {
+        Ok(())
     }
 
     /// Offline-only scan for contracts referring to unavailable bytecode.
