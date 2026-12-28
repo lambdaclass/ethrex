@@ -183,7 +183,14 @@ impl QuoteEngine {
     fn try_block(&self, built: &PayloadBuildResult) -> Result<(Arc<Snapshot>, Ahead), AheadError> {
         // Held to copy and no longer: updates and those who ask for quotes need it too.
         let block = &built.payload.header;
-        let (known, old, head) = {
+        let old = self.snapshot().ok_or(AheadError::NotReady)?;
+        let ready = self.trial.load_full();
+        let ready =
+            ready.filter(|ready| block.parent_hash == old.hash && Arc::ptr_eq(&ready.0, &old));
+        let (known, old, head) = if let Some(ready) = ready {
+            let head = self.header(&old)?;
+            (ready.1.for_trial(), old, head)
+        } else {
             let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
             let old = self.snapshot().ok_or(AheadError::NotReady)?;
             if block.parent_hash != old.hash {

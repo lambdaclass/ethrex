@@ -743,6 +743,8 @@ pub struct QuoteEngine {
     ahead: Mutex<Option<Look>>,
     /// Whether blocks that the node builds are followed.
     followed: AtomicBool,
+    /// What it takes to follow them from the snapshot next to it, while `known` is in use.
+    trial: ArcSwapOption<(Arc<Snapshot>, Known)>,
 }
 
 /// The mempool as of a moment, on top of a snapshot.
@@ -849,6 +851,7 @@ impl QuoteEngine {
             slots: Mutex::default(),
             ahead: Mutex::default(),
             followed: AtomicBool::new(false),
+            trial: ArcSwapOption::empty(),
         }
     }
 
@@ -881,14 +884,29 @@ impl QuoteEngine {
     pub fn update(&self) -> Result<Update, QuoteError> {
         let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
         let done = self.bring_up(&mut known)?;
-        // Now, and not when the first block is built.
-        if self.followed.load(Ordering::Relaxed)
-            && let Some(snapshot) = self.snapshot()
-        {
-            let header = self.header(&snapshot)?;
-            self.learn(&header, &snapshot, &mut known)?;
+        if let Some(snapshot) = self.snapshot() {
+            self.ready_for_builder(&snapshot, &mut known)?;
         }
         Ok(done)
+    }
+
+    /// Has ready what a block built on a snapshot will need: now, and not when it comes.
+    fn ready_for_builder(
+        &self,
+        snapshot: &Arc<Snapshot>,
+        known: &mut Known,
+    ) -> Result<(), QuoteError> {
+        if !self.followed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let header = self.header(snapshot)?;
+        self.learn(&header, snapshot, known)?;
+        let mut trial = known.for_trial();
+        // The curves of the others are of an earlier block until they have been tried again.
+        trial.probed.keep_only(&snapshot.pools);
+        self.trial
+            .store(Some(Arc::new((Arc::clone(snapshot), trial))));
+        Ok(())
     }
 
     fn bring_up(&self, known: &mut Known) -> Result<Update, QuoteError> {
@@ -926,6 +944,7 @@ impl QuoteEngine {
         let (pools, mut done) = self.follow(&old.pools, &blocks, &view, &mut next, known)?;
         let snapshot = Arc::new(Snapshot::new(head.number, hash, pools, &self.core));
         self.publish(&snapshot);
+        self.ready_for_builder(&snapshot, known)?;
         // Only now, so that looking for new pools never holds back the known ones.
         (done.found, done.sampled) = self.discover(&snapshot, &blocks, known)?;
         Ok(done)

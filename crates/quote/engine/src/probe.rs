@@ -109,6 +109,13 @@ impl Known {
             .retain(|source| pairs.has(source.pool.token0, source.pool.token1));
     }
 
+    /// Drops the pools that are not among these.
+    pub fn keep_only(&mut self, pools: &[Pool]) {
+        let there: HashSet<_> = pools.iter().map(identity).collect();
+        self.sources
+            .retain(|source| there.contains(&identity(&source.pool)));
+    }
+
     /// Whether there is anything to refresh.
     pub fn waiting(&self) -> bool {
         !self.sources.is_empty()
