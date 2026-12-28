@@ -1243,6 +1243,7 @@ pub enum Subcommand {
         )]
         with_bal: Option<String>,
     },
+    #[cfg(feature = "ethrexdb")]
     #[command(
         name = "pgo-train",
         hide = true,
@@ -1913,6 +1914,7 @@ impl Subcommand {
                 )
                 .await?;
             }
+            #[cfg(feature = "ethrexdb")]
             Subcommand::PgoTrain { dir, chain, phase } => {
                 let genesis = network.get_genesis()?;
                 crate::pgo_train::run_pgo_train(&dir, &chain, genesis, phase).await?;
