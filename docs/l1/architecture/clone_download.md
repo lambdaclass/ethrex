@@ -204,8 +204,9 @@ balances or storage. There is no revocation: operators stop passing the key.
 ## Bucket layout
 
 ```text
-<base>/index.json        mutable, small, Cache-Control: no-cache
+<base>/index.json        mutable, small, Cache-Control: public, max-age=60
 <base>/<sha256>          immutable: chunks, state manifests, directory manifests
+                         Cache-Control: public, max-age=31536000, immutable
 <base>/<sha256>.sig      optional signature of a directory manifest, 128 hexadecimal digits
 ```
 

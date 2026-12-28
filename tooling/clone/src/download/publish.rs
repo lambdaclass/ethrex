@@ -26,6 +26,9 @@ use std::{
 const RETIRED: &str = "retired.json";
 const MAX_LISTING: u64 = 16 * 1024 * 1024;
 const FOREVER: &str = "public, max-age=31536000, immutable";
+/// For the index and signatures. Short, because the index points to the latest snapshots.
+const BRIEFLY: &str = "public, max-age=60";
+/// For the publisher's own record.
 const NO_CACHE: &str = "no-cache";
 
 #[derive(Args, Debug)]
@@ -381,7 +384,7 @@ fn publish(args: &Publish, bucket: &Bucket, now: u64) -> Result<serde_json::Valu
                 bucket.put(name, &data, FOREVER)
             })?;
             if let Some(signature) = &signature {
-                bucket.put(&signature_name, signature, NO_CACHE)?;
+                bucket.put(&signature_name, signature, BRIEFLY)?;
             }
             Ok(())
         })?;
@@ -404,7 +407,7 @@ fn publish(args: &Publish, bucket: &Bucket, now: u64) -> Result<serde_json::Valu
             "someone else changed index.json in the meantime, nothing was published"
         );
         let raw = serde_json::to_vec_pretty(&new_index)?;
-        bucket.put(INDEX, &raw, NO_CACHE)?;
+        bucket.put(INDEX, &raw, BRIEFLY)?;
         ensure!(
             bucket.read(INDEX)?.as_ref() == Some(&raw),
             "someone else changed index.json in the meantime, nothing was deleted"
@@ -412,8 +415,10 @@ fn publish(args: &Publish, bucket: &Bucket, now: u64) -> Result<serde_json::Valu
         eprintln!("clone: published {id}");
     }
 
-    let garbage = collect(args, bucket, &new_index, &retired, (&id, &wanted), now)
-        .context("clean up. Nothing was deleted")?;
+    let garbage = timed("looked for unused objects", || {
+        collect(args, bucket, &new_index, &retired, (&id, &wanted), now)
+    })
+    .context("clean up. Nothing was deleted")?;
     let garbage_bytes: u64 = garbage.iter().map(|(_, bytes)| bytes).sum();
     if args.dry_run {
         for (name, _) in &garbage {

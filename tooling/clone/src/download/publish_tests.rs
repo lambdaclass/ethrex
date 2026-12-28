@@ -139,6 +139,12 @@ fn answer(mut stream: TcpStream, state: &Mutex<State>) {
             state.writes_left = state.writes_left.map(|left| left - 1);
             state.writes.push((method.to_owned(), name.clone()));
             if method == "PUT" {
+                let cache = match name.as_str() {
+                    RETIRED => NO_CACHE,
+                    name if object(Path::new(""), name).is_ok() => FOREVER,
+                    _ => BRIEFLY,
+                };
+                assert_eq!(headers["cache-control"], cache);
                 let now = state.now;
                 state.objects.insert(name, (body, now));
                 ("200 OK", vec![])

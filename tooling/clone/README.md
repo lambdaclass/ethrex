@@ -97,24 +97,14 @@ snapshots, and shared chunks only once. The token needs to read, write, list and
 Never let two publishers use one address, and use an address without other data.
 
 [`publish.sh`](publish.sh) does a whole run: stop the node, pack and sign, start the node, publish.
-The node is down while packing, about 26 minutes for Mainnet. With systemd:
+The node is down while packing, about 26 minutes for Mainnet. [`systemd/`](systemd) has a service,
+a timer for every 12 hours and an example of the settings file. Adjust the paths, copy the
+settings to `/etc/ethrex-snapshot.env` with mode 0600, and run
+`systemctl enable --now ethrex-snapshot.timer`. The script needs `bash`, `flock` and the `ethrex`
+binary.
 
-```ini
-# /etc/systemd/system/ethrex-snapshot.service
-[Service]
-Type=oneshot
-EnvironmentFile=/etc/ethrex-snapshot.env
-ExecStart=/opt/ethrex/tooling/clone/publish.sh
-
-# /etc/systemd/system/ethrex-snapshot.timer
-[Timer]
-OnCalendar=*-*-* 00,12:00:00
-[Install]
-WantedBy=timers.target
-```
-
-Keep `/etc/ethrex-snapshot.env` readable by root only. It holds the settings that the script
-lists, for example `STOP_NODE="systemctl stop ethrex"`.
+Objects are uploaded with `Cache-Control: public, max-age=31536000, immutable`, the index and
+signatures with `public, max-age=60`. Publish to the S3 address, not to a CDN in front of it.
 
 ## Local directory clone (Linux)
 
