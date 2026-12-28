@@ -8730,19 +8730,25 @@ async fn sigkill_at_random_moments_of_snap_sync_recovers() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         let started = std::time::Instant::now();
+        let mut sent_kill = false;
         let status =
             match tokio::time::timeout(kill_after.unwrap_or(Duration::MAX), process.wait()).await {
                 Ok(status) => status.unwrap(),
                 Err(_) => {
+                    sent_kill = true;
                     let _ = process.start_kill();
                     process.wait().await.unwrap()
                 }
             };
-        if kill_after.is_some() && status.signal() == Some(9) {
+        // One that was failing when the kill arrived counts as failed.
+        let panicked = std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("panicked at");
+        if sent_kill && !panicked && status.signal() == Some(9) {
             return None;
         }
         assert!(
-            status.success(),
+            !panicked && status.success(),
             "{name}: {status}\n{}",
             std::fs::read_to_string(&log).unwrap()
         );

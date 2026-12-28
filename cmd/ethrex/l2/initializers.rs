@@ -251,7 +251,16 @@ pub fn l2_journal_mode(mode: Option<&str>, journal: &Path) -> eyre::Result<Optio
         Some("create") => true,
         Some("existing") => false,
         None => match std::fs::symlink_metadata(journal) {
-            Ok(metadata) => metadata.is_file() && metadata.len() == 0,
+            Ok(metadata) => {
+                let is_empty = metadata.is_file() && metadata.len() == 0;
+                if is_empty {
+                    warn!(
+                        "The block journal {} is empty, as an interrupted creation leaves it. Creating it again. If it was restored from a backup, the blocks it had are missing",
+                        journal.display()
+                    );
+                }
+                is_empty
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err.into()),
         },
