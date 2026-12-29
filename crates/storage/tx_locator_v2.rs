@@ -360,6 +360,8 @@ impl CompactTxLocatorV2Builder {
         mf.sync_data()
             .map_err(|e| StoreError::Custom(format!("fsync {}: {e}", tmp_manifest.display())))?;
         drop(mf);
+        // The names of the buckets are durable before the manifest that lists them is.
+        sync_dir(output_dir)?;
         fs::rename(&tmp_manifest, &manifest_path).map_err(|e| {
             let _ = fs::remove_file(&tmp_manifest);
             StoreError::Custom(format!("publish {}: {e}", manifest_path.display()))
