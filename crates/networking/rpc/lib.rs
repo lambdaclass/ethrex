@@ -75,6 +75,7 @@ pub mod ipc;
 #[cfg(feature = "quote")]
 mod makers;
 mod mempool;
+pub mod mip16;
 mod net;
 pub mod pgo_train;
 #[cfg(feature = "quote")]

@@ -604,6 +604,7 @@ fn context_with(
         allowed_namespaces: Arc::new(all_namespaces_for_tests()),
         result_cache: Default::default(),
         quotes: Default::default(),
+        mip16: None,
     };
     TestContext {
         context: Some(context),

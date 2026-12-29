@@ -605,6 +605,14 @@ async fn init_rpc_api_with_prebound(
         ws_config.as_ref().map(|ws| ws.addr),
     )?;
 
+    if opts.mip16 || opts.mip16_dir.is_some() {
+        let dir = opts
+            .mip16_dir
+            .clone()
+            .unwrap_or_else(|| opts.datadir.join("mip16index"));
+        ethrex_rpc::mip16::configure_mip16_dir(dir);
+    }
+
     // Bind in the foreground (or consume listeners already reserved during preflight) so a failure
     // (e.g. a port collision) aborts node startup with an actionable error, instead of being
     // swallowed by a detached task. Serving runs in the background once every listener is bound.

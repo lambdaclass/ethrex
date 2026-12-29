@@ -59,6 +59,9 @@ pub enum RpcErr {
     /// have. The message is used verbatim.
     #[error("{0}")]
     ServerError(String),
+    /// `-32001: Resource unavailable` (MIP-16 availability window error).
+    #[error("{0}")]
+    ResourceUnavailable(String),
     #[error("Too large request")]
     TooLargeRequest,
     #[error("Bad hex format: {0}")]
@@ -163,6 +166,11 @@ impl From<RpcErr> for RpcErrorMetadata {
             },
             RpcErr::ServerError(context) => RpcErrorMetadata {
                 code: -32000,
+                data: None,
+                message: context,
+            },
+            RpcErr::ResourceUnavailable(context) => RpcErrorMetadata {
+                code: -32001,
                 data: None,
                 message: context,
             },
