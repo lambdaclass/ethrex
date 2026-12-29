@@ -2796,7 +2796,7 @@ const MIB: usize = 1024 * 1024;
 /// Default RocksDB DB-wide write-buffer budget across all column families (`1 GiB`).
 const DEFAULT_DB_WRITE_BUFFER_SIZE_BYTES: usize = 1024 * MIB;
 
-/// Lower RocksDB DB-wide write-buffer budget on memory-constrained hosts (`8..=32 GiB`):
+/// Lower RocksDB DB-wide write-buffer budget on memory-constrained hosts (up to `32 GiB`):
 /// `512 MiB`, reclaiming 0.5 GiB of RSS for the Linux OS page cache and shrinking flush bursts.
 const CONSTRAINED_DB_WRITE_BUFFER_SIZE_BYTES: usize = 512 * MIB;
 
@@ -3175,7 +3175,7 @@ impl RocksDBBackend {
         // reader/writer threads onto RocksDB's background thread pool to prevent P95/P99 stalls.
         opts.set_avoid_unnecessary_blocking_io(true);
 
-        // DB-wide write-buffer budget across all column families (512 MiB on constrained 8..=32 GiB
+        // DB-wide write-buffer budget across all column families (512 MiB on hosts of up to 32 GiB
         // hosts, 1 GiB otherwise). Per-CF memtable, L0 trigger, and dynamic base-level
         // sizing are configured on each CF's own `Options` below because `open_cf_descriptors`
         // reads only `DBOptions` from `&opts`.
@@ -8667,12 +8667,19 @@ pub(crate) mod tests {
 
         const GIB: usize = 1024 * MIB;
         assert_eq!(db_write_buffer_size_for(None), 1024 * MIB);
-        assert_eq!(db_write_buffer_size_for(Some(4 * GIB)), 1024 * MIB);
+        assert_eq!(db_write_buffer_size_for(Some(0)), 512 * MIB);
+        assert_eq!(db_write_buffer_size_for(Some(4 * GIB)), 512 * MIB);
         assert_eq!(db_write_buffer_size_for(Some(8 * GIB)), 512 * MIB);
         assert_eq!(db_write_buffer_size_for(Some(31 * GIB)), 512 * MIB);
         assert_eq!(db_write_buffer_size_for(Some(32 * GIB)), 512 * MIB);
         assert_eq!(db_write_buffer_size_for(Some(32 * GIB + 1)), 1024 * MIB);
         assert_eq!(db_write_buffer_size_for(Some(64 * GIB)), 1024 * MIB);
+        // More memory never means a smaller write buffer.
+        assert!(
+            (0..=128)
+                .map(|gib| db_write_buffer_size_for(Some(gib * GIB)))
+                .is_sorted()
+        );
 
         let slots = AtomicUsize::new(0);
         for _ in 0..REGISTERED_THREADS {

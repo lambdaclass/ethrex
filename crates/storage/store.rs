@@ -2104,7 +2104,7 @@ impl FlatStateCacheBudget {
 }
 
 pub(crate) fn is_constrained(memory_limit: usize) -> bool {
-    (FLAT_STATE_CACHE_MIN_MEMORY_BYTES..=CONSTRAINED_MEMORY_MAX_BYTES).contains(&memory_limit)
+    memory_limit <= CONSTRAINED_MEMORY_MAX_BYTES
 }
 
 /// The smaller of physical memory and the cgroup limit, read once; `None` when neither can
@@ -34262,12 +34262,17 @@ mod account_code_tests {
                 MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
                 CODE_CACHE_MAX_SIZE,
             ),
-            (Some(4 * GIB), off, 4 * GIB * 40 / 100, CODE_CACHE_MAX_SIZE),
+            (
+                Some(4 * GIB),
+                off,
+                4 * GIB * 40 / 100,
+                CONSTRAINED_CODE_CACHE_SIZE,
+            ),
             (
                 Some(8 * GIB - 1),
                 off,
                 (8 * GIB - 1) * 40 / 100,
-                CODE_CACHE_MAX_SIZE,
+                CONSTRAINED_CODE_CACHE_SIZE,
             ),
             (
                 Some(8 * GIB),
