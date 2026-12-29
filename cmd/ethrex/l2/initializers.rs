@@ -16,7 +16,9 @@ use ethrex_common::types::fee_config::{FeeConfig, L1FeeConfig, OperatorFeeConfig
 use ethrex_l2::SequencerConfig;
 use ethrex_l2::sequencer::block_producer::{self, block_producer_protocol};
 use ethrex_l2::sequencer::l1_committer::{self, l1_committer_protocol, regenerate_state};
-use ethrex_l2::sequencer::native_rollup::block_producer::native_block_producer_protocol;
+use ethrex_l2::sequencer::native_rollup::block_producer::{
+    NativeBlockProducer, native_block_producer_protocol,
+};
 use ethrex_l2::sequencer::native_rollup::settlement::check_l2_rules;
 use ethrex_l2::sequencer::{SequencerState, initial_sequencer_status, initial_trusted_sequencer};
 use ethrex_l2_sdk::get_native_rollup_chain_id;
@@ -609,14 +611,7 @@ pub async fn init_l2(
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
     info!("Server shutting down!");
-    // A shutdown initiated by a failing subsystem exits non-zero so orchestrators can tell
-    // a crashed node from a clean signal-triggered stop.
-    if let Some(cause) = initializers::fatal_shutdown_cause() {
-        return Err(eyre::eyre!(
-            "node shut down after a fatal subsystem failure: {cause}"
-        ));
-    }
-    Ok(())
+    initializers::fail_if_fatal_shutdown()
 }
 
 /// Fails if a restart would keep the chain of an L2 and lose its rollup store, which has the batches
@@ -820,24 +815,44 @@ pub async fn init_native_rollup_l2(
             .map_err(|e| eyre::eyre!("Failed to start native rollup L2: {e}"))?;
 
     info!("Native Rollup L2 started, press Ctrl+C to stop");
+    run_native_rollup_l2(
+        shutdown_signal,
+        cancel_token,
+        producer_handle,
+        &store,
+        &blockchain,
+    )
+    .await
+}
 
-    shutdown_signal.await;
-
+/// Leaves a native rollup node running until `shutdown_signal` ends, or until a subsystem that it
+/// cannot do without fails, which cancels `cancel_token` and is an error. Then shuts it down.
+async fn run_native_rollup_l2(
+    shutdown_signal: impl Future<Output = ()>,
+    cancel_token: CancellationToken,
+    producer_handle: ActorRef<NativeBlockProducer>,
+    store: &Store,
+    blockchain: &Arc<Blockchain>,
+) -> eyre::Result<()> {
+    tokio::select! {
+        () = shutdown_signal => {}
+        () = cancel_token.cancelled() => {}
+    }
     info!("Shutting down Native Rollup L2...");
     cancel_token.cancel();
     if let Err(err) = producer_handle.send(native_block_producer_protocol::Abort) {
         warn!("Failed to send native block producer abort: {err:?}");
     }
     shut_down_store(
-        &store,
-        &blockchain,
+        store,
+        blockchain,
         producer_handle.join(),
         // It has no peers.
         async { true },
         SHUTDOWN_DRAIN_BUDGET,
     )
     .await;
-    Ok(())
+    initializers::fail_if_fatal_shutdown()
 }
 
 /// The L2 node's sync manager, set up from the node options like the L1 one,
@@ -1187,6 +1202,79 @@ mod tests {
                 "{returned}: {error:#}"
             );
         }
+    }
+
+    /// A native rollup node SHALL stop when it is asked to, and also when a subsystem that it cannot
+    /// do without fails, which SHALL be an error, so that it is started again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_native_rollup_node_stops_with_an_error_when_a_subsystem_fails() {
+        use ethrex_l2::sequencer::native_rollup::block_producer::NativeBlockProducerConfig;
+        use ethrex_l2_rpc::signer::{LocalSigner, Signer};
+        use std::pin::Pin;
+
+        // The cause of the shutdown is of the whole process, so it gets one of its own.
+        const CHILD: &str = "ETHREX_TEST_NATIVE_ROLLUP_FAILURE";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "l2::initializers::tests::\
+                        a_native_rollup_node_stops_with_an_error_when_a_subsystem_fails";
+            let status = std::process::Command::new(std::env::current_exe().expect("this test"))
+                .args(["--exact", name])
+                .env(CHILD, "1")
+                .status();
+            assert!(status.expect("run").success());
+            return;
+        }
+
+        let genesis = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/native_l2.json"
+        );
+        let genesis = Genesis::try_from(Path::new(genesis)).expect("genesis");
+        let run = async |signal: Pin<Box<dyn Future<Output = ()> + Send>>, fails: bool| {
+            let mut store = Store::new("", EngineType::InMemory).expect("store");
+            let added = store.add_initial_state(genesis.clone()).await;
+            added.expect("genesis state");
+            let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+            let dir = tempfile::tempdir().expect("temporary directory");
+            let rollup_store = init_rollup_store(&dir.path().join("rollup_store")).await;
+            let relayer_signer: Signer =
+                LocalSigner::new(SecretKey::new(&mut rand::rngs::OsRng)).into();
+            let producer = NativeBlockProducer::spawn(
+                store.clone(),
+                rollup_store.expect("rollup store"),
+                NativeBlockProducerConfig {
+                    block_time_ms: 60_000,
+                    coinbase: relayer_signer.address(),
+                    block_gas_limit: 30_000_000,
+                    chain_id: genesis.config.chain_id,
+                    relayer_signer,
+                },
+                blockchain.clone(),
+            );
+            let cancel_token = CancellationToken::new();
+            if fails {
+                initializers::spawn_fatal(
+                    &TaskTracker::new(),
+                    cancel_token.clone(),
+                    "L2 RPC server",
+                    async { Err::<(), _>("it is gone") },
+                );
+            }
+            let node = run_native_rollup_l2(signal, cancel_token, producer, &store, &blockchain);
+            tokio::time::timeout(Duration::from_secs(60), node)
+                .await
+                .expect("the node goes on without it")
+        };
+        run(Box::pin(std::future::ready(())), false)
+            .await
+            .expect("asked to stop");
+        let error = run(Box::pin(std::future::pending()), true)
+            .await
+            .expect_err("a subsystem failed");
+        assert!(
+            error.to_string().contains("L2 RPC server: it is gone"),
+            "{error}"
+        );
     }
 
     #[cfg(not(feature = "l2-sql"))]

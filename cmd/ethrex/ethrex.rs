@@ -1,6 +1,6 @@
 use ethrex::{
     cli::CLI,
-    initializers::{init_l1, init_tracing, stop_witness_builds},
+    initializers::{fail_if_fatal_shutdown, init_l1, init_tracing, stop_witness_builds},
     utils::{
         NodeConfigFile, get_client_version, is_memory_datadir, shutdown_signal,
         stop_discovery_at_shutdown, store_node_config_file,
@@ -475,16 +475,7 @@ async fn async_main(
         tracing::error!("Failed to write CPU profile: {e}");
     }
 
-    // A shutdown initiated by a failing subsystem exits non-zero so orchestrators
-    // (systemd `Restart=on-failure`, Docker restart policies) can tell a crashed node
-    // from a clean signal-triggered stop.
-    if let Some(cause) = ethrex::initializers::fatal_shutdown_cause() {
-        return Err(eyre::eyre!(
-            "node shut down after a fatal subsystem failure: {cause}"
-        ));
-    }
-
-    Ok(())
+    fail_if_fatal_shutdown()
 }
 
 /// Resolves whether an L1 startup with omitted `--storage-backend` will open EthrexDB using
