@@ -258,6 +258,37 @@ async fn an_unfinished_copy_does_not_open() {
     stopped(&src).await;
     repack_datadir(&src, &dst, PageFill::default()).unwrap();
     std::fs::remove_file(dst.join("ethrexdb.dat")).unwrap();
-    std::fs::remove_file(dst.join("ethrexdb.dat.sflt")).unwrap();
     assert!(Store::new(&dst, EngineType::EthrexDbPureRust).is_err());
+}
+
+/// The filter tells the node which slots are empty. The copy gets one if the source has one.
+#[tokio::test]
+async fn the_empty_slot_filter_is_carried_over() {
+    use ethrex_storage::ethrexdb::{Config, Database, PosixFileStore};
+    let open = |dir: &Path| {
+        let store = PosixFileStore::open(dir.join("ethrexdb.dat")).unwrap();
+        Database::open(std::sync::Arc::new(store), Config::default()).unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    stopped(&src).await;
+    for with_filter in [false, true] {
+        if with_filter {
+            let db = open(&src);
+            db.build_storage_filter_l3_hot(1 << 20, 7).unwrap();
+            assert!(
+                db.save_storage_filter(&src.join("ethrexdb.dat.sflt"))
+                    .unwrap()
+            );
+            db.shutdown().unwrap();
+        }
+        let dst = dir.path().join(format!("dst-{with_filter}"));
+        repack_datadir(&src, &dst, PageFill::default()).unwrap();
+        let db = open(&dst);
+        let loaded = db
+            .load_storage_filter(&dst.join("ethrexdb.dat.sflt"))
+            .unwrap();
+        assert_eq!(loaded.is_some(), with_filter);
+        db.shutdown().unwrap();
+    }
 }
