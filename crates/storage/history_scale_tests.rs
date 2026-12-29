@@ -678,7 +678,18 @@ async fn publish_with_pivot(store: &Store, headers: &[BlockHeader]) -> Result<()
             None,
         )
         .await?;
-    store.complete_pivot_installation(pivot.number, pivot.hash(), pivot.state_root)
+    // Not known to be synced yet, so what was before is kept.
+    let kept = || {
+        let path = store
+            .db_path()
+            .join(crate::verification::VERIFICATION_FILENAME);
+        std::fs::read_to_string(path).unwrap()
+    };
+    assert!(kept().contains("\"installed\": false"));
+    assert!(store.verification_gate().is_closed() && !store.is_known_synced());
+    store.complete_pivot_installation(pivot.number, pivot.hash(), pivot.state_root)?;
+    assert!(kept().contains("\"installed\": true"));
+    Ok(())
 }
 
 /// A publication that fails while the node goes on deletes what it staged, and the state of a

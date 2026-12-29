@@ -3891,6 +3891,19 @@ impl Drop for LockedFcuStreamArmGuard {
     }
 }
 
+/// Whether the database holds the state of a record: its block is canonical, and the state on disk is
+/// that of the block or of a later one.
+fn holds_state(backend: &dyn StorageBackend, record: &Verification) -> Result<bool, StoreError> {
+    let view = backend.begin_read()?;
+    let latest = chain_data_key(ChainDataIndex::LatestBlockNumber);
+    let latest = view.get(CHAIN_DATA, &latest)?.map(decode_block_number);
+    let hash = view.get(CANONICAL_BLOCK_HASHES, &record.block_number.to_le_bytes())?;
+    let state = backend.inline_merkle_v2_durable_head_block();
+    Ok(latest.transpose()?.unwrap_or(0) >= record.block_number
+        && hash == Some(record.block_hash.encode_to_vec())
+        && state.is_none_or(|(number, ..)| number >= record.block_number))
+}
+
 #[derive(Debug)]
 struct FcuCommitContext {
     backend: Arc<dyn StorageBackend>,
@@ -3931,14 +3944,12 @@ struct FcuCommitContext {
 }
 
 impl FcuCommitContext {
-    /// Note whether the pivot that the gate was closed for is the state in use now. If that cannot be
-    /// written, the gate stays closed, and the next start finds out.
-    fn settle_verification(&self, id: Option<&str>, pivot: BlockHash) {
-        let Some(id) = id else { return };
-        let head = self.backend.inline_merkle_v2_durable_head_block();
-        let arrived = head.is_none_or(|(_, hash, _)| hash == pivot);
-        if let Err(err) = self.gate.settle(id, arrived) {
-            warn!("Could not note the outcome of a snap sync for its verification: {err}");
+    /// After a pivot that was not installed. If this fails, the gate stays closed, and the next start or
+    /// the next pivot finds out.
+    fn reconsider_verification(&self) {
+        let arrived = |record: &Verification| holds_state(self.backend.as_ref(), record);
+        if let Err(err) = self.gate.reconsider(arrived) {
+            warn!("Could not go back to the previous verification record: {err}");
         }
     }
 
@@ -8861,7 +8872,8 @@ impl Store {
     /// check change here; the forkchoice target and the synced latch, kept elsewhere, call
     /// [`Self::forget_synced`] when they change.
     pub fn is_known_synced(&self) -> bool {
-        !self.is_fcu_state_indeterminate()
+        !self.gate.is_closed()
+            && !self.is_fcu_state_indeterminate()
             && !self.trie_commits.is_indeterminate()
             && self.latest_block_header.is_known_synced()
     }
@@ -11271,7 +11283,12 @@ impl Store {
         state_root: H256,
     ) -> Result<(), StoreError> {
         self.backend
-            .complete_pivot_installation(block_number, block_hash, state_root)
+            .complete_pivot_installation(block_number, block_hash, state_root)?;
+        // Callers have synced the history before, so a loss of power cannot undo it any more.
+        if let Err(err) = self.gate.installed(block_hash) {
+            warn!("Could not note that a state is installed for its verification: {err}");
+        }
+        Ok(())
     }
 
     /// Visit every durable flat account in an inline-Merkle v2 backend.
@@ -12468,16 +12485,7 @@ impl Store {
         let gate = Arc::new(if backend.instant_boot_status().is_some() {
             Gate::of_follower()
         } else {
-            // A pivot has arrived once its block is canonical, up to the head.
-            let arrived = |record: &Verification| {
-                let view = backend.begin_read()?;
-                let number = record.block_number.to_le_bytes();
-                let latest = chain_data_key(ChainDataIndex::LatestBlockNumber);
-                let latest = view.get(CHAIN_DATA, &latest)?.map(decode_block_number);
-                Ok(latest.transpose()?.unwrap_or(0) >= record.block_number
-                    && view.get(CANONICAL_BLOCK_HASHES, &number)?
-                        == Some(record.block_hash.encode_to_vec()))
-            };
+            let arrived = |record: &Verification| holds_state(backend.as_ref(), record);
             Gate::open(on_disk.then_some(db_path.as_path()), read_only, arrived)?
         });
         let fcu_commit_ctx = Arc::new(FcuCommitContext {
@@ -15297,7 +15305,6 @@ impl Store {
             let _guard = guard;
             let mut commit_indeterminate = false;
             let mut activated_pivot = false;
-            let mut verification = None;
             // Keep checkpoints off the database while it is replaced and until the pivot is
             // published or rolled back. Taken before every lock below: the checkpoint in progress
             // may need them, or need the persist worker, which does.
@@ -15307,8 +15314,8 @@ impl Store {
             if let Some(staged) = staged_pivot {
                 // From here on the state of other nodes can be used, also after a crash.
                 let record = Verification::new(Method::SnapSync, &new_head, head_hash);
-                verification = Some(record.id.clone());
-                if let Err(err) = ctx.gate.close(record) {
+                let arrived = |record: &Verification| holds_state(ctx.backend.as_ref(), record);
+                if let Err(err) = ctx.gate.close(record, arrived) {
                     drop(checkpoint_pause);
                     drop(ctx);
                     if let Some(cb) = on_commit_finished {
@@ -15328,7 +15335,7 @@ impl Store {
                         .to_string()
                         .contains("ethrexdb pivot activation indeterminate");
                     if !activation_indeterminate {
-                        ctx.settle_verification(verification.as_deref(), head_hash);
+                        ctx.reconsider_verification();
                     }
                     let external_hook = if activation_indeterminate {
                         ctx.fcu_state_indeterminate.store(true, Ordering::SeqCst);
@@ -15674,8 +15681,8 @@ impl Store {
                     guard.clear();
                 }
             }
-            if !commit_indeterminate {
-                ctx.settle_verification(verification.as_deref(), head_hash);
+            if commit_result.is_err() && activated_pivot && !commit_indeterminate {
+                ctx.reconsider_verification();
             }
             drop(checkpoint_pause);
             // Capture any registered external stream invalidation hook BEFORE dropping `ctx`,

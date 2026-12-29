@@ -180,8 +180,7 @@ async fn eth_syncing_status(
     blockchain: &Blockchain,
     syncer: &SyncManager,
 ) -> Result<SyncStatus, RpcErr> {
-    let unverified = storage.verification_gate().is_closed();
-    if !unverified && storage.is_known_synced() {
+    if storage.is_known_synced() {
         return Ok(SyncStatus::Synced);
     }
     // Taken before any input is read: a change after this makes the answer below stale,

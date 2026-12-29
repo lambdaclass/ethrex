@@ -231,7 +231,7 @@ pub fn discard_failed(
         "Deleting the downloaded state, which failed a check. Snap sync starts over"
     );
     discard_unverified_state(lock, backend, epoch, identity, &reason)?;
-    record.discarded = true;
+    record.discard();
     record.write(datadir)
 }
 

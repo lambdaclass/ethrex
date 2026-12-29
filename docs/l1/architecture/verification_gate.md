@@ -49,7 +49,8 @@ leaves the old or the new one. It is no part of a snapshot, so nobody inherits t
 - It is written before the first byte of foreign state can be used: before snap sync activates its
   pivot, and into a clone before that replaces the datadir.
 - If that pivot is not installed after all, because of an error or a crash, what the file said before
-  holds again. It keeps that until the pivot is there.
+  holds again. It keeps that until the pivot is there for good, after the history is synced to disk.
+  Until then, the content of the database decides which of the two applies.
 - Other resets of the database delete the file with it.
 - The gate is closed as long as one of the four checks is missing. A restart goes on with those.
 - Without the file, the database was made before the gate existed, or by executing from genesis. It is
