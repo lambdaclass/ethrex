@@ -747,10 +747,15 @@ impl SnapPeerScheduler {
             .count();
 
         let mut deep = DeepPeers::default();
-        for (id, _) in candidates {
-            match inner.peers.get(id).and_then(|s| s.deep_tier(now)) {
-                Some(DeepTier::NearbyFast) => deep.nearby_fast += 1,
-                Some(DeepTier::Good) => deep.good += 1,
+        for (id, conn_rem) in candidates {
+            // A peer whose connection is full of other requests takes no part.
+            let usable = inner
+                .peers
+                .get(id)
+                .filter(|s| *conn_rem > 0 || s.in_flight_requests > 0);
+            match usable.and_then(|s| s.deep_tier(now)) {
+                Some(DeepTier::NearbyFast) => deep.nearby_fast = deep.nearby_fast.saturating_add(1),
+                Some(DeepTier::Good) => deep.good = deep.good.saturating_add(1),
                 None => {}
             }
         }
@@ -1720,6 +1725,44 @@ mod tests {
         let stats = sched.stats_for(peer(1)).unwrap();
         assert_eq!(stats.deep_tier(now), None);
         assert_eq!(stats.concurrency_cap(60, one, now), 2);
+    }
+
+    #[test]
+    fn peers_of_a_deep_tier_share_its_requests() {
+        let now = Instant::now();
+        // Peers 1 and 2 are close and fast, 3 to 6 good, the other 54 slow. The last `full` good ones
+        // have no permit left on their connection. Returns what each of the first six gets.
+        let fill = |full: u64, reservation: SnapSlotReservation| {
+            let sched = Arc::new(SnapPeerScheduler::new());
+            let mut candidates = Vec::new();
+            for i in 1..=60u64 {
+                let (bytes, rtt) = match i {
+                    1..=2 => (1024 * 1024, 100),
+                    3..=6 => (2 * 1024 * 1024, 400),
+                    _ => (1024 * 1024, 2_000),
+                };
+                for _ in 0..3 {
+                    sched.record_success(peer(i), bytes, Duration::from_millis(rtt), now);
+                }
+                let occupied = (3..=6).contains(&i) && i > 6 - full;
+                candidates.push((peer(i), if occupied { 0 } else { 100 }));
+            }
+            let mut guards = Vec::new();
+            while let Some((.., guard)) =
+                sched.select_peer_with_reservation_and_capacity(&candidates, reservation, now)
+            {
+                guards.push(guard);
+            }
+            let got =
+                [1, 2, 3, 4, 5, 6].map(|i| sched.stats_for(peer(i)).unwrap().in_flight_requests);
+            (got, guards.len())
+        };
+        let (got, all) = fill(0, SnapSlotReservation::None);
+        assert_eq!(got, [24, 24, 12, 12, 12, 12]);
+        assert_eq!(fill(3, SnapSlotReservation::None).0, [24, 24, 16, 0, 0, 0]);
+        // A reservation counts the same slots.
+        let (_, reserved) = fill(0, SnapSlotReservation::ReserveAtLeast(10));
+        assert_eq!(reserved, all - 10);
     }
 
     #[test]
