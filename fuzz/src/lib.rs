@@ -118,8 +118,8 @@ fn roundtrip<T: RLPDecode + RLPEncode + PartialEq + Debug + 'static>(data: &[u8]
 /// receives, and the encoder sorts, so a list out of order gets the hash of the sorted one.
 /// Whatever takes a list from outside has to check its order too, with `validate_ordering`.
 ///
-/// So the bytes must be the only encoding of the value in the order it has, and a list that the
-/// encoder reorders must fail that check.
+/// So the bytes must be the only encoding of the value in the order it has, the encoder may change
+/// nothing but that order, and a list that it reorders must fail that check.
 fn bal_roundtrip(bal: &BlockAccessList, encoded: &[u8], data: &[u8]) {
     assert_eq!(
         encode_in_given_order(bal),
@@ -137,12 +137,33 @@ fn bal_roundtrip(bal: &BlockAccessList, encoded: &[u8], data: &[u8]) {
             "the encoder reorders {bal:?}, which passes the ordering check"
         );
     }
-    let sorted = BlockAccessList::decode(encoded)
+    let decoded = BlockAccessList::decode(encoded)
         .unwrap_or_else(|err| panic!("BlockAccessList rejects its own encoding: {err}"));
-    assert_eq!(sorted.encode_to_vec(), encoded);
-    if encoded == data {
-        assert_eq!(&sorted, bal);
+    assert_eq!(decoded, sorted(bal), "the encoder changed more than order");
+}
+
+/// `bal` in the order of EIP-7928, with equal keys in the order they had.
+fn sorted(bal: &BlockAccessList) -> BlockAccessList {
+    let mut accounts = bal.accounts().to_vec();
+    accounts.sort_by_key(|account| account.address);
+    for account in &mut accounts {
+        account.storage_changes.sort_by_key(|slot| slot.slot);
+        for slot in &mut account.storage_changes {
+            slot.slot_changes
+                .sort_by_key(|change| change.block_access_index);
+        }
+        account.storage_reads.sort();
+        account
+            .balance_changes
+            .sort_by_key(|change| change.block_access_index);
+        account
+            .nonce_changes
+            .sort_by_key(|change| change.block_access_index);
+        account
+            .code_changes
+            .sort_by_key(|change| change.block_access_index);
     }
+    BlockAccessList::from_accounts(accounts)
 }
 
 /// Encodes `bal` without sorting anything, by the general encoders of lists and pairs instead of
