@@ -55,6 +55,14 @@ impl WireBytes {
         }
     }
 
+    /// Bytes of contract storage, and of everything that was used.
+    #[allow(clippy::as_conversions)] // the discriminant of a `repr(usize)` enum
+    pub fn storage_and_all(&self) -> (u64, u64) {
+        let get = |i: usize| self.0.get(i).map_or(0, |n| n.load(Ordering::Relaxed));
+        let all = (0..WireKind::Discarded as usize).map(get).sum();
+        (get(WireKind::Storage as usize), all)
+    }
+
     /// Totals since the start of the process, in MB.
     pub fn log(&self) {
         let [

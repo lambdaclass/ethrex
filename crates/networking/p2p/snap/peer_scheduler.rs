@@ -101,6 +101,22 @@ pub struct PeerRequestTuning {
     pub hedge_after: Duration,
 }
 
+impl PeerRequestTuning {
+    /// Work that has to be queued for a request not to be hedged. A duplicate then only takes bandwidth
+    /// from the queued work, and the slower of the two answers is thrown away.
+    pub const UNHEDGED_QUEUE: usize = 64;
+
+    /// Hedges only if little other work is `queued`. Otherwise it gives the peer twice as long, since
+    /// the answer of a request that is given up late is also thrown away when it arrives.
+    pub fn hedged_near_the_end(mut self, queued: usize) -> Self {
+        if queued >= Self::UNHEDGED_QUEUE {
+            self.timeout = self.timeout.saturating_mul(2);
+            self.hedge_after = self.timeout.saturating_mul(2);
+        }
+        self
+    }
+}
+
 impl Default for PeerRequestTuning {
     fn default() -> Self {
         Self {
@@ -1006,6 +1022,16 @@ mod tests {
         assert_eq!(sched.stats_for(fast).unwrap().in_flight_requests, 4);
         drop(guards);
         assert_eq!(sched.stats_for(fast).unwrap().in_flight_requests, 0);
+    }
+
+    #[test]
+    fn hedges_only_near_the_end_of_the_work() {
+        let tuning = PeerRequestTuning::default();
+        let queue = PeerRequestTuning::UNHEDGED_QUEUE;
+        assert_eq!(tuning.hedged_near_the_end(queue - 1), tuning);
+        let unhedged = tuning.hedged_near_the_end(queue);
+        assert_eq!(unhedged.timeout, tuning.timeout * 2);
+        assert!(unhedged.hedge_after > unhedged.timeout);
     }
 
     #[test]
