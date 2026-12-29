@@ -2195,8 +2195,9 @@ fn skip_tar_padding<R: Read>(reader: &mut R, size: u64) -> Result<(), StoreError
 /// 1. Block `0` header exists and matches `expected_genesis_hash`.
 /// 2. Target block `target_block` header exists and matches `expected_block_hash` and
 ///    `expected_state_root` (if provided).
-/// 3. Every canonical block `0..=target_block` has its header present (zero gaps).
-/// 4. Strict parent-hash chain continuity across the tail 256-block window.
+/// 3. Every canonical block `0..=target_block` has its header, with the hash and the number it is
+///    stored under (zero gaps).
+/// 4. Each of them has the one before it as its parent.
 /// 5. Every block of the tail windows has its body and its receipts.
 /// 6. All of that is in the files of `output_dir`, before the metadata that makes it a bootstrap.
 #[allow(clippy::too_many_arguments)]
@@ -2284,6 +2285,7 @@ pub fn export_bootstrap_sidecar(
     let mut tail_headers: Vec<BlockHeader> =
         Vec::with_capacity(usize::try_from(BOOTSTRAP_BODY_TAIL_BLOCKS).unwrap_or(256));
     let mut target_header_verified: Option<(H256, H256)> = None;
+    let mut parent_hash = H256::zero();
     let mut started = Instant::now();
 
     let mut write_opts = WriteOptions::default();
@@ -2308,30 +2310,43 @@ pub fn export_bootstrap_sidecar(
                 ))
             })?;
 
+        let hdr = BlockHeader::decode(&header_rlp)?;
+        let hash = H256::decode(&hash_rlp)?;
+        if hdr.hash() != hash || hdr.number != block_num {
+            return Err(StoreError::Custom(format!(
+                "source DB has header {:#x} of block {} for canonical block {block_num} ({hash:#x})",
+                hdr.hash(),
+                hdr.number
+            )));
+        }
+        if block_num > 0 && hdr.parent_hash != parent_hash {
+            return Err(StoreError::Custom(format!(
+                "broken canonical parent chain between blocks {} and {block_num}",
+                block_num - 1
+            )));
+        }
+        parent_hash = hash;
+
         if block_num == 0 {
-            let gen_hdr = BlockHeader::decode(&header_rlp)?;
-            if gen_hdr.hash() != expected_genesis_hash {
+            if hash != expected_genesis_hash {
                 return Err(StoreError::Custom(format!(
-                    "source genesis hash {:#x} != expected {expected_genesis_hash:#x}",
-                    gen_hdr.hash()
+                    "source genesis hash {hash:#x} != expected {expected_genesis_hash:#x}"
                 )));
             }
             // The genesis block is served whatever else is pruned.
             let body = match read_body_from_source(&src, 0, expected_genesis_hash, &hash_rlp)? {
                 Some(body) => body,
-                None => empty_body_of(&gen_hdr)?.encode_to_vec(),
+                None => empty_body_of(&hdr)?.encode_to_vec(),
             };
             batch.put_cf(dst_cf(BODIES)?, &hash_rlp, &body);
         }
         if block_num >= body_tail_start {
-            let hdr = BlockHeader::decode(&header_rlp)?;
             if block_num == target_block {
-                let h = hdr.hash();
                 if let Some(exp_h) = expected_block_hash
-                    && h != exp_h
+                    && hash != exp_h
                 {
                     return Err(StoreError::Custom(format!(
-                        "source block {target_block} hash {h:#x} != expected {exp_h:#x}"
+                        "source block {target_block} hash {hash:#x} != expected {exp_h:#x}"
                     )));
                 }
                 if let Some(exp_r) = expected_state_root
@@ -2342,7 +2357,7 @@ pub fn export_bootstrap_sidecar(
                         hdr.state_root
                     )));
                 }
-                target_header_verified = Some((h, hdr.state_root));
+                target_header_verified = Some((hash, hdr.state_root));
             }
             tail_headers.push(hdr);
         }
@@ -2374,15 +2389,6 @@ pub fn export_bootstrap_sidecar(
             .map_err(rocksdb_error)?;
     }
 
-    // Verify strict parent-hash chain continuity across the tail window.
-    for pair in tail_headers.windows(2) {
-        if pair[1].parent_hash != pair[0].hash() || pair[1].number != pair[0].number + 1 {
-            return Err(StoreError::Custom(format!(
-                "broken canonical parent chain between blocks {} and {}",
-                pair[0].number, pair[1].number
-            )));
-        }
-    }
     let (block_hash, state_root) = target_header_verified
         .ok_or_else(|| StoreError::Custom("failed to verify target header".into()))?;
 

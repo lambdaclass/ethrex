@@ -5443,6 +5443,72 @@ async fn bootstrap_brings_the_genesis_body_and_says_where_history_starts() {
         assert_eq!(store.get_body_floor().await.unwrap(), Some(300 - 255));
         assert_eq!(store.get_receipt_floor().await.unwrap(), Some(300 - 63));
     }
+
+    // Every header up to the block is exported, so each has to be the one it is stored as, and
+    // the parent of the next, also far below the last blocks that have bodies.
+    let (at, hash) = (10usize, headers[10].hash());
+    // Without the hash that a clone has already.
+    let sibling = BlockHeader {
+        gas_used: 1,
+        hash: Default::default(),
+        ..headers[at].clone()
+    };
+    let elsewhere = BlockHeader {
+        number: 500,
+        hash: Default::default(),
+        ..headers[at].clone()
+    };
+    for (case, header, stored_as, reason) in [
+        // Other contents with the same number and parent, under the hash of the right ones.
+        (0, &sibling, hash, "of block 10 for canonical block 10"),
+        (1, &headers[11], hash, "of block 11 for canonical block 10"),
+        (
+            2,
+            &elsewhere,
+            elsewhere.hash(),
+            "of block 500 for canonical block 10",
+        ),
+        (3, &sibling, sibling.hash(), "between blocks 10 and 11"),
+    ] {
+        assert_eq!(stored_as == hash, case <= 1, "case {case}");
+        let write = |rows: &[(&str, Vec<u8>, Vec<u8>)]| {
+            let names = DB::list_cf(&Options::default(), &source).unwrap();
+            let db = DB::open_cf(&Options::default(), &source, names).unwrap();
+            for (table, key, value) in rows {
+                db.put_cf(db.cf_handle(table).unwrap(), key, value).unwrap();
+            }
+            db.flush_wal(true).unwrap();
+        };
+        use ethrex_storage::api::tables::{CANONICAL_BLOCK_HASHES, HEADERS};
+        let number = (at as u64).to_le_bytes().to_vec();
+        write(&[
+            (
+                CANONICAL_BLOCK_HASHES,
+                number.clone(),
+                stored_as.encode_to_vec(),
+            ),
+            (HEADERS, stored_as.encode_to_vec(), header.encode_to_vec()),
+        ]);
+        let export = |name: &str| {
+            export_bootstrap_sidecar(
+                &source,
+                &dir.path().join(name),
+                "test",
+                &genesis.config,
+                genesis_block.hash(),
+                300,
+                Some(last.hash()),
+                Some(last.state_root),
+            )
+        };
+        let error = export(&format!("refused-{case}")).expect_err(reason);
+        assert!(error.to_string().contains(reason), "{error}");
+        write(&[
+            (CANONICAL_BLOCK_HASHES, number, hash.encode_to_vec()),
+            (HEADERS, hash.encode_to_vec(), headers[at].encode_to_vec()),
+        ]);
+        export(&format!("accepted-{case}")).expect("as it was");
+    }
 }
 
 /// A bootstrap says from which block on it holds every body and every receipt, so its export
