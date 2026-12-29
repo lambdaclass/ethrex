@@ -2535,7 +2535,13 @@ async fn an_older_database_is_verified_on_request() {
     let old_id = record(&noticed).unwrap().id;
     let store = Store::new(&noticed, EngineType::EthrexDbPureRust).unwrap();
     let cancel = tokio_util::sync::CancellationToken::new();
+    // Trouble with the record is no fault of the database.
+    let in_the_way = noticed.join("verification.json.tmp");
+    fs::create_dir(&in_the_way).unwrap();
     let checks = tokio::spawn(ethrex::verification::run(store.clone(), cancel.clone()));
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(!checks.is_finished() && record(&noticed).unwrap().id == old_id);
+    fs::remove_dir(&in_the_way).unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     while record(&noticed).is_some_and(|r| r.id == old_id || r.passed.is_empty()) {
         assert!(Instant::now() < deadline && !checks.is_finished());
@@ -2614,6 +2620,19 @@ async fn an_older_database_is_verified_on_request() {
         history.flush().unwrap();
     }
     let store = Store::new(&unreadable, EngineType::EthrexDbPureRust).unwrap();
+    // If it cannot tell which block is canonical, a check that passed does not count, and one that failed does.
+    copy_tree(&chain.path("unreadable"), &chain.path("unsure"));
+    let unsure = chain.path("unsure/chain-1729");
+    {
+        let store = Store::new(&unsure, EngineType::EthrexDbPureRust).unwrap();
+        let before = store.verification_gate().record().unwrap();
+        let passed = Ok((Check::State, header.number, before.block_hash));
+        assert_eq!(store.note_check(&before, passed).await.unwrap(), None);
+        let failed = store.note_check(&before, Err("wrong root")).await;
+        assert_eq!(failed.unwrap(), Some(false));
+        let now = record(&unsure).unwrap();
+        assert!(now.failed.is_some() && now.passed.is_empty());
+    }
     // It does not end before that is recorded either.
     let in_the_way = unreadable.join("verification.json.tmp");
     fs::create_dir(&in_the_way).unwrap();

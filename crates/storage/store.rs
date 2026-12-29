@@ -6011,7 +6011,11 @@ impl Store {
             return Ok(false);
         };
         let record = Verification::new(Method::Existing, &header, hash);
-        self.gate.close(record, |_| Ok(true))?;
+        // That says nothing about the database, whose old block has no checks to do. So try again later.
+        if let Err(err) = self.gate.close(record, |_| Ok(true)) {
+            warn!("Could not record that a reorg replaced the block to verify: {err}");
+            return Ok(false);
+        }
         Ok(true)
     }
 
@@ -6030,9 +6034,15 @@ impl Store {
         } else {
             None
         };
-        if self.gate.record().is_none_or(|now| now.id != record.id) {
+        // The look at the block that comes with the lock can fail, and gives the record another id then. That
+        // is no reason to forget a failure.
+        let is_failure = is_own && result.is_err();
+        let now = self.gate.record();
+        let Some(now) =
+            now.filter(|now| now.id == record.id || is_failure && now.continues(record))
+        else {
             return Ok(None);
-        }
+        };
         if is_own {
             match self.get_canonical_block_hash_sync(record.block_number) {
                 Ok(hash) if hash != Some(record.block_hash) => return Ok(None),
@@ -6042,8 +6052,8 @@ impl Store {
             }
         }
         match result {
-            Ok((check, number, hash)) => self.gate.pass(&record.id, check, number, hash).map(Some),
-            Err(reason) => self.gate.fail(&record.id, reason).map(|()| Some(false)),
+            Ok((check, number, hash)) => self.gate.pass(&now.id, check, number, hash).map(Some),
+            Err(reason) => self.gate.fail(&now.id, reason).map(|()| Some(false)),
         }
     }
 
@@ -14932,10 +14942,9 @@ impl Store {
         if self.gate.is_closed()
             && let Some((number, hash)) = self.gate.own_block()
         {
-            // If it cannot tell, it may have been replaced.
             let canonical = self.get_canonical_block_hash_sync(number);
             self.gate
-                .saw_own_block(canonical.is_ok_and(|canonical| canonical == Some(hash)));
+                .saw_own_block(canonical.ok().map(|canonical| canonical == Some(hash)));
         }
         guard
     }

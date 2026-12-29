@@ -96,6 +96,9 @@ pub struct Verification {
     installed: bool,
     /// Until then: what is known of the state that it replaces.
     previous: Option<Box<Verification>>,
+    /// How many reorgs this process has seen replace the block of an operator's own database.
+    #[serde(skip)]
+    reorgs: u64,
 }
 
 fn unix_time() -> Duration {
@@ -129,7 +132,13 @@ impl Verification {
             discarded: false,
             installed: method != Method::SnapSync,
             previous: None,
+            reorgs: 0,
         }
+    }
+
+    /// Whether this is about the same block as `earlier`, and no reorg was seen in between.
+    pub(crate) fn continues(&self, earlier: &Self) -> bool {
+        (self.block_hash, self.reorgs) == (earlier.block_hash, earlier.reorgs)
     }
 
     pub fn has_passed(&self, check: Check) -> bool {
@@ -371,16 +380,23 @@ impl Gate {
             .map(|record| (record.block_number, record.block_hash))
     }
 
-    /// Tell whether [`Gate::own_block`] is canonical, before that can change. Once it is not, nothing
-    /// counts that was checked until then, also if it becomes canonical again. This is not written, as a start
-    /// does not count it either.
-    pub(crate) fn saw_own_block(&self, is_canonical: bool) {
-        let was_replaced = self.replaced.swap(!is_canonical, Ordering::AcqRel);
-        if is_canonical || was_replaced {
+    /// Tell whether [`Gate::own_block`] is canonical, before that can change, or nothing if that cannot be
+    /// read. Unless it surely is, no check counts that passed until then, also if it becomes canonical
+    /// again. A check that failed still counts if no reorg was seen. This is not written, as a start does
+    /// not count what passed before it either.
+    pub(crate) fn saw_own_block(&self, is_canonical: Option<bool>) {
+        let is_new_reorg = match is_canonical {
+            Some(is_canonical) => {
+                !self.replaced.swap(!is_canonical, Ordering::AcqRel) && !is_canonical
+            }
+            None => false,
+        };
+        if is_canonical.is_some() && !is_new_reorg {
             return;
         }
         if let Some(record) = self.lock().as_mut() {
             (record.id, record.passed) = (Verification::new_id(), Vec::new());
+            record.reorgs += u64::from(is_new_reorg);
         }
     }
 
@@ -481,6 +497,9 @@ impl Gate {
             let closed = current.as_ref().is_some_and(|r| !r.is_good());
             self.closed.store(closed, Ordering::Release);
             return Err(err);
+        }
+        if let Some(old) = current.as_ref().filter(|_| !record.method.is_download()) {
+            record.reorgs = old.reorgs + 1;
         }
         *current = Some(record);
         Ok(())
