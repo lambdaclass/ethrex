@@ -5819,6 +5819,8 @@ impl<'a> VM<'a> {
             }
         };
         if can_zero_copy {
+            #[cfg(feature = "bench-profile")]
+            let _timer = ethrex_common::bench_profile::PRECOMPILE.start();
             let precompile_cache = if !cache_maybe_eligible {
                 None
             } else {
@@ -5851,6 +5853,8 @@ impl<'a> VM<'a> {
         gas_limit: u64,
         gas_remaining: &mut u64,
     ) -> Result<ContextResult, VMError> {
+        #[cfg(feature = "bench-profile")]
+        let _timer = ethrex_common::bench_profile::PRECOMPILE.start();
         let precompile_address = self.effective_precompile_address(code_address);
         if precompile_address == precompiles::IDENTITY.address
             && let CallData::Owned(bytes) = calldata
