@@ -33822,8 +33822,11 @@ mod account_code_tests {
                 std::thread::spawn(move || {
                     for i in 0..64 {
                         let code = numbered_code(thread * 1000 + i, 32 * 1024);
-                        cache.shard(&code.hash).unwrap().insert(&code).unwrap();
-                        let cached = cache.shard(&code.hash).unwrap().get(&code.hash).unwrap();
+                        // Under one lock, as other threads may evict it right after.
+                        let mut shard = cache.shard(&code.hash).unwrap();
+                        shard.insert(&code).unwrap();
+                        let cached = shard.get(&code.hash).unwrap();
+                        drop(shard);
                         assert_eq!(cached.map(|cached| cached.hash), Some(code.hash));
                     }
                 })
