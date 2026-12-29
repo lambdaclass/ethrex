@@ -25375,9 +25375,9 @@ mod prev_state_backup_tests {
     use std::time::Duration;
 
     fn locked(path: &Path, content: &[u8]) -> std::fs::File {
-        std::fs::write(path, content).unwrap();
-        let file = std::fs::File::open(path).unwrap();
-        flock(&file, FlockOperation::NonBlockingLockExclusive).unwrap();
+        std::fs::write(path, content).expect("write the backup");
+        let file = std::fs::File::open(path).expect("open the backup");
+        flock(&file, FlockOperation::NonBlockingLockExclusive).expect("lock the backup");
         file
     }
 
@@ -25388,7 +25388,7 @@ mod prev_state_backup_tests {
             std::thread::sleep(Duration::from_millis(100));
             assert!(!removal.is_finished(), "the removal waits for the lock");
             meanwhile();
-            removal.join().unwrap()
+            removal.join().expect("the removal does not panic")
         })
     }
 
