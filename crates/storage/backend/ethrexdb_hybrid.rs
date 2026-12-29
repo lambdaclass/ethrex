@@ -807,6 +807,74 @@ fn map_db_err(err: ethrexdb::DbError) -> StoreError {
     }
 }
 
+/// [`map_db_err`] for opening the CodeSlab `slab`, which says what to do about one that may be
+/// missing writes: only the operator can tell when the disk can be trusted again.
+fn map_code_slab_err(slab: &Path, err: ethrexdb::DbError) -> StoreError {
+    match err {
+        ethrexdb::DbError::WriterTainted => tainted_code_slab_error(slab),
+        other => map_db_err(other),
+    }
+}
+
+fn tainted_code_slab_error(slab: &Path) -> StoreError {
+    StoreError::Custom(format!(
+        "refusing to open the EthrexDB CodeSlab {}: a write to it may not have reached the disk, as {} records. Reboot, or unmount the file system, check the storage, and then run `{}` with the options of the node",
+        slab.display(),
+        code_slab_marker(slab).display(),
+        crate::ACK_CODE_SLAB_WRITEBACK_COMMAND
+    ))
+}
+
+/// Where a failed write to the CodeSlab `slab` is recorded: next to the file itself, which `slab`
+/// may be a link to.
+fn code_slab_marker(slab: &Path) -> PathBuf {
+    let file = std::fs::canonicalize(slab).unwrap_or_else(|_| slab.to_path_buf());
+    ethrexdb::CodeSlab::taint_path_for(&file)
+}
+
+/// Whether a failed write to the CodeSlab `slab` is recorded. Anything at that path counts, as it
+/// does when the CodeSlab is opened.
+fn is_code_slab_tainted(slab: &Path) -> Result<bool, StoreError> {
+    let marker = code_slab_marker(slab);
+    match std::fs::symlink_metadata(&marker) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(StoreError::Custom(format!(
+            "failed to stat {}: {err}",
+            marker.display()
+        ))),
+    }
+}
+
+/// See [`crate::acknowledge_code_slab_writeback`].
+pub(crate) fn acknowledge_code_slab_writeback(
+    datadir: &Path,
+    cfg: &crate::store::EthrexDbConfig,
+) -> Result<Vec<PathBuf>, StoreError> {
+    let mut slabs = vec![
+        datadir.join(ETHREXDB_CODE_FILENAME),
+        datadir.join("code.slab"),
+    ];
+    slabs.extend(external_code_slabs_for::<RocksDbChainHistory>(
+        datadir,
+        cfg.code_slab_path.as_deref(),
+    )?);
+    let mut acknowledged = Vec::new();
+    for slab in slabs {
+        if !is_code_slab_tainted(&slab)? {
+            continue;
+        }
+        ethrexdb::CodeSlab::acknowledge_writeback_recovery(&slab).map_err(|err| {
+            StoreError::Custom(format!(
+                "failed to acknowledge the recovery of the CodeSlab {}: {err}",
+                slab.display()
+            ))
+        })?;
+        acknowledged.push(slab);
+    }
+    Ok(acknowledged)
+}
+
 fn map_diff_err(err: ethrexdb::DiffError) -> StoreError {
     StoreError::Custom(format!("ethrexdb key/diff error: {err}"))
 }
@@ -3229,6 +3297,28 @@ pub(crate) fn configured_external_code_slab_paths_for<H: ChainHistoryStore>(
     datadir: &Path,
     config_code_slab_path: Option<&Path>,
 ) -> Result<Vec<PathBuf>, StoreError> {
+    let slabs = external_code_slabs_for::<H>(datadir, config_code_slab_path)?;
+    let mut out = Vec::with_capacity(slabs.len() * 4);
+    for normalized in slabs {
+        let cidx_path = ethrexdb::CodeSlab::index_path_for(&normalized);
+        let mut cidx_tmp_os = cidx_path.as_os_str().to_os_string();
+        cidx_tmp_os.push(".tmp");
+        let cidx_tmp_path = PathBuf::from(cidx_tmp_os);
+        let taint_path = ethrexdb::CodeSlab::taint_path_for(&normalized);
+        out.push(normalized);
+        out.push(cidx_path);
+        out.push(cidx_tmp_path);
+        out.push(taint_path);
+    }
+    Ok(out)
+}
+
+/// The CodeSlabs outside `datadir` that the environment, `config_code_slab_path` or the database
+/// itself name.
+fn external_code_slabs_for<H: ChainHistoryStore>(
+    datadir: &Path,
+    config_code_slab_path: Option<&Path>,
+) -> Result<Vec<PathBuf>, StoreError> {
     let mut slab_bases: Vec<PathBuf> = Vec::new();
     let normalize = |raw: &str| -> Result<PathBuf, StoreError> {
         let slab_path = PathBuf::from(raw);
@@ -3275,17 +3365,7 @@ pub(crate) fn configured_external_code_slab_paths_for<H: ChainHistoryStore>(
         }
     }
 
-    let mut out = Vec::with_capacity(slab_bases.len() * 3);
-    for normalized in slab_bases {
-        let cidx_path = ethrexdb::CodeSlab::index_path_for(&normalized);
-        let mut cidx_tmp_os = cidx_path.as_os_str().to_os_string();
-        cidx_tmp_os.push(".tmp");
-        let cidx_tmp_path = PathBuf::from(cidx_tmp_os);
-        out.push(normalized);
-        out.push(cidx_path);
-        out.push(cidx_tmp_path);
-    }
-    Ok(out)
+    Ok(slab_bases)
 }
 
 /// Refuses to bind a database to the CodeSlab `external` when it is bound to none yet and its
@@ -3361,6 +3441,9 @@ fn parse_code_slab_env(raw: Option<&str>) -> Result<Option<bool>, StoreError> {
 
 fn validate_code_slab_header_readonly(slab_path: &Path, len: u64) -> Result<(), StoreError> {
     use std::io::Read as _;
+    if is_code_slab_tainted(slab_path)? {
+        return Err(tainted_code_slab_error(slab_path));
+    }
     if len == 0 {
         return Ok(());
     }
@@ -5939,7 +6022,7 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
         if let Some(slab_path) = resolved_code_path {
             let stats = state_store
                 .attach_code_slab_read_only(&slab_path, DEFAULT_CODE_SLAB_CACHE_BYTES)
-                .map_err(map_db_err)?;
+                .map_err(|err| map_code_slab_err(&slab_path, err))?;
             if stats.truncated_tail_bytes > 0 {
                 return Err(StoreError::Custom(format!(
                     "EthrexDB CodeSlab {} has {} truncated tail bytes (persisted={}); start and cleanly shut down the node to recover before mounting read-only",
@@ -6661,7 +6744,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         if enable_code_slab {
             let st = state_store
                 .attach_code_slab(&code_path, DEFAULT_CODE_SLAB_CACHE_BYTES)
-                .map_err(map_db_err)?;
+                .map_err(|err| map_code_slab_err(&code_path, err))?;
             if persisted_code_slab_path.is_none() {
                 let meta_value: String = if code_path == managed_code_path {
                     MANAGED_CODE_SLAB_SENTINEL.to_string()
@@ -15727,6 +15810,69 @@ mod tests {
         drop(backend);
         let error = open_with(&dir, &external_cfg).map(|_| ());
         assert!(error.expect_err("bound").contains("refusing to switch"));
+    }
+
+    /// A CodeSlab that may be missing writes SHALL not be opened until the operator says that the
+    /// disk can be trusted, and the error SHALL say how. Neither it nor its marker is anything
+    /// that a reset could take for damage, or leave behind.
+    #[test]
+    fn a_tainted_code_slab_stays_closed_until_acknowledged() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let external = parent.path().join("its.code");
+        for slab in [None, Some(external)] {
+            let dir = parent.path().join(format!("external-{}", slab.is_some()));
+            let cfg = crate::store::EthrexDbConfig {
+                code_slab: Some(true),
+                code_slab_path: slab.clone(),
+                ..Default::default()
+            };
+            let file = slab.unwrap_or_else(|| dir.join(ETHREXDB_CODE_FILENAME));
+            let marker = ethrexdb::CodeSlab::taint_path_for(&file);
+            let backend = open_with(&dir, &cfg).expect("create");
+            let hash = put_code(&backend, b"\x60\x01");
+            drop(backend);
+            assert_eq!(
+                crate::acknowledge_code_slab_writeback(&dir, &cfg).expect("nothing to do"),
+                Vec::<PathBuf>::new()
+            );
+
+            std::fs::write(&marker, b"").expect("mark");
+            let read_only = EthrexDbHybridBackend::open_read_only(&dir, &cfg);
+            for error in [
+                open_with(&dir, &cfg).map(|_| ()).expect_err("tainted"),
+                read_only.map(|_| ()).expect_err("tainted").to_string(),
+                validate_ethrexdb_code_slab_config_readonly(&dir, &cfg, false)
+                    .expect_err("tainted")
+                    .to_string(),
+            ] {
+                assert!(
+                    error.contains("ethrex doctor --ack-code-slab-writeback"),
+                    "{error}"
+                );
+                assert!(error.contains(&*marker.to_string_lossy()), "{error}");
+            }
+
+            let acknowledged = crate::acknowledge_code_slab_writeback(&dir, &cfg).expect("ack");
+            assert_eq!(acknowledged, [file]);
+            assert!(!marker.exists());
+            let backend = open_with(&dir, &cfg).expect("acknowledged");
+            assert!(has_code(&backend, hash));
+        }
+        for name in ["ethrexdb.code.taint", "code.slab.taint"] {
+            assert!(crate::is_ethrexdb_artifact_filename(name), "{name}");
+        }
+        assert!(!crate::is_ethrexdb_artifact_filename(
+            "ethrexdb.code.taint.backup"
+        ));
+        let paths = configured_external_code_slab_paths_for::<RocksDbChainHistory>(
+            &parent.path().join("external-true"),
+            None,
+        )
+        .expect("bound to it");
+        assert!(
+            paths.contains(&parent.path().join("its.code.taint")),
+            "{paths:?}"
+        );
     }
 
     /// A database opened with the settings of another one SHALL keep its bytecode where it has it,

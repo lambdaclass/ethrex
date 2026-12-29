@@ -258,6 +258,10 @@ impl CLI {
                 datadir,
                 config: None,
                 json,
+                #[cfg(feature = "ethrexdb")]
+                ack_code_slab_writeback: args
+                    .iter()
+                    .any(|a| a.to_string_lossy() == "--ack-code-slab-writeback"),
                 resolved_config: crate::doctor::DoctorConfigStatus::Error {
                     summary: "CLI / environment argument validation failed".to_string(),
                     details: vec![err.to_string().trim().to_string()],
@@ -1457,6 +1461,14 @@ pub enum Subcommand {
             help = "Emit machine-readable JSON diagnostics report to stdout"
         )]
         json: bool,
+        #[cfg(feature = "ethrexdb")]
+        #[arg(
+            long = "ack-code-slab-writeback",
+            action = ArgAction::SetTrue,
+            conflicts_with = "json",
+            help = "Instead of the diagnostics, let the bytecode file of EthrexDB be opened again after a write to it failed. Only after a reboot, or after unmounting its file system, once the storage works again"
+        )]
+        ack_code_slab_writeback: bool,
         /// Populated by `CLI::from_matches_with_config` (not a CLI flag).
         #[arg(skip)]
         resolved_config: crate::doctor::DoctorConfigStatus,
@@ -1509,17 +1521,24 @@ impl Subcommand {
         if let Subcommand::Doctor {
             datadir,
             json,
+            #[cfg(feature = "ethrexdb")]
+            ack_code_slab_writeback,
             resolved_config,
             ..
         } = self
         {
-            return crate::doctor::run_doctor(crate::doctor::DoctorInputs {
+            let inputs = crate::doctor::DoctorInputs {
                 effective_opts: opts.clone(),
                 doctor_datadir: datadir,
                 config_status: resolved_config,
                 runtime_config: None,
                 json,
-            });
+            };
+            #[cfg(feature = "ethrexdb")]
+            if ack_code_slab_writeback {
+                return crate::doctor::acknowledge_code_slab_writeback(&inputs);
+            }
+            return crate::doctor::run_doctor(inputs);
         }
 
         let network = get_network(opts);

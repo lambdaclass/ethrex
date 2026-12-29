@@ -631,3 +631,36 @@ fn reading_a_database_does_not_bind_it_to_the_bytecode_file_of_the_node() {
         assert!(!external.exists(), "{command:?} made the node's file");
     }
 }
+
+/// Bytecode that a failed write may have lost SHALL keep the database closed, with an error that
+/// names the command to go on with, and that command SHALL open it again.
+#[test]
+fn a_failed_bytecode_write_is_acknowledged_with_doctor() {
+    let chain = fixture("blockchain/l2-loadtest.rlp");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let base = dir.path().join("data");
+    let marker = base.join(NETWORK_DIR).join("ethrexdb.code.taint");
+    let ethrexdb = ["--storage-backend", "ethrexdb"];
+    let import = || {
+        ethrex_with_env(
+            &base,
+            &ethrexdb,
+            &["import", &chain],
+            &[("ETHREXDB_CODE_SLAB", "1")],
+        )
+    };
+    let acknowledge = || ethrex(&base, &[], &["doctor", "--ack-code-slab-writeback"]);
+    assert_succeeds(&import());
+    let nothing = acknowledge();
+    assert_succeeds(&nothing);
+    assert!(nothing.text.contains("nothing to do"), "{}", nothing.text);
+
+    fs::write(&marker, b"").expect("mark");
+    assert_refused(&import(), "ethrex doctor --ack-code-slab-writeback");
+    assert!(marker.exists());
+    let done = acknowledge();
+    assert_succeeds(&done);
+    assert!(done.text.contains("can be opened again"), "{}", done.text);
+    assert!(!marker.exists());
+    assert_succeeds(&import());
+}

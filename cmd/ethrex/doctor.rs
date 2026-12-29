@@ -202,6 +202,38 @@ pub fn run_doctor(inputs: DoctorInputs) -> eyre::Result<()> {
     Ok(())
 }
 
+/// `ethrex doctor --ack-code-slab-writeback`: see
+/// [`ethrex_storage::acknowledge_code_slab_writeback`]. The one thing doctor changes, and only for
+/// a datadir that no node is using.
+#[cfg(feature = "ethrexdb")]
+pub fn acknowledge_code_slab_writeback(inputs: &DoctorInputs) -> eyre::Result<()> {
+    if let DoctorConfigStatus::Error { summary, details } = &inputs.config_status {
+        eyre::bail!("{summary}: {}", details.join("; "));
+    }
+    let opts = &inputs.effective_opts;
+    let base = inputs.doctor_datadir.as_ref().unwrap_or(&opts.datadir);
+    let datadir = compute_effective_datadir(base, &get_network(opts), opts.dev);
+    if is_memory_datadir(&datadir) || !datadir.is_dir() {
+        eyre::bail!("no database at {}", datadir.display());
+    }
+    let _lock = crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?;
+    let slabs = ethrex_storage::acknowledge_code_slab_writeback(&datadir, &opts.ethrexdb_config)?;
+    if slabs.is_empty() {
+        println!(
+            "no failed write to the bytecode of {} is recorded; nothing to do",
+            datadir.display()
+        );
+    }
+    for slab in slabs {
+        println!(
+            "{} can be opened again; the next start recovers what is on disk, and refuses it if \
+             bytecode is missing",
+            slab.display()
+        );
+    }
+    Ok(())
+}
+
 /// Pure report collection separated from stdout/exit handling for deterministic unit testing.
 pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
     let mut checks = Vec::with_capacity(6);

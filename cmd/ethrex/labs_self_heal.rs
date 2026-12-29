@@ -6073,6 +6073,40 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Bytecode that may be missing writes SHALL not be taken for damage that a resync repairs, and
+    /// the record of it SHALL go with the database that is deleted on request.
+    #[cfg(feature = "ethrexdb")]
+    #[test]
+    fn a_tainted_code_slab_is_neither_reset_nor_left_behind_by_removedb() {
+        use ethrex_storage::{EngineType, Store, StoreConfig};
+
+        let dir = temp_datadir("tainted_code_slab");
+        let open = || {
+            let mut config = StoreConfig::with_rocksdb_block_cache_size(8 * 1024 * 1024);
+            config.ethrexdb.code_slab = Some(true);
+            Store::new_with_config(&dir, EngineType::EthrexDbHybrid, config)
+        };
+        drop(open().unwrap());
+        let marker = dir.join("ethrexdb.code.taint");
+        fs::write(&marker, b"").unwrap();
+        let error = open().map(|_| ()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(ethrex_storage::ACK_CODE_SLAB_WRITEBACK_COMMAND),
+            "{error}"
+        );
+        assert!(!is_auto_resettable_open_error(&error), "{error}");
+        assert!(is_reserved_datadir_artifact_name("ethrexdb.code.taint"));
+
+        let lock = DatadirLock::try_acquire(&dir).unwrap();
+        wipe_db_state_for_explicit_removedb(&lock).unwrap();
+        drop(lock);
+        assert!(!marker.exists());
+        drop(open().unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// An EthrexDB datadir written before the current schema version migrates in place, so it is
     /// neither refused nor resynced.
     #[cfg(feature = "ethrexdb")]

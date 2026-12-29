@@ -324,17 +324,24 @@ fn main() -> eyre::Result<()> {
     if let Some(ethrex::cli::Subcommand::Doctor {
         datadir,
         json,
+        #[cfg(feature = "ethrexdb")]
+        ack_code_slab_writeback,
         resolved_config,
         ..
     }) = command
     {
-        return ethrex::doctor::run_doctor(ethrex::doctor::DoctorInputs {
+        let inputs = ethrex::doctor::DoctorInputs {
             effective_opts: opts,
             doctor_datadir: datadir,
             config_status: resolved_config,
             runtime_config,
             json,
-        });
+        };
+        #[cfg(feature = "ethrexdb")]
+        if ack_code_slab_writeback {
+            return ethrex::doctor::acknowledge_code_slab_writeback(&inputs);
+        }
+        return ethrex::doctor::run_doctor(inputs);
     }
 
     // Apply typed `[storage.ethrexdb]` process-wide defaults before any execution or storage work
