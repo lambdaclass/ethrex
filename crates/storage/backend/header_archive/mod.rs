@@ -44,7 +44,8 @@ const MAX_BUCKET_BITS: u32 = 24;
 /// Bounds what reading a bucket or a block of headers costs in a file that a stranger made. Hashes
 /// do not come near it by chance.
 const MAX_BUCKET: usize = 8 * BUCKET;
-/// As many entries of a bucket can look the same. It is 40 bits that they have in common.
+/// As many entries of a bucket can look the same, as a lookup reads the hash of each. They have the
+/// first 24 bits in common, and those that chose the bucket, 40 on Mainnet.
 const MAX_SAME: usize = 16;
 /// Longest header in an archive, RLP. One of Mainnet has about 600 bytes.
 pub(super) const MAX_HEADER: usize = 4096;
@@ -260,6 +261,25 @@ fn bucket(hash: &H256, bits: u32) -> (usize, u32) {
     ((start >> 32 >> (32 - bits)) as usize, rest as u32)
 }
 
+/// What an entry has of its hash.
+fn entry_rest(entry: &[u8; HASH_ENTRY]) -> u32 {
+    u32::from_be_bytes([0, entry[0], entry[1], entry[2]])
+}
+
+/// Whether a bucket whose entries have these parts of their hashes is in order and quick to search.
+/// The writer makes no other, and no reader takes one.
+fn is_searchable(rests: impl Iterator<Item = u32>) -> bool {
+    let (mut last, mut same) = (0, 0);
+    for rest in rests {
+        same = if rest == last { same + 1 } else { 1 };
+        if rest < last || same > MAX_SAME {
+            return false;
+        }
+        last = rest;
+    }
+    true
+}
+
 fn broken(what: impl std::fmt::Display) -> StoreError {
     StoreError::Custom(format!("header archive: {what}"))
 }
@@ -398,12 +418,14 @@ impl HeaderArchive {
         }
         let entries = bytes.as_chunks::<HASH_ENTRY>().0.iter().map(|entry| {
             let position = u32::from_le_bytes([entry[3], entry[4], entry[5], entry[6]]);
-            let rest = u32::from_be_bytes([0, entry[0], entry[1], entry[2]]);
-            (position < self.footer.count).then_some((rest, position))
+            (entry_rest(entry), position)
         });
-        entries
-            .collect::<Option<_>>()
-            .ok_or_else(|| self.damaged("bucket", bucket as u64))
+        let entries: Vec<(u32, u32)> = entries.collect();
+        let known = entries.iter().all(|(_, at)| *at < self.footer.count);
+        if !known || !is_searchable(entries.iter().map(|(rest, _)| *rest)) {
+            return Err(self.damaged("bucket", bucket as u64));
+        }
+        Ok(entries)
     }
 
     /// Position of the block with this hash.
@@ -412,9 +434,6 @@ impl HeaderArchive {
         let entries = self.bucket(bucket)?;
         let from = entries.partition_point(|(other, _)| *other < rest);
         let same = entries[from..].partition_point(|(other, _)| *other == rest);
-        if same > MAX_SAME {
-            return Err(self.damaged("bucket", bucket as u64));
-        }
         for (_, at) in &entries[from..from + same] {
             if self.hash(*at)? == *hash {
                 return Ok(Some(*at));
@@ -646,7 +665,7 @@ pub(super) fn write(
             let [d, e, f, g] = at.to_le_bytes();
             [a, b, c, d, e, f, g]
         };
-        if here.len() > MAX_BUCKET {
+        if here.len() > MAX_BUCKET || !is_searchable(here.iter().map(|at| place(at).1)) {
             return Err(broken("too many hashes with the same start"));
         }
         let bytes: Vec<u8> = here.iter().flat_map(entry).collect();
