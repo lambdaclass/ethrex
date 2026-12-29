@@ -1932,8 +1932,7 @@ pub async fn init_l1(
     // Acquire an OS-enforced, lifetime-scoped datadir lock on the effective datadir BEFORE any
     // destructive recovery or DB open so overlapping startups or concurrent CLI tools can never
     // mutate or wipe files underneath a live process.
-    #[cfg_attr(not(all(feature = "ethrexdb", target_os = "linux")), allow(unused_mut))]
-    let mut datadir_lock = if !is_memory_datadir(&datadir) {
+    let datadir_lock = if !is_memory_datadir(&datadir) {
         init_datadir(&datadir);
         Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
     } else {
@@ -2057,22 +2056,25 @@ pub async fn init_l1(
     // history metadata lookups when a wipe is pending, while ALWAYS validating configured I/O
     // capabilities, external CodeSlab headers/locks, `.cidx`/`.cidx.tmp` index paths, and
     // identity collisions BEFORE any destructive deletion occurs.
-    let pending_pre_open_wipe = if !is_memory_datadir(&datadir) {
-        matches!(
-            crate::labs_self_heal::assess_datadir_transition_readonly(
-                &datadir,
-                &storage_policy,
-                Some(&expected_identity),
-                opts.skip_genesis_validation,
-            )?,
+    let assessment = if is_memory_datadir(&datadir) {
+        None
+    } else {
+        Some(crate::labs_self_heal::assess_datadir_transition_readonly(
+            &datadir,
+            &storage_policy,
+            Some(&expected_identity),
+            opts.skip_genesis_validation,
+        )?)
+    };
+    let pending_pre_open_wipe = matches!(
+        assessment,
+        Some(
             crate::labs_self_heal::DatadirTransitionAssessment::PendingReset {
                 pre_open_wipe: true,
                 ..
             }
         )
-    } else {
-        false
-    };
+    );
     if crate::labs_self_heal::is_ethrexdb_backend(requested_backend) && !is_memory_datadir(&datadir)
     {
         ethrex_storage::probe_ethrexdb_io_capabilities_with_config_opts(
@@ -2268,25 +2270,31 @@ pub async fn init_l1(
 
     // All settings are valid and the ports are free, so nothing silly can fail after a download.
     #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
-    let (storage_policy, requested_epoch) =
-        if crate::auto_sync::bootstrap(auto_sync, &opts, &datadir, &genesis, &mut datadir_lock)
-            .await?
-        {
-            // What the datadir holds now decides over the data epoch.
-            let policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
-                &datadir,
-                false,
-                opts.storage_backend
-                    .map(crate::cli::StorageBackendArg::as_str),
-                &opts.syncmode,
-                opts.dev,
-                &opts.self_heal_config,
-            )?;
-            let epoch = policy.data_epoch.clone();
-            (policy, epoch)
-        } else {
-            (storage_policy, requested_epoch)
-        };
+    let (storage_policy, requested_epoch) = if crate::auto_sync::bootstrap(
+        auto_sync,
+        &opts,
+        &datadir,
+        &genesis,
+        assessment.as_ref(),
+        datadir_lock.as_ref(),
+    )
+    .await?
+    {
+        // What the datadir holds now decides over the data epoch.
+        let policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
+            &datadir,
+            false,
+            opts.storage_backend
+                .map(crate::cli::StorageBackendArg::as_str),
+            &opts.syncmode,
+            opts.dev,
+            &opts.self_heal_config,
+        )?;
+        let epoch = policy.data_epoch.clone();
+        (policy, epoch)
+    } else {
+        (storage_policy, requested_epoch)
+    };
 
     let prepare_outcome = if let Some(ref lock) = datadir_lock {
         crate::labs_self_heal::prepare_datadir_for_l1_policy_checked(

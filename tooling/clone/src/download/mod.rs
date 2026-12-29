@@ -585,6 +585,10 @@ fn prepare(
     )?;
     let archive = staging.join("archive");
     check_archive(&archive)?;
+    // They take space, and nothing continues them.
+    for leftover in ["publishing", "build"] {
+        staging.remove(leftover)?;
+    }
     let missing = fetch::missing_bytes(&archive, &files);
     require_space(&staging.path, missing + rebuilt_bytes(args, &files))?;
     Ok(Ready {
@@ -623,9 +627,6 @@ fn complete(
     let archive = staging.join("archive");
     staging.write("manifest", &chosen.manifest)?;
     fs::create_dir_all(archive.join(CHAIN_HISTORY_SUBDIR))?;
-    for leftover in ["publishing", "build"] {
-        staging.remove(leftover)?;
-    }
     timed("downloaded", || {
         fetch::download(source, &archive, files, args.jobs, limit)
     })

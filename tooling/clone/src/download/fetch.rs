@@ -40,7 +40,14 @@ pub(super) fn with_retry<T>(
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |now| now.subsec_nanos());
         let wait = delay.mul_f64(0.5 + f64::from(nanos % 1_000) / 2_000.0);
-        std::thread::sleep(err.after.unwrap_or(wait));
+        // Workers whose download was given up must not hold it.
+        let end = Instant::now() + err.after.unwrap_or(wait);
+        while Instant::now() < end && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(
+                end.saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(50)),
+            );
+        }
         delay = (delay * 2).min(MAX_DELAY);
     }
     unreachable!("the loop returns")

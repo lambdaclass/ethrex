@@ -17,8 +17,6 @@ use std::{
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest wait for response headers or for the next bytes of a body.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-/// The same two limits while deciding whether to download at all.
-const QUICK_TIMEOUT: Duration = Duration::from_secs(4);
 /// Longest time to send one object of at most 16 MiB and get the answer.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 /// Slowest average transfer, in bytes per second, once `IDLE_TIMEOUT` has passed.
@@ -78,25 +76,40 @@ pub(crate) fn is_loopback(url: &Url) -> bool {
 /// A client that talks to the host of `url` only: a redirect is an answer, not an instruction.
 /// A proxy from the environment is used, but never between this machine and itself.
 pub(crate) fn client(url: &Url) -> Result<Client> {
-    client_with(url, CONNECT_TIMEOUT, IDLE_TIMEOUT)
-}
-
-fn client_with(url: &Url, connect: Duration, idle: Duration) -> Result<Client> {
     let mut builder = Client::builder();
     if is_loopback(url) {
         builder = builder.no_proxy();
     }
     Ok(builder
-        .connect_timeout(connect)
+        .connect_timeout(CONNECT_TIMEOUT)
         // The blocking client applies this to each wait, not to the whole transfer.
-        .timeout(idle)
+        .timeout(IDLE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("ethrex-clone")
         .build()?)
 }
 
+/// How long the next request may take if everything has to be over at `until`.
+pub(crate) fn time_left(until: Option<Instant>) -> Result<Duration, FetchError> {
+    let left = until.map_or(IDLE_TIMEOUT, |until| {
+        until.saturating_duration_since(Instant::now())
+    });
+    if left.is_zero() {
+        return Err(FetchError::fatal("out of time"));
+    }
+    Ok(left.min(IDLE_TIMEOUT))
+}
+
 /// Read a body, giving up on one that is too long or too slow.
-pub(crate) fn read_body(mut response: Response, limit: u64) -> Result<Vec<u8>, FetchError> {
+pub(crate) fn read_body(response: Response, limit: u64) -> Result<Vec<u8>, FetchError> {
+    read_body_until(response, limit, None)
+}
+
+pub(crate) fn read_body_until(
+    mut response: Response,
+    limit: u64,
+    until: Option<Instant>,
+) -> Result<Vec<u8>, FetchError> {
     if response.content_length().is_some_and(|len| len > limit) {
         return Err(FetchError::retry("response exceeds the expected size"));
     }
@@ -104,6 +117,7 @@ pub(crate) fn read_body(mut response: Response, limit: u64) -> Result<Vec<u8>, F
     let mut body = Vec::with_capacity(response.content_length().unwrap_or(0) as usize);
     let mut buf = vec![0; 64 * 1024];
     loop {
+        time_left(until)?;
         let n = response
             .read(&mut buf)
             .map_err(|err| FetchError::retry(format!("transfer failed: {err}")))?;
@@ -127,6 +141,8 @@ pub(crate) struct HttpSource {
     client: Client,
     base: Url,
     credentials: Option<Credentials>,
+    /// Nothing may take longer.
+    until: Option<Instant>,
 }
 
 impl HttpSource {
@@ -150,16 +166,36 @@ impl HttpSource {
             client: client(&url)?,
             base: url,
             credentials,
+            until: None,
         })
     }
 
-    /// The same source for a preflight: short timeouts, and one more try at most.
-    pub(crate) fn quick(&self) -> Result<Quick> {
-        Ok(Quick(Self {
-            client: client_with(&self.base, QUICK_TIMEOUT, QUICK_TIMEOUT)?,
+    /// The same source, where every request fails for good at `until`.
+    pub(crate) fn until(&self, until: Instant) -> Self {
+        Self {
+            client: self.client.clone(),
             base: self.base.clone(),
             credentials: self.credentials.clone(),
-        }))
+            until: Some(until),
+        }
+    }
+
+    /// Read an object only to see how fast it comes. Reports what arrives.
+    pub(crate) fn probe(
+        &self,
+        name: &str,
+        arrived: &(dyn Fn(u64) + Sync),
+    ) -> Result<(), FetchError> {
+        let mut response = self.send(Method::GET, &self.url(name), &[], Vec::new())?;
+        let mut buf = vec![0; 64 * 1024];
+        while time_left(self.until).is_ok() {
+            let n = response.read(&mut buf).map_err(FetchError::retry)?;
+            if n == 0 {
+                break;
+            }
+            arrived(n as u64);
+        }
+        Ok(())
     }
 
     pub(crate) fn base(&self) -> &Url {
@@ -201,6 +237,9 @@ impl HttpSource {
         body: Vec<u8>,
     ) -> Result<Response, FetchError> {
         let mut request = self.client.request(method.clone(), url.clone());
+        if self.until.is_some() {
+            request = request.timeout(time_left(self.until)?);
+        }
         if let Some(credentials) = &self.credentials {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -242,49 +281,6 @@ impl HttpSource {
     }
 }
 
-/// See [`HttpSource::quick`].
-pub(crate) struct Quick(HttpSource);
-
-impl Quick {
-    /// Read an object only to see how fast it comes. Reports what arrives before `until`.
-    pub(crate) fn probe(
-        &self,
-        name: &str,
-        until: Instant,
-        arrived: &(dyn Fn(u64) + Sync),
-    ) -> Result<(), FetchError> {
-        let source = &self.0;
-        let mut response = source.send(Method::GET, &source.url(name), &[], Vec::new())?;
-        let mut buf = vec![0; 64 * 1024];
-        while Instant::now() < until {
-            let n = response.read(&mut buf).map_err(FetchError::retry)?;
-            if n == 0 {
-                break;
-            }
-            arrived(n as u64);
-        }
-        Ok(())
-    }
-}
-
-impl Source for Quick {
-    fn get(&self, name: &str, limit: u64) -> Result<Vec<u8>, FetchError> {
-        self.0
-            .get(name, limit)
-            .or_else(|err| {
-                if err.retry {
-                    self.0.get(name, limit)
-                } else {
-                    Err(err)
-                }
-            })
-            .map_err(|err| FetchError {
-                retry: false,
-                ..err
-            })
-    }
-}
-
 impl Source for HttpSource {
     fn get(&self, name: &str, limit: u64) -> Result<Vec<u8>, FetchError> {
         let response = self.send(Method::GET, &self.url(name), &[], Vec::new())?;
@@ -294,7 +290,7 @@ impl Source for HttpSource {
                 response.status()
             )));
         }
-        read_body(response, limit)
+        read_body_until(response, limit, self.until)
     }
 }
 

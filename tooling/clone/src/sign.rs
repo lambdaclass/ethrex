@@ -28,7 +28,9 @@ pub(crate) struct Statement {
     pub(crate) chain_config: ChainConfig,
     /// The data epoch in the publisher's node record. A node of another epoch discards such data.
     pub(crate) data_epoch: Option<String>,
-    /// Whether the publisher's node knew the snapshot's block to be final.
+    /// Whether the publisher's node knew the snapshot's block to be final. Older statements do not
+    /// say it.
+    #[serde(default)]
     pub(crate) finalized: bool,
 }
 
@@ -175,6 +177,14 @@ MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC
             assert_ne!(wrong, object);
             assert_eq!(key.check(&id, wrong.as_bytes()), None, "{wrong}");
         }
+        let old = object.replace(",\"finalized\":true", "");
+        let text = old.split_once('\n').context("two lines")?.1.trim_end();
+        let signature = signer.0.sign(format!("{CONTEXT}{text}").as_bytes());
+        let old = format!("{}\n{text}\n", hex::encode(signature));
+        let found = key
+            .check(&id, old.as_bytes())
+            .context("an older statement")?;
+        assert!(!found.finalized);
         let other: TrustedKey = "11".repeat(32).parse().map_err(anyhow::Error::msg)?;
         assert_eq!(other.check(&id, object.as_bytes()), None);
         for wrong in ["", "11", &"zz".repeat(32), &"11".repeat(33)] {

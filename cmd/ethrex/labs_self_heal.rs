@@ -1738,7 +1738,7 @@ fn is_warm_start_temp_filename(name: &str) -> bool {
         && seq.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn is_protected_operator_filename(name: &str) -> bool {
+pub(crate) fn is_protected_operator_filename(name: &str) -> bool {
     matches!(
         name,
         DATADIR_LOCK_FILENAME

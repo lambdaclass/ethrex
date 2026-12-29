@@ -3746,6 +3746,12 @@ fn configured_external_code_slab_paths_for_opts<H: ChainHistoryStore>(
     Ok(out)
 }
 
+/// Whether the settings turn the bytecode file off. The environment comes before the config file.
+pub(crate) fn is_code_slab_disabled(config: &crate::EthrexDbConfig) -> Result<bool, StoreError> {
+    let from_env = parse_code_slab_env(read_env_utf8_strict("ETHREXDB_CODE_SLAB")?.as_deref())?;
+    Ok(from_env.or(config.code_slab) == Some(false))
+}
+
 fn parse_code_slab_env(raw: Option<&str>) -> Result<Option<bool>, StoreError> {
     match raw.map(str::trim) {
         None | Some("") => Ok(None),
