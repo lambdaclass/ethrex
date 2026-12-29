@@ -89,6 +89,8 @@ pub mod error;
 pub mod failpoint;
 #[cfg(all(test, feature = "ethrexdb"))]
 mod history_scale_tests;
+#[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+pub mod instant;
 pub mod integrity;
 pub mod journal;
 mod layering;

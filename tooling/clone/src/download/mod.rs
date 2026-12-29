@@ -186,7 +186,7 @@ impl Entry {
 
 /// The snapshot contradicts the trusted block, as opposed to something failing locally.
 #[derive(Debug)]
-struct BadSnapshot(String);
+pub(crate) struct BadSnapshot(pub(crate) String);
 
 impl std::fmt::Display for BadSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -197,7 +197,7 @@ impl std::fmt::Display for BadSnapshot {
 impl std::error::Error for BadSnapshot {}
 
 /// Mark a failure as the snapshot's fault.
-fn bad(err: impl std::fmt::Display) -> anyhow::Error {
+pub(crate) fn bad(err: impl std::fmt::Display) -> anyhow::Error {
     BadSnapshot(printable(format!("{err:#}"))).into()
 }
 
@@ -673,7 +673,30 @@ fn explain(
     }
 }
 
-fn require_space(dir: &Path, needed: u64) -> Result<()> {
+pub(crate) fn rebuild_instant(
+    archive: &Path,
+    state: &Path,
+    build: &Path,
+    genesis: &Genesis,
+    header: &BlockHeader,
+    statement: &sign::Statement,
+) -> Result<()> {
+    let target = Target {
+        genesis,
+        header,
+        hash: header.compute_block_hash(&NativeCrypto),
+        data_epoch: statement.data_epoch.as_deref(),
+    };
+    import::import_with_state(
+        archive,
+        build,
+        &target,
+        Some((state, statement.history_from)),
+    )?;
+    import::seal(build, &target)
+}
+
+pub(crate) fn require_space(dir: &Path, needed: u64) -> Result<()> {
     let stat = statvfs(dir)?;
     let free = stat.f_bavail.saturating_mul(stat.f_frsize);
     ensure!(

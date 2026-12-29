@@ -498,6 +498,10 @@ pub trait InlineMerkleV2ProofReader: Send + Sync {
 /// Implementations should focus on providing efficient access to the underlying storage
 /// without implementing business logic.
 pub trait StorageBackend: Debug + Send + Sync {
+    fn instant_boot_status(&self) -> Option<serde_json::Value> {
+        None
+    }
+
     /// Removes all data from the specified table.
     fn clear_table(&self, table: &'static str) -> Result<(), StoreError>;
 

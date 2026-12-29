@@ -9,6 +9,8 @@ description = "Local content-addressed snapshots of EthrexDB v6 state"
 
 [features]
 datadir = [
+  "dep:blake3",
+  "dep:snap",
   "dep:ethrex-common",
   "dep:ethrex-crypto",
   "dep:ethrex-rlp",
@@ -25,6 +27,8 @@ datadir = [
 ]
 
 [dependencies]
+blake3 = { version="1", optional=true }
+snap = { version="1", optional=true }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time"], optional = true }
 ethrex-crypto = { workspace = true, optional = true }
 ethrex-rlp = { workspace = true, optional = true }

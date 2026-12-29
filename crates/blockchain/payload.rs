@@ -630,6 +630,7 @@ pub fn create_payload(
     storage: &Store,
     extra_data: Bytes,
 ) -> Result<Block, ChainError> {
+    storage.require_block_production()?;
     let parent_block = storage
         .get_block_header_by_hash(args.parent)?
         .ok_or_else(|| ChainError::ParentNotFound)?;
@@ -856,6 +857,9 @@ impl PayloadBuildContext {
         blockchain_type: &BlockchainType,
         block_hash_cache: BTreeMap<BlockNumber, BlockHash>,
     ) -> Result<Self, EvmError> {
+        storage
+            .require_block_production()
+            .map_err(|e| EvmError::DB(e.to_string()))?;
         let config = storage.get_chain_config();
         let base_fee_per_blob_gas = blob_base_fee(&payload.header, &config);
 
@@ -1073,6 +1077,7 @@ impl Blockchain {
     /// immediately without awaiting speculative work. Concurrent callers receive
     /// the exact same frozen candidate.
     pub async fn get_payload(&self, payload_id: u64) -> Result<PayloadBuildResult, ChainError> {
+        self.storage.require_block_production()?;
         let shared = {
             let mut guard = self.payloads.lock().await;
             let idx = guard
@@ -1357,6 +1362,7 @@ impl Blockchain {
         runtime: PayloadBuildRuntime,
         baseline_deadline: tokio::time::Instant,
     ) -> Result<PendingPayloadBuild, ChainError> {
+        self.storage.require_block_production()?;
         // EIP-8070: a node that builds payloads SHOULD permanently act as an eager
         // provider, so it holds complete blob data for every blob tx it may include.
         // Inert unless blob sampling is enabled.
@@ -2363,6 +2369,7 @@ impl Blockchain {
         payload: Block,
         cancel_token: CancellationToken,
     ) -> Result<PayloadBuildResult, ChainError> {
+        self.storage.require_block_production()?;
         let runtime = PayloadBuildRuntime::production();
         let now_mono = runtime.clock.now_monotonic();
         let now_wall = runtime.clock.now_wall();
@@ -2738,6 +2745,7 @@ impl Blockchain {
         ),
         ChainError,
     > {
+        self.storage.require_block_production()?;
         let mut context = PayloadBuildContext::new_with_block_hash_cache(
             payload,
             &self.storage,
@@ -2889,6 +2897,7 @@ impl Blockchain {
         soft_fill_deadline: Option<(&dyn PayloadClock, tokio::time::Instant)>,
         evict_from_mempool: bool,
     ) -> Result<(SpeculativeBuildOutcome, bool), ChainError> {
+        self.storage.require_block_production()?;
         let should_stop = || {
             cancel.is_some_and(CancellationToken::is_cancelled)
                 || deadline.is_some_and(|(clock, limit)| clock.now_monotonic() >= limit)
@@ -3054,6 +3063,7 @@ impl Blockchain {
     /// Fills the payload with transactions taken from the mempool
     /// Returns the block value
     pub fn fill_transactions(&self, context: &mut PayloadBuildContext) -> Result<(), ChainError> {
+        self.storage.require_block_production()?;
         let _ = self.fill_transactions_inner(context, None, None, None, true)?;
         Ok(())
     }
@@ -3397,6 +3407,7 @@ impl Blockchain {
         context: &mut PayloadBuildContext,
         evict_from_mempool: bool,
     ) -> Result<(), ChainError> {
+        self.storage.require_block_production()?;
         if context.vm_poisoned {
             return Err(EvmError::Custom(
                 "cannot apply transaction: payload VM state is poisoned after failed rollback"
@@ -3668,6 +3679,7 @@ impl Blockchain {
     }
 
     pub fn finalize_payload(&self, context: &mut PayloadBuildContext) -> Result<(), ChainError> {
+        self.storage.require_block_production()?;
         if context.vm_poisoned {
             return Err(EvmError::Custom(
                 "cannot finalize payload: VM state is poisoned after failed tx rollback"

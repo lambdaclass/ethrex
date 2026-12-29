@@ -20,9 +20,9 @@ use std::{collections::BTreeSet, fs, os::unix::fs::OpenOptionsExt};
 #[serde(deny_unknown_fields)]
 pub(crate) struct Anchor {
     #[arg(long)]
-    chain_id: u64,
+    pub(crate) chain_id: u64,
     #[arg(long)]
-    genesis_hash: String,
+    pub(crate) genesis_hash: String,
     #[command(flatten)]
     pub(crate) checkpoint: Checkpoint,
 }
@@ -88,8 +88,8 @@ impl Trust {
 
 #[derive(Serialize)]
 pub(crate) struct HistoryTip {
-    number: u64,
-    hash: String,
+    pub(crate) number: u64,
+    pub(crate) hash: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -135,7 +135,7 @@ struct NodeRecord {
 
 /// Return the data epoch in the record. Stores written without the node have no record. Never
 /// invent one for them.
-fn check_node_record(dir: &Path, anchor: &Anchor) -> Result<Option<String>> {
+pub(crate) fn check_node_record(dir: &Path, anchor: &Anchor) -> Result<Option<String>> {
     let Some(raw) = ethrex_storage::read_datadir_regular_file_safe(dir, STORAGE_META_FILENAME)?
     else {
         return Ok(None);
@@ -387,7 +387,7 @@ pub(super) fn verify_dir(
     print_identity(&anchor, &tip)
 }
 
-fn outside_source(source: &Path, target: &Path) -> Result<()> {
+pub(crate) fn outside_source(source: &Path, target: &Path) -> Result<()> {
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -404,7 +404,7 @@ fn outside_source(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn sidecars(dir: &Path) -> Result<Vec<String>> {
+pub(crate) fn sidecars(dir: &Path) -> Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
