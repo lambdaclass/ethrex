@@ -807,6 +807,55 @@ async fn missing_header_is_caught() {
     );
 }
 
+/// Snap sync writes headers in batches, on a blocking thread and apart from the bodies. The checker SHALL
+/// accept such a chain, and notice a header of the batch that got lost.
+#[tokio::test]
+async fn headers_written_as_a_batch_are_checked() {
+    let store = build_store(0).await;
+    let genesis_header = store.get_block_header(0).unwrap().unwrap();
+    let mut parent = genesis_header.clone();
+    let mut headers = Vec::new();
+    for number in 1..=4 {
+        parent = BlockHeader {
+            parent_hash: parent.hash(),
+            number,
+            gas_limit: parent.gas_limit,
+            timestamp: parent.timestamp + 12,
+            state_root: genesis_header.state_root,
+            ..Default::default()
+        };
+        headers.push(parent.clone());
+    }
+    store.add_block_headers(headers.clone()).await.unwrap();
+    for header in &headers {
+        store
+            .add_block_body(header.hash(), BlockBody::default())
+            .await
+            .unwrap();
+    }
+    let canonical = headers.iter().map(|h| (h.number, h.hash())).collect();
+    store
+        .forkchoice_update(canonical, 4, parent.hash(), None, None)
+        .await
+        .unwrap();
+    let report = check(&store);
+    assert_clean(&report);
+    assert_eq!(report.stats.blocks_checked, 5);
+
+    let lost = headers[1].hash();
+    store.delete(HEADERS, lost.encode_to_vec()).unwrap();
+    let report = check(&store);
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.kind == ProblemKind::MissingHeader
+                && p.location == Location::Block { number: 2 }
+                && p.expected == Some(lost)),
+        "{report}"
+    );
+}
+
 #[tokio::test]
 async fn corrupt_header_is_caught() {
     let store = build_store(3).await;
