@@ -42,9 +42,11 @@ import copy
 import fcntl
 import hashlib
 import http.client
+import http.server
 import io
 import json
 import os
+import queue
 import re
 import shutil
 import signal
@@ -53,6 +55,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import traceback
 import unittest
@@ -74,6 +77,10 @@ DEFAULT_HISTORY_SEGMENT_BLOCKS = 32_768
 MAX_MANIFEST_BYTES = 64 * 1024 * 1024
 MAX_ARCHIVE_SEGMENTS = 64
 MAX_HISTORY_CHUNK_BLOCKS = 256
+
+# The largest answer of an RPC server that is read, which holds the receipts or the traces of any
+# block.
+MAX_RPC_BYTES = 256 * 1024 * 1024
 DEFAULT_ARCHIVE_MODE = "sparse"
 DEFAULT_TRIE_STRIDE = 4096
 
@@ -726,6 +733,41 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def start_thread(target: Callable[[], None]) -> None:
+    """Run ``target`` in a thread that takes no signals: one goes to any thread that does not
+    block it, and :func:`signals_held` only does so in the thread that calls it."""
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())
+    try:
+        threading.Thread(target=target, daemon=True).start()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+
+def read_answer(request: urllib.request.Request, limit: int, timeout: float) -> bytes:
+    """The body of the answer to ``request``. A redirect is a failure, and so is an answer of more
+    than ``limit`` bytes, or one that is not here whole ``timeout`` seconds from now."""
+    done: queue.SimpleQueue[Any] = queue.SimpleQueue()
+
+    def exchange() -> None:
+        try:
+            with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout) as answer:
+                done.put(answer.read(limit + 1))
+        except Exception as exc:  # Raised below, in the thread that asked.
+            done.put(exc)
+
+    # The timeout of a socket starts again with every byte, so a slow server could go on forever.
+    start_thread(exchange)
+    try:
+        body = done.get(timeout=timeout)
+    except queue.Empty:
+        raise TimeoutError(f"no whole answer in {timeout} seconds") from None
+    if isinstance(body, Exception):
+        raise body
+    if len(body) > limit:
+        raise RuntimeError(f"the answer is over {limit} bytes")
+    return body
+
+
 class PublicEndpoint:
     """The URL clients download from. Redirects count as failures."""
 
@@ -1305,6 +1347,7 @@ class EthrexNode:
                 if replaced:
                     aside.rename(self._archive)
                 raise
+            sync_to_disk(self.archive_parent)
         except OSError as exc:
             raise PublishError(f"cannot replace {self._archive}: {exc.strerror}") from None
         return kept
@@ -1345,10 +1388,9 @@ def rpc_block(url: str, tag: str) -> tuple[int, str]:
                 "User-Agent": "ethrex-snapshot-publisher/1.0",
             },
         )
-        with urllib.request.urlopen(request, timeout=60) as response:
-            block = json.loads(response.read()).get("result")
+        block = json.loads(read_answer(request, MAX_RPC_BYTES, 60)).get("result")
         return int(block["number"], 16), _hash(block, "hash", f"RPC block {tag}")
-    except (*HTTP_FAILURES, ValueError, KeyError, TypeError, AttributeError) as exc:
+    except (*HTTP_FAILURES, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise PublishError(f"--rpc-url returned no block {tag}: {type(exc).__name__}") from None
 
 
@@ -2269,6 +2311,27 @@ _UNIT = Path(__file__).with_name("systemd") / "ethrex-archive-snapshot-publish.s
 _MAKEFILE = Path(__file__).with_name("Makefile")
 
 
+def serve_http(test: unittest.TestCase, answer: Callable[[Any], None]) -> str:
+    """The URL of a server that lives as long as ``test`` and answers every request that way."""
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            answer(self)
+
+        do_POST = do_GET
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    test.addCleanup(server.server_close)
+    test.addCleanup(server.shutdown)
+    start_thread(server.serve_forever)
+    return f"http://127.0.0.1:{server.server_port}"
+
+
 def _test_hash(label: Any) -> str:
     return "0x" + hashlib.sha256(f"test {label}".encode()).hexdigest()
 
@@ -2756,6 +2819,43 @@ class SecretsTest(unittest.TestCase):
             with self.assertRaises(PublishError) as caught:
                 rpc_block(url, "finalized")
             self.assertNotIn("api-key", str(caught.exception))
+
+    def test_an_rpc_answer_is_bounded_and_not_redirected(self) -> None:
+        body = json.dumps({"result": {"number": "0x12c", "hash": _test_hash(300)}}).encode()
+        here = sys.modules[__name__]
+
+        def answer(request: Any) -> None:
+            request.send_response(200)
+            request.end_headers()
+            with contextlib.suppress(OSError):
+                request.wfile.write(body)
+
+        def endless(request: Any) -> None:
+            request.send_response(200)
+            request.end_headers()
+            with contextlib.suppress(OSError):
+                for _ in range(100):
+                    request.wfile.write(b" ")
+                    time.sleep(0.05)
+
+        def redirect(request: Any) -> None:
+            request.send_response(302)
+            request.send_header("Location", right)
+            request.end_headers()
+
+        right = serve_http(self, answer)
+        self.assertEqual(rpc_block(right, "finalized"), (300, _test_hash(300)))
+        with unittest.mock.patch.object(here, "MAX_RPC_BYTES", len(body)):
+            self.assertEqual(rpc_block(right, "finalized"), (300, _test_hash(300)))
+        with unittest.mock.patch.object(here, "MAX_RPC_BYTES", len(body) - 1):
+            with self.assertRaisesRegex(PublishError, "no block finalized: RuntimeError"):
+                rpc_block(right, "finalized")
+        with self.assertRaisesRegex(PublishError, "no block finalized: HTTPError"):
+            rpc_block(serve_http(self, redirect), "finalized")
+        started = time.monotonic()
+        with self.assertRaisesRegex(TimeoutError, "no whole answer in 0.3 seconds"):
+            read_answer(urllib.request.Request(serve_http(self, endless)), 1_000, 0.3)
+        self.assertLess(time.monotonic() - started, 3)
 
     def test_command_line_errors_do_not_show_urls(self) -> None:
         url = "https://rpc.example/v3/api-key-value"
@@ -3502,6 +3602,19 @@ class AfterTheSwapTest(PublishCase):
         self.assertNotEqual(self.store.get(self.manifest_key), self.base)
         self.assertEqual(node.archives(), self.ANCHORED)
 
+    def test_a_thread_does_not_take_the_signals_that_are_held(self) -> None:
+        ended, taken = threading.Event(), []
+        self.addCleanup(ended.set)
+        self.addCleanup(
+            signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, lambda *_: taken.append(1))
+        )
+        start_thread(ended.wait)
+        with signals_held():
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(0.05)
+            self.assertEqual(taken, [])
+        self.assertEqual(taken, [1])
+
     def test_only_the_newest_replaced_archive_is_kept(self) -> None:
         node = _TestNode(300)
         elsewhere = node.home / "elsewhere"
@@ -4080,9 +4193,13 @@ class NextArchiveTest(unittest.TestCase):
         node = self.node()
         node.build_next(self.ENTRY)
         self.assertEqual(self.files(), {"archive": "published", "archive.next": "next"})
-        kept = node.install_next(300)
+        synced: list[Path] = []
+        with unittest.mock.patch.object(sys.modules[__name__], "sync_to_disk", synced.append):
+            kept = node.install_next(300)
         self.assertEqual(kept.name, "archive.published-300")
         self.assertEqual(self.files(), {"archive": "next", "archive.published-300": "published"})
+        # The names it swapped outlive a power loss.
+        self.assertEqual(synced, [self.archive.parent])
         anchor = self.calls.read_text().splitlines()[0]
         self.assertIn("--archive.mode sparse", anchor)
         self.assertIn("--archive.trie-stride 4096", anchor)
