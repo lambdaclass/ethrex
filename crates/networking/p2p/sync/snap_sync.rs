@@ -1745,12 +1745,20 @@ async fn run_overlapped_snap_cycle_with_target(
         height = head.number,
         "Downloading snap/1 accounts alongside historical headers"
     );
-    let history = anchored_history(&mut history_peers, store, &head, diagnostics, target, tx);
+    // Boxed, as both are large: together they overflow the 2 MiB stack of a thread in debug builds.
+    let history = Box::pin(anchored_history(
+        &mut history_peers,
+        store,
+        &head,
+        diagnostics,
+        target,
+        tx,
+    ));
     // History errors close the sender. Drain account file writers before
     // returning, so a new cycle cannot race the previous cycle's writes.
     let (history, accounts) = tokio::join!(
         history,
-        snap_sync_with_history(
+        Box::pin(snap_sync_with_history(
             peers,
             store,
             &mut state,
@@ -1759,7 +1767,7 @@ async fn run_overlapped_snap_cycle_with_target(
             diagnostics,
             target,
             Some(pending),
-        )
+        ))
     );
     overlapped_cycle_result(history, accounts)
 }
@@ -3430,7 +3438,7 @@ async fn snap_sync_with_history(
             target.cancel_token().clone(),
         )
         .await;
-        return snap1_ethrexdb_direct_sync(
+        return Box::pin(snap1_ethrexdb_direct_sync(
             peers,
             store,
             block_sync_state,
@@ -3441,7 +3449,7 @@ async fn snap_sync_with_history(
             diagnostics,
             target,
             pending,
-        )
+        ))
         .await;
     }
 
