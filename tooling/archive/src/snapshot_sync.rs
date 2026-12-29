@@ -18,8 +18,12 @@ use std::{
 use ethrex_common::{
     H256,
     constants::{DEFAULT_OMMERS_HASH, EMPTY_TRIE_HASH},
-    types::{BlockBody, BlockHeader, BlockNumber, ChainConfig},
+    types::{
+        BlockBody, BlockHeader, BlockNumber, ChainConfig, Receipt, compute_receipts_root,
+        validate_historical_block_body,
+    },
 };
+use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::{
     ArchiveBackend, DatadirLock, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME,
@@ -32,6 +36,7 @@ use ethrex_storage::{
     error::StoreError,
     history_router::{CHAIN_HISTORY_DIR, objects_dir},
     is_ethrexdb_presence_filename,
+    packed_history::decode_block_receipts,
     utils::ChainDataIndex,
 };
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE};
@@ -295,6 +300,10 @@ pub struct RestoredTip {
     pub block_number: BlockNumber,
     pub block_hash: H256,
     pub state_root: H256,
+    /// The first of the last blocks whose bodies were checked against their headers.
+    pub bodies_from: BlockNumber,
+    /// The first of the last blocks whose receipts were.
+    pub receipts_from: BlockNumber,
     /// Whether the state root was computed again from the subtree commitments in the restored
     /// database. An archive without trie nodes has no use for them, and then the root is only
     /// what the database says it is, as the publisher's checksum covers it.
@@ -538,6 +547,7 @@ impl SnapshotRestore<'_> {
                 held.0, held.1, held.2, target.0, target.1, target.2
             )));
         }
+        check_restored_tail(store, plan.target_block).await?;
         let (block_number, block_hash, state_root) = store.anchor_archive_at_current_head(&tip)?;
         self.expected
             .check(block_hash, state_root, "the restored database")?;
@@ -569,6 +579,8 @@ impl SnapshotRestore<'_> {
             block_number,
             block_hash,
             state_root,
+            bodies_from: tail_start(plan.target_block, BOOTSTRAP_BODY_TAIL_BLOCKS),
+            receipts_from: tail_start(plan.target_block, BOOTSTRAP_RECEIPT_TAIL_BLOCKS),
             state_root_recomputed: tip.supports_proofs(),
         })
     }
@@ -2277,8 +2289,8 @@ pub fn export_bootstrap_sidecar(
     let dst_numbers = dst_cf(BLOCK_NUMBERS)?;
     let dst_headers = dst_cf(HEADERS)?;
 
-    let body_tail_start = target_block.saturating_sub(BOOTSTRAP_BODY_TAIL_BLOCKS - 1);
-    let receipt_tail_start = target_block.saturating_sub(BOOTSTRAP_RECEIPT_TAIL_BLOCKS - 1);
+    let body_tail_start = tail_start(target_block, BOOTSTRAP_BODY_TAIL_BLOCKS);
+    let receipt_tail_start = tail_start(target_block, BOOTSTRAP_RECEIPT_TAIL_BLOCKS);
 
     let mut batch = WriteBatch::default();
     let mut headers_exported = 0u64;
@@ -2338,6 +2350,7 @@ pub fn export_bootstrap_sidecar(
                 Some(body) => body,
                 None => empty_body_of(&hdr)?.encode_to_vec(),
             };
+            check_body(&hdr, &BlockBody::decode(&body)?)?;
             batch.put_cf(dst_cf(BODIES)?, &hash_rlp, &body);
         }
         if block_num >= body_tail_start {
@@ -2404,6 +2417,7 @@ pub fn export_bootstrap_sidecar(
             Some(body) => body,
             None => empty_body_of(hdr)?.encode_to_vec(),
         };
+        check_body(hdr, &BlockBody::decode(&body_bytes)?)?;
         batch.put_cf(dst_bodies, &h_rlp, &body_bytes);
         bodies_exported += 1;
     }
@@ -2418,6 +2432,7 @@ pub fn export_bootstrap_sidecar(
         let h = hdr.hash();
         match read_receipts_v3_from_source(&src, hdr.number, h)? {
             Some(r3_bytes) => {
+                check_receipts(hdr, &decode_block_receipts(&r3_bytes)?)?;
                 batch.put_cf(dst_r3, h.as_bytes(), &r3_bytes);
                 receipts_exported += 1;
             }
@@ -2670,6 +2685,67 @@ fn check_bootstrap_files(
         }
         if number >= receipt_tail_start && header.receipts_root != *EMPTY_TRIE_HASH {
             read(RECEIPTS_V3, hash.as_bytes(), "receipts", number)?;
+        }
+    }
+    Ok(())
+}
+
+/// The first of the last `blocks` blocks up to `target_block`.
+fn tail_start(target_block: BlockNumber, blocks: u64) -> BlockNumber {
+    target_block.saturating_sub(blocks - 1)
+}
+
+/// Fails unless `header` commits to `body`: its transactions, its ommers and its withdrawals.
+fn check_body(header: &BlockHeader, body: &BlockBody) -> Result<(), StoreError> {
+    validate_historical_block_body(header, body, &NativeCrypto).map_err(|error| {
+        StoreError::Custom(format!(
+            "the body of block {} is not the one of its header: {error}",
+            header.number
+        ))
+    })
+}
+
+/// Fails unless `header` commits to `receipts`.
+fn check_receipts(header: &BlockHeader, receipts: &[Receipt]) -> Result<(), StoreError> {
+    let root = compute_receipts_root(receipts, &NativeCrypto);
+    if root != header.receipts_root {
+        return Err(StoreError::Custom(format!(
+            "the receipts of block {} are not those of its header: their root is {root:#x}, not \
+             {:#x}",
+            header.number, header.receipts_root
+        )));
+    }
+    Ok(())
+}
+
+/// Checks the bodies and the receipts that a bootstrap brings, those of its last blocks and the
+/// genesis body, against the headers in `store`, which the caller has checked.
+///
+/// Its last blocks are counted from `target_block`, not from the floors in `store`: a restore that is
+/// resumed may have lowered those to the start of its chain history, which has a check of its own.
+async fn check_restored_tail(store: &Store, target_block: BlockNumber) -> Result<(), StoreError> {
+    let lacks = |what: &str, number: BlockNumber| {
+        StoreError::Custom(format!(
+            "the restored database lacks the {what} of block {number}"
+        ))
+    };
+    let bodies_from = tail_start(target_block, BOOTSTRAP_BODY_TAIL_BLOCKS);
+    let receipts_from = tail_start(target_block, BOOTSTRAP_RECEIPT_TAIL_BLOCKS);
+    for number in std::iter::once(0).chain(bodies_from.max(1)..=target_block) {
+        let header = store
+            .get_block_header(number)?
+            .ok_or_else(|| lacks("header", number))?;
+        match store.get_block_body(number).await? {
+            Some(body) => check_body(&header, &body)?,
+            // Snapshots published before the genesis body was part of them.
+            None if number == 0 => {}
+            None => return Err(lacks("body", number)),
+        }
+        if number >= receipts_from {
+            check_receipts(
+                &header,
+                &store.get_receipts_for_block(&header.hash()).await?,
+            )?;
         }
     }
     Ok(())

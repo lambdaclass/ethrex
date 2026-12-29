@@ -2355,9 +2355,12 @@ impl SnapshotSyncCommand {
         drop(reopened_store);
         restore.finish()?;
 
+        let tip = restored.block_number;
         println!(
-            "verified: headers 0..={} by hash and parent, artifacts by SHA-256, state root {}",
-            restored.block_number,
+            "verified: headers 0..={tip} by hash and parent, bodies {}..={tip} and receipts \
+             {}..={tip} by their headers, artifacts by SHA-256, state root {}",
+            restored.bodies_from,
+            restored.receipts_from,
             if restored.state_root_recomputed {
                 "recomputed from the subtree commitments of the restored database"
             } else {

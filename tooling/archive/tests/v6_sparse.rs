@@ -28,7 +28,7 @@ use ethrex_common::{
     constants::EMPTY_TRIE_HASH,
     types::{
         AccountState, Block, BlockBody, BlockHeader, ChainConfig, GenericTransaction, Genesis,
-        GenesisAccount, LegacyTransaction, Transaction, TxKind,
+        GenesisAccount, LegacyTransaction, Transaction, TxKind, Withdrawal,
         compute_receipts_root_and_logs_bloom, compute_transactions_root,
     },
     utils::keccak,
@@ -5039,6 +5039,8 @@ async fn v6_sparse_export_bootstrap_and_snapshot_sync_end_to_end() {
     assert_eq!(
         restored,
         RestoredTip {
+            bodies_from: 0,
+            receipts_from: 0,
             block_number: 10,
             block_hash: snapshot.headers[10].hash(),
             state_root: snapshot.headers[10].state_root,
@@ -5444,6 +5446,36 @@ async fn bootstrap_brings_the_genesis_body_and_says_where_history_starts() {
         assert_eq!(store.get_receipt_floor().await.unwrap(), Some(300 - 63));
     }
 
+    // Nor is another genesis body brought, though it is far below the last blocks.
+    let with_genesis_body = |body: &BlockBody| {
+        let names = DB::list_cf(&Options::default(), &source).unwrap();
+        let db = DB::open_cf(&Options::default(), &source, names).unwrap();
+        let bodies = db.cf_handle(BODIES).unwrap();
+        let key = genesis_block.hash().encode_to_vec();
+        db.put_cf(bodies, key, body.encode_to_vec()).unwrap();
+        db.flush_wal(true).unwrap();
+    };
+    with_genesis_body(&BlockBody {
+        ommers: vec![genesis_block.header.clone()],
+        ..genesis_block.body.clone()
+    });
+    let error = export_bootstrap_sidecar(
+        &source,
+        &dir.path().join("another-genesis-body"),
+        "test",
+        &genesis.config,
+        genesis_block.hash(),
+        300,
+        None,
+        None,
+    )
+    .expect_err("another genesis body");
+    assert!(
+        error.to_string().contains("the body of block 0 is not"),
+        "{error}"
+    );
+    with_genesis_body(&genesis_block.body);
+
     // Every header up to the block is exported, so each has to be the one it is stored as, and
     // the parent of the next, also far below the last blocks that have bodies.
     let (at, hash) = (10usize, headers[10].hash());
@@ -5562,4 +5594,128 @@ async fn bootstrap_export_refuses_a_missing_tail_body_or_receipts() {
             .expect("restore");
     }
     export("whole-again").expect("export");
+}
+
+/// The bodies and the receipts that a bootstrap brings SHALL be those that its headers commit to:
+/// one that is well-formed, but another, SHALL fail the export that would publish it, and the
+/// restore of a snapshot that has it, before its archive looks finished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bootstrap_with_another_body_or_receipts_is_refused_at_both_ends() {
+    use ethrex_storage::{
+        api::tables::{BODIES, RECEIPTS_V3},
+        packed_history::{decode_block_receipts, encode_block_receipts},
+    };
+
+    let snapshot = publish_snapshot().await;
+    let source = snapshot.src_dir.path().join("db");
+    let published = snapshot.src_dir.path().join("bootstrap_10");
+    // Replaces the row of a block in the database in `dir`, and returns the one it had.
+    let replace = |dir: &Path, table: &str, number: usize, row: &dyn Fn(&[u8]) -> Vec<u8>| {
+        let names = DB::list_cf(&Options::default(), dir).expect("list");
+        let db = DB::open_cf(&Options::default(), dir, names).expect("open");
+        let cf = db.cf_handle(table).expect("table");
+        let hash = snapshot.headers[number].hash();
+        let key = match table {
+            BODIES => hash.encode_to_vec(),
+            _ => hash.as_bytes().to_vec(),
+        };
+        let before = db.get_cf(cf, &key).expect("read").expect("a row");
+        let after = row(&before);
+        db.put_cf(cf, &key, after).expect("write");
+        db.flush_wal(true).expect("sync");
+        before
+    };
+    let exports = std::cell::Cell::new(0);
+    let export = || {
+        exports.set(exports.get() + 1);
+        let name = format!("exported-{}", exports.get());
+        export_bootstrap_sidecar(
+            &source,
+            &snapshot.src_dir.path().join(name),
+            "mainnet",
+            &snapshot.genesis.config,
+            snapshot.headers[0].hash(),
+            10,
+            None,
+            None,
+        )
+    };
+    let restore = async || {
+        let packed = pack(&published, &snapshot.repo_dir.path().join("again.tar.zst"));
+        let mut manifest = snapshot.manifest.clone();
+        let bootstrap = &mut manifest.bootstraps[0];
+        bootstrap.key = "again.tar.zst".to_string();
+        (bootstrap.size_bytes, bootstrap.sha256) = packed;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let restored = snapshot
+            .restore(&manifest, dir.path(), Step::Finished)
+            .await;
+        let finished = dir.path().join("archive/segments.json").exists();
+        assert_eq!(restored.is_ok(), finished);
+        restored
+    };
+
+    let body = |alter: fn(&mut BlockBody)| {
+        move |row: &[u8]| {
+            let mut body = BlockBody::decode(row).expect("a body");
+            alter(&mut body);
+            body.encode_to_vec()
+        }
+    };
+    let transaction = body(|body| {
+        let Transaction::LegacyTransaction(transaction) = &mut body.transactions[0] else {
+            panic!("a legacy transaction");
+        };
+        transaction.value += U256::one();
+        transaction.inner_hash = Default::default();
+    });
+    let ommer = body(|body| body.ommers.push(BlockHeader::default()));
+    let withdrawal = body(|body| {
+        let paid = Withdrawal {
+            index: 0,
+            validator_index: 0,
+            address: Address::zero(),
+            amount: 1,
+        };
+        body.withdrawals = Some(vec![paid]);
+    });
+    let receipt = |row: &[u8]| {
+        let mut receipts = decode_block_receipts(row).expect("receipts");
+        receipts[0].cumulative_gas_used += 1;
+        encode_block_receipts(&receipts)
+            .expect("encode")
+            .expect("some")
+    };
+    let no_receipts = |_: &[u8]| {
+        // As a block without transactions has them.
+        vec![1, 0, 0, 0, 0]
+    };
+    type Alter<'a> = &'a dyn Fn(&[u8]) -> Vec<u8>;
+    let cases: [(&str, usize, Alter, &str); 6] = [
+        (BODIES, 7, &transaction, "the body of block 7 is not"),
+        (BODIES, 8, &ommer, "the body of block 8 is not"),
+        (BODIES, 9, &withdrawal, "the body of block 9 is not"),
+        (BODIES, 0, &withdrawal, "the body of block 0 is not"),
+        (RECEIPTS_V3, 4, &receipt, "the receipts of block 4 are not"),
+        (
+            RECEIPTS_V3,
+            5,
+            &no_receipts,
+            "the receipts of block 5 are not",
+        ),
+    ];
+    for (table, number, alter, reason) in cases {
+        let before = replace(&source, table, number, alter);
+        let error = export().expect_err(reason).to_string();
+        assert!(error.contains(reason), "export: {error}");
+        replace(&source, table, number, &|_| before.clone());
+
+        let before = replace(&published, table, number, alter);
+        let error = restore().await.expect_err(reason).to_string();
+        assert!(error.contains(reason), "restore: {error}");
+        replace(&published, table, number, &|_| before.clone());
+    }
+    // With every row as it was, both work.
+    export().expect("export");
+    restore().await.expect("restore");
 }
