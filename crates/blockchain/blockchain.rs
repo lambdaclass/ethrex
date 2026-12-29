@@ -8582,8 +8582,14 @@ impl Blockchain {
         };
         let inputs = witness::WitnessInputs::new(block, account_updates, reads);
         // Callers check the state the block's updates lead to.
-        witness::collect_witness_parts(&self.storage, trie_ctx, inputs, witness::PostState::Skip)?
-            .into_execution_witness(self.storage.get_chain_config())
+        witness::collect_witness_parts(
+            &self.storage,
+            trie_ctx,
+            inputs,
+            witness::PostState::Skip,
+            &|| false,
+        )?
+        .into_execution_witness(self.storage.get_chain_config())
     }
 
     /// Stops building the witnesses `--precompute-witnesses` stores: the builds waiting are
@@ -8672,6 +8678,7 @@ impl Blockchain {
             &trie_ctx,
             inputs,
             witness::PostState::Hash,
+            &|| false,
         )?;
         drop(trie_ctx);
         let post_state_root = parts.post_state_root().ok_or_else(|| {

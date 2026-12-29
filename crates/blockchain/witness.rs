@@ -63,6 +63,14 @@ pub(crate) fn stopped() -> ChainError {
     ChainError::WitnessGeneration("Execution witness build stopped before it finished".to_string())
 }
 
+/// Fails with [`stopped`] once `should_stop` holds.
+fn go_on(should_stop: ShouldStop<'_>) -> Result<(), ChainError> {
+    if should_stop() {
+        return Err(stopped());
+    }
+    Ok(())
+}
+
 /// What a block's witness is built from, besides the parent state it is replayed against.
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct WitnessInputs {
@@ -271,14 +279,17 @@ fn on_witness_pool<T: Send>(f: impl FnOnce(bool) -> T + Send) -> T {
 }
 
 /// Replays `inputs` against the parent state `trie_ctx` pins and reads the bytecodes and
-/// headers they name from `store`, on the witness pool when there is one.
+/// headers they name from `store`, on the witness pool when there is one. Gives up, with
+/// [`stopped`], once `should_stop` holds: it is asked before the batch of accounts read, each step
+/// of an account's storage replay, each bytecode and each update of the state trie.
 pub(crate) fn collect_witness_parts(
     store: &Store,
     trie_ctx: &TrieReadContext,
     inputs: WitnessInputs,
     post_state: PostState,
+    should_stop: ShouldStop<'_>,
 ) -> Result<WitnessParts, ChainError> {
-    on_witness_pool(|parallel| collect(store, trie_ctx, inputs, parallel, post_state))
+    on_witness_pool(|parallel| collect(store, trie_ctx, inputs, parallel, post_state, should_stop))
 }
 
 /// The nodes a [`NodeRecorder`] read, shared with whoever opened the trie on it.
@@ -510,6 +521,7 @@ fn collect(
     inputs: WitnessInputs,
     parallel: bool,
     post_state: PostState,
+    should_stop: ShouldStop<'_>,
 ) -> Result<WitnessParts, ChainError> {
     let WitnessInputs {
         header,
@@ -575,6 +587,7 @@ fn collect(
             .collect();
         state_paths.sort_unstable();
         state_paths.dedup();
+        go_on(should_stop)?;
         state_trie.prefetch_sorted(&state_paths)?;
         for address in withdrawal_addresses.iter().chain(reads.state.keys()) {
             state_trie.get(&hash_address(address)).map_err(|_e| {
@@ -587,8 +600,15 @@ fn collect(
         let storage_started = Instant::now();
         map_in_order(parallel, &work, |account| {
             let account_started = Instant::now();
-            replay_account_storage(trie_ctx, &unlogged_state, account, parallel, post_state)
-                .map(|replayed| (replayed, elapsed_ms(account_started)))
+            replay_account_storage(
+                trie_ctx,
+                &unlogged_state,
+                account,
+                parallel,
+                post_state,
+                should_stop,
+            )
+            .map(|replayed| (replayed, elapsed_ms(account_started)))
         })
         .map(|replayed| (replayed, elapsed_ms(storage_started)))
     };
@@ -602,6 +622,7 @@ fn collect(
     let codes_started = Instant::now();
     let code_hashes = crate::unique_code_hashes(&reads.codes);
     let codes = map_in_order(parallel, &code_hashes, |code_hash| {
+        go_on(should_stop)?;
         store
             .get_account_code(*code_hash)
             .map_err(|_e| ChainError::WitnessGeneration("Failed to get account code".to_string()))?
@@ -632,6 +653,7 @@ fn collect(
     // Apply the updates to the state trie, recording the nodes they touch.
     let apply_started = Instant::now();
     for (position, update) in ordered.iter().enumerate() {
+        go_on(should_stop)?;
         let hashed_address = hash_address(&update.address);
         if update.removed {
             state_trie.remove(&hashed_address)?;
@@ -732,7 +754,9 @@ fn replay_account_storage(
     work: &AccountWork,
     parallel: bool,
     post_state: PostState,
+    should_stop: ShouldStop<'_>,
 ) -> Result<AccountStorage, ChainError> {
+    go_on(should_stop)?;
     let hashed_address = hash_address(&work.address);
     let parent_account = state
         .get(&hashed_address)
@@ -805,6 +829,8 @@ fn replay_account_storage(
             ));
         };
         for (key, value) in update.added_storage_by_slot() {
+            // Each may read nodes of its own.
+            go_on(should_stop)?;
             let hashed_key = hash_key(key);
             if value.is_zero() {
                 trie.remove(&hashed_key)?;
@@ -1494,7 +1520,7 @@ fn build_and_publish(store: &Store, job: WitnessJob, stopped: &(dyn Fn() -> bool
     // The block's import checked the state its updates lead to.
     let parts = match &parent {
         WitnessParent::Trie(trie_ctx) => {
-            collect_witness_parts(store, trie_ctx, inputs, PostState::Skip)
+            collect_witness_parts(store, trie_ctx, inputs, PostState::Skip, stopped)
         }
         WitnessParent::Proofs(reader) => collect_proof_witness_parts(
             store,
@@ -1987,12 +2013,15 @@ mod tests {
             let serial = serial_parts(&store, &trie_ctx, inputs(&header, case));
             let expected_json = rpc_json(embedded_witness(serial.clone()));
             for post_state in [PostState::Hash, PostState::Skip] {
+                let case_inputs = || inputs(&header, case);
                 let parallel =
-                    collect_witness_parts(&store, &trie_ctx, inputs(&header, case), post_state)
+                    collect_witness_parts(&store, &trie_ctx, case_inputs(), post_state, &|| false)
                         .expect("parallel replay");
                 let one_by_one =
-                    collect(&store, &trie_ctx, inputs(&header, case), false, post_state)
-                        .expect("serial replay");
+                    collect(&store, &trie_ctx, case_inputs(), false, post_state, &|| {
+                        false
+                    })
+                    .expect("serial replay");
                 let label = format!("{case:?} {post_state:?}");
                 for parts in [parallel, one_by_one] {
                     assert_eq!(
@@ -2096,6 +2125,7 @@ mod tests {
             &trie_ctx,
             inputs(&header, Case::SharedStorage),
             PostState::Skip,
+            &|| false,
         )
         .expect("replay");
         assert!(
@@ -2133,14 +2163,13 @@ mod tests {
             .open_trie_read_context(parent.state_root)
             .expect("parent state");
         for case in [Case::Block, Case::Wide] {
-            let post_state_root =
-                collect_witness_parts(&store, &trie_ctx, inputs(&header, case), PostState::Hash)
+            let replay = |post_state| {
+                let inputs = inputs(&header, case);
+                collect_witness_parts(&store, &trie_ctx, inputs, post_state, &|| false)
                     .expect("parallel replay")
-                    .post_state_root()
-                    .expect("hashed");
-            let parts =
-                collect_witness_parts(&store, &trie_ctx, inputs(&header, case), PostState::Skip)
-                    .expect("parallel replay");
+            };
+            let post_state_root = replay(PostState::Hash).post_state_root().expect("hashed");
+            let parts = replay(PostState::Skip);
             assert_eq!(parts.post_state_root(), None);
             let rpc: RpcExecutionWitness =
                 serde_json::from_slice(&parts.into_rpc_json().expect("json")).expect("parse");
@@ -2232,6 +2261,7 @@ mod tests {
                 &trie_ctx,
                 one_update(&header, update),
                 PostState::Hash,
+                &|| false,
             )
             .expect("parallel replay");
             let one_by_one = collect(
@@ -2240,6 +2270,7 @@ mod tests {
                 one_update(&header, update),
                 false,
                 PostState::Hash,
+                &|| false,
             )
             .expect("serial replay");
             for parts in [parallel, one_by_one] {
@@ -2562,26 +2593,110 @@ mod tests {
         assert_a_stopped_build_leaves_no_witness(store, parent).await;
     }
 
-    /// The proofs of a large block take long, so a build SHALL stop between them, and not only
-    /// once it has them all.
+    /// The proofs or the trie nodes of a large block take long, so a build SHALL stop between
+    /// them, and not only once it has them all.
+    fn assert_a_build_stops_before_its_end(store: &Store, parent: &BlockHeader) {
+        let (cache, hash) = (store.witness_cache(), H256::from_low_u64_be(1));
+        let job = WitnessJob {
+            publisher: cache.begin(hash).expect("nothing in flight"),
+            block_number: 1,
+            parent: pinned_parent(store, parent),
+            inputs: inputs(&child_of(parent), Case::Empty),
+            queued_at: Instant::now(),
+        };
+        // Says no the first time only, so a build that asks just once goes on.
+        let asked = AtomicBool::new(false);
+        build_and_publish(store, job, &|| asked.swap(true, Ordering::SeqCst));
+        assert!(cache.get(&hash).is_none());
+    }
+
     #[cfg(feature = "ethrexdb")]
     #[tokio::test]
     async fn on_ethrexdb_a_build_stops_between_its_proofs() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().to_str().expect("utf-8");
         let (store, parent) = parent_state_on(path, EngineType::EthrexDbHybrid).await;
-        let (cache, hash) = (store.witness_cache(), H256::from_low_u64_be(1));
-        let job = WitnessJob {
-            publisher: cache.begin(hash).expect("nothing in flight"),
-            block_number: 1,
-            parent: pinned_parent(&store, &parent),
-            inputs: inputs(&child_of(&parent), Case::Empty),
-            queued_at: Instant::now(),
+        assert_a_build_stops_before_its_end(&store, &parent);
+    }
+
+    /// A build that replays trie nodes SHALL ask whether to stop between any two of its steps:
+    /// the batch of accounts, each account's storage, each slot written, each bytecode, each
+    /// update of the state trie. Told to stop at any of them, it SHALL give up without a witness
+    /// and go through no other step.
+    fn assert_a_replay_of_trie_nodes_stops_at_any_step(store: &Store, parent: &BlockHeader) {
+        let header = child_of(parent);
+        let trie_ctx = store
+            .open_trie_read_context(parent.state_root)
+            .expect("parent state");
+        let build = |case: Case, parallel: bool, stop_at: usize| {
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let stop = || asked.fetch_add(1, Ordering::Relaxed) >= stop_at;
+            let (inputs, post_state) = (inputs(&header, case), PostState::Skip);
+            let built = if parallel {
+                collect_witness_parts(store, &trie_ctx, inputs, post_state, &stop)
+            } else {
+                collect(store, &trie_ctx, inputs, false, post_state, &stop)
+            };
+            let stopped_early = match built {
+                Ok(_) => false,
+                Err(error) if error.to_string() == stopped().to_string() => true,
+                Err(error) => panic!("expected a stopped build, got {error}"),
+            };
+            (stopped_early, asked.load(Ordering::Relaxed))
         };
-        // Says no the first time only, so a build that asks just once goes on.
-        let asked = AtomicBool::new(false);
-        build_and_publish(&store, job, &|| asked.swap(true, Ordering::SeqCst));
-        assert!(cache.get(&hash).is_none());
+
+        for case in [Case::Block, Case::Wide] {
+            let (stopped_early, steps) = build(case, false, usize::MAX);
+            assert!(!stopped_early);
+            let WitnessInputs {
+                account_updates,
+                reads,
+                ..
+            } = inputs(&header, case);
+            let accounts: BTreeSet<Address> = (reads.state.keys().copied())
+                .chain(account_updates.iter().map(|update| update.address))
+                .collect();
+            let written: usize = (account_updates.iter())
+                .filter(|update| !update.removed)
+                .map(|update| update.added_storage.len())
+                .sum();
+            let codes = crate::unique_code_hashes(&reads.codes).len();
+            assert!(accounts.len() > 5 && written > 5 && codes > 0, "{case:?}");
+            assert_eq!(
+                steps,
+                1 + accounts.len() + written + codes + account_updates.len(),
+                "{case:?}"
+            );
+            assert_eq!(build(case, true, usize::MAX), (false, steps), "{case:?}");
+            // Every step of the small one, and some of the other.
+            let stride = if matches!(case, Case::Block) { 1 } else { 97 };
+            for stop_at in (0..steps).step_by(stride) {
+                let (stopped_early, asked) = build(case, false, stop_at);
+                assert!(stopped_early, "{case:?}: step {stop_at} of {steps}");
+                // The reads of the accounts and the storage replays are asked each on their own.
+                let most = stop_at + if stop_at == 0 { 2 } else { 1 };
+                assert_eq!(asked, most, "{case:?}: step {stop_at} of {steps}");
+                assert!(build(case, true, stop_at).0, "{case:?}: step {stop_at}");
+            }
+        }
+        assert_a_build_stops_before_its_end(store, parent);
+    }
+
+    #[tokio::test]
+    async fn a_replay_of_trie_nodes_stops_at_any_step() {
+        let (store, parent) = parent_state().await;
+        assert_a_replay_of_trie_nodes_stops_at_any_step(&store, &parent);
+    }
+
+    /// The same on RocksDB, which is only built here along with EthrexDB.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn on_rocksdb_a_replay_of_trie_nodes_stops_at_any_step() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().to_str().expect("utf-8");
+        let (store, parent) = parent_state_on(path, EngineType::RocksDB).await;
+        assert!(!store.is_inline_merkle_v2());
+        assert_a_replay_of_trie_nodes_stops_at_any_step(&store, &parent);
     }
 
     impl WitnessWorker {
@@ -2689,6 +2804,7 @@ mod tests {
                 inputs.clone(),
                 false,
                 PostState::Hash,
+                &|| false,
             )
             .expect("trie replay");
             let post_state_root = replayed.post_state_root().expect("hashed");
