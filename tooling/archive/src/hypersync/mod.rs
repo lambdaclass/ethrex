@@ -13,16 +13,13 @@ pub mod temporal_sweep;
 pub mod tx_locator;
 pub mod witness;
 
-use std::{
-    collections::BTreeMap,
-    fs::{self, File},
-    io::Write,
-    path::Path,
-};
+use std::{collections::BTreeMap, fs, path::Path};
 
 use ethrex_common::{H256, types::BlockNumber};
 use ethrex_storage::error::StoreError;
 use serde::{Deserialize, Serialize};
+
+use crate::era_parallel::write_durably;
 
 /// Modular installation profile for historical data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,30 +130,11 @@ impl ShardPromotionState {
         Ok(())
     }
 
-    /// Persists promotion state atomically (`temp -> sync_data -> rename -> dir fsync`).
+    /// Persists the promotion state whole or not at all, and durably.
     pub fn save_atomic(&self, archive_dir: &Path) -> Result<(), StoreError> {
-        let target = archive_dir.join(SHARD_PROMOTION_FILE);
-        let tmp = archive_dir.join(format!(
-            ".{SHARD_PROMOTION_FILE}.tmp.{}",
-            std::process::id()
-        ));
         let json = serde_json::to_vec_pretty(self)
             .map_err(|e| StoreError::Custom(format!("failed to serialize shard state: {e}")))?;
-        let mut f = File::create(&tmp)
-            .map_err(|e| StoreError::Custom(format!("failed to create {}: {e}", tmp.display())))?;
-        f.write_all(&json)
-            .map_err(|e| StoreError::Custom(format!("failed to write {}: {e}", tmp.display())))?;
-        f.sync_data()
-            .map_err(|e| StoreError::Custom(format!("failed to fsync {}: {e}", tmp.display())))?;
-        drop(f);
-        fs::rename(&tmp, &target).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            StoreError::Custom(format!("failed to publish {}: {e}", target.display()))
-        })?;
-        if let Ok(dir) = File::open(archive_dir) {
-            let _ = dir.sync_all();
-        }
-        Ok(())
+        write_durably(archive_dir, SHARD_PROMOTION_FILE, &json)
     }
 
     /// Loads `<archive_dir>/hypersync_shards.json` if present (rejecting symlinks and corrupt
