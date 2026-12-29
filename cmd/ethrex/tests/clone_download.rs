@@ -32,7 +32,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
@@ -2086,19 +2086,27 @@ async fn a_damaged_history_record_is_found() {
     };
     check("source").unwrap();
     let history = chain.path("damaged/chain_history");
-    // Receipts of an early block, which are no part of the header chain.
     let file = fs::read_dir(&history).unwrap().map(|e| e.unwrap().path());
     let file = file.max_by_key(|path| fs::metadata(path).unwrap().len());
     let file = file.unwrap();
-    let mut bytes = fs::read(&file).unwrap();
-    let mut found = 0;
-    for at in (bytes.len() / 8..bytes.len()).step_by(bytes.len() / 16) {
-        let old = bytes[at];
-        bytes[at] ^= 1;
-        fs::write(&file, &bytes).unwrap();
-        found += usize::from(check("damaged").is_err());
-        bytes[at] = old;
+    // The node has read them before, so its caches still have the right ones.
+    let store = Store::new(chain.path("damaged"), EngineType::EthrexDbPureRust).unwrap();
+    for block in &chain.blocks[..SNAPSHOT] {
+        store.get_receipts_for_block(&block.hash()).await.unwrap();
+        store.get_block_body_by_hash(block.hash()).await.unwrap();
     }
+    store.check_structure().unwrap();
+    let disk = fs::File::options().read(true).write(true).open(&file);
+    let (disk, length) = (disk.unwrap(), fs::metadata(&file).unwrap().len());
+    let mut found = 0;
+    for at in (length / 8..length).step_by(length as usize / 16) {
+        let mut old = [0];
+        disk.read_exact_at(&mut old, at).unwrap();
+        disk.write_all_at(&[old[0] ^ 1], at).unwrap();
+        found += usize::from(store.check_structure().is_err());
+        disk.write_all_at(&old, at).unwrap();
+    }
+    store.check_structure().unwrap();
     println!("{}: {found} damaged bytes found", file.display());
     assert!(found > 0);
 }

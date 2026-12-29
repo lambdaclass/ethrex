@@ -32,7 +32,7 @@ All checks refer to one block `B`, the snapshot block or the pivot.
    is used. After a snap sync it happens in the background, for the newest state on disk, which was
    executed on that of `B`.
 3. **Structure.** Page allocation, the bytecode of all accounts, all headers, and every record of the
-   history with its checksum. This runs in the background for every method. Of `check-db --deep` only the
+   history with its checksum, read from disk past all caches. This runs in the background for every method. Of `check-db --deep` only the
    page of the previous state root is left out: that command reports it, but does not fail on it.
 4. **Execution.** 64 canonical blocks after `B` were executed on this state, with matching state
    roots, receipts and gas. They count when they are executed, so nothing runs twice.
@@ -62,6 +62,9 @@ can have a passing reason, such as a lack of memory, so those checks run up to t
 2. The node shuts down and starts itself again.
 3. That start deletes the database, with the same crash-safe steps as other resets, and notes that.
 4. Snap sync starts, whatever `--syncmode` says. No snapshot is tried until a snap sync has succeeded.
+
+From then on the database is a new one. The gate is open again until snap sync writes a new record: on a
+chain that is too short for snap sync, everything in it was executed from genesis.
 
 A crash between any of these steps leads to the same end.
 

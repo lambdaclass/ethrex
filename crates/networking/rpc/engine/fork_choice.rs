@@ -814,7 +814,8 @@ async fn handle_forkchoice(
         FORKCHOICE_WAIT_TIMEOUT,
     )
     .await?;
-    if unverified {
+    // The update may have waited until a snap sync had replaced the state and closed the gate.
+    if unverified || gate.is_closed() {
         let (_, response) = result;
         return Ok((
             None,

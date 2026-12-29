@@ -306,7 +306,10 @@ impl After {
                     .map_err(|e| RpcErr::ServerError(e.to_string()))
             }
         };
-        run_heavy(run).await
+        let ahead = run_heavy(run).await?;
+        // It may have waited for its turn, and ran on the state of that moment.
+        require_verified(&context.storage)?;
+        Ok(ahead)
     }
 }
 

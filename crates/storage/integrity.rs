@@ -506,14 +506,8 @@ pub(crate) fn check_live(
         .map(|(_, _, root)| root);
     let view = backend.begin_snapshot_read()?;
     let report = check_snapshot(view.as_ref(), opts, durable)?;
-    for table in crate::api::tables::TABLES {
-        if crate::backend::ethrexdb_hybrid::is_ethrexdb_state_table(table) {
-            continue;
-        }
-        for row in view.prefix_iterator(table, &[])? {
-            row?;
-        }
-    }
+    drop(view);
+    backend.scrub_history_records()?;
     Ok(report)
 }
 

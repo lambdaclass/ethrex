@@ -15169,6 +15169,10 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         Ok(())
     }
 
+    fn scrub_history_records(&self) -> Result<(), StoreError> {
+        self.history.scrub_history_records()
+    }
+
     fn audit_state(
         &self,
     ) -> Result<Option<(u64, ethrex_common::H256, ethrex_common::H256)>, StoreError> {

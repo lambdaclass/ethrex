@@ -42,8 +42,7 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
     let mut failures = (String::new(), [0; Check::ALL.len()]);
     loop {
         let record = gate.record().filter(|_| gate.is_closed());
-        // After a failure there is nothing to check until snap sync has brought a new state.
-        let record = record.filter(|record| !record.discarded && !store.is_snap_sync_active());
+        let record = record.filter(|_| !store.is_snap_sync_active());
         if let Some(record) = record {
             if let Some(reason) = record.failed.clone() {
                 return Err(reason);

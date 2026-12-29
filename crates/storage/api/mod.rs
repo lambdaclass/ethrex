@@ -1256,6 +1256,12 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(())
     }
 
+    /// Read every index block and record of the chain history from disk, past all caches, and compare
+    /// the checksums. Blocks can go on meanwhile.
+    fn scrub_history_records(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Recompute the state root of the durable state from accounts and slots, and compare every
     /// stored Merkle hash. Blocks can go on meanwhile. Returns the block's number, hash and root.
     fn audit_state(

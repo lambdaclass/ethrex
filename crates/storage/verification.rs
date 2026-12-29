@@ -113,6 +113,12 @@ impl Verification {
         self.failed.is_none() && Check::ALL.iter().all(|check| self.has_passed(*check))
     }
 
+    /// Whether the database may be used without further checks. After its data was deleted it holds only
+    /// what this node has executed from genesis, until a snap sync writes a new record.
+    pub fn is_good(&self) -> bool {
+        self.discarded || self.is_verified()
+    }
+
     pub fn pass(&mut self, check: Check, block_number: u64, block_hash: H256) {
         if !self.has_passed(check) {
             self.passed.push(Passed {
@@ -195,7 +201,7 @@ impl Gate {
         let record = datadir.map(Verification::read).transpose()?.flatten();
         Ok(Self {
             datadir: datadir.map(Path::to_owned),
-            closed: AtomicBool::new(record.as_ref().is_some_and(|r| !r.is_verified())),
+            closed: AtomicBool::new(record.as_ref().is_some_and(|r| !r.is_good())),
             record: Mutex::new(record),
             follower: false,
             finalized: Mutex::new(None),
@@ -240,7 +246,7 @@ impl Gate {
         self.closed.store(true, Ordering::Release);
         // If this fails, the state does not become usable, and the old record stays true.
         if let Err(err) = record.write(datadir) {
-            let closed = current.as_ref().is_some_and(|r| !r.is_verified());
+            let closed = current.as_ref().is_some_and(|r| !r.is_good());
             self.closed.store(closed, Ordering::Release);
             return Err(err);
         }
@@ -282,9 +288,9 @@ impl Gate {
             next.write(datadir)?;
             *record = next;
         }
-        let verified = record.is_verified();
-        self.closed.store(!verified, Ordering::Release);
-        Ok(verified)
+        let good = record.is_good();
+        self.closed.store(!good, Ordering::Release);
+        Ok(good)
     }
 }
 
@@ -343,6 +349,14 @@ mod tests {
         assert!(gate.is_closed() && again.is_closed());
         let failed = again.record().and_then(|record| record.failed);
         assert_eq!(failed.as_deref(), Some("wrong root"));
+        // Without the data, the database is a new one, until other data arrives.
+        let mut record = again.record().expect("a record");
+        record.discarded = true;
+        record.write(tmp.path())?;
+        let empty = Gate::open(Some(tmp.path()))?;
+        assert!(!empty.is_closed());
+        empty.close(block(8).0)?;
+        assert!(empty.is_closed());
         Ok(())
     }
 
