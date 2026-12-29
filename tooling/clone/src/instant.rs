@@ -249,7 +249,7 @@ fn decode_map(bytes: &[u8], id: &str, count: usize) -> Result<Vec<Leaf>> {
     );
     let mut offset = 0;
     let mut leaves = Vec::with_capacity(count);
-    for entry in bytes.chunks_exact(ENTRY) {
+    for entry in bytes.as_chunks::<ENTRY>().0 {
         let size = u32::from_le_bytes(entry[..4].try_into()?) as usize;
         ensure!(
             size > 0 && size <= snap::raw::max_compress_len(SIZE),
@@ -552,7 +552,7 @@ impl Boot {
         let lo = self.prefixes[b];
         let len = self.prefixes[b + 1] - lo;
         let index = self.file(INDEX)?.range(self, lo, len as usize)?;
-        for record in index.chunks_exact(RECORD) {
+        for record in index.as_chunks::<RECORD>().0 {
             if &record[..32] == key {
                 let size = u32::from_le_bytes(record[32..36].try_into()?) as usize;
                 ensure!(
@@ -1174,7 +1174,7 @@ mod tests {
             &Statement {
                 manifest: manifest.clone(),
                 history_from: 0,
-                chain_config: genesis.config.clone(),
+                chain_config: genesis.config,
                 data_epoch: Some("one".into()),
             },
         )?;
