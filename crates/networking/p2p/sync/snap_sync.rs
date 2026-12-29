@@ -4333,6 +4333,22 @@ async fn snap1_ethrexdb_direct_sync(
         }
     }
 
+    // The accounts are complete. If the pivot stays, nothing changes them any more, so their root can be
+    // computed during the download of the storage instead of after it.
+    let mut early_account_root = if single_pivot {
+        let guard = snap_cycle_barrier(datadir).read_owned().await;
+        let staging = staging.clone();
+        Some(tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            staging.flush_all_overlays()?;
+            let account_gen = staging.account_gen();
+            let pair = staging.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)?;
+            Ok::<_, SyncError>((account_gen, pair))
+        }))
+    } else {
+        None
+    };
+
     // P0 #1 + P0 #3 + P1: Pivot-decoupled parallel 16-shard flat storage download loop.
     let stor_t0 = Instant::now();
     diagnostics.write().await.current_phase = "storage_ranges".to_string();
@@ -5371,6 +5387,17 @@ async fn snap1_ethrexdb_direct_sync(
     diagnostics.write().await.current_phase = "healing".to_string();
     *METRICS.heal_start_time.lock().await = Some(SystemTime::now());
 
+    if prebuilt_account_hash_index.is_none()
+        && let Some(early) = early_account_root.take()
+    {
+        match early.await.map_err(SyncError::from).flatten() {
+            Ok((account_gen, (root, index))) if account_gen == staging.account_gen() => {
+                prebuilt_account_hash_index = Some((Some(root), index));
+            }
+            Ok(_) => debug!("Accounts changed after their root was computed, computing it again"),
+            Err(err) => return Err(bg_codes.fail_with(err).await),
+        }
+    }
     let (computed_root, mut account_hash_index) =
         if let Some(prebuilt) = prebuilt_account_hash_index.take() {
             prebuilt
@@ -6013,6 +6040,8 @@ async fn snap1_ethrexdb_direct_sync(
         warn!(error = %err, "Failed to clean up speculative code hash spill files (ignored; final reconciliation reads healed state)");
     }
 
+    // The pivot is final from here on. The headers do not depend on the bytecodes or the build.
+    let validation = ChainValidation::start(store, block_sync_state, pivot_header);
     let reconciled_codes = Box::pin(reconcile_required_flat_bytecodes(
         peers,
         store,
@@ -6098,6 +6127,7 @@ async fn snap1_ethrexdb_direct_sync(
                 block_sync_state,
                 pivot_header,
                 blockchain.options.max_reorg_depth,
+                Some(validation),
             )
         );
         let authorized = match (body, authorized) {
@@ -7327,6 +7357,7 @@ async fn snap2_sync(
             block_sync_state,
             &pivot_header,
             blockchain.options.max_reorg_depth,
+            None,
         )
         .await?
         else {
@@ -8464,9 +8495,39 @@ fn exceeds_max_reorg_depth_contiguous(
         .is_some_and(|h| h == hash_at_min_needed))
 }
 
+/// The validation of the whole header chain below a pivot, started before its result is needed.
+struct ChainValidation {
+    pivot_hash: H256,
+    task: tokio::task::JoinHandle<Result<(Option<ValidatedCanonicalChain>, u64), StoreError>>,
+}
+
+impl ChainValidation {
+    /// Takes the hashes of the chain out of `block_sync_state`, so the pivot has to be final.
+    fn start(
+        store: &Store,
+        block_sync_state: &mut SnapBlockSyncState,
+        pivot_header: &BlockHeader,
+    ) -> Self {
+        let hint_hashes = std::mem::take(&mut block_sync_state.block_hashes);
+        let (store, pivot_header) = (store.clone(), pivot_header.clone());
+        Self {
+            pivot_hash: pivot_header.hash(),
+            task: tokio::spawn(async move {
+                let started = Instant::now();
+                let validated = store
+                    .validate_canonical_chain_contiguous(&pivot_header, hint_hashes)
+                    .await?;
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                Ok((validated, elapsed))
+            }),
+        }
+    }
+}
+
 /// Validate the contiguous header chain, target ancestry, explicit-FCU authorization, and
 /// `--max-reorg-depth` BEFORE activating live `ethrexdb.dat` state so a superseded or rejected
 /// branch never swaps live state.
+/// `validation` is one that was started earlier. It only counts for the same pivot.
 #[allow(clippy::too_many_arguments)]
 async fn preauthorize_ethrexdb_snap_pivot(
     store: &Store,
@@ -8475,13 +8536,13 @@ async fn preauthorize_ethrexdb_snap_pivot(
     block_sync_state: &mut SnapBlockSyncState,
     pivot_header: &BlockHeader,
     max_reorg_depth: Option<u64>,
+    validation: Option<ChainValidation>,
 ) -> Result<Option<(ValidatedCanonicalChain, u64)>, SyncError> {
-    let hint_hashes = std::mem::take(&mut block_sync_state.block_hashes);
-    let val_t0 = Instant::now();
-    let Some(validated) = store
-        .validate_canonical_chain_contiguous(pivot_header, hint_hashes)
-        .await?
-    else {
+    let validation = validation
+        .filter(|started| started.pivot_hash == pivot_header.hash())
+        .unwrap_or_else(|| ChainValidation::start(store, block_sync_state, pivot_header));
+    let (validated, validate_ms) = validation.task.await??;
+    let Some(validated) = validated else {
         warn!(
             pivot_number = pivot_header.number,
             pivot_hash = %format!("{:#x}", pivot_header.hash()),
@@ -8495,7 +8556,6 @@ async fn preauthorize_ethrexdb_snap_pivot(
             .map_err(|e| StoreError::Custom(format!("canonical row deletion join: {e}")))??;
         return Ok(None);
     };
-    let validate_ms = u64::try_from(val_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let (fcu_guard, approved_rev) = match target
         .acquire_fcu_for_snap_pivot(store, Some(peers), pivot_header.hash(), pivot_header.number)
