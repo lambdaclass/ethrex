@@ -376,9 +376,18 @@ impl Staging {
         Ok(File::open(&self.path)?.sync_all()?)
     }
 
+    fn is_auto(&self) -> Result<bool> {
+        Ok(self.join(bootstrap::AUTO).try_exists()?)
+    }
+
     fn remove(&self, name: &str) -> Result<()> {
         let path = self.join(name);
         let result = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() && self.is_auto()? => {
+                // At a node's start nobody asks before anything is deleted.
+                ensure!(name == "archive", bootstrap::foreign(&path));
+                return bootstrap::delete_archive(&path);
+            }
             Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
             Ok(_) => fs::remove_file(path),
             Err(err) => Err(err),
@@ -654,6 +663,9 @@ fn complete(
         // The files may hold older history, but the publisher did not vouch for it.
         Some(_) => {
             let first = chosen.signed.as_ref().map_or(u64::MAX, |s| s.history_from);
+            if staging.is_auto()? {
+                bootstrap::check_contents(&archive)?;
+            }
             raw::adopt(&archive, files, &target, first, args.deep_verify).map(|()| first)
         }
         None => rebuild(&archive, &build, &target),

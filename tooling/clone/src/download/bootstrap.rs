@@ -30,7 +30,7 @@ use std::{
 };
 
 /// Marks a staging directory as made here, and not by `ethrex clone download` or anyone else.
-const AUTO: &str = "auto";
+pub(super) const AUTO: &str = "auto";
 const AUTO_TEXT: &str = "Made by ethrex --syncmode auto, version 1. It deletes this directory.\n";
 const JOBS: usize = 16;
 
@@ -171,23 +171,30 @@ pub fn clean_up(datadir: &Path) -> Result<bool> {
 
 /// Delete a staging directory, but nothing that someone else has put there.
 fn delete(staging: &Staging, datadir: &Path) -> Result<()> {
-    for path in contents(staging, datadir)? {
+    remove_all(contents(staging, datadir)?)?;
+    Ok(fs::remove_dir(&staging.path)?)
+}
+
+/// Delete an archive on the same terms.
+pub(super) fn delete_archive(archive: &Path) -> Result<()> {
+    remove_all(archive_contents(archive, &|_, _, _| Ok(false))?)?;
+    Ok(fs::remove_dir(archive)?)
+}
+
+fn remove_all(paths: Vec<PathBuf>) -> Result<()> {
+    for path in paths {
         if fs::symlink_metadata(&path)?.is_dir() {
             fs::remove_dir(path)?;
         } else {
             fs::remove_file(path)?;
         }
     }
-    Ok(fs::remove_dir(&staging.path)?)
+    Ok(())
 }
 
 /// All that is in a locked staging directory: directories after what they hold, and the mark and the
 /// lock last. Fails if anything in it was not made here.
 fn contents(staging: &Staging, datadir: &Path) -> Result<Vec<PathBuf>> {
-    let foreign = |path: &Path| {
-        let path = path.display();
-        anyhow!("{path} is in the way, and --syncmode auto did not make it")
-    };
     let mark = staging.join(AUTO);
     ensure!(
         fs::symlink_metadata(&mark).is_ok_and(|meta| meta.is_file())
@@ -206,24 +213,10 @@ fn contents(staging: &Staging, datadir: &Path) -> Result<Vec<PathBuf>> {
                 }
             }
             "archive" if kind.is_dir() => {
-                for (path, name, kind) in entries(&path)? {
-                    if name == CHAIN_HISTORY_SUBDIR && kind.is_dir() {
-                        for (path, name, kind) in entries(&path)? {
-                            ensure!(kind.is_file() && is_history(&name), foreign(&path));
-                            found.push(path);
-                        }
-                    } else {
-                        // After the exchange, this is the former datadir. Its files were copied.
-                        ensure!(
-                            kind.is_socket()
-                                || kind.is_file()
-                                    && (is_database(&name)
-                                        || is_same(&path, &datadir.join(&name))?),
-                            foreign(&path)
-                        );
-                    }
-                    found.push(path);
-                }
+                // After the exchange, this is the former datadir. Its files were copied.
+                found.extend(archive_contents(&path, &|path, name, kind| {
+                    Ok(kind.is_socket() || is_same(path, &datadir.join(name))?)
+                })?);
             }
             _ => return Err(foreign(&path)),
         }
@@ -231,6 +224,39 @@ fn contents(staging: &Staging, datadir: &Path) -> Result<Vec<PathBuf>> {
     }
     found.extend([mark, staging.join("lock")]);
     Ok(found)
+}
+
+pub(super) fn foreign(path: &Path) -> anyhow::Error {
+    let path = path.display();
+    anyhow!("{path} is in the way, and --syncmode auto did not make it")
+}
+
+/// All that is in an archive directory, with the same rules. `known` can accept more files.
+fn archive_contents(
+    archive: &Path,
+    known: &dyn Fn(&Path, &str, FileType) -> Result<bool>,
+) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for (path, name, kind) in entries(archive)? {
+        if name == CHAIN_HISTORY_SUBDIR && kind.is_dir() {
+            for (path, name, kind) in entries(&path)? {
+                ensure!(kind.is_file() && is_history(&name), foreign(&path));
+                found.push(path);
+            }
+        } else {
+            ensure!(
+                kind.is_file() && is_database(&name) || known(&path, &name, kind)?,
+                foreign(&path)
+            );
+        }
+        found.push(path);
+    }
+    Ok(found)
+}
+
+/// Fail if there is anything but a snapshot and what the database adds to it.
+pub(super) fn check_contents(archive: &Path) -> Result<()> {
+    archive_contents(archive, &|_, _, _| Ok(false)).map(drop)
 }
 
 fn entries(dir: &Path) -> Result<Vec<(PathBuf, String, FileType)>> {
@@ -279,9 +305,19 @@ fn in_staging(
     if fs::read_dir(&staging.path)?.count() == 1 {
         staging.write(AUTO, AUTO_TEXT)?;
     }
-    contents(&staging, fresh.datadir)?;
-    // A process that ended just before the exchange has linked the datadir's lock.
-    staging.remove(&format!("archive/{DATADIR_LOCK_FILENAME}"))?;
+    // A process that ended just before the exchange has put the files of the datadir there.
+    let archive = staging.join("archive");
+    remove_all(
+        contents(&staging, fresh.datadir)?
+            .into_iter()
+            .filter(|path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                path.parent() == Some(&archive)
+                    && name != CHAIN_HISTORY_SUBDIR
+                    && (name == DATADIR_LOCK_FILENAME || !is_database(&name))
+            })
+            .collect(),
+    )?;
     let result = attempt(settings, fresh, starting, &staging);
     // Snap sync needs the space, and the old datadir is in there after a success.
     if let Err(err) = delete(&staging, fresh.datadir) {

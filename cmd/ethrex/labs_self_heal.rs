@@ -1638,11 +1638,15 @@ pub fn detect_existing_datadir_state(
             _ => "rocksdb".to_string(),
         })
     } else if layout.has_schema_metadata {
-        Some(
-            meta.as_ref()
-                .map(|m| m.backend.clone())
-                .unwrap_or_else(|| "rocksdb".to_string()),
-        )
+        // The schema file is the first one of a new database. A process that ended right after it
+        // has left nothing else, and only EthrexDB writes this version.
+        let version = ethrex_storage::store::read_store_schema_version(datadir)?;
+        let backend = if version == Some(ethrex_storage::ETHREXDB_STORE_SCHEMA_VERSION) {
+            "ethrexdb-pure"
+        } else {
+            "rocksdb"
+        };
+        Some(meta.as_ref().map_or(backend, |m| &m.backend).to_owned())
     } else {
         meta.as_ref().map(|m| m.backend.clone())
     };

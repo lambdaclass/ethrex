@@ -2210,8 +2210,35 @@ async fn a_stopping_node_does_not_replace_the_datadir() {
     assert!(!staging(&chain, "node").exists());
     fs::remove_file(&other).unwrap();
 
+    // Someone puts a file next to the snapshot while it is downloaded. Nothing deletes it.
+    let archive = staging(&chain, "node").join("archive");
+    let notes = archive.join("chain_history/notes");
+    let outcome = std::thread::scope(|scope| {
+        let clone = scope.spawn(|| {
+            run(&settings, &fresh, &|_| {
+                fs::create_dir_all(&notes).unwrap();
+                fs::write(notes.join("mine"), "mine").unwrap();
+            })
+        });
+        clone.join().unwrap()
+    });
+    let Outcome::SnapSync(reason) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(reason.contains("did not make it"), "{reason}");
+    assert_eq!(fs::read(notes.join("mine")).unwrap(), b"mine");
+    assert!(archive.join("ethrexdb.dat").exists());
+    fs::remove_dir_all(&notes).unwrap();
+
+    // The next start continues, also after one that ended just before the exchange.
+    fs::write(datadir.join("node.key"), "secret").unwrap();
+    fs::copy(datadir.join("node.key"), archive.join("node.key")).unwrap();
+    let lock = archive.join(ethrex_storage::DATADIR_LOCK_FILENAME);
+    let _ = fs::remove_file(&lock);
+    fs::hard_link(datadir.join(ethrex_storage::DATADIR_LOCK_FILENAME), &lock).unwrap();
     let outcome = clone(&|| {});
     assert!(matches!(outcome, Outcome::Cloned(_)), "{outcome:?}");
+    assert_eq!(fs::read(datadir.join("node.key")).unwrap(), b"secret");
     assert!(!staging(&chain, "node").exists());
     assert!(datadir.join("ethrexdb.dat").exists());
 }
@@ -2321,6 +2348,18 @@ async fn a_node_survives_interruptions_of_its_start() {
     assert!(log(&chain, "node").contains("resuming snapshot"));
     assert_eq!(stored_head(&chain, "node"), SNAPSHOT as u64);
     assert!(!staging(&chain, "node").exists());
+
+    // Killed right after the first file of a new database, which only names its format.
+    let first = chain.path("first-file/chain-1729");
+    fs::create_dir_all(&first).unwrap();
+    fs::copy(
+        chain.path("node/chain-1729/metadata.json"),
+        first.join("metadata.json"),
+    )
+    .unwrap();
+    drop(start(&chain, "first-file", &auto(&server)));
+    assert!(log(&chain, "first-file").contains("holds a database already"));
+    assert_eq!(stored_head(&chain, "first-file"), 0);
 
     // Killed at different moments while it falls back. The next start works in any case: with snap
     // sync if there is a database, and with a new decision if there is none.
