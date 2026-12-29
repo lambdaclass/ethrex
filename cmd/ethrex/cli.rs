@@ -1144,6 +1144,14 @@ impl Options {
         }
     }
 
+    /// Whether the node runs with `--archive`.
+    pub(crate) fn attaches_archive(&self) -> bool {
+        #[cfg(feature = "archive")]
+        return self.archive;
+        #[cfg(not(feature = "archive"))]
+        false
+    }
+
     fn missing_archive(&self) -> ethrex_storage::MissingArchive {
         #[cfg(feature = "archive")]
         if self.archive_detach {
@@ -2242,6 +2250,7 @@ async fn import_blocks_with_backend_and_lock(
                 effective_backend,
                 requested_epoch.as_deref(),
                 &import_identity,
+                store.belongs_to_archive_node()?,
             )?;
         }
         import_files_into_store(store.clone(), is_dir, &files, blockchain_opts, start_time).await
@@ -3088,6 +3097,7 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
                 effective_backend,
                 requested_epoch.as_deref(),
                 &import_identity,
+                store.belongs_to_archive_node()?,
             )?;
         }
         import_bench_files_into_store(

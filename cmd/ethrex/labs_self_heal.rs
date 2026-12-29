@@ -57,6 +57,11 @@ pub struct StorageDatadirMeta {
     pub chain_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genesis_hash: Option<String>,
+    /// Whether the database is an archive node's, which its RocksDB says too, for when that cannot
+    /// be read. `true` stays (see [`stamp_validated_storage_meta`]). `None` in a file that an
+    /// earlier release wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_attached: Option<bool>,
 }
 
 impl StorageDatadirMeta {
@@ -67,9 +72,11 @@ impl StorageDatadirMeta {
             sync_mode: None,
             chain_id: None,
             genesis_hash: None,
+            archive_attached: None,
         }
     }
 
+    /// For a datadir that has no database yet, so none with an archive either.
     pub fn with_identity(
         backend: impl Into<String>,
         data_epoch: Option<String>,
@@ -81,6 +88,7 @@ impl StorageDatadirMeta {
             sync_mode: identity.map(|id| id.sync_mode.to_string()),
             chain_id: identity.map(|id| id.chain_id),
             genesis_hash: identity.map(|id| format!("{:#x}", id.genesis_hash)),
+            archive_attached: Some(false),
         }
     }
 }
@@ -149,6 +157,27 @@ pub struct L1StoragePolicy {
     pub auto_reset_on_mismatch: bool,
     pub auto_reset_on_corrupt: bool,
     pub max_boot_failures: u32,
+}
+
+impl L1StoragePolicy {
+    /// The policy of a node on `datadir`, which never resets it by itself if there is an archive:
+    /// one attached with `--archive`, or one in the datadir. Where that cannot be told, there is.
+    pub fn protecting_archive(mut self, datadir: &Path, archive_flag: bool) -> Self {
+        let archive_dir = has_archive_dir(datadir).unwrap_or(true);
+        if (archive_flag || archive_dir)
+            && (self.auto_reset_on_mismatch || self.auto_reset_on_corrupt)
+        {
+            warn!(
+                datadir = %datadir.display(),
+                archive_flag,
+                archive_dir,
+                "Disabling automatic datadir resets because archive storage is attached or present on disk"
+            );
+            self.auto_reset_on_mismatch = false;
+            self.auto_reset_on_corrupt = false;
+        }
+        self
+    }
 }
 
 /// Returns `true` when this binary's compiled default backend for L1 `--syncmode snap` is
@@ -533,6 +562,11 @@ pub fn assess_datadir_transition_readonly(
             }
         }
 
+        if let Err(err) = refuse_archive_node_resume(datadir) {
+            return Ok(DatadirTransitionAssessment::Refused {
+                reason: err.to_string(),
+            });
+        }
         let source_backend = interrupted_source_backend(datadir, &existing_marker)?;
         if let Err(err) = check_known_schema_version(datadir, Some(source_backend)) {
             return Ok(DatadirTransitionAssessment::Refused {
@@ -2168,14 +2202,93 @@ pub fn is_corrupt_reset_eligible_for_datadir(
         return Ok(false);
     }
     if let Some(meta) = read_storage_meta_checked(datadir)?
-        && meta
-            .sync_mode
-            .as_deref()
-            .is_some_and(|prev_mode| prev_mode != "snap")
+        && (meta.archive_attached == Some(true)
+            || meta
+                .sync_mode
+                .as_deref()
+                .is_some_and(|prev_mode| prev_mode != "snap"))
     {
         return Ok(false);
     }
     Ok(true)
+}
+
+/// Whether there is an archive in `datadir`, which no reset may touch the database of.
+fn has_archive_dir(datadir: &Path) -> Result<bool, StoreError> {
+    path_exists_checked(&datadir.join("archive"))
+}
+
+fn archive_node_datadir_error(datadir: &Path) -> StoreError {
+    StoreError::Custom(format!(
+        "datadir {} is the database of an archive node; refusing automatic reset. To delete it, run `ethrex removedb`",
+        datadir.display()
+    ))
+}
+
+/// Refuses to reset the database of an archive node. The archive may be outside the datadir, and
+/// the options may not name it, so the database says whether it has one. When it cannot be read,
+/// only one known to have none may go: by `ethrex_storage_meta.json`, or by a schema version older
+/// than archives.
+fn refuse_archive_node_reset(
+    datadir: &Path,
+    existing_meta: Option<&StorageDatadirMeta>,
+    allow_corrupt_rocksdb: bool,
+) -> Result<(), StoreError> {
+    let recorded = existing_meta.and_then(|meta| meta.archive_attached);
+    if recorded == Some(true) || has_archive_dir(datadir)? {
+        return Err(archive_node_datadir_error(datadir));
+    }
+    let attached = match ethrex_storage::has_archive_read_only(datadir) {
+        Ok(attached) => attached,
+        Err(err) if allow_corrupt_rocksdb && is_rocksdb_read_only_corruption_error(&err) => None,
+        Err(err) => return Err(err),
+    };
+    match attached {
+        Some(true) => Err(archive_node_datadir_error(datadir)),
+        Some(false) => Ok(()),
+        None if recorded == Some(false)
+            || ethrex_storage::store::read_store_schema_version(datadir)?
+                .is_some_and(|found| found < ethrex_storage::FIRST_ARCHIVE_SCHEMA_VERSION) =>
+        {
+            Ok(())
+        }
+        None => Err(StoreError::Custom(format!(
+            "datadir {} may be the database of an archive node: it cannot be read, and {STORAGE_META_FILENAME} does not tell; refusing automatic reset. To delete it, run `ethrex removedb`",
+            datadir.display()
+        ))),
+    }
+}
+
+/// Refuses to finish an interrupted reset if what is left of the datadir is an archive node's. A
+/// database that is partly deleted may not say, and passed [`refuse_archive_node_reset`] before.
+fn refuse_archive_node_resume(datadir: &Path) -> Result<(), StoreError> {
+    let recorded = read_storage_meta(datadir).and_then(|meta| meta.archive_attached);
+    let attached = match ethrex_storage::has_archive_read_only(datadir) {
+        Ok(attached) => attached,
+        Err(err) if is_interrupted_wipe_remnant_error(&err) => None,
+        Err(err) => return Err(err),
+    };
+    if recorded == Some(true) || attached == Some(true) || has_archive_dir(datadir)? {
+        return Err(archive_node_datadir_error(datadir));
+    }
+    Ok(())
+}
+
+/// Records in `ethrex_storage_meta.json` that the database at `datadir` is an archive node's.
+/// Called before an archive is attached to it, so that no crash in between leaves a database with
+/// an archive that the file says has none.
+pub fn record_archive_attached(datadir: &Path) -> Result<(), StoreError> {
+    match read_storage_meta_checked(datadir)? {
+        Some(meta) if meta.archive_attached != Some(true) => write_storage_meta(
+            datadir,
+            &StorageDatadirMeta {
+                archive_attached: Some(true),
+                ..meta
+            },
+        ),
+        // Without the file, nothing says that the database has no archive.
+        _ => Ok(()),
+    }
 }
 
 fn parse_hex_h256_strict(raw: &str) -> Result<ethrex_common::H256, StoreError> {
@@ -2427,17 +2540,8 @@ fn verify_identity_before_reset_readonly(
             return Err(full_history_datadir_error(datadir));
         }
 
-        // The archive may be outside the datadir, and the options may not name it.
-        match ethrex_storage::has_archive_read_only(datadir) {
-            Ok(false) => {}
-            Ok(true) => {
-                return Err(StoreError::Custom(format!(
-                    "datadir {} is the database of an archive node; refusing automatic reset",
-                    datadir.display()
-                )));
-            }
-            Err(err) if allow_corrupt_rocksdb && is_rocksdb_read_only_corruption_error(&err) => {}
-            Err(err) => return Err(err),
+        if existing_backend.is_some() {
+            refuse_archive_node_reset(datadir, existing_meta, allow_corrupt_rocksdb)?;
         }
     }
 
@@ -2832,6 +2936,7 @@ fn prepare_datadir_internal(
             // `ethrexdb.dat`.
             verify_ethrexdb_head_identity(datadir, expected, false, true)?;
         }
+        refuse_archive_node_resume(datadir)?;
         let source_backend = interrupted_source_backend(datadir, &existing_marker)?;
         check_known_schema_version(datadir, Some(source_backend))?;
         let reason = format!(
@@ -2972,12 +3077,15 @@ pub async fn sync_mode_to_record(
 /// succeeded.
 ///
 /// Full/dev sync-mode protection is monotonic: `"full"` is never replaced, and `"dev"` only by
-/// `"full"`, so a later `"snap"` or `"dev"` boot cannot remove the protection.
+/// `"full"`, so a later `"snap"` or `"dev"` boot cannot remove the protection. So is the one of an
+/// archive node: `archive_attached`, as the open database has it
+/// ([`ethrex_storage::Store::belongs_to_archive_node`]), never replaces `true`.
 pub fn stamp_validated_storage_meta(
     lock: &DatadirLock,
     backend: &str,
     data_epoch: Option<&str>,
     validated_identity: &ExpectedDbIdentity,
+    archive_attached: bool,
 ) -> Result<(), StoreError> {
     let datadir = lock.datadir();
     let prev = read_storage_meta_checked(datadir)?;
@@ -2996,6 +3104,9 @@ pub fn stamp_validated_storage_meta(
         sync_mode: Some(effective_sync_mode),
         chain_id: Some(validated_identity.chain_id),
         genesis_hash: Some(format!("{:#x}", validated_identity.genesis_hash)),
+        archive_attached: Some(
+            archive_attached || prev.as_ref().and_then(|m| m.archive_attached) == Some(true),
+        ),
     };
     if prev.as_ref() != Some(&desired) {
         write_storage_meta(datadir, &desired)?;
@@ -3924,7 +4035,7 @@ mod tests {
         assert_eq!(snapshot_files(&dir), before);
 
         // Once a full-sync node has opened it, a snap node keeps it in place...
-        stamp_validated_storage_meta(&lock, "rocksdb", None, &full).unwrap();
+        stamp_validated_storage_meta(&lock, "rocksdb", None, &full, false).unwrap();
         let snap = mainnet_identity("snap");
         let before = snapshot_files(&dir);
         let policy = snap_policy(&dir, None, None, None);
@@ -4106,7 +4217,7 @@ mod tests {
 
         // The refusal of a datadir that ran in full mode has a working remedy too, although no
         // reset setting is on.
-        stamp_validated_storage_meta(&lock, "ethrexdb", Some("custom"), &full).unwrap();
+        stamp_validated_storage_meta(&lock, "ethrexdb", Some("custom"), &full, false).unwrap();
         let policy = snap_policy(&dir, None, None, None);
         let err = prepare(&lock, &policy, &snap).unwrap_err().to_string();
         assert!(err.contains("initialized in 'full' mode"), "{err}");
@@ -4265,6 +4376,7 @@ mod tests {
                     sync_mode,
                     ..snap.clone()
                 },
+                false,
             )
             .unwrap();
             assert_eq!(
@@ -4317,7 +4429,7 @@ mod tests {
                 )
                 .unwrap();
             }
-            stamp_validated_storage_meta(&lock, "rocksdb", None, &mainnet_identity(booted))
+            stamp_validated_storage_meta(&lock, "rocksdb", None, &mainnet_identity(booted), false)
                 .unwrap();
             assert_eq!(
                 read_storage_meta(&dir).unwrap().sync_mode.as_deref(),
@@ -4842,9 +4954,10 @@ mod tests {
         assert!(!dat_path.exists());
         assert_eq!(
             read_storage_meta(&dir),
-            Some(StorageDatadirMeta::new(
+            Some(StorageDatadirMeta::with_identity(
                 "ethrexdb",
-                Some("labs-v1".to_string())
+                Some("labs-v1".to_string()),
+                None
             ))
         );
         assert_eq!(fs::read(dir.join("jwt.hex")).unwrap(), b"secret-jwt-token");
@@ -5291,7 +5404,7 @@ mod tests {
         assert!(!dir.join(TRANSITION_MARKER_FILENAME).exists());
         assert_eq!(
             read_storage_meta(&dir),
-            Some(StorageDatadirMeta::new("rocksdb", None))
+            Some(StorageDatadirMeta::with_identity("rocksdb", None, None))
         );
         assert_eq!(fs::read(dir.join("jwt.hex")).unwrap(), b"jwt-rollback");
         assert_eq!(
@@ -5858,6 +5971,7 @@ mod tests {
             full_policy.backend,
             full_policy.data_epoch.as_deref(),
             &full_id,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -5880,7 +5994,7 @@ mod tests {
             ),
         )
         .unwrap();
-        stamp_validated_storage_meta(&lock, "rocksdb", None, &full_id).unwrap();
+        stamp_validated_storage_meta(&lock, "rocksdb", None, &full_id, false).unwrap();
         assert_eq!(
             read_storage_meta(&dir).unwrap().sync_mode.as_deref(),
             Some("full")
@@ -6039,6 +6153,297 @@ mod tests {
         assert_eq!(sst_count(), before);
         drop(lock);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What a crash or a failing disk does to the RocksDB database beside `ethrexdb.dat`.
+    #[cfg(all(feature = "archive", feature = "ethrexdb"))]
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Damage {
+        Manifest,
+        Current,
+        CurrentLost,
+    }
+
+    #[cfg(all(feature = "archive", feature = "ethrexdb"))]
+    impl Damage {
+        const ALL: [Self; 3] = [Self::Manifest, Self::Current, Self::CurrentLost];
+
+        fn apply(self, dir: &Path) {
+            let current = dir.join("CURRENT");
+            let manifest = dir.join(fs::read_to_string(&current).unwrap().trim());
+            match self {
+                Self::Manifest => fs::write(manifest, [0xa5; 4096]).unwrap(),
+                Self::Current => fs::write(current, b"nonsense").unwrap(),
+                Self::CurrentLost => fs::remove_file(current).unwrap(),
+            }
+        }
+    }
+
+    #[cfg(all(feature = "archive", feature = "ethrexdb"))]
+    const SNAP_NODE: ExpectedDbIdentity = ExpectedDbIdentity {
+        chain_id: 1,
+        genesis_hash: ethrex_common::H256::repeat_byte(7),
+        sync_mode: "snap",
+    };
+
+    /// The EthrexDB datadir of a snap-sync node that has started once, as startup leaves it. Its
+    /// archive, if it has one, is at `archive`.
+    #[cfg(all(feature = "archive", feature = "ethrexdb"))]
+    fn started_snap_node(name: &str, archive: Option<&Path>) -> (PathBuf, DatadirLock) {
+        use ethrex_archive::{ArchiveMode, RocksDbArchiveStore};
+        use ethrex_storage::{ArchiveBackend, StoreConfig};
+
+        let dir = temp_datadir(name);
+        let lock = DatadirLock::try_acquire(&dir).unwrap();
+        prepare_datadir_for_backend_and_epoch_checked(
+            &lock, "ethrexdb", None, false, false, false, false, &SNAP_NODE,
+        )
+        .unwrap();
+        let recorded = || read_storage_meta(&dir).unwrap().archive_attached;
+        assert_eq!(recorded(), Some(false));
+        let config = StoreConfig {
+            archive: archive.map(|path| {
+                let archive = RocksDbArchiveStore::open(path, ArchiveMode::Plain).unwrap();
+                std::sync::Arc::new(archive) as std::sync::Arc<dyn ArchiveBackend>
+            }),
+            ..StoreConfig::with_rocksdb_block_cache_size(8 * 1024 * 1024)
+        };
+        let store =
+            crate::initializers::open_store_with_backend(&dir, Some("ethrexdb"), config).unwrap();
+        // Before the node knows that the database is the right one, or records anything else.
+        assert_eq!(recorded(), Some(archive.is_some()));
+        let attached = store.belongs_to_archive_node().unwrap();
+        stamp_validated_storage_meta(&lock, "ethrexdb", None, &SNAP_NODE, attached).unwrap();
+        assert_eq!(recorded(), Some(archive.is_some()));
+        drop(store);
+        (dir, lock)
+    }
+
+    #[cfg(all(feature = "archive", feature = "ethrexdb"))]
+    fn files_of(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .map(|path| (path.clone(), fs::read(path).unwrap()))
+            .collect()
+    }
+
+    /// What startup does with `dir` when opening it failed, with automatic resets on.
+    #[cfg(all(feature = "archive", feature = "ethrexdb"))]
+    fn reset_after_failed_open(lock: &DatadirLock) -> eyre::Result<bool> {
+        let error = StoreError::Custom("Failed to list RocksDB CFs: Corruption: x".to_string());
+        assert!(is_auto_resettable_open_error(&error));
+        maybe_reset_on_corrupt_open_error_with_identity(
+            &error,
+            Some(lock),
+            true,
+            "ethrexdb",
+            None,
+            &SNAP_NODE,
+        )
+    }
+
+    /// The database of an archive node SHALL not be reset either when it is too damaged to say that
+    /// it is one, though the node was started without `--archive` and its archive is nowhere in
+    /// the datadir. The same damage to one that never had an archive SHALL reset it as before.
+    #[cfg(all(feature = "archive", feature = "ethrexdb"))]
+    #[test]
+    fn a_damaged_database_of_an_archive_node_is_never_reset() {
+        let policy = L1StoragePolicy {
+            backend: "ethrexdb",
+            is_default_backend: false,
+            auto_detected_existing_backend: false,
+            keeps_existing_rocksdb: false,
+            explicit_mismatch_opt_in: false,
+            data_epoch: None,
+            auto_reset_on_mismatch: true,
+            auto_reset_on_corrupt: true,
+            max_boot_failures: DEFAULT_MAX_BOOT_FAILURES,
+        };
+        for damage in Damage::ALL {
+            for has_archive in [true, false] {
+                let case = format!("{damage:?}, archive: {has_archive}");
+                let elsewhere = tempfile::tempdir().unwrap();
+                let archive = has_archive.then(|| elsewhere.path());
+                let (dir, lock) = started_snap_node("damaged_archive_database", archive);
+                assert!(!dir.join("archive").exists());
+                damage.apply(&dir);
+                let before = files_of(&dir);
+
+                // What `ethrex doctor` says startup will do.
+                let assessed =
+                    assess_datadir_transition_readonly(&dir, &policy, Some(&SNAP_NODE), false);
+                if damage != Damage::CurrentLost {
+                    let pending = matches!(
+                        assessed,
+                        Ok(DatadirTransitionAssessment::PendingReset { .. })
+                    );
+                    assert_eq!(pending, !has_archive, "{case}: {assessed:?}");
+                }
+                assert_eq!(
+                    is_corrupt_reset_eligible_for_datadir(&dir, "snap").unwrap(),
+                    !has_archive,
+                    "{case}"
+                );
+
+                let reset = reset_after_failed_open(&lock);
+                if has_archive {
+                    let error = reset.expect_err(&case).to_string();
+                    assert!(
+                        error.contains("database of an archive node"),
+                        "{case}: {error}"
+                    );
+                    assert!(files_of(&dir) == before, "{case}: a file changed");
+                } else {
+                    assert!(reset.expect(&case), "{case}");
+                    assert!(!dir.join("ethrexdb.dat").exists(), "{case}");
+                }
+                drop(lock);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// Without a record of whether a damaged database has an archive, it SHALL only be reset if it
+    /// is older than archives, as one that a release before them wrote.
+    #[cfg(all(feature = "archive", feature = "ethrexdb"))]
+    #[test]
+    fn a_damaged_database_without_a_record_is_reset_only_if_older_than_archives() {
+        use ethrex_storage::{ETHREXDB_STORE_SCHEMA_VERSION, FIRST_ARCHIVE_SCHEMA_VERSION};
+
+        let cases = [
+            (FIRST_ARCHIVE_SCHEMA_VERSION - 1, false, true),
+            (FIRST_ARCHIVE_SCHEMA_VERSION - 1, true, false),
+            (FIRST_ARCHIVE_SCHEMA_VERSION, false, false),
+            (ETHREXDB_STORE_SCHEMA_VERSION, false, false),
+        ];
+        let cases = [Damage::Manifest, Damage::CurrentLost]
+            .into_iter()
+            .flat_map(|damage| cases.map(|case| (damage, case)));
+        for (damage, (schema, archive_dir, is_reset)) in cases {
+            let case = format!("{damage:?}, schema {schema}, archive directory: {archive_dir}");
+            let (dir, lock) = started_snap_node("unrecorded_database", None);
+            let meta = StorageDatadirMeta {
+                archive_attached: None,
+                ..read_storage_meta(&dir).unwrap()
+            };
+            write_storage_meta(&dir, &meta).unwrap();
+            let text = fs::read_to_string(dir.join(STORAGE_META_FILENAME)).unwrap();
+            assert!(!text.contains("archive"), "as an earlier release: {text}");
+            fs::write(
+                dir.join(ethrex_storage::STORE_METADATA_FILENAME),
+                format!("{{\"schema_version\":{schema}}}"),
+            )
+            .unwrap();
+            if archive_dir {
+                fs::create_dir(dir.join("archive")).unwrap();
+            }
+            damage.apply(&dir);
+
+            let reset = reset_after_failed_open(&lock);
+            if is_reset {
+                assert!(reset.expect(&case), "{case}");
+            } else {
+                let error = reset.expect_err(&case).to_string();
+                assert!(error.contains("of an archive node"), "{case}: {error}");
+                assert!(dir.join("ethrexdb.dat").exists(), "{case}");
+            }
+            drop(lock);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// An interrupted reset SHALL not be finished over the database of an archive node, and SHALL
+    /// be finished over any other. A record of an archive SHALL never be taken back.
+    #[cfg(all(feature = "archive", feature = "ethrexdb"))]
+    #[test]
+    fn an_interrupted_reset_is_not_finished_over_an_archive_node() {
+        for damaged in [false, true] {
+            for has_archive in [true, false] {
+                let case = format!("damaged: {damaged}, archive: {has_archive}");
+                let elsewhere = tempfile::tempdir().unwrap();
+                let archive = has_archive.then(|| elsewhere.path());
+                let (dir, lock) = started_snap_node("interrupted_archive_reset", archive);
+                stamp_validated_storage_meta(&lock, "ethrexdb", None, &SNAP_NODE, false).unwrap();
+                let meta = read_storage_meta(&dir).unwrap();
+                assert_eq!(meta.archive_attached, Some(has_archive), "{case}");
+                if damaged {
+                    Damage::Manifest.apply(&dir);
+                } else if has_archive {
+                    // The database can still say it, and the file is gone.
+                    fs::remove_file(dir.join(STORAGE_META_FILENAME)).unwrap();
+                }
+                let marker = TransitionMarker {
+                    version: TRANSITION_MARKER_VERSION,
+                    reset_kind: TransitionKind::Corrupt,
+                    source_backend: Some("ethrexdb".to_string()),
+                    target_backend: "ethrexdb".to_string(),
+                    target_epoch: None,
+                    target_chain_id: Some(SNAP_NODE.chain_id),
+                    target_genesis_hash: Some(format!("{:#x}", SNAP_NODE.genesis_hash)),
+                    target_sync_mode: Some("snap".to_string()),
+                    reason: "test".to_string(),
+                    started_unix: 1,
+                };
+                atomic_write_json(&dir.join(TRANSITION_MARKER_FILENAME), &marker).unwrap();
+                let before = files_of(&dir);
+                let outcome = prepare_datadir_for_backend_and_epoch_checked(
+                    &lock, "ethrexdb", None, true, false, true, true, &SNAP_NODE,
+                );
+                if has_archive {
+                    let error = outcome.expect_err(&case).to_string();
+                    assert!(
+                        error.contains("database of an archive node"),
+                        "{case}: {error}"
+                    );
+                    assert!(files_of(&dir) == before, "{case}: a file changed");
+                } else {
+                    let outcome = outcome.expect(&case);
+                    assert!(
+                        matches!(outcome, DatadirPrepareOutcome::Reset { .. }),
+                        "{case}"
+                    );
+                    assert!(!dir.join("ethrexdb.dat").exists(), "{case}");
+                }
+                drop(lock);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// Automatic resets SHALL be off beside an archive, also when it cannot be told whether there
+    /// is one.
+    #[cfg(unix)]
+    #[test]
+    fn no_automatic_reset_beside_an_archive_that_cannot_be_looked_at() {
+        let policy = L1StoragePolicy {
+            backend: "ethrexdb",
+            is_default_backend: false,
+            auto_detected_existing_backend: false,
+            keeps_existing_rocksdb: false,
+            explicit_mismatch_opt_in: true,
+            data_epoch: None,
+            auto_reset_on_mismatch: true,
+            auto_reset_on_corrupt: true,
+            max_boot_failures: DEFAULT_MAX_BOOT_FAILURES,
+        };
+        let resets = |dir: &Path, flag: bool| {
+            let policy = policy.clone().protecting_archive(dir, flag);
+            assert_eq!(policy.auto_reset_on_mismatch, policy.auto_reset_on_corrupt);
+            policy.auto_reset_on_corrupt
+        };
+        let dir = tempfile::tempdir().unwrap();
+        assert!(resets(dir.path(), false));
+        assert!(!resets(dir.path(), true));
+        // A link to itself: nothing says what is there.
+        let archive = dir.path().join("archive");
+        std::os::unix::fs::symlink(&archive, &archive).unwrap();
+        assert!(!archive.exists() && archive.try_exists().is_err());
+        assert!(!resets(dir.path(), false));
+        fs::remove_file(&archive).unwrap();
+        fs::create_dir(&archive).unwrap();
+        assert!(!resets(dir.path(), false));
     }
 
     /// The mounted chain history is the deleted database's: the next one in the datadir would

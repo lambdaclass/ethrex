@@ -807,6 +807,10 @@ pub const ETHREXDB_STORE_SCHEMA_VERSION: u64 = 7;
 /// `STORE_SCHEMA_VERSION`.
 pub const ETHREXDB_RC_LEGACY_SCHEMA_VERSION: u64 = 4;
 
+/// The lowest version, of either backend, whose release can attach an archive to a database. One
+/// of an earlier version never had an archive.
+pub const FIRST_ARCHIVE_SCHEMA_VERSION: u64 = 6;
+
 /// Earlier versions of EthrexDB datadirs that open as they are: the one of the release candidates
 /// and the one of v35, which hold the same data.
 ///

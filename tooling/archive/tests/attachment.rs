@@ -137,6 +137,17 @@ async fn a_database_does_not_open_without_its_archive() {
                 Err(error) => error.to_string(),
             };
             assert!(error.contains("archive"), "{case}: {error}");
+            // The database was tied to it before the two were compared, as nothing could tell
+            // otherwise that an archive was started if that is where the node stops.
+            assert_eq!(
+                ethrex_storage::has_archive_read_only(&db).expect("read"),
+                Some(true),
+                "{case}"
+            );
+            assert_refused(open(&db, engine, None, Refuse).await);
+            let store = open(&db, engine, None, Detach).await.expect(&case);
+            assert!(!store.belongs_to_archive_node().expect("read"), "{case}");
+            store.shutdown().await.expect("shut down");
         }
     }
 }

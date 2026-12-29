@@ -141,6 +141,12 @@ fn contents(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     files
 }
 
+/// Whether `ethrex_storage_meta.json` says that the database has an archive.
+fn recorded_archive(datadir: &Path) -> Option<bool> {
+    let meta = ethrex::labs_self_heal::read_storage_meta(datadir).expect("metadata");
+    meta.archive_attached
+}
+
 const NO_ARCHIVE: &str = "--archive.detach";
 
 /// The database of an archive node SHALL not be started nor imported into without its archive, nor
@@ -163,7 +169,8 @@ fn an_archive_node_is_not_run_without_its_archive() {
         };
         let with_archive = [&ethrexdb, archive].concat();
         assert_succeeds(&ethrex(&base, &with_archive, &["import", &chain]));
-        assert!(has_archive_read_only(&datadir).expect("read"));
+        assert_eq!(has_archive_read_only(&datadir).expect("read"), Some(true));
+        assert_eq!(recorded_archive(&datadir), Some(true));
         assert_eq!(datadir.join("archive").exists(), !relocated);
         let state = || {
             let database = fs::read(datadir.join("ethrexdb.dat")).expect("read");
@@ -209,13 +216,33 @@ fn an_archive_node_is_not_run_without_its_archive() {
 
         // Still with its archive, whose blocks are all there.
         assert_succeeds(&ethrex(&base, &with_archive, &["import", &chain]));
-        assert!(has_archive_read_only(&datadir).expect("read"));
+        assert_eq!(has_archive_read_only(&datadir).expect("read"), Some(true));
 
         let detach = [&ethrexdb[..], &["--archive.detach"]].concat();
         assert_succeeds(&ethrex(&base, &detach, &["import", &chain]));
-        assert!(!has_archive_read_only(&datadir).expect("read"));
+        assert_eq!(has_archive_read_only(&datadir).expect("read"), Some(false));
         assert_succeeds(&ethrex(&base, &ethrexdb, &["import", &chain]));
     }
+}
+
+/// An archive anchored at the database of a node that had none SHALL be on record too, and one
+/// that never had an archive SHALL be on record as such.
+#[test]
+fn anchoring_an_archive_is_on_record() {
+    let chain = fixture("blockchain/l2-loadtest.rlp");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let base = dir.path().join("data");
+    let datadir = base.join(NETWORK_DIR);
+    let ethrexdb = ["--storage-backend", "ethrexdb"];
+    assert_succeeds(&ethrex(&base, &ethrexdb, &["import", &chain]));
+    assert_eq!(recorded_archive(&datadir), Some(false));
+    let anchor = ["archive", "anchor-pivot"];
+    let elsewhere = dir.path().join("elsewhere");
+    let elsewhere = elsewhere.to_str().expect("a UTF-8 path");
+    let options = [&ethrexdb[..], &["--archive.datadir", elsewhere]].concat();
+    assert_succeeds(&ethrex(&base, &options, &anchor));
+    assert_eq!(has_archive_read_only(&datadir).expect("read"), Some(true));
+    assert_eq!(recorded_archive(&datadir), Some(true));
 }
 
 /// `--archive.detach` SHALL not come from a configuration that a node starts with every time, and

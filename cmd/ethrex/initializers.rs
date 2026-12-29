@@ -384,6 +384,9 @@ pub(crate) fn open_restored_store(
     if is_memory_datadir(datadir) {
         Store::new_with_config(datadir, EngineType::InMemory, config)
     } else {
+        if config.archive.is_some() {
+            crate::labs_self_heal::record_archive_attached(datadir)?;
+        }
         let env_backend = std::env::var("ETHREX_STORAGE_BACKEND").ok();
         let requested_raw = backend_override
             .map(str::trim)
@@ -1919,7 +1922,7 @@ pub async fn init_l1(
     }
     ethrex_storage::validate_ethrexdb_io_config(&opts.ethrexdb_config)?;
 
-    let storage_policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
+    let mut storage_policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
         &datadir,
         is_memory_datadir(&datadir),
         opts.storage_backend
@@ -1928,40 +1931,13 @@ pub async fn init_l1(
         opts.dev,
         &opts.self_heal_config,
     )?;
-    let archive_present_on_disk = !is_memory_datadir(&datadir) && datadir.join("archive").exists();
-    #[cfg(feature = "archive")]
-    let archive_flag = opts.archive;
-    #[cfg(not(feature = "archive"))]
-    let archive_flag = false;
-    let archive_protected = archive_flag || archive_present_on_disk;
+    if !is_memory_datadir(&datadir) {
+        storage_policy = storage_policy.protecting_archive(&datadir, opts.attaches_archive());
+    }
     let requested_backend = storage_policy.backend;
     let requested_epoch = storage_policy.data_epoch.clone();
-    let auto_reset_on_mismatch = if archive_protected {
-        if storage_policy.auto_reset_on_mismatch {
-            warn!(
-                datadir = %datadir.display(),
-                archive_flag,
-                archive_dir_exists = archive_present_on_disk,
-                "Disabling automatic mismatch reset because archive storage is attached or present on disk"
-            );
-        }
-        false
-    } else {
-        storage_policy.auto_reset_on_mismatch
-    };
-    let auto_reset_on_corrupt = if archive_protected {
-        if storage_policy.auto_reset_on_corrupt {
-            warn!(
-                datadir = %datadir.display(),
-                archive_flag,
-                archive_dir_exists = archive_present_on_disk,
-                "Disabling automatic corruption reset because archive storage is attached or present on disk"
-            );
-        }
-        false
-    } else {
-        storage_policy.auto_reset_on_corrupt
-    };
+    let auto_reset_on_mismatch = storage_policy.auto_reset_on_mismatch;
+    let auto_reset_on_corrupt = storage_policy.auto_reset_on_corrupt;
     let max_boot_failures = storage_policy.max_boot_failures;
     let expected_identity = crate::labs_self_heal::ExpectedDbIdentity {
         chain_id: genesis.config.chain_id,
@@ -2306,6 +2282,7 @@ pub async fn init_l1(
             requested_backend,
             requested_epoch.as_deref(),
             &validated_identity,
+            store.belongs_to_archive_node()?,
         )?;
     }
 
