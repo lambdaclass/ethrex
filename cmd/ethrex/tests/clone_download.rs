@@ -2287,7 +2287,23 @@ async fn a_node_that_cannot_clone_uses_snap_sync() {
         })
         .await;
     sign(&chain, "state", 0);
-    check("wrong-state", &auto(&forged), "trusted state root");
+    // On a busy machine the check of the state ends after the start. Then the node finds it, deletes the
+    // state and starts again.
+    let (node, _) = start(&chain, "wrong-state", &auto(&forged));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let found = log(&chain, "wrong-state");
+        let is_replaced = found.contains("Deleting the downloaded state")
+            && found.matches("Auth-RPC server listening on").count() == 2;
+        if found.contains("trusted state root") || is_replaced {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{found}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(node);
+    assert!(!staging(&chain, "wrong-state").exists());
+    assert_eq!(stored_head(&chain, "wrong-state"), 0);
 
     // A datadir with a directory in it is not one that this may replace.
     fs::create_dir_all(chain.path("full/chain-1729/mine")).unwrap();
