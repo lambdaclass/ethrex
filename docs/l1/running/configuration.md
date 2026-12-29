@@ -90,9 +90,9 @@ different checkpoints.
 For a persistent standard L2 sequencer with SQL rollup storage, set
 `ETHREX_L2_BLOCK_JOURNAL=create` to initialize `ethrexdb.journal`. On subsequent starts,
 use `existing` to require the file. When unset, the node opens a journal if present and runs
-without one otherwise. If the start that creates the journal is killed, start again without
-`existing`, which completes the creation. After restoring a backup, start with `existing`, which
-refuses an empty journal. The journal can be created on a chain that already has blocks: the node
+without one otherwise. If the start that creates the journal is killed, start again with
+`create`, which completes the creation. An empty journal is refused otherwise, as it may have lost its
+blocks: restore it from a backup if it was in use before. The journal can be created on a chain that already has blocks: the node
 seals its canonical head first. Back up the journal and rollup database along with the chain.
 
 The sequencer saves the fee configuration and rollup data, syncs the signed block to the
