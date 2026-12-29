@@ -235,14 +235,15 @@ impl HeaderPeerLoad {
         self.inflight = self.inflight.saturating_add(1);
     }
 
-    /// `took` is `None` for a request without headers in the answer, which says nothing about the speed.
-    fn finished(&mut self, took: Option<Duration>) {
+    fn finished(&mut self) {
         self.inflight = self.inflight.saturating_sub(1);
-        if let Some(took) = took {
-            self.answer_time = Some(self.answer_time.map_or(took, |average| {
-                average.mul_f64(0.75).saturating_add(took.mul_f64(0.25))
-            }));
-        }
+    }
+
+    /// Not for a request without headers in the answer, which says nothing about the speed.
+    fn answered(&mut self, took: Duration) {
+        self.answer_time = Some(self.answer_time.map_or(took, |average| {
+            average.mul_f64(0.75).saturating_add(took.mul_f64(0.25))
+        }));
     }
 
     fn is_full(&self) -> bool {
@@ -254,6 +255,57 @@ impl HeaderPeerLoad {
             Some(_) => 4,
         };
         self.inflight >= limit
+    }
+}
+
+/// The load of all peers, shared by downloads of headers that run at the same time or one after another.
+#[derive(Clone, Default)]
+pub(crate) struct HeaderLoads(Arc<std::sync::Mutex<HashMap<H256, HeaderPeerLoad>>>);
+
+impl HeaderLoads {
+    fn with<T>(&self, f: impl FnOnce(&mut HashMap<H256, HeaderPeerLoad>) -> T) -> T {
+        f(&mut self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+
+    /// Counts a request to `peer_id` until the result is dropped, also if nobody waits for the answer
+    /// any more.
+    fn start(&self, peer_id: H256) -> HeaderRequestGuard {
+        self.with(|loads| loads.entry(peer_id).or_default().started());
+        HeaderRequestGuard {
+            loads: self.clone(),
+            peer_id,
+        }
+    }
+
+    fn answered(&self, peer_id: H256, took: Duration) {
+        self.with(|loads| loads.entry(peer_id).or_default().answered(took));
+    }
+
+    fn full_peers(&self) -> Vec<H256> {
+        self.with(|loads| {
+            loads
+                .iter()
+                .filter_map(|(&id, load)| load.is_full().then_some(id))
+                .collect()
+        })
+    }
+}
+
+struct HeaderRequestGuard {
+    loads: HeaderLoads,
+    peer_id: H256,
+}
+
+impl Drop for HeaderRequestGuard {
+    fn drop(&mut self) {
+        self.loads.with(|loads| {
+            if let Some(load) = loads.get_mut(&self.peer_id) {
+                load.finished();
+            }
+        });
     }
 }
 
@@ -423,24 +475,34 @@ impl PeerHandler {
 
         *METRICS.time_to_retrieve_sync_head_block.lock().await =
             Some(sync_head_number_retrieval_elapsed);
-        self.request_headers_at_height(start, sync_head, sync_head_number, start_time)
-            .await
+        self.request_headers_at_height(
+            start,
+            sync_head,
+            sync_head_number,
+            start_time,
+            MAX_HEADER_CHUNK.saturating_add(1),
+            &HeaderLoads::default(),
+        )
+        .await
     }
 
-    /// A hash-checked probe already fixes the height for every historical batch.
+    /// Downloads up to `count` headers. A hash-checked probe already fixes the height for every
+    /// historical batch.
     pub(crate) async fn request_headers_at_height(
         &mut self,
         start: u64,
         sync_head: H256,
         resolved_sync_head_number: u64,
         start_time: SystemTime,
+        count: u64,
+        peer_loads: &HeaderLoads,
     ) -> Result<Option<Vec<BlockHeader>>, PeerHandlerError> {
         let mut ret = Vec::<BlockHeader>::new();
         METRICS
             .sync_head_block
             .store(resolved_sync_head_number, Ordering::Relaxed);
         let sync_head_number =
-            resolved_sync_head_number.min(start.saturating_add(MAX_HEADER_CHUNK));
+            resolved_sync_head_number.min(start.saturating_add(count.saturating_sub(1)));
         *METRICS.sync_head_hash.lock().await = sync_head;
 
         // A start past the sync head means the headers we already stored are not on the
@@ -522,7 +584,6 @@ impl PeerHandler {
         //   (fail -> succeed -> delayed fail, or delayed old-gen success after new-gen failure)
         //   cannot double-penalize or erase an active cooldown (P1-3).
         let mut peer_cooldowns: HashMap<H256, HeaderPeerBackoff> = HashMap::new();
-        let mut peer_loads: HashMap<H256, HeaderPeerLoad> = HashMap::new();
         while downloaded_count < block_count || !tasks_queue_not_started.is_empty() {
             if tokio::time::Instant::now() >= stall_deadline {
                 warn!(
@@ -562,8 +623,8 @@ impl PeerHandler {
                 recv_opt
             {
                 inflight_tasks = inflight_tasks.saturating_sub(1);
-                if let Some(load) = peer_loads.get_mut(&peer_id) {
-                    load.finished((!headers.is_empty()).then_some(took));
+                if !headers.is_empty() {
+                    peer_loads.answered(peer_id, took);
                 }
                 trace!("We received a download chunk from peer");
                 if headers.is_empty() {
@@ -649,11 +710,7 @@ impl PeerHandler {
             let excluded: Vec<H256> = peer_cooldowns
                 .iter()
                 .filter_map(|(&id, st)| st.is_cooling_down(now).then_some(id))
-                .chain(
-                    peer_loads
-                        .iter()
-                        .filter_map(|(&id, load)| load.is_full().then_some(id)),
-                )
+                .chain(peer_loads.full_peers())
                 .collect();
             let selected = tokio::select! {
                 biased;
@@ -710,7 +767,7 @@ impl PeerHandler {
             no_free_peers_since = None;
             peers_busy = false;
             inflight_tasks = inflight_tasks.saturating_add(1);
-            peer_loads.entry(peer_id).or_default().started();
+            let load_guard = peer_loads.start(peer_id);
             let dispatch_gen = peer_cooldowns.get(&peer_id).map_or(0, |st| st.generation);
             tasks_queue_not_started.pop_front();
             let timeout = if tasks_queue_not_started.len() < LAST_CHUNKS {
@@ -737,6 +794,7 @@ impl PeerHandler {
                 .await
                 .inspect_err(|err| trace!("Sync Log 6: {peer_id} failed to download chunk: {err}"))
                 .unwrap_or_default();
+                drop(load_guard);
 
                 tx.send((
                     headers,
@@ -1949,20 +2007,38 @@ mod tests {
         };
         let mut load = HeaderPeerLoad::default();
         assert_eq!(room(&load), 4);
-        // An empty answer comes fast, but does not make the peer fast.
-        load.started();
-        load.finished(None);
-        assert_eq!((load.inflight, room(&load)), (0, 4));
-        load.finished(Some(Duration::from_millis(100)));
+        load.answered(Duration::from_millis(100));
         assert_eq!(room(&load), 64);
         for expected in [16, 8] {
-            load.finished(Some(Duration::from_millis(2_500)));
+            load.answered(Duration::from_millis(2_500));
             assert_eq!(room(&load), expected);
         }
         for _ in 0..20 {
-            load.finished(Some(Duration::from_secs(8)));
+            load.answered(Duration::from_secs(8));
         }
         assert_eq!(room(&load), 4);
+    }
+
+    #[test]
+    fn header_downloads_share_the_load_of_a_peer() {
+        let peer = H256::repeat_byte(1);
+        let (one, other) = {
+            let loads = HeaderLoads::default();
+            (loads.clone(), loads)
+        };
+        let mut requests: Vec<_> = (0..2)
+            .flat_map(|_| [one.start(peer), other.start(peer)])
+            .collect();
+        assert_eq!(one.full_peers(), [peer]);
+        assert_eq!(other.full_peers(), [peer]);
+        // A request that ends without an answer, or that nobody waits for, does not count any more.
+        requests.pop();
+        assert!(one.full_peers().is_empty());
+        other.answered(peer, Duration::from_millis(100));
+        let more: Vec<_> = (0..61).map(|_| one.start(peer)).collect();
+        assert_eq!(other.full_peers(), [peer]);
+        drop((requests, more));
+        assert_eq!(one.with(|loads| loads[&peer].inflight), 0);
     }
     use crate::{
         network::P2PContext,
