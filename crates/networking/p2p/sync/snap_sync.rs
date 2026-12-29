@@ -10811,9 +10811,13 @@ mod block_sync_state_tests {
         assert!(fetches.align(17, 45, start).await.is_err());
 
         // Or it fails while it is being stopped.
+        let (running, started_running) = std::sync::mpsc::channel();
+        let stopped = Arc::new(std::sync::Barrier::new(4));
         let stuck = |first: u64| {
+            let (running, stopped) = (running.clone(), Arc::clone(&stopped));
             AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
-                std::thread::sleep(Duration::from_millis(50));
+                running.send(()).unwrap();
+                stopped.wait();
                 (first != 11)
                     .then_some(first)
                     .ok_or(PeerHandlerError::BlockHeaders)
@@ -10821,9 +10825,13 @@ mod block_sync_state_tests {
         };
         let mut fetches = new();
         fetches.align(1, 25, stuck).await.unwrap();
-        settle().await;
-        assert!(!fetches.running[1].1.is_finished());
-        assert!(fetches.close().await.is_err());
+        for _ in 0..3 {
+            started_running.recv().unwrap();
+        }
+        let mut close = Box::pin(fetches.close());
+        assert!(futures::poll!(&mut close).is_pending());
+        stopped.wait();
+        assert!(close.await.is_err());
 
         // At the end as well, also if it panics, which must not be tried again.
         let mut fetches = new();
