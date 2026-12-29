@@ -246,12 +246,11 @@ fn read_rows(
 }
 
 fn add_to_digest(digest: u64, hash: &BlockHash) -> u64 {
-    hash.as_bytes()
-        .chunks_exact(8)
-        .fold(digest, |digest, word| {
-            let word = u64::from_le_bytes(word.try_into().unwrap_or_default());
-            (digest.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95)
-        })
+    let (words, _) = hash.as_bytes().as_chunks::<8>();
+    words.iter().fold(digest, |digest, word| {
+        let word = u64::from_le_bytes(*word);
+        (digest.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95)
+    })
 }
 
 impl EarlyRun {
