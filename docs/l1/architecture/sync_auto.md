@@ -35,7 +35,8 @@ or with the estimate.
    in one step. All of this has to be done within ten seconds.
 4. **Speed.** For at most four seconds the node downloads chunks as fast as a clone would. It
    compares
-   - clone: missing bytes / measured speed + 2.05 s per GB for checks and opening + 64 ms for each
+   - clone: missing bytes / measured speed + 1.5 s per GB and 18.7 s per GB divided by the threads for checks and
+     opening (2 s per GB with 32 threads) + 64 ms for each
      block since the snapshot,
    - snap sync: 91 s + 9.2 s per GB of snapshot, or `--snapshot.snap-sync-seconds`.
 
@@ -48,9 +49,12 @@ or with the estimate.
 
 The constants were measured on Mainnet on one machine (32 threads, NVMe, 1 Gbit/s): 434 s for a
 signed download of 191 GB of which 103 s were the transfer from the same machine, 60 s to open it and
-replay 128 blocks, 64 ms per missing block, and 1,844 s for a snap sync that its link limited. With
-them, a clone of Mainnet wins from about 1.4 Gbit/s on. Snap sync gains from faster links too, which
-the estimate does not know. Set `--snapshot.snap-sync-seconds` if you have measured it.
+replay 128 blocks, 64 ms per missing block, and 1,844 s for a snap sync that its link limited. The
+checks of the snapshot took 331 s there and 1,115 s on another machine with 4 threads, and the estimate
+goes by the number of threads. With compressed snapshots (108 GB) and 32 threads, a clone of Mainnet
+wins at 1 Gbit/s. With 4 threads the checks alone take too long. Snap sync gains from faster links and
+loses on small machines too, which the estimate does not know. Set `--snapshot.snap-sync-seconds` if you
+have measured it.
 
 ## Finality
 

@@ -373,7 +373,11 @@ fn answer_one(
     while reader.read_line(&mut header)? > 2 {
         header.clear();
     }
-    let (status, body) = match answer(line.split(' ').nth(1).unwrap_or_default()) {
+    let Some(path) = line.split(' ').nth(1) else {
+        // Closed without a request, by a process that was killed.
+        return Ok(());
+    };
+    let (status, body) = match answer(path) {
         Some(body) => ("200 OK", body),
         None => ("404 Not Found", vec![]),
     };
@@ -1688,7 +1692,7 @@ async fn packed_downloads_resume_and_refuse_wrong_objects() {
     fs::write(objects.join(&object), wrong).unwrap();
     let mut forged = packing.clone();
     forged["state"][0] = serde_json::json!([object, 3]);
-    let mut other = bundle.clone();
+    let mut other = bundle;
     other["packing"] = put(&forged).into();
     let other = put(&other);
     let index = fs::read_to_string(objects.join("index.json")).unwrap();
