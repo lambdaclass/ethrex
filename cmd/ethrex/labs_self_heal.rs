@@ -2028,6 +2028,35 @@ fn validate_identity_symlinks_for_wipe(datadir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Removes what a snapshot restore keeps in `datadir`, its journal last. While there is a journal,
+/// nothing but the restore opens the datadir ([`refuse_unfinished_snapshot_restore`]), so it has to
+/// outlive whatever else of the database is deleted.
+fn remove_snapshot_restore(datadir: &Path) -> io::Result<()> {
+    let dir = datadir.join(ethrex_storage::SNAPSHOT_SYNC_DIR);
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    }
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        if entry.file_name() == ethrex_storage::SNAPSHOT_SYNC_JOURNAL_FILE {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    fsync_dir(&dir)?;
+    fs::remove_dir_all(&dir)?;
+    fsync_dir(datadir)
+}
+
+/// Deletes the database in the locked datadir, but not what [`remove_snapshot_restore`] does, which
+/// the caller has to call once the rest is gone for good.
 fn wipe_db_state_preserving_identity(
     lock: &DatadirLock,
     _native_rocks_lock: &ethrex_storage::RocksDbNativeLockGuard,
@@ -2049,7 +2078,7 @@ fn wipe_db_state_preserving_identity(
         };
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
-            if is_wipeable_db_dir(&name) {
+            if is_wipeable_db_dir(&name) && name != ethrex_storage::SNAPSHOT_SYNC_DIR {
                 fs::remove_dir_all(&path)?;
             }
         } else if is_wipeable_db_file(&name)
@@ -2139,7 +2168,12 @@ pub fn wipe_db_state_for_explicit_removedb(lock: &DatadirLock) -> Result<(), Sto
             ))
         })?;
     }
-    Ok(())
+    remove_snapshot_restore(datadir).map_err(|e| {
+        StoreError::Custom(format!(
+            "failed to remove what a snapshot restore left in {}: {e}",
+            datadir.display()
+        ))
+    })
 }
 
 fn read_transition_marker_strict(datadir: &Path) -> Result<TransitionMarker, StoreError> {
@@ -2607,6 +2641,12 @@ fn atomic_transition_wipe_and_write_meta(
     fsync_dir(datadir).map_err(|e| {
         StoreError::Custom(format!(
             "failed to fsync datadir {} after transition wipe: {e}",
+            datadir.display()
+        ))
+    })?;
+    remove_snapshot_restore(datadir).map_err(|e| {
+        StoreError::Custom(format!(
+            "failed to remove what a snapshot restore left in {} during crash-atomic transition: {e}",
             datadir.display()
         ))
     })?;
@@ -6509,6 +6549,56 @@ mod tests {
         drop(lock);
         assert!(!marker.exists());
         drop(open().unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// While anything of the database is left, the journal of an unfinished restore SHALL be there
+    /// to keep nodes off it, though deleting the rest failed halfway.
+    #[cfg(unix)]
+    #[test]
+    fn removedb_deletes_the_journal_of_a_restore_last() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = temp_datadir("removedb_journal_last");
+        let lock = DatadirLock::try_acquire(&dir).unwrap();
+        let journal = ".snapshot_sync/journal.json";
+        for name in [
+            journal,
+            ".snapshot_sync/unpacked/000012.sst",
+            "chain_history/objects/ab.bodies",
+            "ethrexdb.dat",
+        ] {
+            let path = dir.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"x").unwrap();
+        }
+        // A directory that nothing can be deleted from.
+        let stuck = dir.join("chain_history/objects");
+        let set_mode =
+            |mode| fs::set_permissions(&stuck, fs::Permissions::from_mode(mode)).unwrap();
+        set_mode(0o555);
+        if fs::write(stuck.join("probe"), b"").is_ok() {
+            eprintln!("skipped: permissions do not hold for this user");
+            return;
+        }
+
+        let error = wipe_db_state_for_explicit_removedb(&lock).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("failed to remove database state"),
+            "{error}"
+        );
+        assert!(stuck.join("ab.bodies").exists());
+        assert!(dir.join(journal).exists(), "the journal is gone");
+        refuse_unfinished_snapshot_restore(&dir).unwrap_err();
+
+        set_mode(0o755);
+        wipe_db_state_for_explicit_removedb(&lock).unwrap();
+        assert!(!dir.join("chain_history").exists());
+        assert!(!dir.join(".snapshot_sync").exists());
+        refuse_unfinished_snapshot_restore(&dir).unwrap();
+        drop(lock);
         let _ = fs::remove_dir_all(&dir);
     }
 
