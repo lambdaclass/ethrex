@@ -2466,6 +2466,35 @@ async fn an_older_database_is_verified_on_request() {
     let args = [ask[0].clone(), "--nat.extip=nowhere".into()];
     failed(run_node(&chain, "setting", &args), "nat.extip");
     assert!(Verification::is_requested(&chain.path("setting/chain-1729")).unwrap());
+    // Nor does it matter if the head is behind the state, or missing. The start ends after the request here.
+    for (name, head) in [("behind", Some(0u64)), ("headless", None)] {
+        copy_tree(&chain.path("node"), &chain.path(name));
+        let datadir = chain.path(name).join("chain-1729");
+        {
+            use ethrex_storage::{
+                api::{StorageBackend, tables::CHAIN_DATA},
+                backend::pure_rust_history::EthrexDbChainHistory,
+            };
+            let history = EthrexDbChainHistory::open(&datadir, 1024 * 1024).unwrap();
+            let mut tx = history.begin_write().unwrap();
+            let latest = 4u8.encode_to_vec();
+            match head {
+                Some(head) => tx.put(CHAIN_DATA, &latest, &head.to_le_bytes()).unwrap(),
+                None => tx.delete(CHAIN_DATA, &latest).unwrap(),
+            }
+            tx.commit().unwrap();
+            history.flush().unwrap();
+        }
+        assert!(
+            ethrex::verification::request_if_needed(&datadir).unwrap(),
+            "{name}"
+        );
+        assert!(Verification::protects(&datadir).unwrap(), "{name}");
+        if head.is_some() {
+            drop(start(&chain, name, &[]));
+            assert!(record(&datadir).is_some_and(|r| r.method == Method::Existing));
+        }
+    }
     // A database that is moved into the directory of its network first takes the request along.
     copy_tree(&chain.path("short"), &chain.path("moved"));
     fs::remove_file(chain.path("moved/verification.json")).unwrap();

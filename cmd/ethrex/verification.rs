@@ -339,9 +339,9 @@ fn has_blocks(datadir: &Path) -> bool {
     let history = datadir.join(ethrex_storage::CHAIN_HISTORY_SUBDIR);
     history.try_exists().unwrap_or(true)
         && match latest() {
-            Ok(Some(latest)) => latest > 0,
-            // A new one that was not finished, unless there is a state.
-            Ok(None) => !matches!(
+            Ok(Some(1..)) => true,
+            // A new one, unless there is the state of a later block: the head can be behind it.
+            Ok(None | Some(0)) => !matches!(
                 ethrex_storage::validate_ethrexdb_state_file_readonly(datadir),
                 ethrex_storage::EthrexDbStateIntegrity::Ok {
                     head: None | Some((_, 0, ..))
