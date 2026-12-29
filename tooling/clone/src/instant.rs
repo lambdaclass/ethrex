@@ -709,14 +709,15 @@ impl Boot {
     fn report(&self, cause: Issue, message: String, foreground: bool) {
         self.failures.fetch_add(1, Ordering::Relaxed);
         self.status_tx.send_modify(|status| {
+            // A live follower can fault even after the native image is ready.
+            if foreground {
+                status.foreground_failures += 1;
+                status.last_foreground_issue = Some((cause, Instant::now()));
+            }
             if matches!(status.phase, Phase::Verified | Phase::Failed)
                 || status.issue == Some(Issue::Corrupt)
             {
                 return;
-            }
-            if foreground {
-                status.foreground_failures += 1;
-                status.last_foreground_issue = Some((cause, Instant::now()));
             }
             status.error = Some(message);
             status.issue = Some(cause);
@@ -749,6 +750,11 @@ impl Boot {
     }
 
     fn hydrate(self: &Arc<Self>) -> Result<()> {
+        // After rename, retry only the parent sync and final phase write.
+        if self.published.load(Ordering::Acquire) {
+            self.publish()?;
+            return self.set_phase(Phase::Verified);
+        }
         let mut completed = 0;
         let checked = self.status_tx.borrow().checked_chunks;
         for f in &self.files {
@@ -1007,6 +1013,7 @@ fn authenticate(
     genesis: &Genesis,
     epoch: Option<&str>,
     remote: &Source,
+    require_finality: bool,
 ) -> Result<(Image, Statement)> {
     object(Path::new("."), &s.manifest)?;
     let key: TrustedKey = s.trusted_key.parse().map_err(anyhow::Error::msg)?;
@@ -1029,6 +1036,10 @@ fn authenticate(
         statement.history_from <= s.history_from
             && s.history_from <= s.anchor.checkpoint.block_number,
         "unexpected history range"
+    );
+    ensure!(
+        !require_finality || statement.finalized,
+        "publisher did not confirm finality"
     );
     let bytes = remote
         .get(&s.manifest, None, MAX_MANIFEST as usize)
@@ -1100,6 +1111,7 @@ impl Boot {
         genesis: &Genesis,
         epoch: Option<&str>,
         suffix: &Path,
+        require_finality: bool,
     ) -> Result<Arc<Self>> {
         let remote = Source::new(s.source.clone())?;
         object(Path::new("."), &s.manifest)?;
@@ -1140,15 +1152,16 @@ impl Boot {
         }
         File::open(&dir)?.sync_all()?;
         let local = Source::new(dir.canonicalize()?.display().to_string())?;
-        let (image, statement) = authenticate(&s, genesis, epoch, &local).or_else(|cached| {
-            authenticate(&s, genesis, epoch, &remote).map_err(|remote| {
-                if issue(&remote) == Issue::SourceStalled && issue(&cached) == Issue::Rejected {
-                    cached
-                } else {
-                    remote
-                }
-            })
-        })?;
+        let (image, statement) = authenticate(&s, genesis, epoch, &local, require_finality)
+            .or_else(|cached| {
+                authenticate(&s, genesis, epoch, &remote, require_finality).map_err(|remote| {
+                    if issue(&remote) == Issue::SourceStalled && issue(&cached) == Issue::Rejected {
+                        cached
+                    } else {
+                        remote
+                    }
+                })
+            })?;
         let files = image
             .files
             .into_iter()
@@ -1350,6 +1363,11 @@ impl Session {
             Arc::strong_count(&self.boot) == 1,
             "follower still in use, cannot hand off"
         );
+        // Covers cancellation both inside hydrate and during retry backoff.
+        ensure!(
+            matches!(result, Outcome::Verified(_)) || !self.boot.published.load(Ordering::Acquire),
+            "publication interrupted after rename, inspect verified directory"
+        );
         Ok(result)
     }
 }
@@ -1422,11 +1440,7 @@ fn start(
             .all(|c| matches!(c, std::path::Component::Normal(_))),
         "invalid network suffix"
     );
-    let boot = Boot::open(s, &genesis, epoch.as_deref(), suffix)?;
-    ensure!(
-        !require_finality || boot.statement.finalized,
-        "publisher did not confirm finality"
-    );
+    let boot = Boot::open(s, &genesis, epoch.as_deref(), suffix, require_finality)?;
     if let Err(error) = boot.bootstrap(&boot.scratch.path().join(suffix), genesis) {
         // The DB may have converted a foreground page fault to a string.
         return Err(match boot.status_tx.borrow().issue {
@@ -1462,10 +1476,6 @@ fn supervise(boot: Arc<Boot>) -> Result<Session> {
                     }
                     Err(e) => {
                         if boot.cancelled.load(Ordering::Acquire) && issue(&e) != Issue::Corrupt {
-                            ensure!(
-                                !boot.published.load(Ordering::Acquire),
-                                "publication interrupted after rename, inspect verified directory"
-                            );
                             break;
                         }
                         if boot.record_failure(&e) {
@@ -1593,7 +1603,7 @@ mod tests {
     fn session_distinguishes_stalls_from_audit_and_drains_on_cancel() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (s, g) = fixture(dir.path())?;
-        let boot = Boot::open(s, &g, Some("one"), Path::new("net"))?;
+        let boot = Boot::open(s, &g, Some("one"), Path::new("net"), false)?;
         let root = boot.dir.clone();
         let pack = dir
             .path()
@@ -1619,10 +1629,93 @@ mod tests {
     }
 
     #[test]
+    fn cancel_during_post_rename_retry_refuses_handoff() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (s, g) = fixture(dir.path())?;
+        let boot = Boot::open(s, &g, Some("one"), Path::new("net"), false)?;
+        let ready = boot.dir.join("verified");
+        fs::create_dir(&ready)?;
+        boot.published.store(true, Ordering::Release);
+        // Make the final phase replacement fail after publication.
+        let phase = boot.dir.join("phase");
+        fs::remove_file(&phase)?;
+        fs::create_dir(phase)?;
+        let session = supervise(boot)?;
+        let status = session.status();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while status.borrow().issue.is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        session.cancel();
+        assert!(
+            session
+                .join()
+                .unwrap_err()
+                .to_string()
+                .contains("after rename")
+        );
+        assert!(ready.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn verified_follower_still_reports_foreground_faults() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (s, g) = fixture(dir.path())?;
+        let boot = Boot::open(s, &g, Some("one"), Path::new("net"), false)?;
+        boot.set_phase(Phase::Verified)?;
+        fs::remove_file(
+            dir.path()
+                .join(format!("{}.pack", boot.files[0].layout.groups[0])),
+        )?;
+        assert!(boot.read(0).is_err());
+        let status = boot.status_tx.borrow();
+        assert_eq!(status.phase, Phase::Verified);
+        assert_eq!(status.foreground_failures, 1);
+        assert_eq!(
+            status.last_foreground_issue.map(|v| v.0),
+            Some(Issue::SourceStalled)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn required_finality_refreshes_a_cached_statement() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (s, g) = fixture(dir.path())?;
+        let cache = s.work.join(&s.manifest);
+        fs::create_dir_all(&cache)?;
+        fs::copy(dir.path().join(&s.manifest), cache.join(&s.manifest))?;
+        Signer::read(&dir.path().join("test.pem"))?.sign(
+            &cache,
+            &Statement {
+                manifest: s.manifest.clone(),
+                history_from: 0,
+                chain_config: g.config,
+                data_epoch: Some("one".into()),
+                finalized: false,
+            },
+        )?;
+        let local = Source::new(cache.display().to_string())?;
+        assert!(
+            !authenticate(&s, &g, Some("one"), &local, false)?
+                .1
+                .finalized
+        );
+        assert!(authenticate(&s, &g, Some("one"), &local, true).is_err());
+        let sig = crate::sign::object_name(&s.manifest);
+        let boot = Boot::open(s, &g, Some("one"), Path::new("net"), true)?;
+        assert!(boot.statement.finalized);
+        assert_eq!(fs::read(cache.join(&sig))?, fs::read(dir.path().join(sig))?);
+        Ok(())
+    }
+
+    #[test]
     fn cancelled_session_refuses_handoff_with_a_live_reader() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (s, g) = fixture(dir.path())?;
-        let boot = Boot::open(s, &g, Some("one"), Path::new("net"))?;
+        let boot = Boot::open(s, &g, Some("one"), Path::new("net"), false)?;
         let root = boot.dir.clone();
         let session = supervise(boot)?;
         let reader = session.follower();
@@ -1646,7 +1739,7 @@ mod tests {
     fn session_reports_corruption_and_slow_verification_separately() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (s, g) = fixture(dir.path())?;
-        let boot = Boot::open(s, &g, Some("one"), Path::new("net"))?;
+        let boot = Boot::open(s, &g, Some("one"), Path::new("net"), false)?;
         boot.set_phase(Phase::Verifying)?;
         assert_eq!(
             boot.status_tx.borrow().issue_after(Duration::ZERO),
@@ -1669,7 +1762,7 @@ mod tests {
     fn cache_errors_and_busy_pool_do_not_block_authenticated_hits() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (s, g) = fixture(dir.path())?;
-        let mut boot = Boot::open(s, &g, Some("one"), Path::new("net"))?;
+        let mut boot = Boot::open(s, &g, Some("one"), Path::new("net"), false)?;
         let path = boot.dir.join("0.part");
         let map = boot.dir.join(&boot.files[0].layout.groups[0]);
         fs::create_dir(&map)?;
@@ -1716,6 +1809,7 @@ mod tests {
                 &g,
                 Some("one"),
                 Path::new("net"),
+                false,
             )
         };
         let boot = open()?;
@@ -1776,7 +1870,7 @@ mod tests {
         let manifest = s.manifest.clone();
         let work = s.work.clone();
         let trusted_key = s.trusted_key.clone();
-        drop(Boot::open(s, &g, Some("one"), Path::new("net"))?);
+        drop(Boot::open(s, &g, Some("one"), Path::new("net"), false)?);
         let candidate = Candidate {
             source: dir.path().join("offline").display().to_string(),
             work,
@@ -1803,9 +1897,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let (mut s, g) = fixture(dir.path())?;
         let source = Source::new(s.source.clone())?;
-        let check = |s: &Settings, g: &Genesis| authenticate(s, g, Some("one"), &source);
+        let check = |s: &Settings, g: &Genesis| authenticate(s, g, Some("one"), &source, false);
         check(&s, &g)?;
-        let err = authenticate(&s, &g, Some("two"), &source)
+        let err = authenticate(&s, &g, Some("two"), &source, false)
             .err()
             .context("accepted wrong epoch")?;
         assert!(
