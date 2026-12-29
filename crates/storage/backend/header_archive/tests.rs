@@ -214,10 +214,70 @@ fn blocks_without_all_their_rows_stay_where_they_are() {
     model.delete(&db, BLOCK_NUMBERS, &chain[300].encode_to_vec());
     assert_eq!(db.archive_headers(500).unwrap(), 199);
     model.check(db.begin_read().unwrap().as_ref(), "after the gaps");
+
+    // Long headers stay in the table, and a chain from a high block takes no more memory.
+    let far = 1 << 40;
+    fill(&db, &mut model, far..far + 300);
+    let long = BlockHeader {
+        extra_data: Bytes::from(vec![7; 5_000]),
+        ..header(far + 300, H256::zero(), 0)
+    };
+    let hash = long.compute_block_hash(&ethrex_crypto::NativeCrypto);
+    let mut rows = header_rows(&long);
+    let number = long.number.to_le_bytes().to_vec();
+    rows.push((CANONICAL_BLOCK_HASHES, number, hash.encode_to_vec()));
+    model.put(&db, rows);
+    assert_eq!(db.archive_headers(far + 301).unwrap(), 0);
+    assert_eq!(db.archive_headers(far + 300).unwrap(), 300);
+    model.check(db.begin_read().unwrap().as_ref(), "far up");
+
+    // Deleted ranges stay deleted. Nothing more is archived then, which is not an error.
+    fill(&db, &mut model, far + 1_000..far + 1_300);
+    let from = 210u64.to_le_bytes();
+    let to = 215u64.to_le_bytes();
+    let mut tx = db.begin_write().unwrap();
+    tx.delete_range(CANONICAL_BLOCK_HASHES, &from, &to).unwrap();
+    tx.commit().unwrap();
+    let hashes = model.0.get_mut(CANONICAL_BLOCK_HASHES).unwrap();
+    hashes.retain(|key, _| *key < from.to_vec() || *key >= to.to_vec());
+    assert_eq!(db.archive_headers(far + 1_300).unwrap(), 0);
+    model.check(db.begin_read().unwrap().as_ref(), "a deleted range");
     db.clear_table(HEADERS).unwrap();
     model.0.remove(HEADERS);
     assert_eq!(db.begin_read().unwrap().first_key(HEADERS).unwrap(), None);
     model.check(db.begin_read().unwrap().as_ref(), "one table cleared");
+}
+
+/// Files with a valid checksum everywhere, but with buckets that no writer makes.
+#[test]
+fn oversized_buckets_are_refused() {
+    let footer = super::Footer {
+        id: 1,
+        first: 0,
+        count: 3_000,
+        tables_at: super::chunks_at(3_000),
+        tables_len: 0,
+    };
+    let chunks = 3_000usize.div_ceil(super::CHUNK);
+    for (ends, valid) in [
+        ([1_000, 3_000], true),
+        ([100, 3_000], false),
+        ([3_000, 3_000], false),
+    ] {
+        let tables = super::Tables {
+            bucket_bits: 1,
+            buckets: ends.map(|end| (end, 0)).to_vec(),
+            hashes: vec![0; chunks],
+            chunks: vec![footer.tables_at; chunks],
+            ..Default::default()
+        };
+        let bytes = tables.encode().unwrap();
+        assert_eq!(
+            super::Tables::decode(&bytes, &footer).is_some(),
+            valid,
+            "{ends:?}"
+        );
+    }
 }
 
 #[test]

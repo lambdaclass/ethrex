@@ -71,6 +71,8 @@ pub(crate) const DEFAULT_SST_BLOCK_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SST_BLOCK_CACHE_ENTRIES: usize = 4_096;
 /// Upper cap for open read-only SST file descriptors.
 const MAX_OPEN_SST_FDS: usize = 256;
+/// Header archives kept open, each with a descriptor and about 3 MB for all blocks of Mainnet.
+const MAX_OPEN_ARCHIVES: usize = 32;
 /// Byte budget for cached SST metadata (sparse index + Bloom filter). It takes about 2.4 bytes per
 /// row with 32-byte keys, so this covers some 170 million rows. Past that, lookups read filters
 /// from disk again.
@@ -1477,7 +1479,8 @@ pub(super) struct SstReaderPool {
     history_dir: HistoryDirHandle,
     fds: Mutex<LruCache<u64, Arc<File>>>,
     loaded: RwLock<LoadedSsts>,
-    archives: RwLock<FxHashMap<u64, Arc<HeaderArchive>>>,
+    /// Locked while one is loaded, so that each is loaded once.
+    archives: Mutex<LruCache<u64, Arc<HeaderArchive>>>,
     blocks: Mutex<SstBlockCache>,
 }
 
@@ -1489,7 +1492,9 @@ impl SstReaderPool {
                 NonZeroUsize::new(MAX_OPEN_SST_FDS).unwrap_or(NonZeroUsize::MIN),
             )),
             loaded: RwLock::new(LoadedSsts::default()),
-            archives: RwLock::default(),
+            archives: Mutex::new(LruCache::new(
+                NonZeroUsize::new(MAX_OPEN_ARCHIVES).unwrap_or(NonZeroUsize::MIN),
+            )),
             blocks: Mutex::new(SstBlockCache::new(block_cache_bytes)),
         }
     }
@@ -1519,8 +1524,11 @@ impl SstReaderPool {
     }
 
     pub(super) fn archive(&self, meta: &SstMeta) -> Result<Arc<HeaderArchive>, StoreError> {
-        let poisoned = |_| StoreError::Custom("header archive lock poisoned".to_string());
-        if let Some(archive) = self.archives.read().map_err(poisoned)?.get(&meta.sst_id) {
+        let mut archives = self
+            .archives
+            .lock()
+            .map_err(|_| StoreError::Custom("header archive lock poisoned".to_string()))?;
+        if let Some(archive) = archives.get(&meta.sst_id) {
             return Ok(Arc::clone(archive));
         }
         let name = sst_filename(meta.sst_id);
@@ -1528,9 +1536,7 @@ impl SstReaderPool {
             .history_dir
             .open_ro_nofollow_regular(&name, false, None)?;
         let archive = Arc::new(HeaderArchive::open(file, meta)?);
-        let poisoned = |_| StoreError::Custom("header archive lock poisoned".to_string());
-        let mut archives = self.archives.write().map_err(poisoned)?;
-        archives.insert(meta.sst_id, Arc::clone(&archive));
+        archives.put(meta.sst_id, Arc::clone(&archive));
         Ok(archive)
     }
 
@@ -1840,8 +1846,8 @@ impl SstReaderPool {
         if let Ok(mut loaded) = self.loaded.write() {
             loaded.remove(sst_id);
         }
-        if let Ok(mut archives) = self.archives.write() {
-            archives.remove(&sst_id);
+        if let Ok(mut archives) = self.archives.lock() {
+            archives.pop(&sst_id);
         }
         if let Ok(mut cache) = self.blocks.lock() {
             cache.evict_sst(sst_id);

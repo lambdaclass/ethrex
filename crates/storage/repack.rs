@@ -45,7 +45,7 @@ const MIGRATION_MARKER: &str = ".ethrex_migration_in_progress";
 /// The node's `l3hot64m` empty-slot filter.
 const FILTER_BYTES: usize = 64 * 1024 * 1024;
 const FILTER_FINGERPRINT_BITS: u8 = 7;
-/// Blocks before the head whose headers stay in the tables. They are the ones read most, and the
+/// The newest blocks, whose headers stay in the tables. They are the ones read most, and the
 /// only ones that a reorganisation replaces.
 const RECENT_BLOCKS: u64 = 1024;
 
@@ -177,7 +177,7 @@ fn archive_headers(datadir: &Path) -> Result<usize, StoreError> {
     let Some(head) = history.begin_read()?.get(CHAIN_DATA, &head)? else {
         return Ok(0);
     };
-    let end = decode_block_number(head)?.saturating_sub(RECENT_BLOCKS);
+    let end = decode_block_number(head)?.saturating_sub(RECENT_BLOCKS - 1);
     history.archive_headers(end)
 }
 

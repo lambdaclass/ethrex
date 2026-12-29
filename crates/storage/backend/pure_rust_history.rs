@@ -4201,7 +4201,9 @@ impl PureRustHistoryInner {
     /// Move the rows of the last stretch of canonical blocks below `end` that has all three of them,
     /// and is in no archive yet, to a new header archive. Returns how many blocks that are.
     ///
-    /// The memtables of these tables are empty. Takes about 65 bytes of memory per block.
+    /// The memtables of these tables are empty. Takes about 65 bytes of memory per block of the
+    /// stretch. Does nothing if ranges were deleted since the last archive, as no node does: the
+    /// deletions would have to stay between the two archives, where no run can be.
     fn archive_headers(
         &self,
         index: &mut IndexState,
@@ -4224,11 +4226,14 @@ impl PureRustHistoryInner {
         if tables
             .iter()
             .any(|tbl| !tbl.mem.is_empty() || !tbl.range_deletes.is_empty())
-            || (has_archive && deletes_ranges)
         {
             return Err(StoreError::Custom(
-                "cannot archive headers over unmerged deletions".to_string(),
+                "cannot archive headers before their memtables are flushed".to_string(),
             ));
+        }
+        if has_archive && deletes_ranges {
+            tracing::warn!("Ranges of headers were deleted, the others stay as they are");
+            return Ok(0);
         }
         // Only an archive can hold rows that a remaining tombstone hides.
         let rows_of = |table: usize| {
@@ -4242,13 +4247,31 @@ impl PureRustHistoryInner {
         let archived = archived.map(|file| Ok(self.ssts.archive(file)?.end()));
         let first = archived.collect::<Result<Vec<_>, StoreError>>()?;
         let first = first.into_iter().max().unwrap_or(0);
-        let len = usize::try_from(end.saturating_sub(first).min(u32::MAX.into()))
-            .map_err(|_| StoreError::Custom("too many headers".to_string()))?;
+        let number_of = |key: &[u8]| <[u8; 8]>::try_from(key).ok().map(u64::from_le_bytes);
+        let mut stretch: Vec<u64> = Vec::new();
+        let mut rows = rows_of(2)?;
+        while let Some((key, entry)) = rows.next_entry()? {
+            if let Some(number) = number_of(&key)
+                && (first..end).contains(&number)
+                && !matches!(entry, SstEntry::Tombstone)
+            {
+                stretch.push(number);
+            }
+        }
+        stretch.sort_unstable();
+        let gap = stretch.windows(2).rposition(|pair| pair[0] + 1 != pair[1]);
+        let stretch = stretch.split_off(gap.map_or(0, |at| at + 1));
+        let len = stretch.len().min(u32::MAX as usize);
+        let Some(&first) = stretch.get(stretch.len() - len) else {
+            return Ok(0);
+        };
+        drop(stretch);
+
         let at_of = |number: [u8; 8]| {
             let at = u64::from_le_bytes(number).checked_sub(first)?;
             usize::try_from(at).ok().filter(|at| *at < len)
         };
-        let mut chain: Vec<H256> = Vec::new();
+        let mut chain = vec![H256::zero(); len];
         let mut rows = rows_of(2)?;
         while let Some((key, entry)) = rows.next_entry()? {
             if let Ok(number) = <[u8; 8]>::try_from(key.as_ref())
@@ -4256,9 +4279,6 @@ impl PureRustHistoryInner {
                 && let SstEntry::Inline(value) = entry
                 && let Some(hash) = hash_of_key(&value)
             {
-                if chain.len() <= at {
-                    chain.resize(at + 1, H256::zero());
-                }
                 chain[at] = hash;
             }
         }
@@ -4292,7 +4312,9 @@ impl PureRustHistoryInner {
         };
         let mut records: Vec<Option<ValueLoc>> = vec![None; chain.len()];
         for row in headers_with_position()? {
-            if let (_, SstEntry::Segment(record), Some(at)) = row? {
+            if let (_, SstEntry::Segment(record), Some(at)) = row?
+                && record.len as usize <= header_archive::MAX_HEADER
+            {
                 records[at] = Some(record);
             }
         }
@@ -4308,18 +4330,15 @@ impl PureRustHistoryInner {
         *next_sst_id = sst_id
             .checked_add(1)
             .ok_or_else(|| StoreError::Custom("SST id overflow".to_string()))?;
-        created_names.push(sst_filename(sst_id));
+        let name = sst_filename(sst_id);
+        let file = self.history_dir.create_new_rw(&name)?;
+        created_names.push(name);
         let read = |at: usize| match records[start + at] {
             Some(record) => Ok(self.segments.read_value(record, false)?.to_vec()),
             None => Err(StoreError::Custom("a header is missing".to_string())),
         };
-        let (files, identity) = header_archive::write(
-            &self.history_dir,
-            sst_id,
-            first + start as u64,
-            &chain[start..],
-            read,
-        )?;
+        let (files, identity) =
+            header_archive::write(file, sst_id, first + start as u64, &chain[start..], read)?;
         created_ssts.push((files[0].clone(), identity));
         drop(records);
 
