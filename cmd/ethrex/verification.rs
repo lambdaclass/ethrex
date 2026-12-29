@@ -76,6 +76,7 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
     let gate = store.verification_gate().clone();
     let mut threads = None;
     let mut tries = (String::new(), [Tries::default(); Check::ALL.len()]);
+    let mut reorg_tries = Tries::default();
     loop {
         let record = gate.record().filter(|_| gate.is_closed());
         let record = record.filter(|_| !store.is_snap_sync_active() && !store.needs_restart());
@@ -84,8 +85,9 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
                 return Err(reason);
             }
             match store.verify_after_reorg().await {
-                Ok(false) => {}
+                Ok(false) => reorg_tries = Tries::default(),
                 Ok(true) => {
+                    reorg_tries = Tries::default();
                     info!(
                         "--verify-database: a reorg replaced the block, so the state after it is verified"
                     );
@@ -94,6 +96,15 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
                 // The old record says nothing about the database then.
                 Err(err) => {
                     warn!("Could not look for a reorg: {err}");
+                    // Damage does not go away, and no check would ever begin. It counts whatever block is
+                    // canonical now.
+                    if reorg_tries.give_up(err.is_local_failure() || store.needs_restart()) {
+                        let reason = format!("the canonical chain cannot be read: {err}");
+                        match gate.fail(&record.id, &reason) {
+                            Ok(()) => return Err(reason),
+                            Err(err) => warn!("{reason}. This could not be recorded: {err}"),
+                        }
+                    }
                     tokio::select! {
                         _ = cancel.cancelled() => return Ok(()),
                         _ = tokio::time::sleep(PAUSE) => {}

@@ -2549,6 +2549,41 @@ async fn an_older_database_is_verified_on_request() {
         let args = [command, "--l2", "none.rlp"].map(String::from);
         failed(run_node(&chain, "reorged", &args), "An L2 neither uses");
     }
+    // If the database cannot tell its canonical block, that is an end too, and not a wait for ever.
+    copy_tree(&chain.path("node"), &chain.path("unreadable"));
+    let unreadable = chain.path("unreadable/chain-1729");
+    let header = &chain.blocks[1].header;
+    Verification::new(Method::Existing, header, chain.blocks[1].hash())
+        .write(&unreadable)
+        .unwrap();
+    let store = Store::new(&unreadable, EngineType::EthrexDbPureRust).unwrap();
+    store.shutdown().await.unwrap();
+    drop(store);
+    {
+        use ethrex_storage::{
+            api::{StorageBackend, tables::CANONICAL_BLOCK_HASHES},
+            backend::pure_rust_history::EthrexDbChainHistory,
+        };
+        let history = EthrexDbChainHistory::open(&unreadable, 1024 * 1024).unwrap();
+        let mut tx = history.begin_write().unwrap();
+        tx.put(
+            CANONICAL_BLOCK_HASHES,
+            &header.number.to_le_bytes(),
+            b"no hash",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        history.flush().unwrap();
+    }
+    let store = Store::new(&unreadable, EngineType::EthrexDbPureRust).unwrap();
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        ethrex::verification::run(store.clone(), Default::default()),
+    );
+    let reason = ended.await.unwrap().unwrap_err();
+    assert!(reason.contains("cannot be read"), "{reason}");
+    assert!(record(&unreadable).unwrap().failed.is_some());
+    drop(store);
     // While one waits for the checks, no snap sync begins.
     copy_tree(&chain.path("node"), &chain.path("asked"));
     let store = Store::new(chain.path("asked/chain-1729"), EngineType::EthrexDbPureRust).unwrap();
