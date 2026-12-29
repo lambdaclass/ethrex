@@ -35,7 +35,7 @@ crossbeam = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
 
 [features]
-# Hash on the calling thread only. For the Stacked Borrows run of Miri.
+# Hash on the calling thread only, under Miri. For its Stacked Borrows run.
 sequential = []
 default = ["std"]
 std = [

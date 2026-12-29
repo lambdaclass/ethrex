@@ -34,6 +34,7 @@ use ethrex_p2p::rlpx::l2::{
     messages::{ChainIdentity, NewBlock},
     signed_queue::Admission,
 };
+use ethrex_rlp::encode::RLPEncode as _;
 use ethrex_storage::{EngineType, Store};
 use ethrex_storage_rollup::{EngineTypeRollup, StoreRollup};
 use secp256k1::SecretKey;
@@ -191,6 +192,44 @@ fn following_importer() -> L2BlockImporter {
         SequencerState::from(SequencerStatus::Following),
         TrustedSequencer::new(Some(SEQUENCER)),
     )
+}
+
+/// `ethrex import --l2` of a directory with a file that has a rejected block, followed by the
+/// corrected file, SHALL import the latter. An L2 cannot run stored blocks again that were
+/// rolled back, so the first file SHALL leave none of its blocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_corrected_file_imports_after_one_with_a_rejected_block() {
+    let blocks = build_chain(3).await;
+    let mut header = blocks[2].header.clone();
+    header.hash = Default::default();
+    header.transactions_root = H256::repeat_byte(0xcd);
+    let rejected = Block::new(header, blocks[2].body.clone());
+
+    let files = tempfile::tempdir().unwrap();
+    for (name, last) in [("0001.rlp", &rejected), ("0002.rlp", &blocks[2])] {
+        let bytes = [&blocks[0], &blocks[1], last].map(|block| block.encode_to_vec());
+        std::fs::write(files.path().join(name), bytes.concat()).unwrap();
+    }
+    let datadir = tempfile::tempdir().unwrap();
+    let options = BlockchainOptions {
+        r#type: BlockchainType::L2(L2Config::default()),
+        mempool_prewarm_enabled: false,
+        ..BlockchainOptions::default()
+    };
+    let path = files.path().to_str().unwrap();
+    let err = ethrex::cli::import_blocks(path, datadir.path(), GENESIS.clone(), options)
+        .await
+        .expect_err("one file has a rejected block");
+    assert_eq!(err.to_string(), "1 of 2 files failed to import");
+
+    let store = ethrex::initializers::load_store(datadir.path())
+        .await
+        .unwrap();
+    assert_eq!(store.get_latest_block_number().unwrap(), 3);
+    assert_eq!(
+        store.get_canonical_block_hash(3).await.unwrap(),
+        Some(blocks[2].hash())
+    );
 }
 
 /// An L2 whose current fee config is `fee_config`.
