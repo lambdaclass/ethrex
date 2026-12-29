@@ -287,6 +287,13 @@ impl HistoryArchive {
         Ok(Self { small, view })
     }
 
+    /// The newest canonical block, as the last process left it.
+    pub fn latest_block_number(&self) -> Result<Option<BlockNumber>, StoreError> {
+        let key = chain_data_key(ChainDataIndex::LatestBlockNumber);
+        let latest = self.small.get(CHAIN_DATA, &key)?;
+        latest.map(crate::store::decode_block_number).transpose()
+    }
+
     /// [`visit_canonical_chain`] over this archive.
     pub fn visit_canonical_chain(
         &self,

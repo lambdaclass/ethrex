@@ -283,9 +283,25 @@ fn refuse_failed(record: Option<&Verification>, datadir: &Path) -> Result<(), St
     }
 }
 
+/// Whether the database in a datadir has blocks after genesis. To be asked before it is opened, which can
+/// remove those that cannot be executed again. A history that a crash left behind may only be readable
+/// after that. Then there is something to verify.
+pub fn has_blocks(datadir: &Path) -> bool {
+    let latest =
+        || ethrex_storage::offline_import::HistoryArchive::open(datadir)?.latest_block_number();
+    datadir.join(ethrex_storage::CHAIN_HISTORY_SUBDIR).exists()
+        && match latest() {
+            Ok(latest) => latest.is_some_and(|latest| latest > 0),
+            Err(err) => {
+                info!("--verify-database: the history has to be repaired first: {err}");
+                true
+            }
+        }
+}
+
 /// What `--verify-database` does: mark a database from before the gate as not verified, once.
-pub async fn verify_existing(store: &Store) -> Result<(), StoreError> {
-    match store.verify_existing().await? {
+pub async fn verify_existing(store: &Store, had_blocks: bool) -> Result<(), StoreError> {
+    match store.verify_existing(had_blocks).await? {
         Some(block) => warn!(
             block,
             "--verify-database: the node answers SYNCING until its database is verified. This takes until the next blocks are final, and longer on a slow machine"

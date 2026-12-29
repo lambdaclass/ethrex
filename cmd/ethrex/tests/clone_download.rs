@@ -2357,7 +2357,7 @@ async fn an_older_database_is_verified_on_request() {
     // While one waits for the checks, no snap sync begins.
     copy_tree(&chain.path("node"), &chain.path("asked"));
     let store = Store::new(chain.path("asked/chain-1729"), EngineType::EthrexDbPureRust).unwrap();
-    assert!(store.verify_existing().await.unwrap().is_some());
+    assert!(store.verify_existing(false).await.unwrap().is_some());
     let refused = store.invalidate_flatkeyvalue_for_snap_recovery().await;
     assert!(
         refused
@@ -2385,10 +2385,33 @@ async fn an_older_database_is_verified_on_request() {
         .add_initial_state(chain.genesis.clone())
         .await
         .unwrap();
-    assert_eq!(store.verify_existing().await.unwrap(), None);
-    extend(&store, &mut Vec::new(), 3).await;
-    assert_eq!(store.verify_existing().await.unwrap(), Some(0));
+    assert_eq!(store.verify_existing(false).await.unwrap(), None);
+    let mut short = Vec::new();
+    extend(&store, &mut short, 3).await;
+    assert_eq!(store.verify_existing(false).await.unwrap(), Some(0));
     store.shutdown().await.unwrap();
+    drop(store);
+    // Also if the start has to go back to genesis, because it cannot execute the blocks again.
+    let stuck = chain.path("stuck/chain-1729");
+    fs::create_dir(chain.path("stuck")).unwrap();
+    copy_tree(&chain.path("short"), &stuck);
+    fs::remove_file(stuck.join("verification.json")).unwrap();
+    {
+        use ethrex_storage::{
+            api::{StorageBackend, tables::BODIES},
+            backend::pure_rust_history::EthrexDbChainHistory,
+        };
+        let history = EthrexDbChainHistory::open(&stuck, 1024 * 1024).unwrap();
+        let mut tx = history.begin_write().unwrap();
+        for block in &short {
+            tx.delete(BODIES, &block.hash().encode_to_vec()).unwrap();
+        }
+        tx.commit().unwrap();
+        history.flush().unwrap();
+    }
+    drop(start(&chain, "stuck", &ask));
+    assert!(record(&stuck).is_some_and(|r| r.method == Method::Existing && r.block_number == 0));
+    assert_eq!(stored_head(&chain, "stuck"), 0);
     // It answers VALID only after all checks have passed, see there.
     catch_up_with(&chain, &ask).await;
     assert!(record(&datadir).is_some_and(|r| r.method == Method::Existing && r.is_verified()));

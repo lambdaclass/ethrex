@@ -5750,8 +5750,12 @@ impl Store {
     }
 
     /// Close the gate of a database that has no record, until the checks have passed for the state that
-    /// is on disk now. Returns the number of its block, or nothing if there is nothing to do.
-    pub async fn verify_existing(&self) -> Result<Option<BlockNumber>, StoreError> {
+    /// is on disk now. `had_blocks` tells whether the chain was longer than genesis before it was opened.
+    /// Returns the number of the state's block, or nothing if there is nothing to do.
+    pub async fn verify_existing(
+        &self,
+        had_blocks: bool,
+    ) -> Result<Option<BlockNumber>, StoreError> {
         // Snap sync looks at the record and writes its mark under this lock.
         let _fcu_guard = self.lock_fcu().await;
         if self.gate.record().is_some() {
@@ -5769,10 +5773,9 @@ impl Store {
             ));
         };
         // Blocks on top of the state on disk are executed again at every start. So a short chain can still
-        // have the genesis state there, with a history that came from before. If the start could not
-        // execute them and went back to genesis, nothing from before is in use: what follows is executed
-        // here or comes from a snap sync, which a record would only keep away.
-        if number == 0 && self.get_latest_block_number()? == 0 {
+        // have the genesis state there, with a history and bytecode that came from before. Opening goes back
+        // to genesis if that cannot work, so only the caller knows about those blocks.
+        if number == 0 && !had_blocks && self.get_latest_block_number()? == 0 {
             return Ok(None);
         }
         let header = self.get_block_header_by_hash(hash)?.ok_or_else(|| {

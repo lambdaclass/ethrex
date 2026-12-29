@@ -2398,6 +2398,11 @@ pub async fn init_l1(
             }
         }
     };
+    #[cfg(feature = "ethrexdb")]
+    let had_blocks = opts.verify_database
+        && !is_memory_datadir(&datadir)
+        && ethrex_storage::verification::Verification::read(&datadir)?.is_none()
+        && crate::verification::has_blocks(&datadir);
     let mut store_result = open_l1_store(genesis.clone(), store_config.clone()).await;
     if let Err(ref err) = store_result {
         // Pre-bind RPC listeners and validate replacement post-wipe EthrexDB / CodeSlab
@@ -2634,6 +2639,18 @@ pub async fn init_l1(
     // operational DB read error here (in either Full or Snap mode) can never increment the
     // crash-loop counter without protected restoration, and reuse the result during regeneration.
     let snap_recovery_in_progress = store.is_snap_recovery_in_progress()?;
+
+    // Before the recovery, which can go back to genesis and hide that there were blocks. And before the
+    // start counts as one that may fail: trouble with the record is no reason to reset the database.
+    if opts.verify_database {
+        #[cfg(feature = "ethrexdb")]
+        if !is_memory_datadir(&datadir) {
+            crate::verification::verify_existing(&store, had_blocks).await?;
+        }
+        #[cfg(not(feature = "ethrexdb"))]
+        eyre::bail!("--verify-database needs a binary built with the `ethrexdb` feature");
+    }
+
     let should_generate_fkv = effective_syncmode == SyncMode::Full && !snap_recovery_in_progress;
 
     // Record this validated boot in flight strictly right before genuine DB recovery work
@@ -2740,16 +2757,6 @@ pub async fn init_l1(
         prior: prior_boot_state,
         armed: auto_reset_on_corrupt_for_boot,
     };
-
-    // Under the guard: trouble with the record is no reason to reset the database.
-    if opts.verify_database {
-        #[cfg(feature = "ethrexdb")]
-        if !is_memory_datadir(&datadir) {
-            crate::verification::verify_existing(&store).await?;
-        }
-        #[cfg(not(feature = "ethrexdb"))]
-        eyre::bail!("--verify-database needs a binary built with the `ethrexdb` feature");
-    }
 
     // Re-warm head storage in case recovery adopted a committed head whose state root was not
     // yet active before `regenerate_head_state_with_recovery_status`.
