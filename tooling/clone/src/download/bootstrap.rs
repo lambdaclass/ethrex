@@ -186,7 +186,10 @@ pub fn clean_up(datadir: &Path) -> Result<bool> {
 fn is_bare(staging: &Path) -> Result<bool> {
     for (path, name, kind) in entries(staging)? {
         let is_part_of_mark = || -> Result<bool> {
-            Ok(name.starts_with(TEMPORARY)
+            // As `tempfile` ends the names that it makes.
+            let is_made =
+                |end: &str| end.len() == 6 && end.bytes().all(|b| b.is_ascii_alphanumeric());
+            Ok(name.strip_prefix(TEMPORARY).is_some_and(is_made)
                 && fs::symlink_metadata(&path)?.len() <= AUTO_TEXT.len() as u64
                 && AUTO_TEXT.as_bytes().starts_with(&fs::read(&path)?))
         };
@@ -582,7 +585,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let datadir = dir.path().join("node");
         let path = Staging::path_for(&datadir).unwrap();
-        let temporary = path.join(format!("{TEMPORARY}abc"));
+        let temporary = path.join(format!("{TEMPORARY}aB3xYz"));
         for part in ["", &AUTO_TEXT[..9], AUTO_TEXT] {
             drop(Staging::open(path.clone()).unwrap());
             fs::write(&temporary, part).unwrap();
@@ -591,7 +594,8 @@ mod tests {
         }
         // Anything else there may be someone's, such as the first file of a download by hand.
         drop(Staging::open(path.clone()).unwrap());
-        for (name, text) in [(&temporary, "{"), (&path.join("notes"), "")] {
+        let notes = path.join(format!("{TEMPORARY}notes.txt"));
+        for (name, text) in [(&temporary, "{"), (&notes, ""), (&path.join("notes"), "")] {
             fs::write(name, text).unwrap();
             assert!(!is_bare(&path).unwrap() && !clean_up(&datadir).unwrap());
             assert_eq!(fs::read_dir(&path).unwrap().count(), 2);
