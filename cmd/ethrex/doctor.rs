@@ -2115,11 +2115,7 @@ Max open files            1024                 1048576              files     \n
                 json,
             });
             let report = serde_json::to_string(&report).unwrap();
-            assert_eq!(
-                report.contains("is kept and opened in place"),
-                false,
-                "{report}"
-            );
+            assert!(!report.contains("is kept and opened in place"), "{report}");
             assert_eq!(
                 report.contains("startup will refuse to open"),
                 !opens,
