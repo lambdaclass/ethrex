@@ -254,13 +254,6 @@ The client orders entries by header number, newest first, and takes the first on
 anchor source confirms. An entry that is not yet finalized is skipped. An entry on a
 different chain is reported and skipped. `--manifest` selects one entry.
 
-### The bytecode file
-
-A database made since version 2 of the bytecode file stores bytecode compressed. The directory manifest
-then has the field `"code_version": 2`, and so has the manifest of Instant Boot. A client that does not
-know the field or the version refuses the manifest, before it downloads anything large. The field is left
-out for version 1, so those manifests are as before.
-
 ### Smaller objects
 
 By default a snapshot does not hold its chunks as they are. The directory manifest then has version 4

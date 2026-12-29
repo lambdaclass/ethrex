@@ -50,9 +50,6 @@ struct Image {
     anchor: Anchor,
     files: Vec<Layout>,
     prefixes: Vec<u64>,
-    /// See [`bundle::Bundle::code_version`].
-    #[serde(default = "bundle::first", skip_serializing_if = "bundle::is_first")]
-    code_version: u32,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,7 +137,6 @@ pub(super) fn pack(source: &Path, objects: &Path, key: &Path) -> Result<String> 
         anchor,
         files,
         prefixes,
-        code_version: bundle::code_version(source)?,
     })?;
     ensure!(bytes.len() as u64 <= MAX_MANIFEST, "oversized manifest");
     let id = hash(&bytes);
@@ -1051,11 +1047,6 @@ fn authenticate(
         "wrong checkpoint"
     );
     ensure!(
-        Encoding::from_version(image.code_version).is_some(),
-        "unsupported version {} of the bytecode file",
-        image.code_version
-    );
-    ensure!(
         image
             .files
             .first()
@@ -1534,7 +1525,6 @@ mod tests {
             anchor,
             files,
             prefixes: vec![0; 4097],
-            code_version: 1,
         })?;
         let manifest = hash(&data);
         save(dir, &manifest, &data)?;

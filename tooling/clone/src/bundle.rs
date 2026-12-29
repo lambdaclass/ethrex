@@ -14,7 +14,6 @@ use ethrex_storage::{
     is_pure_rust_history_snapshot_file, store::read_store_schema_version,
     validate_pure_rust_history_dir_readonly, verify_pure_rust_history_readonly,
 };
-use ethrexdb::code_slab::Encoding;
 use rayon::prelude::*;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::{
@@ -110,19 +109,6 @@ pub(crate) struct Bundle {
     /// ID of the [`Packing`], if the chunks are not stored as they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) packing: Option<String>,
-    /// Version of the bytecode file, unless it is the first one. A client that does not know this field
-    /// or the version refuses the manifest, and not only the database after the download.
-    #[serde(default = "first", skip_serializing_if = "is_first")]
-    pub(crate) code_version: u32,
-}
-
-pub(crate) fn first() -> u32 {
-    1
-}
-
-#[allow(clippy::trivially_copy_pass_by_ref)]
-pub(crate) fn is_first(version: &u32) -> bool {
-    *version == first()
 }
 
 impl Bundle {
@@ -132,24 +118,7 @@ impl Bundle {
                 None => BUNDLE_VERSION,
                 Some(_) => PACKED_BUNDLE_VERSION,
             }
-            && Encoding::from_version(self.code_version).is_some()
     }
-}
-
-/// The version of the bytecode file in `dir`. Without one, all bytecode is in the history.
-pub(crate) fn code_version(dir: &Path) -> Result<u32> {
-    let mut file = match File::open(dir.join(ETHREXDB_CODE_FILENAME)) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(first()),
-        file => file?,
-    };
-    let mut header = [0; 12];
-    file.read_exact(&mut header)?;
-    let version = u32::from_le_bytes(header[8..].try_into()?);
-    ensure!(
-        Encoding::from_version(version).is_some(),
-        "unsupported version {version} of the bytecode file"
-    );
-    Ok(version)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -587,7 +556,6 @@ pub(super) fn pack_dir(
         state_manifest,
         files,
         packing,
-        code_version: code_version(source)?,
     })?;
     ensure!(
         data.len() as u64 <= MAX_MANIFEST,
@@ -1015,48 +983,11 @@ mod tests {
             state_manifest: "missing".into(),
             files: vec![],
             packing: None,
-            code_version: 1,
         };
         let id = publish(tmp.path(), &serde_json::to_vec(&legacy)?)?;
         let error = restore_dir(tmp.path(), &id, &target, &trust()).unwrap_err();
         assert!(error.to_string().contains("version"));
         assert!(!target.exists());
-        Ok(())
-    }
-
-    #[test]
-    fn a_manifest_names_the_version_of_the_bytecode() -> Result<()> {
-        let mut bundle = Bundle {
-            version: BUNDLE_VERSION,
-            anchor: anchor(),
-            state_manifest: String::new(),
-            files: vec![],
-            packing: None,
-            code_version: 1,
-        };
-        let text = |bundle: &Bundle| serde_json::to_string(bundle);
-        // As before there were others.
-        assert!(!text(&bundle)?.contains("code_version"));
-        assert!(serde_json::from_str::<Bundle>(&text(&bundle)?)?.has_known_version());
-        for (version, known) in [(2, true), (3, false), (0, false)] {
-            bundle.code_version = version;
-            let read: Bundle = serde_json::from_str(&text(&bundle)?)?;
-            assert_eq!(
-                (read.code_version, read.has_known_version()),
-                (version, known)
-            );
-        }
-
-        let tmp = tempfile::tempdir()?;
-        assert_eq!(code_version(tmp.path())?, 1);
-        let slab = tmp.path().join(ETHREXDB_CODE_FILENAME);
-        drop(ethrexdb::CodeSlab::open_or_create_compressed(
-            &slab,
-            1 << 20,
-        )?);
-        assert_eq!(code_version(tmp.path())?, 2);
-        fs::write(&slab, [9; 64])?;
-        assert!(code_version(tmp.path()).is_err());
         Ok(())
     }
 
@@ -1101,7 +1032,6 @@ mod tests {
                     })
                     .collect(),
                 packing: None,
-                code_version: 1,
             };
             let id = publish(tmp.path(), &serde_json::to_vec(&bundle)?)?;
             let err = restore_dir(tmp.path(), &id, &target, &trust()).unwrap_err();
