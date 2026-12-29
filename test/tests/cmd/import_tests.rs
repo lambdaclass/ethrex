@@ -425,6 +425,49 @@ async fn file_import_stops_at_a_block_that_fails() {
 }
 
 /// A single file import fails on a file it cannot decode.
+/// A file with more blocks than EthrexDB can take back is imported in chunks, up to its last block.
+#[tokio::test]
+async fn file_import_takes_a_chain_longer_than_the_rollback_window() {
+    let genesis = genesis_fixture("perf-ci.json");
+    let blocks = built_chain(&genesis, 600).await;
+    let dir = tempfile::tempdir().unwrap();
+    write_chain_file(dir.path(), "chain.rlp", &blocks);
+    let file = dir.path().join("chain.rlp");
+    let datadir = dir.path().join("db");
+    import(&file, &datadir, genesis.clone()).await.unwrap();
+    assert_canonical_chain(&datadir, &blocks).await;
+    // Once more changes nothing.
+    import(&file, &datadir, genesis).await.unwrap();
+    assert_canonical_chain(&datadir, &blocks).await;
+}
+
+/// If a block of a long file fails, the chunks before it stay, and the corrected file goes on from there.
+#[tokio::test]
+async fn a_long_import_that_failed_goes_on_with_the_corrected_file() {
+    let genesis = genesis_fixture("perf-ci.json");
+    let blocks = built_chain(&genesis, 600).await;
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path().join("db");
+    let mut broken = blocks[..400].to_vec();
+    broken[399] = with_bad_state_root(&blocks[399]);
+    write_chain_file(dir.path(), "broken.rlp", &broken);
+    import(&dir.path().join("broken.rlp"), &datadir, genesis.clone())
+        .await
+        .expect_err("block 400 has a wrong state root");
+    let head = {
+        let store = load_store(&datadir).await.unwrap();
+        store.get_latest_block_number().unwrap()
+    };
+    assert!((1..400).contains(&head), "{head}");
+    assert_canonical_chain(&datadir, &blocks[..head as usize]).await;
+
+    write_chain_file(dir.path(), "chain.rlp", &blocks);
+    import(&dir.path().join("chain.rlp"), &datadir, genesis)
+        .await
+        .unwrap();
+    assert_canonical_chain(&datadir, &blocks).await;
+}
+
 #[tokio::test]
 async fn file_import_fails_on_undecodable_file() {
     let (_, genesis) = chain_and_genesis();
