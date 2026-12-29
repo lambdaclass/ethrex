@@ -406,7 +406,8 @@ fn try_validate_hint_hashes(
 
         const PREFIX_MULTI_GET_BATCH: usize = 4_096;
         let any_invalid = AtomicBool::new(false);
-        let chunk_results: Result<Vec<()>, StoreError> = buckets
+        let check = || -> Result<(), StoreError> {
+            buckets
             .into_par_iter()
             .try_for_each_init(
                 || backend.begin_read(),
@@ -494,8 +495,20 @@ fn try_validate_hint_hashes(
                     Ok(())
                 },
             )
-            .map(|()| Vec::new());
-        chunk_results?;
+        };
+        // Not in the shared pool: this keeps all threads busy for half a minute, and other parts of a
+        // node that syncs, like the peer table, would wait for them.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon::current_num_threads())
+            .thread_name(|i| format!("header-check-{i}"))
+            .build();
+        match pool {
+            Ok(pool) => pool.install(check)?,
+            Err(err) => {
+                tracing::warn!(%err, "Checking the header chain in the shared thread pool");
+                check()?;
+            }
+        }
         if any_invalid.load(Ordering::Acquire) {
             return Ok(None);
         }
