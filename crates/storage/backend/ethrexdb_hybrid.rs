@@ -7641,6 +7641,19 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                     )));
                 }
             }
+            // The slab refuses a file with this marker too, but only after the recovery below, which may
+            // cut the file and write an index of what the page cache still shows.
+            if let Ok(real) = std::fs::canonicalize(&code_path) {
+                let marker = CodeSlab::taint_path_for(&real);
+                if !matches!(std::fs::symlink_metadata(&marker), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return Err(StoreError::Custom(format!(
+                        "bytecode file {} may be missing writes: {} exists. Reboot or remount the file system and check the storage before removing it",
+                        real.display(),
+                        marker.display()
+                    )));
+                }
+            }
             if let Some((floor_bytes, floor_codes, floor_digest)) = persisted_code_slab_floor {
                 // Strictly read-only cryptographic pre-scan of `0..floor_bytes` BEFORE
                 // `attach_code_slab()` opens the file writable, so corrupt/unreadable durable
@@ -7968,7 +7981,6 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 let checked_stamp = code_stamp.zip(index_stamp);
                 (f, pre_len, pre_extent, pre_digest, checked_stamp)
             };
-            check_code_file_not_failed(&code_path)?;
             let st = state_store
                 .attach_code_slab(&code_path, DEFAULT_CODE_SLAB_CACHE_BYTES)
                 .map_err(map_db_err)?;
@@ -13614,25 +13626,23 @@ impl StorageLockedView for EthrexDbHistoryLockedView {
     }
 }
 
-/// Files whose sync failed in [`sync_code_data`] since this process started, by device and inode.
-#[cfg(unix)]
-static FAILED_CODE_SYNCS: Mutex<std::collections::BTreeSet<(u64, u64)>> =
-    Mutex::new(std::collections::BTreeSet::new());
-
 /// Bytecode files whose next sync fails.
 #[cfg(test)]
 static FAIL_CODE_SYNC_IN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// Syncs the bytecodes without the index, on a descriptor other than the one of the slab.
+/// Syncs the bytecodes of a batch without the index, on a descriptor other than the one of the slab.
+/// `data_bytes` is the length of the file with that batch, which has appended to it.
 ///
 /// A failure is final, as it is for the slab's own sync: the kernel reports it once and may keep the
 /// lost pages as clean, so a later sync that succeeds proves nothing. The slab does not know about this
-/// one. So `failed` stops all writes and flushes of the slab through this backend, and the slab's marker
-/// stops every later open until `CodeSlab::acknowledge_writeback_recovery`. If not even the marker can
-/// be written, this process still refuses to open the file.
+/// one, but it gives up a file that is shorter than its records, in this process and with a marker for
+/// all others. So the last record of the batch, which nobody took for durable yet, loses a byte.
+/// `failed` stops the writes and flushes of this backend even if that is not possible.
 fn sync_code_data(
+    store: &EthrexStateStore,
     file: &std::fs::File,
     path: &Path,
+    data_bytes: u64,
     failed: &AtomicBool,
 ) -> Result<(), StoreError> {
     let synced = file.sync_data();
@@ -13654,38 +13664,22 @@ fn sync_code_data(
         return Ok(());
     };
     failed.store(true, Ordering::Release);
-    #[cfg(unix)]
-    if let Ok(meta) = file.metadata() {
-        use std::os::unix::fs::MetadataExt;
-        FAILED_CODE_SYNCS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((meta.dev(), meta.ino()));
-    }
-    let mark = || -> std::io::Result<()> {
-        let marker = CodeSlab::taint_path_for(&std::fs::canonicalize(path)?);
-        match std::fs::OpenOptions::new()
-            .create_new(true)
+    let shorten = || -> Result<(), StoreError> {
+        verify_code_slab_file_identity_and_extent(path, file, data_bytes)?;
+        std::fs::OpenOptions::new()
             .write(true)
-            .open(&marker)
-        {
-            Ok(mut marker) => {
-                std::io::Write::write_all(
-                    &mut marker,
-                    b"A write to this code slab may not have reached the disk.\n",
-                )?;
-                marker.sync_all()?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-        match marker.parent() {
-            Some(dir) => std::fs::File::open(dir)?.sync_all(),
-            None => Ok(()),
-        }
+            .open(path)
+            .and_then(|f| f.set_len(data_bytes.saturating_sub(1)))
+            .map_err(|e| StoreError::Custom(format!("shorten bytecode file: {e}")))
     };
-    if let Err(e) = mark() {
-        tracing::error!(path = %path.display(), error = %e, "Failed to mark the bytecode file after a failed sync");
+    match shorten() {
+        Ok(()) if store.flush_code_slab().is_err() => {}
+        Ok(()) => {
+            tracing::error!(path = %path.display(), "The bytecode slab took a shortened file")
+        }
+        Err(e) => {
+            tracing::error!(path = %path.display(), error = %e, "Failed to give up the bytecode file after a failed sync");
+        }
     }
     Err(StoreError::Custom(format!(
         "sync of bytecode file {} failed: {err}",
@@ -13698,20 +13692,6 @@ fn refuse_after_failed_code_sync(failed: &AtomicBool) -> Result<(), StoreError> 
         return Err(StoreError::Custom(
             "an earlier sync of the bytecode file failed, so it may be missing writes".to_string(),
         ));
-    }
-    Ok(())
-}
-
-/// Fails if a sync of the bytecode file at `path` failed in this process.
-fn check_code_file_not_failed(path: &Path) -> Result<(), StoreError> {
-    #[cfg(unix)]
-    if let Ok(meta) = std::fs::metadata(path) {
-        use std::os::unix::fs::MetadataExt;
-        let failed = FAILED_CODE_SYNCS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&(meta.dev(), meta.ino()));
-        return refuse_after_failed_code_sync(&AtomicBool::new(failed));
     }
     Ok(())
 }
@@ -14227,16 +14207,24 @@ impl EthrexDbHybridWriteBatch {
                     .iter()
                     .map(|(h, b)| (*h, b.as_slice()))
                     .collect();
-                slab.put_batch(&items).map_err(map_db_err)?;
+                let added = slab.put_batch(&items).map_err(map_db_err)?;
                 let post_stats = slab.stats();
                 let unindexed = post_stats
                     .data_bytes
                     .saturating_sub(index_saved_bytes.load(Ordering::Acquire));
                 match slab_ro_file {
+                    // All of them were there already.
+                    Some(_) if defer_index && added == 0 => {}
                     Some(pinned_fd) if defer_index && unindexed < DEFERRED_CODE_INDEX_BYTES => {
                         // The bytecodes are as durable as after `flush_code_slab`; only the index
                         // is left behind.
-                        sync_code_data(pinned_fd, slab.path(), sync_failed)?;
+                        sync_code_data(
+                            state_store,
+                            pinned_fd,
+                            slab_op_path.unwrap_or_else(|| slab.path()),
+                            post_stats.data_bytes,
+                            sync_failed,
+                        )?;
                     }
                     _ => {
                         state_store.flush_code_slab().map_err(map_db_err)?;
@@ -22985,20 +22973,28 @@ mod tests {
         assert!(marker.exists());
         let refusal = || format!("{:?}", open().map(drop).expect_err("refused"));
         assert!(refusal().contains("missing writes"), "{}", refusal());
+        assert!(CodeSlab::open_read_only(&path, 0).is_err());
+        // Nor does this process if the marker could not be written.
         std::fs::remove_file(&marker).expect("remove marker");
-        assert!(refusal().contains("missing writes"), "{}", refusal());
-        {
-            use std::os::unix::fs::MetadataExt;
-            let meta = std::fs::metadata(&path).expect("stat");
-            FAILED_CODE_SYNCS
-                .lock()
-                .unwrap()
-                .remove(&(meta.dev(), meta.ino()));
-        }
-        std::fs::write(&marker, b"").expect("marker");
         assert!(refusal().to_lowercase().contains("taint"), "{}", refusal());
-        std::fs::remove_file(&marker).expect("remove marker");
-        open().expect("opens once the failure is acknowledged");
+        assert!(CodeSlab::open_read_only(&path, 0).is_err());
+
+        // After a reboot and a look at the storage, what was confirmed is still there.
+        CodeSlab::acknowledge_writeback_recovery(&path).expect("acknowledge");
+        let backend = Arc::new(open().expect("open"));
+        let store = Store::from_backend_for_test(backend, dir.path()).expect("store");
+        let kept = |i: u8| {
+            store
+                .verify_account_code_integrity(code(i)[0].0)
+                .expect("verify")
+        };
+        assert!(kept(1));
+        assert!(!kept(2) && !kept(3));
+        store
+            .write_account_code_batch(code(2))
+            .await
+            .expect("again");
+        assert!(kept(2));
     }
 
     #[tokio::test]
