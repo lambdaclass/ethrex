@@ -346,6 +346,12 @@ impl Staging {
             "{} is not a file",
             lock_path.display()
         );
+        // Nothing here writes to it, and the directory may be deleted.
+        ensure!(
+            lock.metadata()?.len() == 0,
+            "{} is not a lock of ethrex, as it has contents",
+            lock_path.display()
+        );
         lock.try_lock()
             .map_err(|_| anyhow!("another download into this destination is running"))?;
         // The previous holder may have deleted the directory just before the lock was taken.

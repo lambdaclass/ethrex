@@ -575,6 +575,7 @@ fn replace(build: &Path, datadir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::DirBuilderExt;
 
     const HOUR: u64 = 3_600;
     const MAINNET: u64 = 191_200_000_000;
@@ -671,6 +672,18 @@ mod tests {
         // Killed before the mark was there, or after it was deleted.
         drop(Staging::open(path.clone())?);
         assert!(clean_up(&datadir)? && !path.exists());
+        // Someone's file by the name of the lock, without the mark and with it.
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        for text in [None, Some(AUTO_TEXT)] {
+            if let Some(text) = text {
+                fs::write(path.join(AUTO), text)?;
+            }
+            fs::write(path.join("lock"), "mine")?;
+            let err = clean_up(&datadir).unwrap_err().to_string();
+            assert!(err.contains("it has contents"), "{err}");
+            assert_eq!(fs::read(path.join("lock"))?, b"mine");
+        }
+        fs::remove_dir_all(&path)?;
         let make = |name: &str, text: &str| -> Result<()> {
             let staging = Staging::open(path.clone())?;
             staging.write(name, text)
