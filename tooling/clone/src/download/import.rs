@@ -38,9 +38,8 @@ pub(super) struct Target<'a> {
 // decide when to revalidate the downloaded files after a failed import.
 fn archive_error(error: impl Into<anyhow::Error>) -> anyhow::Error {
     let error = error.into();
-    error.context(super::BadSnapshot(
-        "snapshot record could not be read".into(),
-    ))
+    let detail = printable(format!("{error:#}"));
+    error.context(super::BadSnapshot(detail))
 }
 
 /// Build a datadir at `build` from `archive`. Return the first block with body and receipts.
