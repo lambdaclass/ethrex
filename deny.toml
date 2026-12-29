@@ -40,6 +40,11 @@ ignore = [
   { id = "RUSTSEC-2026-0346", reason = "rustls 0.22 via libsql remote client; ethrex uses libsql local files only; fix needs libsql on rustls 0.23" },
   { id = "RUSTSEC-2026-0349", reason = "rustls 0.22 via libsql remote client; ethrex uses libsql local files only; fix needs libsql on rustls 0.23" },
   { id = "RUSTSEC-2026-0258", reason = "h2 0.3 via libsql's tonic 0.11 gRPC client, unused for local files; the h2 0.4 copy is already on the fixed release" },
+  # eventsource-stream 0.2.3 via sp1-sdk 5.0.8 and 6.9.0, which always depend on it. Only their
+  # client for remote proving reads streams with it, and ethrex never calls that: it uses the
+  # proof and key types of 5.0.8, and builds 6.9.0 without its `network` feature. No fixed
+  # release exists yet. Remove this entry once one does.
+  { id = "RUSTSEC-2026-0733", reason = "eventsource-stream via sp1-sdk's remote-proving client, which ethrex never calls; no fixed release upstream" },
   # quick-xml 0.39 via inferno <- pprof_util <- jemalloc_pprof.
   { id = "RUSTSEC-2026-0194", reason = "quick-xml via inferno flamegraph rendering of our own heap profiles, no untrusted XML; fix is 0.41 and needs an inferno release" },
   { id = "RUSTSEC-2026-0195", reason = "quick-xml via inferno flamegraph rendering of our own heap profiles, no untrusted XML; fix is 0.41 and needs an inferno release" },
