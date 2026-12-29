@@ -80,6 +80,19 @@ fn roundtrip<T: RLPDecode + RLPEncode + PartialEq + Debug + 'static>(data: &[u8]
         return;
     }
     let encoded = value.encode_to_vec();
+    if encoded != data
+        && let Some(bal) = (&value as &dyn std::any::Any).downcast_ref::<BlockAccessList>()
+    {
+        // The decoder keeps the order of a list it receives, and the encoder sorts, so a list
+        // out of order gets the hash of the sorted one. Everything that takes a list from
+        // outside checks its order too. That check must then refuse all that is not canonical.
+        assert!(
+            bal.validate_ordering().is_err(),
+            "a non-canonical encoding of {value:?} passes the ordering check"
+        );
+        assert_eq!(value.length(), encoded.len());
+        return;
+    }
     if std::any::TypeId::of::<T>() == std::any::TypeId::of::<Receipts68Body>() {
         // The node drops a receipt's bloom on decode and recomputes it from the logs on
         // encode, so a wrong bloom is replaced, not kept: compare everything else.
