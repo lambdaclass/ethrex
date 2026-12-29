@@ -1,10 +1,11 @@
 //! Ask consensus whether an execution block is finalized. The snapshot host suggests the block,
 //! so nothing here may treat the header's contents as more than a question.
-use super::source::{FetchError, client, is_loopback, read_body};
+use super::source::{FetchError, client, is_loopback, read_body_until, time_left};
 use anyhow::{Context, Result, bail, ensure};
 use ethrex_common::{H256, types::BlockHeader};
 use reqwest::{StatusCode, Url, blocking::Client};
 use serde_json::Value;
+use std::time::Instant;
 
 const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
 /// Consecutive missed slots to look past for the block that proves a payload was delivered.
@@ -24,6 +25,8 @@ pub(crate) enum Answer {
 pub(crate) struct BeaconNode {
     client: Client,
     base: Url,
+    /// Nothing may take longer.
+    until: Option<Instant>,
 }
 
 /// Every node must confirm. Nodes that contradict each other are an error, and a node that knows
@@ -61,7 +64,12 @@ impl BeaconNode {
         Ok(Self {
             client: client(&base)?,
             base,
+            until: None,
         })
+    }
+
+    pub(crate) fn set_deadline(&mut self, until: Instant) {
+        self.until = Some(until);
     }
 
     /// The host only. Provider addresses often hold a secret.
@@ -76,16 +84,22 @@ impl BeaconNode {
             self.base.path().trim_end_matches('/')
         ));
         for attempt in 0.. {
-            let result = self
+            let time = time_left(self.until).with_context(|| format!("GET /{path}"))?;
+            let mut request = self
                 .client
                 .get(url.clone())
-                .header("accept", "application/json")
+                .header("accept", "application/json");
+            if self.until.is_some() {
+                // For the whole answer. Otherwise a slow one may go on for as long as it moves.
+                request = request.timeout(time);
+            }
+            let result = request
                 .send()
                 .map_err(|err| FetchError::retry(err.without_url()))
                 .and_then(|response| {
                     let status = response.status();
                     if status == StatusCode::OK {
-                        let body = read_body(response, MAX_RESPONSE)?;
+                        let body = read_body_until(response, MAX_RESPONSE, self.until)?;
                         let value = serde_json::from_slice(&body)
                             .map_err(|err| FetchError::fatal(format!("malformed answer: {err}")))?;
                         Ok((status, Some(value)))
@@ -97,7 +111,7 @@ impl BeaconNode {
                 });
             match result {
                 Ok(answer) => return Ok(answer),
-                Err(err) if err.retry && attempt < 3 => {
+                Err(err) if err.retry && attempt < 3 && self.until.is_none() => {
                     std::thread::sleep(std::time::Duration::from_secs(1 << attempt));
                 }
                 Err(err) => return Err(err).with_context(|| format!("GET /{path}")),

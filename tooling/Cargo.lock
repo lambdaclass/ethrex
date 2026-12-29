@@ -3314,6 +3314,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap 4.6.0",
+ "crc32c",
  "ethrex-common",
  "ethrex-crypto",
  "ethrex-rlp",
@@ -3334,6 +3335,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "zstd",
 ]
 
 [[package]]

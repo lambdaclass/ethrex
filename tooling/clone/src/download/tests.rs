@@ -11,6 +11,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Instant,
 };
 
 type Handler = dyn Fn(&str, usize, &mut TcpStream) -> std::io::Result<()> + Send + Sync;
@@ -109,6 +110,25 @@ fn hopeless_answers_stop_at_once() {
     }
 }
 
+/// Neither the server nor the growing pauses between attempts hold a request beyond its deadline.
+#[test]
+fn no_pause_outlasts_the_deadline() {
+    for header in ["Retry-After: 50\r\n", ""] {
+        let address = serve(move |_, _, stream| {
+            write!(
+                stream,
+                "HTTP/1.1 503 Service Unavailable\r\n{header}Content-Length: 0\r\n\r\n"
+            )
+        });
+        let start = Instant::now();
+        let source = HttpSource::new(&address).unwrap();
+        let source = source.until(start + Duration::from_secs(2));
+        let stop = AtomicBool::new(false);
+        fetch::get_hashed(&source, &digest(b"x"), 1, None, &stop).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
+}
+
 #[test]
 fn oversized_and_endless_bodies_are_cut_off() {
     let sent = Arc::new(AtomicUsize::new(0));
@@ -168,30 +188,130 @@ fn downloads_resume_and_repair() -> Result<()> {
     });
     let source = HttpSource::new(&address)?;
     let tmp = tempfile::tempdir()?;
-    let err = fetch::download(&source, tmp.path(), &files, 1).unwrap_err();
+    let err = fetch::download(&source, tmp.path(), &files, None, 1, None).unwrap_err();
     assert!(err.to_string().contains("404"), "{err:#}");
     assert_eq!(requests.load(Ordering::SeqCst), 3);
 
     // Only the missing chunk is fetched, and a damaged one once more.
     down.store(false, Ordering::SeqCst);
-    fetch::download(&source, tmp.path(), &files, 4)?;
+    fetch::download(&source, tmp.path(), &files, None, 4, None)?;
     assert_eq!(requests.load(Ordering::SeqCst), 4);
     assert_eq!(fs::read(tmp.path().join("big"))?, contents);
     assert_eq!(fs::read(tmp.path().join("empty"))?, b"");
     assert!(fetch::is_intact(tmp.path(), &files)?);
+    assert_eq!(fetch::read_back(tmp.path(), &files[0])?, contents);
     let mut damaged = contents.clone();
     damaged[CHUNK + 5] ^= 1;
     damaged.extend_from_slice(b"trailing");
     fs::write(tmp.path().join("big"), damaged)?;
     assert!(!fetch::is_intact(tmp.path(), &files)?);
-    fetch::download(&source, tmp.path(), &files, 4)?;
+    assert!(fetch::read_back(tmp.path(), &files[0]).is_err());
+    fetch::download(&source, tmp.path(), &files, None, 4, None)?;
     assert_eq!(requests.load(Ordering::SeqCst), 5);
     assert_eq!(fs::read(tmp.path().join("big"))?, contents);
 
     // An archive entry that became a link is not followed.
     fs::remove_file(tmp.path().join("big"))?;
     std::os::unix::fs::symlink("/dev/null", tmp.path().join("big"))?;
-    assert!(fetch::download(&source, tmp.path(), &files, 1).is_err());
+    assert!(fetch::download(&source, tmp.path(), &files, None, 1, None).is_err());
+    Ok(())
+}
+
+/// Every file is synced once it is complete, and only a few are open at a time.
+#[test]
+fn many_small_files_are_downloaded() -> Result<()> {
+    const JOBS: usize = 8;
+    static MOST_OPEN: AtomicUsize = AtomicUsize::new(0);
+    static SYNCS: AtomicUsize = AtomicUsize::new(0);
+    let files: Vec<_> = (0..300)
+        .map(|index| Sidecar {
+            name: format!("one of many {index}"),
+            bytes: 8,
+            chunks: vec![digest(&u64::to_le_bytes(index))],
+        })
+        .collect();
+    let objects: HashMap<String, [u8; 8]> = (0..300)
+        .map(|index| (format!("/{}", files[index].chunks[0]), index.to_le_bytes()))
+        .collect();
+    let address = serve(move |path, _, stream| reply(stream, "200 OK", &objects[path]));
+    let source = HttpSource::new(&address)?;
+    let tmp = tempfile::tempdir()?;
+    let sync = |_: &std::fs::File| {
+        let handles = fs::read_dir("/proc/self/fd")?.flatten();
+        let open = handles
+            .filter_map(|handle| fs::read_link(handle.path()).ok())
+            .filter(|path| path.to_string_lossy().contains("one of many"))
+            .count();
+        MOST_OPEN.fetch_max(open, Ordering::SeqCst);
+        SYNCS.fetch_add(1, Ordering::SeqCst);
+        // So slow that the regular syncs overlap with files being completed.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        Ok(())
+    };
+    fetch::download_with(&source, tmp.path(), &files, None, JOBS, None, sync)?;
+    assert!(fetch::is_intact(tmp.path(), &files)?);
+    assert!(SYNCS.load(Ordering::SeqCst) >= files.len());
+    let most = MOST_OPEN.load(Ordering::SeqCst);
+    assert!((1..=JOBS + 2).contains(&most), "{most} files were open");
+    Ok(())
+}
+
+/// What a failed download has written is synced as well.
+#[test]
+fn a_failed_download_syncs_what_it_has() -> Result<()> {
+    static SYNCS: AtomicUsize = AtomicUsize::new(0);
+    let contents = vec![7; CHUNK + 5];
+    let files = [Sidecar {
+        name: "big".into(),
+        bytes: contents.len() as u64,
+        chunks: contents.chunks(CHUNK).map(digest).collect(),
+    }];
+    let first = format!("/{}", files[0].chunks[0]);
+    let address = serve(move |path, _, stream| match path == first {
+        true => reply(stream, "200 OK", &contents[..CHUNK]),
+        false => reply(stream, "404 Not Found", b""),
+    });
+    let source = HttpSource::new(&address)?;
+    let tmp = tempfile::tempdir()?;
+    let result = fetch::download_with(&source, tmp.path(), &files, None, 1, None, |_| {
+        SYNCS.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    assert!(format!("{:#}", result.unwrap_err()).contains("404"));
+    assert!(SYNCS.load(Ordering::SeqCst) > 0);
+    Ok(())
+}
+
+/// The disk refuses data some time after it was written, once, while several workers write one file.
+#[test]
+fn a_late_write_error_stops_the_download() -> Result<()> {
+    static SYNCS: AtomicUsize = AtomicUsize::new(0);
+    let contents: Vec<u8> = (0..CHUNK * 6).map(|n| (n / 1_000) as u8).collect();
+    let files = [Sidecar {
+        name: "big".into(),
+        bytes: contents.len() as u64,
+        chunks: contents.chunks(CHUNK).map(digest).collect(),
+    }];
+    let objects: HashMap<String, Vec<u8>> = contents
+        .chunks(CHUNK)
+        .map(|part| (format!("/{}", digest(part)), part.to_vec()))
+        .collect();
+    let address = serve(move |path, _, stream| reply(stream, "200 OK", &objects[path]));
+    let source = HttpSource::new(&address)?;
+    let tmp = tempfile::tempdir()?;
+    let get = |sync| fetch::download_with(&source, tmp.path(), &files, None, 4, None, sync);
+    let err = get(|file| {
+        // Only after something was written.
+        let is_first = file.metadata()?.len() > 0 && SYNCS.fetch_add(1, Ordering::SeqCst) == 0;
+        match is_first {
+            true => Err(std::io::Error::other("the disk is broken")),
+            false => Ok(()),
+        }
+    });
+    let err = format!("{:#}", err.unwrap_err());
+    assert!(err.contains("write big: the disk is broken"), "{err}");
+    get(std::fs::File::sync_data)?;
+    assert_eq!(fs::read(tmp.path().join("big"))?, contents);
     Ok(())
 }
 

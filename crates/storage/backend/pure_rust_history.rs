@@ -4307,7 +4307,72 @@ impl PureRustHistoryInner {
     }
 }
 
+impl EthrexDbChainHistory {
+    fn read_view(&self) -> Result<PureRustReadView, StoreError> {
+        // Increment active snapshot count BEFORE cloning the index so concurrent compaction
+        // cannot reclaim any sealed segment referenced by this snapshot.
+        self.inner.active_snapshots.fetch_add(1, Ordering::AcqRel);
+        let snapshot = match self.inner.index.read() {
+            Ok(guard) => guard.clone(),
+            Err(_) => {
+                self.inner.active_snapshots.fetch_sub(1, Ordering::AcqRel);
+                return Err(StoreError::Custom(
+                    "chain history read lock poisoned".to_string(),
+                ));
+            }
+        };
+        Ok(PureRustReadView {
+            segments: Arc::clone(&self.inner.segments),
+            ssts: Arc::clone(&self.inner.ssts),
+            owner: Some(Arc::clone(&self.inner)),
+            snapshot,
+        })
+    }
+}
+
+impl PureRustReadView {
+    /// Like [`verify_indexed_segment_records`], for the files of this view, which stay as they are for
+    /// as long as it lives.
+    fn scrub(&self, history_dir: &HistoryDirHandle) -> Result<(), StoreError> {
+        // Its own cache is empty, and each block is read once.
+        let ssts = SstReaderPool::new(history_dir.clone(), MIN_VALUE_CACHE_BYTES);
+        let ssts = Arc::new(ssts);
+        let mut records: Vec<ValueLoc> = Vec::new();
+        let read = |records: &mut Vec<ValueLoc>| -> Result<(), StoreError> {
+            records.sort_unstable_by_key(|record| (record.seg_id, record.offset));
+            records.dedup();
+            for record in records.drain(..) {
+                self.segments.read_value(record, false)?;
+            }
+            Ok(())
+        };
+        for table in &self.snapshot.tables {
+            for entry in table.mem.values() {
+                if let SstEntry::Segment(record) = entry {
+                    records.push(*record);
+                }
+            }
+            for sst in table.ssts() {
+                let mut rows = ssts.iter_all(sst)?;
+                while let Some((_, entry)) = rows.next_entry()? {
+                    if let SstEntry::Segment(record) = entry {
+                        records.push(record);
+                        if records.len() >= SCRUB_PART_RECORDS {
+                            read(&mut records)?;
+                        }
+                    }
+                }
+            }
+        }
+        read(&mut records)
+    }
+}
+
 impl StorageBackend for EthrexDbChainHistory {
+    fn scrub_history_records(&self) -> Result<(), StoreError> {
+        self.read_view()?.scrub(&self.inner.history_dir)
+    }
+
     fn db_stats(&self) -> Option<crate::api::StorageStats> {
         let (values, value_limit) = self.value_cache_stats();
         let (blocks, block_limit) = self.sst_block_cache_stats();
@@ -4327,24 +4392,7 @@ impl StorageBackend for EthrexDbChainHistory {
     }
 
     fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
-        // Increment active snapshot count BEFORE cloning the index so concurrent compaction
-        // cannot reclaim any sealed segment referenced by this snapshot.
-        self.inner.active_snapshots.fetch_add(1, Ordering::AcqRel);
-        let snapshot = match self.inner.index.read() {
-            Ok(guard) => guard.clone(),
-            Err(_) => {
-                self.inner.active_snapshots.fetch_sub(1, Ordering::AcqRel);
-                return Err(StoreError::Custom(
-                    "chain history read lock poisoned".to_string(),
-                ));
-            }
-        };
-        Ok(Arc::new(PureRustReadView {
-            segments: Arc::clone(&self.inner.segments),
-            ssts: Arc::clone(&self.inner.ssts),
-            owner: Some(Arc::clone(&self.inner)),
-            snapshot,
-        }))
+        Ok(Arc::new(self.read_view()?))
     }
 
     fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {

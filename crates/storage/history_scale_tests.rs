@@ -340,6 +340,8 @@ fn bench_live_blocks() {
 
 /// More blocks than two batches of rows hold in this crate's tests, which is 5,000 each.
 const CRASH_BLOCKS: u64 = 12_345;
+/// Ends a crash point in a publication that also replaces the state.
+const WITH_STATE: &str = " with state";
 const CRASH_DIR: &str = "ETHREX_PUBLICATION_CRASH_DIR";
 const CRASH_AT: &str = "ETHREX_PUBLICATION_CRASH_AT";
 /// Stages most rows before the publication, as during a download.
@@ -388,7 +390,8 @@ async fn publication_child() {
     let (Some(dir), Ok(crash_at)) = (std::env::var_os(CRASH_DIR), std::env::var(CRASH_AT)) else {
         return;
     };
-    if let Some((point, nth)) = crash_at.split_once(':') {
+    let point = crash_at.trim_end_matches(WITH_STATE);
+    if let Some((point, nth)) = point.split_once(':') {
         let point = CrashPoint::from_name(point).unwrap();
         failpoint::arm(point, Trigger::Nth(nth.parse().unwrap()), None);
     }
@@ -401,7 +404,11 @@ async fn publication_child() {
         }
     }
     println!("publishing");
-    publish_pivot(&store, &headers).await.unwrap();
+    if crash_at.ends_with(WITH_STATE) {
+        publish_with_pivot(&store, &headers).await.unwrap();
+    } else {
+        publish_pivot(&store, &headers).await.unwrap();
+    }
     println!("published");
     if crash_at == "wait" {
         std::thread::sleep(std::time::Duration::from_secs(60));
@@ -541,6 +548,34 @@ async fn a_publication_killed_between_batches_never_shows_a_partial_chain() {
     }
 }
 
+/// The record that closes the verification gate is there exactly if the pivot is.
+#[tokio::test]
+async fn a_pivot_is_unverified_after_a_crash_if_it_is_there() {
+    let headers = header_chain(CRASH_BLOCKS);
+    for (crash_at, published) in [
+        ("canonical-stage-before-write:1", false),
+        ("canonical-stage-after-write:3", false),
+        ("forkchoice-before-write:1", false),
+        ("forkchoice-after-write:1", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        datadir_before_publication(dir.path(), &headers).await;
+        crash(dir.path(), &format!("{crash_at}{WITH_STATE}"));
+        // It was written in any case.
+        let path = dir.path().join(crate::verification::VERIFICATION_FILENAME);
+        assert!(path.exists(), "{crash_at}");
+        for _ in 0..2 {
+            let store = open(dir.path()).await;
+            let head = if published { CRASH_BLOCKS } else { 0 };
+            assert_eq!(store.get_latest_block_number().unwrap(), head);
+            let root = store.inline_merkle_v2_head_root();
+            assert_eq!(root == Some(pivot_state_root()), published, "{crash_at}");
+            assert_unverified(&store, published.then(|| headers.last().unwrap()));
+            store.shutdown().await.unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_startup_killed_while_it_deletes_staged_rows_starts_over() {
     let headers = header_chain(CRASH_BLOCKS);
@@ -643,7 +678,18 @@ async fn publish_with_pivot(store: &Store, headers: &[BlockHeader]) -> Result<()
             None,
         )
         .await?;
-    store.complete_pivot_installation(pivot.number, pivot.hash(), pivot.state_root)
+    // Not known to be synced yet, so what was before is kept.
+    let kept = || {
+        let path = store
+            .db_path()
+            .join(crate::verification::VERIFICATION_FILENAME);
+        std::fs::read_to_string(path).unwrap()
+    };
+    assert!(kept().contains("\"installed\": false"));
+    assert!(store.verification_gate().is_closed() && !store.is_known_synced());
+    store.complete_pivot_installation(pivot.number, pivot.hash(), pivot.state_root)?;
+    assert!(kept().contains("\"installed\": true"));
+    Ok(())
 }
 
 /// A publication that fails while the node goes on deletes what it staged, and the state of a
@@ -672,6 +718,7 @@ async fn a_failed_publication_leaves_nothing_and_can_be_repeated() {
         assert_eq!(store.get_canonical_block_hash_sync(1).unwrap(), None);
         if !as_list {
             assert_eq!(store.inline_merkle_v2_head_root(), Some(genesis_root));
+            assert_unverified(&store, None);
         }
 
         canonical_staging::FAIL_AT
@@ -682,11 +729,20 @@ async fn a_failed_publication_leaves_nothing_and_can_be_repeated() {
             publish_pivot_as_list(&store, &headers).await.unwrap();
         } else {
             publish_with_pivot(&store, &headers).await.unwrap();
+            assert_unverified(&store, headers.last());
         }
         assert_eq!(canonical_rows(&store), CRASH_BLOCKS as usize);
         let root = store.inline_merkle_v2_head_root();
         assert_eq!(root, Some(pivot_state_root()));
     }
+}
+
+/// The state of a pivot has to be verified from the moment it is there, and not before.
+fn assert_unverified(store: &Store, pivot: Option<&BlockHeader>) {
+    let gate = store.verification_gate();
+    assert_eq!(gate.is_closed(), pivot.is_some());
+    let block = gate.record().map(|record| record.block_hash);
+    assert_eq!(block, pivot.map(|header| header.hash()));
 }
 
 fn stage(store: &Store, headers: &[BlockHeader]) -> bool {

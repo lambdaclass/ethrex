@@ -7,8 +7,9 @@ full sync and creates its own disposable data directory. Keep the work path
 on a private local filesystem separate from live databases and published files.
 
 **Keep validators and production traffic off this follower.** The publisher
-authenticates the pages. Before the local audit, an execution result, including
-a VALID response, depends on that publisher's honesty. Ordinary reads and
+authenticates the pages. Before the local audit, an execution result depends on
+that publisher's honesty. So the follower executes blocks and follows the head,
+but answers SYNCING to the consensus client. Ordinary reads and
 state queries are provisional. A bad signature or checkpoint prevents startup.
 Execution failures that could be caused by a bad parent state trigger shutdown
 without recording the block as invalid. Use a trusted consensus source.
@@ -101,8 +102,15 @@ eth_simulateV1 remain disabled even when the phase reaches Verified.
 
 The audit checks the downloaded state root and allocator, validates canonical
 history and code, rebuilds the native database, scrubs the result against the
-trusted checkpoint and syncs it before a no-replace rename. Stop the follower,
-then start from the published directory using the same network and epoch.
+trusted checkpoint and syncs it before a no-replace rename. Before that rename,
+the node writes a fresh Instant Boot verification record next to the native
+database. No follower checks carry over. The native rebuild does not run
+`audit_merkle`, so the restarted node must complete all four checks of the
+[verification gate](verification_gate.md), including State. The hydration
+phase `Verified` alone never enables block production.
+
+Stop the follower, then start from the published directory using the same
+network and epoch.
 If interrupted just after the rename, Instant Boot refuses a second publication.
 Use only the published directory. Never start from a hidden scratch directory.
 
@@ -110,5 +118,34 @@ Use only the published directory. Never start from a hidden scratch directory.
 ethrex --network mainnet --datadir "/data/instant/$MANIFEST/verified" --authrpc.jwtsecret jwt.hex
 ```
 
-Let the new node replay from the checkpoint and catch up before resuming
-validator duties. Keep the checkpoint recent to minimize replay time.
+Wait for the new node to catch up and the verification gate to open before
+resuming validator duties. Keep the checkpoint recent to minimize replay time.
+
+## Supervising a follower from auto sync
+
+The typed API is available for integration. Auto selection remains separate.
+Call `instant::prepare_candidate` on a blocking thread after applying local
+trust, freshness and download policy. Pass the selected header, the exact
+epoch allowed for that snapshot, the manifest digest and publisher key.
+The reader checks the signature and manifest again, including when offline.
+The publisher's finality flag is selection evidence only.
+
+Use `Session::directory` and `Session::follower` together. Subscribe with
+`Session::status` and copy the current value before waiting for changes.
+The watch channel retains the latest status. It can coalesce events, so
+the foreground failure counter and latest foreground issue survive progress
+by the background worker. Use `Status::issue_after` with the local verification
+budget. Slow verification alone does not indicate source failure.
+
+- A source error can be temporary. Apply a stall budget before falling back.
+- Preserve the cache on local resource errors. Restarting with the same
+  manifest rechecks each chunk before reuse.
+- A rejected candidate failed a trust or policy check. A corrupt signed image
+  must never be reused as a trusted fallback.
+- To abandon a session, stop admitting work, request cancellation, drain
+  the node and drop all follower handles. Call `join` on a blocking thread.
+  Active database checks must return before the worker can exit. Dropping the
+  session alone does not wait for completion.
+- Check the join result before switching. A rename can win the race with
+  cancellation. An error means the caller cannot assume a clean handoff.
+  Even a verified directory needs separate consensus and production checks.

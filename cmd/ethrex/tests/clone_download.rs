@@ -22,17 +22,23 @@ use ethrex_rpc::{
     EngineClient,
     types::{fork_choice::ForkChoiceState, payload::PayloadValidationStatus},
 };
-use ethrex_storage::{EngineType, Store, ethrexdb};
+use ethrex_storage::{
+    EngineType, Store, ethrexdb,
+    verification::{Check, Method, Verification},
+};
 use secp256k1::{Message, SECP256K1, SecretKey};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
@@ -62,6 +68,16 @@ fn genesis() -> Genesis {
         Address::repeat_byte(0x42),
         account(Bytes::from_static(&[0x43, 0x80, 0x55, 0x00]), U256::zero()),
     );
+    genesis
+}
+
+/// For a chain whose block `tip` is a minute old.
+fn recent_genesis(tip: usize) -> Genesis {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let mut genesis = genesis();
+    genesis.timestamp = now.as_secs() - 12 * tip as u64 - 60;
     genesis
 }
 
@@ -169,8 +185,16 @@ struct Fixture {
 impl Fixture {
     /// `source` holds a durable snapshot block and a replay tail. `peer` holds the whole chain.
     async fn new(tip: usize) -> Self {
+        Self::with_genesis(tip, genesis(), false).await
+    }
+
+    /// The last block is a minute old, and `source` knows that its snapshot block is final.
+    async fn recent(tip: usize) -> Self {
+        Self::with_genesis(tip, recent_genesis(tip), true).await
+    }
+
+    async fn with_genesis(tip: usize, genesis: Genesis, finalize: bool) -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let genesis = genesis();
         fs::write(
             tmp.path().join("genesis.json"),
             serde_json::to_vec(&genesis).unwrap(),
@@ -190,6 +214,13 @@ impl Fixture {
                 store.flush_all_cfs().unwrap();
             }
             extend(&store, &mut blocks, to).await;
+            if finalize && sealed > 0 {
+                let chain = Arc::new(Blockchain::default_with_store(store.clone()));
+                let (tip, last) = (blocks[to - 1].hash(), blocks[sealed - 1].hash());
+                apply_fork_choice_with_deep_reorg(&chain, tip, last, last)
+                    .await
+                    .unwrap();
+            }
             store.shutdown().await.unwrap();
             fs::File::create(dir.join(".ethrex_datadir.lock")).unwrap();
         }
@@ -342,7 +373,11 @@ fn answer_one(
     while reader.read_line(&mut header)? > 2 {
         header.clear();
     }
-    let (status, body) = match answer(line.split(' ').nth(1).unwrap_or_default()) {
+    let Some(path) = line.split(' ').nth(1) else {
+        // Closed without a request, by a process that was killed.
+        return Ok(());
+    };
+    let (status, body) = match answer(path) {
         Some(body) => ("200 OK", body),
         None => ("404 Not Found", vec![]),
     };
@@ -544,9 +579,15 @@ impl Drop for Node {
     }
 }
 
+/// A port nobody uses. They come from below the range the kernel takes ports for outgoing
+/// connections from: one of those could otherwise get it before the node binds it.
 fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    (0..12_000)
+        .map(|_| std::process::id().wrapping_add(NEXT.fetch_add(1, Relaxed)) % 12_000)
+        .map(|offset| 20_000 + offset as u16)
+        .find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .expect("a free port")
 }
 
 /// Start `ethrex` as an operator would and wait for its enode.
@@ -604,6 +645,10 @@ fn start_with_epoch(
 /// Start the downloaded node with default settings, tell it the head like a consensus client,
 /// and let it fetch and execute the missing blocks from another node.
 async fn catch_up(chain: &Fixture) {
+    catch_up_with(chain, &[]).await;
+}
+
+async fn catch_up_with(chain: &Fixture, extra: &[String]) {
     let secret = Bytes::from(vec![5; 32]);
     fs::write(chain.path("jwt.hex"), hex::encode(&secret)).unwrap();
     let hash = |number: usize| chain.blocks[number - 1].hash();
@@ -625,9 +670,26 @@ async fn catch_up(chain: &Fixture) {
         update(&peer, hash(TIP)).await,
         PayloadValidationStatus::Valid
     );
-    let (node, _) = start(chain, "node", &[format!("--bootnodes={enode}")]);
+    let args = [extra, &[format!("--bootnodes={enode}")]].concat();
+    let (node, _) = start(chain, "node", &args);
     let started = Instant::now();
-    while update(&node, hash(TIP)).await != PayloadValidationStatus::Valid {
+    let mut answers = Vec::new();
+    loop {
+        let status = update(&node, hash(TIP)).await;
+        let record = Verification::read(&chain.path("node/chain-1729")).unwrap();
+        let record = record.expect("a record of the clone");
+        if status == PayloadValidationStatus::Valid {
+            // Nothing was answered before all of this node's own checks had passed.
+            assert!(record.is_verified(), "{record:?}");
+            assert_eq!(record.block_hash, hash(SNAPSHOT));
+            assert!(
+                answers
+                    .iter()
+                    .all(|s| *s == PayloadValidationStatus::Syncing)
+            );
+            break;
+        }
+        answers.push(status);
         if started.elapsed() > Duration::from_secs(120) {
             let log = fs::read_to_string(chain.path("node.log")).unwrap();
             panic!("the downloaded node did not catch up:\n{log}");
@@ -1421,7 +1483,7 @@ fn sign_as(chain: &Fixture, name: &str, change: impl FnOnce(&mut serde_json::Val
     let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
     let mut statement = serde_json::json!({
         "manifest": manifest, "history_from": 0, "chain_config": chain.genesis.config,
-        "data_epoch": COMPILED_DATA_EPOCH,
+        "data_epoch": COMPILED_DATA_EPOCH, "finalized": true,
     });
     change(&mut statement);
     let signature = key.sign(format!("ethrex clone snapshot v2\n{statement}").as_bytes());
@@ -1517,6 +1579,132 @@ async fn signed_snapshots_are_used_as_they_are() {
     catch_up(&chain).await;
     let record = read_storage_meta_checked(&datadir).unwrap().unwrap();
     assert_eq!(record.data_epoch, None);
+}
+
+/// Every way to store chunks gives the same files, whether they are downloaded or restored.
+#[tokio::test(flavor = "multi_thread")]
+async fn packed_snapshots_hold_the_same_files() {
+    let chain = Fixture::new(TIP).await;
+    let head = format!("{:#x}", chain.head().hash());
+    fs::write(chain.path("key.pem"), SIGNING_KEY).unwrap();
+    fs::set_permissions(chain.path("key.pem"), fs::Permissions::from_mode(0o600)).unwrap();
+    let trusted = ["--block-hash", &head, "--trusted-key", TRUSTED_KEY];
+    let (mut states, mut sizes) = (Vec::new(), Vec::new());
+    for (format, version) in [("raw", 3), ("zstd", 4), ("columns", 4)] {
+        let objects = format!("{format}-objects");
+        let packed = chain.run(
+            &[
+                "pack-dir",
+                "source",
+                &objects,
+                "--index",
+                "--signing-key",
+                "key.pem",
+                "--format",
+                format,
+            ],
+            &[],
+        );
+        assert!(packed.status.success(), "{}", text(&packed));
+        let id = String::from_utf8(packed.stdout).unwrap();
+        let bundle = fs::read(chain.path(&objects).join(id.trim())).unwrap();
+        let bundle: serde_json::Value = serde_json::from_slice(&bundle).unwrap();
+        assert_eq!(bundle["version"], version);
+        assert_eq!(bundle["packing"].is_string(), version == 4);
+        let all = tree(&chain.path(&objects));
+        sizes.push(all.iter().map(|(_, data)| data.len()).sum::<usize>());
+
+        let server = serve(chain.path(&objects));
+        succeeded(chain.download(&server, format, &trusted));
+        states.push(fs::read(chain.path(format).join("ethrexdb.dat")).unwrap());
+        // Nor does an untrusted download see a difference.
+        let rebuilt = format!("{format}-rebuilt");
+        succeeded(chain.download(&server, &rebuilt, &trusted[..2]));
+    }
+    assert!(states[1] == states[0] && states[2] == states[0]);
+    assert!(
+        sizes[1] < sizes[0] / 10 && sizes[2] < sizes[0] / 10,
+        "{sizes:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn packed_downloads_resume_and_refuse_wrong_objects() {
+    let chain = Fixture::new(TAIL + 1).await;
+    let trusted = format!("{:#x}", chain.head().hash());
+    let anchor = ["--block-hash", trusted.as_str(), "--jobs", "1"];
+    let packed = chain.run(&["pack-dir", "source", "objects", "--index"], &[]);
+    assert!(packed.status.success(), "{}", text(&packed));
+    let id = String::from_utf8(packed.stdout).unwrap().trim().to_owned();
+    let objects = chain.path("objects");
+    let read = |id: &str| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(objects.join(id)).unwrap()).unwrap()
+    };
+    let bundle = read(&id);
+    let packing = read(bundle["packing"].as_str().unwrap());
+    let last = packing["files"].as_array().unwrap().iter().rev();
+    let last = last
+        .flat_map(|file| file.as_array().unwrap())
+        .next()
+        .unwrap();
+    let last = format!("/{}", last[0].as_str().unwrap());
+
+    // Everything but one object arrives. The next run fetches that one only.
+    let (dir, missing) = (objects.clone(), last.clone());
+    let broken = respond(move |path| match path == missing {
+        true => None,
+        false => fs::read(dir.join(&path[1..])).ok(),
+    });
+    failed(chain.download(&broken, "copy", &anchor), "404");
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (dir, seen) = (objects.clone(), requests.clone());
+    let server = respond(move |path| {
+        seen.lock().unwrap().push(path.to_owned());
+        fs::read(dir.join(&path[1..])).ok()
+    });
+    succeeded(chain.download(&server, "copy", &anchor));
+    let requests = requests.lock().unwrap().clone();
+    // The index, three manifests and the object.
+    assert_eq!(requests.len(), 5, "{requests:?}");
+    assert_eq!(requests.last(), Some(&last));
+
+    // A server that changes an object cannot get past its hash.
+    let (dir, changed) = (objects.clone(), last);
+    let lying = respond(move |path| {
+        let mut data = fs::read(dir.join(&path[1..])).ok()?;
+        if path == changed {
+            *data.last_mut()? ^= 1;
+        }
+        Some(data)
+    });
+    failed(chain.download(&lying, "other", &anchor), "corrupt data");
+    assert!(!chain.path("other").exists());
+
+    // An object that a manifest names, but that holds something else. No retry can help.
+    let put = |value: &serde_json::Value| {
+        let data = value.to_string();
+        let id = hex::encode(Sha256::digest(&data));
+        fs::write(objects.join(&id), data).unwrap();
+        id
+    };
+    let wrong = [1u8, 2, 3];
+    let object = hex::encode(Sha256::digest(wrong));
+    fs::write(objects.join(&object), wrong).unwrap();
+    let mut forged = packing.clone();
+    forged["state"][0] = serde_json::json!([object, 3]);
+    let mut other = bundle;
+    other["packing"] = put(&forged).into();
+    let other = put(&other);
+    let index = fs::read_to_string(objects.join("index.json")).unwrap();
+    fs::write(objects.join("index.json"), index.replace(&id, &other)).unwrap();
+    let discard = [&anchor[..], &["--discard-partial"]].concat();
+    let server = serve(objects.clone());
+    failed(
+        chain.download(&server, "other", &discard),
+        "It was deleted and will be skipped",
+    );
+    assert!(!chain.path("other").exists());
+    failed(chain.download(&server, "other", &anchor), "rejected");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1790,6 +1978,854 @@ async fn a_lack_of_file_handles_keeps_a_signed_download() {
     panic!("the download never succeeded");
 }
 
+/// Options that let a fresh node start from the snapshot at `server`.
+fn auto(server: &str) -> Vec<String> {
+    vec![
+        format!("--snapshot.url={server}"),
+        format!("--snapshot.key={TRUSTED_KEY}"),
+    ]
+}
+
+/// The node's log without the picture that it starts with.
+fn log(chain: &Fixture, datadir: &str) -> String {
+    let text = fs::read_to_string(chain.path(&format!("{datadir}.log"))).unwrap();
+    let lines = text.lines().filter(|line| !line.contains(['░', '▒']));
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+fn staging(chain: &Fixture, datadir: &str) -> PathBuf {
+    chain.path(&format!("{datadir}/.ethrex-clone-download-chain-1729"))
+}
+
+/// The head that a stopped node's database holds.
+fn stored_head(chain: &Fixture, datadir: &str) -> u64 {
+    let store = Store::open_read_only(chain.path(&format!("{datadir}/chain-1729"))).unwrap();
+    store.get_latest_block_number().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_node_starts_from_a_snapshot_by_default() {
+    let chain = Fixture::recent(TIP).await;
+    // The publisher does not vouch for the block, but a beacon node does.
+    let server = chain.forge("honest", async |_| {}).await;
+    sign_as(&chain, "honest", |statement| {
+        statement["finalized"] = false.into();
+    });
+    let beacon = beacon(chain.genesis.timestamp, &chain.blocks);
+    let args = [
+        auto(&server),
+        vec![format!("--snapshot.beacon-url={beacon}")],
+    ]
+    .concat();
+    drop(start(&chain, "beacon-node", &args));
+    assert_eq!(stored_head(&chain, "beacon-node"), SNAPSHOT as u64);
+
+    // As a publisher makes it.
+    fs::write(chain.path("key.pem"), SIGNING_KEY).unwrap();
+    fs::set_permissions(chain.path("key.pem"), fs::Permissions::from_mode(0o600)).unwrap();
+    let args = [
+        "pack-dir",
+        "source",
+        "objects",
+        "--index",
+        "--signing-key",
+        "key.pem",
+    ];
+    let packed = chain.run(&args, &[]);
+    assert!(packed.status.success(), "{}", text(&packed));
+    let server = serve(chain.path("objects"));
+    // The operator had prepared the node's identity.
+    let datadir = chain.path("node/chain-1729");
+    fs::create_dir_all(&datadir).unwrap();
+    fs::write(datadir.join("node.key"), [9; 32]).unwrap();
+    catch_up_with(&chain, &auto(&server)).await;
+    let found = log(&chain, "node");
+    assert!(found.contains("starting from a snapshot"), "{found}");
+    assert!(found.contains("started from a snapshot"), "{found}");
+    assert_eq!(fs::read(datadir.join("node.key")).unwrap(), [9; 32]);
+    assert!(!staging(&chain, "node").exists());
+
+    // Now it has a database, and stays with it.
+    drop(start(&chain, "node", &auto(&server)));
+    let found = log(&chain, "node");
+    assert!(found.contains("holds a database already"), "{found}");
+    assert!(!found.contains("looking for a snapshot"), "{found}");
+    assert!(stored_head(&chain, "node") >= SNAPSHOT as u64);
+}
+
+/// Every reason not to clone ends in a node with snap sync, an empty chain and no leftovers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_cannot_clone_uses_snap_sync() {
+    let chain = Fixture::recent(TAIL + 1).await;
+    let server = chain.forge("honest", async |_| {}).await;
+    let check = |name: &str, args: &[String], reason: &str| {
+        // Running and answering.
+        drop(start(&chain, name, args));
+        let found = log(&chain, name);
+        assert!(
+            reason.split('|').any(|reason| found.contains(reason)),
+            "{name}: {found}"
+        );
+        assert!(
+            !found.contains("started from a snapshot"),
+            "{name}: {found}"
+        );
+        assert!(!staging(&chain, name).exists(), "{name}");
+        assert_eq!(stored_head(&chain, name), 0, "{name}");
+    };
+    let with = |extra: &str| [auto(&server), vec![extra.to_owned()]].concat();
+
+    check("unset", &[], "no trusted snapshot source is configured");
+    check(
+        "half",
+        &auto(&server)[..1],
+        "--snapshot.url needs --snapshot.key",
+    );
+    check("trustless", &with("--trustless"), "--trustless is set");
+    check("unsigned", &auto(&server), "no signature");
+    sign(&chain, "honest", 0);
+    let other = [
+        format!("--snapshot.url={server}"),
+        format!("--snapshot.key={}", "11".repeat(32)),
+    ];
+    check("other-key", &other, "not signed with");
+    check(
+        "no-key",
+        &[other[0].clone(), "--snapshot.key=no".into()],
+        "Ed25519",
+    );
+    check(
+        "slow",
+        &with("--snapshot.snap-sync-seconds=0"),
+        "not clearly faster",
+    );
+    check("snap", &with("--syncmode=snap"), "snap");
+    assert!(!log(&chain, "snap").contains("--syncmode auto"));
+    // Nothing listens there.
+    let gone = free_port();
+    let gone = format!("http://127.0.0.1:{gone}");
+    check("gone", &auto(&gone), "read the snapshot index");
+    let wrong = beacon(chain.genesis.timestamp, &chain.blocks[1..]);
+    let wrong = with(&format!("--snapshot.beacon-url={wrong}"));
+    check("fork", &wrong, "no snapshot that can be used");
+
+    for (name, reason) in [
+        ("chain_config", "no snapshot that can be used"),
+        ("data_epoch", "no snapshot that can be used"),
+        ("finalized", "no snapshot that can be used"),
+    ] {
+        sign_as(&chain, "honest", |statement| match name {
+            "chain_config" => statement[name]["pragueTime"] = 9_999_999_999u64.into(),
+            "data_epoch" => statement[name] = "older".into(),
+            _ => statement[name] = false.into(),
+        });
+        check(name, &auto(&server), reason);
+    }
+
+    // Failures after the decision to clone.
+    sign(&chain, "honest", 0);
+    let objects = chain.path("honest-objects");
+    let largest = fs::read_dir(&objects)
+        .unwrap()
+        .map(|file| file.unwrap())
+        .max_by_key(|file| file.metadata().unwrap().len())
+        .unwrap();
+    let missing = format!("/{}", largest.file_name().to_str().unwrap());
+    let partial =
+        respond(move |path| (path != missing).then(|| fs::read(objects.join(&path[1..])).ok())?);
+    check("partial", &auto(&partial), "404");
+    let forged = chain
+        .forge("state", async |dir| {
+            let path = dir.join("ethrexdb.dat");
+            fs::remove_file(&path).unwrap();
+            forge_state(&path, chain.head());
+        })
+        .await;
+    sign(&chain, "state", 0);
+    check("wrong-state", &auto(&forged), "trusted state root");
+
+    // A datadir with a directory in it is not one that this may replace.
+    fs::create_dir_all(chain.path("full/chain-1729/mine")).unwrap();
+    check("full", &auto(&server), "or something else");
+    assert!(chain.path("full/chain-1729/mine").exists());
+    // An unfinished manual download is left alone.
+    let manual = staging(&chain, "manual");
+    fs::create_dir_all(&manual).unwrap();
+    fs::set_permissions(&manual, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(manual.join("node.key"), "mine").unwrap();
+    for name in ["manifest", "auto"] {
+        fs::write(manual.join(name), "mine").unwrap();
+        fs::remove_dir_all(chain.path("manual/chain-1729")).ok();
+        drop(start(&chain, "manual", &auto(&server)));
+        assert!(log(&chain, "manual").contains("--syncmode auto did not make it"));
+        assert_eq!(fs::read(manual.join("node.key")).unwrap(), b"mine");
+    }
+    // What the startup refuses is refused before a download.
+    let refused = chain.path("rollup/chain-1729");
+    fs::create_dir_all(&refused).unwrap();
+    fs::write(refused.join("rollup_store.sqlite"), "").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ethrex"))
+        .current_dir(chain.tmp.path())
+        .env_clear()
+        .env("HOME", chain.tmp.path())
+        .args(["--network", "genesis.json", "--datadir", "rollup"])
+        .args(["--authrpc.jwtsecret", "jwt.hex", "--p2p.addr", "127.0.0.1"])
+        .args(
+            ["authrpc", "http", "p2p", "discovery"].map(|n| format!("--{n}.port={}", free_port())),
+        )
+        .args(auto(&server))
+        .output()
+        .unwrap();
+    failed(output.clone(), "L2");
+    assert!(!text(&output).contains("looking for a snapshot"));
+    assert_eq!(fs::read_dir(refused).unwrap().count(), 2);
+
+    // Servers that accept requests and never answer do not hold the node.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", silent.local_addr().unwrap());
+    let started = Instant::now();
+    check("silent", &auto(&address), "out of time|timed out");
+    let beacon = with(&format!("--snapshot.beacon-url={address}"));
+    check("silent-beacon", &beacon, "snap sync");
+    assert!(
+        started.elapsed() < Duration::from_secs(40),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// Old snapshots are not used, however fast they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_does_not_start_from_an_old_snapshot() {
+    let chain = Fixture::new(TAIL + 1).await;
+    let server = chain.forge("honest", async |_| {}).await;
+    sign(&chain, "honest", 0);
+    drop(start(&chain, "old", &auto(&server)));
+    let found = log(&chain, "old");
+    assert!(found.contains("at most 24 are allowed"), "{found}");
+    assert_eq!(stored_head(&chain, "old"), 0);
+    let args = [auto(&server), vec!["--snapshot.max-age=1000000".into()]].concat();
+    // Old enough that catching up takes longer than any snap sync.
+    drop(start(&chain, "older", &args));
+    assert!(log(&chain, "older").contains("not clearly faster"));
+}
+
+/// An answer that calls a block invalid names its last valid ancestor. That is not known yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_called_invalid_on_an_unverified_state() {
+    use serde_json::json;
+    let chain = Fixture::recent(TAIL + 1).await;
+    let server = chain.forge("honest", async |_| {}).await;
+    sign(&chain, "honest", 0);
+    let secret = [5; 32];
+    fs::write(chain.path("jwt.hex"), hex::encode(secret)).unwrap();
+    let (node, _) = start(&chain, "node", &auto(&server));
+    let new_payload = async |block: &Block| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &json!({"iat": now.unwrap().as_secs()}),
+            &jsonwebtoken::EncodingKey::from_secret(&secret),
+        );
+        let payload = ethrex_rpc::types::payload::ExecutionPayload::from_block(block.clone(), None);
+        let params = json!([payload, [], block.header.parent_beacon_block_root]);
+        let request =
+            json!({"jsonrpc": "2.0", "id": 1, "method": "engine_newPayloadV3", "params": params});
+        let client = reqwest::Client::new().post(format!("http://127.0.0.1:{}", node.1));
+        let response = client
+            .bearer_auth(token.unwrap())
+            .json(&request)
+            .send()
+            .await;
+        let answer: serde_json::Value = response.unwrap().json().await.unwrap();
+        answer
+    };
+    let child = &chain.blocks[SNAPSHOT];
+    let mut wrong = child.clone();
+    wrong.header.state_root = H256::repeat_byte(1);
+    wrong.header.hash = Default::default();
+    for _ in 0..2 {
+        let answer = new_payload(&wrong).await;
+        assert!(answer["error"].is_object(), "{answer}");
+        assert!(answer["result"].is_null(), "{answer}");
+    }
+    let answer = new_payload(child).await;
+    assert_eq!(answer["result"]["status"], "SYNCING", "{answer}");
+    assert!(answer["result"]["latestValidHash"].is_null(), "{answer}");
+}
+
+/// Every record of the history is read, also those that nothing else looks at.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_history_record_is_found() {
+    let chain = Fixture::new(TAIL + 1).await;
+    copy_tree(&chain.path("source"), &chain.path("damaged"));
+    let check = |dir: &str| {
+        let store = Store::new(chain.path(dir), EngineType::EthrexDbPureRust)?;
+        store.check_structure()
+    };
+    check("source").unwrap();
+    let history = chain.path("damaged/chain_history");
+    let file = fs::read_dir(&history).unwrap().map(|e| e.unwrap().path());
+    let file = file.max_by_key(|path| fs::metadata(path).unwrap().len());
+    let file = file.unwrap();
+    // The node has read them before, so its caches still have the right ones.
+    let store = Store::new(chain.path("damaged"), EngineType::EthrexDbPureRust).unwrap();
+    for block in &chain.blocks[..SNAPSHOT] {
+        store.get_receipts_for_block(&block.hash()).await.unwrap();
+        store.get_block_body_by_hash(block.hash()).await.unwrap();
+    }
+    store.check_structure().unwrap();
+    let disk = fs::File::options().read(true).write(true).open(&file);
+    let (disk, length) = (disk.unwrap(), fs::metadata(&file).unwrap().len());
+    let mut found = 0;
+    for at in (length / 8..length).step_by(length as usize / 16) {
+        let mut old = [0];
+        disk.read_exact_at(&mut old, at).unwrap();
+        disk.write_all_at(&[old[0] ^ 1], at).unwrap();
+        let result = store.check_structure();
+        assert!(!result.as_ref().is_err_and(|err| err.is_local_failure()));
+        found += usize::from(result.is_err());
+        disk.write_all_at(&old, at).unwrap();
+    }
+    store.check_structure().unwrap();
+    // A file that cannot be read for now is another matter.
+    let index = fs::read_dir(&history).unwrap().map(|e| e.unwrap().path());
+    let index = index.filter(|path| {
+        path.extension()
+            .is_some_and(|end| end == "dat" || end == "sst")
+    });
+    let index: Vec<_> = index.collect();
+    let mode = |bits| {
+        for path in &index {
+            fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
+        }
+    };
+    let reopened = {
+        store.shutdown().await.unwrap();
+        drop(store);
+        Store::new(chain.path("damaged"), EngineType::EthrexDbPureRust).unwrap()
+    };
+    mode(0o000);
+    let result = reopened.check_structure();
+    mode(0o600);
+    if let Err(err) = result {
+        assert!(err.is_local_failure(), "{err}");
+    }
+    reopened.check_structure().unwrap();
+    println!("{}: {found} damaged bytes found", file.display());
+    assert!(found > 0);
+}
+
+fn ports_answer(node: &Node) -> bool {
+    [node.1, node.2]
+        .iter()
+        .all(|port| std::net::TcpStream::connect(("127.0.0.1", *port)).is_ok())
+}
+
+/// A downloaded state that turns out to be wrong is deleted, and snap sync takes its place, also if
+/// the process is killed at any moment of that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_state_is_replaced_by_snap_sync() {
+    let chain = Fixture::recent(TAIL + 1).await;
+    let server = chain.forge("honest", async |_| {}).await;
+    sign(&chain, "honest", 0);
+    let mut args = auto(&server);
+    drop(start(&chain, "good", &args));
+    let record = Verification::read(&chain.path("good/chain-1729")).unwrap();
+    let record = record.unwrap();
+    assert!(record.has_passed(Check::State));
+    assert!(!record.is_verified(), "nothing was executed on it");
+    // The same database with other accounts, under a root that looks right.
+    let head = chain.head();
+    let spoil = |name: &str| {
+        copy_tree(&chain.path("good"), &chain.path(name));
+        let datadir = chain.path(name).join("chain-1729");
+        let path = datadir.join("ethrexdb.dat");
+        for name in ["ethrexdb.dat", "ethrexdb.dat.lidx", "ethrexdb.dat.hotpages"] {
+            let _ = fs::remove_file(datadir.join(name));
+        }
+        forge_state(&path, head);
+        Verification::new(Method::Clone, &head.header, head.hash())
+            .write(&datadir)
+            .unwrap();
+    };
+    let discarded = |name: &str| {
+        let record = Verification::read(&chain.path(name).join("chain-1729")).unwrap();
+        record.is_some_and(|record| record.discarded && record.failed.is_some())
+    };
+    let wait = |name: &str, done: &dyn Fn(&str) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !done(&log(&chain, name)) {
+            assert!(Instant::now() < deadline, "{}", log(&chain, name));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // Also with a setting that has no use for snap sync.
+    args.push("--syncmode=full".into());
+
+    spoil("spoiled");
+    let (node, _) = start(&chain, "spoiled", &args);
+    let twice = |text: &str| text.matches("Auth-RPC server listening on").count() == 2;
+    wait("spoiled", &twice);
+    // It stays up from here on.
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(ports_answer(&node), "{}", log(&chain, "spoiled"));
+    let found = log(&chain, "spoiled");
+    assert!(found.contains("Starting again without"), "{found}");
+    assert!(!found.contains("looking for a snapshot"), "{found}");
+    assert!(discarded("spoiled"));
+    drop(node);
+    assert_eq!(stored_head(&chain, "spoiled"), 0);
+    // It is deleted once, and the unfinished snap sync goes on.
+    drop(start(&chain, "spoiled", &args));
+    assert!(!log(&chain, "spoiled").contains("Deleting the downloaded state"));
+    assert!(!log(&chain, "spoiled").contains("looking for a snapshot"));
+
+    for (index, step) in ["shutting down the node", "Starting again", "Deleting the"]
+        .into_iter()
+        .flat_map(|step| [0, 3, 10, 30, 100].map(|pause| (step, pause)))
+        .enumerate()
+    {
+        let name = format!("killed-{index}");
+        spoil(&name);
+        let (node, _) = start(&chain, &name, &args);
+        wait(&name, &|text| text.contains(step.0));
+        std::thread::sleep(Duration::from_millis(step.1));
+        drop(node);
+        // This start may still have to restart itself.
+        let (node, _) = start(&chain, &name, &args);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !discarded(&name) {
+            assert!(
+                Instant::now() < deadline,
+                "{step:?}: {}",
+                log(&chain, &name)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(node);
+        assert_eq!(stored_head(&chain, &name), 0, "{step:?}");
+    }
+}
+
+/// A process that stops gives up its lock on the datadir before its threads end. It must not
+/// replace the datadir any more, which another process may already use.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_node_does_not_replace_the_datadir() {
+    use ethrex_clone::bootstrap::{Fresh, Outcome, Settings, run};
+    let chain = Fixture::recent(TAIL + 1).await;
+    let server = chain.forge("honest", async |_| {}).await;
+    sign(&chain, "honest", 0);
+    let datadir = chain.path("node/chain-1729");
+    fs::create_dir_all(&datadir).unwrap();
+    fs::write(datadir.join(ethrex_storage::DATADIR_LOCK_FILENAME), "").unwrap();
+    let settings = Settings {
+        url: server,
+        key: TRUSTED_KEY.into(),
+        beacon_urls: Vec::new(),
+        max_age_hours: 24,
+        snap_sync_seconds: None,
+    };
+    let exchange = std::sync::Mutex::new(());
+    let fresh = Fresh {
+        datadir: &datadir,
+        genesis: &chain.genesis,
+        data_epoch: Some(COMPILED_DATA_EPOCH.into()),
+        epoch_requested: false,
+        exchange: &exchange,
+    };
+    let marker = staging(&chain, "node").join("publishing");
+    let clone = |meanwhile: &dyn Fn()| {
+        let turn = exchange.lock().unwrap();
+        std::thread::scope(|scope| {
+            let clone = scope.spawn(|| run(&settings, &fresh, &|_| {}));
+            // Everything is checked, and only the exchange is missing.
+            while !marker.exists() {
+                assert!(!clone.is_finished(), "{:?}", clone.join());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!clone.is_finished());
+            assert!(!datadir.join("ethrexdb.dat").exists());
+            meanwhile();
+            drop(turn);
+            clone.join().unwrap()
+        })
+    };
+    // Another process made a database. It stays, and all of the snapshot goes.
+    let other = datadir.join("ethrexdb.dat");
+    let outcome = clone(&|| fs::write(&other, "other").unwrap());
+    assert!(matches!(outcome, Outcome::SnapSync(_)), "{outcome:?}");
+    assert_eq!(fs::read(&other).unwrap(), b"other");
+    assert!(!staging(&chain, "node").exists());
+    fs::remove_file(&other).unwrap();
+
+    // Someone puts a file next to the snapshot while it is downloaded. Nothing deletes it.
+    let archive = staging(&chain, "node").join("archive");
+    let notes = archive.join("chain_history/notes");
+    let outcome = std::thread::scope(|scope| {
+        let clone = scope.spawn(|| {
+            run(&settings, &fresh, &|_| {
+                fs::create_dir_all(&notes).unwrap();
+                fs::write(notes.join("mine"), "mine").unwrap();
+            })
+        });
+        clone.join().unwrap()
+    });
+    let Outcome::SnapSync(reason) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(reason.contains("did not make it"), "{reason}");
+    assert_eq!(fs::read(notes.join("mine")).unwrap(), b"mine");
+    assert!(archive.join("ethrexdb.dat").exists());
+    fs::remove_dir_all(&notes).unwrap();
+
+    // The next start continues, also after one that ended just before the exchange.
+    fs::write(datadir.join("node.key"), "secret").unwrap();
+    fs::copy(datadir.join("node.key"), archive.join("node.key")).unwrap();
+    let lock = archive.join(ethrex_storage::DATADIR_LOCK_FILENAME);
+    let _ = fs::remove_file(&lock);
+    fs::hard_link(datadir.join(ethrex_storage::DATADIR_LOCK_FILENAME), &lock).unwrap();
+    let outcome = clone(&|| {});
+    assert!(matches!(outcome, Outcome::Cloned(_)), "{outcome:?}");
+    assert_eq!(fs::read(datadir.join("node.key")).unwrap(), b"secret");
+    assert!(!staging(&chain, "node").exists());
+    assert!(datadir.join("ethrexdb.dat").exists());
+}
+
+/// A process that is killed or stopped at any point leaves nothing half done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_survives_interruptions_of_its_start() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let chain = Fixture::recent(TAIL + 1).await;
+    chain.forge("honest", async |_| {}).await;
+    sign(&chain, "honest", 0);
+    let objects = chain.path("honest-objects");
+    let index = fs::read(objects.join("index.json")).unwrap();
+    let index: serde_json::Value = serde_json::from_slice(&index).unwrap();
+    let manifest = index["snapshots"][0]["manifest"].as_str().unwrap();
+    let bundle: serde_json::Value =
+        serde_json::from_slice(&fs::read(objects.join(manifest)).unwrap()).unwrap();
+    let state = objects.join(bundle["state_manifest"].as_str().unwrap());
+    let state: serde_json::Value = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
+    let held = state["chunks"][0].as_str().unwrap().to_owned();
+    // The probe asks for a chunk once. After that, hold it back or refuse it.
+    let (stall, refuse) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let seen = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let (stall, refuse, seen, objects) = (stall.clone(), refuse.clone(), seen.clone(), objects);
+        respond(move |path| {
+            if path[1..] == held && seen.fetch_add(1, Ordering::SeqCst) > 0 {
+                while stall.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if refuse.load(Ordering::SeqCst) {
+                    return None;
+                }
+            }
+            fs::read(objects.join(&path[1..])).ok()
+        })
+    };
+    let launch = |datadir: &str| {
+        seen.store(0, Ordering::SeqCst);
+        let file = fs::File::create(chain.path(&format!("{datadir}.log"))).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_ethrex"))
+            .current_dir(chain.tmp.path())
+            .env_clear()
+            .env("HOME", chain.tmp.path())
+            .env("ETHREXDB_IO_BACKEND", "posix")
+            .args(["--network", "genesis.json", "--datadir", datadir])
+            .args(["--authrpc.jwtsecret", "jwt.hex", "--p2p.addr", "127.0.0.1"])
+            .args(
+                ["authrpc", "http", "p2p", "discovery"]
+                    .map(|n| format!("--{n}.port={}", free_port())),
+            )
+            .args(auto(&server))
+            .stdout(file.try_clone().unwrap())
+            .stderr(file)
+            .spawn()
+            .unwrap()
+    };
+    let wait = |datadir: &str, reason: &str, child: &mut Child| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !log(&chain, datadir).contains(reason) {
+            let ended = child.try_wait().unwrap().is_some();
+            assert!(
+                !ended && Instant::now() < deadline,
+                "{}",
+                log(&chain, datadir)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // Killed, and then stopped politely, while the state file is missing. Each start continues.
+    let holds = |datadir: &str| {
+        let other = staging(&chain, datadir).join("archive/ethrexdb.code");
+        fs::metadata(other).is_ok_and(|file| file.len() > 0)
+    };
+    for (round, signal) in ["-KILL", "-TERM"].iter().enumerate() {
+        let mut child = launch("node");
+        wait("node", "starting from a snapshot", &mut child);
+        while !holds("node") {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let started = Instant::now();
+        let kill = Command::new("kill")
+            .args([*signal, &child.id().to_string()])
+            .status();
+        assert!(kill.unwrap().success());
+        assert!(!child.wait().unwrap().success());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(log(&chain, "node").contains("resuming snapshot"), round > 0);
+        assert!(staging(&chain, "node").exists());
+        assert!(!chain.path("node/chain-1729/ethrexdb.dat").exists());
+    }
+    // A start that may not clone removes the partial download.
+    copy_tree(&chain.path("node"), &chain.path("changed-mind"));
+    let private = fs::Permissions::from_mode(0o700);
+    fs::set_permissions(staging(&chain, "changed-mind"), private).unwrap();
+    drop(start(&chain, "changed-mind", &["--trustless".into()]));
+    assert!(!staging(&chain, "changed-mind").exists());
+    assert_eq!(stored_head(&chain, "changed-mind"), 0);
+
+    stall.store(false, Ordering::SeqCst);
+    seen.store(0, Ordering::SeqCst);
+    drop(start(&chain, "node", &auto(&server)));
+    assert!(log(&chain, "node").contains("resuming snapshot"));
+    assert_eq!(stored_head(&chain, "node"), SNAPSHOT as u64);
+    assert!(!staging(&chain, "node").exists());
+
+    // Killed right after the first file of a new database, which only names its format.
+    let first = chain.path("first-file/chain-1729");
+    fs::create_dir_all(&first).unwrap();
+    fs::copy(
+        chain.path("node/chain-1729/metadata.json"),
+        first.join("metadata.json"),
+    )
+    .unwrap();
+    drop(start(&chain, "first-file", &auto(&server)));
+    assert!(log(&chain, "first-file").contains("holds a database already"));
+    assert_eq!(stored_head(&chain, "first-file"), 0);
+
+    // Killed at different moments while it falls back. The next start works in any case: with snap
+    // sync if there is a database, and with a new decision if there is none.
+    refuse.store(true, Ordering::SeqCst);
+    for pause in [0, 5, 20, 60, 150, 400, 1_000] {
+        let name = format!("fallback-{pause}");
+        let mut child = launch(&name);
+        wait(&name, "404", &mut child);
+        std::thread::sleep(Duration::from_millis(pause));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        seen.store(0, Ordering::SeqCst);
+        drop(start(&chain, &name, &auto(&server)));
+        let found = log(&chain, &name);
+        assert!(
+            found.contains("holds a database already") || found.contains("404"),
+            "{name}: {found}"
+        );
+        assert_eq!(stored_head(&chain, &name), 0, "{name}");
+        assert!(!staging(&chain, &name).exists(), "{name}");
+    }
+}
+
+/// The table of common slot hashes lies next to the archive while a packed snapshot is fetched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_survives_interruptions_of_a_packed_download() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut genesis = recent_genesis(TAIL + 1);
+    // Contracts with slots of the same number, which go into the table.
+    for contract in 0x50..0x5a {
+        let storage = (1..9)
+            .map(|slot| (U256::from(slot), U256::from(contract)))
+            .collect();
+        let account = GenesisAccount {
+            code: Bytes::from_static(&[0]),
+            storage,
+            balance: U256::zero(),
+            nonce: 1,
+        };
+        genesis
+            .alloc
+            .insert(Address::repeat_byte(contract), account);
+    }
+    let chain = Fixture::with_genesis(TAIL + 1, genesis, true).await;
+    fs::write(chain.path("key.pem"), SIGNING_KEY).unwrap();
+    fs::set_permissions(chain.path("key.pem"), fs::Permissions::from_mode(0o600)).unwrap();
+    let packed = chain.run(
+        &[
+            "pack-dir",
+            "source",
+            "objects",
+            "--index",
+            "--signing-key",
+            "key.pem",
+        ],
+        &[],
+    );
+    assert!(packed.status.success(), "{}", text(&packed));
+    let objects = chain.path("objects");
+    let read = |id: &str| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(objects.join(id)).unwrap()).unwrap()
+    };
+    let bundle = read(String::from_utf8(packed.stdout).unwrap().trim());
+    let packing = read(bundle["packing"].as_str().unwrap());
+    let held = packing["state"][0][0].as_str().unwrap().to_owned();
+    let table_bytes = packing["slots_bytes"].as_u64().unwrap();
+    assert!(table_bytes >= 8 * 32);
+    let table = packing["slots"][0].as_str().unwrap().to_owned();
+    // The probe asks for each object once. After that the state is held back, and the test hears that
+    // the client waits for it, with the table complete.
+    let stall = Arc::new(AtomicBool::new(true));
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let count = |id: &str| {
+        let requests = requests.lock().unwrap();
+        requests.iter().filter(|request| *request == id).count()
+    };
+    let server = {
+        let (stall, objects) = (stall.clone(), objects.clone());
+        let (held, requests) = (held.clone(), requests.clone());
+        respond(move |path| {
+            let earlier = {
+                let mut requests = requests.lock().unwrap();
+                requests.push(path[1..].to_owned());
+                requests.iter().filter(|id| **id == path[1..]).count() - 1
+            };
+            while path[1..] == held && earlier > 0 && stall.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            fs::read(objects.join(&path[1..])).ok()
+        })
+    };
+    let slots = |datadir: &str| staging(&chain, datadir).join("slots");
+    for datadir in ["node", "changed-mind"] {
+        requests.lock().unwrap().clear();
+        let file = fs::File::create(chain.path(&format!("{datadir}.log"))).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ethrex"))
+            .current_dir(chain.tmp.path())
+            .env_clear()
+            .env("HOME", chain.tmp.path())
+            .env("ETHREXDB_IO_BACKEND", "posix")
+            .args(["--network", "genesis.json", "--datadir", datadir])
+            .args(["--authrpc.jwtsecret", "jwt.hex", "--p2p.addr", "127.0.0.1"])
+            .args(
+                ["authrpc", "http", "p2p", "discovery"]
+                    .map(|n| format!("--{n}.port={}", free_port())),
+            )
+            .args(auto(&server))
+            .stdout(file.try_clone().unwrap())
+            .stderr(file)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while count(&held) < 2 {
+            assert!(Instant::now() < deadline, "{}", log(&chain, datadir));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(fs::metadata(slots(datadir)).unwrap().len(), table_bytes);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            !chain
+                .path(&format!("{datadir}/chain-1729/ethrexdb.dat"))
+                .exists()
+        );
+    }
+    stall.store(false, Ordering::SeqCst);
+    // One start goes on with it, and one that may not clone removes it.
+    requests.lock().unwrap().clear();
+    drop(start(&chain, "node", &auto(&server)));
+    assert!(log(&chain, "node").contains("resuming snapshot"));
+    // By the probe, and the state once more by the download. The table was there.
+    assert_eq!((count(&held), count(&table)), (2, 1));
+    assert_eq!(stored_head(&chain, "node"), SNAPSHOT as u64);
+    drop(start(&chain, "changed-mind", &["--trustless".into()]));
+    assert_eq!(stored_head(&chain, "changed-mind"), 0);
+    for datadir in ["node", "changed-mind"] {
+        assert!(!staging(&chain, datadir).exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn instant_boot_candidate_rechecks_identity_and_joins_before_handoff() {
+    use ethrex_clone::instant::{Candidate, Issue, Outcome, Phase, issue, prepare_candidate};
+
+    let chain = Fixture::recent(TAIL + 1).await;
+    fs::write(chain.path("key.pem"), SIGNING_KEY).unwrap();
+    fs::set_permissions(chain.path("key.pem"), fs::Permissions::from_mode(0o600)).unwrap();
+    let packed = chain.run(
+        &[
+            "pack-instant",
+            "source",
+            "objects",
+            "--signing-key",
+            "key.pem",
+        ],
+        &[],
+    );
+    assert!(packed.status.success(), "{}", text(&packed));
+    let manifest = std::str::from_utf8(&packed.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    tokio::task::spawn_blocking(move || {
+        let candidate = || Candidate {
+            source: chain.path("objects").display().to_string(),
+            work: chain.path("auto-work"),
+            manifest: manifest.clone(),
+            trusted_key: TRUSTED_KEY.into(),
+            header: chain.head().header.clone(),
+            history_from: SNAPSHOT as u64,
+            max_bytes: 1_000_000_000,
+            require_publisher_finality: true,
+        };
+        let prepare = |c| {
+            prepare_candidate(
+                c,
+                chain.genesis.clone(),
+                None,
+                std::path::Path::new("chain-1729"),
+            )
+        };
+        let mut wrong = candidate();
+        wrong.header.state_root = H256::zero();
+        assert_eq!(issue(&prepare(wrong).err().unwrap()), Issue::Rejected);
+        let mut wrong = candidate();
+        wrong.trusted_key = "00".repeat(32);
+        assert_eq!(issue(&prepare(wrong).err().unwrap()), Issue::Rejected);
+
+        let session = prepare(candidate()).unwrap();
+        let status = session.status();
+        let reader = session.follower();
+        let scratch = session.directory().to_owned();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while status.borrow().phase != Phase::Verified {
+            assert!(Instant::now() < deadline, "{:?}", *status.borrow());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(reader.0.status()["productionAllowed"], false);
+        drop(reader);
+        let expected = candidate().work.join(&manifest).join("verified");
+        assert_eq!(session.join().unwrap(), Outcome::Verified(expected.clone()));
+        assert!(!scratch.exists());
+        let native = expected.join("chain-1729");
+        assert!(native.join("ethrexdb.dat").is_file());
+        let record = Verification::read(&native).unwrap().unwrap();
+        assert_eq!(record.method, Method::InstantBoot);
+        assert_eq!(record.block_number, chain.head().header.number);
+        assert_eq!(record.block_hash, chain.head().hash());
+        assert_eq!(record.state_root, chain.head().header.state_root);
+        assert!(record.passed.is_empty());
+        assert!(!record.is_good());
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn instant_boot_follows_but_never_builds() {
     exercise_instant_boot(None).await;
@@ -1859,6 +2895,9 @@ async fn exercise_instant_boot(epoch: Option<&str>) {
     let work = chain.path("work").join(id);
     let extra = [
         "--instant-boot=boot.json".into(),
+        // An explicit choice, whatever else is set.
+        "--snapshot.url=http://127.0.0.1:9".into(),
+        format!("--snapshot.key={TRUSTED_KEY}"),
         #[cfg(feature = "quote")]
         "--quote.any".into(),
         #[cfg(feature = "quote")]
@@ -1871,7 +2910,7 @@ async fn exercise_instant_boot(epoch: Option<&str>) {
             safe_block_hash: head.hash(),
             finalized_block_hash: head.hash(),
         };
-        let err = client
+        let response = client
             .engine_forkchoice_updated_v3(
                 state(),
                 Some(PayloadAttributesV3 {
@@ -1882,8 +2921,12 @@ async fn exercise_instant_boot(epoch: Option<&str>) {
                 }),
             )
             .await
-            .unwrap_err();
-        assert!(format!("{err:?}").contains("Instant Boot"), "{err:?}");
+            .unwrap();
+        assert_eq!(
+            response.payload_status.status,
+            PayloadValidationStatus::Syncing
+        );
+        assert!(response.payload_id.is_none());
         let err = client.engine_get_payload_v5(1).await.unwrap_err();
         assert!(format!("{err:?}").contains("Instant Boot"), "{err:?}");
         let response = client
@@ -1892,7 +2935,7 @@ async fn exercise_instant_boot(epoch: Option<&str>) {
             .unwrap();
         assert_eq!(
             response.payload_status.status,
-            PayloadValidationStatus::Valid
+            PayloadValidationStatus::Syncing
         );
     };
     let (node, _) = start_with_epoch(&chain, "first", &extra, epoch);
@@ -1953,7 +2996,9 @@ async fn exercise_instant_boot(epoch: Option<&str>) {
             json!([state(head.hash()), attrs]),
         )
         .await;
-        assert!(response.to_string().contains("Instant Boot"), "{response}");
+        let status = &response["result"]["payloadStatus"]["status"];
+        assert_eq!(status, "SYNCING", "{response}");
+        assert!(response["result"]["payloadId"].is_null(), "{response}");
     }
     // Execute two siblings on top of the immutable checkpoint, changing
     // canonical head twice without writing to the publisher's page cache.
@@ -1968,14 +3013,19 @@ async fn exercise_instant_boot(epoch: Option<&str>) {
             json!([payload, [], block.header.parent_beacon_block_root]),
         )
         .await;
-        assert_eq!(res["result"]["status"], "VALID", "{res}");
+        assert_eq!(res["result"]["status"], "SYNCING", "{res}");
+        assert!(res["result"]["latestValidHash"].is_null(), "{res}");
         let attrs = ethrex_rpc::types::fork_choice::PayloadAttributesV4::default();
         let res = rpc(
             &format!("engine_forkchoiceUpdatedV{version}"),
             json!([state(block.hash()), attrs]),
         )
         .await;
-        assert_eq!(res["error"]["code"], -38003, "{res}");
+        let status = &res["result"]["payloadStatus"];
+        assert_eq!(status["status"], "SYNCING", "{res}");
+        assert!(status["latestValidHash"].is_null(), "{res}");
+        assert!(res["result"]["payloadId"].is_null(), "{res}");
+        assert!(rpc("eth_syncing", json!([])).await["result"].is_object());
         assert_eq!(
             rpc("eth_getBlockByNumber", json!(["latest", false])).await["result"]["hash"],
             json!(block.hash())
@@ -2027,6 +3077,7 @@ async fn exercise_instant_boot(epoch: Option<&str>) {
     fs::rename(&state, chain.path("state-held")).unwrap();
     fs::rename(&objects, chain.path("offline")).unwrap();
     let (mut node, _) = start(&chain, "second", &extra);
+    assert!(!log(&chain, "second").contains("--syncmode auto"));
     check(&node).await;
     assert!(!scratch.exists());
     fs::rename(chain.path("offline"), &objects).unwrap();
@@ -2085,10 +3136,20 @@ async fn exercise_instant_boot(epoch: Option<&str>) {
         .add_initial_state(chain.genesis.clone())
         .await
         .unwrap();
-    store.require_block_production().unwrap();
-    let mut blocks = chain.blocks[..SNAPSHOT].to_vec();
-    extend(&store, &mut blocks, SNAPSHOT + 1).await;
-    assert_eq!(blocks[SNAPSHOT].hash(), child.hash());
+    let gate = store.verification_gate();
+    let arrival = gate.record().unwrap();
+    assert_eq!(arrival.method, Method::InstantBoot);
+    assert_eq!(arrival.block_hash, head.hash());
+    assert!(arrival.passed.is_empty());
+    assert!(store.require_block_production().is_err());
+    // Replay an existing child without asking the gated node to build it.
+    let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+    blockchain.add_block(child.clone()).unwrap();
+    apply_fork_choice_with_deep_reorg(&blockchain, child.hash(), H256::zero(), H256::zero())
+        .await
+        .unwrap();
+    assert!(store.require_block_production().is_err());
+    drop(blockchain);
     assert_eq!(
         store.inline_merkle_v2_durable_head_block(),
         Some((SNAPSHOT as u64, head.hash(), head.header.state_root))

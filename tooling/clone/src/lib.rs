@@ -59,6 +59,9 @@ enum Command {
         /// that trust the key can use its files directly.
         #[arg(long)]
         signing_key: Option<PathBuf>,
+        /// How to store the files. Clients recognize all of them.
+        #[arg(long, value_enum, default_value_t)]
+        format: packing::Format,
     },
     /// Build a new datadir from a snapshot on an untrusted web or S3 host.
     ///
@@ -267,7 +270,14 @@ fn sync_path(path: &Path, sync: &mut dyn FnMut(&Path) -> std::io::Result<()>) ->
     Ok(())
 }
 
-fn pack(source: &Path, objects: &Path) -> Result<String> {
+/// A checked private copy of a state file, deleted when dropped.
+struct Capture {
+    path: PathBuf,
+    checkpoint: Checkpoint,
+    _staging: tempfile::TempDir,
+}
+
+fn capture(source: &Path, objects: &Path) -> Result<Capture> {
     let db = open(source)?;
     prepare_objects(objects)?;
     let staging = private_dir(objects, ".ethrex-clone-pack-")?;
@@ -275,13 +285,35 @@ fn pack(source: &Path, objects: &Path) -> Result<String> {
     timed("captured state", || Ok(db.snapshot_to_file(&snapshot)?))?;
     drop(db);
     let checkpoint = audit(&snapshot)?;
-    let mut file = File::open(snapshot)?;
-    let bytes = file.metadata()?.len();
     ensure!(
-        bytes.div_ceil(CHUNK as u64) <= MAX_MANIFEST / 67,
+        snapshot.metadata()?.len().div_ceil(CHUNK as u64) <= MAX_MANIFEST / 67,
         "snapshot exceeds manifest capacity"
     );
+    Ok(Capture {
+        path: snapshot,
+        checkpoint,
+        _staging: staging,
+    })
+}
+
+fn pack(source: &Path, objects: &Path) -> Result<String> {
+    store_state(objects, capture(source, objects)?)
+}
+
+/// Publish a captured state file as it is, and delete the capture.
+fn store_state(objects: &Path, state: Capture) -> Result<String> {
+    let mut file = File::open(&state.path)?;
+    let bytes = file.metadata()?.len();
     let chunks = timed("packed state", || publish_chunks(objects, &mut file, bytes))?;
+    publish_state_manifest(objects, state.checkpoint, bytes, chunks)
+}
+
+fn publish_state_manifest(
+    objects: &Path,
+    checkpoint: Checkpoint,
+    bytes: u64,
+    chunks: Vec<String>,
+) -> Result<String> {
     let manifest = serde_json::to_vec(&Manifest {
         version: 1,
         checkpoint,
@@ -303,7 +335,8 @@ fn restore(objects: &Path, id: &str, destination: &Path, expected: &Checkpoint) 
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut tmp = NamedTempFile::new_in(parent)?;
-    assemble_state(objects, id, tmp.as_file_mut(), expected)?;
+    let read = |_: usize, id: &str, _: u64, len: usize| read_object(objects, id, len as u64);
+    assemble_state(objects, id, tmp.as_file_mut(), expected, read)?;
     verify(tmp.path(), expected)?;
     tmp.persist_noclobber(destination)?;
     File::open(parent)
@@ -313,8 +346,14 @@ fn restore(objects: &Path, id: &str, destination: &Path, expected: &Checkpoint) 
 }
 
 /// Write the state file of a manifest. Only the chunk hashes are checked, so the caller still has
-/// to audit the result.
-fn assemble_state(objects: &Path, id: &str, out: &mut File, expected: &Checkpoint) -> Result<()> {
+/// to audit the result. For `read` see [`assemble`].
+fn assemble_state(
+    objects: &Path,
+    id: &str,
+    out: &mut File,
+    expected: &Checkpoint,
+    read: impl Fn(usize, &str, u64, usize) -> Result<Vec<u8>>,
+) -> Result<()> {
     let manifest: Manifest = serde_json::from_slice(&read_object(objects, id, MAX_MANIFEST)?)?;
     ensure!(
         manifest.version == 1 && manifest.checkpoint == *expected,
@@ -327,27 +366,29 @@ fn assemble_state(objects: &Path, id: &str, out: &mut File, expected: &Checkpoin
         "invalid snapshot length"
     );
     timed("restored state", || {
-        assemble(objects, out, manifest.bytes, manifest.chunks)?;
+        assemble(out, manifest.bytes, &manifest.chunks, read)?;
         Ok(out.sync_all()?)
     })
 }
 
+/// Write a file of `bytes` bytes. `read` gets a chunk by its number, hash, offset and length, and
+/// checks the hash.
 fn assemble(
-    objects: &Path,
     out: &mut impl Write,
-    mut remaining: u64,
-    chunks: Vec<String>,
+    bytes: u64,
+    chunks: &[String],
+    read: impl Fn(usize, &str, u64, usize) -> Result<Vec<u8>>,
 ) -> Result<()> {
     ensure!(
-        remaining.div_ceil(CHUNK as u64) == chunks.len() as u64,
+        bytes.div_ceil(CHUNK as u64) == chunks.len() as u64,
         "invalid chunk count"
     );
-    for chunk in chunks {
-        let size = remaining.min(CHUNK as u64);
-        let data = read_object(objects, &chunk, size)?;
-        ensure!(data.len() as u64 == size, "wrong chunk length");
+    for (index, id) in chunks.iter().enumerate() {
+        let offset = index as u64 * CHUNK as u64;
+        let len = (bytes - offset).min(CHUNK as u64) as usize;
+        let data = read(index, id, offset, len)?;
+        ensure!(data.len() == len, "wrong chunk length");
         out.write_all(&data)?;
-        remaining -= size;
     }
     Ok(())
 }
@@ -359,9 +400,11 @@ mod download;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
 pub mod instant;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
+mod packing;
+#[cfg(all(feature = "datadir", target_os = "linux"))]
 mod sign;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
-pub use download::Host;
+pub use download::{Host, bootstrap};
 
 /// The caller may be inside an async runtime, where neither the blocking HTTP client nor another
 /// runtime can be used.
@@ -418,13 +461,15 @@ impl CloneCommand {
                 index,
                 keep,
                 signing_key,
+                format,
             } => println!(
                 "{}",
                 bundle::pack_dir(
                     &source,
                     &objects,
                     index.then_some(keep),
-                    signing_key.as_deref()
+                    signing_key.as_deref(),
+                    format,
                 )?
             ),
             #[cfg(all(feature = "datadir", target_os = "linux"))]
