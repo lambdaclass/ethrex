@@ -311,13 +311,23 @@ async fn handoff(seal: bool) {
             .unwrap()
             .code
             .to_vec();
-        bytes[0] ^= 1;
-        let replacement = CodeSlab::open_or_create(&other, 4096).unwrap();
-        replacement
-            .put(DbHash(ethrex_common::utils::keccak(&bytes).0), &bytes)
-            .unwrap();
-        replacement.sync_and_save_index().unwrap();
-        drop(replacement);
+        // Bytecode is stored compressed, so not every change keeps the size.
+        let size = fs::metadata(&slab).unwrap().len();
+        for i in 0..bytes.len() {
+            bytes[i] ^= 1;
+            let replacement = CodeSlab::open_or_create_compressed(&other, 4096).unwrap();
+            replacement
+                .put(DbHash(ethrex_common::utils::keccak(&bytes).0), &bytes)
+                .unwrap();
+            replacement.sync_and_save_index().unwrap();
+            if replacement.stats().data_bytes == size {
+                break;
+            }
+            drop(replacement);
+            fs::remove_file(CodeSlab::index_path_for(&other)).unwrap();
+            fs::remove_file(&other).unwrap();
+            bytes[i] ^= 1;
+        }
         assert_eq!(
             fs::metadata(&other).unwrap().len(),
             fs::metadata(&slab).unwrap().len()

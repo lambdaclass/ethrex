@@ -3,7 +3,7 @@
 //! This module contains the logic for snap synchronization mode where state is
 //! fetched via snap p2p requests while blocks and receipts are fetched in parallel.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,10 +19,13 @@ use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::{Store, error::StoreError, store::ValidatedCanonicalChain};
 use rayon::iter::{IntoParallelIterator, ParallelBridge, ParallelIterator};
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::metrics::{CurrentStepValue, METRICS};
-use crate::peer_handler::{BlockRequestOrder, HeaderFetchOutcome, PeerHandler};
+use crate::peer_handler::{
+    BlockRequestOrder, HeaderFetchOutcome, HeaderLoads, PeerHandler, PeerHandlerError,
+};
 use crate::peer_table::PeerTableServerProtocol as _;
 use crate::rlpx::p2p::{Capability, SUPPORTED_ETH_CAPABILITIES};
 use crate::snap::stall_probe::Wait;
@@ -1179,7 +1182,118 @@ struct PendingHistory {
     hashes: tokio::sync::oneshot::Receiver<AnchoredHistoryResult>,
 }
 
+/// Batches of headers that are downloaded at the same time, by their first number and in order.
+struct HeaderFetches<T> {
+    /// Headers of a batch.
+    size: u64,
+    at_once: usize,
+    running: VecDeque<(u64, HeaderFetch<T>)>,
+}
+
+type HeaderFetch<T> = AbortOnDropHandle<Result<T, PeerHandlerError>>;
+
+impl<T> HeaderFetches<T> {
+    /// Makes the batch that starts at `next` the first one, and starts those that are missing up to
+    /// `last`. Batches that do not line up with `next` any more are given up.
+    async fn align(
+        &mut self,
+        next: u64,
+        last: u64,
+        start: impl Fn(u64) -> HeaderFetch<T>,
+    ) -> Result<(), SyncError> {
+        let (keep, give_up) =
+            std::mem::take(&mut self.running)
+                .into_iter()
+                .partition(|(first, _)| {
+                    first
+                        .checked_sub(next)
+                        .is_some_and(|ahead| ahead.is_multiple_of(self.size))
+                });
+        self.running = keep;
+        Self::give_up(give_up).await?;
+        if self.running.front().is_none_or(|(first, _)| *first != next) {
+            // The very first one, or this batch has failed.
+            self.running.push_front((next, start(next)));
+        }
+        while self.running.len() < self.at_once
+            && let Some(first) = self
+                .running
+                .back()
+                .and_then(|(first, _)| first.checked_add(self.size))
+            && first <= last
+        {
+            self.running.push_back((first, start(first)));
+        }
+        Ok(())
+    }
+
+    /// Waits for the first batch. Can be cancelled and called again.
+    async fn first(&mut self) -> Result<T, SyncError> {
+        let (_, fetch) = self.running.front_mut().ok_or(SyncError::NoBlockHeaders)?;
+        let result = fetch.await;
+        self.running.pop_front();
+        Ok(result??)
+    }
+
+    async fn give_up_first(&mut self) -> Result<(), SyncError> {
+        Self::give_up(self.running.pop_front().into_iter().collect()).await
+    }
+
+    /// Ends all batches.
+    async fn close(mut self) -> Result<(), SyncError> {
+        Self::give_up(std::mem::take(&mut self.running)).await
+    }
+
+    /// Stops batches whose headers are not needed, and waits until they have ended. One that has failed
+    /// by itself, even while it was stopped, is still reported.
+    async fn give_up(fetches: VecDeque<(u64, HeaderFetch<T>)>) -> Result<(), SyncError> {
+        for (_, fetch) in &fetches {
+            fetch.abort();
+        }
+        let mut results = Vec::new();
+        for (_, fetch) in fetches {
+            results.push(match fetch.await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(err)) => Err(err.into()),
+                Err(err) if err.is_cancelled() => Ok(()),
+                Err(err) => Err(err.into()),
+            });
+        }
+        SyncError::worst(results)
+    }
+}
+
 async fn anchored_history(
+    peers: &mut PeerHandler,
+    store: &Store,
+    head: &BlockHeader,
+    diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+    sync_target: &super::full::SyncTargetGuard,
+    tx: tokio::sync::oneshot::Sender<AnchoredHistoryResult>,
+) -> Result<(), SyncError> {
+    // The last answers of a batch take 10 to 20 seconds on a full link, as long as all others together,
+    // and the next batches use that time.
+    let mut fetches = HeaderFetches {
+        // Small in tests, so that short chains take several.
+        size: if cfg!(test) { 3 } else { 250_000 },
+        at_once: 4,
+        running: VecDeque::new(),
+    };
+    let result = anchored_history_from(
+        &mut fetches,
+        peers,
+        store,
+        head,
+        diagnostics,
+        sync_target,
+        tx,
+    )
+    .await;
+    SyncError::worst([result, fetches.close().await])
+}
+
+async fn anchored_history_from(
+    fetches: &mut HeaderFetches<Option<Vec<BlockHeader>>>,
     peers: &mut PeerHandler,
     store: &Store,
     head: &BlockHeader,
@@ -1292,6 +1406,17 @@ async fn anchored_history(
     }
 
     let mut pending_write: Option<PendingHeaderWrite> = None;
+    let loads = HeaderLoads::default();
+    let size = fetches.size;
+    let start_fetch = |peers: &PeerHandler, start: u64| {
+        let (mut peers, loads, height) = (peers.clone(), loads.clone(), head.number);
+        let task = tokio::spawn(async move {
+            peers
+                .request_headers_at_height(start, target, height, SystemTime::now(), size, &loads)
+                .await
+        });
+        AbortOnDropHandle::new(task)
+    };
 
     while next <= head.number {
         if tx.is_closed() {
@@ -1309,19 +1434,16 @@ async fn anchored_history(
         // with fetching the next 500k-header batch from peers (bounded to 1 in-flight batch via
         // cooperative `tx.closed()` + `tokio::join!`: zero detached blocking writes even when
         // account download fails mid-write, strict sequential checkpoints!).
+        fetches
+            .align(next, head.number, |start| start_fetch(peers, start))
+            .await?;
         let fetch_fut = async {
-            let mut req_fut = Box::pin(peers.request_headers_at_height(
-                next,
-                target,
-                head.number,
-                SystemTime::now(),
-            ));
             let mut last_downloaded = METRICS.downloaded_headers.get();
             let mut last_progress = Instant::now();
             loop {
                 tokio::select! {
                     _ = tx.closed() => break Ok(FetchOutcome::Cancelled),
-                    res = &mut req_fut => break res.map(FetchOutcome::Batch).map_err(SyncError::from),
+                    res = fetches.first() => break res.map(FetchOutcome::Batch),
                     _ = tokio::time::sleep(ANCHORED_HEADER_POLL_INTERVAL) => {
                         if sync_target.is_cancelled()
                             || store.fcu_epoch() != sync_target.target_fcu_epoch
@@ -1340,7 +1462,7 @@ async fn anchored_history(
                                 stalled_secs = last_progress.elapsed().as_secs(),
                                 "Anchored header download made zero progress; cancelling stalled fetch"
                             );
-                            break Ok(FetchOutcome::Batch(None));
+                            break fetches.give_up_first().await.map(|()| FetchOutcome::Batch(None));
                         }
                     }
                 }
@@ -1355,8 +1477,12 @@ async fn anchored_history(
         // Wait for BOTH branches via `tokio::join!` so neither a fetch error nor consumer
         // cancellation (`tx.closed()`) can drop or detach an already-started blocking header write.
         let (fetch_res, persist_res) = tokio::join!(fetch_fut, persist_fut);
-        persist_res?;
-        let batch_opt = match fetch_res? {
+        let fetched = match (fetch_res, persist_res) {
+            (Ok(fetched), Ok(())) => fetched,
+            (Err(err), Ok(())) | (Ok(_), Err(err)) => return Err(err),
+            (Err(fetch), Err(persist)) => return Err(SyncError::more_severe(persist, fetch)),
+        };
+        let batch_opt = match fetched {
             FetchOutcome::Cancelled => return Ok(()),
             FetchOutcome::Batch(b) => b,
         };
@@ -10613,6 +10739,169 @@ mod block_sync_state_tests {
             ..Default::default()
         };
         assert!(!eligible_probe(&post_fork, post_fork.hash()));
+    }
+
+    #[tokio::test]
+    async fn header_batches_run_side_by_side_and_keep_their_failures() {
+        use std::sync::Mutex as StdMutex;
+        type Finish = tokio::sync::oneshot::Sender<Result<u64, PeerHandlerError>>;
+        // Each batch ends when the test says so.
+        let started: StdMutex<HashMap<u64, Finish>> = Default::default();
+        let start = |first: u64| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            assert!(
+                started
+                    .lock()
+                    .unwrap()
+                    .insert(first, tx)
+                    .is_none_or(|old| old.is_closed())
+            );
+            AbortOnDropHandle::new(tokio::spawn(async move { rx.await.expect("a result") }))
+        };
+        let finish = |first, result| {
+            let tx = started.lock().unwrap().remove(&first).unwrap();
+            assert!(tx.send(result).is_ok());
+        };
+        let new = || HeaderFetches::<u64> {
+            size: 10,
+            at_once: 4,
+            running: VecDeque::new(),
+        };
+        let firsts = |fetches: &HeaderFetches<u64>| -> Vec<u64> {
+            fetches.running.iter().map(|(first, _)| *first).collect()
+        };
+        let settle = || tokio::time::sleep(Duration::from_millis(20));
+
+        // The later ones end earlier, and wait for their turn.
+        let mut fetches = new();
+        fetches.align(1, 45, start).await.unwrap();
+        assert_eq!(firsts(&fetches), [1, 11, 21, 31]);
+        for first in [31, 21, 11] {
+            finish(first, Ok(first));
+        }
+        let early = tokio::time::timeout(Duration::from_millis(20), fetches.first()).await;
+        assert!(early.is_err());
+        finish(1, Ok(1));
+        assert_eq!(fetches.first().await.unwrap(), 1);
+        fetches.align(11, 45, start).await.unwrap();
+        assert_eq!(firsts(&fetches), [11, 21, 31, 41]);
+        // One that has to be repeated leaves the others as they are.
+        assert_eq!(fetches.first().await.unwrap(), 11);
+        fetches.align(11, 45, start).await.unwrap();
+        assert_eq!(firsts(&fetches), [11, 21, 31, 41]);
+        fetches.give_up_first().await.unwrap();
+        settle().await;
+        fetches.align(11, 45, start).await.unwrap();
+        // A batch that was cut short gives up the others, and none is left running.
+        fetches.align(15, 45, start).await.unwrap();
+        assert_eq!(firsts(&fetches), [15, 25, 35, 45]);
+        settle().await;
+        assert!(started.lock().unwrap()[&41].is_closed());
+        // The same, but one has failed by then.
+        finish(35, Err(PeerHandlerError::BlockHeaders));
+        settle().await;
+        assert!(fetches.align(17, 45, start).await.is_err());
+
+        // Or it fails while it is being stopped.
+        let (running, started_running) = std::sync::mpsc::channel();
+        let stopped = Arc::new(std::sync::Barrier::new(4));
+        let stuck = |first: u64| {
+            let (running, stopped) = (running.clone(), Arc::clone(&stopped));
+            AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+                running.send(()).unwrap();
+                stopped.wait();
+                (first != 11)
+                    .then_some(first)
+                    .ok_or(PeerHandlerError::BlockHeaders)
+            }))
+        };
+        let mut fetches = new();
+        fetches.align(1, 25, stuck).await.unwrap();
+        for _ in 0..3 {
+            started_running.recv().unwrap();
+        }
+        let mut close = Box::pin(fetches.close());
+        assert!(futures::poll!(&mut close).is_pending());
+        stopped.wait();
+        assert!(close.await.is_err());
+
+        // At the end as well, also if it panics, which must not be tried again.
+        let mut fetches = new();
+        fetches.align(1, 45, start).await.unwrap();
+        finish(21, Err(PeerHandlerError::BlockHeaders));
+        drop(started.lock().unwrap().remove(&31));
+        settle().await;
+        let reported = fetches.close().await.unwrap_err();
+        assert!(matches!(reported, SyncError::JoinHandle(_)), "{reported}");
+        settle().await;
+        assert!(started.lock().unwrap()[&1].is_closed());
+    }
+
+    /// The batches of the chain are downloaded at the same time, but checked and stored in order.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn history_arrives_complete_in_overlapping_batches() {
+        let mut genesis = ethrex_common::types::Genesis::try_from(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../fixtures/genesis/l1.json"
+        )))
+        .unwrap();
+        genesis.alloc.clear();
+        // Batches have 3 headers in tests. The last one is full, then has one header, then two.
+        for count in [30u64, 31, 32] {
+            let mut provider = Store::new("", EngineType::InMemory).unwrap();
+            let mut store = Store::new("", EngineType::InMemory).unwrap();
+            provider.add_initial_state(genesis.clone()).await.unwrap();
+            store.add_initial_state(genesis.clone()).await.unwrap();
+            let mut header = genesis.get_block().header;
+            let mut chain = Vec::new();
+            for number in 1..=count {
+                header.parent_hash = header.hash();
+                header.number = number;
+                header.timestamp = current_unix_time() - (count - number) * 12;
+                header.hash = Default::default();
+                chain.push(header.clone());
+            }
+            let hashes: Vec<_> = chain.iter().map(|h| (h.number, h.hash())).collect();
+            provider.add_block_headers(chain).await.unwrap();
+            let body = ethrex_common::types::BlockBody::default();
+            provider
+                .add_block(Block::new(header.clone(), body))
+                .await
+                .unwrap();
+            provider
+                .forkchoice_update(hashes.clone(), count, header.hash(), None, None)
+                .await
+                .unwrap();
+            let (mut peers, _) =
+                super::super::snap_bench::connect_peers(&provider, store.clone()).await;
+            store.set_snap_sync_active(true);
+            let target =
+                super::super::full::SyncTargetGuard::from_epoch(store.fcu_epoch(), header.hash());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                anchored_history(
+                    &mut peers,
+                    &store,
+                    &header,
+                    &Default::default(),
+                    &target,
+                    tx,
+                ),
+            )
+            .await
+            .expect("history arrives")
+            .unwrap();
+            let history = rx.await.unwrap();
+            let expected: Vec<_> = hashes.iter().map(|(_, hash)| *hash).collect();
+            assert_eq!(history.block_hashes, expected);
+            assert_eq!(history.verified_tip, Some((count, header.hash())));
+            assert!(history.verified_contiguous);
+            for hash in expected {
+                assert!(store.get_block_header_by_hash(hash).unwrap().is_some());
+            }
+        }
     }
 
     #[cfg(feature = "ethrexdb")]

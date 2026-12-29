@@ -22,7 +22,10 @@ use ethrex_storage::{
     offline_import::{HeaderRecord, HistoryArchive},
     store::BackfilledBlock,
 };
-use ethrexdb::AlignedPage;
+use ethrexdb::{
+    AlignedPage,
+    code_slab::{Encoding, MAX_PAYLOAD_LEN},
+};
 use rayon::prelude::*;
 use std::{
     collections::BTreeSet,
@@ -421,6 +424,12 @@ impl Cached {
 const BOOTSTRAP: &str = "bootstrap";
 const INDEX: &str = "code-index";
 const RECORD: usize = 44;
+/// How the slab with this header stores bytecode. Its records say nothing about it.
+fn encoding(header: &[u8]) -> Result<Encoding> {
+    let version = header.get(8..12).context("short slab header")?;
+    let version = u32::from_le_bytes(version.try_into()?);
+    Encoding::from_version(version).with_context(|| format!("unsupported slab version {version}"))
+}
 fn bucket(hash: &[u8]) -> usize {
     usize::from(hash[0]) * 16 + usize::from(hash[1] >> 4)
 }
@@ -439,6 +448,9 @@ fn pack_bootstrap(source: &Path, dir: &Path, head: &BlockHeader) -> Result<Vec<u
         ),
     )?;
     let slab = File::open(source.join(ETHREXDB_CODE_FILENAME))?;
+    let mut header = [0; 12];
+    slab.read_exact_at(&mut header, 0)?;
+    encoding(&header)?;
     let mut offset = 64;
     let mut records = Vec::new();
     let len = slab.metadata()?.len();
@@ -447,7 +459,7 @@ fn pack_bootstrap(source: &Path, dir: &Path, head: &BlockHeader) -> Result<Vec<u
         slab.read_exact_at(&mut record[..36], offset)?;
         let size = u32::from_le_bytes(record[32..36].try_into()?);
         ensure!(
-            (1..=16 * 1024 * 1024).contains(&size),
+            (1..=MAX_PAYLOAD_LEN).contains(&(size as usize)),
             "invalid slab record"
         );
         record[36..].copy_from_slice(&(offset + 40).to_le_bytes());
@@ -676,16 +688,14 @@ impl Boot {
         for record in index.as_chunks::<RECORD>().0 {
             if &record[..32] == key {
                 let size = u32::from_le_bytes(record[32..36].try_into()?) as usize;
-                ensure!(
-                    (1..=16 * 1024 * 1024).contains(&size),
-                    "invalid code length"
-                );
+                ensure!((1..=MAX_PAYLOAD_LEN).contains(&size), "invalid code length");
                 let offset = u64::from_le_bytes(record[36..44].try_into()?);
-                let code = self
-                    .file(ETHREXDB_CODE_FILENAME)?
-                    .range(self, offset, size)?;
+                let slab = self.file(ETHREXDB_CODE_FILENAME)?;
+                let encoding = encoding(&slab.range(self, 0, 12)?)?;
+                let payload = slab.range(self, offset, size)?;
+                let code = encoding.decode(&payload).context("invalid slab record")?;
                 ensure!(&keccak_hash(&code) == key, "code hash mismatch");
-                return Ok(Some(code));
+                return Ok(Some(code.into_owned()));
             }
         }
         Ok(None)

@@ -1446,6 +1446,28 @@ pub enum Subcommand {
         )]
         workers: Option<usize>,
     },
+    #[command(
+        name = "repack-db",
+        about = "Write a smaller copy of the database to a new directory",
+        long_about = "Write a smaller copy of the database to a new directory: denser state pages and \
+                      compressed bytecode. The database is only read. Its node must have stopped \
+                      cleanly. Check the copy with `check-db`, then use it as the datadir. L2 nodes \
+                      are not supported."
+    )]
+    RepackDb {
+        #[arg(
+            value_name = "NEW_DATADIR",
+            help = "Base directory for the copy. The network's folder in it must not exist"
+        )]
+        output: PathBuf,
+        #[arg(
+            long = "leaf-fill",
+            value_name = "FRACTION",
+            default_value_t = 0.95,
+            help = "How full to make state pages. Fuller pages save space and split sooner"
+        )]
+        leaf_fill: f64,
+    },
     #[command(name = "repl", about = "Interactive REPL for Ethereum JSON-RPC")]
     Repl {
         /// JSON-RPC endpoint URL
@@ -1567,7 +1589,8 @@ impl Subcommand {
             | Subcommand::Import { .. }
             | Subcommand::ImportBench { .. }
             | Subcommand::Export { .. }
-            | Subcommand::CheckDb { .. } => Some(network.get_genesis()?),
+            | Subcommand::CheckDb { .. }
+            | Subcommand::RepackDb { .. } => Some(network.get_genesis()?),
             _ => None,
         };
         let effective_datadir = match validated_genesis.as_ref() {
@@ -2070,6 +2093,14 @@ impl Subcommand {
                     ..defaults
                 };
                 check_db(&effective_datadir, check_opts).await?;
+            }
+            Subcommand::RepackDb { output, leaf_fill } => {
+                // The copy keeps the network's folder, so that `output` works as `--datadir`.
+                let output = match effective_datadir.strip_prefix(&opts.datadir) {
+                    Ok(network_dir) => output.join(network_dir),
+                    Err(_) => output,
+                };
+                repack_db(&effective_datadir, output, leaf_fill).await?;
             }
             Subcommand::ComputeStateRoot { genesis_path } => {
                 let genesis = Network::from(genesis_path).get_genesis()?;
@@ -2771,6 +2802,33 @@ pub async fn check_db(
                 report.total_problems
             ))
         }
+    }
+}
+
+async fn repack_db(datadir: &Path, output: PathBuf, leaf_fill: f64) -> eyre::Result<()> {
+    if is_memory_datadir(datadir) || !has_valid_db(datadir) {
+        return Err(eyre::eyre!("no ethrex database found at {datadir:?}"));
+    }
+    #[cfg(not(feature = "ethrexdb"))]
+    {
+        let _ = (output, leaf_fill);
+        Err(eyre::eyre!(
+            "repack-db needs a binary built with the `ethrexdb` feature"
+        ))
+    }
+    #[cfg(feature = "ethrexdb")]
+    {
+        let source = datadir.to_path_buf();
+        let fill = ethrex_storage::repack::PageFill {
+            leaf: leaf_fill,
+            ..Default::default()
+        };
+        let report = tokio::task::spawn_blocking(move || {
+            ethrex_storage::repack::repack_datadir(&source, &output, fill)
+        })
+        .await??;
+        println!("{report:?}");
+        Ok(())
     }
 }
 
