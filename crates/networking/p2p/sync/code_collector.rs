@@ -420,6 +420,8 @@ pub struct BackgroundCodeDownloader {
     verified_codes: Arc<VerifiedCodeSet>,
     stats: Arc<SpeculativeCodeStats>,
     handle: Option<JoinHandle<Result<u64, SyncError>>>,
+    /// See [`Self::accompany`].
+    companion: Option<JoinHandle<Result<(), SyncError>>>,
 }
 
 impl Drop for BackgroundCodeDownloader {
@@ -635,6 +637,7 @@ impl BackgroundCodeDownloader {
             verified_codes,
             stats,
             handle: Some(handle),
+            companion: None,
         }
     }
 
@@ -662,12 +665,32 @@ impl BackgroundCodeDownloader {
     pub async fn cancel_and_drain(mut self) -> Result<u64, SyncError> {
         self.cancel.cancel();
         let _ = self.tx.take();
-        if let Some(handle) = self.handle.as_mut() {
+        let codes = if let Some(handle) = self.handle.as_mut() {
             let res = handle.await;
             self.handle = None;
-            res?
+            res.map_err(SyncError::from).flatten()
         } else {
             Ok(0)
+        };
+        match (codes, self.join_companion().await) {
+            (Ok(count), Ok(())) => Ok(count),
+            (Err(err), Ok(())) | (Ok(_), Err(err)) => Err(err),
+            (Err(codes), Err(companion)) => Err(SyncError::more_severe(codes, companion)),
+        }
+    }
+
+    /// Ties `task` to the sync cycle: whichever way the cycle ends, it waits for the task and
+    /// reports its failure, see [`Self::cancel_and_drain`] and [`Self::fail_with`].
+    pub(crate) fn accompany(&mut self, task: JoinHandle<Result<(), SyncError>>) {
+        debug_assert!(self.companion.is_none());
+        self.companion = Some(task);
+    }
+
+    /// Waits for the task given to [`Self::accompany`], if it was not waited for yet.
+    pub(crate) async fn join_companion(&mut self) -> Result<(), SyncError> {
+        match self.companion.take() {
+            Some(task) => task.await?,
+            None => Ok(()),
         }
     }
 
@@ -856,6 +879,7 @@ pub(crate) mod tests {
             verified_codes: Arc::new(VerifiedCodeSet::new()),
             stats: Default::default(),
             handle: Some(tokio::spawn(async { result })),
+            companion: None,
         }
     }
 
@@ -882,6 +906,35 @@ pub(crate) mod tests {
             .fail_with(SyncError::NoBlockHeaders)
             .await;
         assert!(matches!(reported, SyncError::NoBlockHeaders), "{reported}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_companion_is_reported_however_the_cycle_ends() {
+        let with_companion = |codes, companion: Result<(), SyncError>| {
+            let mut download = finished_download(codes);
+            download.accompany(tokio::spawn(async {
+                tokio::task::yield_now().await;
+                companion
+            }));
+            download
+        };
+        let poisoned = || Err(SyncError::FlatStatePoisoned);
+        let ended = with_companion(Ok(3), poisoned()).cancel_and_drain().await;
+        assert!(matches!(ended, Err(SyncError::FlatStatePoisoned)));
+        for codes in [Ok(3), Err(SyncError::NoBlockHeaders)] {
+            let reported = with_companion(codes, poisoned())
+                .fail_with(SyncError::TargetSuperseded)
+                .await;
+            assert!(
+                matches!(reported, SyncError::FlatStatePoisoned),
+                "{reported}"
+            );
+        }
+        let mut download = with_companion(Ok(3), poisoned());
+        assert!(download.join_companion().await.is_err());
+        assert_eq!(download.cancel_and_drain().await.unwrap(), 3);
+        let ended = with_companion(Ok(3), Ok(())).cancel_and_drain().await;
+        assert_eq!(ended.unwrap(), 3);
     }
 
     #[test]

@@ -7482,8 +7482,17 @@ impl StreamingV6BulkCoordinator {
             }
             sync?.join().unwrap_or(Err(SyncError::FlatStatePoisoned))
         });
+        // A worker that comes across a file whose sync has failed only knows that it did.
+        if let Err(sync_err) = synced {
+            return Err(match self.take_staging_error() {
+                Ok(()) => sync_err,
+                Err(worker_err) => {
+                    tracing::error!(%sync_err, %worker_err, "Syncing the staging area and building from it failed");
+                    SyncError::more_severe(sync_err, worker_err)
+                }
+            });
+        }
         self.take_staging_error()?;
-        synced?;
         let drain_ms = u64::try_from(drain_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         // Step 2: Unwrap the sole `ShardedBulkLoadSession` owner to read its planned `max_workers`.
@@ -16120,10 +16129,14 @@ mod tests {
             .unwrap();
         st.sync_all_runs().unwrap();
         assert_eq!((st.account_gen(), root(&st)), before);
+        st.write_storage_batch(shard, vec![(acct, slot, U256::from(3))])
+            .unwrap();
+        st.sync_all_runs().unwrap();
         let accounts = st.account_shards[shard].read().unwrap();
         let storage = st.storage_shards[shard].read().unwrap();
         assert!(!accounts.runs.is_empty());
         assert!(accounts.runs.iter().all(|r| r.pending_sync_file.is_none()));
+        assert!(!storage.runs.is_empty());
         assert!(storage.runs.iter().all(|r| r.pending_sync_file.is_none()));
     }
 }
