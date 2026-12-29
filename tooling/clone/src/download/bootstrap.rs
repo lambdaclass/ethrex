@@ -182,11 +182,14 @@ pub fn clean_up(datadir: &Path) -> Result<bool> {
 }
 
 /// Whether a staging directory holds nothing but its lock: it is new, or its deletion was interrupted at the
-/// very end. An interruption while the mark was written has left a temporary file with a part of it.
+/// very end. An interruption while the mark was written has left a temporary file with a part of it,
+/// and the lock from before. To be asked before [`Staging::open`] too, as that makes a lock.
 fn is_bare(staging: &Path) -> Result<bool> {
+    let has_lock = fs::symlink_metadata(staging.join("lock")).is_ok();
     for (path, name, kind) in entries(staging)? {
         let is_part_of_mark = || -> Result<bool> {
-            Ok(is_temporary(&name)
+            Ok(has_lock
+                && is_temporary(&name)
                 && fs::symlink_metadata(&path)?.len() <= AUTO_TEXT.len() as u64
                 && AUTO_TEXT.as_bytes().starts_with(&fs::read(&path)?))
         };
@@ -336,8 +339,11 @@ fn in_staging(
     fresh: &Fresh<'_>,
     starting: &(dyn Fn(&Estimate) + Sync),
 ) -> Result<Outcome> {
-    let staging = Staging::open(Staging::path_for(fresh.datadir)?)?;
-    if is_bare(&staging.path)? {
+    let path = Staging::path_for(fresh.datadir)?;
+    let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+    let was_bare = !is_dir || is_bare(&path)?;
+    let staging = Staging::open(path)?;
+    if was_bare && is_bare(&staging.path)? {
         staging.write(AUTO, AUTO_TEXT)?;
     }
     // A process that ended just before the exchange has put the files of the datadir there.
@@ -596,6 +602,12 @@ mod tests {
             assert!(clean_up(&datadir).unwrap());
             assert!(!path.exists() && !clean_up(&datadir).unwrap());
         }
+        // Without a lock it is not from here, as that comes first.
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        fs::write(&temporary, &AUTO_TEXT[..4]).unwrap();
+        assert!(!is_bare(&path).unwrap() && !clean_up(&datadir).unwrap());
+        assert!(temporary.exists() && !path.join("lock").exists());
+        fs::remove_dir_all(&path).unwrap();
         // Anything else there may be someone's, such as the first file of a download by hand.
         drop(Staging::open(path.clone()).unwrap());
         let notes = path.join(format!("{TEMPORARY}notes.txt"));
