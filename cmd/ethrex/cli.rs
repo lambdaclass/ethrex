@@ -3228,9 +3228,11 @@ async fn import_chain_v2_bounded(
                 continue;
             };
             // The blocks ahead of it are still stored, so that a later file can build on them,
-            // but only where that needs no checkpoint.
+            // but only where that needs no checkpoint. An L2 cannot run stored blocks again that
+            // were rolled back, so there the whole file is dropped.
             let fits = store.inline_merkle_v2_unsealed_depth() + idx <= max_unsealed;
-            if idx == 0 || !fits || is_store_failure(&err) {
+            let is_l1 = matches!(blockchain.options.r#type, BlockchainType::L1);
+            if idx == 0 || !fits || !is_l1 || is_store_failure(&err) {
                 return Err(err);
             }
             remaining.truncate(idx);
@@ -3342,6 +3344,12 @@ async fn import_chain_v2_bounded(
             Ok(())
         };
 
+    // A file that is known to fail must not seal canonical blocks to make room for its own.
+    let _no_checkpoints = match rejected {
+        Some(_) => Some(store.pause_inline_merkle_v2_checkpoints().await?),
+        None => None,
+    };
+
     while !remaining.is_empty() {
         let take = remaining.len().min(max_unsealed);
         let chunk: Vec<Block> = remaining.drain(..take).collect();
@@ -3360,10 +3368,18 @@ async fn import_chain_v2_bounded(
         );
         let rejected = rejected.take();
         let pre_fcu_res: Result<PreparedImportFcu, ChainError> = async {
-            add_chain_blocks(store, blockchain, chunk).await?;
-            if let Some(err) = rejected {
-                return Err(err);
+            let added = add_chain_blocks(store, blockchain, chunk).await;
+            if let Some(rejected) = rejected {
+                return Err(match added {
+                    Err(ChainError::StoreError(full)) if full.is_unsealed_capacity_exhausted() => {
+                        warn!(%full, "No room for all blocks ahead of a rejected one");
+                        rejected
+                    }
+                    Err(err) => err,
+                    Ok(()) => rejected,
+                });
             }
+            added?;
 
             let Some(last_hdr) = chunk_last_header else {
                 return Err(ChainError::ParentNotFound);
@@ -4557,6 +4573,164 @@ mod tests {
             files,
             ["0001.rlp", "2.rlp", "10.rlp", "a.rlp", "b.rlp"].map(PathBuf::from)
         );
+    }
+
+    #[cfg(feature = "ethrexdb")]
+    mod rejected_block {
+        use super::*;
+        use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
+        use ethrex_common::{H160, H256};
+        use ethrex_storage::{EngineType, backend::ethrexdb_hybrid::EthrexDbHybridBackend};
+        use std::sync::Arc;
+
+        const CHAIN: usize = 60;
+
+        fn genesis() -> Genesis {
+            Genesis::try_from(Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/genesis/execution-api.json"
+            )))
+            .unwrap()
+        }
+
+        /// A store whose unsealed blocks may take `overlay_budget` bytes.
+        async fn open(dir: &Path, overlay_budget: usize) -> Store {
+            let backend =
+                EthrexDbHybridBackend::open_with_unsealed_limits_for_test(dir, 256, overlay_budget)
+                    .unwrap();
+            let mut store = Store::from_backend_for_test(Arc::new(backend), dir).unwrap();
+            store.add_initial_state(genesis()).await.unwrap();
+            store
+        }
+
+        /// `length` empty blocks on the genesis block.
+        async fn chain(length: usize) -> Vec<Block> {
+            let mut store = Store::new("chain", EngineType::InMemory).unwrap();
+            store.add_initial_state(genesis()).await.unwrap();
+            let blockchain = Blockchain::default_with_store(store.clone());
+            let mut parent = store.get_block_header(0).unwrap().unwrap();
+            let mut blocks = Vec::new();
+            for _ in 0..length {
+                let args = BuildPayloadArgs {
+                    parent: parent.hash(),
+                    timestamp: parent.timestamp + 12,
+                    fee_recipient: H160::zero(),
+                    random: H256::zero(),
+                    withdrawals: Some(Vec::new()),
+                    beacon_root: Some(H256::zero()),
+                    slot_number: None,
+                    version: 1,
+                    elasticity_multiplier: 2,
+                    gas_ceil: parent.gas_limit,
+                };
+                let payload = create_payload(&args, &store, Default::default()).unwrap();
+                let block = blockchain.build_payload(payload).unwrap().payload;
+                blockchain.add_block(block.clone()).unwrap();
+                parent = block.header.clone();
+                blocks.push(block);
+            }
+            blocks
+        }
+
+        fn with_bad_body(block: &Block) -> Block {
+            let mut header = block.header.clone();
+            header.hash = Default::default();
+            header.transactions_root = H256::repeat_byte(0xcd);
+            Block::new(header, block.body.clone())
+        }
+
+        fn durable(store: &Store) -> u64 {
+            store
+                .inline_merkle_v2_durable_head_block()
+                .map_or(0, |head| head.0)
+        }
+
+        /// A file with a rejected block SHALL NOT seal canonical blocks to make room for the
+        /// blocks ahead of it, and the corrected file SHALL import, sealing what it needs.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_file_with_a_rejected_block_seals_nothing() {
+            let blocks = chain(CHAIN).await;
+            // The smallest budget that holds a dozen blocks, and how many it holds.
+            let mut found = None;
+            for shift in 10..24 {
+                let dir = tempfile::tempdir().unwrap();
+                let store = open(dir.path(), 1 << shift).await;
+                let blockchain = Blockchain::default_with_store(store.clone());
+                let mut fits = 0;
+                for block in &blocks {
+                    let added = import_chain(&store, &blockchain, vec![block.clone()]).await;
+                    if added.is_err() || durable(&store) > 0 {
+                        break;
+                    }
+                    fits += 1;
+                }
+                if (12..CHAIN - 8).contains(&fits) {
+                    found = Some((1 << shift, fits));
+                    break;
+                }
+            }
+            let (budget, fits) = found.expect("a budget that some of the blocks use up");
+
+            let dir = tempfile::tempdir().unwrap();
+            let store = open(dir.path(), budget).await;
+            let blockchain = Blockchain::default_with_store(store.clone());
+            let (canonical, file) = blocks[..fits + 3].split_at(fits - 1);
+            for block in canonical {
+                import_chain(&store, &blockchain, vec![block.clone()])
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(durable(&store), 0);
+
+            let mut failing = file.to_vec();
+            *failing.last_mut().unwrap() = with_bad_body(file.last().unwrap());
+            let err = import_chain(&store, &blockchain, failing)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ChainError::InvalidBlock(_)), "{err:?}");
+            assert_eq!(durable(&store), 0, "the failing file sealed blocks");
+            let head = canonical.last().unwrap();
+            assert_eq!(store.get_latest_block_number().unwrap(), head.header.number);
+            assert_eq!(
+                store.inline_merkle_v2_head_block().unwrap().1,
+                head.hash(),
+                "the state is back at the head"
+            );
+
+            import_chain(&store, &blockchain, file.to_vec())
+                .await
+                .unwrap();
+            assert!(
+                durable(&store) > 0,
+                "the file needs more room than there was"
+            );
+            assert_eq!(
+                store.get_latest_block_number().unwrap(),
+                file.last().unwrap().header.number
+            );
+        }
+
+        /// The corrected version of a file with a rejected block SHALL import on top of the
+        /// blocks that were kept. For an L2, which keeps none, see `l2::p2p_block_import`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_corrected_file_imports_after_the_one_with_a_rejected_block() {
+            let blocks = chain(2).await;
+            let dir = tempfile::tempdir().unwrap();
+            let store = open(dir.path(), 1 << 30).await;
+            let blockchain = Blockchain::default_with_store(store.clone());
+
+            let failing = vec![blocks[0].clone(), with_bad_body(&blocks[1])];
+            let err = import_chain(&store, &blockchain, failing)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ChainError::InvalidBlock(_)), "{err:?}");
+            assert_eq!(store.get_latest_block_number().unwrap(), 0);
+            let kept = store.get_block_number(blocks[0].hash()).await.unwrap();
+            assert_eq!(kept, Some(1));
+
+            import_chain(&store, &blockchain, blocks).await.unwrap();
+            assert_eq!(store.get_latest_block_number().unwrap(), 2);
+        }
     }
 
     /// `--http.addr` must default to `127.0.0.1` so a fresh install on a public
