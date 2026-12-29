@@ -8,6 +8,7 @@ use std::{
     fs::{self, File},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -260,6 +261,114 @@ fn detaching_an_archive_is_asked_for_each_time() {
     let help = String::from_utf8(help.stdout).expect("UTF-8");
     assert!(help.contains("--archive.detach"), "{help}");
     assert!(!help.contains("ETHREX_ARCHIVE_DETACH"), "{help}");
+}
+
+/// Serves `manifest` at every path that ends with its name, and nothing else. Gives the URL of it
+/// and the requests as they come.
+fn serve_manifest(manifest: String) -> (String, Arc<Mutex<Vec<String>>>) {
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!(
+        "http://{}/mainnet/v1/manifest.json",
+        listener.local_addr().expect("address")
+    );
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+            let request = lines.next().unwrap_or_default();
+            lines.take_while(|line| !line.is_empty()).for_each(drop);
+            let (status, body) = match request.contains("/manifest.json ") {
+                true => ("200 OK", manifest.as_str()),
+                false => ("404 Not Found", ""),
+            };
+            seen.lock().expect("lock").push(request);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (url, requests)
+}
+
+/// A catalog for another chain, or of a version this binary does not read, SHALL be refused before
+/// anything it lists is downloaded and before the datadir is marked as being restored.
+#[test]
+fn a_catalog_of_another_chain_is_refused_before_any_download() {
+    let network =
+        ethrex_config::networks::Network::GenesisPath(fixture("genesis/perf-ci.json").into());
+    let genesis = network.get_genesis().expect("genesis");
+    let genesis_hash = format!("{:#x}", genesis.get_block().hash());
+    let chain_id = genesis.config.chain_id.to_string();
+    let zero = format!("{:#x}", ethrex_common::H256::zero());
+    let manifest = |version: &str, chain_id: &str, genesis_hash: &str| {
+        let entry = |key: &str| {
+            format!(
+                r#"{{"key": "mainnet/v1/{key}", "sha256": "{}", "size_bytes": 8, "from_block": 0,
+                    "to_block": 9, "block_hash": "{zero}", "state_root": "{zero}"}}"#,
+                "0".repeat(64)
+            )
+        };
+        format!(
+            r#"{{"schema_version": {version}, "network": "test", {chain_id} {genesis_hash}
+                "state_snapshots": [{}, {}], "bootstraps": [{}]}}"#,
+            entry("state/ethrexdb.dat.zst"),
+            entry("state/ethrexdb-code.tar.zst"),
+            entry("bootstraps/bootstrap.tar.zst")
+        )
+    };
+    let id = |id: &str| format!(r#""chain_id": {id},"#);
+    let hash = |hash: &str| format!(r#""genesis_hash": "{hash}","#);
+    let (right_id, right_hash) = (id(&chain_id), hash(&genesis_hash));
+    for (version, chain_id, genesis_hash, reason) in [
+        ("99", &*right_id, &*right_hash, "schema version 99"),
+        ("1", &*id("1"), &*right_hash, "is for chain id 1 (test)"),
+        (
+            "1",
+            &*right_id,
+            &*hash(&zero),
+            "with the genesis block 0x0000",
+        ),
+        ("1", "", &*right_hash, "does not say which chain id"),
+        ("1", &*right_id, "", "does not say which genesis block"),
+        ("1", &*right_id, &*right_hash, ""),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (url, requests) = serve_manifest(manifest(version, chain_id, genesis_hash));
+        let plan = ["archive", "hypersync-plan", "--manifest-url", &url];
+        let plan = ethrex(dir.path(), &[], &plan);
+        let options = ["--storage-backend", "ethrexdb", "--state-only"];
+        let sync = ["archive", "snapshot-sync", "--manifest-url", &url];
+        let sync = ethrex(dir.path(), &options, &sync);
+        let artifacts = requests
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|request| !request.contains("/manifest.json "))
+            .count();
+        let journal = dir
+            .path()
+            .join(NETWORK_DIR)
+            .join(SNAPSHOT_SYNC_DIR)
+            .join(SNAPSHOT_SYNC_JOURNAL_FILE);
+        if reason.is_empty() {
+            // The right one goes on to the first artifact, which this server does not have.
+            assert_succeeds(&plan);
+            assert_refused(&sync, "404");
+            assert!(artifacts > 0);
+            assert!(journal.exists());
+        } else {
+            assert_refused(&plan, reason);
+            assert_refused(&sync, reason);
+            assert_eq!(artifacts, 0, "{reason}");
+            assert!(!journal.exists(), "{reason}");
+        }
+    }
 }
 
 /// A malformed setting of EthrexDB SHALL stop the command, not be replaced by a default.
