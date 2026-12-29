@@ -285,9 +285,14 @@ impl Gate {
         *self.finalized.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    /// Fail if other data must not take the place of the database: see [`Verification::protects`].
+    /// Whether no other data may take the place of the database: see [`Verification::protects`].
+    pub fn protects_database(&self) -> bool {
+        self.lock().as_ref().is_some_and(Verification::is_protected)
+    }
+
+    /// Fail if [`Gate::protects_database`].
     pub(crate) fn check_replaceable(&self) -> Result<(), StoreError> {
-        if self.lock().as_ref().is_some_and(Verification::is_protected) {
+        if self.protects_database() {
             return Err(StoreError::Custom(
                 "snap sync would replace this database, whose operator asked for its verification. Let the verification end, or delete the database with `ethrex removedb`".into(),
             ));

@@ -86,6 +86,11 @@ impl L2Command {
         )?;
         let (log_filter_handler, _guard) = l2::init_tracing(&l2_options);
 
+        eyre::ensure!(
+            !l2_options.node_opts.verify_database,
+            "--verify-database is for L1 nodes"
+        );
+
         // The same goes for an L2 that would lose its rollup store in a restart. The node checks this
         // too, but dev mode removes databases and starts an L1 before that. Its L2 has the datadir of
         // its default options, and not the one of the arguments.
@@ -136,6 +141,11 @@ impl L2Command {
                     && ethrex_storage::verify_dir_path_no_symlink(target_dir)?
                 {
                     let lock = crate::labs_self_heal::DatadirLock::try_acquire(target_dir)?;
+                    eyre::ensure!(
+                        !ethrex_storage::verification::Verification::protects(target_dir)?,
+                        "the database in {} waits for the verification that --verify-database asked for, or failed it. Dev mode does not delete it, `ethrex removedb` does",
+                        target_dir.display()
+                    );
                     crate::l2::initializers::validate_l2_storage_backend_and_datadir(
                         effective_cli_backend,
                         Some(target_dir),

@@ -444,7 +444,8 @@ async fn init_rpc_api_with_prebound(
         init_datadir(datadir);
     }
 
-    let syncmode = if opts.dev {
+    // Snap sync may not replace a database under verification, which needs blocks to go on.
+    let syncmode = if opts.dev || store.verification_gate().protects_database() {
         &SyncMode::Full
     } else {
         &opts.syncmode
@@ -2644,7 +2645,8 @@ pub async fn init_l1(
     // start counts as one that may fail: trouble with the record is no reason to reset the database.
     if opts.verify_database {
         #[cfg(feature = "ethrexdb")]
-        if !is_memory_datadir(&datadir) {
+        // An Instant Boot follower downloads its state, and has it verified like any other download.
+        if !is_memory_datadir(&datadir) && store.follower_stop_signal().is_none() {
             crate::verification::verify_existing(&store, had_blocks).await?;
         }
         #[cfg(not(feature = "ethrexdb"))]

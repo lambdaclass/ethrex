@@ -84,7 +84,8 @@ attest meanwhile. The checks need 64 blocks after the state on disk, some of whi
 again, and finality for its block. On Mainnet expect up to about 13 minutes, and longer on a slow machine.
 
 From the start that asks for it until the checks have passed, such a database is never deleted, also not
-by an automatic reset or by a snap sync that would take its place. If a check fails, the node stops, and
+by an automatic reset, by dev mode or by a snap sync that would take its place. The node uses full sync
+meanwhile. If a check fails, the node stops, and
 later starts refuse it until it is restored or deleted. Once all checks have passed, it is treated like
 any other database again: a node that was off for too long can use snap sync.
 

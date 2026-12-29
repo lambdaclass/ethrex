@@ -699,7 +699,13 @@ async fn catch_up_with(chain: &Fixture, extra: &[String]) {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     let log = fs::read_to_string(chain.path("node.log")).unwrap();
-    assert!(log.contains("switching to full sync"), "{log}");
+    // A database under verification uses full sync from the start.
+    let is_protected = extra.iter().any(|arg| arg == "--verify-database");
+    assert_ne!(
+        log.contains("switching to full sync"),
+        is_protected,
+        "{log}"
+    );
     println!(
         "caught up {} blocks in {:.1?}",
         TIP - SNAPSHOT,
