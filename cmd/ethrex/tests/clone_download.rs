@@ -811,20 +811,7 @@ async fn hostile_snapshots_change_nothing() {
     let code_hash = keccak(&code);
     let server = chain
         .forge("jumps", async |dir| {
-            let store = open(dir.clone());
-            let mut codes = Vec::new();
-            store
-                .visit_inline_merkle_v2_accounts(&mut |_, account| {
-                    codes.push(account.code_hash);
-                    Ok(())
-                })
-                .unwrap();
-            let codes: Vec<_> = codes
-                .into_iter()
-                .filter_map(|hash| store.get_account_code(hash).unwrap())
-                .collect();
-            store.shutdown().await.unwrap();
-            drop(store);
+            let codes = codes(&dir).await;
             forge_codes(&dir, codes, code_hash);
         })
         .await;
@@ -922,6 +909,24 @@ fn forge_roots(path: &Path, change: impl Fn(&mut ethrexdb::page::RootPage)) {
     }
     assert!(forged);
     fs::write(path, file).unwrap();
+}
+
+/// The bytecode of all accounts.
+async fn codes(dir: &Path) -> Vec<Code> {
+    let store = Store::new(dir, EngineType::EthrexDbPureRust).unwrap();
+    let mut codes = Vec::new();
+    store
+        .visit_inline_merkle_v2_accounts(&mut |_, account| {
+            codes.push(account.code_hash);
+            Ok(())
+        })
+        .unwrap();
+    let codes = codes
+        .into_iter()
+        .filter_map(|hash| store.get_account_code(hash).unwrap())
+        .collect();
+    store.shutdown().await.unwrap();
+    codes
 }
 
 /// Move all bytecode from the slab into history rows, and give one an empty jump table.
@@ -2051,6 +2056,52 @@ async fn a_fresh_node_starts_from_a_snapshot_by_default() {
     assert!(found.contains("holds a database already"), "{found}");
     assert!(!found.contains("looking for a snapshot"), "{found}");
     assert!(stored_head(&chain, "node") >= SNAPSHOT as u64);
+}
+
+/// A node starts on files that were not checked completely. What would stop its start for ever is found
+/// before.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_start_needs_is_checked_before_it() {
+    use ethrex_storage::{
+        api::{
+            StorageBackend,
+            tables::{BODIES, CANONICAL_BLOCK_HASHES},
+        },
+        backend::pure_rust_history::EthrexDbChainHistory,
+        offline_import::HistoryArchive,
+    };
+    let chain = Fixture::new(TAIL).await;
+    let durable = (SNAPSHOT as u64, chain.head().hash());
+    let damaged = |name: &str, table: &'static str, key: Vec<u8>| {
+        let dir = chain.path(name);
+        copy_tree(&chain.path("source"), &dir);
+        let history = EthrexDbChainHistory::open(&dir, 1024 * 1024).unwrap();
+        let mut tx = history.begin_write().unwrap();
+        tx.delete(table, &key).unwrap();
+        tx.commit().unwrap();
+        history.flush().unwrap();
+        dir
+    };
+    let tail = |dir: &Path| {
+        let history = HistoryArchive::open(dir).unwrap();
+        history
+            .verify_replay_tail(durable)
+            .map_err(|err| err.to_string())
+    };
+    let history = HistoryArchive::open(&chain.path("source")).unwrap();
+    history.verify_replay_tail(durable).unwrap();
+    assert!(
+        history
+            .verify_replay_tail((durable.0, H256::zero()))
+            .is_err()
+    );
+    drop(history);
+    let last = (TAIL as u64).to_le_bytes().to_vec();
+    let dir = damaged("no-hash", CANONICAL_BLOCK_HASHES, last);
+    assert!(tail(&dir).unwrap_err().contains("missing canonical hash"));
+    let body = chain.blocks[SNAPSHOT].hash().encode_to_vec();
+    let dir = damaged("no-body", BODIES, body);
+    assert!(tail(&dir).unwrap_err().contains("missing body"));
 }
 
 /// Every reason not to clone ends in a node with snap sync, an empty chain and no leftovers.

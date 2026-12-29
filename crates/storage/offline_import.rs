@@ -287,7 +287,51 @@ impl HistoryArchive {
         Ok(Self { small, view })
     }
 
-    /// [`visit_canonical_chain`] over this archive.
+    /// Check the blocks after the one of the state, which a node executes when it starts: without a good
+    /// one it may not start at all. Quick, as there are few of them.
+    #[cfg(feature = "ethrexdb")]
+    pub fn verify_replay_tail(&self, durable: (BlockNumber, H256)) -> Result<(), StoreError> {
+        use crate::store::{decode_block_number, decode_flushed_upto};
+        const PART: u64 = 256;
+        let view = self.view.as_ref();
+        let tip = view
+            .get(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::LatestBlockNumber),
+            )?
+            .map(decode_block_number)
+            .transpose()?
+            .ok_or(StoreError::MissingLatestBlockNumber)?;
+        let flushed = view.get(MISC_VALUES, FLUSHED_UPTO_KEY)?;
+        let flushed = flushed.map(|raw| decode_flushed_upto(&raw)).transpose()?;
+        if tip < durable.0 || flushed.is_some_and(|flushed| flushed < tip) {
+            return Err(invalid("it is incomplete".into()));
+        }
+        let mut parent = durable;
+        loop {
+            let last = tip.min(parent.0.saturating_add(PART));
+            let headers = self.canonical_headers(parent.0..=last)?;
+            let hash = |header: &BlockHeader| header.compute_block_hash(&NativeCrypto);
+            if headers.first().map(hash) != Some(parent.1) {
+                return Err(invalid(format!("block #{} is another one", parent.0)));
+            }
+            for header in &headers[1..] {
+                let number = header.number;
+                let raw = view
+                    .get(BODIES, &hash(header).encode_to_vec())?
+                    .ok_or_else(|| invalid(format!("missing body #{number}")))?;
+                let mut body = BlockBodyRLP::from_bytes(raw).to()?;
+                normalize_legacy_withdrawals(header, &mut body);
+                validate_historical_block_body(header, &body, &NativeCrypto)
+                    .map_err(|err| invalid(format!("body #{number}: {err}")))?;
+            }
+            if last == tip {
+                return Ok(());
+            }
+            parent = (last, headers.last().map(hash).unwrap_or_default());
+        }
+    }
+
     /// What [`Store::verify_snapshot_history`] and [`Store::verify_snapshot_code_slab`] check, before the
     /// state of block `durable` is there. The caller has to make sure that it is of that block. `stop`
     /// ends it with an error.
@@ -311,10 +355,11 @@ impl HistoryArchive {
             .transpose()?
             .ok_or(StoreError::MissingEarliestBlockNumber)?;
         let tip = crate::store::verify_canonical_history(view, durable, flushed, earliest, stop)?;
-        crate::store::verify_code_slab(view, code_slab)?;
+        crate::store::verify_code_slab(view, code_slab, stop)?;
         Ok(tip)
     }
 
+    /// [`visit_canonical_chain`] over this archive.
     pub fn visit_canonical_chain(
         &self,
         genesis: H256,

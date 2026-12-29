@@ -3905,8 +3905,12 @@ impl Drop for LockedFcuStreamArmGuard {
 
 /// See [`Store::verify_snapshot_code_slab`].
 #[cfg(feature = "ethrexdb")]
-pub(crate) fn verify_code_slab(view: &dyn StorageReadView, path: &Path) -> Result<(), StoreError> {
-    let covered = crate::backend::ethrexdb_hybrid::verify_snapshot_code_floor(view, path)?;
+pub(crate) fn verify_code_slab(
+    view: &dyn StorageReadView,
+    path: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<(), StoreError> {
+    let covered = crate::backend::ethrexdb_hybrid::verify_snapshot_code_floor(view, path, stop)?;
     if !covered
         && path
             .try_exists()
@@ -5832,7 +5836,15 @@ impl Store {
         self.backend.audit_state_pages(false)?;
         let pages = started.elapsed();
         self.backend.scrub_code_slab_on_disk()?;
-        self.backend.verify_live_account_code()?;
+        let live = self.backend.live_account_codes()?;
+        live.par_iter().try_for_each(|hash| {
+            if self.verify_account_code_integrity(*hash)? {
+                return Ok(());
+            }
+            Err(StoreError::Custom(format!(
+                "missing or invalid bytecode {hash:#x}"
+            )))
+        })?;
         let codes = started.elapsed() - pages;
         let options = crate::integrity::IntegrityOptions {
             trie: false,
@@ -8472,6 +8484,7 @@ impl Store {
         verify_code_slab(
             self.backend.begin_read()?.as_ref(),
             &self.db_path().join(crate::ETHREXDB_CODE_FILENAME),
+            &Default::default(),
         )
     }
 

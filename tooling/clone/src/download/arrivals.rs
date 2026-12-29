@@ -28,7 +28,7 @@ pub(super) struct Arrivals {
     /// Everything is there.
     complete: AtomicBool,
     /// Whoever checks has to give up.
-    stopped: AtomicBool,
+    stopped: Arc<AtomicBool>,
 }
 
 struct State {
@@ -71,7 +71,7 @@ impl Arrivals {
             }),
             changed: Condvar::new(),
             complete: AtomicBool::new(count == 0),
-            stopped: AtomicBool::new(false),
+            stopped: Arc::default(),
         }
     }
 
@@ -112,7 +112,7 @@ impl Arrivals {
         self.changed.notify_all();
     }
 
-    pub(super) fn stopped(&self) -> &AtomicBool {
+    pub(super) fn stopped(&self) -> &Arc<AtomicBool> {
         &self.stopped
     }
 

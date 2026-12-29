@@ -41,9 +41,12 @@ or with the estimate.
    - snap sync: 91 s + 9.2 s per GB of snapshot, or `--snapshot.snap-sync-seconds`.
 
    It clones if that needs at most 80% of the time of a snap sync.
-5. **Download.** All checks of a signed snapshot run, see [Signed
+5. **Download.** The checks of a signed snapshot run at the same time, see [Signed
    snapshots](./clone_download.md#signed-snapshots). Fetching is given up when snap sync would have
    been faster in total.
+6. **Start.** The node starts as soon as the files are complete and synced. What has not been checked by then
+   is checked behind the [verification gate](./verification_gate.md): until all checks have passed, the
+   node answers `SYNCING` and builds nothing. If one fails, it stops, deletes the data and uses snap sync.
 
 `--instant-boot` is a separate, explicit choice and comes before all this.
 

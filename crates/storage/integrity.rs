@@ -239,6 +239,8 @@ pub struct IntegrityOptions {
     pub workers: usize,
     /// How often to log progress. `None` disables progress output.
     pub progress_interval: Option<Duration>,
+    /// Ends the scan of the chain with an error once it is set.
+    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Default for IntegrityOptions {
@@ -257,6 +259,7 @@ impl Default for IntegrityOptions {
                 .unwrap_or(4)
                 .min(16),
             progress_interval: Some(Duration::from_secs(10)),
+            stop: None,
         }
     }
 }
@@ -1581,6 +1584,11 @@ fn scan_chain(
     let started = Instant::now();
     let mut last_log = Instant::now();
     for number in from..=to {
+        if let Some(stop) = &opts.stop
+            && stop.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(StoreError::Custom("the check was stopped".into()));
+        }
         bump(&counters.blocks_checked);
         if let Some(interval) = opts.progress_interval
             && last_log.elapsed() >= interval

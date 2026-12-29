@@ -529,8 +529,18 @@ pub(crate) fn run(args: &Download, host: &Host) -> Result<()> {
         data_epoch: (host.data_epoch)(&args.destination)?,
         epoch_requested: (host.requested_epoch)()?.is_some(),
     };
-    let result = prepare(args, &trust, &source, &node, &staging)
-        .and_then(|ready| complete(args, &source, &node, &staging, &ready, None, &publish_new));
+    let result = prepare(args, &trust, &source, &node, &staging).and_then(|ready| {
+        complete(
+            args,
+            &source,
+            &node,
+            &staging,
+            &ready,
+            None,
+            &publish_new,
+            false,
+        )
+    });
     match result {
         Ok(summary) => {
             staging.delete()?;
@@ -675,7 +685,9 @@ fn fetch_all(
     )
 }
 
-/// Download, check and publish a snapshot. Gives up if fetching takes longer than `limit`.
+/// Download, check and publish a snapshot. Gives up if fetching takes longer than `limit`. With
+/// `starts_node` the caller opens the result as a node, which can do the longer checks itself.
+#[allow(clippy::too_many_arguments)]
 fn complete(
     args: &Download,
     source: &dyn Source,
@@ -686,6 +698,7 @@ fn complete(
     }: &Ready,
     limit: Option<Duration>,
     publish: &dyn Fn(&Path, &Path) -> Result<()>,
+    starts_node: bool,
 ) -> Result<serde_json::Value> {
     let (target, genesis) = (node.target(chosen), node.genesis);
     let files = &contents.files;
@@ -704,7 +717,7 @@ fn complete(
     }
     // A node checks the rest while it runs, and vouches for nothing until then. Everyone else gets a
     // checked database.
-    let optimistic = early && staging.is_auto()?;
+    let optimistic = early && starts_node;
     let claimed = chosen.signed.as_ref().map_or(u64::MAX, |s| s.history_from);
     let (fetched, early) = std::thread::scope(|scope| {
         let (mounted, store) = std::sync::mpsc::channel();

@@ -28,14 +28,20 @@ All checks refer to one block `B`, the snapshot block or the pivot.
    which are recomputed. The
    word of a publisher or a peer does not count.
 2. **State.** The state root is recomputed from accounts and slots alone and equals the one in the
-   header. Every stored Merkle hash equals the recomputed one. A clone does this for `B` before it
-   is used. After a snap sync it happens in the background, for the newest state on disk, which was
-   executed on that of `B`.
+   header. Every stored Merkle hash equals the recomputed one. A clone does this for `B` while it
+   downloads. If that has not ended when the files are complete, and after a snap sync, it happens in the
+   background, for the newest state on disk, which was executed on that of `B`. That says as much about
+   the state in use: its root is the one in the header of its own canonical block.
 3. **Structure.** Page allocation, the bytecode of all accounts, all headers, and every record of the
-   history with its checksum, read from disk past all caches. This runs in the background for every method. Of `check-db --deep` only the
+   history with its checksum, read from disk past all caches. For a clone also that all headers from genesis
+   lead to `B`, and that the stored bodies are the ones of their headers. It runs in the background, unless
+   a clone has done all of it during the download. Of `check-db --deep` only the
    page of the previous state root is left out: that command reports it, but does not fail on it.
 4. **Execution.** 64 canonical blocks after `B` were executed on this state, with matching state
    roots, receipts and gas. They count when they are executed, so nothing runs twice.
+
+None of them follows from another. The root says nothing about pages that are used twice, about history,
+or about whether bytecode is there, and a signature says who vouches for the data and not that it is right.
 
 Block `B` has to be canonical for all of them. The order does not matter.
 

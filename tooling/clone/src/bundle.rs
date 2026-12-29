@@ -21,6 +21,7 @@ use std::{
     collections::{BTreeSet, HashSet},
     fs,
     os::unix::fs::OpenOptionsExt,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 #[derive(Args, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -353,7 +354,7 @@ pub(crate) fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
         let pages = Arc::new(PosixFileStore::open_read_only_shared_lock(&path)?);
         Ok(ArchiveState::all_codes(&open(&path)?, pages)?)
     })?;
-    check_codes(&store, &codes)?;
+    check_codes(&store, &codes, &Default::default())?;
     Ok((store, anchor, tip))
 }
 
@@ -382,9 +383,10 @@ fn anchor(dir: &Path, store: &Store) -> Result<Anchor> {
     Ok(anchor)
 }
 
-pub(crate) fn check_codes(store: &Store, codes: &HashSet<H256>) -> Result<()> {
+pub(crate) fn check_codes(store: &Store, codes: &HashSet<H256>, stop: &AtomicBool) -> Result<()> {
     timed("checked account bytecode", || {
         codes.par_iter().try_for_each(|hash| {
+            ensure!(!stop.load(Ordering::Relaxed), "the check was stopped");
             ensure!(
                 store.verify_account_code_integrity(*hash)?,
                 "missing or invalid bytecode {hash:#x}"

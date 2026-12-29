@@ -16,7 +16,7 @@ use ethrex_storage::{
     integrity::IntegrityOptions,
     merkle_audit::{audit_merkle_and_codes, check_page_count, is_wrong_data},
     offline_import::HistoryArchive,
-    verify_pure_rust_history_readonly,
+    verify_pure_rust_history_unless,
 };
 use ethrexdb::{Database, DbError, DiffError, PageStore, PosixFileStore};
 use std::{
@@ -70,6 +70,9 @@ pub(super) fn adopt_unchecked(
 ) -> Result<Store> {
     prepare(dir, files)?;
     let (store, anchor) = bundle::mount_unchecked(dir).context(UNSURE)?;
+    HistoryArchive::open(dir)
+        .and_then(|history| history.verify_replay_tail((target.header.number, target.hash)))
+        .context(UNSURE)?;
     check_mounted(&store, anchor, dir, target, history_from)?;
     Ok(store)
 }
@@ -125,7 +128,7 @@ pub(super) fn check_early(
             std::thread::scope(|scope| {
                 let files = scope.spawn(|| {
                     timed("checked history files", || {
-                        verify_pure_rust_history_readonly(dir).context(UNSURE)
+                        verify_pure_rust_history_unless(dir, arrivals.stopped()).context(UNSURE)
                     })
                 });
                 let blocks = timed("checked canonical headers, bodies and code slab", || {
@@ -157,18 +160,20 @@ pub(super) fn check_early(
             && let Ok(store) = mounted.recv()
             && !arrivals.stopped().load(Ordering::Acquire)
         {
-            bundle::check_codes(&store, &codes).context(UNSURE)?;
-            timed("checked pointers and links", || {
-                let options = IntegrityOptions {
-                    trie: false,
-                    flat: false,
-                    ..Default::default()
-                };
-                let report = store.check_integrity(&options).context(UNSURE)?;
-                ensure!(report.is_consistent(), "{UNSURE}: {report}");
-                Ok(())
-            })?;
-            checked.structure = true;
+            let options = IntegrityOptions {
+                trie: false,
+                flat: false,
+                stop: Some(arrivals.stopped().clone()),
+                ..Default::default()
+            };
+            let last = bundle::check_codes(&store, &codes, arrivals.stopped()).and_then(|()| {
+                timed("checked pointers and links", || {
+                    let report = store.check_integrity(&options)?;
+                    ensure!(report.is_consistent(), "{report}");
+                    Ok(())
+                })
+            });
+            checked.structure = finished(last.context(UNSURE), stopped)?.is_some();
         }
         Ok(checked)
     })

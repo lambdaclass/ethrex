@@ -11895,18 +11895,33 @@ fn verify_code_slab_file_identity_and_extent(
 pub(crate) fn verify_snapshot_code_floor(
     view: &dyn StorageReadView,
     path: &Path,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Result<bool, StoreError> {
     let Some(raw) = view.get(MISC_VALUES, CODE_SLAB_FLOOR_META_KEY)? else {
         return Ok(false);
     };
     let (bytes, codes, digest) = decode_code_slab_floor(&raw)?;
-    verify_code_slab_durable_prefix_readonly(path, bytes, codes, digest)?;
+    verify_code_slab_prefix_unless(path, bytes, codes, digest, stop)?;
     Ok(bytes != 0
         && path
             .metadata()
             .map_err(|e| StoreError::Custom(format!("failed to stat snapshot slab: {e}")))?
             .len()
             == bytes)
+}
+
+struct StoppableRead<'a> {
+    file: &'a std::fs::File,
+    stop: &'a std::sync::atomic::AtomicBool,
+}
+
+impl std::io::Read for StoppableRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(std::io::Error::other("the check was stopped"));
+        }
+        self.file.read(buf)
+    }
 }
 
 /// Bytes read ahead while a bytecode file is checked.
@@ -12134,6 +12149,18 @@ fn verify_code_slab_durable_prefix_readonly(
     floor_codes: u64,
     expected_digest: Option<[u8; 32]>,
 ) -> Result<[u8; 32], StoreError> {
+    let never = Default::default();
+    verify_code_slab_prefix_unless(code_path, floor_bytes, floor_codes, expected_digest, &never)
+}
+
+/// [`verify_code_slab_durable_prefix_readonly`], which ends with an error soon after `stop` is set.
+fn verify_code_slab_prefix_unless(
+    code_path: &Path,
+    floor_bytes: u64,
+    floor_codes: u64,
+    expected_digest: Option<[u8; 32]>,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<[u8; 32], StoreError> {
     use std::io::{BufReader, Read};
     const CODE_MAGIC: &[u8; 8] = b"EDBCODE1";
     const CODE_HEADER_LEN: usize = 64;
@@ -12205,7 +12232,8 @@ fn verify_code_slab_durable_prefix_readonly(
             // Entries of an earlier check are of no use from here on.
             CheckedCodeSlab::lock().take();
             let may_keep = stamp.is_some_and(CodeSlabStamp::is_settled);
-            let mut br = BufReader::with_capacity(CODE_READ_BYTES, &file);
+            let reader = StoppableRead { file: &file, stop };
+            let mut br = BufReader::with_capacity(CODE_READ_BYTES, reader);
             let mut hdr = [0u8; CODE_HEADER_LEN];
             br.read_exact(&mut hdr).map_err(|e| {
                 StoreError::Custom(format!(
@@ -15427,6 +15455,23 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             ethrex_common::H256(block.hash.0),
             ethrex_common::H256(block.state_root.0),
         )))
+    }
+
+    fn live_account_codes(
+        &self,
+    ) -> Result<std::collections::HashSet<ethrex_common::H256>, StoreError> {
+        let mut codes = std::collections::HashSet::new();
+        let store = self.state_store();
+        let snapshot = store.database().begin_read(At::Head).map_err(map_db_err)?;
+        snapshot
+            .visit_live_accounts(|_, state| {
+                if state.code_hash != ethrexdb::EMPTY_KECCAK_HASH {
+                    codes.insert(ethrex_common::H256(state.code_hash.0));
+                }
+                Ok(())
+            })
+            .map_err(map_db_err)?;
+        Ok(codes)
     }
 
     fn verify_live_account_code(&self) -> Result<(), StoreError> {

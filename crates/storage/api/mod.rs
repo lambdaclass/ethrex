@@ -1270,6 +1270,13 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(None)
     }
 
+    /// The hashes of all bytecode that accounts of the newest state have.
+    fn live_account_codes(
+        &self,
+    ) -> Result<std::collections::HashSet<ethrex_common::H256>, StoreError> {
+        Ok(Default::default())
+    }
+
     /// Offline-only scan for contracts referring to unavailable bytecode.
     fn verify_live_account_code(&self) -> Result<(), StoreError> {
         Ok(())

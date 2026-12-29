@@ -415,7 +415,10 @@ fn attempt(
         let _turn = fresh.exchange.lock().unwrap_or_else(|err| err.into_inner());
         replace(build, datadir)
     };
-    complete(&args, &source, &node, staging, &ready, limit, &publish).map(Outcome::Cloned)
+    complete(
+        &args, &source, &node, staging, &ready, limit, &publish, true,
+    )
+    .map(Outcome::Cloned)
 }
 
 /// The checks run in the global pool, which the operator can limit.
