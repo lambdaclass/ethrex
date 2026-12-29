@@ -847,4 +847,212 @@ mod tests {
         }
         kinds
     }
+
+    /// 20,000 accounts, and a contract with 2,000 slots whose values are easy to find in the file.
+    fn on_disk(path: &std::path::Path) -> (Database, BlockId) {
+        let genesis = BlockId {
+            number: 0,
+            hash: H256([1; 32]),
+            state_root: EMPTY_TRIE_HASH,
+        };
+        let store = Arc::new(PosixFileStore::create_new(path).unwrap());
+        let config = Config::default().async_checkpoint(false);
+        let db = Database::create_v6(store, config, genesis).unwrap();
+        let state = AccountState {
+            nonce: 1,
+            balance: U256::from_u64(5),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: EMPTY_KECCAK_HASH,
+        };
+        let mut accounts: Vec<_> = (0..20_000)
+            .map(|seed| (AccountHash(hash(seed)), Some(state)))
+            .collect();
+        accounts.sort_by_key(|(account, _)| *account);
+        let mut slots: Vec<_> = (0..2_000)
+            .map(|slot| (SlotHash(hash(slot)), Some(U256(hash(slot + 5_000).0))))
+            .collect();
+        slots.sort_by_key(|(slot, _)| *slot);
+        let block = db
+            .commit_flat_v2(FlatBlockUpdate {
+                parent: genesis,
+                block_number: 1,
+                block_hash: H256([2; 32]),
+                accounts,
+                storage: vec![(AccountHash(hash(7)), slots)],
+                wiped_storages: vec![],
+            })
+            .unwrap()
+            .visible
+            .block;
+        db.checkpoint_through(block.hash).unwrap();
+        (db, block)
+    }
+
+    /// Everything stored in a closed file.
+    fn stored(path: &std::path::Path) -> Vec<Entry> {
+        let store = PosixFileStore::open_read_only(path).unwrap();
+        let db = Database::open_read_only(Arc::new(store), Config::default()).unwrap();
+        let fixture = Fixture {
+            _tmp: tempfile::tempdir().unwrap(),
+            db,
+            store: Arc::new(PosixFileStore::open_read_only(path).unwrap()),
+            root: Default::default(),
+        };
+        fixture.entries()
+    }
+
+    /// Flip a bit in the last byte of `needle` wherever it is in the file, with valid checksums.
+    fn tamper(path: &std::path::Path, needle: &[u8; 32]) {
+        let mut file = std::fs::read(path).unwrap();
+        for page in file.chunks_exact_mut(ethrexdb::PAGE_SIZE) {
+            let page: &mut [u8; ethrexdb::PAGE_SIZE] = page.try_into().unwrap();
+            let found: Vec<_> = page
+                .windows(32)
+                .enumerate()
+                .filter(|(_, bytes)| bytes == needle)
+                .map(|(at, _)| at)
+                .collect();
+            for at in &found {
+                page[at + 31] ^= 1;
+            }
+            if !found.is_empty() {
+                let crc = ethrexdb::page::page_crc32c(page, 8);
+                page[8..12].copy_from_slice(&crc.to_le_bytes());
+            }
+        }
+        std::fs::write(path, file).unwrap();
+    }
+
+    /// EthrexDB's recomputation of the root reads accounts and slots only. So it finds a wrong one,
+    /// although its anchor is untouched. For the same reason it cannot find a wrong anchor, which
+    /// then makes a later block wrong. The comparison here finds both.
+    #[test]
+    fn a_right_root_says_nothing_about_stored_hashes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let good = tmp.path().join("good.dat");
+        let (db, block) = on_disk(&good);
+        drop(db);
+        let entries = stored(&good);
+        let open = |path: &std::path::Path| {
+            let store = Arc::new(PosixFileStore::open_read_only(path).unwrap());
+            let db = Database::open_read_only(store.clone(), Config::default()).unwrap();
+            (db, store)
+        };
+        let checks = |path: &std::path::Path| {
+            let (db, store) = open(path);
+            let root = db.verify_inline_merkle_v2().map(|root| root.0);
+            let audit = audit_merkle(&db, store.as_ref(), ethrex_common::H256(block.state_root.0));
+            (root, audit.map(drop))
+        };
+        let (root, audit) = checks(&good);
+        assert_eq!(root.unwrap(), block.state_root.0);
+        audit.unwrap();
+
+        // A copy in which exactly one stored entry differs, and that has the wanted tag.
+        let changed = |name: &str, tag: KeyTag, needles: Vec<[u8; 32]>| {
+            let path = tmp.path().join(name);
+            for needle in needles {
+                std::fs::copy(&good, &path).unwrap();
+                tamper(&path, &needle);
+                let after = stored(&path);
+                assert_eq!(after.len(), entries.len());
+                let differ: Vec<_> = (0..entries.len())
+                    .filter(|index| entries[*index] != after[*index])
+                    .collect();
+                if let [index] = differ[..]
+                    && entries[index].0.tag == tag
+                {
+                    return (path, entries[index].0);
+                }
+            }
+            panic!("nothing to change for {name}");
+        };
+
+        let values = (0..50).map(|slot| hash(slot + 5_000).0).collect();
+        let (leaf, _) = changed("leaf.dat", KeyTag::FlatStorage, values);
+        let (root, audit) = checks(&leaf);
+        let err = root.unwrap_err().to_string();
+        assert!(err.contains("storage root mismatch"), "{err}");
+        assert!(audit.is_err());
+
+        for (name, tag) in [
+            ("storage.dat", KeyTag::StorageMerkleAnchor),
+            ("state.dat", KeyTag::StateMerkleAnchor),
+        ] {
+            let hashes = entries
+                .iter()
+                .filter(|(key, _)| key.tag == tag)
+                .filter_map(|(_, value)| {
+                    let summary = if tag == KeyTag::StateMerkleAnchor {
+                        SubtreeSummary::decode_for_format(value, true).unwrap()
+                    } else {
+                        SubtreeSummary::decode_storage_for_format(value, true)
+                            .unwrap()
+                            .1
+                    };
+                    // A hash of a child, or its own if it summarizes its keys directly.
+                    let own = [summary.clone()];
+                    let children = summary.inline_children().map(|c| c.to_summary_array());
+                    let children = children.as_ref().map_or(&own[..], |c| &c[..]);
+                    children.iter().find_map(|child| match child {
+                        SubtreeSummary::BranchAt {
+                            branch_ref: MptChildRef::Hash(hash),
+                            ..
+                        } => Some(hash.0),
+                        _ => None,
+                    })
+                })
+                .take(50)
+                .collect();
+            let (anchor, key) = changed(name, tag, hashes);
+            let (root, audit) = checks(&anchor);
+            assert_eq!(
+                root.unwrap(),
+                block.state_root.0,
+                "the root does not notice {key:?}"
+            );
+            assert!(audit.is_err(), "{key:?}");
+
+            // The next block that changes something beside it gets a wrong root from it.
+            let next = |path: &std::path::Path| {
+                let store = Arc::new(PosixFileStore::open(path).unwrap());
+                let config = Config::default().async_checkpoint(false);
+                let db = Database::open(store, config).unwrap();
+                let roots: Vec<_> = (0..2_000u64)
+                    .scan(block, |parent, step| {
+                        let account = AccountHash(hash(step));
+                        let state = AccountState {
+                            nonce: 2,
+                            balance: U256::from_u64(6),
+                            storage_root: EMPTY_TRIE_HASH,
+                            code_hash: EMPTY_KECCAK_HASH,
+                        };
+                        let slot = (SlotHash(hash(step)), Some(U256::from_u64(1)));
+                        let done = db
+                            .commit_flat_v2(FlatBlockUpdate {
+                                parent: *parent,
+                                block_number: parent.number + 1,
+                                block_hash: hash(1_000_000 + step),
+                                accounts: vec![(account, Some(state))],
+                                storage: vec![(AccountHash(hash(7)), vec![slot])],
+                                wiped_storages: vec![],
+                            })
+                            .unwrap();
+                        *parent = done.visible.block;
+                        Some(done.state_root)
+                    })
+                    .collect();
+                roots
+            };
+            let copy = tmp.path().join("copy.dat");
+            std::fs::copy(&good, &copy).unwrap();
+            let (right, wrong) = (next(&copy), next(&anchor));
+            let first = right.iter().zip(&wrong).position(|(a, b)| a != b);
+            println!(
+                "a wrong {:?} makes block {first:?} after the snapshot wrong",
+                key.tag
+            );
+            assert!(first.is_some(), "{key:?}");
+        }
+    }
 }
