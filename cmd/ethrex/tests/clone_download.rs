@@ -2614,11 +2614,15 @@ async fn an_older_database_is_verified_on_request() {
         history.flush().unwrap();
     }
     let store = Store::new(&unreadable, EngineType::EthrexDbPureRust).unwrap();
-    let ended = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        ethrex::verification::run(store.clone(), Default::default()),
-    );
-    let reason = ended.await.unwrap().unwrap_err();
+    // It does not end before that is recorded either.
+    let in_the_way = unreadable.join("verification.json.tmp");
+    fs::create_dir(&in_the_way).unwrap();
+    let checks = tokio::spawn(ethrex::verification::run(store.clone(), Default::default()));
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(!checks.is_finished() && record(&unreadable).unwrap().failed.is_none());
+    fs::remove_dir(&in_the_way).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(60), checks).await;
+    let reason = ended.unwrap().unwrap().unwrap_err();
     assert!(reason.contains("cannot be read"), "{reason}");
     assert!(record(&unreadable).unwrap().failed.is_some());
     drop(store);

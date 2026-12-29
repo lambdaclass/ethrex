@@ -100,10 +100,18 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
                     // canonical now.
                     if reorg_tries.give_up(err.is_local_failure() || store.needs_restart()) {
                         let reason = format!("the canonical chain cannot be read: {err}");
-                        match gate.fail(&record.id, &reason) {
-                            Ok(()) => return Err(reason),
-                            Err(err) => warn!("{reason}. This could not be recorded: {err}"),
+                        // Nothing else counts from here on, as below. The record can have got another id.
+                        while let Some(now) = gate.record().filter(|now| now.failed.is_none()) {
+                            let Err(err) = gate.fail(&now.id, &reason) else {
+                                continue;
+                            };
+                            warn!("{reason}. This could not be recorded, trying again: {err}");
+                            tokio::select! {
+                                _ = cancel.cancelled() => return Err(reason),
+                                _ = tokio::time::sleep(PAUSE) => {}
+                            }
                         }
+                        return Err(reason);
                     }
                     tokio::select! {
                         _ = cancel.cancelled() => return Ok(()),
