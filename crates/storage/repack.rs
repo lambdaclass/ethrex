@@ -145,7 +145,7 @@ pub fn repack_datadir(src: &Path, dst: &Path, fill: PageFill) -> Result<RepackRe
     info!("Rewriting the state");
     let state_path = dst.join(STATE);
     let state = source.migrate_to_v6(&state_path, bulk).map_err(custom)?;
-    build_filter(&state_path)?;
+    build_filter(&source, src, &state_path)?;
     let report = RepackReport {
         state: (state.source_bytes, state.target_bytes),
         code: (source_code.stats().data_bytes, stats.data_bytes),
@@ -303,14 +303,37 @@ fn sync_dir(dir: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn build_filter(state_path: &Path) -> Result<(), StoreError> {
+/// The `.sflt` next to a state file.
+fn filter_path(state_path: &Path) -> PathBuf {
+    let mut path = state_path.as_os_str().to_owned();
+    path.push(".sflt");
+    path.into()
+}
+
+/// Give the new state file a filter for the same contracts as the source's. A node learns from the
+/// blocks it executes which contracts those are, and keeps the filter it finds. So without one to
+/// go by there is none, and the node makes its own.
+fn build_filter(source: &Database, src: &Path, state_path: &Path) -> Result<(), StoreError> {
+    let found = source
+        .load_storage_filter(&filter_path(&src.join(STATE)))
+        .map_err(custom)?;
+    if found.is_none() {
+        info!("The source has no current empty-slot filter, the node will build one");
+        return Ok(());
+    }
+    // All storage fits into the filter if it does not name contracts.
+    let contracts = source.storage_filter_contracts().unwrap_or_default();
     let store = PosixFileStore::open(state_path).map_err(custom)?;
     let db = Database::open(Arc::new(store), config()).map_err(custom)?;
-    db.build_storage_filter_l3_hot(FILTER_BYTES, FILTER_FINGERPRINT_BITS)
+    let built = db
+        .build_storage_filter_l3_hot_for(FILTER_BYTES, FILTER_FINGERPRINT_BITS, &contracts)
         .map_err(custom)?;
-    let mut sidecar = state_path.as_os_str().to_owned();
-    sidecar.push(".sflt");
-    db.save_storage_filter(&PathBuf::from(sidecar))
-        .map_err(custom)?;
+    info!(?found, ?built, "Built the empty-slot filter");
+    if !db
+        .save_storage_filter(&filter_path(state_path))
+        .map_err(custom)?
+    {
+        return refuse("the empty-slot filter was not saved".into());
+    }
     db.shutdown().map_err(custom)
 }
