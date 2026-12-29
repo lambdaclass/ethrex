@@ -96,11 +96,19 @@ async fn a_repacked_datadir_is_smaller_and_holds_the_same() {
     );
     store.shutdown().await.unwrap();
     drop(store);
-    std::fs::remove_dir_all(&dst).ok();
+    std::fs::write(src.join("node.key"), [7; 32]).unwrap();
+    assert!(!dst.exists(), "refused before anything is written");
 
     let before = files(&src);
     let report = repack_datadir(&src, &dst, PageFill::default()).unwrap();
     assert_eq!(files(&src), before, "the source is only read");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dst), 0o700);
+        assert_eq!(mode(&dst.join("node.key")), 0o600);
+    }
     assert!(report.state.1 <= report.state.0, "{report:?}");
     let raw: u64 = (0..CONTRACTS).map(|i| code_of(i).len() as u64).sum();
     assert!(report.code.1 * 4 < raw, "{report:?} of {raw}");
@@ -146,4 +154,110 @@ async fn a_plain_bytecode_file_still_opens() {
     store.load_initial_state().await.unwrap();
     assert_holds_genesis(&store).await;
     store.shutdown().await.unwrap();
+}
+
+/// A stopped datadir with a genesis state.
+async fn stopped(dir: &Path) {
+    let mut store = Store::new(dir, EngineType::EthrexDbPureRust).unwrap();
+    store.add_initial_state(genesis()).await.unwrap();
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn whatever_a_start_would_repair_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, dst) = (dir.path().join("base/src"), dir.path().join("dst"));
+    std::fs::create_dir(dir.path().join("base")).unwrap();
+    stopped(&src).await;
+    let before = files(&src);
+    let refused = |why: &str| {
+        let error = repack_datadir(&src, &dst, PageFill::default()).unwrap_err();
+        assert!(!dst.exists(), "{why}: {error}");
+        println!("{why}: {error}");
+    };
+    for name in [
+        "ethrexdb.journal",
+        "ethrexdb.pivot_manifest",
+        "ethrexdb.dat.prev",
+        "ethrexdb.code.taint",
+        "ethrexdb.new_kind_of_file",
+        ".ethrex_transition_in_progress",
+        ".ethrex_migration_in_progress",
+        "../.ethrex_migration_in_progress",
+        "rollup_store",
+    ] {
+        std::fs::write(src.join(name), b"x").unwrap();
+        refused(name);
+        std::fs::remove_file(src.join(name)).unwrap();
+    }
+
+    // Whole records are missing at the end, and no index tells.
+    let code = src.join("ethrexdb.code");
+    let index = src.join("ethrexdb.code.cidx");
+    let whole = std::fs::read(&code).unwrap();
+    let first = 64 + 40 + u32::from_le_bytes(whole[96..100].try_into().unwrap()) as usize;
+    std::fs::write(&code, &whole[..first]).unwrap();
+    std::fs::remove_file(&index).unwrap();
+    refused("shorter bytecode file");
+    std::fs::write(&code, &whole).unwrap();
+
+    std::fs::write(&index, &before[&index]).unwrap();
+
+    let history = src.join("chain_history");
+    std::fs::rename(&history, dir.path().join("away")).unwrap();
+    refused("no history");
+    std::fs::rename(dir.path().join("away"), &history).unwrap();
+
+    #[cfg(unix)]
+    {
+        std::fs::rename(&code, dir.path().join("elsewhere.code")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere.code"), &code).unwrap();
+        refused("symlinked bytecode");
+        std::fs::remove_file(&code).unwrap();
+        std::fs::rename(dir.path().join("elsewhere.code"), &code).unwrap();
+    }
+    assert_eq!(files(&src), before);
+    repack_datadir(&src, &dst, PageFill::default()).unwrap();
+}
+
+#[tokio::test]
+async fn the_new_datadir_cannot_overlap_the_old_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    stopped(&src).await;
+    let before = files(&src);
+    let mut bad = vec![
+        src.clone(),
+        src.join("new"),
+        src.join("a/b"),
+        dir.path().join("x/../src/new"),
+        dir.path().to_owned(),
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&src, dir.path().join("alias")).unwrap();
+        bad.push(dir.path().join("alias/new"));
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), dir.path().join("dangling"))
+            .unwrap();
+        bad.push(dir.path().join("dangling"));
+    }
+    for dst in bad {
+        assert!(
+            repack_datadir(&src, &dst, PageFill::default()).is_err(),
+            "{dst:?}"
+        );
+        assert_eq!(files(&src), before, "{dst:?}");
+    }
+}
+
+/// What a crash before the last step leaves must not start as an empty node.
+#[tokio::test]
+async fn an_unfinished_copy_does_not_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
+    stopped(&src).await;
+    repack_datadir(&src, &dst, PageFill::default()).unwrap();
+    std::fs::remove_file(dst.join("ethrexdb.dat")).unwrap();
+    std::fs::remove_file(dst.join("ethrexdb.dat.sflt")).unwrap();
+    assert!(Store::new(&dst, EngineType::EthrexDbPureRust).is_err());
 }
