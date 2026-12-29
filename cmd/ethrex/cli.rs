@@ -3069,6 +3069,8 @@ async fn import_chain_v2_bounded(
         .ok()
         .is_some_and(|v| v.trim() == "1");
 
+    // The first block of a short import that its checks reject.
+    let mut rejected: Option<ChainError> = None;
     if remaining.len() > max_unsealed {
         if !allow_partial {
             return Err(ChainError::Custom(format!(
@@ -3116,7 +3118,18 @@ async fn import_chain_v2_bounded(
         // Validate short imports up front BEFORE any capacity-preparation checkpoint so an
         // invalid body or unknown parent can never advance the durable checkpoint before failing.
         for (idx, block) in remaining.iter().enumerate() {
-            check_before_adding(store, block, &remaining[..idx]).await?;
+            let Err(err) = check_before_adding(store, block, &remaining[..idx]).await else {
+                continue;
+            };
+            // The blocks ahead of it are still stored, so that a later file can build on them,
+            // but only where that needs no checkpoint.
+            let fits = store.inline_merkle_v2_unsealed_depth() + idx <= max_unsealed;
+            if idx == 0 || !fits || is_store_failure(&err) {
+                return Err(err);
+            }
+            remaining.truncate(idx);
+            rejected = Some(err);
+            break;
         }
     }
 
@@ -3239,8 +3252,12 @@ async fn import_chain_v2_bounded(
             ethrex_common::types::BlockHash,
             Vec<(u64, ethrex_common::types::BlockHash)>,
         );
+        let rejected = rejected.take();
         let pre_fcu_res: Result<PreparedImportFcu, ChainError> = async {
             add_chain_blocks(store, blockchain, chunk).await?;
+            if let Some(err) = rejected {
+                return Err(err);
+            }
 
             let Some(last_hdr) = chunk_last_header else {
                 return Err(ChainError::ParentNotFound);
