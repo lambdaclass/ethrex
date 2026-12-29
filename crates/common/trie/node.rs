@@ -9,10 +9,11 @@ use alloc::{boxed::Box, vec::Vec};
 pub use std::sync::OnceLock;
 
 /// Whether the children of a branch are hashed on rayon's pool. The `sequential` feature turns
-/// that off, for checkers that reject what rayon does inside (see .github/scripts/miri.sh).
+/// that off under Miri, which rejects what rayon does inside (see .github/scripts/miri.sh), and
+/// does nothing in any other build.
 #[cfg(all(feature = "std", not(target_os = "zkvm")))]
 fn hashes_in_parallel() -> bool {
-    !cfg!(feature = "sequential") && rayon::current_num_threads() > 1
+    !cfg!(all(miri, feature = "sequential")) && rayon::current_num_threads() > 1
 }
 
 /// Non-atomic `OnceLock` replacement used on `no_std` builds — which include the
