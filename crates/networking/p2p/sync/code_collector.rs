@@ -675,7 +675,10 @@ impl BackgroundCodeDownloader {
         match (codes, self.join_companion().await) {
             (Ok(count), Ok(())) => Ok(count),
             (Err(err), Ok(())) | (Ok(_), Err(err)) => Err(err),
-            (Err(codes), Err(companion)) => Err(SyncError::more_severe(codes, companion)),
+            (Err(codes), Err(companion)) => {
+                error!(%codes, %companion, "The bytecode download and the work beside it failed");
+                Err(SyncError::more_severe(codes, companion))
+            }
         }
     }
 
