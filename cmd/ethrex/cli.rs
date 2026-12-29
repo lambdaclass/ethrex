@@ -3472,9 +3472,8 @@ async fn extend_head_in_chunks(
         };
         if let Err(err) = added {
             // The blocks before the failed one are in the store, but not canonical.
-            let restored = materialize(store, blockchain, &head_header);
+            materialize(store, blockchain, &head_header)?;
             store.forget_inline_merkle_v2_overlay_pressure();
-            restored?;
             let out_of_room =
                 matches!(&err, ChainError::StoreError(e) if e.is_unsealed_capacity_exhausted());
             if out_of_room && take > 1 {
@@ -4451,8 +4450,10 @@ mod tests {
                 let head = store.get_latest_block_number().unwrap() as usize;
                 assert!((canonical..=canonical + good).contains(&head), "{head}");
                 // A checkpoint that was asked for before or during the import may still come.
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                drop(store.pause_inline_merkle_v2_checkpoints().await.unwrap());
+                assert_eq!(
+                    store.wait_for_inline_merkle_v2_checkpoints_for_test().await,
+                    None
+                );
                 let sealed = durable(&store);
                 assert!(
                     sealed == 0 || head > canonical,
