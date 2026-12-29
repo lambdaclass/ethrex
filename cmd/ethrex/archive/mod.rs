@@ -16,7 +16,7 @@ use ethrex_archive::{
     },
     era_parallel::{
         CONSUME_MERGE_STATE_FILE, ERA_DONE_FILE, EraDirs, EraDoneManifest, EraOptions,
-        EraStartRecord, export_checkpoint_with_archive, has_pending_consume_merge,
+        EraStartRecord, MergeReport, export_checkpoint_with_archive, has_pending_consume_merge,
         import_era_from_source, merge_eras, merge_eras_consuming, merge_eras_consuming_checked,
     },
     era1::{Era1ImportOptions, import_era1_dir, parse_accumulator_list},
@@ -31,7 +31,10 @@ use ethrex_storage::{
     ArchiveBackend, EthrexDbConfig, MissingArchive, Store, StoreConfig, error::StoreError,
     has_valid_db,
 };
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::{
+    sync::CancellationToken,
+    task::{AbortOnDropHandle, TaskTracker},
+};
 use tracing::{info, warn};
 
 use crate::{
@@ -1256,6 +1259,12 @@ impl ImportParallelCommand {
         let resuming_consume_merge =
             self.consume_eras && has_pending_consume_merge(&final_effective_out);
         let mut worker_times = Vec::with_capacity(self.eras.len());
+        // Answered until the end: once there is a handler, `SIGTERM` and Ctrl-C do nothing else.
+        let cancel = CancellationToken::new();
+        let _signal = AbortOnDropHandle::new(cancel_on_shutdown_signal(
+            &cancel,
+            "Asked to stop: ending the era workers, or the merge before its next era",
+        )?);
         let exec_elapsed = if resuming_consume_merge {
             info!(
                 out = %final_effective_out.display(),
@@ -1269,12 +1278,6 @@ impl ImportParallelCommand {
                 let _ = slot_tx.try_send(slot);
             }
             let slot_rx = Arc::new(tokio::sync::Mutex::new(slot_rx));
-            let cancel = CancellationToken::new();
-            let signal = cancel_on_shutdown_signal(
-                &cancel,
-                "Asked to stop; terminating the parallel era workers",
-            )?;
-
             let settings = Arc::new(EraWorkerSettings::new(
                 &self.opts.ethrexdb_config,
                 &self.work_dir,
@@ -1448,21 +1451,24 @@ impl ImportParallelCommand {
                     Ok(Err(err)) => {
                         cancel.cancel();
                         while join_set.join_next().await.is_some() {}
-                        signal.abort();
                         return Err(err);
                     }
                     Err(join_err) => {
                         cancel.cancel();
                         while join_set.join_next().await.is_some() {}
-                        signal.abort();
                         return Err(eyre::eyre!("era worker task panicked: {join_err}"));
                     }
                 }
             }
-            signal.abort();
             worker_times.sort_by_key(|(idx, _)| *idx);
             exec_start.elapsed()
         };
+        if cancel.is_cancelled() {
+            return Err(eyre::eyre!(
+                "asked to stop before the merge; the eras that are done are in {}",
+                self.work_dir.display()
+            ));
+        }
 
         // Merge all completed eras into the final datadir.
         let merge_start = Instant::now();
@@ -1475,20 +1481,9 @@ impl ImportParallelCommand {
             })
             .collect();
         let out_dirs = EraDirs::of_datadir(&final_effective_out);
-        let open = |path: &Path| {
-            open_store_with_backend(path, backend_override, other_store_config(&self.opts, None))
-        };
-        let expected_eras: Vec<(u64, u64, H256)> = self
-            .eras
-            .iter()
-            .map(|e| (e.from, e.to, e.expected_end_hash))
-            .collect();
-        let report = if self.consume_eras {
-            merge_eras_consuming_checked(&era_dirs, &out_dirs, Some(&expected_eras), open).await
-        } else {
-            merge_eras(&era_dirs, &out_dirs, open).await
-        }
-        .map_err(|error| eyre::eyre!("Failed to merge parallel eras: {error}"))?;
+        let report = self
+            .merge(&cancel, &era_dirs, &out_dirs, backend_override)
+            .await?;
         if self.consume_eras {
             for idx in 0..self.eras.len() {
                 let raw = self.work_dir.join(format!("era-{idx}"));
@@ -1501,35 +1496,7 @@ impl ImportParallelCommand {
         // Post-merge cryptographic verification.
         let verify_start = Instant::now();
         if !self.skip_verify {
-            let mut verify_opts = self.opts.clone();
-            verify_opts.datadir = self.out_datadir.clone();
-            verify_opts.ethrexdb_config.own_code_slab = true;
-            let (store, _archive, _) = open_settled_for_inspection(&verify_opts).await?;
-            let verify_res = verify_archive(
-                &store,
-                &VerifyOptions {
-                    from: 0,
-                    to: report.highest_block,
-                    sample: self.verify_sample,
-                    full_trie: false,
-                },
-            )
-            .await;
-            let shutdown = store.shutdown().await;
-            let vreport = verify_res?;
-            shutdown?;
-            if !vreport.is_ok() {
-                return Err(eyre::eyre!(
-                    "post-merge archive verification failed on {} of {} checked blocks",
-                    vreport.failures.len(),
-                    vreport.blocks.len()
-                ));
-            }
-            info!(
-                checked = vreport.blocks.len(),
-                proofs = vreport.proofs_checked,
-                "Post-merge archive verification passed"
-            );
+            self.verify_merged(&cancel, report.highest_block).await?;
         }
         let verify_elapsed = verify_start.elapsed();
         let total_elapsed = total_start.elapsed();
@@ -1548,6 +1515,79 @@ impl ImportParallelCommand {
             total_elapsed.as_secs_f64(),
             report.archive_entries_merged,
             report.main_entries_merged
+        );
+        Ok(())
+    }
+
+    /// Merges the eras in `era_dirs`, which are done, into `out_dirs`. Once `cancel` is cancelled it
+    /// opens no other of them, and ends as with any other error: the databases that are open are
+    /// shut down, and a consuming merge goes on from there when it is run again.
+    async fn merge(
+        &self,
+        cancel: &CancellationToken,
+        era_dirs: &[EraDirs],
+        out_dirs: &EraDirs,
+        backend_override: Option<&'static str>,
+    ) -> eyre::Result<MergeReport> {
+        let open = |path: &Path| {
+            if cancel.is_cancelled() && era_dirs.iter().any(|era| era.db == path) {
+                return Err(StoreError::Custom(format!(
+                    "asked to stop before the era in {}",
+                    path.display()
+                )));
+            }
+            open_store_with_backend(path, backend_override, other_store_config(&self.opts, None))
+        };
+        let expected_eras: Vec<(u64, u64, H256)> = self
+            .eras
+            .iter()
+            .map(|e| (e.from, e.to, e.expected_end_hash))
+            .collect();
+        if self.consume_eras {
+            merge_eras_consuming_checked(era_dirs, out_dirs, Some(&expected_eras), open).await
+        } else {
+            merge_eras(era_dirs, out_dirs, open).await
+        }
+        .map_err(|error| eyre::eyre!("Failed to merge parallel eras: {error}"))
+    }
+
+    /// Checks a sample of the blocks up to `highest_block` in the merged archive, until `cancel` is
+    /// cancelled, which is an error too.
+    async fn verify_merged(
+        &self,
+        cancel: &CancellationToken,
+        highest_block: u64,
+    ) -> eyre::Result<()> {
+        let mut verify_opts = self.opts.clone();
+        verify_opts.datadir = self.out_datadir.clone();
+        verify_opts.ethrexdb_config.own_code_slab = true;
+        let (store, _archive, _) = open_settled_for_inspection(&verify_opts).await?;
+        let options = VerifyOptions {
+            from: 0,
+            to: highest_block,
+            sample: self.verify_sample,
+            full_trie: false,
+        };
+        let verified = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(eyre::eyre!(
+                "asked to stop before the end of the verification: the eras are merged, and \
+                 `ethrex archive verify` checks the result"
+            )),
+            report = verify_archive(&store, &options) => report.map_err(Into::into),
+        };
+        let vreport = with_shutdown(&store, verified).await?;
+        if !vreport.is_ok() {
+            return Err(eyre::eyre!(
+                "post-merge archive verification failed on {} of {} checked blocks",
+                vreport.failures.len(),
+                vreport.blocks.len()
+            ));
+        }
+        info!(
+            checked = vreport.blocks.len(),
+            proofs = vreport.proofs_checked,
+            "Post-merge archive verification passed"
         );
         Ok(())
     }
@@ -3281,6 +3321,169 @@ mod tests {
         let (_, taken, env) = worker("");
         assert_eq!(taken, EthrexDbConfig::default());
         assert_eq!(env["ETHREXDB_CODE_SLAB"], set("1"));
+    }
+
+    /// Runs the era of the blocks after `from` up to `to` of the chain in the file `blocks` into
+    /// `datadir`, and writes the checkpoint of its last block into `next`.
+    #[cfg(feature = "ethrexdb")]
+    async fn run_era(
+        opts: &Options,
+        blocks: &Path,
+        datadir: &Path,
+        (from, to): (u64, u64),
+        checkpoint: Option<PathBuf>,
+        next: &Path,
+    ) -> EraDoneManifest {
+        let genesis = get_network(opts).get_genesis().expect("genesis");
+        let backend = resolve_archive_backend(opts).expect("backend").0;
+        std::fs::create_dir_all(datadir).expect("create");
+        let archive = open_archive_store(opts, &datadir.join("archive")).expect("archive");
+        let archive = Arc::new(archive);
+        let config = store_config(opts, Some(archive.clone()));
+        let store = if from == 0 {
+            let store = init_store_with_config_and_backend(datadir, genesis, config, backend).await;
+            store.expect("store")
+        } else {
+            let mut store = open_store_with_backend(datadir, backend, config).expect("store");
+            let config = store.set_chain_config(&genesis.config).await;
+            config.expect("chain config");
+            store
+        };
+        let done = import_era_from_source(
+            &store,
+            &init_blockchain(store.clone(), BlockchainOptions::default()),
+            &mut RlpBlockFileSource::new(blocks).expect("blocks"),
+            &EraOptions {
+                from,
+                to,
+                checkpoint,
+                expected_end_block_hash: None,
+            },
+            Some(&archive),
+            datadir,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("era");
+        export_checkpoint_with_archive(&store, Some(&archive), to, next).expect("checkpoint");
+        store.shutdown().await.expect("shut down");
+        done
+    }
+
+    /// Asked to stop, `import-parallel` SHALL not merge another era nor go on with the verification,
+    /// and SHALL fail. The eras SHALL be left as they were, so that merging them again works.
+    #[cfg(feature = "ethrexdb")]
+    async fn assert_import_parallel_stops_when_asked(consume: bool) {
+        use crate::cli::{CLI, Subcommand};
+        use ethrex_rlp::encode::RLPEncode as _;
+
+        const SPLIT: u64 = 4;
+        const TIP: u64 = 6;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = |name: &str| dir.path().join(name).to_str().expect("UTF-8").to_string();
+        let network = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/perf-ci.json"
+        );
+        let command = |eras: [String; 2]| {
+            let stride = SPLIT.to_string();
+            let mut args: Vec<String> = ["ethrex", "archive", "import-parallel"]
+                .map(str::to_string)
+                .into();
+            for (name, value) in [
+                ("--era", eras[0].as_str()),
+                ("--era", &eras[1]),
+                ("--work-dir", &path("work")),
+                ("--out-datadir", &path("out")),
+                ("--network", network),
+                ("--storage-backend", "ethrexdb"),
+                ("--archive.mode", "sparse"),
+                ("--archive.trie-stride", &stride),
+            ] {
+                args.extend([name.to_string(), value.to_string()]);
+            }
+            args.extend(consume.then(|| "--consume-eras".to_string()));
+            let (cli, _) = CLI::try_parse_from_with_config(args).expect("parse");
+            match cli.command {
+                Some(Subcommand::Archive(ArchiveCommand {
+                    command: ArchiveSubcommand::ImportParallel(command),
+                })) => command,
+                _ => panic!("not `import-parallel`"),
+            }
+        };
+        let specs = |hashes: [H256; 2]| {
+            let checkpoint = path("checkpoint");
+            [
+                format!("0:{SPLIT}:{:#x}", hashes[0]),
+                format!("{SPLIT}:{TIP}:{:#x}:{checkpoint}", hashes[1]),
+            ]
+        };
+        let opts = command(specs([H256::zero(); 2])).opts;
+        let datadir =
+            |raw: String| compute_effective_datadir(Path::new(&raw), &get_network(&opts), opts.dev);
+        let eras = ["work/era-0", "work/era-1"].map(|era| datadir(path(era)));
+        let out = datadir(path("out"));
+
+        // The second era reads the ancestors of its first block too, down to genesis.
+        let genesis = get_network(&opts).get_genesis().expect("genesis");
+        let mut chain = genesis.get_block().encode_to_vec();
+        let rest = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/blockchain/l2-loadtest.rlp"
+        );
+        chain.extend(std::fs::read(rest).expect("read"));
+        let blocks = PathBuf::from(path("blocks.rlp"));
+        std::fs::write(&blocks, chain).expect("write");
+
+        let checkpoint = PathBuf::from(path("checkpoint"));
+        let first = run_era(&opts, &blocks, &eras[0], (0, SPLIT), None, &checkpoint).await;
+        let (span, start, last) = ((SPLIT, TIP), Some(checkpoint), path("last"));
+        let second = run_era(&opts, &blocks, &eras[1], span, start, Path::new(&last)).await;
+        let command = command(specs([first.end_block_hash, second.end_block_hash]));
+        let backend = resolve_archive_backend(&command.opts).expect("backend").0;
+        let era_dirs = eras.each_ref().map(|era| EraDirs::of_datadir(era));
+        let out_dirs = EraDirs::of_datadir(&out);
+        let (asked, not_asked) = (CancellationToken::new(), CancellationToken::new());
+        asked.cancel();
+
+        let error = command
+            .merge(&asked, &era_dirs, &out_dirs, backend)
+            .await
+            .map(|_| ())
+            .expect_err("merged");
+        assert!(
+            error.to_string().contains("asked to stop before the era"),
+            "{error}"
+        );
+        assert!(!out.exists() && !has_pending_consume_merge(&out));
+        assert!(eras.iter().all(|era| era.join(ERA_DONE_FILE).exists()));
+
+        let merged = command.merge(&not_asked, &era_dirs, &out_dirs, backend);
+        let merged = merged.await.expect("merge");
+        assert_eq!((merged.lowest_block, merged.highest_block), (0, TIP));
+
+        let error = command.verify_merged(&asked, TIP).await;
+        let error = error.expect_err("verified").to_string();
+        assert!(
+            error.contains("before the end of the verification"),
+            "{error}"
+        );
+        // Which opens the database again, so that it was shut down.
+        let verified = command.verify_merged(&not_asked, TIP).await;
+        verified.expect("verify");
+    }
+
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn import_parallel_stops_when_asked() {
+        assert_import_parallel_stops_when_asked(false).await;
+    }
+
+    /// The same with the merge that consumes its eras.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn import_parallel_stops_consuming_eras_when_asked() {
+        assert_import_parallel_stops_when_asked(true).await;
     }
 
     #[test]
