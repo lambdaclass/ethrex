@@ -184,8 +184,6 @@ pub(super) fn check_early(
                 stop: Some(arrivals.stopped().clone()),
                 ..Default::default()
             };
-            let mut codes = codes;
-            codes.extend(store.codes_in_history().context(UNSURE)?);
             let last = bundle::check_codes(&store, &codes, arrivals.stopped()).and_then(|()| {
                 timed("checked pointers and links", || {
                     let report = store.check_integrity(&options)?;

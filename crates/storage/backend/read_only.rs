@@ -994,8 +994,9 @@ impl StorageBackend for ReadOnlyBackend {
 
     fn codes_in_history(
         &self,
+        stop: &std::sync::atomic::AtomicBool,
     ) -> Result<std::collections::HashSet<ethrex_common::H256>, StoreError> {
-        self.inner.codes_in_history()
+        self.inner.codes_in_history(stop)
     }
 
     fn live_account_codes(

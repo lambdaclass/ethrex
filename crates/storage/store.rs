@@ -5868,9 +5868,12 @@ impl Store {
         Ok(())
     }
 
-    /// The hashes of all bytecode that is stored outside of the bytecode file.
-    pub fn codes_in_history(&self) -> Result<HashSet<H256>, StoreError> {
-        self.backend.codes_in_history()
+    /// The hashes of all bytecode that is stored outside of the bytecode file. `stop` ends it with an error.
+    pub fn codes_in_history(
+        &self,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<HashSet<H256>, StoreError> {
+        self.backend.codes_in_history(stop)
     }
 
     /// Check the bytecode of all accounts, and all bytecode outside of the bytecode file: a block can take
@@ -5884,7 +5887,7 @@ impl Store {
             Some(codes) => codes,
             None => self.backend.live_account_codes()?,
         };
-        codes.extend(self.backend.codes_in_history()?);
+        codes.extend(self.backend.codes_in_history(&Default::default())?);
         codes.par_iter().try_for_each(|hash| {
             if self.verify_account_code_integrity(*hash)? {
                 return Ok(());

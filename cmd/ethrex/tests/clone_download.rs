@@ -2173,7 +2173,12 @@ async fn what_a_start_needs_is_checked_before_it() {
     // Both hold the lock.
     drop((tx, history));
     let mounted = Store::open_read_only(&dir).unwrap();
-    assert!(mounted.codes_in_history().unwrap().contains(&code.hash));
+    assert!(
+        mounted
+            .codes_in_history(&Default::default())
+            .unwrap()
+            .contains(&code.hash)
+    );
     drop(mounted);
     let store = Store::new(&dir, EngineType::EthrexDbPureRust).unwrap();
     let found = store.check_structure().unwrap_err().to_string();
@@ -2830,7 +2835,7 @@ async fn a_node_survives_interruptions_of_its_start() {
             "{name}: {found}"
         );
         assert_eq!(stored_head(&chain, &name), 0, "{name}");
-        assert!(!staging(&chain, &name).exists(), "{name}");
+        assert!(!staging(&chain, &name).exists(), "{name}: {found}");
     }
 }
 

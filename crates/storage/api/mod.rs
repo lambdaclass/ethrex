@@ -1277,9 +1277,10 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(None)
     }
 
-    /// The hashes of all bytecode that is stored outside of the bytecode file.
+    /// The hashes of all bytecode that is stored outside of the bytecode file. `stop` ends it with an error.
     fn codes_in_history(
         &self,
+        _stop: &std::sync::atomic::AtomicBool,
     ) -> Result<std::collections::HashSet<ethrex_common::H256>, StoreError> {
         Ok(Default::default())
     }

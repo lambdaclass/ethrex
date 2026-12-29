@@ -15458,10 +15458,14 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
 
     fn codes_in_history(
         &self,
+        stop: &std::sync::atomic::AtomicBool,
     ) -> Result<std::collections::HashSet<ethrex_common::H256>, StoreError> {
         let view = self.history.begin_read()?;
         view.prefix_iterator(ACCOUNT_CODES, &[])?
             .map(|row| {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(StoreError::Custom("the check was stopped".into()));
+                }
                 let (key, _) = row?;
                 let key: &[u8; 32] = key
                     .as_ref()

@@ -127,7 +127,12 @@ impl Arrivals {
         Guard(self)
     }
 
+    /// Wait for these, and have them fetched next.
     fn wait(&self, chunks: &[usize]) -> io::Result<()> {
+        self.wait_with(chunks, true)
+    }
+
+    fn wait_with(&self, chunks: &[usize], next: bool) -> io::Result<()> {
         let stopped = || io::Error::other("the check was stopped");
         if self.stopped.load(Ordering::Acquire) {
             return Err(stopped());
@@ -137,7 +142,7 @@ impl Arrivals {
         }
         let mut state = self.lock();
         for &chunk in chunks {
-            if !state.present[chunk] && !state.taken[chunk] {
+            if next && !state.present[chunk] && !state.taken[chunk] {
                 state.wanted.push_back(chunk);
             }
         }
@@ -164,8 +169,8 @@ impl Arrivals {
         let chunks: Vec<usize> = others
             .flat_map(|(_, (first, count))| *first..first + count)
             .collect();
-        // They are first in line anyway.
-        self.wait(&chunks)
+        // They are first in line anyway. Whoever needs one chunk goes before them.
+        self.wait_with(&chunks, false)
     }
 }
 
@@ -338,6 +343,24 @@ mod tests {
         arrivals.end();
         assert!(state.join().unwrap().is_err());
         assert!(arrivals.wait(&[3]).is_ok() && arrivals.wait(&[0]).is_err());
+
+        // Waiting for whole files does not hold up someone who waits for one chunk.
+        let busy = Arc::new(Arrivals::new(&files(), "state"));
+        let whole = {
+            let busy = busy.clone();
+            std::thread::spawn(move || busy.wait_for_others("state"))
+        };
+        let one = {
+            let busy = busy.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                busy.wait(&[2])
+            })
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(busy.next(), Some(2));
+        busy.stop();
+        assert!(whole.join().unwrap().is_err() && one.join().unwrap().is_err());
 
         // Nor does one that nobody wants to wait for any more.
         let all = Arc::new(Arrivals::new(&files(), "state"));

@@ -362,14 +362,19 @@ fn anchor(dir: &Path, store: &Store) -> Result<Anchor> {
 
 pub(crate) fn check_codes(store: &Store, codes: &HashSet<H256>, stop: &AtomicBool) -> Result<()> {
     timed("checked account bytecode", || {
-        codes.par_iter().try_for_each(|hash| {
-            ensure!(!stop.load(Ordering::Relaxed), "the check was stopped");
-            ensure!(
-                store.verify_account_code_integrity(*hash)?,
-                "missing or invalid bytecode {hash:#x}"
-            );
-            Ok(())
-        })
+        // Also what no account of this block has: see `Store::check_account_codes`.
+        let others = store.codes_in_history(stop)?;
+        codes
+            .par_iter()
+            .chain(others.par_iter())
+            .try_for_each(|hash| {
+                ensure!(!stop.load(Ordering::Relaxed), "the check was stopped");
+                ensure!(
+                    store.verify_account_code_integrity(*hash)?,
+                    "missing or invalid bytecode {hash:#x}"
+                );
+                Ok(())
+            })
     })
 }
 
