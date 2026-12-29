@@ -26,6 +26,11 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 pub(crate) trait Source: Sync {
     /// Read one object. Fail rather than return more than `limit` bytes.
     fn get(&self, name: &str, limit: u64) -> Result<Vec<u8>, FetchError>;
+
+    /// When every request fails for good, so that waiting longer is of no use.
+    fn deadline(&self) -> Option<Instant> {
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -291,6 +296,10 @@ impl Source for HttpSource {
             )));
         }
         read_body_until(response, limit, self.until)
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.until
     }
 }
 

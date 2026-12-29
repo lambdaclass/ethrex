@@ -2003,7 +2003,7 @@ async fn a_node_that_cannot_clone_uses_snap_sync() {
         fs::write(manual.join(name), "mine").unwrap();
         fs::remove_dir_all(chain.path("manual/chain-1729")).ok();
         drop(start(&chain, "manual", &auto(&server)));
-        assert!(log(&chain, "manual").contains("did not make is in the way"));
+        assert!(log(&chain, "manual").contains("--syncmode auto did not make it"));
         assert_eq!(fs::read(manual.join("node.key")).unwrap(), b"mine");
     }
     // What the startup refuses is refused before a download.
@@ -2054,6 +2054,64 @@ async fn a_node_does_not_start_from_an_old_snapshot() {
     // Old enough that catching up takes longer than any snap sync.
     drop(start(&chain, "older", &args));
     assert!(log(&chain, "older").contains("not clearly faster"));
+}
+
+/// A process that stops gives up its lock on the datadir before its threads end. It must not
+/// replace the datadir any more, which another process may already use.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_node_does_not_replace_the_datadir() {
+    use ethrex_clone::bootstrap::{Fresh, Outcome, Settings, run};
+    let chain = Fixture::recent(TAIL + 1).await;
+    let server = chain.forge("honest", async |_| {}).await;
+    sign(&chain, "honest", 0);
+    let datadir = chain.path("node/chain-1729");
+    fs::create_dir_all(&datadir).unwrap();
+    fs::write(datadir.join(ethrex_storage::DATADIR_LOCK_FILENAME), "").unwrap();
+    let settings = Settings {
+        url: server,
+        key: TRUSTED_KEY.into(),
+        beacon_urls: Vec::new(),
+        max_age_hours: 24,
+        snap_sync_seconds: None,
+    };
+    let exchange = std::sync::Mutex::new(());
+    let fresh = Fresh {
+        datadir: &datadir,
+        genesis: &chain.genesis,
+        data_epoch: Some(COMPILED_DATA_EPOCH.into()),
+        epoch_requested: false,
+        exchange: &exchange,
+    };
+    let marker = staging(&chain, "node").join("publishing");
+    let clone = |meanwhile: &dyn Fn()| {
+        let turn = exchange.lock().unwrap();
+        std::thread::scope(|scope| {
+            let clone = scope.spawn(|| run(&settings, &fresh, &|_| {}));
+            // Everything is checked, and only the exchange is missing.
+            while !marker.exists() {
+                assert!(!clone.is_finished(), "{:?}", clone.join());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!clone.is_finished());
+            assert!(!datadir.join("ethrexdb.dat").exists());
+            meanwhile();
+            drop(turn);
+            clone.join().unwrap()
+        })
+    };
+    // Another process made a database. It stays, and all of the snapshot goes.
+    let other = datadir.join("ethrexdb.dat");
+    let outcome = clone(&|| fs::write(&other, "other").unwrap());
+    assert!(matches!(outcome, Outcome::SnapSync(_)), "{outcome:?}");
+    assert_eq!(fs::read(&other).unwrap(), b"other");
+    assert!(!staging(&chain, "node").exists());
+    fs::remove_file(&other).unwrap();
+
+    let outcome = clone(&|| {});
+    assert!(matches!(outcome, Outcome::Cloned(_)), "{outcome:?}");
+    assert!(!staging(&chain, "node").exists());
+    assert!(datadir.join("ethrexdb.dat").exists());
 }
 
 /// A process that is killed or stopped at any point leaves nothing half done.

@@ -91,6 +91,7 @@ mod linux {
     use std::{
         os::unix::fs::{FileTypeExt, MetadataExt},
         path::Path,
+        sync::{Arc, Mutex},
     };
     use tokio::signal::unix::{SignalKind, signal};
     use tracing::{info, warn};
@@ -212,6 +213,8 @@ mod linux {
         );
         let (send, done) = tokio::sync::oneshot::channel();
         let (target, genesis) = (datadir.to_owned(), genesis.clone());
+        let exchange = Arc::new(Mutex::new(()));
+        let turn = exchange.clone();
         // A plain thread, because the runtime waits for its own when the process should end.
         std::thread::Builder::new()
             .name("snapshot".into())
@@ -221,6 +224,7 @@ mod linux {
                     genesis: &genesis,
                     data_epoch: policy.data_epoch,
                     epoch_requested,
+                    exchange: &turn,
                 };
                 let outcome = bootstrap::run(&settings, &fresh, &|estimate| {
                     info!(
@@ -237,7 +241,13 @@ mod linux {
                 let _ = send.send(outcome);
             })?;
         let mut terminate = signal(SignalKind::terminate())?;
-        let stopped = || eyre::eyre!("stopped while starting from a snapshot");
+        // The thread runs until the process ends, but our lock on the datadir ends before that. So
+        // the datadir must not be replaced any more: this waits for a running exchange and never
+        // allows another. The thread then waits, and what it has downloaded stays.
+        let stopped = || {
+            std::mem::forget(exchange.lock());
+            eyre::eyre!("stopped while starting from a snapshot")
+        };
         let outcome = tokio::select! {
             outcome = done => outcome?,
             // Stopping is safe at any point, and the next start continues.

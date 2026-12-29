@@ -1175,7 +1175,7 @@ mod tests {
             &Statement {
                 manifest: manifest.clone(),
                 history_from: 0,
-                chain_config: genesis.config.clone(),
+                chain_config: genesis.config,
                 data_epoch: Some("one".into()),
                 finalized: true,
             },

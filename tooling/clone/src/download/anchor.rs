@@ -85,11 +85,15 @@ impl BeaconNode {
         ));
         for attempt in 0.. {
             let time = time_left(self.until).with_context(|| format!("GET /{path}"))?;
-            let result = self
+            let mut request = self
                 .client
                 .get(url.clone())
-                .timeout(time)
-                .header("accept", "application/json")
+                .header("accept", "application/json");
+            if self.until.is_some() {
+                // For the whole answer. Otherwise a slow one may go on for as long as it moves.
+                request = request.timeout(time);
+            }
+            let result = request
                 .send()
                 .map_err(|err| FetchError::retry(err.without_url()))
                 .and_then(|response| {

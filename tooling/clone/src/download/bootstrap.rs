@@ -5,16 +5,21 @@
 //! in the staging directory next to it. Whatever goes wrong, the datadir is as it was and the node
 //! can use snap sync.
 use super::{
-    Download, HttpSource, Node, Ready, Sidecar, Staging, Trust, complete, prepare, printable,
+    Download, HttpSource, Node, Ready, Sidecar, Staging, TEMPORARY, Trust, complete, parent,
+    prepare, printable,
 };
+use crate::bundle;
 use anyhow::{Context, Result, anyhow, ensure};
 use ethrex_common::types::Genesis;
-use ethrex_storage::DATADIR_LOCK_FILENAME;
+use ethrex_storage::{
+    CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, HISTORY_TAINT_FILENAME,
+    is_ethrexdb_artifact_filename, is_pure_rust_history_snapshot_file,
+};
 use rustix::fs::{AtFlags, CWD, RenameFlags, StatxAttributes, StatxFlags, renameat_with, statx};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, DirEntry, File, FileType},
     io::ErrorKind,
-    os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -26,18 +31,6 @@ use std::{
 /// Marks a staging directory as made here, and not by `ethrex clone download` or anyone else.
 const AUTO: &str = "auto";
 const AUTO_TEXT: &str = "Made by ethrex --syncmode auto, version 1. It deletes this directory.\n";
-/// Everything that a marked directory can hold, beside temporary files.
-const CONTENTS: [&str; 9] = [
-    AUTO,
-    "lock",
-    "manifest",
-    "rejected",
-    "publishing",
-    "archive",
-    "build",
-    "exchange-1",
-    "exchange-2",
-];
 const JOBS: usize = 16;
 
 /// Time to find a snapshot, with all requests to the source and to beacon nodes.
@@ -81,6 +74,8 @@ pub struct Fresh<'a> {
     pub data_epoch: Option<String>,
     /// Whether the user's settings ask for that epoch.
     pub epoch_requested: bool,
+    /// Held while the datadir is replaced. Whoever keeps it prevents that.
+    pub exchange: &'a Mutex<()>,
 }
 
 /// What the decision between cloning and snap sync was based on.
@@ -169,32 +164,106 @@ pub fn clean_up(datadir: &Path) -> Result<bool> {
     if fs::symlink_metadata(path.join(AUTO)).is_err() {
         return Ok(false);
     }
-    let staging = Staging::open(path)?;
-    ensure!(is_ours(&staging)?, "{NOT_OURS}: {}", staging.path.display());
-    staging.delete()?;
+    delete(&Staging::open(path)?, datadir)?;
     Ok(true)
 }
 
-const NOT_OURS: &str = "a directory that --syncmode auto did not make is in the way";
-
-/// Whether this code made the locked staging directory, and nobody put anything else in it.
-fn is_ours(staging: &Staging) -> Result<bool> {
-    if fs::symlink_metadata(staging.join(AUTO)).is_ok_and(|meta| meta.is_file())
-        && staging.read(AUTO)?.as_deref() == Some(AUTO_TEXT)
-    {
-        for entry in fs::read_dir(&staging.path)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let known = name
-                .to_str()
-                .is_some_and(|name| CONTENTS.contains(&name) || name.starts_with(".tmp"));
-            if !known || entry.file_type()?.is_symlink() {
-                return Ok(false);
-            }
+/// Delete a staging directory, but nothing that someone else has put there.
+fn delete(staging: &Staging, datadir: &Path) -> Result<()> {
+    for path in contents(staging, datadir)? {
+        if fs::symlink_metadata(&path)?.is_dir() {
+            fs::remove_dir(path)?;
+        } else {
+            fs::remove_file(path)?;
         }
-        return Ok(true);
     }
-    Ok(false)
+    Ok(fs::remove_dir(&staging.path)?)
+}
+
+/// All that is in a locked staging directory: directories after what they hold, and the mark and the
+/// lock last. Fails if anything in it was not made here.
+fn contents(staging: &Staging, datadir: &Path) -> Result<Vec<PathBuf>> {
+    let foreign = |path: &Path| {
+        let path = path.display();
+        anyhow!("{path} is in the way, and --syncmode auto did not make it")
+    };
+    let mark = staging.join(AUTO);
+    ensure!(
+        fs::symlink_metadata(&mark).is_ok_and(|meta| meta.is_file())
+            && staging.read(AUTO)?.as_deref() == Some(AUTO_TEXT),
+        foreign(&staging.path)
+    );
+    let mut found = Vec::new();
+    for (path, name, kind) in entries(&staging.path)? {
+        match name.as_str() {
+            AUTO | "lock" => continue,
+            "manifest" | "rejected" | "publishing" if kind.is_file() => {}
+            name if name.starts_with(TEMPORARY) && kind.is_file() => {}
+            "exchange-1" | "exchange-2" if kind.is_dir() => {
+                if let Some((path, ..)) = entries(&path)?.first() {
+                    return Err(foreign(path));
+                }
+            }
+            "archive" if kind.is_dir() => {
+                for (path, name, kind) in entries(&path)? {
+                    if name == CHAIN_HISTORY_SUBDIR && kind.is_dir() {
+                        for (path, name, kind) in entries(&path)? {
+                            ensure!(kind.is_file() && is_history(&name), foreign(&path));
+                            found.push(path);
+                        }
+                    } else {
+                        // After the exchange, this is the former datadir. Its files were copied.
+                        ensure!(
+                            kind.is_socket()
+                                || kind.is_file()
+                                    && (is_database(&name)
+                                        || is_same(&path, &datadir.join(&name))?),
+                            foreign(&path)
+                        );
+                    }
+                    found.push(path);
+                }
+            }
+            _ => return Err(foreign(&path)),
+        }
+        found.push(path);
+    }
+    found.extend([mark, staging.join("lock")]);
+    Ok(found)
+}
+
+fn entries(dir: &Path) -> Result<Vec<(PathBuf, String, FileType)>> {
+    let entry = |entry: std::io::Result<DirEntry>| {
+        let entry = entry?;
+        // No name used here changes by this.
+        let name = entry.file_name().to_string_lossy().into_owned();
+        Ok((entry.path(), name, entry.file_type()?))
+    };
+    fs::read_dir(dir)?.map(entry).collect()
+}
+
+/// Files directly in the datadir that hold a snapshot, or that opening the database makes.
+fn is_database(name: &str) -> bool {
+    name == DATADIR_LOCK_FILENAME || bundle::allowed(name) || is_ethrexdb_artifact_filename(name)
+}
+
+fn is_history(name: &str) -> bool {
+    is_pure_rust_history_snapshot_file(name)
+        || matches!(
+            name,
+            "manifest.bin.tmp" | "durable.bin.tmp" | HISTORY_TAINT_FILENAME
+        )
+}
+
+/// Whether both are plain files with the same contents.
+fn is_same(one: &Path, two: &Path) -> Result<bool> {
+    let size = |path| fs::symlink_metadata(path).map(|meta| meta.is_file().then_some(meta.len()));
+    match (size(one)?, size(two)) {
+        (Some(one_size), Ok(Some(two_size))) if one_size == two_size => {
+            Ok(fs::read(one)? == fs::read(two)?)
+        }
+        _ => Ok(false),
+    }
 }
 
 fn in_staging(
@@ -202,22 +271,21 @@ fn in_staging(
     fresh: &Fresh<'_>,
     starting: &(dyn Fn(&Estimate) + Sync),
 ) -> Result<Outcome> {
-    let path = Staging::path_for(fresh.datadir)?;
-    let is_new = fs::symlink_metadata(&path).is_err();
-    let staging = Staging::open(path.clone())?;
-    // Another process can have made it in the meantime, but then it held the lock first and has
-    // left more than that.
-    let only_lock = || -> Result<bool> { Ok(fs::read_dir(&staging.path)?.count() == 1) };
-    if is_new && only_lock()? {
+    let staging = Staging::open(Staging::path_for(fresh.datadir)?)?;
+    // It is new, or its deletion was interrupted at the very end.
+    if fs::read_dir(&staging.path)?.count() == 1 {
         staging.write(AUTO, AUTO_TEXT)?;
     }
-    ensure!(is_ours(&staging)?, "{NOT_OURS}: {}", path.display());
+    contents(&staging, fresh.datadir)?;
     // A process that ended just before the exchange has linked the datadir's lock.
     staging.remove(&format!("archive/{DATADIR_LOCK_FILENAME}"))?;
     let result = attempt(settings, fresh, starting, &staging);
     // Snap sync needs the space, and the old datadir is in there after a success.
-    if let Err(err) = staging.delete() {
-        eprintln!("clone: could not delete {}: {err:#}", path.display());
+    if let Err(err) = delete(&staging, fresh.datadir) {
+        eprintln!(
+            "clone: could not delete {}: {err:#}",
+            staging.path.display()
+        );
     }
     result
 }
@@ -292,7 +360,11 @@ fn attempt(
     let limit = estimate.fetch_limit();
     let source = source.until(Instant::now() + limit);
     let limit = Some(limit);
-    complete(&args, &source, &node, staging, &ready, limit, &replace).map(Outcome::Cloned)
+    let publish = |build: &Path, datadir: &Path| {
+        let _turn = fresh.exchange.lock().unwrap_or_else(|err| err.into_inner());
+        replace(build, datadir)
+    };
+    complete(&args, &source, &node, staging, &ready, limit, &publish).map(Outcome::Cloned)
 }
 
 /// Bytes per second that the source delivers to as many connections as the download uses.
@@ -391,15 +463,20 @@ fn replace(build: &Path, datadir: &Path) -> Result<()> {
         if entry.file_type()?.is_socket() {
             sockets.push(name.into());
         } else if name != DATADIR_LOCK_FILENAME {
-            let mode = entry.metadata()?.permissions().mode() & 0o777;
-            let mut copy = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(mode)
-                .open(build.join(&name))
-                .with_context(|| format!("keep {}", entry.path().display()))?;
-            std::io::copy(&mut File::open(entry.path())?, &mut copy)?;
-            copy.sync_all()?;
+            let (from, to) = (entry.path(), build.join(&name));
+            // Complete or not there at all, so that an interrupted start leaves nothing unknown.
+            let mut copy = tempfile::Builder::new()
+                .prefix(TEMPORARY)
+                .tempfile_in(parent(build))?;
+            std::io::copy(&mut File::open(&from)?, &mut copy)?;
+            copy.as_file()
+                .set_permissions(entry.metadata()?.permissions())?;
+            copy.as_file().sync_all()?;
+            if let Err(err) = copy.persist_noclobber(&to) {
+                // An interrupted start may have copied it already.
+                ensure!(is_same(&from, &to)?, "keep {}: {err}", from.display());
+                fs::set_permissions(&to, entry.metadata()?.permissions())?;
+            }
         }
     }
     // The caller keeps its lock, and so does everyone who has the file open: it stays the same file.
@@ -507,16 +584,85 @@ mod tests {
         std::os::unix::fs::symlink(tmp.path(), path.join("archive"))?;
         assert!(clean_up(&datadir).is_err());
         fs::remove_file(path.join("archive"))?;
-        fs::create_dir(path.join("archive"))?;
-        fs::write(path.join("archive/ethrexdb.dat"), "")?;
+        fs::create_dir_all(path.join("archive/chain_history"))?;
+        fs::create_dir(path.join("exchange-1"))?;
+        // At any depth, and also if the name looks almost right.
+        for name in [
+            "archive/important.txt",
+            "archive/ethrexdb.dat.backup",
+            "archive/chain_history/notes",
+            "archive/chain_history/manifest.bin/notes",
+            "archive/other/ethrexdb.dat",
+            "exchange-1/notes",
+            "build/ethrexdb.dat",
+            ".tmp-mine",
+        ] {
+            let file = path.join(name);
+            let made = !parent(&file).exists();
+            fs::create_dir_all(parent(&file))?;
+            fs::write(&file, "mine")?;
+            let err = clean_up(&datadir).unwrap_err().to_string();
+            assert!(err.contains("did not make it"), "{err}");
+            assert_eq!(fs::read(&file)?, b"mine");
+            assert!(path.join(AUTO).exists());
+            fs::remove_file(&file)?;
+            if made {
+                fs::remove_dir(parent(&file))?;
+            }
+        }
+        for name in [
+            "manifest",
+            ".ethrex-clone-tmp-123456",
+            "archive/ethrexdb.dat",
+            "archive/ethrexdb.code",
+            "archive/metadata.json",
+            "archive/chain_history/manifest.bin",
+            "archive/chain_history/seg-000000.dat",
+        ] {
+            fs::write(path.join(name), "")?;
+        }
+        // The former datadir after the exchange. What it holds is not lost.
+        fs::create_dir(&datadir)?;
+        fs::write(path.join("archive/node.key"), "old")?;
+        assert!(clean_up(&datadir).is_err());
+        fs::write(datadir.join("node.key"), "new")?;
+        assert!(clean_up(&datadir).is_err());
+        fs::write(datadir.join("node.key"), "old")?;
         assert!(clean_up(&datadir)?);
         assert!(!path.exists());
+        assert_eq!(fs::read(datadir.join("node.key"))?, b"old");
+        Ok(())
+    }
+
+    #[test]
+    fn a_pipe_in_the_place_of_the_lock_does_not_block() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let datadir = tmp.path().join("node");
+        let path = Staging::path_for(&datadir)?;
+        drop(Staging::open(path.clone())?);
+        fs::write(path.join(AUTO), "mine")?;
+        fs::remove_file(path.join("lock"))?;
+        let made = std::process::Command::new("mkfifo")
+            .arg(path.join("lock"))
+            .status()?;
+        assert!(made.success());
+        assert!(clean_up(&datadir).is_err());
+        // Also with someone at the other end.
+        let _reader = File::options()
+            .read(true)
+            .write(true)
+            .open(path.join("lock"))?;
+        let err = clean_up(&datadir).unwrap_err().to_string();
+        assert!(err.contains("is not a file"), "{err}");
         Ok(())
     }
 
     #[test]
     fn a_datadir_is_replaced_with_its_small_files() -> Result<()> {
-        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::os::unix::{
+            fs::PermissionsExt,
+            net::{UnixListener, UnixStream},
+        };
         let tmp = tempfile::tempdir()?;
         let (datadir, build) = (tmp.path().join("node"), tmp.path().join("build"));
         fs::create_dir(&datadir)?;
@@ -529,6 +675,8 @@ mod tests {
         fs::write(datadir.join("node.key"), "secret")?;
         fs::set_permissions(datadir.join("node.key"), fs::Permissions::from_mode(0o600))?;
         let _listener = UnixListener::bind(datadir.join("node.sock"))?;
+        // An earlier start came this far.
+        fs::write(build.join("node.key"), "secret")?;
         replace(&build, &datadir)?;
         assert_eq!(fs::read(datadir.join("ethrexdb.dat"))?, b"new");
         // Still locked.
