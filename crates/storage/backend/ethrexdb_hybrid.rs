@@ -498,6 +498,10 @@ fn remove_pivot_recovery_files(
     fsync_dir(dir)
 }
 
+/// How long [`safe_remove_prev_state_backup`] waits for somebody else's lock.
+#[cfg(unix)]
+const PREV_STATE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Safely removes an orphaned or superseded `ethrexdb.dat.prev` backup only after proving it is a
 /// non-symlinked regular file (not an active same-process `LOCK` inode) and either matches
 /// `expected_self_inode` (our own live active state hard link whose `flock` is held by this
@@ -530,12 +534,19 @@ fn safe_remove_prev_state_backup(
         #[cfg(unix)]
         {
             use rustix::fs::{FlockOperation, flock};
-            flock(&f, FlockOperation::NonBlockingLockExclusive).map_err(|e| {
-                StoreError::Custom(format!(
-                    "refusing to remove actively locked file at previous state backup {}: {e}",
-                    prev_path.display()
-                ))
-            })?;
+            // Something may hold the lock for a moment: a read-only mount that inspects the
+            // datadir, or a process that is just being spawned and inherited our own descriptor.
+            // That must not fail the last step of a snap sync.
+            let started = std::time::Instant::now();
+            while let Err(e) = flock(&f, FlockOperation::NonBlockingLockExclusive) {
+                if e != rustix::io::Errno::WOULDBLOCK || started.elapsed() > PREV_STATE_LOCK_WAIT {
+                    return Err(StoreError::Custom(format!(
+                        "refusing to remove actively locked file at previous state backup {}: {e}",
+                        prev_path.display()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
         if meta.len() >= 8 {
             use std::io::Read as _;
