@@ -94,6 +94,8 @@ pub mod instant;
 pub mod integrity;
 pub mod journal;
 mod layering;
+#[cfg(feature = "ethrexdb")]
+pub mod merkle_audit;
 pub mod migrations;
 pub mod offline_import;
 mod recent_headers;
