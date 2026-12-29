@@ -7634,13 +7634,21 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             // cut the file and write an index of what the page cache still shows.
             if let Ok(real) = std::fs::canonicalize(&code_path) {
                 let marker = CodeSlab::taint_path_for(&real);
-                if !matches!(std::fs::symlink_metadata(&marker), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-                {
-                    return Err(StoreError::Custom(format!(
-                        "bytecode file {} may be missing writes: {} exists. Reboot or remount the file system and check the storage before removing it",
-                        real.display(),
-                        marker.display()
-                    )));
+                match std::fs::symlink_metadata(&marker) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(StoreError::Custom(format!(
+                            "cannot tell whether {} exists: {e}",
+                            marker.display()
+                        )));
+                    }
+                    Ok(_) => {
+                        return Err(StoreError::Custom(format!(
+                            "bytecode file {} may be missing writes: {} exists. Reboot or remount the file system and check the storage before removing it",
+                            real.display(),
+                            marker.display()
+                        )));
+                    }
                 }
             }
             if let Some((floor_bytes, floor_codes, floor_digest)) = persisted_code_slab_floor {

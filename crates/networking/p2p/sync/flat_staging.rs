@@ -6544,6 +6544,53 @@ impl Drop for StreamingV6BulkCoordinator {
     }
 }
 
+/// The scrub of all stored bytecodes on a thread of its own, which is over when this is dropped.
+struct CodeScrub(Option<std::thread::JoinHandle<(Result<(), StoreError>, u64)>>);
+
+impl CodeScrub {
+    fn run(store: &Store) -> (Result<(), StoreError>, u64) {
+        let started = Instant::now();
+        let scrubbed = store.scrub_code_slab_on_disk();
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        (scrubbed, elapsed_ms)
+    }
+
+    fn start(store: Store) -> Self {
+        Self(
+            std::thread::Builder::new()
+                .name("v6-codeslab-scrub".to_string())
+                .spawn(move || Self::run(&store))
+                .ok(),
+        )
+    }
+
+    /// The result of the scrub in `early`, or of one that runs now if there is none.
+    fn finish(early: &Mutex<Option<Self>>, store: &Store) -> (Result<(), StoreError>, u64) {
+        let handle = early
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|scrub| scrub.0.take());
+        match handle {
+            Some(handle) => handle.join().unwrap_or_else(|_| {
+                (
+                    Err(StoreError::Custom("bytecode scrub panicked".to_string())),
+                    0,
+                )
+            }),
+            None => Self::run(store),
+        }
+    }
+}
+
+impl Drop for CodeScrub {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 impl StreamingV6BulkCoordinator {
     #[allow(clippy::too_many_arguments)]
     fn spawn_bg_workers_for(
@@ -7379,6 +7426,13 @@ impl StreamingV6BulkCoordinator {
         SyncError,
     > {
         let total_t0 = Instant::now();
+        // Every required bytecode is stored by now and none is written before the activation, so the scrub
+        // can go on beside all that follows.
+        let early_scrub = Mutex::new(
+            reconciled
+                .is_some()
+                .then(|| CodeScrub::start(self.store.clone())),
+        );
         // Step 1: Stop background workers immediately so remaining shards burst at full
         // `max_workers` (32 on UTILITY / 8 on SIGMA) rather than draining at 2–4 threads (or wait
         // for them if they already are that many, see `build_rest_in_background`),
@@ -7702,12 +7756,13 @@ impl StreamingV6BulkCoordinator {
             let burst_staging_err_ref: &Arc<Mutex<Option<SyncError>>> = &burst_staging_err;
             let scrub_err_ref: &Mutex<Option<SyncError>> = &scrub_err;
             let scrub_ms_ref: &AtomicU64 = &scrub_ms_atomic;
+            let early_scrub_ref = &early_scrub;
 
             std::thread::scope(|scope| {
                 let abort_flag_scrub = &abort_flag;
                 let run_scrub = move || {
-                    let t0 = Instant::now();
-                    if let Err(err) = store_ref.scrub_code_slab_on_disk() {
+                    let (scrubbed, elapsed_ms) = CodeScrub::finish(early_scrub_ref, store_ref);
+                    if let Err(err) = scrubbed {
                         abort_flag_scrub.store(true, Ordering::Release);
                         if let Ok(mut slot) = scrub_err_ref.lock()
                             && slot.is_none()
@@ -7717,10 +7772,7 @@ impl StreamingV6BulkCoordinator {
                             )));
                         }
                     }
-                    scrub_ms_ref.store(
-                        u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
-                        Ordering::Release,
-                    );
+                    scrub_ms_ref.store(elapsed_ms, Ordering::Release);
                 };
                 let scrub_handle = std::thread::Builder::new()
                     .name("v6-codeslab-scrub".to_string())
@@ -7825,13 +7877,13 @@ impl StreamingV6BulkCoordinator {
         } else {
             // All 256 shards were pre-built cleanly: still run mandatory uncached on-disk
             // `CodeSlab::scrub_all()` right before stitching/publication.
-            let scrub_t0 = Instant::now();
-            self.store.scrub_code_slab_on_disk().map_err(|err| {
+            let (scrubbed, elapsed_ms) = CodeScrub::finish(&early_scrub, &self.store);
+            scrubbed.map_err(|err| {
                 SyncError::FileSystem(format!(
                     "ethrexdb CodeSlab integrity scrub failed before pivot activation: {err}"
                 ))
             })?;
-            u64::try_from(scrub_t0.elapsed().as_millis()).unwrap_or(u64::MAX)
+            elapsed_ms
         };
         let burst_ms = u64::try_from(burst_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
 
