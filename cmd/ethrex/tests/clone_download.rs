@@ -2382,6 +2382,7 @@ async fn an_older_database_is_verified_on_request() {
     drop(store);
     failed(run_node(&chain, "replaced", &ask), "has begun to replace");
     assert_eq!(record(&replaced), None);
+    assert!(!Verification::is_requested(&replaced).unwrap());
     // A reorg can replace the block, as long as that is not final.
     copy_tree(&chain.path("node"), &chain.path("reorged"));
     let reorged = chain.path("reorged/chain-1729");

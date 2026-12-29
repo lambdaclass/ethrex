@@ -339,7 +339,14 @@ fn has_blocks(datadir: &Path) -> bool {
     let history = datadir.join(ethrex_storage::CHAIN_HISTORY_SUBDIR);
     history.try_exists().unwrap_or(true)
         && match latest() {
-            Ok(latest) => latest.is_some_and(|latest| latest > 0),
+            Ok(Some(latest)) => latest > 0,
+            // A new one that was not finished, unless there is a state.
+            Ok(None) => !matches!(
+                ethrex_storage::validate_ethrexdb_state_file_readonly(datadir),
+                ethrex_storage::EthrexDbStateIntegrity::Ok {
+                    head: None | Some((_, 0, ..))
+                }
+            ),
             Err(err) => {
                 info!("--verify-database: the history has to be repaired first: {err}");
                 true
@@ -360,6 +367,13 @@ pub fn request_with_lock(datadir: &Path) -> Result<(), StoreError> {
 /// datadir. Returns whether there is.
 pub fn request_if_needed(datadir: &Path) -> Result<bool, StoreError> {
     let needed = Verification::read(datadir)?.is_none() && has_blocks(datadir);
+    if needed && !Verification::is_requested(datadir)? {
+        // Before anything changes. If the history cannot be read now, opening the database finds out.
+        let history = ethrex_storage::offline_import::HistoryArchive::open(datadir);
+        if history.is_ok_and(|history| history.is_snap_recovery_in_progress().unwrap_or(false)) {
+            return Err(StoreError::Custom(ethrex_storage::REPLACEMENT_BEGUN.into()));
+        }
+    }
     if needed {
         Verification::request(datadir)?;
     }
@@ -372,10 +386,6 @@ pub async fn verify_existing(
     datadir: &Path,
     had_blocks: bool,
 ) -> Result<(), StoreError> {
-    // That goes on without the option, so nothing may ask for it again.
-    if store.is_snap_recovery_in_progress()? {
-        Verification::clear_request(datadir)?;
-    }
     let started = store.verify_existing(had_blocks).await?;
     Verification::clear_request(datadir)?;
     match started {

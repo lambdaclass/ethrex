@@ -3815,6 +3815,9 @@ impl std::fmt::Debug for OverlaySwapHook {
     }
 }
 
+/// Why a database cannot be verified: both would wait for the other for ever.
+pub const REPLACEMENT_BEGUN: &str = "a snap sync has begun to replace this database, so there is nothing to verify yet. Start without --verify-database and let it finish: the node verifies what it downloads. If there is a file verification.request in the datadir, delete it before";
+
 /// Key in `MISC_VALUES` persisted while a destructive Snap state recovery is actively
 /// overwriting on-disk state trie nodes, and atomically deleted when the recovered pivot
 /// is canonically published via [`Store::forkchoice_update_from_snap_locked`].
@@ -5763,9 +5766,7 @@ impl Store {
         }
         // Each would wait for the other for ever.
         if self.is_snap_recovery_in_progress()? {
-            return Err(StoreError::Custom(
-                "a snap sync has begun to replace this database, so there is nothing to verify yet. Start without --verify-database and let it finish: the node verifies what it downloads".into(),
-            ));
+            return Err(StoreError::Custom(REPLACEMENT_BEGUN.into()));
         }
         let Some((number, hash, _)) = self.inline_merkle_v2_durable_head_block() else {
             return Err(StoreError::Custom(

@@ -287,6 +287,15 @@ impl HistoryArchive {
         Ok(Self { small, view })
     }
 
+    /// Whether a snap sync has begun to replace the state of this database, and has not ended.
+    pub fn is_snap_recovery_in_progress(&self) -> Result<bool, StoreError> {
+        let mark = self.small.get(
+            crate::api::tables::MISC_VALUES,
+            crate::store::SNAP_RECOVERY_IN_PROGRESS_KEY,
+        )?;
+        Ok(mark.is_some())
+    }
+
     /// The newest canonical block, as the last process left it.
     pub fn latest_block_number(&self) -> Result<Option<BlockNumber>, StoreError> {
         let key = chain_data_key(ChainDataIndex::LatestBlockNumber);
