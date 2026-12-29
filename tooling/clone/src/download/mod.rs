@@ -576,9 +576,9 @@ fn attempt(
             None => None,
             Some((slots, objects)) => {
                 // Kept in a file until the end, so that a resumed download has it.
-                let table = std::slice::from_ref(&slots);
-                fetch::download(source, &staging.path, table, None, args.jobs)?;
-                let table = fs::read(staging.join(SLOTS_FILENAME))?;
+                let files = std::slice::from_ref(&slots);
+                fetch::download(source, &staging.path, files, None, args.jobs)?;
+                let table = fetch::read_back(&staging.path, &slots)?;
                 Some(fetch::Smaller {
                     objects,
                     slots: parse_slots(table),

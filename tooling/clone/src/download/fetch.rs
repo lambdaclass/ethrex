@@ -11,6 +11,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::Path,
@@ -27,6 +28,35 @@ const FIRST_DELAY: Duration = Duration::from_millis(500);
 const MAX_DELAY: Duration = Duration::from_secs(30);
 /// How often written data is sent to the disk, so that little is left to do at the end.
 const SYNC_EVERY: Duration = Duration::from_secs(2);
+/// Files that may be open at a time only because their data is not synced yet.
+const MAX_UNSYNCED: usize = 64;
+
+/// Files with data that may not be on the disk yet. The system reports a failed write to handles that
+/// were open at the time, so each file keeps the handle it was written with until it is synced.
+#[derive(Default)]
+struct Unsynced(Mutex<HashMap<usize, File>>);
+
+impl Unsynced {
+    /// Take over a file after a write to it.
+    fn add(&self, index: usize, file: File) -> Result<()> {
+        let mut files = self.0.lock().map_err(|_| anyhow!("worker panicked"))?;
+        // An older handle also sees everything that happens to the file from then on.
+        if !files.contains_key(&index) && files.len() >= MAX_UNSYNCED {
+            drop(files);
+            return Ok(file.sync_data()?);
+        }
+        files.entry(index).or_insert(file);
+        Ok(())
+    }
+
+    fn sync(&self) -> Result<()> {
+        let files = self.0.lock().map_err(|_| anyhow!("worker panicked"))?;
+        let files = std::mem::take(&mut *{ files });
+        files
+            .into_values()
+            .try_for_each(|file| Ok(file.sync_data()?))
+    }
+}
 
 /// Run `work` until it succeeds, retrying what may pass.
 pub(super) fn with_retry<T>(
@@ -194,14 +224,16 @@ pub(super) fn download(
     let (done, fetched) = (AtomicU64::new(0), AtomicU64::new(0));
     let failure: Mutex<Option<anyhow::Error>> = Mutex::new(None);
     let spent = Spent::default();
-    let unsynced: Vec<_> = files.iter().map(|_| AtomicBool::new(false)).collect();
+    let unsynced = Unsynced::default();
     let work = |chunk: &Chunk<'_>| -> Result<()> {
         let file = open(dir, &files[chunk.file].name)?;
         if !is_present(&file, chunk)? {
             let (data, bytes) = get_chunk(source, chunk, smaller, &stop, &spent)?;
             count(&spent.writing, || file.write_all_at(&data, chunk.offset))
                 .with_context(|| format!("write {}", files[chunk.file].name))?;
-            unsynced[chunk.file].store(true, Ordering::Release);
+            unsynced
+                .add(chunk.file, file)
+                .with_context(|| format!("sync {}", files[chunk.file].name))?;
             fetched.fetch_add(bytes, Ordering::Relaxed);
         }
         done.fetch_add(chunk.len, Ordering::Relaxed);
@@ -213,17 +245,7 @@ pub(super) fn download(
             slot.get_or_insert(err);
         }
     };
-    let sync = || {
-        unsynced.iter().zip(files).try_for_each(|(unsynced, file)| {
-            if unsynced.swap(false, Ordering::Acquire) {
-                let name = &file.name;
-                open(dir, name)?
-                    .sync_data()
-                    .with_context(|| format!("sync {name}"))?;
-            }
-            Ok(())
-        })
-    };
+    let sync = || unsynced.sync().context("write the downloaded files");
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..jobs.min(chunks.len()))
             .map(|_| {
@@ -321,6 +343,19 @@ fn get_chunk(
     // The object is what the manifest names, so fetching it again would not help.
     let data = data.ok_or_else(|| bad(format!("object {id} does not hold its chunk")))?;
     Ok((data, *bytes))
+}
+
+/// Read a small file that [`download`] completed, and check it again: what it is used for could not
+/// tell a damaged disk from a bad snapshot.
+pub(super) fn read_back(dir: &Path, file: &Sidecar) -> Result<Vec<u8>> {
+    let data = fs::read(dir.join(&file.name))?;
+    let ids = data.chunks(CHUNK).map(digest);
+    ensure!(
+        data.len() as u64 == file.bytes && ids.eq(file.chunks.iter().cloned()),
+        "{} changed on disk",
+        file.name
+    );
+    Ok(data)
 }
 
 /// Whether the archive still holds exactly what the manifest says.

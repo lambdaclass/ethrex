@@ -179,11 +179,13 @@ fn downloads_resume_and_repair() -> Result<()> {
     assert_eq!(fs::read(tmp.path().join("big"))?, contents);
     assert_eq!(fs::read(tmp.path().join("empty"))?, b"");
     assert!(fetch::is_intact(tmp.path(), &files)?);
+    assert_eq!(fetch::read_back(tmp.path(), &files[0])?, contents);
     let mut damaged = contents.clone();
     damaged[CHUNK + 5] ^= 1;
     damaged.extend_from_slice(b"trailing");
     fs::write(tmp.path().join("big"), damaged)?;
     assert!(!fetch::is_intact(tmp.path(), &files)?);
+    assert!(fetch::read_back(tmp.path(), &files[0]).is_err());
     fetch::download(&source, tmp.path(), &files, None, 4)?;
     assert_eq!(requests.load(Ordering::SeqCst), 5);
     assert_eq!(fs::read(tmp.path().join("big"))?, contents);
@@ -192,6 +194,27 @@ fn downloads_resume_and_repair() -> Result<()> {
     fs::remove_file(tmp.path().join("big"))?;
     std::os::unix::fs::symlink("/dev/null", tmp.path().join("big"))?;
     assert!(fetch::download(&source, tmp.path(), &files, None, 1).is_err());
+    Ok(())
+}
+
+/// More files than may wait for a sync at a time.
+#[test]
+fn many_small_files_are_downloaded() -> Result<()> {
+    let files: Vec<_> = (0..300)
+        .map(|index| Sidecar {
+            name: format!("file {index}"),
+            bytes: 8,
+            chunks: vec![digest(&u64::to_le_bytes(index))],
+        })
+        .collect();
+    let objects: HashMap<String, [u8; 8]> = (0..300)
+        .map(|index| (format!("/{}", files[index].chunks[0]), index.to_le_bytes()))
+        .collect();
+    let address = serve(move |path, _, stream| reply(stream, "200 OK", &objects[path]));
+    let source = HttpSource::new(&address)?;
+    let tmp = tempfile::tempdir()?;
+    fetch::download(&source, tmp.path(), &files, None, 8)?;
+    assert!(fetch::is_intact(tmp.path(), &files)?);
     Ok(())
 }
 
