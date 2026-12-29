@@ -1934,11 +1934,19 @@ pub async fn init_l1(
     // `migrate_datadir_if_needed` skip migrating an existing unsuffixed database).
     if !is_memory_datadir(&datadir) && opts.datadir != datadir && opts.datadir.exists() {
         let _base_migration_lock = crate::labs_self_heal::DatadirLock::try_acquire(&opts.datadir)?;
-        // The migration moves everything, so the request goes along. One that is new and stays behind was
-        // not for the database of this start.
+        // The migration moves everything, so the request goes along. A database that stays is not the one of
+        // this start.
         #[cfg(feature = "ethrexdb")]
-        let requested =
-            opts.verify_database && crate::verification::request_if_needed(&opts.datadir)?.1;
+        if opts.verify_database
+            && assess_legacy_datadir_migration_readonly(
+                &opts.datadir,
+                &datadir,
+                Some(genesis.config.chain_id),
+                opts.no_migrate,
+            )?
+        {
+            crate::verification::request_if_needed(&opts.datadir)?;
+        }
         migrate_datadir_if_needed_with_chain_id(
             &opts.datadir,
             &datadir,
@@ -1946,10 +1954,6 @@ pub async fn init_l1(
             genesis.config.chain_id,
             opts.no_migrate,
         )?;
-        #[cfg(feature = "ethrexdb")]
-        if requested {
-            ethrex_storage::verification::Verification::clear_request(&opts.datadir)?;
-        }
     }
 
     // Refuse traversing a symlinked network-suffixed subdirectory (e.g. `<base>/mainnet -> /other`).
@@ -1986,7 +1990,7 @@ pub async fn init_l1(
     #[cfg(feature = "ethrexdb")]
     let had_blocks = opts.verify_database
         && !is_memory_datadir(&datadir)
-        && crate::verification::request_if_needed(&datadir)?.0;
+        && crate::verification::request_if_needed(&datadir)?;
 
     display_chain_initialization(&genesis);
     debug!("Preloading KZG trusted setup");

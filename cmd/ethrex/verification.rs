@@ -357,10 +357,13 @@ pub fn request_with_lock(datadir: &Path) -> Result<(), StoreError> {
 }
 
 /// Note durably that a database from before the gate is to be verified, if there is one with blocks in this
-/// datadir. Returns whether there is, and whether it was noted just now.
-pub fn request_if_needed(datadir: &Path) -> Result<(bool, bool), StoreError> {
+/// datadir. Returns whether there is.
+pub fn request_if_needed(datadir: &Path) -> Result<bool, StoreError> {
     let needed = Verification::read(datadir)?.is_none() && has_blocks(datadir);
-    Ok((needed, needed && Verification::request(datadir)?))
+    if needed {
+        Verification::request(datadir)?;
+    }
+    Ok(needed)
 }
 
 /// What `--verify-database` does: mark a database from before the gate as not verified, once.

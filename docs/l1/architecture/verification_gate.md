@@ -79,16 +79,16 @@ A crash between any of these steps leads to the same end.
 
 A database without a record is used as before. With `--verify-database` its operator asks for the same
 checks: the start writes a record for the state on disk, and the gate closes until they have passed. Before
-it changes anything, it notes the request in `verification.request`, so that a start that fails or is killed
-after that does not lose it. One that ends before has changed nothing, and has to be asked again. That happens once, and goes on after a restart, also without the option. A validator on that node does not
-attest meanwhile. If a reorg replaces that block before it is final, the verification begins again with the
+it changes the database, moves it or opens it for writing, it notes the request in `verification.request`, so
+that a start that fails or is killed after that does not lose it. One that ends before has done nothing to the
+database, and has to be asked again. That happens once, and goes on after a restart, also without the
+option. A validator on that node does not attest meanwhile. If a reorg replaces that block before it is final, the verification begins again with the
 state that is on disk then. The checks need 64 blocks after the state on disk, some of which the start may execute
 again, and finality for its block. On Mainnet expect up to about 13 minutes, and longer on a slow machine.
 
 From the start that asks for it until the checks have passed, such a database is never deleted, also not
 by an automatic reset, by dev mode or by a snap sync that would take its place. The node uses full sync
-meanwhile. If a check fails, the node stops, and
-later starts refuse it until it is restored or deleted. Once all checks have passed, it is treated like
+meanwhile. If a check fails, the node stops, and later starts refuse it until it is restored or deleted. Once all checks have passed, it is treated like
 any other database again: a node that was off for too long can use snap sync.
 
 ## Order of the methods
