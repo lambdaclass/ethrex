@@ -177,7 +177,8 @@ Rebuilding a Mainnet snapshot costs about as much as everything else together. A
 trusts the publisher can skip it. `pack-dir --signing-key` signs a statement with Ed25519. It holds
 the ID of the directory manifest, whose hashes fix every byte of every file, the first block with
 checked body and receipts, the chain configuration, and the data epoch of the publisher's node
-record. The signed text is `ethrex clone snapshot v2`, a line break and the statement's JSON.
+record. It also says whether the publisher's node knew the block to be final, which only
+`--syncmode auto` relies on. The signed text is `ethrex clone snapshot v2`, a line break and the statement's JSON.
 `pack-dir` signs only after all its checks of the source passed.
 
 With `--trusted-key` the client

@@ -17,6 +17,8 @@ use std::{
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest wait for response headers or for the next bytes of a body.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The same two limits while deciding whether to download at all.
+const QUICK_TIMEOUT: Duration = Duration::from_secs(4);
 /// Longest time to send one object of at most 16 MiB and get the answer.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 /// Slowest average transfer, in bytes per second, once `IDLE_TIMEOUT` has passed.
@@ -76,14 +78,18 @@ pub(crate) fn is_loopback(url: &Url) -> bool {
 /// A client that talks to the host of `url` only: a redirect is an answer, not an instruction.
 /// A proxy from the environment is used, but never between this machine and itself.
 pub(crate) fn client(url: &Url) -> Result<Client> {
+    client_with(url, CONNECT_TIMEOUT, IDLE_TIMEOUT)
+}
+
+fn client_with(url: &Url, connect: Duration, idle: Duration) -> Result<Client> {
     let mut builder = Client::builder();
     if is_loopback(url) {
         builder = builder.no_proxy();
     }
     Ok(builder
-        .connect_timeout(CONNECT_TIMEOUT)
+        .connect_timeout(connect)
         // The blocking client applies this to each wait, not to the whole transfer.
-        .timeout(IDLE_TIMEOUT)
+        .timeout(idle)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("ethrex-clone")
         .build()?)
@@ -145,6 +151,15 @@ impl HttpSource {
             base: url,
             credentials,
         })
+    }
+
+    /// The same source for a preflight: short timeouts, and one more try at most.
+    pub(crate) fn quick(&self) -> Result<Quick> {
+        Ok(Quick(Self {
+            client: client_with(&self.base, QUICK_TIMEOUT, QUICK_TIMEOUT)?,
+            base: self.base.clone(),
+            credentials: self.credentials.clone(),
+        }))
     }
 
     pub(crate) fn base(&self) -> &Url {
@@ -227,6 +242,49 @@ impl HttpSource {
     }
 }
 
+/// See [`HttpSource::quick`].
+pub(crate) struct Quick(HttpSource);
+
+impl Quick {
+    /// Read an object only to see how fast it comes. Reports what arrives before `until`.
+    pub(crate) fn probe(
+        &self,
+        name: &str,
+        until: Instant,
+        arrived: &(dyn Fn(u64) + Sync),
+    ) -> Result<(), FetchError> {
+        let source = &self.0;
+        let mut response = source.send(Method::GET, &source.url(name), &[], Vec::new())?;
+        let mut buf = vec![0; 64 * 1024];
+        while Instant::now() < until {
+            let n = response.read(&mut buf).map_err(FetchError::retry)?;
+            if n == 0 {
+                break;
+            }
+            arrived(n as u64);
+        }
+        Ok(())
+    }
+}
+
+impl Source for Quick {
+    fn get(&self, name: &str, limit: u64) -> Result<Vec<u8>, FetchError> {
+        self.0
+            .get(name, limit)
+            .or_else(|err| {
+                if err.retry {
+                    self.0.get(name, limit)
+                } else {
+                    Err(err)
+                }
+            })
+            .map_err(|err| FetchError {
+                retry: false,
+                ..err
+            })
+    }
+}
+
 impl Source for HttpSource {
     fn get(&self, name: &str, limit: u64) -> Result<Vec<u8>, FetchError> {
         let response = self.send(Method::GET, &self.url(name), &[], Vec::new())?;
@@ -240,6 +298,7 @@ impl Source for HttpSource {
     }
 }
 
+#[derive(Clone)]
 struct Credentials {
     access_key: String,
     secret_key: String,

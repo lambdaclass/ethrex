@@ -1789,6 +1789,15 @@ pub async fn init_l1(
     P2PContext,
     &'static str,
 )> {
+    // From here on it is a node with snap sync, that may find its datadir filled below.
+    #[cfg_attr(
+        not(all(feature = "ethrexdb", target_os = "linux")),
+        allow(unused_variables)
+    )]
+    let auto_sync = opts.syncmode == SyncMode::Auto;
+    if auto_sync {
+        opts.syncmode = SyncMode::Snap;
+    }
     let network = get_network(&opts);
     // Validate genesis ONCE up front and derive `datadir` strictly from that validated genesis so
     // a transient read/decode failure on a custom `--network <path>` can never collapse
@@ -1879,7 +1888,8 @@ pub async fn init_l1(
     // Acquire an OS-enforced, lifetime-scoped datadir lock on the effective datadir BEFORE any
     // destructive recovery or DB open so overlapping startups or concurrent CLI tools can never
     // mutate or wipe files underneath a live process.
-    let datadir_lock = if !is_memory_datadir(&datadir) {
+    #[cfg_attr(not(all(feature = "ethrexdb", target_os = "linux")), allow(unused_mut))]
+    let mut datadir_lock = if !is_memory_datadir(&datadir) {
         init_datadir(&datadir);
         Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
     } else {
@@ -2202,6 +2212,28 @@ pub async fn init_l1(
             })?;
         drop((udp_probe, tcp_probe));
     }
+
+    // All settings are valid and the ports are free, so nothing silly can fail after a download.
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    let (storage_policy, requested_epoch) =
+        if crate::auto_sync::bootstrap(auto_sync, &opts, &datadir, &genesis, &mut datadir_lock)
+            .await?
+        {
+            // What the datadir holds now decides over the data epoch.
+            let policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
+                &datadir,
+                false,
+                opts.storage_backend
+                    .map(crate::cli::StorageBackendArg::as_str),
+                &opts.syncmode,
+                opts.dev,
+                &opts.self_heal_config,
+            )?;
+            let epoch = policy.data_epoch.clone();
+            (policy, epoch)
+        } else {
+            (storage_policy, requested_epoch)
+        };
 
     let prepare_outcome = if let Some(ref lock) = datadir_lock {
         crate::labs_self_heal::prepare_datadir_for_l1_policy_checked(

@@ -351,7 +351,7 @@ mod download;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
 mod sign;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
-pub use download::Host;
+pub use download::{Host, bootstrap};
 
 /// The caller may be inside an async runtime, where neither the blocking HTTP client nor another
 /// runtime can be used.

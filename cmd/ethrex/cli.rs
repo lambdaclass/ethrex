@@ -506,8 +506,10 @@ pub struct Options {
         env = "ETHREX_CODE_CACHE_SIZE"
     )]
     pub code_cache_size: Option<u64>,
-    #[arg(long = "syncmode", default_value = "snap", value_name = "SYNC_MODE", value_parser = utils::parse_sync_mode, help = "The way in which the node will sync its state.", long_help = "Can be \"full\", \"snap\", or \"witness\" (Instant Sync: stateless witness validation + background snap sync) with \"snap\" as default value.", help_heading = "P2P options", env = "ETHREX_SYNCMODE")]
+    #[arg(long = "syncmode", default_value = "auto", value_name = "SYNC_MODE", value_parser = utils::parse_sync_mode, help = "The way in which the node will sync its state.", long_help = "Can be \"auto\", \"full\", \"snap\", or \"witness\" (Instant Sync: stateless witness validation + background snap sync), with \"auto\" as default value. \"auto\" starts a fresh node from a signed snapshot if --snapshot.url and --snapshot.key are set and that is clearly faster, and is \"snap\" otherwise.", help_heading = "P2P options", env = "ETHREX_SYNCMODE")]
     pub syncmode: SyncMode,
+    #[command(flatten)]
+    pub snapshot: crate::auto_sync::SnapshotOptions,
     #[arg(
         long = "snap-version",
         default_value = "auto",
@@ -1205,6 +1207,7 @@ impl Default for Options {
             history_cache_size: None,
             code_cache_size: None,
             syncmode: Default::default(),
+            snapshot: Default::default(),
             snap_version: Default::default(),
             history_chain: Default::default(),
             history_transactions: Default::default(),

@@ -28,6 +28,8 @@ pub(crate) struct Statement {
     pub(crate) chain_config: ChainConfig,
     /// The data epoch in the publisher's node record. A node of another epoch discards such data.
     pub(crate) data_epoch: Option<String>,
+    /// Whether the publisher's node knew the snapshot's block to be final.
+    pub(crate) finalized: bool,
 }
 
 /// Keeps signatures from being valid for anything else.
@@ -149,6 +151,7 @@ MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC
                 ..Default::default()
             },
             data_epoch: Some("epoch".into()),
+            finalized: true,
         };
         signer.sign(dir.path(), &statement())?;
         let object = fs::read_to_string(dir.path().join(object_name(&id)))?;
@@ -159,6 +162,7 @@ MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC
         for wrong in [
             object.replace(":123", ":12"),
             object.replace("\"epoch\"", "null"),
+            object.replace("true", "false"),
             object.replace("\"chainId\":5", "\"chainId\":6"),
             format!("{flipped}{}", &object[1..]),
             object[..128].to_owned(),

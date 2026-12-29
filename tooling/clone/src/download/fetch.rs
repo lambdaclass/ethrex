@@ -142,6 +142,7 @@ pub(super) fn download(
     dir: &Path,
     files: &[Sidecar],
     jobs: usize,
+    limit: Option<Duration>,
 ) -> Result<()> {
     for entry in files {
         let file = open(dir, &entry.name)?;
@@ -186,6 +187,12 @@ pub(super) fn download(
         let (start, mut reported) = (Instant::now(), Instant::now());
         while !workers.iter().all(|worker| worker.is_finished()) {
             std::thread::sleep(Duration::from_millis(50));
+            if limit.is_some_and(|limit| start.elapsed() > limit)
+                && !stop.swap(true, Ordering::Relaxed)
+                && let Ok(mut slot) = failure.lock()
+            {
+                slot.get_or_insert(anyhow!("the download takes too long"));
+            }
             if reported.elapsed() >= Duration::from_secs(10) {
                 reported = Instant::now();
                 let (done, fetched) = (

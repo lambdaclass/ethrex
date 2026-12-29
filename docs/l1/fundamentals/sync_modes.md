@@ -1,5 +1,11 @@
 # Sync Modes
 
+## Auto (default)
+
+A fresh node starts from a signed snapshot if `--snapshot.url` and `--snapshot.key` are set and that
+is clearly faster than snap sync. In every other case, `auto` is snap sync. See [How a node chooses
+its first sync](../architecture/sync_auto.md).
+
 ## Full sync
 
 Full syncing works by downloading and executing every block from genesis. This means that full syncing will only work for networks that started after [The Merge](https://ethereum.org/en/roadmap/merge/), as ethrex only supports post merge execution.

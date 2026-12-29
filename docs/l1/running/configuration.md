@@ -51,7 +51,8 @@ When `--config` is omitted, existing valid CLI and environment-variable invocati
 
 Ethrex supports different sync modes for node operation:
 
-- **snap** (default): Fast sync using state snapshots (recommended for most users).
+- **auto** (default): Snap sync, or a signed snapshot for a fresh node if a trusted source is configured and clearly faster (`--snapshot.*`, `[sync.snapshot]`; see [How a node chooses its first sync](../architecture/sync_auto.md)).
+- **snap**: Fast sync of the state from peers.
 - **full**: Downloads and verifies the entire chain.
 - **witness**: Instant Sync (Stage 1) — enables the stateless witness validation coordinator alongside background Snap Sync and verified handoff to local storage (requires an in-process witness producer in Stage 1; otherwise operates through background Snap Sync; see [Instant Sync](./instant_sync.md)).
 

@@ -1,0 +1,460 @@
+//! Start a fresh node from a signed snapshot, if that is possible and clearly faster than snap
+//! sync. Used by `--syncmode auto`. See `docs/l1/architecture/sync_auto.md`.
+//!
+//! The datadir changes in one step, when everything has been checked. Until then all work happens
+//! in the staging directory next to it. Whatever goes wrong, the datadir is as it was and the node
+//! can use snap sync.
+use super::source::Quick;
+use super::{
+    Download, HttpSource, Node, Ready, Sidecar, Staging, Trust, complete, prepare, printable,
+};
+use anyhow::{Context, Result, anyhow, ensure};
+use ethrex_common::types::Genesis;
+use ethrex_storage::DATADIR_LOCK_FILENAME;
+use rustix::fs::{AtFlags, CWD, RenameFlags, StatxAttributes, StatxFlags, renameat_with, statx};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::ErrorKind,
+    os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+/// Marks a staging directory as made here, and not by `ethrex clone download`.
+const AUTO: &str = "auto";
+const JOBS: usize = 16;
+
+/// The probe measures for this long, without the part in which connections speed up.
+const PROBE: Duration = Duration::from_secs(4);
+const WARM_UP: Duration = Duration::from_secs(1);
+
+// Measured on Mainnet, with a snapshot of 191.2 GB on a machine with 32 threads and NVMe disks.
+/// Snap sync before it downloads state.
+const SNAP_START_SECONDS: f64 = 91.0;
+/// The rest of a snap sync of 1,844 s, by snapshot size. It was limited by a 1 Gbit/s link.
+const SNAP_SECONDS_PER_GB: f64 = (1_844.0 - SNAP_START_SECONDS) / 191.2;
+/// Checking a downloaded snapshot (331 s), and opening it with 128 blocks to replay (60 s).
+const WORK_SECONDS_PER_GB: f64 = (331.0 + 60.0) / 191.2;
+/// Executing a missing block.
+const SECONDS_PER_BLOCK: f64 = 0.064;
+const SECONDS_PER_SLOT: f64 = 12.0;
+/// A clone has to need at most this part of the time of a snap sync.
+const CLEARLY_FASTER: f64 = 0.8;
+
+/// Where snapshots come from, and what is asked of them.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// Address that holds index.json and the snapshot objects.
+    pub url: String,
+    /// The publisher's Ed25519 public key in hexadecimal.
+    pub key: String,
+    /// Beacon nodes that have to confirm the block. Without any, the publisher's word counts.
+    pub beacon_urls: Vec<String>,
+    pub max_age_hours: u64,
+    /// Expected duration of a snap sync, instead of the built-in estimate.
+    pub snap_sync_seconds: Option<u64>,
+}
+
+/// The node that starts. Its `datadir` exists, is locked by the caller, and holds no database.
+pub struct Fresh<'a> {
+    pub datadir: &'a Path,
+    pub genesis: &'a Genesis,
+    /// The data epoch that a new datadir would get.
+    pub data_epoch: Option<String>,
+    /// Whether the user's settings ask for that epoch.
+    pub epoch_requested: bool,
+}
+
+/// What the decision between cloning and snap sync was based on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Estimate {
+    pub block_number: u64,
+    pub age_seconds: u64,
+    /// Bytes still to download.
+    pub wire_bytes: u64,
+    pub bytes_per_second: f64,
+    /// Checking, opening and catching up.
+    pub work_seconds: f64,
+    pub clone_seconds: f64,
+    pub snap_sync_seconds: f64,
+}
+
+impl Estimate {
+    fn new(
+        block_number: u64,
+        age_seconds: u64,
+        (total_bytes, wire_bytes): (u64, u64),
+        bytes_per_second: f64,
+        snap_sync_seconds: Option<u64>,
+    ) -> Self {
+        let gigabytes = total_bytes as f64 / 1e9;
+        let missed_blocks = age_seconds as f64 / SECONDS_PER_SLOT;
+        let work_seconds = gigabytes * WORK_SECONDS_PER_GB + missed_blocks * SECONDS_PER_BLOCK;
+        Self {
+            block_number,
+            age_seconds,
+            wire_bytes,
+            bytes_per_second,
+            work_seconds,
+            // Without a measured speed this is infinite, or undefined if nothing is missing.
+            clone_seconds: if wire_bytes == 0 {
+                work_seconds
+            } else {
+                wire_bytes as f64 / bytes_per_second.max(0.0) + work_seconds
+            },
+            snap_sync_seconds: snap_sync_seconds.map_or_else(
+                || SNAP_START_SECONDS + gigabytes * SNAP_SECONDS_PER_GB,
+                |seconds| seconds as f64,
+            ),
+        }
+    }
+
+    pub fn clone_is_faster(&self) -> bool {
+        self.clone_seconds <= self.snap_sync_seconds * CLEARLY_FASTER
+    }
+
+    /// Fetching for longer than this makes the whole slower than a snap sync would have been.
+    fn fetch_limit(&self) -> Duration {
+        Duration::from_secs_f64((self.snap_sync_seconds - self.work_seconds).max(1.0))
+    }
+}
+
+#[derive(Debug)]
+pub enum Outcome {
+    /// The datadir now holds the snapshot. It is another directory than before, so locks on the
+    /// old one have to be taken again.
+    Cloned(serde_json::Value),
+    /// The datadir is unchanged, and nothing is left next to it.
+    SnapSync(String),
+}
+
+/// Clone if everything speaks for it. `starting` hears about the decision before the download.
+/// Interrupting the process at any time is safe. The next start continues the download.
+pub fn run(
+    settings: &Settings,
+    fresh: &Fresh<'_>,
+    starting: &(dyn Fn(&Estimate) + Sync),
+) -> Outcome {
+    // The blocking HTTP client cannot be used inside an async runtime.
+    let result = std::thread::scope(|scope| {
+        let work = scope.spawn(|| in_staging(settings, fresh, starting));
+        work.join()
+            .unwrap_or_else(|_| Err(anyhow!("the clone crashed")))
+    });
+    result.unwrap_or_else(|err| Outcome::SnapSync(printable(format!("{err:#}"))))
+}
+
+/// Delete what an interrupted clone at startup has left, if there is anything. For starts that will
+/// not continue it.
+pub fn clean_up(datadir: &Path) -> Result<bool> {
+    let path = Staging::path_for(datadir)?;
+    if fs::symlink_metadata(path.join(AUTO)).is_err() {
+        return Ok(false);
+    }
+    Staging::open(path)?.delete()?;
+    Ok(true)
+}
+
+fn in_staging(
+    settings: &Settings,
+    fresh: &Fresh<'_>,
+    starting: &(dyn Fn(&Estimate) + Sync),
+) -> Result<Outcome> {
+    let path = Staging::path_for(fresh.datadir)?;
+    let exists = |name: &str| fs::symlink_metadata(path.join(name)).is_ok();
+    ensure!(
+        exists(AUTO) || !exists("manifest"),
+        "{} belongs to an unfinished `ethrex clone download`",
+        path.display()
+    );
+    let staging = Staging::open(path.clone())?;
+    staging.write(AUTO, "")?;
+    let result = attempt(settings, fresh, starting, &staging);
+    // Snap sync needs the space, and the old datadir is in there after a success.
+    if let Err(err) = staging.delete() {
+        eprintln!("clone: could not delete {}: {err:#}", path.display());
+    }
+    result
+}
+
+fn attempt(
+    settings: &Settings,
+    fresh: &Fresh<'_>,
+    starting: &(dyn Fn(&Estimate) + Sync),
+    staging: &Staging,
+) -> Result<Outcome> {
+    check_replaceable(fresh.datadir, staging)?;
+    let args = Download {
+        source: settings.url.clone(),
+        destination: fresh.datadir.to_owned(),
+        network: String::new(),
+        beacon_urls: settings.beacon_urls.clone(),
+        block_hash: None,
+        allow_insecure_beacon: false,
+        trusted_key: Some(settings.key.parse().map_err(anyhow::Error::msg)?),
+        deep_verify: false,
+        manifest: None,
+        require_history_from: None,
+        max_age_days: 0,
+        max_age_hours: Some(settings.max_age_hours.max(1)),
+        max_size_gb: 1_024,
+        jobs: JOBS,
+        discard_partial: false,
+    };
+    let trust = if settings.beacon_urls.is_empty() {
+        Trust::Publisher
+    } else {
+        Trust::new(&args)?
+    };
+    let source = HttpSource::new(&settings.url)?;
+    let node = Node {
+        genesis: fresh.genesis,
+        data_epoch: fresh.data_epoch.clone(),
+        epoch_requested: fresh.epoch_requested,
+    };
+    let quick = source.quick()?;
+    let mut ready = prepare(&args, &trust, &quick, &node, staging);
+    if ready.is_err() && staging.read("manifest")?.is_some() {
+        // The unfinished snapshot may be too old by now. Start over with the newest.
+        staging.discard()?;
+        ready = prepare(&args, &trust, &quick, &node, staging);
+    }
+    let ready = ready.context("no usable snapshot")?;
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let estimate = Estimate::new(
+        ready.chosen.header.number,
+        now.saturating_sub(ready.chosen.header.timestamp),
+        (
+            ready.files.iter().map(|file| file.bytes).sum(),
+            ready.missing,
+        ),
+        measure_speed(&quick, &ready),
+        settings.snap_sync_seconds,
+    );
+    if !estimate.clone_is_faster() {
+        return Ok(Outcome::SnapSync(format!(
+            "cloning is not clearly faster: {estimate:?}"
+        )));
+    }
+    starting(&estimate);
+    let limit = Some(estimate.fetch_limit());
+    complete(&args, &source, &node, staging, &ready, limit, &replace).map(Outcome::Cloned)
+}
+
+/// Bytes per second that the source delivers to as many connections as the download uses.
+fn measure_speed(source: &Quick, ready: &Ready) -> f64 {
+    let ids: Vec<&String> = ready
+        .files
+        .iter()
+        .flat_map(|file: &Sidecar| &file.chunks)
+        .collect();
+    // Spread over the snapshot, so that a cache in front of the source helps no more than usual.
+    let ids: Vec<_> = ids.iter().step_by((ids.len() / 251).max(1)).collect();
+    let next = AtomicUsize::new(0);
+    // Bytes, and the time of the last ones.
+    let arrivals = Mutex::new((0u64, Duration::ZERO));
+    let read = || *arrivals.lock().unwrap_or_else(|err| err.into_inner());
+    let start = Instant::now();
+    let until = start + PROBE;
+    let arrived = |bytes| {
+        let mut arrivals = arrivals.lock().unwrap_or_else(|err| err.into_inner());
+        *arrivals = (arrivals.0 + bytes, start.elapsed());
+    };
+    let warm = std::thread::scope(|scope| {
+        for _ in 0..JOBS {
+            scope.spawn(|| {
+                while Instant::now() < until {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(id) = ids.get(index) else { break };
+                    if let Err(err) = source.probe(id, until, &arrived) {
+                        eprintln!("clone: probe: {}", printable(err));
+                        break;
+                    }
+                }
+            });
+        }
+        std::thread::sleep(WARM_UP);
+        read().0
+    });
+    let (total, last) = read();
+    // A small snapshot has arrived before the period is over.
+    let all_asked = next.load(Ordering::Relaxed) > ids.len();
+    let end = if all_asked { last } else { PROBE };
+    speed(total, warm, end)
+}
+
+fn speed(total: u64, warm: u64, end: Duration) -> f64 {
+    let (bytes, time) = if end >= WARM_UP * 2 {
+        (total - warm, end - WARM_UP)
+    } else {
+        (total, end)
+    };
+    bytes as f64 / time.as_secs_f64().max(1e-3)
+}
+
+/// Fail before the download rather than after it if the datadir cannot be replaced.
+fn check_replaceable(datadir: &Path, staging: &Staging) -> Result<()> {
+    let stat = statx(
+        CWD,
+        datadir,
+        AtFlags::SYMLINK_NOFOLLOW,
+        StatxFlags::BASIC_STATS,
+    )?;
+    ensure!(
+        !stat.stx_attributes.contains(StatxAttributes::MOUNT_ROOT),
+        "{} is a mount point",
+        datadir.display()
+    );
+    for entry in fs::read_dir(datadir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        ensure!(
+            kind.is_file() || kind.is_socket(),
+            "{} is in the way",
+            entry.path().display()
+        );
+    }
+    let (one, two) = (staging.join("exchange-1"), staging.join("exchange-2"));
+    for dir in [&one, &two] {
+        fs::create_dir_all(dir)?;
+    }
+    renameat_with(CWD, &one, CWD, &two, RenameFlags::EXCHANGE)
+        .context("the file system cannot exchange directories")?;
+    for dir in [&one, &two] {
+        fs::remove_dir(dir)?;
+    }
+    Ok(())
+}
+
+/// Put `build` in the place of a datadir without a database, and that one where `build` was. The
+/// node's key and other small files are copied first, and sockets, which are open, follow.
+fn replace(build: &Path, datadir: &Path) -> Result<()> {
+    let mut sockets: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(datadir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if entry.file_type()?.is_socket() {
+            sockets.push(name.into());
+        } else if name != DATADIR_LOCK_FILENAME {
+            let mode = entry.metadata()?.permissions().mode() & 0o777;
+            let mut copy = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(build.join(&name))
+                .with_context(|| format!("keep {}", entry.path().display()))?;
+            std::io::copy(&mut File::open(entry.path())?, &mut copy)?;
+            copy.sync_all()?;
+        }
+    }
+    File::open(build)?.sync_all()?;
+    renameat_with(CWD, build, CWD, datadir, RenameFlags::EXCHANGE)
+        .context("publish the datadir")?;
+    for name in sockets {
+        match fs::rename(build.join(&name), datadir.join(&name)) {
+            Err(err) if err.kind() != ErrorKind::NotFound => {
+                eprintln!("clone: could not keep the socket {}: {err}", name.display());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOUR: u64 = 3_600;
+    const MAINNET: u64 = 191_200_000_000;
+
+    fn mainnet(age: u64, missing: u64, speed: f64) -> Estimate {
+        Estimate::new(1, age, (MAINNET, missing), speed, None)
+    }
+
+    #[test]
+    fn a_clone_has_to_be_clearly_faster() {
+        // 1 Gbit/s, where both take about half an hour, and 10 Gbit/s.
+        let slow = mainnet(HOUR, MAINNET, 121e6);
+        assert!((1_970.0..2_000.0).contains(&slow.clone_seconds), "{slow:?}");
+        assert!((1_840.0..1_850.0).contains(&slow.snap_sync_seconds));
+        assert!(!slow.clone_is_faster());
+        let fast = mainnet(HOUR, MAINNET, 1_210e6);
+        assert!((560.0..580.0).contains(&fast.clone_seconds), "{fast:?}");
+        assert!(fast.clone_is_faster());
+        // Most of it is here already.
+        assert!(mainnet(HOUR, MAINNET / 4, 121e6).clone_is_faster());
+        // Every missed block costs time.
+        let (new, old) = (mainnet(0, 0, 1.0), mainnet(24 * HOUR, 0, 1.0));
+        assert_eq!(
+            new.clone_seconds + 7_200.0 * SECONDS_PER_BLOCK,
+            old.clone_seconds
+        );
+        // A source that sends nothing.
+        for speed in [0.0, -1.0] {
+            assert!(!mainnet(HOUR, MAINNET, speed).clone_is_faster());
+        }
+        assert!(mainnet(HOUR, 0, 0.0).clone_is_faster());
+        // The operator knows better.
+        let known = |seconds| Estimate::new(1, HOUR, (MAINNET, MAINNET), 1_210e6, Some(seconds));
+        assert!(!known(600).clone_is_faster());
+        assert!(known(900).clone_is_faster());
+    }
+
+    #[test]
+    fn the_first_second_only_counts_if_there_is_little_more() {
+        let seconds = Duration::from_secs;
+        assert_eq!(speed(700, 100, seconds(4)), 200.0);
+        assert_eq!(speed(700, 100, seconds(1)), 700.0);
+        assert_eq!(speed(700, 700, Duration::from_millis(500)), 1_400.0);
+        assert_eq!(speed(0, 0, Duration::ZERO), 0.0);
+        // It stopped after a good start.
+        assert_eq!(speed(700, 700, seconds(4)), 0.0);
+    }
+
+    #[test]
+    fn fetching_ends_when_snap_sync_would_have_won() {
+        let fast = mainnet(HOUR, MAINNET, 1_210e6);
+        let limit = fast.fetch_limit().as_secs_f64();
+        assert!((limit + fast.work_seconds - fast.snap_sync_seconds).abs() < 1.0);
+        assert!(limit > MAINNET as f64 / fast.bytes_per_second);
+        assert_eq!(
+            Estimate::new(1, 0, (MAINNET, 0), 1.0, Some(1)).fetch_limit(),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn a_datadir_is_replaced_with_its_small_files() -> Result<()> {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let tmp = tempfile::tempdir()?;
+        let (datadir, build) = (tmp.path().join("node"), tmp.path().join("build"));
+        fs::create_dir(&datadir)?;
+        fs::create_dir(&build)?;
+        fs::write(build.join("ethrexdb.dat"), "new")?;
+        fs::write(build.join(DATADIR_LOCK_FILENAME), "new")?;
+        fs::write(datadir.join(DATADIR_LOCK_FILENAME), "")?;
+        fs::write(datadir.join("node.key"), "secret")?;
+        fs::set_permissions(datadir.join("node.key"), fs::Permissions::from_mode(0o600))?;
+        let _listener = UnixListener::bind(datadir.join("node.sock"))?;
+        replace(&build, &datadir)?;
+        assert_eq!(fs::read(datadir.join("ethrexdb.dat"))?, b"new");
+        assert_eq!(fs::read(datadir.join(DATADIR_LOCK_FILENAME))?, b"new");
+        assert_eq!(fs::read(datadir.join("node.key"))?, b"secret");
+        let mode = fs::metadata(datadir.join("node.key"))?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        UnixStream::connect(datadir.join("node.sock"))?;
+        // Never over something of the snapshot.
+        let other = tmp.path().join("other");
+        fs::create_dir(&other)?;
+        fs::write(other.join("ethrexdb.dat"), "old")?;
+        assert!(replace(&datadir, &other).is_err());
+        assert_eq!(fs::read(other.join("ethrexdb.dat"))?, b"old");
+        Ok(())
+    }
+}

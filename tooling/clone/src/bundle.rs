@@ -534,6 +534,9 @@ pub(super) fn pack_dir(
                 history_from: first,
                 chain_config: guard.get_chain_config(),
                 data_epoch,
+                finalized: guard
+                    .get_finalized_block_number_sync()?
+                    .is_some_and(|number| number >= header.number),
             },
         )?;
         eprintln!("clone: signed for --trusted-key {}", signer.public_key());
