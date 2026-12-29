@@ -4306,7 +4306,7 @@ async fn snap1_ethrexdb_direct_sync(
     if history.is_none() {
         block_sync_state.speculative_codes.mark_anchored();
     }
-    let bg_codes = code_hash_collector
+    let mut bg_codes = code_hash_collector
         .spawn_background_download(
             peers.clone(),
             store.clone(),
@@ -4335,19 +4335,11 @@ async fn snap1_ethrexdb_direct_sync(
 
     // The accounts are complete. If the pivot stays, nothing changes them any more, so their root can be
     // computed during the download of the storage instead of after it.
-    let mut early_account_root = if single_pivot {
+    let early_account_root = EarlyAccountRoot::default();
+    if single_pivot {
         let guard = snap_cycle_barrier(datadir).read_owned().await;
-        let staging = staging.clone();
-        Some(tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            staging.flush_all_overlays()?;
-            let account_gen = staging.account_gen();
-            let pair = staging.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)?;
-            Ok::<_, SyncError>((account_gen, pair))
-        }))
-    } else {
-        None
-    };
+        bg_codes.accompany(early_account_root.start(staging.clone(), guard));
+    }
 
     // P0 #1 + P0 #3 + P1: Pivot-decoupled parallel 16-shard flat storage download loop.
     let stor_t0 = Instant::now();
@@ -4524,6 +4516,12 @@ async fn snap1_ethrexdb_direct_sync(
         if !roots_fresh_for_current_pivot && !block_is_stale(pivot_header) {
             let pre_heal_t0 = Instant::now();
             diagnostics.write().await.current_phase = "pre_storage_state_heal".to_string();
+            if let Err(err) = bg_codes.join_companion().await {
+                return Err(bg_codes.fail_with(err).await);
+            }
+            if prebuilt_account_hash_index.is_none() {
+                prebuilt_account_hash_index = early_account_root.take(&staging);
+            }
             // Bulk storage waits for this heal, so download contracts it will reach later. On a
             // resumed manifest, staged slots may exist without a trace in `storage_accounts`.
             let storage_overlap = if has_resumed_manifest {
@@ -5387,16 +5385,11 @@ async fn snap1_ethrexdb_direct_sync(
     diagnostics.write().await.current_phase = "healing".to_string();
     *METRICS.heal_start_time.lock().await = Some(SystemTime::now());
 
-    if prebuilt_account_hash_index.is_none()
-        && let Some(early) = early_account_root.take()
-    {
-        match early.await.map_err(SyncError::from).flatten() {
-            Ok((account_gen, (root, index))) if account_gen == staging.account_gen() => {
-                prebuilt_account_hash_index = Some((Some(root), index));
-            }
-            Ok(_) => debug!("Accounts changed after their root was computed, computing it again"),
-            Err(err) => return Err(bg_codes.fail_with(err).await),
-        }
+    if let Err(err) = bg_codes.join_companion().await {
+        return Err(bg_codes.fail_with(err).await);
+    }
+    if prebuilt_account_hash_index.is_none() {
+        prebuilt_account_hash_index = early_account_root.take(&staging);
     }
     let (computed_root, mut account_hash_index) =
         if let Some(prebuilt) = prebuilt_account_hash_index.take() {
@@ -6042,14 +6035,18 @@ async fn snap1_ethrexdb_direct_sync(
 
     // The pivot is final from here on. The headers do not depend on the bytecodes or the build.
     let validation = ChainValidation::start(store, block_sync_state, pivot_header);
-    let reconciled_codes = Box::pin(reconcile_required_flat_bytecodes(
+    let reconciled = Box::pin(reconcile_required_flat_bytecodes(
         peers,
         store,
         &staging,
         diagnostics,
         bg_verified_codes,
     ))
-    .await?;
+    .await;
+    let reconciled_codes = match reconciled {
+        Ok(reconciled_codes) => reconciled_codes,
+        Err(err) => return Err(validation.fail_with(store, err).await),
+    };
     info!(
         speculative = spec_codes,
         reconciled = reconciled_codes.reconciled(),
@@ -6060,7 +6057,9 @@ async fn snap1_ethrexdb_direct_sync(
         "Reconciled exact required bytecodes for final healed flat state"
     );
     // The build reads `ethrexdb.code` back from disk, so that file has to be complete by now.
-    flush_blocking(store, Store::flush_code_slab).await?;
+    if let Err(err) = flush_blocking(store, Store::flush_code_slab).await {
+        return Err(validation.fail_with(store, err).await);
+    }
 
     {
         let mut diag = diagnostics.write().await;
@@ -6079,12 +6078,16 @@ async fn snap1_ethrexdb_direct_sync(
     }
 
     diagnostics.write().await.current_phase = "ethrexdb_ingestion".to_string();
-    let staging_mib = staging
+    let summary = staging
         .spawn_blocking_guarded(|st| {
             log_staging_summary(st);
             Ok(st.disk_usage_bytes() / (1024 * 1024))
         })
-        .await?;
+        .await;
+    let staging_mib = match summary {
+        Ok(staging_mib) => staging_mib,
+        Err(err) => return Err(validation.fail_with(store, err).await),
+    };
 
     let rebuild_t0 = Instant::now();
     let target_store = store.clone();
@@ -8522,6 +8525,74 @@ impl ChainValidation {
             }),
         }
     }
+
+    /// The validated chain and the milliseconds it took, or `None` if the chain is broken.
+    async fn finish(
+        self,
+        store: &Store,
+    ) -> Result<Option<(ValidatedCanonicalChain, u64)>, SyncError> {
+        let (validated, elapsed) = self.task.await??;
+        if let Some(validated) = validated {
+            return Ok(Some((validated, elapsed)));
+        }
+        // Otherwise the next cycle would take the same rows for a checked chain, and end here again.
+        // Without them it walks the chain and downloads the headers that are missing.
+        let store = store.clone();
+        tokio::task::spawn_blocking(move || store.discard_staged_canonical_hashes())
+            .await
+            .map_err(|e| StoreError::Custom(format!("canonical row deletion join: {e}")))??;
+        Ok(None)
+    }
+
+    /// Ends a cycle that fails with `error` before it needs the result, and returns the error to
+    /// report.
+    async fn fail_with(self, store: &Store, error: SyncError) -> SyncError {
+        match self.finish(store).await {
+            Ok(_) => error,
+            Err(validation) => {
+                error!(%validation, cycle_error = %error, "Validation of the header chain failed");
+                SyncError::more_severe(error, validation)
+            }
+        }
+    }
+}
+
+/// The root of the staged accounts and its hash index, computed before they are needed.
+#[derive(Clone, Default)]
+struct EarlyAccountRoot(Arc<std::sync::Mutex<Option<(u64, AccountRootIndex)>>>);
+
+type AccountRootIndex = (H256, crate::sync::flat_staging::FlatAccountHashIndex);
+
+impl EarlyAccountRoot {
+    /// The task has to be waited for before [`Self::take`], also if the result is not used: it reports
+    /// failures of the staging area.
+    fn start<G: Send + 'static>(
+        &self,
+        staging: Arc<SnapFlatStaging>,
+        cycle_guard: G,
+    ) -> tokio::task::JoinHandle<Result<(), SyncError>> {
+        let result = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || {
+            let _guard = cycle_guard;
+            staging.flush_all_overlays()?;
+            let account_gen = staging.account_gen();
+            let index = staging.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)?;
+            *result.lock().map_err(|_| SyncError::FlatStatePoisoned)? = Some((account_gen, index));
+            Ok(())
+        })
+    }
+
+    /// The result, unless an account has changed since.
+    fn take(
+        &self,
+        staging: &SnapFlatStaging,
+    ) -> Option<(
+        Option<H256>,
+        crate::sync::flat_staging::FlatAccountHashIndex,
+    )> {
+        let (account_gen, (root, index)) = self.0.lock().ok()?.take()?;
+        (account_gen == staging.account_gen()).then_some((Some(root), index))
+    }
 }
 
 /// Validate the contiguous header chain, target ancestry, explicit-FCU authorization, and
@@ -8541,19 +8612,12 @@ async fn preauthorize_ethrexdb_snap_pivot(
     let validation = validation
         .filter(|started| started.pivot_hash == pivot_header.hash())
         .unwrap_or_else(|| ChainValidation::start(store, block_sync_state, pivot_header));
-    let (validated, validate_ms) = validation.task.await??;
-    let Some(validated) = validated else {
+    let Some((validated, validate_ms)) = validation.finish(store).await? else {
         warn!(
             pivot_number = pivot_header.number,
             pivot_hash = %format!("{:#x}", pivot_header.hash()),
             "Skipping EthrexDB snap pivot activation: could not establish contiguous canonical header chain"
         );
-        // Otherwise the next cycle would take the same rows for a checked chain, and end here again.
-        // Without them it walks the chain and downloads the headers that are missing.
-        let rows_store = store.clone();
-        tokio::task::spawn_blocking(move || rows_store.discard_staged_canonical_hashes())
-            .await
-            .map_err(|e| StoreError::Custom(format!("canonical row deletion join: {e}")))??;
         return Ok(None);
     };
 
@@ -10630,6 +10694,66 @@ mod block_sync_state_tests {
             result(Err(full_disk()), Err(SyncError::NoLatestCanonical)),
             Err(SyncError::NoLatestCanonical)
         ));
+    }
+
+    #[tokio::test]
+    async fn an_early_account_root_counts_until_an_account_changes() {
+        let account = |nonce| ethrex_common::types::AccountState {
+            nonce,
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).unwrap());
+        let key = H256::repeat_byte(0x25);
+        staging.upsert_account(key, account(1)).unwrap();
+        let early = EarlyAccountRoot::default();
+        let start = || early.start(Arc::clone(&staging), ());
+
+        start().await.unwrap().unwrap();
+        staging
+            .upsert_slot(key, key, ethrex_common::U256::one())
+            .unwrap();
+        let (root, _) = early.take(&staging).expect("no account has changed");
+        let now = || staging.build_account_hash_index(2).unwrap().0;
+        assert_eq!(root, Some(now()));
+        assert!(early.take(&staging).is_none(), "taken");
+
+        start().await.unwrap().unwrap();
+        staging.upsert_account(key, account(2)).unwrap();
+        assert!(early.take(&staging).is_none(), "outdated");
+
+        // A staging area that can not be read is reported by the task.
+        let broken = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("other")).unwrap());
+        broken.upsert_account(key, account(1)).unwrap();
+        std::fs::remove_dir_all(dir.path().join("other")).unwrap();
+        assert!(early.start(broken.clone(), ()).await.unwrap().is_err());
+        assert!(early.take(&broken).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_validation_that_is_not_needed_any_more_still_reports_its_failure() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let validation = |result| ChainValidation {
+            pivot_hash: H256::zero(),
+            task: tokio::spawn(async { result }),
+        };
+        let full_disk = || StoreError::Custom("No space left on device".into());
+        let reported = validation(Err(full_disk()))
+            .fail_with(&store, SyncError::NoBlockHeaders)
+            .await;
+        assert!(matches!(reported, SyncError::Store(_)), "{reported}");
+        let reported = validation(Ok((None, 1)))
+            .fail_with(&store, SyncError::NoBlockHeaders)
+            .await;
+        assert!(matches!(reported, SyncError::NoBlockHeaders), "{reported}");
+        // A pivot that is not stored has no chain.
+        let mut state = SnapBlockSyncState::new(store.clone());
+        let pivot = BlockHeader {
+            number: 5,
+            ..Default::default()
+        };
+        let started = ChainValidation::start(&store, &mut state, &pivot);
+        assert!(started.finish(&store).await.unwrap().is_none());
     }
 
     #[test]
