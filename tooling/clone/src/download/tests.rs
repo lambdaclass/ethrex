@@ -188,13 +188,13 @@ fn downloads_resume_and_repair() -> Result<()> {
     });
     let source = HttpSource::new(&address)?;
     let tmp = tempfile::tempdir()?;
-    let err = fetch::download(&source, tmp.path(), &files, None, 1, None).unwrap_err();
+    let err = fetch::download(&source, tmp.path(), &files, None, 1, None, None).unwrap_err();
     assert!(err.to_string().contains("404"), "{err:#}");
     assert_eq!(requests.load(Ordering::SeqCst), 3);
 
     // Only the missing chunk is fetched, and a damaged one once more.
     down.store(false, Ordering::SeqCst);
-    fetch::download(&source, tmp.path(), &files, None, 4, None)?;
+    fetch::download(&source, tmp.path(), &files, None, 4, None, None)?;
     assert_eq!(requests.load(Ordering::SeqCst), 4);
     assert_eq!(fs::read(tmp.path().join("big"))?, contents);
     assert_eq!(fs::read(tmp.path().join("empty"))?, b"");
@@ -206,14 +206,14 @@ fn downloads_resume_and_repair() -> Result<()> {
     fs::write(tmp.path().join("big"), damaged)?;
     assert!(!fetch::is_intact(tmp.path(), &files)?);
     assert!(fetch::read_back(tmp.path(), &files[0]).is_err());
-    fetch::download(&source, tmp.path(), &files, None, 4, None)?;
+    fetch::download(&source, tmp.path(), &files, None, 4, None, None)?;
     assert_eq!(requests.load(Ordering::SeqCst), 5);
     assert_eq!(fs::read(tmp.path().join("big"))?, contents);
 
     // An archive entry that became a link is not followed.
     fs::remove_file(tmp.path().join("big"))?;
     std::os::unix::fs::symlink("/dev/null", tmp.path().join("big"))?;
-    assert!(fetch::download(&source, tmp.path(), &files, None, 1, None).is_err());
+    assert!(fetch::download(&source, tmp.path(), &files, None, 1, None, None).is_err());
     Ok(())
 }
 
@@ -248,7 +248,7 @@ fn many_small_files_are_downloaded() -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(100));
         Ok(())
     };
-    fetch::download_with(&source, tmp.path(), &files, None, JOBS, None, sync)?;
+    fetch::download_with(&source, tmp.path(), &files, None, JOBS, None, sync, None)?;
     assert!(fetch::is_intact(tmp.path(), &files)?);
     assert!(SYNCS.load(Ordering::SeqCst) >= files.len());
     let most = MOST_OPEN.load(Ordering::SeqCst);
@@ -273,10 +273,19 @@ fn a_failed_download_syncs_what_it_has() -> Result<()> {
     });
     let source = HttpSource::new(&address)?;
     let tmp = tempfile::tempdir()?;
-    let result = fetch::download_with(&source, tmp.path(), &files, None, 1, None, |_| {
-        SYNCS.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    });
+    let result = fetch::download_with(
+        &source,
+        tmp.path(),
+        &files,
+        None,
+        1,
+        None,
+        |_| {
+            SYNCS.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+        None,
+    );
     assert!(format!("{:#}", result.unwrap_err()).contains("404"));
     assert!(SYNCS.load(Ordering::SeqCst) > 0);
     Ok(())
@@ -299,7 +308,7 @@ fn a_late_write_error_stops_the_download() -> Result<()> {
     let address = serve(move |path, _, stream| reply(stream, "200 OK", &objects[path]));
     let source = HttpSource::new(&address)?;
     let tmp = tempfile::tempdir()?;
-    let get = |sync| fetch::download_with(&source, tmp.path(), &files, None, 4, None, sync);
+    let get = |sync| fetch::download_with(&source, tmp.path(), &files, None, 4, None, sync, None);
     let err = get(|file| {
         // Only after something was written.
         let is_first = file.metadata()?.len() > 0 && SYNCS.fetch_add(1, Ordering::SeqCst) == 0;

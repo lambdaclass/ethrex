@@ -36,13 +36,14 @@ use crate::{
         StorageReadView,
         tables::{
             ACCOUNT_CODES, BLOCK_NUMBERS, BODIES, CANONICAL_BLOCK_HASHES, CHAIN_DATA, HEADERS,
+            MISC_VALUES,
             RECEIPTS_V2,
         },
     },
     backend::pure_rust_history::open_untrusted_history_views,
     error::StoreError,
     rlp::BlockBodyRLP,
-    store::{chain_data_key, receipt_key, write_flushed_upto},
+    store::{FLUSHED_UPTO_KEY, chain_data_key, receipt_key, write_flushed_upto},
     utils::ChainDataIndex,
 };
 
@@ -288,6 +289,31 @@ impl HistoryArchive {
     }
 
     /// [`visit_canonical_chain`] over this archive.
+    /// What [`Store::verify_snapshot_history`] and [`Store::verify_snapshot_code_slab`] check, before the
+    /// state of block `durable` is there. The caller has to make sure that it is of that block.
+    #[cfg(feature = "ethrexdb")]
+    pub fn verify_snapshot(
+        &self,
+        durable: (BlockNumber, H256),
+        code_slab: &Path,
+    ) -> Result<(BlockNumber, H256), StoreError> {
+        use crate::store::{decode_block_number, decode_flushed_upto};
+        let view = self.view.as_ref();
+        let flushed = view.get(MISC_VALUES, FLUSHED_UPTO_KEY)?;
+        let flushed = flushed.map(|raw| decode_flushed_upto(&raw)).transpose()?;
+        let earliest = view
+            .get(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::EarliestBlockNumber),
+            )?
+            .map(decode_block_number)
+            .transpose()?
+            .ok_or(StoreError::MissingEarliestBlockNumber)?;
+        let tip = crate::store::verify_canonical_history(view, durable, flushed, earliest)?;
+        crate::store::verify_code_slab(view, code_slab)?;
+        Ok(tip)
+    }
+
     pub fn visit_canonical_chain(
         &self,
         genesis: H256,

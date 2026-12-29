@@ -6,6 +6,7 @@ use crate::{
     packing::{Format, Packed, Packer, Packing, Unpacker},
     sign::{Signer, Statement},
 };
+use ethrex_common::H256;
 use ethrex_storage::{
     CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME,
     ETHREXDB_STORE_SCHEMA_VERSION, HISTORY_TAINT_FILENAME, STORAGE_META_FILENAME,
@@ -15,7 +16,11 @@ use ethrex_storage::{
 };
 use rayon::prelude::*;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
-use std::{collections::BTreeSet, fs, os::unix::fs::OpenOptionsExt};
+use std::{
+    collections::{BTreeSet, HashSet},
+    fs,
+    os::unix::fs::OpenOptionsExt,
+};
 
 #[derive(Args, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -308,6 +313,29 @@ pub(crate) fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
         number,
         hash: format!("{hash:#x}"),
     };
+    let anchor = anchor(dir, &store)?;
+    timed("checked code slab", || {
+        Ok(store.verify_snapshot_code_slab()?)
+    })?;
+    let codes = timed("listed accounts", || {
+        let path = dir.join(ETHREXDB_STATE_FILENAME);
+        let pages = Arc::new(PosixFileStore::open_read_only_shared_lock(&path)?);
+        Ok(ArchiveState::all_codes(&open(&path)?, pages)?)
+    })?;
+    check_codes(&store, &codes)?;
+    Ok((store, anchor, tip))
+}
+
+/// [`mount`] for files whose history and state were checked while they arrived. `codes` is all bytecode
+/// that the accounts have. The caller has to compare the anchor with the block that was checked.
+pub(crate) fn mount_checked(dir: &Path, codes: &HashSet<H256>) -> Result<(Store, Anchor)> {
+    let store = attach(dir)?;
+    let anchor = anchor(dir, &store)?;
+    check_codes(&store, codes)?;
+    Ok((store, anchor))
+}
+
+fn anchor(dir: &Path, store: &Store) -> Result<Anchor> {
     let header = store.try_get_latest_block_header()?;
     let genesis = store
         .get_canonical_block_hash_sync(0)?
@@ -322,14 +350,10 @@ pub(crate) fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
     let chain_id = store.get_chain_config().chain_id;
     let anchor = Anchor::new(chain_id, genesis, &header, header.hash());
     check_node_record(dir, &anchor)?;
-    timed("checked code slab", || {
-        Ok(store.verify_snapshot_code_slab()?)
-    })?;
-    let codes = timed("listed accounts", || {
-        let path = dir.join(ETHREXDB_STATE_FILENAME);
-        let pages = Arc::new(PosixFileStore::open_read_only_shared_lock(&path)?);
-        Ok(ArchiveState::all_codes(&open(&path)?, pages)?)
-    })?;
+    Ok(anchor)
+}
+
+fn check_codes(store: &Store, codes: &HashSet<H256>) -> Result<()> {
     timed("checked account bytecode", || {
         codes.par_iter().try_for_each(|hash| {
             ensure!(
@@ -338,8 +362,7 @@ pub(crate) fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
             );
             Ok(())
         })
-    })?;
-    Ok((store, anchor, tip))
+    })
 }
 
 /// Whether the node was told that this block is final before it stopped.

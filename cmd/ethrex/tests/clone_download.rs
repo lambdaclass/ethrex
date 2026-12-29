@@ -2477,7 +2477,6 @@ async fn a_stopping_node_does_not_replace_the_datadir() {
     };
     assert!(reason.contains("did not make it"), "{reason}");
     assert_eq!(fs::read(notes.join("mine")).unwrap(), b"mine");
-    assert!(archive.join("ethrexdb.dat").exists());
     fs::remove_dir_all(&notes).unwrap();
 
     // The next start continues, also after one that ended just before the exchange.

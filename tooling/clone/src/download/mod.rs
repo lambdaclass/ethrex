@@ -1,6 +1,7 @@
 //! Bootstrap a datadir from a snapshot on a host that is not trusted.
 //! See `docs/l1/architecture/clone_download.md` for the design and its trust model.
 mod anchor;
+mod arrivals;
 pub mod bootstrap;
 mod fetch;
 mod import;
@@ -21,6 +22,7 @@ use crate::{
 };
 use anchor::{Answer, BeaconNode, ask_all};
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use arrivals::Arrivals;
 use clap::Args;
 use ethrex_common::{
     H256,
@@ -46,7 +48,7 @@ use std::{
     io::{ErrorKind, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -644,6 +646,7 @@ fn fetch_all(
     staging: &Staging,
     Contents { files, packed }: &Contents,
     limit: Option<Duration>,
+    arrivals: &Arrivals,
 ) -> Result<()> {
     let start = Instant::now();
     let smaller = match packed {
@@ -651,7 +654,7 @@ fn fetch_all(
         Some((slots, objects)) => {
             // Kept in a file until the end, so that a resumed download has it.
             let table = std::slice::from_ref(slots);
-            fetch::download(source, &staging.path, table, None, args.jobs, limit)?;
+            fetch::download(source, &staging.path, table, None, args.jobs, limit, None)?;
             Some(fetch::Smaller {
                 objects,
                 slots: fetch::read_back(&staging.path, slots)?,
@@ -660,7 +663,16 @@ fn fetch_all(
     };
     let limit = limit.map(|limit| limit.saturating_sub(start.elapsed()));
     let archive = staging.join("archive");
-    fetch::download(source, &archive, files, smaller.as_ref(), args.jobs, limit)
+    let smaller = smaller.as_ref();
+    fetch::download(
+        source,
+        &archive,
+        files,
+        smaller,
+        args.jobs,
+        limit,
+        Some(arrivals),
+    )
 }
 
 /// Download, check and publish a snapshot. Gives up if fetching takes longer than `limit`.
@@ -680,10 +692,32 @@ fn complete(
     let archive = staging.join("archive");
     staging.write("manifest", &chosen.manifest)?;
     fs::create_dir_all(archive.join(CHAIN_HISTORY_SUBDIR))?;
-    timed("downloaded", || {
-        fetch_all(args, source, staging, contents, limit)
-    })
-    .map_err(|err| match err.downcast_ref::<BadSnapshot>() {
+    let early = args.trusted_key.is_some() && !args.deep_verify;
+    // The state comes last then, so that the checks of everything else can begin.
+    let last = if early { ETHREXDB_STATE_FILENAME } else { "" };
+    let arrivals = Arc::new(Arrivals::new(files, last));
+    if early {
+        if staging.is_auto()? {
+            bootstrap::check_contents(&archive)?;
+        }
+        raw::keep_only(&archive, files)?;
+    }
+    let (fetched, early) = std::thread::scope(|scope| {
+        let early =
+            early.then(|| scope.spawn(|| raw::check_early(&archive, files, &target, &arrivals)));
+        let fetched = timed("downloaded", || {
+            fetch_all(args, source, staging, contents, limit, &arrivals)
+        });
+        // Also after a failure, so that no check waits for more.
+        arrivals.end();
+        let early = early.map(|early| {
+            early
+                .join()
+                .unwrap_or_else(|_| Err(anyhow!("the checks crashed")))
+        });
+        (fetched, early)
+    });
+    fetched.map_err(|err| match err.downcast_ref::<BadSnapshot>() {
         Some(_) => reject(err, staging, &chosen.manifest),
         // The start of a node deletes it and uses snap sync.
         None if staging.is_auto().unwrap_or_default() => err.context("the download failed"),
@@ -696,26 +730,31 @@ fn complete(
         Some(_) => archive.clone(),
         None => staging.join("build"),
     };
-    let attempt = || match args.trusted_key {
+    let attempt = |early| match args.trusted_key {
         // The files may hold older history, but the publisher did not vouch for it.
         Some(_) => {
             let first = chosen.signed.as_ref().map_or(u64::MAX, |s| s.history_from);
             if staging.is_auto()? {
                 bootstrap::check_contents(&archive)?;
             }
-            raw::adopt(&archive, files, &target, first, args.deep_verify).map(|()| first)
+            raw::adopt(&archive, files, &target, first, args.deep_verify, early).map(|()| first)
         }
         None => rebuild(&archive, &build, &target),
     };
-    let mut result = attempt();
+    let early_failed = matches!(early, Some(Err(_)));
+    let mut result = match early {
+        Some(Ok(early)) => attempt(Some(early)),
+        Some(Err(err)) => Err(err),
+        None => attempt(None),
+    };
     if let Err(err) = &result
-        && err.downcast_ref::<BadSnapshot>().is_some()
+        && (early_failed || err.downcast_ref::<BadSnapshot>().is_some())
     {
         // A passing shortage of memory or file handles looks the same. The snapshot's own faults
         // come back.
         eprintln!("clone: the snapshot could not be used, trying once more: {err:#}");
         staging.remove("build")?;
-        result = attempt();
+        result = attempt(None);
     }
     let first = match result {
         Ok(first) => first,
@@ -727,7 +766,7 @@ fn complete(
             "the snapshot has bodies and receipts from block {first} on, not from {wanted}"
         );
     }
-    import::seal(&build, &target)?;
+    timed("sealed and synced", || import::seal(&build, &target))?;
     // The node has to find the rest out by itself, see `ethrex_storage::verification`.
     let mut record = Verification::new(Method::Clone, &chosen.header, chosen.hash);
     if args.trusted_key.is_some() {
