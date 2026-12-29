@@ -1305,7 +1305,15 @@ fn a_batch_is_read_along_with_its_own_signature() -> Result<()> {
             });
             let _ended = SetWhenDropped(&one_ended);
             let mut signed = 0;
-            for _ in 0..reads {
+            let mut done = 0;
+            let started = std::time::Instant::now();
+            // On a busy machine all these reads can be over before the committer has signed.
+            while done < reads || signed == 0 {
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(60),
+                    "none of them was signed"
+                );
+                done += 1;
                 let read = block_on(store.get_batch_with_signature(1, Fork::Osaka))?;
                 let (read_batch, generation, read_signature) =
                     read.expect("one of them is always there");
@@ -1322,7 +1330,6 @@ fn a_batch_is_read_along_with_its_own_signature() -> Result<()> {
             }
             drop(_ended);
             committer.join().expect("the thread of the committer")?;
-            assert!(signed > 0, "none of them was signed");
             anyhow::Ok(())
         })?;
     }
