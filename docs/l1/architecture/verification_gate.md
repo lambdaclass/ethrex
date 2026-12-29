@@ -32,7 +32,7 @@ All checks refer to one block `B`, the snapshot block or the pivot.
    downloads. If that has not ended when the files are complete, and after a snap sync, it happens in the
    background, for the newest state on disk, which was executed on that of `B`. That says as much about
    the state in use: its root is the one in the header of its own canonical block.
-3. **Structure.** Page allocation, the bytecode of all accounts, all headers, and every record of the
+3. **Structure.** Page allocation, the bytecode of all accounts and all other that is stored, all headers, and every record of the
    history with its checksum, read from disk past all caches. For a clone also that all headers from genesis
    lead to `B`, and that the stored bodies are the ones of their headers. It runs in the background, unless
    a clone has done all of it during the download. Of `check-db --deep` only the

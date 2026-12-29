@@ -5868,15 +5868,23 @@ impl Store {
         Ok(())
     }
 
-    /// Check the bytecode of all accounts. `codes` is the hashes of it as [`Self::check_state`] has found
-    /// them, which is much faster than to read all accounts again. Accounts of later blocks have code
-    /// that was here already or was executed here.
+    /// The hashes of all bytecode that is stored outside of the bytecode file.
+    pub fn codes_in_history(&self) -> Result<HashSet<H256>, StoreError> {
+        self.backend.codes_in_history()
+    }
+
+    /// Check the bytecode of all accounts, and all bytecode outside of the bytecode file: a block can take
+    /// the last account away that has some code before this runs, and the next one that gets it would find
+    /// it here. `codes` is the hashes of the accounts' code as [`Self::check_state`] has found them, which is
+    /// much faster than to read all accounts again. Accounts of later blocks have code that was here
+    /// already or was executed here.
     pub fn check_account_codes(&self, codes: Option<HashSet<H256>>) -> Result<(), StoreError> {
         let started = Instant::now();
-        let codes = match codes {
+        let mut codes = match codes {
             Some(codes) => codes,
             None => self.backend.live_account_codes()?,
         };
+        codes.extend(self.backend.codes_in_history()?);
         codes.par_iter().try_for_each(|hash| {
             if self.verify_account_code_integrity(*hash)? {
                 return Ok(());
@@ -5886,7 +5894,11 @@ impl Store {
             )))
         })?;
         let (count, elapsed) = (codes.len(), started.elapsed());
-        info!(count, ?elapsed, "Checked the bytecode of all accounts");
+        info!(
+            count,
+            ?elapsed,
+            "Checked the bytecode of all accounts and of the history"
+        );
         Ok(())
     }
 

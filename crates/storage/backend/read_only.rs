@@ -992,6 +992,18 @@ impl StorageBackend for ReadOnlyBackend {
         self.inner.backend_instance_token()
     }
 
+    fn codes_in_history(
+        &self,
+    ) -> Result<std::collections::HashSet<ethrex_common::H256>, StoreError> {
+        self.inner.codes_in_history()
+    }
+
+    fn live_account_codes(
+        &self,
+    ) -> Result<std::collections::HashSet<ethrex_common::H256>, StoreError> {
+        self.inner.live_account_codes()
+    }
+
     fn scrub_code_slab_on_disk(&self) -> Result<(), StoreError> {
         Err(Self::reject("scrub_code_slab_on_disk"))
     }

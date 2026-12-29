@@ -102,10 +102,16 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
             // in the end.
             let mut structure = None;
             let mut found = None;
-            if is_due(&tries.1, Check::State) && is_due(&tries.1, Check::Structure) {
+            if is_due(&tries.1, Check::State)
+                && is_due(&tries.1, Check::Structure)
+                && !cancel.is_cancelled()
+            {
                 let (send, receive) = mpsc::channel();
                 found = Some(send);
-                structure = Some(begin(Check::Structure, Codes::Wanted(receive)));
+                structure = Some(begin(
+                    Check::Structure,
+                    Codes::Wanted(receive, cancel.clone()),
+                ));
             }
             for (index, check) in Check::ALL.into_iter().enumerate() {
                 let is_running = check == Check::Structure && structure.is_some();
@@ -198,7 +204,7 @@ fn pool() -> Result<rayon::ThreadPool, String> {
 enum Codes {
     None,
     Found(mpsc::Sender<HashSet<H256>>),
-    Wanted(mpsc::Receiver<HashSet<H256>>),
+    Wanted(mpsc::Receiver<HashSet<H256>>, CancellationToken),
 }
 
 fn perform(
@@ -227,7 +233,13 @@ fn perform(
             })?;
             // Never wait in the pool: the check of the state needs its threads.
             let codes = match codes {
-                Codes::Wanted(codes) => codes.recv().ok(),
+                Codes::Wanted(codes, cancel) => {
+                    let codes = codes.recv().ok();
+                    if codes.is_none() && cancel.is_cancelled() {
+                        return Ok(None);
+                    }
+                    codes
+                }
                 _ => None,
             };
             pool.install(|| store.check_account_codes(codes))?;

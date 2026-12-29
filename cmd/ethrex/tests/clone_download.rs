@@ -2087,10 +2087,11 @@ async fn what_a_start_needs_is_checked_before_it() {
     use ethrex_storage::{
         api::{
             StorageBackend,
-            tables::{BODIES, CANONICAL_BLOCK_HASHES, CHAIN_DATA, MISC_VALUES},
+            tables::{ACCOUNT_CODES, BODIES, CANONICAL_BLOCK_HASHES, CHAIN_DATA, MISC_VALUES},
         },
         backend::pure_rust_history::EthrexDbChainHistory,
         offline_import::HistoryArchive,
+        store::encode_code,
     };
     let chain = Fixture::new(TAIL).await;
     let durable = (SNAPSHOT as u64, chain.head().hash());
@@ -2153,6 +2154,31 @@ async fn what_a_start_needs_is_checked_before_it() {
     });
     let found = start(&dir).unwrap_err().to_string();
     assert!(found.contains("free-list"), "{found}");
+
+    // Bytecode that no account has any more can come back, so all of it has to be right.
+    let code = Code::from_parts_unchecked(H256::repeat_byte(5), &[1], vec![0u8; 1].into());
+    let dir = damaged("code", BODIES, vec![1]);
+    let intact = Store::new(&dir, EngineType::EthrexDbPureRust).unwrap();
+    intact.check_structure().unwrap();
+    intact.shutdown().await.unwrap();
+    drop(intact);
+    let history = EthrexDbChainHistory::open(&dir, 1024 * 1024).unwrap();
+    let mut tx = history.begin_write().unwrap();
+    tx.put(ACCOUNT_CODES, code.hash.as_bytes(), &encode_code(&code))
+        .unwrap();
+    tx.commit().unwrap();
+    history.flush().unwrap();
+    drop(history);
+    // Of a copy, as processes that other tests start can keep its lock for a moment.
+    copy_tree(&dir, &chain.path("mounted"));
+    let mounted = Store::open_read_only(chain.path("mounted")).unwrap();
+    assert!(mounted.codes_in_history().unwrap().contains(&code.hash));
+    drop(mounted);
+    let store = Store::new(&dir, EngineType::EthrexDbPureRust).unwrap();
+    let found = store.check_structure().unwrap_err().to_string();
+    assert!(found.contains("invalid bytecode"), "{found}");
+    store.shutdown().await.unwrap();
+    drop(store);
 
     // Claimed history has to be there, also below the earliest block that the database names.
     let dir = damaged("gap", BODIES, chain.blocks[9].hash().encode_to_vec());

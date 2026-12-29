@@ -1277,6 +1277,13 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(None)
     }
 
+    /// The hashes of all bytecode that is stored outside of the bytecode file.
+    fn codes_in_history(
+        &self,
+    ) -> Result<std::collections::HashSet<ethrex_common::H256>, StoreError> {
+        Ok(Default::default())
+    }
+
     /// The hashes of all bytecode that accounts of the newest state have.
     fn live_account_codes(
         &self,

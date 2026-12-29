@@ -15456,6 +15456,22 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         }))
     }
 
+    fn codes_in_history(
+        &self,
+    ) -> Result<std::collections::HashSet<ethrex_common::H256>, StoreError> {
+        let view = self.history.begin_read()?;
+        view.prefix_iterator(ACCOUNT_CODES, &[])?
+            .map(|row| {
+                let (key, _) = row?;
+                let key: &[u8; 32] = key
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| StoreError::Custom("a bytecode row has a malformed key".into()))?;
+                Ok(ethrex_common::H256(*key))
+            })
+            .collect()
+    }
+
     fn live_account_codes(
         &self,
     ) -> Result<std::collections::HashSet<ethrex_common::H256>, StoreError> {
