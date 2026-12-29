@@ -39,6 +39,11 @@ fn chain_and_genesis() -> (Vec<Block>, Genesis) {
 /// A chain of `len` empty blocks on `genesis`, longer than the fixture chain, for the
 /// tests that need a file whose first blocks are imported in a batch.
 async fn built_chain(genesis: &Genesis, len: usize) -> Vec<Block> {
+    built_chain_of(genesis, len, H160::zero()).await
+}
+
+/// [`built_chain`] of another builder, so with other blocks.
+async fn built_chain_of(genesis: &Genesis, len: usize, fee_recipient: H160) -> Vec<Block> {
     let mut store = Store::new("store.db", EngineType::InMemory).unwrap();
     store.add_initial_state(genesis.clone()).await.unwrap();
     let blockchain = Blockchain::default_with_store(store.clone());
@@ -48,7 +53,7 @@ async fn built_chain(genesis: &Genesis, len: usize) -> Vec<Block> {
         let args = BuildPayloadArgs {
             parent: parent.hash(),
             timestamp: parent.timestamp + 12,
-            fee_recipient: H160::zero(),
+            fee_recipient,
             random: H256::zero(),
             withdrawals: Some(Vec::new()),
             beacon_root: Some(H256::zero()),
@@ -79,6 +84,28 @@ fn with_bad_state_root(block: &Block) -> Block {
         ..block.header.clone()
     };
     Block::new(header, block.body.clone())
+}
+
+/// `blocks` with a state root in block `index` that its execution can not produce, and the ones after it
+/// on that block.
+fn with_bad_state_root_at(blocks: &[Block], index: usize) -> Vec<Block> {
+    let mut chain = blocks.to_vec();
+    chain[index] = with_bad_state_root(&chain[index]);
+    for i in index + 1..chain.len() {
+        let header = BlockHeader {
+            hash: Default::default(),
+            parent_hash: chain[i - 1].hash(),
+            ..chain[i].header.clone()
+        };
+        chain[i] = Block::new(header, chain[i].body.clone());
+    }
+    chain
+}
+
+async fn head_and_durable(datadir: &Path) -> (u64, u64) {
+    let store = load_store(datadir).await.unwrap();
+    let durable = store.inline_merkle_v2_durable_head_block().unwrap().0;
+    (store.get_latest_block_number().unwrap(), durable)
 }
 
 /// `block` with a transactions root that its body does not have. The import rejects it
@@ -448,23 +475,66 @@ async fn a_long_import_that_failed_goes_on_with_the_corrected_file() {
     let blocks = built_chain(&genesis, 600).await;
     let dir = tempfile::tempdir().unwrap();
     let datadir = dir.path().join("db");
-    let mut broken = blocks[..400].to_vec();
-    broken[399] = with_bad_state_root(&blocks[399]);
-    write_chain_file(dir.path(), "broken.rlp", &broken);
+    // Block 400 is in the chunk from 385 to 448.
+    write_chain_file(
+        dir.path(),
+        "broken.rlp",
+        &with_bad_state_root_at(&blocks, 399),
+    );
     import(&dir.path().join("broken.rlp"), &datadir, genesis.clone())
         .await
         .expect_err("block 400 has a wrong state root");
-    let head = {
-        let store = load_store(&datadir).await.unwrap();
-        store.get_latest_block_number().unwrap()
-    };
-    assert!((1..400).contains(&head), "{head}");
-    assert_canonical_chain(&datadir, &blocks[..head as usize]).await;
+    assert_canonical_chain(&datadir, &blocks[..384]).await;
 
     write_chain_file(dir.path(), "chain.rlp", &blocks);
     import(&dir.path().join("chain.rlp"), &datadir, genesis)
         .await
         .unwrap();
+    assert_canonical_chain(&datadir, &blocks).await;
+}
+
+/// A long file that fails at once takes nothing away: neither blocks nor the chance to go back.
+#[tokio::test]
+async fn a_long_import_that_fails_at_once_seals_nothing() {
+    let genesis = genesis_fixture("perf-ci.json");
+    let blocks = built_chain(&genesis, 400).await;
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path().join("db");
+    write_chain_file(dir.path(), "first.rlp", &blocks[..100]);
+    import(&dir.path().join("first.rlp"), &datadir, genesis.clone())
+        .await
+        .unwrap();
+    let before = head_and_durable(&datadir).await;
+    assert_eq!(before.0, 100);
+    write_chain_file(
+        dir.path(),
+        "broken.rlp",
+        &with_bad_state_root_at(&blocks, 100),
+    );
+    import(&dir.path().join("broken.rlp"), &datadir, genesis)
+        .await
+        .expect_err("block 101 has a wrong state root");
+    assert_canonical_chain(&datadir, &blocks[..100]).await;
+    assert_eq!(head_and_durable(&datadir).await, before);
+}
+
+/// A long file with another chain could replace the canonical one for good before a bad block shows up.
+#[tokio::test]
+async fn a_long_import_does_not_replace_canonical_blocks() {
+    let genesis = genesis_fixture("perf-ci.json");
+    let blocks = built_chain(&genesis, 100).await;
+    let other = built_chain_of(&genesis, 400, H160::repeat_byte(1)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path().join("db");
+    write_chain_file(dir.path(), "chain.rlp", &blocks);
+    import(&dir.path().join("chain.rlp"), &datadir, genesis.clone())
+        .await
+        .unwrap();
+    write_chain_file(dir.path(), "other.rlp", &other);
+    let refused = import(&dir.path().join("other.rlp"), &datadir, genesis)
+        .await
+        .expect_err("another chain");
+    assert!(refused.to_string().contains("only extend"), "{refused}");
     assert_canonical_chain(&datadir, &blocks).await;
 }
 
