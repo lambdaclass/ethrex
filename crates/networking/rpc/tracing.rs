@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use ethrex_common::H256;
 use ethrex_common::types::{
-    Block, BlockBody, BlockHash, BlockHeader, ChainConfig, GenericTransaction, Transaction,
+    Block, BlockBody, BlockHash, BlockHeader, BlockNumber, ChainConfig, GenericTransaction,
+    Transaction,
 };
 use ethrex_common::{
     serde_utils,
@@ -255,8 +256,11 @@ impl RpcHandler for TraceTransactionRequest {
                         config.only_top_call,
                         config.with_log,
                     )
-                    .await
-                    .map_err(|err| RpcErr::Internal(err.to_string()))?;
+                    .await;
+                let call_trace = match call_trace {
+                    Ok(call_trace) => call_trace,
+                    Err(err) => return Err(self.error_of(&context, err).await),
+                };
                 // Geth returns a single CallTraceFrame object, not an array.
                 // Blockscout expects this format for internal transaction indexing.
                 let top_frame = call_trace
@@ -282,8 +286,11 @@ impl RpcHandler for TraceTransactionRequest {
                         config.diff_mode,
                         config.include_empty,
                     )
-                    .await
-                    .map_err(|err| RpcErr::Internal(err.to_string()))?;
+                    .await;
+                let result = match result {
+                    Ok(result) => result,
+                    Err(err) => return Err(self.error_of(&context, err).await),
+                };
                 match result {
                     PrestateResult::Prestate(trace) => serde_json::to_value(trace)
                         .map_err(|error| RpcErr::Internal(error.to_string())),
@@ -307,8 +314,11 @@ impl RpcHandler for TraceTransactionRequest {
                 let result = context
                     .blockchain
                     .trace_transaction_opcodes(self.tx_hash, reexec, timeout, cfg)
-                    .await
-                    .map_err(|err| RpcErr::Internal(err.to_string()))?;
+                    .await;
+                let result = match result {
+                    Ok(result) => result,
+                    Err(err) => return Err(self.error_of(&context, err).await),
+                };
                 // `debug_traceTransaction` returns the geth-RPC structLogger shape.
                 serde_json::to_value(StructLoggerResult {
                     result: &result,
@@ -317,6 +327,21 @@ impl RpcHandler for TraceTransactionRequest {
                 .map_err(|error| RpcErr::Internal(error.to_string()))
             }
         }
+    }
+}
+
+impl TraceTransactionRequest {
+    /// What to answer when tracing the transaction failed with `error`: that its block was pruned,
+    /// if it is indexed and its body is gone for that reason.
+    async fn error_of(&self, context: &RpcApiContext, error: ChainError) -> RpcErr {
+        let storage = &context.storage;
+        if let Ok(Some((number, hash, _))) = storage.get_transaction_location(self.tx_hash).await
+            && matches!(storage.get_block_body_by_hash(hash).await, Ok(None))
+            && let Err(pruned) = ensure_history_retained(storage, number).await
+        {
+            return pruned;
+        }
+        trace_error(error)
     }
 }
 
@@ -332,7 +357,7 @@ impl RawRpcHandler for TraceTransactionRequest {
     async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         let started = Instant::now();
         let tracer = BlockTracer::from_config(&self.trace_config)?;
-        let Some((_, block_hash, tx_index)) = context
+        let Some((block_number, block_hash, tx_index)) = context
             .storage
             .get_transaction_location_sync(self.tx_hash)
             .map_err(store_trace_error)?
@@ -357,6 +382,7 @@ impl RawRpcHandler for TraceTransactionRequest {
         // multiply this large debug state machine across its nested `async` frames.
         let build = Box::pin(trace_transaction(
             context.clone(),
+            block_number,
             block_hash,
             tx_index as usize,
             tracer,
@@ -380,6 +406,7 @@ impl RawRpcHandler for TraceTransactionRequest {
 /// (see [`TraceTransactionRequest::handle_raw`]).
 async fn trace_transaction(
     context: RpcApiContext,
+    block_number: BlockNumber,
     block_hash: BlockHash,
     tx_index: usize,
     tracer: BlockTracer,
@@ -392,6 +419,7 @@ async fn trace_transaction(
         .await
         .map_err(store_trace_error)?
     else {
+        ensure_history_retained(&context.storage, block_number).await?;
         return Err(trace_error(ChainError::Custom(
             "Block not Found".to_string(),
         )));
@@ -2258,6 +2286,81 @@ mod tests {
             matches!(&error, RpcErr::Internal(message) if message == "Block not Found"),
             "{error:?}"
         );
+    }
+
+    /// A transaction that is still indexed, in a block whose body was pruned, SHALL be answered
+    /// with the error for pruned history whichever way the request comes, and with the one for a
+    /// missing block if history is kept from it on. An unknown transaction SHALL not be found.
+    #[tokio::test]
+    async fn a_transaction_of_a_pruned_block_is_told_from_an_unknown_one() {
+        let (store, _) = store().await;
+        let mut parent = store.get_block_header(2).unwrap().unwrap();
+        let mut hashes = Vec::new();
+        for number in 3..=4 {
+            let header = BlockHeader {
+                hash: Default::default(),
+                parent_hash: parent.hash(),
+                number,
+                timestamp: parent.timestamp + 12,
+                ..parent.clone()
+            };
+            store.add_block_headers(vec![header.clone()]).await.unwrap();
+            store
+                .forkchoice_update(vec![], number, header.hash(), None, None)
+                .await
+                .unwrap();
+            hashes.push(header.hash());
+            parent = header;
+        }
+        let (indexed, unknown) = (H256::repeat_byte(0x33), H256::repeat_byte(0x44));
+        store
+            .add_transaction_locations(vec![(indexed, 3, hashes[0], 0)])
+            .await
+            .unwrap();
+        let context = context_without_p2p(store.clone());
+        let trace = |tx: H256, config: Value| {
+            let context = context.clone();
+            async move {
+                let asked = request(
+                    "debug_traceTransaction",
+                    json!([format!("{tx:#x}"), config]),
+                );
+                let request =
+                    <TraceTransactionRequest as RpcHandler>::parse(&asked.params).unwrap();
+                let raw = match request.handle_raw(&context).await {
+                    Ok(_) => panic!("traced a transaction without its block"),
+                    Err(error) => error,
+                };
+                let direct = request.handle(context).await.unwrap_err();
+                [raw, direct]
+            }
+        };
+        for config in [
+            json!({"tracer": "callTracer"}),
+            json!({"tracer": "prestateTracer"}),
+            json!({}),
+        ] {
+            store.update_earliest_block_number(4).await.unwrap();
+            for error in trace(indexed, config.clone()).await {
+                assert!(
+                    matches!(error, RpcErr::PrunedHistoryUnavailable(_)),
+                    "{config}: {error:?}"
+                );
+            }
+            let not = |error: &RpcErr, what: &str| {
+                assert!(
+                    matches!(error, RpcErr::Internal(message) if message == what),
+                    "{config}: {error:?}"
+                );
+            };
+            for error in trace(unknown, config.clone()).await {
+                not(&error, "Transaction not Found");
+            }
+            store.update_earliest_block_number(3).await.unwrap();
+            for error in trace(indexed, config.clone()).await {
+                not(&error, "Block not Found");
+            }
+        }
     }
 
     /// A transaction trace SHALL be kept per block, transaction and tracer configuration:
