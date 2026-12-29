@@ -3028,7 +3028,8 @@ async fn import_chain(
 ) -> Result<usize, ChainError> {
     let size = blocks.len();
     if store.is_inline_merkle_v2() && !blocks.is_empty() {
-        return import_chain_v2_bounded(store, blockchain, blocks).await;
+        let partial = partial_import(std::env::var_os("ETHREX_IMPORT_ALLOW_PARTIAL"));
+        return import_chain_v2_bounded(store, blockchain, blocks, &partial).await;
     }
     let last_hash = blocks.last().map(Block::hash);
     add_chain_blocks(store, blockchain, blocks).await?;
@@ -3053,6 +3054,20 @@ async fn import_chain(
     Ok(size)
 }
 
+/// Reads `ETHREX_IMPORT_ALLOW_PARTIAL`: `1` is `Some(true)`, `0` is `Some(false)`, unset or empty is `None`.
+/// Spaces around the value do not matter.
+fn partial_import(value: Option<std::ffi::OsString>) -> Result<Option<bool>, String> {
+    let value = value.unwrap_or_default();
+    match value.to_str().map(str::trim) {
+        Some("") => Ok(None),
+        Some("0") => Ok(Some(false)),
+        Some("1") => Ok(Some(true)),
+        _ => Err(format!(
+            "ETHREX_IMPORT_ALLOW_PARTIAL is {value:?}, give 0 or 1"
+        )),
+    }
+}
+
 /// Format v2 inline-Merkle chain import that respects EthrexDB's unsealed rollback window.
 ///
 /// - Skips any already-canonical contiguous prefix (verified by canonical hash + stored header +
@@ -3061,7 +3076,9 @@ async fn import_chain(
 /// - For files whose remaining non-canonical tail fits within the atomic rollback window
 ///   (`<= window - 1` blocks), executes the entire file before publishing FCU once (preserving
 ///   strict file-level head immutability on failure) and derives canonical mappings strictly from
-///   the final head's actual ancestry.
+///   the final head's actual ancestry. If the overlay memory has no room for all these blocks, even
+///   after canonical ones were sealed for them, the file is treated like a longer one that extends the
+///   canonical head of an L1, or it fails.
 /// - Longer files cannot be taken back as a whole. One that only extends the canonical head of an L1 is
 ///   imported by [`extend_head_in_chunks`]. Any other is refused, unless `ETHREX_IMPORT_ALLOW_PARTIAL=1`
 ///   allows to replace canonical blocks for good before the whole file is known to be valid (this
@@ -3071,8 +3088,10 @@ async fn import_chain_v2_bounded(
     store: &Store,
     blockchain: &Blockchain,
     blocks: Vec<Block>,
+    partial: &Result<Option<bool>, String>,
 ) -> Result<usize, ChainError> {
     let size = blocks.len();
+    let is_l1 = matches!(blockchain.options.r#type, BlockchainType::L1);
     let max_unsealed = store
         .inline_merkle_v2_rollback_window()
         .saturating_sub(1)
@@ -3136,24 +3155,18 @@ async fn import_chain_v2_bounded(
     // The first block of a short import that its checks reject.
     let mut rejected: Option<ChainError> = None;
     if remaining.len() > max_unsealed {
-        let setting = match std::env::var("ETHREX_IMPORT_ALLOW_PARTIAL") {
-            Err(std::env::VarError::NotPresent) => String::new(),
-            other => other
-                .map_err(|err| ChainError::Custom(format!("ETHREX_IMPORT_ALLOW_PARTIAL: {err}")))?,
-        };
         let too_long = format!(
             "chain file has {} non-canonical blocks which exceeds EthrexDB's atomic rollback window ({max_unsealed} blocks)",
             remaining.len()
         );
-        match setting.as_str() {
-            "1" => {}
-            "0" => {
+        match partial {
+            Ok(Some(true)) => {}
+            Ok(Some(false)) => {
                 return Err(ChainError::Custom(format!(
                     "{too_long}; refusing it, as ETHREX_IMPORT_ALLOW_PARTIAL=0 asks"
                 )));
             }
-            "" => {
-                let is_l1 = matches!(blockchain.options.r#type, BlockchainType::L1);
+            Ok(None) => {
                 if is_l1 && extends_head(store, &remaining).await? {
                     extend_head_in_chunks(store, blockchain, remaining).await?;
                     return Ok(size);
@@ -3162,11 +3175,7 @@ async fn import_chain_v2_bounded(
                     "{too_long} and does not only extend the canonical head of an L1; refusing it, as a failure could not be taken back (ETHREX_IMPORT_ALLOW_PARTIAL=1 imports it in chunks all the same)"
                 )));
             }
-            other => {
-                return Err(ChainError::Custom(format!(
-                    "ETHREX_IMPORT_ALLOW_PARTIAL is {other:?}, give 0 or 1"
-                )));
-            }
+            Err(err) => return Err(ChainError::Custom(err.clone())),
         }
         // Resumable chunked mode requires a strictly linear, contiguous chain (including across
         // any skipped-prefix boundary) before mutating any canonical state so mixed-branch or
@@ -3214,7 +3223,6 @@ async fn import_chain_v2_bounded(
             // but only where that needs no checkpoint. An L2 cannot run stored blocks again that
             // were rolled back, so there the whole file is dropped.
             let fits = store.inline_merkle_v2_unsealed_depth() + idx <= max_unsealed;
-            let is_l1 = matches!(blockchain.options.r#type, BlockchainType::L1);
             if idx == 0 || !fits || !is_l1 || is_store_failure(&err) {
                 return Err(err);
             }
@@ -3327,6 +3335,13 @@ async fn import_chain_v2_bounded(
             Ok(())
         };
 
+    // Kept in case that the blocks of a short file do not fit into the overlay memory all at once.
+    let may_chunk = is_l1
+        && rejected.is_none()
+        && remaining.len() <= max_unsealed
+        && matches!(partial, Ok(None | Some(true)));
+    let mut again = may_chunk.then(|| remaining.clone());
+
     // A file that is known to fail must not seal canonical blocks to make room for its own.
     let no_checkpoints = match rejected {
         Some(_) => Some(store.pause_inline_merkle_v2_checkpoints().await?),
@@ -3403,10 +3418,20 @@ async fn import_chain_v2_bounded(
                 // Pre-FCU failure (execution, ancestry, rewind guard, or reconciliation): FCU was
                 // never attempted, so always restore EthrexDB back to `orig_canon_hdr`.
                 restore_canonical_on_err(&orig_canon_hdr)?;
-                if no_checkpoints.is_some() {
+                let out_of_room =
+                    matches!(&err, ChainError::StoreError(e) if e.is_unsealed_capacity_exhausted());
+                if out_of_room || no_checkpoints.is_some() {
                     // The blocks that ran out of room are gone. The checkpoint worker, which goes
                     // on when the pause ends, must not seal canonical blocks for them either.
                     store.forget_inline_merkle_v2_overlay_pressure();
+                }
+                if out_of_room
+                    && let Some(blocks) = again.take()
+                    && extends_head(store, &blocks).await?
+                {
+                    warn!(%err, "No room for all blocks of the file at once");
+                    extend_head_in_chunks(store, blockchain, blocks).await?;
+                    return Ok(size);
                 }
                 return Err(err);
             }
@@ -3488,8 +3513,8 @@ fn materialize(
     Ok(())
 }
 
-/// Imports a chain that [`extends_head`] and is too long to be taken back, like a sync does: in chunks
-/// that fit into the free part of the rollback window. Each valid chunk becomes canonical. Canonical
+/// Imports a chain that [`extends_head`] and is too long, or too big for the overlay memory, to be taken
+/// back. Like a sync does: in chunks that fit into the free part of the rollback window. Each valid chunk becomes canonical. Canonical
 /// blocks are sealed only between chunks and as far as the checkpoints of a running node do it, so the
 /// usual reorgs stay possible and a chunk that fails has sealed nothing. The exception is a single block
 /// that does not fit into the overlay memory beside the canonical ones: for it, they are sealed up to
@@ -3511,7 +3536,7 @@ async fn extend_head_in_chunks(
     let lag = store.inline_merkle_v2_fcu_checkpoint_lag();
     info!(
         blocks = blocks.len(),
-        "Importing a long chain in chunks. Each one becomes canonical"
+        "Importing a chain in chunks. Each one becomes canonical"
     );
     let mut limit = CHUNK;
     // Held from before a chunk runs until it is canonical, also between its attempts: neither the pipeline
@@ -4549,6 +4574,68 @@ mod tests {
                 assert_eq!(store.get_latest_block_number().unwrap(), 330);
             }
         }
+
+        /// The rest of a corrected file can be short enough for the window, but still too big for the memory.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_corrected_long_chain_goes_on_when_its_rest_is_short() {
+            let blocks = chain(330).await;
+            let (budget, _) = budget(&blocks).await;
+            let dir = tempfile::tempdir().unwrap();
+            let (store, blockchain) = open(dir.path(), budget).await;
+            import_chain(&store, &blockchain, broken_at(&blocks, 150))
+                .await
+                .unwrap_err();
+            let head = store.get_latest_block_number().unwrap();
+            assert!((100..=150).contains(&head), "{head}");
+            let at_head = |number: u64| {
+                let block = &blocks[number as usize - 1];
+                assert_eq!(store.get_latest_block_number().unwrap(), number);
+                let engine = store.inline_merkle_v2_head_block().unwrap();
+                assert_eq!(engine, (number, block.hash(), block.header.state_root));
+            };
+
+            // Only as a whole: it does not fit, and the head stays.
+            let refused =
+                import_chain_v2_bounded(&store, &blockchain, blocks.clone(), &Ok(Some(false)));
+            let err = refused.await.unwrap_err();
+            assert!(
+                matches!(&err, ChainError::StoreError(e) if e.is_unsealed_capacity_exhausted()),
+                "{err:?}"
+            );
+            at_head(head);
+
+            import_chain_v2_bounded(&store, &blockchain, blocks.clone(), &Ok(None))
+                .await
+                .unwrap();
+            at_head(330);
+        }
+
+        /// A short file that fits into the memory is imported as a whole or not at all.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_short_chain_that_fits_is_all_or_nothing() {
+            let blocks = chain(100).await;
+            let dir = tempfile::tempdir().unwrap();
+            let (store, blockchain) = open(dir.path(), 1 << 30).await;
+            import_chain(&store, &blockchain, broken_at(&blocks, 90))
+                .await
+                .unwrap_err();
+            assert_eq!(store.get_latest_block_number().unwrap(), 0);
+            import_chain(&store, &blockchain, blocks).await.unwrap();
+            assert_eq!(store.get_latest_block_number().unwrap(), 100);
+        }
+    }
+
+    #[test]
+    fn partial_import_setting() {
+        let read = |value: &str| partial_import(Some(value.into()));
+        assert_eq!(partial_import(None), Ok(None));
+        assert_eq!(read(""), Ok(None));
+        assert_eq!(read(" "), Ok(None));
+        assert_eq!(read("1"), Ok(Some(true)));
+        assert_eq!(read(" 1 "), Ok(Some(true)));
+        assert_eq!(read("0"), Ok(Some(false)));
+        assert_eq!(read("0\n"), Ok(Some(false)));
+        assert!(read("yes").unwrap_err().contains("yes"));
     }
 
     /// Numbered chain files import in numeric order whether or not their names are
