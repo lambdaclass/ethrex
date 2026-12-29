@@ -2096,6 +2096,7 @@ impl AnchorPivotCommand {
                 .await?;
             store.load_initial_state().await?;
             let archive = open_archive_store(opts, &archive_dir)?;
+            crate::labs_self_heal::record_archive_attached(&datadir)?;
             let (block_number, block_hash, state_root) =
                 store.anchor_archive_at_current_head(&archive)?;
             println!(

@@ -13762,6 +13762,12 @@ impl Store {
             .complete_pivot_installation(block_number, block_hash, state_root)
     }
 
+    /// Whether this is the database of an archive node, though the archive may not be attached (see
+    /// [`crate::MissingArchive::Allow`]).
+    pub fn belongs_to_archive_node(&self) -> Result<bool, StoreError> {
+        crate::archive_support::is_archive_attached(self.backend.begin_read()?.as_ref())
+    }
+
     /// Cryptographically anchors an empty archive store at the current durable EthrexDB v6 head
     /// `(block_number, block_hash, state_root)`.
     ///
@@ -14826,6 +14832,11 @@ impl Store {
     ) -> Result<Self, StoreError> {
         let has_archive =
             archive.is_some() || missing_archive.check(backend.begin_read()?.as_ref())?;
+        // Before the archive is brought in line with the database, so that no node can run past it
+        // if this stops in between.
+        if has_archive {
+            crate::archive_support::record_archive_attached(backend.as_ref(), true)?;
+        }
         let store = Self::from_backend_inner_with_options(
             backend,
             db_path,
@@ -14836,9 +14847,10 @@ impl Store {
             false,
             archive,
         )?;
-        // Recorded once the archive is known to be this database's, and before any block is
-        // executed.
-        crate::archive_support::record_archive_attached(store.backend.as_ref(), has_archive)?;
+        // The operator gave the archive up, which only counts for a database that opens.
+        if !has_archive {
+            crate::archive_support::record_archive_attached(store.backend.as_ref(), false)?;
+        }
         Ok(store)
     }
 
@@ -32117,8 +32129,9 @@ pub fn has_canonical_block_1_body_read_only(path: &Path) -> Result<bool, StoreEr
 }
 
 /// Whether the database at `path` has an archive, wherever that is (see
-/// [`crate::MissingArchive`]), read strictly read-only.
-pub fn has_archive_read_only(path: &Path) -> Result<bool, StoreError> {
+/// [`crate::MissingArchive`]), read strictly read-only. `None` when there is nothing to read it
+/// from, as when the `CURRENT` file of the database is lost: that says nothing of an archive.
+pub fn has_archive_read_only(path: &Path) -> Result<Option<bool>, StoreError> {
     #[cfg(feature = "rocksdb")]
     {
         let has_current = path.join("CURRENT").try_exists().map_err(|e| {
@@ -32128,15 +32141,15 @@ pub fn has_archive_read_only(path: &Path) -> Result<bool, StoreError> {
             ))
         })?;
         if !has_current {
-            return Ok(false);
+            return Ok(None);
         }
         let backend = RocksDBBackend::open_read_only(path)?;
-        crate::archive_support::is_archive_attached(backend.begin_read()?.as_ref())
+        crate::archive_support::is_archive_attached(backend.begin_read()?.as_ref()).map(Some)
     }
     #[cfg(not(feature = "rocksdb"))]
     {
         let _ = path;
-        Ok(false)
+        Ok(None)
     }
 }
 

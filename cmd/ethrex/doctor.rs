@@ -433,7 +433,14 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
             &effective_opts.syncmode,
             effective_opts.dev,
             &effective_opts.self_heal_config,
-        );
+        )
+        .map(|policy| match in_memory {
+            true => policy,
+            // As startup does, which resets nothing beside an archive.
+            false => {
+                policy.protecting_archive(assessment_datadir, effective_opts.attaches_archive())
+            }
+        });
         match &policy_result {
             Ok(policy) => {
                 let reported_backend = if in_memory { "memory" } else { policy.backend };
@@ -1549,6 +1556,7 @@ Max open files            1024                 1048576              files     \n
                             .to_string(),
                     ),
                     sync_mode: Some("snap".to_string()),
+                    archive_attached: Some(false),
                 },
             )
             .unwrap();
@@ -1829,6 +1837,7 @@ Max open files            1024                 1048576              files     \n
                 chain_id: Some(1),
                 genesis_hash: None,
                 sync_mode: Some("snap".to_string()),
+                archive_attached: Some(false),
             },
         )
         .unwrap();
@@ -2101,6 +2110,7 @@ Max open files            1024                 1048576              files     \n
                 chain_id: Some(1),
                 genesis_hash: None,
                 sync_mode: Some("snap".to_string()),
+                archive_attached: Some(false),
             },
         )
         .unwrap();
