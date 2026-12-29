@@ -141,6 +141,24 @@ fn seeds_pass_the_targets_checks() {
     }
 }
 
+/// A block access list out of order decodes, and its ordering check refuses it. The target
+/// SHALL take that, as the fuzzer finds such lists within seconds.
+#[test]
+fn block_access_lists_out_of_order_pass_the_round_trip_target() {
+    use ethrex_common::types::block_access_list::{AccountChanges, BlockAccessList};
+    use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
+
+    let account = |byte| AccountChanges::new(ethereum_types::Address::repeat_byte(byte));
+    let selector = ethrex_fuzz::rlp_selector("BlockAccessList").unwrap();
+    for (accounts, in_order) in [([1, 2], true), ([2, 1], false), ([1, 1], false)] {
+        // A plain list keeps the order.
+        let bytes = accounts.map(account).to_vec().encode_to_vec();
+        let decoded = BlockAccessList::decode(&bytes).unwrap();
+        assert_eq!(decoded.validate_ordering().is_ok(), in_order);
+        roundtrip_selected(selector, &bytes);
+    }
+}
+
 mod discovery {
     use super::{named_seeds, seeds};
     use std::collections::BTreeSet;
