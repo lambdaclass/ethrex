@@ -8571,11 +8571,8 @@ impl ChainValidation {
 
 /// [`SnapFlatStaging::build_account_hash_index`] on own threads.
 fn account_hash_index_apart(staging: &SnapFlatStaging) -> Result<AccountRootIndex, SyncError> {
-    let build = || staging.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH);
-    match own_threads("account-root", rayon::current_num_threads()) {
-        Some(threads) => threads.install(build),
-        None => build(),
-    }
+    let threads = own_threads("account-root", rayon::current_num_threads());
+    staging.build_account_hash_index_on(ACCOUNT_HASH_CACHE_DEPTH, threads.as_ref())
 }
 
 /// The root of the staged accounts and its hash index, computed before they are needed.
@@ -8603,7 +8600,7 @@ impl EarlyAccountRoot {
                 return Ok(());
             };
             let index =
-                threads.install(|| staging.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH))?;
+                staging.build_account_hash_index_on(ACCOUNT_HASH_CACHE_DEPTH, Some(&threads))?;
             *result.lock().map_err(|_| SyncError::FlatStatePoisoned)? = Some((account_gen, index));
             Ok(())
         })
@@ -10742,8 +10739,9 @@ mod block_sync_state_tests {
             .upsert_slot(key, key, ethrex_common::U256::one())
             .unwrap();
         let (root, _) = early.take(&staging).expect("no account has changed");
-        let now = || staging.build_account_hash_index(2).unwrap().0;
-        assert_eq!(root, Some(now()));
+        // One shard after another it comes to the same.
+        assert_eq!(root, Some(staging.build_account_hash_index(2).unwrap().0));
+        assert_eq!(root, Some(account_hash_index_apart(&staging).unwrap().0));
         assert!(early.take(&staging).is_none(), "taken");
 
         // It does not wait for the shared pool, nor keep others waiting for it.
