@@ -256,6 +256,8 @@ fn failed_boots_delete_a_database_only_if_the_operator_allows_it() {
     write_test_jwt(&jwt);
     let args = ["--syncmode", "snap"];
     boot(&base, &jwt, &args, &[]);
+    // Open until the end, so that a new file cannot get the inode number of a deleted one.
+    let _old = File::open(dir.join("ethrexdb.dat")).unwrap();
     let id = inode(&dir.join("ethrexdb.dat"));
     let fail_three_times = || {
         let failures = r#"{"consecutive_failures":3,"last_failure_unix":1}"#;
