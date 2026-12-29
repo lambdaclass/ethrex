@@ -15425,9 +15425,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         self.history.scrub_history_records()
     }
 
-    fn audit_state(
-        &self,
-    ) -> Result<Option<(u64, ethrex_common::H256, ethrex_common::H256)>, StoreError> {
+    fn audit_state(&self) -> Result<Option<crate::api::AuditedState>, StoreError> {
         let state = self.state_store();
         let path = self.verified_op_dir()?.join(ETHREXDB_STATE_FILENAME);
         // Reads past the caches, so it sees what is on disk.
@@ -15438,7 +15436,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             return Err(StoreError::Custom("the state was replaced".into()));
         }
         let started = std::time::Instant::now();
-        let (block, audit) = crate::merkle_audit::audit_durable(state.database(), &pages)?;
+        let (block, audit, codes) = crate::merkle_audit::audit_durable(state.database(), &pages)?;
         if replaced() {
             return Err(StoreError::Custom("the state was replaced".into()));
         }
@@ -15450,11 +15448,12 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             seconds = started.elapsed().as_secs(),
             "Recomputed the state root and every stored Merkle hash"
         );
-        Ok(Some((
-            block.number,
-            ethrex_common::H256(block.hash.0),
-            ethrex_common::H256(block.state_root.0),
-        )))
+        Ok(Some(crate::api::AuditedState {
+            block_number: block.number,
+            block_hash: ethrex_common::H256(block.hash.0),
+            state_root: ethrex_common::H256(block.state_root.0),
+            codes: codes.into_iter().map(ethrex_common::H256).collect(),
+        }))
     }
 
     fn live_account_codes(

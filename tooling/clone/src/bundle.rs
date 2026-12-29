@@ -286,8 +286,13 @@ pub(crate) fn check_layout(dir: &Path) -> Result<()> {
 /// the same shared datadir lock as the RPC replica.
 pub(crate) fn attach(dir: &Path) -> Result<Store> {
     check_layout(dir)?;
-    let (store, backend) =
-        Store::open_read_only_strict_with_config(dir, StoreConfig::default(), None)?;
+    let (store, backend) = timed("opened the database", || {
+        Ok(Store::open_read_only_strict_with_config(
+            dir,
+            StoreConfig::default(),
+            None,
+        )?)
+    })?;
     ensure!(backend == "ethrexdb-pure", "expected pure EthrexDB");
     check_layout(dir)?;
     // Rollup and chain state may disagree until the node finishes this at startup.

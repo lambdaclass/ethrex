@@ -7,10 +7,10 @@ use crate::{
     ETHREXDB_RC_LEGACY_SCHEMA_VERSION, ETHREXDB_STORE_SCHEMA_VERSION, STORE_METADATA_FILENAME,
     STORE_SCHEMA_VERSION,
     api::{
-        BulkAccountIter, BulkSlotIter, CanonicalCheckpointOutcome, CanonicalCheckpointRequest,
-        FlatStateSlotOpener, InlineMerkleV2PreviewBranch, InlineMerkleV2Session,
-        SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe, StorageBackend,
-        StorageReadView, StorageWriteBatch, V2CommitOutput,
+        AuditedState, BulkAccountIter, BulkSlotIter, CanonicalCheckpointOutcome,
+        CanonicalCheckpointRequest, FlatStateSlotOpener, InlineMerkleV2PreviewBranch,
+        InlineMerkleV2Session, SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe,
+        StorageBackend, StorageReadView, StorageWriteBatch, V2CommitOutput,
         tables::{
             ACCOUNT_CODE_METADATA, ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES,
             BAD_BLOCKS, BLOCK_ACCESS_LISTS, BLOCK_NUMBERS, BODIES, CANONICAL_BLOCK_HASHES,
@@ -5820,39 +5820,38 @@ impl Store {
         Ok(())
     }
 
-    /// Check the durable state while blocks go on. Returns the number and hash of its block, which
-    /// has the state root that its header names.
-    pub fn check_state(&self) -> Result<(BlockNumber, BlockHash), StoreError> {
-        let Some((number, hash, root)) = self.backend.audit_state()? else {
+    /// Check the durable state while blocks go on. It has the state root that the header of its block names.
+    pub fn check_state(&self) -> Result<AuditedState, StoreError> {
+        let Some(state) = self.backend.audit_state()? else {
             return Err(StoreError::Custom(
                 "this database has no state that can be checked".into(),
             ));
         };
-        let header = self.get_block_header_by_hash(hash)?;
-        if header.is_none_or(|header| (header.number, header.state_root) != (number, root)) {
+        let header = self.get_block_header_by_hash(state.block_hash)?;
+        if header.is_none_or(|header| {
+            (header.number, header.state_root) != (state.block_number, state.state_root)
+        }) {
             return Err(StoreError::Custom(format!(
-                "the state is not the one of block {number} ({hash:#x})"
+                "the state is not the one of block {} ({:#x})",
+                state.block_number, state.block_hash
             )));
         }
-        Ok((number, hash))
+        Ok(state)
     }
 
     /// Check pages, bytecode, every history record and all headers while blocks go on.
     pub fn check_structure(&self) -> Result<(), StoreError> {
+        self.check_records()?;
+        self.check_account_codes(None)
+    }
+
+    /// [`Self::check_structure`] without [`Self::check_account_codes`].
+    pub fn check_records(&self) -> Result<(), StoreError> {
         let started = Instant::now();
         self.backend.audit_state_pages(false)?;
         let pages = started.elapsed();
         self.backend.scrub_code_slab_on_disk()?;
-        let live = self.backend.live_account_codes()?;
-        live.par_iter().try_for_each(|hash| {
-            if self.verify_account_code_integrity(*hash)? {
-                return Ok(());
-            }
-            Err(StoreError::Custom(format!(
-                "missing or invalid bytecode {hash:#x}"
-            )))
-        })?;
-        let codes = started.elapsed() - pages;
+        let slab = started.elapsed() - pages;
         let options = crate::integrity::IntegrityOptions {
             trie: false,
             flat: false,
@@ -5864,13 +5863,30 @@ impl Store {
                 "inconsistent database: {report}"
             )));
         }
-        let history = started.elapsed() - pages - codes;
-        info!(
-            ?pages,
-            ?codes,
-            ?history,
-            "Checked the structure of the database"
-        );
+        let history = started.elapsed() - pages - slab;
+        info!(?pages, ?slab, ?history, "Checked the database's records");
+        Ok(())
+    }
+
+    /// Check the bytecode of all accounts. `codes` is the hashes of it as [`Self::check_state`] has found
+    /// them, which is much faster than to read all accounts again. Accounts of later blocks have code
+    /// that was here already or was executed here.
+    pub fn check_account_codes(&self, codes: Option<HashSet<H256>>) -> Result<(), StoreError> {
+        let started = Instant::now();
+        let codes = match codes {
+            Some(codes) => codes,
+            None => self.backend.live_account_codes()?,
+        };
+        codes.par_iter().try_for_each(|hash| {
+            if self.verify_account_code_integrity(*hash)? {
+                return Ok(());
+            }
+            Err(StoreError::Custom(format!(
+                "missing or invalid bytecode {hash:#x}"
+            )))
+        })?;
+        let (count, elapsed) = (codes.len(), started.elapsed());
+        info!(count, ?elapsed, "Checked the bytecode of all accounts");
         Ok(())
     }
 

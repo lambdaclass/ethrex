@@ -109,12 +109,14 @@ pub fn audit_merkle_and_codes(
 }
 
 /// Check the durable state of `db` against the state root that it names, while blocks go on. The
-/// caller has to compare the block with the chain.
+/// caller has to compare the block with the chain. The last part is the hashes of all bytecode that
+/// accounts have.
+#[allow(clippy::type_complexity)]
 pub fn audit_durable(
     db: &Database,
     store: &dyn PageStore,
-) -> Result<(BlockId, MerkleAudit), StoreError> {
-    audit(db, store).map(|(block, audit, _)| (block, audit))
+) -> Result<(BlockId, MerkleAudit, HashSet<[u8; 32]>), StoreError> {
+    audit(db, store)
 }
 
 #[allow(clippy::type_complexity)]

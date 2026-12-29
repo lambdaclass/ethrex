@@ -125,6 +125,10 @@ pub(super) fn check_early(
     arrivals: &Arc<Arrivals>,
     mounted: Receiver<Store>,
 ) -> Result<Checked> {
+    // This thread and all that it starts give way to the download, which the start waits for. On Linux a
+    // priority belongs to a thread. Without permission it stays as it is.
+    #[cfg(target_os = "linux")]
+    let _ = rustix::process::setpriority_process(None, 10);
     let state = files
         .iter()
         .find(|file| file.name == ETHREXDB_STATE_FILENAME);

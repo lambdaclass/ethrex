@@ -303,9 +303,31 @@ async fn codes(
 
 /// Add what a node would have left behind, reopen the result as a node would, and check it.
 pub(super) fn seal(build: &Path, target: &Target<'_>) -> Result<()> {
+    write_node_record(build, target)?;
     let genesis_hash = target.genesis.get_block().hash();
-    let record = serde_json::json!({
-        "backend": "ethrexdb-pure",
+    let (store, backend) =
+        Store::open_read_only_strict_with_config(build, StoreConfig::default(), None)?;
+    let head = store.try_get_latest_block_header()?;
+    ensure!(
+        backend == "ethrexdb-pure"
+            && head.compute_block_hash(&NativeCrypto) == target.hash
+            && store.get_chain_config() == target.genesis.config
+            && store.get_canonical_block_hash_sync(0)? == Some(genesis_hash),
+        "the rebuilt database does not match the trusted block"
+    );
+    drop(store);
+    sync_tree(build)
+}
+
+/// [`seal`] for a database that was opened and compared with the target already.
+pub(super) fn seal_opened(build: &Path, target: &Target<'_>) -> Result<()> {
+    write_node_record(build, target)?;
+    sync_tree(build)
+}
+
+fn write_node_record(build: &Path, target: &Target<'_>) -> Result<()> {
+    let genesis_hash = target.genesis.get_block().hash();
+    let record = serde_json::json!({        "backend": "ethrexdb-pure",
         "data_epoch": target.data_epoch,
         "sync_mode": "snap",
         "chain_id": target.genesis.config.chain_id,
@@ -322,18 +344,7 @@ pub(super) fn seal(build: &Path, target: &Target<'_>) -> Result<()> {
     if !lock.try_exists()? {
         fs::File::create_new(lock)?.sync_all()?;
     }
-    let (store, backend) =
-        Store::open_read_only_strict_with_config(build, StoreConfig::default(), None)?;
-    let head = store.try_get_latest_block_header()?;
-    ensure!(
-        backend == "ethrexdb-pure"
-            && head.compute_block_hash(&NativeCrypto) == target.hash
-            && store.get_chain_config() == target.genesis.config
-            && store.get_canonical_block_hash_sync(0)? == Some(genesis_hash),
-        "the rebuilt database does not match the trusted block"
-    );
-    drop(store);
-    sync_tree(build)
+    Ok(())
 }
 
 fn sync_tree(dir: &Path) -> Result<()> {

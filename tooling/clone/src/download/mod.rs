@@ -740,7 +740,9 @@ fn complete(
                 raw::adopt_unchecked(&archive, files, &target, claimed)
             })?;
             let _ = mounted.send(store);
-            timed("sealed and synced", || import::seal(&archive, &target))
+            timed("sealed and synced", || {
+                import::seal_opened(&archive, &target)
+            })
         });
         if optimistic || !matches!(ready, Some(Ok(()))) {
             arrivals.stop();
@@ -795,7 +797,7 @@ fn complete(
             checked = raw::Checked::default();
             raw::adopt_unchecked(&archive, files, &target, claimed)
                 .map(drop)
-                .and_then(|()| timed("sealed and synced", || import::seal(&build, &target)))
+                .and_then(|()| timed("sealed and synced", || import::seal_opened(&build, &target)))
                 .map(|()| claimed)
         }
         early => {

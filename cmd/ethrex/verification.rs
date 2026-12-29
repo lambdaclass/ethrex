@@ -9,10 +9,12 @@ use ethrex_storage::{
     verification::{Check, Method, Verification},
 };
 use std::{
+    collections::HashSet,
     path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -88,17 +90,42 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
                 Some(pool) => Arc::clone(pool),
                 None => threads.insert(Arc::new(pool()?)).clone(),
             };
+            let begin = |check, codes: Codes| {
+                let (work, origin, pool) = (store.clone(), record.clone(), pool.clone());
+                tokio::task::spawn_blocking(move || perform(&work, &origin, check, codes, &pool))
+            };
+            let is_due = |tries: &[Tries; Check::ALL.len()], check| {
+                let index = Check::ALL.iter().position(|one| *one == check);
+                !record.has_passed(check) && !index.is_some_and(|index| tries[index].is_waiting())
+            };
+            // These two read different things for minutes, and the first one finds what the second one needs
+            // in the end.
+            let mut structure = None;
+            let mut found = None;
+            if is_due(&tries.1, Check::State) && is_due(&tries.1, Check::Structure) {
+                let (send, receive) = mpsc::channel();
+                found = Some(send);
+                structure = Some(begin(Check::Structure, Codes::Wanted(receive)));
+            }
             for (index, check) in Check::ALL.into_iter().enumerate() {
-                let tries = &mut tries.1[index];
-                if record.has_passed(check) || tries.is_waiting() || cancel.is_cancelled() {
+                let is_running = check == Check::Structure && structure.is_some();
+                if !is_running && !is_due(&tries.1, check) || cancel.is_cancelled() {
                     continue;
                 }
-                let (work, origin, pool) = (store.clone(), record.clone(), pool.clone());
-                let result = tokio::task::spawn_blocking(move || {
-                    pool.install(|| perform(&work, &origin, check))
-                })
-                .await
-                .unwrap_or_else(|err| Err(StoreError::Custom(err.to_string()).into()));
+                let tries = &mut tries.1[index];
+                let task = match structure.take_if(|_| is_running) {
+                    Some(task) => task,
+                    None => begin(
+                        check,
+                        match found.take_if(|_| check == Check::State) {
+                            Some(send) => Codes::Found(send),
+                            None => Codes::None,
+                        },
+                    ),
+                };
+                let result = task
+                    .await
+                    .unwrap_or_else(|err| Err(StoreError::Custom(err.to_string()).into()));
                 let reason = match result {
                     Ok(None) => continue,
                     Ok(Some((number, hash))) => {
@@ -166,7 +193,21 @@ fn pool() -> Result<rayon::ThreadPool, String> {
         .map_err(|err| err.to_string())
 }
 
-fn perform(store: &Store, record: &Verification, check: Check) -> Outcome {
+/// The hashes of all bytecode that accounts have go from the check of the state to the one of the
+/// structure. If that fails or finds nothing, the other one reads the accounts itself.
+enum Codes {
+    None,
+    Found(mpsc::Sender<HashSet<H256>>),
+    Wanted(mpsc::Receiver<HashSet<H256>>),
+}
+
+fn perform(
+    store: &Store,
+    record: &Verification,
+    check: Check,
+    codes: Codes,
+    pool: &rayon::ThreadPool,
+) -> Outcome {
     let (number, hash) = (record.block_number, record.block_hash);
     // Until snap sync has published the block there is nothing to check.
     if store.get_canonical_block_hash_sync(number)? != Some(hash) {
@@ -175,20 +216,28 @@ fn perform(store: &Store, record: &Verification, check: Check) -> Outcome {
     match check {
         Check::Anchor => anchor(store, record),
         Check::Execution => execution(store, number),
-        Check::State => state(store, number),
+        Check::State => pool.install(|| state(store, number, codes)),
         Check::Structure => {
-            // The other methods made the history themselves.
-            if record.method == Method::Clone {
-                store.check_history_to(number, hash, record.history_from)?;
-            }
-            store.check_structure()?;
+            pool.install(|| {
+                // The other methods made the history themselves.
+                if record.method == Method::Clone {
+                    store.check_history_to(number, hash, record.history_from)?;
+                }
+                store.check_records()
+            })?;
+            // Never wait in the pool: the check of the state needs its threads.
+            let codes = match codes {
+                Codes::Wanted(codes) => codes.recv().ok(),
+                _ => None,
+            };
+            pool.install(|| store.check_account_codes(codes))?;
             Ok(Some((number, hash)))
         }
     }
 }
 
 /// The newest state on disk, which has to be the one of block `first` or of a later one.
-fn state(store: &Store, first: u64) -> Outcome {
+fn state(store: &Store, first: u64, codes: Codes) -> Outcome {
     // This takes minutes, so look first whether the state on disk can count.
     let on_disk = store.inline_merkle_v2_durable_head_block();
     if !on_disk.is_some_and(|(on_disk, ..)| on_disk >= first) {
@@ -202,8 +251,15 @@ fn state(store: &Store, first: u64) -> Outcome {
         Err(err) => return Err(err.into()),
     };
     // After a reorg, look again.
-    let on_chain = store.get_canonical_block_hash_sync(checked.0)? == Some(checked.1);
-    Ok((on_chain && checked.0 >= first).then_some(checked))
+    let (number, hash) = (checked.block_number, checked.block_hash);
+    if store.get_canonical_block_hash_sync(number)? != Some(hash) || number < first {
+        return Ok(None);
+    }
+    if let Codes::Found(found) = codes {
+        // Nobody may want them any more.
+        let _ = found.send(checked.codes);
+    }
+    Ok(Some((number, hash)))
 }
 
 /// The executed blocks of the canonical chain after the first one. Each had the state root,
@@ -412,8 +468,8 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let mut store = Store::new(tmp.path(), EngineType::EthrexDbPureRust)?;
         store.add_initial_state(Default::default()).await?;
-        assert!(matches!(state(&store, 0), Ok(Some((0, _)))));
-        assert!(matches!(state(&store, 1), Ok(None)));
+        assert!(matches!(state(&store, 0, Codes::None), Ok(Some((0, _)))));
+        assert!(matches!(state(&store, 1, Codes::None), Ok(None)));
         Ok(())
     }
 
