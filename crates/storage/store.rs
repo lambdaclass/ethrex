@@ -9188,6 +9188,7 @@ impl Store {
         bad_blocks: impl IntoIterator<Item = BlockHash>,
         latest_valid: BlockHash,
     ) -> Result<(), StoreError> {
+        self.require_verified_invalidity()?;
         let value = latest_valid.encode_to_vec();
         let rows = bad_blocks
             .into_iter()
@@ -40753,6 +40754,33 @@ mod latest_block_header_cache_tests {
         let gen2 = cache.state_root_generation();
         cache.remember_state_root_on_disk(new_root, gen2);
         assert!(cache.state_root_known_on_disk(new_root));
+    }
+}
+
+#[cfg(test)]
+mod follower_invalidity_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn follower_cannot_mark_a_replayed_branch_invalid() {
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        let stop = Arc::new(tokio::sync::Notify::new());
+        store.follower_stop = Some(stop.clone());
+        let branch = [H256::repeat_byte(1), H256::repeat_byte(2)];
+        assert!(
+            store
+                .set_latest_valid_ancestors(branch, H256::zero())
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), stop.notified())
+            .await
+            .unwrap();
+        assert!(!store.has_invalid_chains.load(Ordering::Acquire));
+        let view = store.backend.begin_read().unwrap();
+        for hash in branch {
+            assert!(view.get(INVALID_CHAINS, hash.as_bytes()).unwrap().is_none());
+        }
     }
 }
 
