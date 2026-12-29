@@ -71,7 +71,6 @@ Snapshots without a valid signature, or made with another chain configuration or
 skipped. Clone never falls back to building the databases.
 
 A publisher creates a key once and signs while packing. `pack-dir` prints the public key.
-The node must have run on the source once, so that its record holds the data epoch.
 
 ```sh
 (umask 077; openssl genpkey -algorithm ed25519 -out clone-key.pem)

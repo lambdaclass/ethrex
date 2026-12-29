@@ -347,7 +347,7 @@ fn main() -> eyre::Result<()> {
     // Offline snapshots must never start networking, migrate a datadir or load node keys.
     #[cfg(feature = "ethrexdb")]
     if let Some(ethrex::cli::Subcommand::Clone(command)) = command {
-        return ethrex::cli::run_clone(command);
+        return ethrex::cli::run_clone(command, &opts.self_heal_config);
     }
 
     // Dispatch synchronous read-only `ethrex doctor` BEFORE Rayon/Tokio threadpool setup so

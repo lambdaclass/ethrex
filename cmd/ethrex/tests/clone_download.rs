@@ -1433,9 +1433,9 @@ async fn signed_snapshots_are_used_as_they_are() {
     assert!(!chain.path("objects").exists());
     fs::set_permissions(chain.path("key.pem"), fs::Permissions::from_mode(0o600)).unwrap();
 
-    // What a node writes on its first start.
+    // What a node writes that was started with an explicit storage backend.
     let record = serde_json::json!({
-        "backend": "ethrexdb-pure", "data_epoch": COMPILED_DATA_EPOCH, "sync_mode": "full",
+        "backend": "ethrexdb-pure", "data_epoch": null, "sync_mode": "snap",
         "chain_id": chain.genesis.config.chain_id,
         "genesis_hash": format!("{:#x}", chain.genesis.get_block().hash()),
     });
@@ -1502,8 +1502,11 @@ async fn signed_snapshots_are_used_as_they_are() {
     assert!(copied == original, "history or bytecode differ");
     let record = read_storage_meta_checked(&datadir).unwrap().unwrap();
     assert_eq!(record.sync_mode.as_deref(), Some("snap"));
-    assert_eq!(record.data_epoch.as_deref(), Some(COMPILED_DATA_EPOCH));
+    // As it was, and the node keeps it.
+    assert_eq!(record.data_epoch, None);
     catch_up(&chain).await;
+    let record = read_storage_meta_checked(&datadir).unwrap().unwrap();
+    assert_eq!(record.data_epoch, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1517,6 +1520,9 @@ async fn a_signature_does_not_replace_the_state_root() {
     let deep = [&trusted[..], &["--deep-verify"]].concat();
     succeeded(chain.download(&server, "from-deep", &deep));
     let result = succeeded(chain.download(&server, "from-honest", &trusted));
+    let record = read_storage_meta_checked(&chain.path("from-honest"));
+    let epoch = record.unwrap().unwrap().data_epoch;
+    assert_eq!(epoch.as_deref(), Some(COMPILED_DATA_EPOCH));
     // As signed, whatever the files say.
     assert_eq!(result["history_from"], 7);
     let wanted = [&trusted[..], &["--require-history-from", "6"]].concat();
@@ -1681,10 +1687,63 @@ async fn signed_files_are_checked_all_the_same() {
         statement["data_epoch"] = "older".into();
     });
     early("data epoch");
+    // No epoch is fine, unless the node's settings ask for one.
     sign_as(&chain, "other", |statement| {
         statement["data_epoch"] = serde_json::Value::Null;
     });
-    early("data epoch");
+    let args = [
+        &[
+            "download",
+            &server,
+            "from-other",
+            "--network",
+            "genesis.json",
+        ][..],
+        &["--max-age-days", "100000"],
+        &trusted,
+    ]
+    .concat();
+    let output = chain.run(&args, &[("ETHREX_DATA_EPOCH", COMPILED_DATA_EPOCH)]);
+    failed(output, "data epoch");
+    assert!(!chain.path(".ethrex-clone-download-from-other").exists());
+
+    // The settings file counts as well, and the environment comes first, as for the node.
+    fs::write(
+        chain.path("ethrex.toml"),
+        "[storage.self_heal]\ndata_epoch = \"from-file\"\n",
+    )
+    .unwrap();
+    let with_file = |args: &[&str], epoch: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ethrex"));
+        command
+            .current_dir(chain.tmp.path())
+            .env_clear()
+            .env("HOME", chain.tmp.path())
+            .env("ETHREXDB_IO_BACKEND", "posix")
+            .args(["--config", "ethrex.toml", "clone"])
+            .args(args);
+        if let Some(epoch) = epoch {
+            command.env("ETHREX_DATA_EPOCH", epoch);
+        }
+        command.output().unwrap()
+    };
+    failed(with_file(&args, None), "this node uses Some(\"from-file\")");
+    let output = with_file(&args, Some("from-env"));
+    failed(output, "this node uses Some(\"from-env\")");
+    let common = &args[3..args.len() - 2];
+    for (name, epoch) in [("from-file", None), ("from-env", Some("from-env"))] {
+        let rebuild = [&["download", &server, name], common].concat();
+        succeeded(with_file(&rebuild, epoch));
+        let record = read_storage_meta_checked(&chain.path(name))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.data_epoch.as_deref(), Some(name));
+    }
+    sign_as(&chain, "other", |statement| {
+        statement["data_epoch"] = "from-file".into();
+    });
+    succeeded(with_file(&args, None));
+    fs::remove_dir_all(chain.path("from-other")).unwrap();
     sign(&chain, "other", SNAPSHOT as u64 + 1);
     early("checked no history");
 }

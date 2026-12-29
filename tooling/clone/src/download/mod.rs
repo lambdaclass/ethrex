@@ -61,12 +61,18 @@ const MAX_WAL: u64 = 512 * 1024 * 1024;
 /// A network's genesis and the name of its directory inside a node's `--datadir`.
 pub type Network = (Genesis, Option<String>);
 
+/// A data epoch, if there is one.
+pub type Epoch = Result<Option<String>>;
+
 /// What the program around this library knows about networks and its own settings.
 pub struct Host {
     /// Resolve a network name or genesis path.
     pub network: fn(&str) -> Result<Network>,
     /// The data epoch a new node would record in this datadir.
-    pub data_epoch: fn(&Path) -> Result<Option<String>>,
+    pub data_epoch: Box<dyn Fn(&Path) -> Epoch + Send + Sync>,
+    /// The data epoch that the user's settings ask for. A node refuses or resets a datadir that
+    /// has another one, or none. Without this setting it keeps what a datadir has.
+    pub requested_epoch: Box<dyn Fn() -> Epoch + Send + Sync>,
 }
 
 impl Default for Host {
@@ -77,7 +83,8 @@ impl Default for Host {
                 let name = format!("chain-{}", genesis.config.chain_id);
                 Ok((genesis, Some(name)))
             },
-            data_epoch: |_| Ok(None),
+            data_epoch: Box::new(|_| Ok(None)),
+            requested_epoch: Box::new(|| Ok(None)),
         }
     }
 }
@@ -153,8 +160,9 @@ struct Candidate {
     header: BlockHeader,
     hash: H256,
     bytes: u64,
-    /// First block whose history a trusted publisher checked. Only set with --trusted-key.
-    signed_history: u64,
+    /// First block whose history a trusted publisher checked, and the data epoch of their node.
+    /// Only set with --trusted-key.
+    signed: (u64, Option<String>),
 }
 
 impl Entry {
@@ -171,7 +179,7 @@ impl Entry {
             hash: header.compute_block_hash(&NativeCrypto),
             header,
             bytes: self.bytes,
-            signed_history: 0,
+            signed: (0, None),
         })
     }
 }
@@ -521,13 +529,21 @@ fn attempt(
     staging: &Staging,
 ) -> Result<serde_json::Value> {
     let data_epoch = (host.data_epoch)(&args.destination)?;
-    let own = (&genesis.config, data_epoch.as_deref());
-    let chosen = choose(args, trust, source, staging, own)?;
+    let own = Own {
+        config: &genesis.config,
+        data_epoch: data_epoch.as_deref(),
+        epoch_requested: (host.requested_epoch)()?.is_some(),
+    };
+    let chosen = choose(args, trust, source, staging, &own)?;
     let target = Target {
         genesis,
         header: &chosen.header,
         hash: chosen.hash,
-        data_epoch: data_epoch.as_deref(),
+        // Files that are used as they are keep their epoch.
+        data_epoch: match args.trusted_key {
+            Some(_) => chosen.signed.1.as_deref(),
+            None => data_epoch.as_deref(),
+        },
     };
     let files = manifests(
         source,
@@ -565,7 +581,7 @@ fn attempt(
     let attempt = || match args.trusted_key {
         // The files may hold older history, but the publisher did not vouch for it.
         Some(_) => {
-            let first = chosen.signed_history;
+            let first = chosen.signed.0;
             raw::adopt(&archive, &files, &target, first, args.deep_verify).map(|()| first)
         }
         None => rebuild(&archive, &build, &target),
@@ -692,12 +708,27 @@ pub(crate) fn require_space(dir: &Path, needed: u64) -> Result<()> {
     Ok(())
 }
 
+/// What a signed snapshot has to fit.
+struct Own<'a> {
+    config: &'a ChainConfig,
+    data_epoch: Option<&'a str>,
+    epoch_requested: bool,
+}
+
+impl Own<'_> {
+    /// Nodes that were started with an explicit storage backend, or in full sync, record no epoch.
+    /// A node keeps such a datadir unless its settings ask for an epoch.
+    fn accepts(&self, epoch: Option<&str>) -> bool {
+        epoch == self.data_epoch || (epoch.is_none() && !self.epoch_requested)
+    }
+}
+
 fn choose(
     args: &Download,
     trust: &Trust,
     source: &dyn Source,
     staging: &Staging,
-    own: (&ChainConfig, Option<&str>),
+    own: &Own<'_>,
 ) -> Result<Candidate> {
     let raw = fetch::get_with_retry(
         source,
@@ -718,7 +749,7 @@ fn choose(
         }
         if let Some(key) = &args.trusted_key {
             match check_signature(source, key, candidate, own, args.require_history_from)? {
-                Ok(first) => candidate.signed_history = first,
+                Ok(signed) => candidate.signed = signed,
                 Err(why) => return Ok(Err(why)),
             }
         }
@@ -784,22 +815,21 @@ fn check_signature(
     source: &dyn Source,
     key: &TrustedKey,
     candidate: &Candidate,
-    (config, data_epoch): (&ChainConfig, Option<&str>),
+    own: &Own<'_>,
     history_wanted: Option<u64>,
-) -> Result<std::result::Result<u64, String>> {
+) -> Result<std::result::Result<(u64, Option<String>), String>> {
     let name = sign::object_name(&candidate.manifest);
     let stop = AtomicBool::new(false);
     // Some hosts answer with a web page instead of "not found".
     match fetch::get_with_retry(source, &name, MAX_INDEX, &stop, |_| Ok(())) {
         Ok(signature) => Ok(match key.check(&candidate.manifest, &signature) {
             None => Err("not signed with --trusted-key".into()),
-            Some(statement) if statement.chain_config != *config => Err(
+            Some(statement) if statement.chain_config != *own.config => Err(
                 "made with another chain configuration. Without --trusted-key the database is built with your own".into(),
             ),
-            // The node would record its own epoch, and so hide that the data is of another.
-            Some(statement) if statement.data_epoch.as_deref() != data_epoch => Err(format!(
-                "made under data epoch {:?}, but this node uses {data_epoch:?}. Without --trusted-key the database is built anew",
-                statement.data_epoch
+            Some(statement) if !own.accepts(statement.data_epoch.as_deref()) => Err(format!(
+                "made under data epoch {:?}, but this node uses {:?}. Without --trusted-key the database is built anew",
+                statement.data_epoch, own.data_epoch
             )),
             Some(statement) if statement.history_from > candidate.header.number => {
                 Err("the publisher checked no history".into())
@@ -808,7 +838,7 @@ fn check_signature(
                 (first, Some(wanted)) if first > wanted => Err(format!(
                     "it has bodies and receipts from block {first} on, not from {wanted}"
                 )),
-                (first, _) => Ok(first),
+                (first, _) => Ok((first, statement.data_epoch)),
             },
         }),
         Err(err) if !err.retry => Ok(Err(format!("no signature for --trusted-key: {err}"))),
