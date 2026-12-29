@@ -2247,6 +2247,18 @@ async fn a_node_survives_interruptions_of_its_start() {
     assert_eq!(stored_head(&chain, "node"), SNAPSHOT as u64);
     assert!(!staging(&chain, "node").exists());
 
+    // Killed right after the first file of a new database, which only names its format.
+    let first = chain.path("first-file/chain-1729");
+    fs::create_dir_all(&first).unwrap();
+    fs::copy(
+        chain.path("node/chain-1729/metadata.json"),
+        first.join("metadata.json"),
+    )
+    .unwrap();
+    drop(start(&chain, "first-file", &auto(&server)));
+    assert!(log(&chain, "first-file").contains("holds a database already"));
+    assert_eq!(stored_head(&chain, "first-file"), 0);
+
     // Killed at different moments while it falls back. The next start works in any case: with snap
     // sync if there is a database, and with a new decision if there is none.
     refuse.store(true, Ordering::SeqCst);
