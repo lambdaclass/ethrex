@@ -75,6 +75,16 @@ chain that is too short for snap sync, everything in it was executed from genesi
 
 A crash between any of these steps leads to the same end.
 
+## Databases from before the gate
+
+A database without a record is used as before. With `--verify-database` its operator asks for the same
+checks: the start writes a record for the state on disk, and the gate closes until they have passed. That
+happens once, and goes on after a restart, also without the option. A validator on that node does not
+attest meanwhile, on Mainnet for at least 13 minutes, as the checks need 64 more blocks and finality.
+
+Such a database is never deleted. If a check fails, the node stops, and later starts refuse it until it is
+restored or deleted.
+
 ## Order of the methods
 
 `auto` goes from the fastest to the most independent: Instant Boot, Clone, snap sync. Each falls back

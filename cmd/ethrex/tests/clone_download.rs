@@ -2316,6 +2316,68 @@ async fn a_damaged_history_record_is_found() {
     assert!(found > 0);
 }
 
+/// A database without a record is left alone, unless its operator asks for the checks. It is never
+/// deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_database_is_verified_on_request() {
+    let chain = Fixture::recent(TIP).await;
+    let server = chain.forge("honest", async |_| {}).await;
+    sign(&chain, "honest", 0);
+    let ask = ["--verify-database".to_owned()];
+    drop(start(&chain, "node", &auto(&server)));
+    let datadir = chain.path("node/chain-1729");
+    let record = |datadir: &Path| Verification::read(datadir).unwrap();
+    fs::remove_file(datadir.join("verification.json")).unwrap();
+    // Another one is wrong.
+    copy_tree(&chain.path("node"), &chain.path("wrong"));
+    let wrong = chain.path("wrong/chain-1729");
+    for name in ["ethrexdb.dat", "ethrexdb.dat.lidx", "ethrexdb.dat.hotpages"] {
+        let _ = fs::remove_file(wrong.join(name));
+    }
+    forge_state(&wrong.join("ethrexdb.dat"), &chain.blocks[SNAPSHOT - 1]);
+
+    drop(start(&chain, "node", &[]));
+    assert_eq!(record(&datadir), None);
+    // It answers VALID only after all checks have passed, see there.
+    catch_up_with(&chain, &ask).await;
+    assert!(record(&datadir).is_some_and(|r| r.method == Method::Existing && r.is_verified()));
+    // That was once.
+    drop(start(&chain, "node", &ask));
+    assert!(log(&chain, "node").contains("is verified already"));
+
+    let (mut node, _) = start(&chain, "wrong", &ask);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = node.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "{}", log(&chain, "wrong"));
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!status.success());
+    let found = log(&chain, "wrong");
+    assert!(!found.contains("Starting again"), "{found}");
+    // Neither used nor deleted, with or without the option.
+    for args in [&ask[..], &[]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ethrex"))
+            .current_dir(chain.tmp.path())
+            .env_clear()
+            .env("HOME", chain.tmp.path())
+            .args(["--network", "genesis.json", "--datadir", "wrong"])
+            .args(["--authrpc.jwtsecret", "jwt.hex", "--p2p.addr", "127.0.0.1"])
+            .args(
+                ["authrpc", "http", "p2p", "discovery"]
+                    .map(|n| format!("--{n}.port={}", free_port())),
+            )
+            .args(args)
+            .output()
+            .unwrap();
+        failed(output, "It was not changed");
+        assert!(wrong.join("ethrexdb.dat").exists());
+        assert!(record(&wrong).is_some_and(|r| r.failed.is_some() && !r.discarded));
+    }
+}
+
 fn ports_answer(node: &Node) -> bool {
     [node.1, node.2]
         .iter()

@@ -2700,6 +2700,15 @@ pub async fn init_l1(
         "Storage initialized and reconciled"
     );
 
+    if opts.verify_database {
+        #[cfg(feature = "ethrexdb")]
+        if !is_memory_datadir(&datadir) {
+            crate::verification::verify_existing(&store)?;
+        }
+        #[cfg(not(feature = "ethrexdb"))]
+        eyre::bail!("--verify-database needs a binary built with the `ethrexdb` feature");
+    }
+
     // RAII unwind/error guard covering post-recovery configuration, listener binding, JWT, and
     // networking setup: if ANY of those steps returns an error OR panics (e.g. invalid
     // `ETHREX_HTTP_PORT`, P2P/WS port, or JWT permissions), `Drop` restores `prior_boot_state`

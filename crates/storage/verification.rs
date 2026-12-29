@@ -31,6 +31,16 @@ pub enum Method {
     SnapSync,
     Clone,
     InstantBoot,
+    /// It was here before, and its operator asked for a check.
+    Existing,
+}
+
+impl Method {
+    /// Whether the data came from others and can be replaced. An operator's own database is never
+    /// deleted because of a check.
+    pub fn is_download(self) -> bool {
+        self != Self::Existing
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -163,9 +173,14 @@ impl Verification {
         Ok(Some(record))
     }
 
+    /// Whether this is a download that failed a check.
+    pub fn is_failed_download(&self) -> bool {
+        self.failed.is_some() && self.method.is_download()
+    }
+
     /// Delete the record of a database that is deleted, unless the reason was a failed check.
     pub fn forget(datadir: &Path) -> std::io::Result<()> {
-        if Self::read(datadir).is_ok_and(|record| record.is_some_and(|r| r.failed.is_some())) {
+        if Self::read(datadir).is_ok_and(|r| r.is_some_and(|r| r.is_failed_download())) {
             return Ok(());
         }
         remove(datadir)

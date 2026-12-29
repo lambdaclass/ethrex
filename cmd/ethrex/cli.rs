@@ -667,6 +667,15 @@ pub struct Options {
     )]
     pub skip_genesis_validation: bool,
     #[arg(
+        long = "verify-database",
+        action = ArgAction::SetTrue,
+        help = "Verify a database that was synced before ethrex did this by itself.",
+        long_help = "Verify a database that was synced before ethrex did this by itself: the state root from accounts and slots alone, all stored hashes, history and bytecode, 64 more blocks, and finality. Until that is done, once, the node answers SYNCING, so a validator on it does not attest. Nothing is deleted: if a check fails, the node stops and does not use the database again. Downloaded databases are always verified.",
+        help_heading = "Node options",
+        env = "ETHREX_VERIFY_DATABASE"
+    )]
+    pub verify_database: bool,
+    #[arg(
         long = "no-precompile-cache",
         action = ArgAction::SetTrue,
         help = "Disable the per-block precompile result cache (benchmarking only).",
@@ -1243,6 +1252,7 @@ impl Default for Options {
             precompute_witnesses: false,
             no_migrate: false,
             skip_genesis_validation: false,
+            verify_database: false,
             no_precompile_cache: false,
             no_bal_parallel_exec: false,
             no_bal_prefetch: false,

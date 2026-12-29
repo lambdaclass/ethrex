@@ -5737,6 +5737,29 @@ impl Store {
         Ok(())
     }
 
+    /// Close the gate of a database that has no record, until the checks have passed for the state that
+    /// is on disk now. Returns the number of its block, or nothing if there is nothing to do.
+    pub fn verify_existing(&self) -> Result<Option<BlockNumber>, StoreError> {
+        if self.gate.record().is_some() {
+            return Ok(None);
+        }
+        let Some((number, hash, _)) = self.inline_merkle_v2_durable_head_block() else {
+            return Err(StoreError::Custom(
+                "only an EthrexDB database can be verified".into(),
+            ));
+        };
+        // The genesis state is computed at every start.
+        if number == 0 {
+            return Ok(None);
+        }
+        let header = self.get_block_header_by_hash(hash)?.ok_or_else(|| {
+            StoreError::Custom(format!("the state on disk is of an unknown block {number}"))
+        })?;
+        let record = Verification::new(Method::Existing, &header, hash);
+        self.gate.close(record, |_| Ok(true))?;
+        Ok(Some(number))
+    }
+
     /// Whether the outcome of a write is not known, so that only a restart helps. Until then no check of
     /// the data says anything.
     pub fn needs_restart(&self) -> bool {

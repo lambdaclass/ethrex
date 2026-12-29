@@ -68,6 +68,8 @@ pub struct NodeConfig {
     pub no_migrate: Option<bool>,
     /// Skip recomputing the genesis state root on an existing datadir.
     pub skip_genesis_validation: Option<bool>,
+    /// Verify a database that was synced before ethrex did this by itself.
+    pub verify_database: Option<bool>,
     /// Precompute execution witnesses upon `engine_newPayload`.
     pub precompute_witnesses: Option<bool>,
     /// Optional cap on maximum reorg depth (`0` disables deep reorgs).
@@ -848,6 +850,11 @@ impl EthrexConfig {
             && !is_explicitly_set(matches, "skip_genesis_validation")
         {
             opts.skip_genesis_validation = skip;
+        }
+        if let Some(verify) = self.node.verify_database
+            && !is_explicitly_set(matches, "verify_database")
+        {
+            opts.verify_database = verify;
         }
         if let Some(precompute) = self.node.precompute_witnesses
             && !is_explicitly_set(matches, "precompute_witnesses")
@@ -1972,6 +1979,7 @@ mod tests {
         "log_dir",
         "no_migrate",
         "skip_genesis_validation",
+        "verify_database",
         "precompute_witnesses",
         "max_reorg_depth",
         "no_precompile_cache",
@@ -2149,6 +2157,7 @@ log_color = "never"
 log_dir = "/var/log/ethrex"
 no_migrate = true
 skip_genesis_validation = true
+verify_database = true
 precompute_witnesses = true
 max_reorg_depth = 64
 no_precompile_cache = true
@@ -2241,6 +2250,7 @@ tokio_threads = 4
         assert_eq!(o.log_dir, Some(PathBuf::from("/var/log/ethrex")));
         assert!(o.no_migrate);
         assert!(o.skip_genesis_validation);
+        assert!(o.verify_database);
         assert!(o.precompute_witnesses);
         assert_eq!(o.max_reorg_depth, Some(64));
         assert!(o.no_precompile_cache);

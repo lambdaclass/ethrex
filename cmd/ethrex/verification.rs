@@ -258,7 +258,34 @@ fn anchor(store: &Store, record: &Verification) -> Outcome {
 /// Whether the node has to use snap sync, because the state that it had downloaded was wrong. This
 /// holds until a snap sync has replaced it.
 pub fn needs_snap_sync(datadir: &Path) -> Result<bool, StoreError> {
-    Ok(Verification::read(datadir)?.is_some_and(|record| record.failed.is_some()))
+    let record = Verification::read(datadir)?;
+    if let Some(record) = &record
+        && let (Some(reason), false) = (&record.failed, record.method.is_download())
+    {
+        return Err(StoreError::Custom(format!(
+            "the database in {} failed the check that --verify-database asked for: {reason}. It was not changed, and the node does not use it. Restore a backup, or delete it with `ethrex removedb` and sync again",
+            datadir.display()
+        )));
+    }
+    Ok(record.is_some_and(|record| record.is_failed_download()))
+}
+
+/// What `--verify-database` does: mark a database from before the gate as not verified, once.
+pub fn verify_existing(store: &Store) -> Result<(), StoreError> {
+    match store.verify_existing()? {
+        Some(block) => warn!(
+            block,
+            "--verify-database: the node answers SYNCING until its database is verified. This takes until the next blocks are final, and longer on a slow machine"
+        ),
+        None => match store.verification_gate().record() {
+            Some(record) if record.is_verified() => {
+                info!("--verify-database: the database is verified already")
+            }
+            Some(_) => info!("--verify-database: the verification goes on"),
+            None => info!("--verify-database: the database is new, there is nothing to verify"),
+        },
+    }
+    Ok(())
 }
 
 /// Delete a database that failed a check, once. The record stays, so that nothing uses a snapshot

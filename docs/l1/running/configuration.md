@@ -34,7 +34,7 @@ When `--config` is omitted, existing valid CLI and environment-variable invocati
 
 | Section | Key Fields | Notes |
 | --- | --- | --- |
-| `[node]` | `network`, `datadir`, `dev`, `log_level`, `log_color`, `log_dir`, `no_migrate`, `skip_genesis_validation`, `precompute_witnesses`, `max_reorg_depth` | Also includes benchmarking/debug toggles (`no_precompile_cache`, `no_bal_*`). |
+| `[node]` | `network`, `datadir`, `dev`, `log_level`, `log_color`, `log_dir`, `no_migrate`, `skip_genesis_validation`, `verify_database`, `precompute_witnesses`, `max_reorg_depth` | Also includes benchmarking/debug toggles (`no_precompile_cache`, `no_bal_*`). |
 | `[mempool]` | `max_size`, `min_tip`, `private`, `price_bump`, `blob_price_bump`, `gap_admit_occupancy_threshold`, `max_queued_txs_per_account` | `gap_admit_occupancy_threshold` must be in `0..=100`. |
 | `[storage]` | `backend`, `history_cache_size`, `code_cache_size` | Persistent storage defaults to `"ethrexdb-pure"`. See [Storage backend](#storage-backend). |
 | `[storage.ethrexdb]` | `cache_bytes`, `workers`, `io_backend`, `direct_io`, `code_slab`, `code_slab_path`, `lidx`, `auto_sflt`, `sflt_path`, `pin_base_snapshot`, `flat_cache_mib`, `tight_stream`, `ira_arena` | Overridden by explicit `ETHREXDB_*` / `ETHREX_IRA_ARENA` env vars; `io_backend` accepts `"posix"`, `"uring-buffered"`, or `"uring-direct"`. |
