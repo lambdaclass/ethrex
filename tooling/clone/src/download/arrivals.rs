@@ -309,17 +309,23 @@ mod tests {
             .into()
     }
 
+    /// Until someone who waits has asked for this chunk.
+    fn until_wanted(arrivals: &Arrivals, chunk: usize) {
+        while !arrivals.lock().wanted.contains(&chunk) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn what_someone_waits_for_comes_first() {
         let arrivals = Arc::new(Arrivals::new(&files(), "state"));
         assert_eq!(arrivals.next(), Some(4));
         let waiting = |chunks: Vec<usize>| {
             let arrivals = arrivals.clone();
-            let thread = std::thread::spawn(move || arrivals.wait(&chunks));
-            std::thread::sleep(Duration::from_millis(100));
-            thread
+            std::thread::spawn(move || arrivals.wait(&chunks))
         };
         let first = waiting(vec![3, 4]);
+        until_wanted(&arrivals, 3);
         // The other one is being fetched already.
         assert_eq!(arrivals.next(), Some(3));
         assert_eq!(arrivals.next(), Some(5));
@@ -353,11 +359,12 @@ mod tests {
         let one = {
             let busy = busy.clone();
             std::thread::spawn(move || {
+                // So that the other one waits first. If it does not, the result is the same.
                 std::thread::sleep(Duration::from_millis(100));
                 busy.wait(&[2])
             })
         };
-        std::thread::sleep(Duration::from_millis(200));
+        until_wanted(&busy, 2);
         assert_eq!(busy.next(), Some(2));
         busy.stop();
         assert!(whole.join().unwrap().is_err() && one.join().unwrap().is_err());

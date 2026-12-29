@@ -164,15 +164,10 @@ pub fn run(
 pub fn clean_up(datadir: &Path) -> Result<bool> {
     let path = Staging::path_for(datadir)?;
     let is_marked = fs::symlink_metadata(path.join(AUTO)).is_ok();
-    if !is_marked {
-        // One that is new, or whose deletion was interrupted at the very end, holds nothing but its lock.
-        let is_bare = |dir| -> Result<bool> {
-            let mut names = fs::read_dir(dir)?.map(|entry| Ok(entry?.file_name()));
-            names.try_fold(true, |bare, name: Result<_>| Ok(bare && name? == "lock"))
-        };
-        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) || !is_bare(&path)? {
-            return Ok(false);
-        }
+    if !is_marked
+        && (!fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) || !is_bare(&path)?)
+    {
+        return Ok(false);
     }
     let staging = Staging::open(path)?;
     if !is_marked {
@@ -180,6 +175,15 @@ pub fn clean_up(datadir: &Path) -> Result<bool> {
     }
     delete(&staging, datadir)?;
     Ok(true)
+}
+
+/// Whether a staging directory holds nothing but its lock: it is new, or its deletion was interrupted at the
+/// very end. An interruption while the first file was written has left a temporary one.
+fn is_bare(staging: &Path) -> Result<bool> {
+    let is_nothing = |(_, name, kind): &(PathBuf, String, FileType)| {
+        kind.is_file() && (name == "lock" || name.starts_with(TEMPORARY))
+    };
+    Ok(entries(staging)?.iter().all(is_nothing))
 }
 
 /// Delete a staging directory, but nothing that someone else has put there.
@@ -316,8 +320,7 @@ fn in_staging(
     starting: &(dyn Fn(&Estimate) + Sync),
 ) -> Result<Outcome> {
     let staging = Staging::open(Staging::path_for(fresh.datadir)?)?;
-    // It is new, or its deletion was interrupted at the very end.
-    if fs::read_dir(&staging.path)?.count() == 1 {
+    if is_bare(&staging.path)? {
         staging.write(AUTO, AUTO_TEXT)?;
     }
     // A process that ended just before the exchange has put the files of the datadir there.
@@ -561,6 +564,26 @@ mod tests {
 
     fn mainnet(age: u64, missing: u64, speed: f64) -> Estimate {
         Estimate::new(1, age, (MAINNET, missing), speed, None)
+    }
+
+    #[test]
+    fn an_interrupted_first_write_is_not_in_the_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let datadir = dir.path().join("node");
+        let path = Staging::path_for(&datadir).unwrap();
+        let leave = |name: &str| {
+            drop(Staging::open(path.clone()).unwrap());
+            fs::write(path.join(name), "part").unwrap();
+        };
+        leave(&format!("{TEMPORARY}abc"));
+        assert!(is_bare(&path).unwrap());
+        assert!(clean_up(&datadir).unwrap());
+        assert!(!path.exists() && !clean_up(&datadir).unwrap());
+        // Anything else there may be someone's.
+        leave("notes");
+        leave(&format!("{TEMPORARY}abc"));
+        assert!(!is_bare(&path).unwrap() && !clean_up(&datadir).unwrap());
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 3);
     }
 
     #[test]
