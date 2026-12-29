@@ -50,6 +50,9 @@ struct Image {
     anchor: Anchor,
     files: Vec<Layout>,
     prefixes: Vec<u64>,
+    /// What the files need, see [`requires`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    requires: Vec<String>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,6 +140,7 @@ pub(super) fn pack(source: &Path, objects: &Path, key: &Path) -> Result<String> 
         anchor,
         files,
         prefixes,
+        requires: requires::of_files(source)?,
     })?;
     ensure!(bytes.len() as u64 <= MAX_MANIFEST, "oversized manifest");
     let id = hash(&bytes);
@@ -1039,6 +1043,7 @@ fn authenticate(
         .context(Unavailable)?;
     ensure!(hash(&bytes) == s.manifest, "bad manifest hash");
     let image: Image = serde_json::from_slice(&bytes)?;
+    requires::check(&image.requires)?;
     ensure!(
         image.format == FORMAT
             && image.anchor == s.anchor
@@ -1525,6 +1530,7 @@ mod tests {
             anchor,
             files,
             prefixes: vec![0; 4097],
+            requires: vec![],
         })?;
         let manifest = hash(&data);
         save(dir, &manifest, &data)?;
@@ -1594,6 +1600,41 @@ mod tests {
         let missing = io::Error::from_raw_os_error(2);
         assert!(audit_error(anyhow::anyhow!("format.id: {missing}")).is::<BadSnapshot>());
         assert!(audit_error(missing.into()).is::<BadSnapshot>());
+    }
+
+    #[test]
+    fn unknown_needs_are_refused_before_any_page() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut s, g) = fixture(dir.path())?;
+        let mut image: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join(&s.manifest))?)?;
+        image["requires"] = serde_json::json!(["code-slab-2", "state-7"]);
+        let data = image.to_string();
+        s.manifest = hash(data.as_bytes());
+        save(dir.path(), &s.manifest, data.as_bytes())?;
+        Signer::read(&dir.path().join("test.pem"))?.sign(
+            dir.path(),
+            &Statement {
+                manifest: s.manifest.clone(),
+                history_from: 0,
+                chain_config: g.config,
+                data_epoch: Some("one".into()),
+                finalized: true,
+            },
+        )?;
+        // Nothing can be read but the manifest and its signature.
+        for entry in fs::read_dir(dir.path())? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|kind| kind == "pack") {
+                fs::remove_file(path)?;
+            }
+        }
+        let err = Boot::open(s, &g, Some("one"), Path::new("net"), false)
+            .err()
+            .context("unknown needs accepted")?;
+        assert_eq!(issue(&err), Issue::Rejected);
+        assert!(format!("{err:#}").contains("state-7"), "{err:#}");
+        Ok(())
     }
 
     #[test]

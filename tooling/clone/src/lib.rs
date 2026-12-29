@@ -402,6 +402,8 @@ pub mod instant;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
 mod packing;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
+mod requires;
+#[cfg(all(feature = "datadir", target_os = "linux"))]
 mod sign;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
 pub use download::{Host, bootstrap};

@@ -16,6 +16,7 @@ use crate::{
     bundle::{self, Bundle, Sidecar},
     object,
     packing::{Packed, Packing, SLOTS_FILENAME},
+    requires,
     sign::{self, Statement, TrustedKey},
     timed,
 };
@@ -1063,6 +1064,7 @@ fn manifests(
         fetch::get_hashed(source, id, MAX_MANIFEST, None, &AtomicBool::new(false))
     };
     let bundle: Bundle = parse_json(&fetch(&chosen.manifest)?, "directory manifest")?;
+    requires::check(&bundle.requires)?;
     let anchor = bundle::Anchor::new(
         target.genesis.config.chain_id,
         target.genesis.get_block().hash(),
