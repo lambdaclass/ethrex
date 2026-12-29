@@ -122,6 +122,41 @@ pub struct SnapshotManifest {
     pub tx_locator: Option<crate::history_sync::SnapshotTxLocatorSpec>,
 }
 
+/// The [`SnapshotManifest::schema_version`] this client reads.
+pub const SNAPSHOT_MANIFEST_VERSION: u32 = 1;
+
+impl SnapshotManifest {
+    /// Fails unless this client reads catalogs of this version, and this one is for the chain
+    /// `chain_id` that starts at the block `genesis_hash`. Every published catalog says which.
+    pub fn check_chain(&self, chain_id: u64, genesis_hash: H256) -> Result<(), StoreError> {
+        let refuse =
+            |what: String| Err(StoreError::Custom(format!("the snapshot manifest {what}")));
+        if self.schema_version != SNAPSHOT_MANIFEST_VERSION {
+            return refuse(format!(
+                "has schema version {}, and this binary reads version {SNAPSHOT_MANIFEST_VERSION}",
+                self.schema_version
+            ));
+        }
+        match self.chain_id {
+            Some(found) if found == chain_id => {}
+            Some(found) => {
+                return refuse(format!(
+                    "is for chain id {found} ({}), not {chain_id}",
+                    self.network
+                ));
+            }
+            None => return refuse("does not say which chain id it is for".to_string()),
+        }
+        match self.genesis_hash {
+            Some(found) if found == genesis_hash => Ok(()),
+            Some(found) => refuse(format!(
+                "is for a chain with the genesis block {found:#x}, not {genesis_hash:#x}"
+            )),
+            None => refuse("does not say which genesis block its chain has".to_string()),
+        }
+    }
+}
+
 /// One immutable archive segment artifact published in [`SnapshotManifest`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotArchiveSegment {

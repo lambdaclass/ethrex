@@ -384,7 +384,7 @@ impl ArchiveSubcommand {
             Self::BuildTxLocator(command) => &mut command.opts,
             Self::ExportHistory(command) => &mut command.opts,
             Self::PruneHistory(command) => &mut command.opts,
-            Self::HyperSyncPlan(_) => return None,
+            Self::HyperSyncPlan(command) => &mut command.opts,
         })
     }
 }
@@ -2269,6 +2269,8 @@ impl SnapshotSyncCommand {
         let client = snapshot_http_client(self.concurrency)?;
         let manifest =
             fetch_manifest(&client, &self.manifest_url, self.manifest_sha256.as_deref()).await?;
+        // Before anything is downloaded, or the datadir marked as being restored.
+        manifest.check_chain(genesis.config.chain_id, genesis.get_block().hash())?;
 
         let from_block = if let Some(ref fork) = self.from_fork {
             resolve_from_fork(fork, &genesis.config, &manifest.forks)?
@@ -2773,6 +2775,9 @@ pub struct HyperSyncPlanCommand {
     /// Optional existing archive directory to read promoted shard state (`hypersync_shards.json`).
     #[arg(long = "archive-dir", value_name = "DIR")]
     pub archive_dir: Option<PathBuf>,
+    /// The network the catalog has to be for.
+    #[command(flatten)]
+    pub opts: Options,
 }
 
 impl HyperSyncPlanCommand {
@@ -2794,7 +2799,9 @@ impl HyperSyncPlanCommand {
                 ));
             }
         };
+        let genesis = get_network(&self.opts).get_genesis()?;
         let manifest = fetch_manifest_default(&self.manifest_url).await?;
+        manifest.check_chain(genesis.config.chain_id, genesis.get_block().hash())?;
         let verified_mask = match &self.archive_dir {
             Some(dir) => {
                 ShardPromotionState::load_if_present(dir)?.map_or(0u16, |s| s.verified_shards_mask)
@@ -3173,6 +3180,7 @@ mod tests {
             &["anchor-pivot"],
             &["export-bootstrap", "--output", "dir", "--block", "1"],
             &["snapshot-sync", "--manifest-url", "file:///manifest.json"],
+            &["hypersync-plan", "--manifest-url", "file:///manifest.json"],
             &["build-tx-locator"],
             &["export-history", "--output", "dir"],
             &["prune-history"],
