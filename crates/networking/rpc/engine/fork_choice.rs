@@ -807,12 +807,19 @@ async fn handle_forkchoice(
 ) -> Result<(Option<NewHead>, ForkChoiceResponse), RpcErr> {
     // Apply a valid head even when the CL asks for a payload every slot.
     // Preserve SYNCING and INVALID answers and never start builder housekeeping.
+    let storage = context.storage.clone();
+    let gate = storage.verification_gate();
+    if gate.is_closed() {
+        // The only word on finality that counts for the gate.
+        gate.set_finalized(fork_choice_state.finalized_block_hash);
+    }
+    let unverified = gate.is_closed();
     let denied = has_payload_attributes && context.storage.instant_boot_status().is_some();
     let result = handle_forkchoice_with_wait_timeout(
         fork_choice_state,
         context,
         version,
-        has_payload_attributes && !denied,
+        has_payload_attributes && !denied && !unverified,
         FORKCHOICE_WAIT_TIMEOUT,
     )
     .await?;
@@ -824,6 +831,17 @@ async fn handle_forkchoice(
     {
         return Err(RpcErr::InvalidPayloadAttributes(
             "Instant Boot follower cannot build payloads".into(),
+        ));
+    }
+    if unverified {
+        // The head was applied. Without it in the answer, nothing is built on it either.
+        let (_, response) = result;
+        return Ok((
+            None,
+            ForkChoiceResponse {
+                payload_status: response.payload_status.unless_unverified(&storage),
+                ..response
+            },
         ));
     }
     Ok(result)

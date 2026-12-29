@@ -5656,6 +5656,16 @@ impl Store {
         self.follower_stop.clone()
     }
 
+    /// Whether a block that fails is surely invalid. On a state that was not checked, the state may
+    /// be what is wrong.
+    pub fn can_prove_invalidity(&self) -> bool {
+        self.follower_stop.is_none()
+            && (!self.gate.is_closed()
+                || self.gate.record().is_some_and(|record| {
+                    record.failed.is_none() && record.has_passed(Check::State)
+                }))
+    }
+
     /// An unaudited parent state can make a valid child appear invalid.
     /// Never poison consensus or persist invalidity based on that execution.
     pub fn require_verified_invalidity(&self) -> Result<(), StoreError> {
@@ -5665,12 +5675,7 @@ impl Store {
                 "unverified Instant Boot execution failed, stopping follower".into(),
             ));
         }
-        // Once the state is known to be right, so is the result.
-        if self.gate.is_closed()
-            && !self.gate.record().is_some_and(|record| {
-                record.failed.is_none() && record.has_passed(Check::State)
-            })
-        {
+        if !self.can_prove_invalidity() {
             return Err(StoreError::Custom(
                 "a block failed on a state that is not verified yet".into(),
             ));

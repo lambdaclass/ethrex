@@ -1208,6 +1208,19 @@ impl PayloadStatus {
         }
     }
 
+    /// What a consensus client may hear while the state is not verified: a block that was
+    /// executed is not yet known to be valid. It then neither attests nor proposes on it.
+    pub(crate) fn unless_unverified(self, storage: &ethrex_storage::Store) -> Self {
+        let vouches = matches!(
+            self.status,
+            PayloadValidationStatus::Valid | PayloadValidationStatus::Accepted
+        );
+        if vouches && storage.verification_gate().is_closed() {
+            return Self::syncing();
+        }
+        self
+    }
+
     /// Creates a PayloadStatus with syncing status and no other info
     pub fn syncing() -> Self {
         PayloadStatus {

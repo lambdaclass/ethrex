@@ -158,6 +158,7 @@ pub struct Gate {
     datadir: Option<PathBuf>,
     record: Mutex<Option<Verification>>,
     closed: AtomicBool,
+    finalized: Mutex<Option<H256>>,
 }
 
 impl Gate {
@@ -167,7 +168,19 @@ impl Gate {
             datadir: datadir.map(Path::to_owned),
             closed: AtomicBool::new(record.as_ref().is_some_and(|r| !r.is_verified())),
             record: Mutex::new(record),
+            finalized: Mutex::new(None),
         })
+    }
+
+    /// The newest block that the consensus client of this node calls final.
+    pub fn set_finalized(&self, hash: H256) {
+        if !hash.is_zero() {
+            *self.finalized.lock().unwrap_or_else(|err| err.into_inner()) = Some(hash);
+        }
+    }
+
+    pub fn finalized(&self) -> Option<H256> {
+        *self.finalized.lock().unwrap_or_else(|err| err.into_inner())
     }
 
     pub fn is_closed(&self) -> bool {
