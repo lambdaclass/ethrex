@@ -1439,8 +1439,8 @@ pub enum Subcommand {
     #[command(
         name = "repack-db",
         about = "Write a smaller copy of the database to a new directory",
-        long_about = "Write a smaller copy of the database to a new directory: denser state pages and \
-                      compressed bytecode. The database is only read. Its node must have stopped \
+        long_about = "Write a smaller copy of the database to a new directory: denser state pages, \
+                      compressed bytecode and compact headers. The database is only read. Its node must have stopped \
                       cleanly. Check the copy with `check-db`, then use it as the datadir. L2 nodes \
                       are not supported."
     )]

@@ -5,7 +5,7 @@
 //! downloads anything. Clients from before this field refuse any manifest that has it, for the same
 //! effect. Files that every client can read need nothing, and their manifests are as before.
 use anyhow::{Context, Result, bail};
-use ethrex_storage::ETHREXDB_CODE_FILENAME;
+use ethrex_storage::{CHAIN_HISTORY_SUBDIR, ETHREXDB_CODE_FILENAME};
 use ethrexdb::code_slab::Encoding;
 use std::{
     fs::File,
@@ -15,24 +15,42 @@ use std::{
 
 /// The bytecode file has version 2 and holds compressed bytecode.
 const CODE_SLAB_2: &str = "code-slab-2";
-const KNOWN: &[&str] = &[CODE_SLAB_2];
+/// The chain history has version 5 and holds old headers in compact files.
+const HISTORY_5: &str = "history-5";
+const KNOWN: &[&str] = &[CODE_SLAB_2, HISTORY_5];
 
 /// What the files in a datadir need.
 pub(crate) fn of_files(dir: &Path) -> Result<Vec<String>> {
-    let mut file = match File::open(dir.join(ETHREXDB_CODE_FILENAME)) {
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+    let mut needs = Vec::new();
+    if let Some([.., a, b, c, d]) = start::<12>(&dir.join(ETHREXDB_CODE_FILENAME))? {
+        let version = u32::from_le_bytes([a, b, c, d]);
+        match Encoding::from_version(version) {
+            Some(Encoding::Raw) => {}
+            Some(Encoding::Tagged) => needs.push(CODE_SLAB_2.to_owned()),
+            None => bail!("the bytecode file has the unknown version {version}"),
+        }
+    }
+    let manifest = dir.join(CHAIN_HISTORY_SUBDIR).join("manifest.bin");
+    if let Some([.., a, b, c, d]) = start::<8>(&manifest)? {
+        match u32::from_le_bytes([a, b, c, d]) {
+            ..=4 => {}
+            5 => needs.push(HISTORY_5.to_owned()),
+            version => bail!("the chain history has the unknown version {version}"),
+        }
+    }
+    Ok(needs)
+}
+
+/// The first bytes of a file, if it exists.
+fn start<const N: usize>(path: &Path) -> Result<Option<[u8; N]>> {
+    let mut file = match File::open(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         file => file?,
     };
-    let mut header = [0; 12];
+    let mut header = [0; N];
     file.read_exact(&mut header)
-        .context("the bytecode file has no header")?;
-    let [.., a, b, c, d] = header;
-    let version = u32::from_le_bytes([a, b, c, d]);
-    Ok(match Encoding::from_version(version) {
-        Some(Encoding::Raw) => Vec::new(),
-        Some(Encoding::Tagged) => vec![CODE_SLAB_2.to_owned()],
-        None => bail!("the bytecode file has the unknown version {version}"),
-    })
+        .with_context(|| format!("{} has no header", path.display()))?;
+    Ok(Some(header))
 }
 
 /// Fail if a manifest names something that this program does not know.
@@ -73,6 +91,24 @@ mod tests {
         assert!(of_files(dir.path()).is_err());
         std::fs::write(&path, b"EDB")?;
         assert!(of_files(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_history_says_what_it_needs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let history = dir.path().join(CHAIN_HISTORY_SUBDIR);
+        std::fs::create_dir(&history)?;
+        let version = |version: &[u8]| {
+            std::fs::write(history.join("manifest.bin"), [b"EDBM", version].concat())?;
+            of_files(dir.path())
+        };
+        assert!(version(&[4, 0, 0, 0])?.is_empty());
+        let needs = version(&[5, 0, 0, 0])?;
+        assert_eq!(needs, [HISTORY_5]);
+        check(&needs)?;
+        assert!(version(&[6, 0, 0, 0]).is_err());
+        assert!(version(&[4]).is_err());
         Ok(())
     }
 

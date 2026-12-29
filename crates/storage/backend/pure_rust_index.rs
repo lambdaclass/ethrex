@@ -40,6 +40,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use lru::LruCache;
 use rustc_hash::FxHashMap;
 
+use crate::backend::header_archive::{self, HeaderArchive};
 use crate::backend::pure_rust_history::{
     HistoryDirHandle, INLINE_VALUE_THRESHOLD, MAX_RECORD_VALUE_BYTES, StoredEntry, ValueLoc,
     crc32c, crc32c_update, pread_exact_at,
@@ -78,8 +79,8 @@ const MAX_LOADED_SST_META_BYTES: usize = 384 * 1024 * 1024;
 /// Runs of one level that merge into one run of the next.
 pub(super) const RUN_FANOUT: usize = 4;
 /// Runs of this level do not merge further. No table reaches it: each level holds [`RUN_FANOUT`]
-/// times the rows of the one before.
-const MAX_RUN_LEVEL: u8 = 40;
+/// times the rows of the one before. Header archives are runs of this level.
+pub(super) const MAX_RUN_LEVEL: u8 = 40;
 /// Complete runs a level may have waiting for a merge before a commit merges them whatever it
 /// costs, which bounds the runs a read visits.
 pub(super) const MAX_WAITING_RUNS: usize = 2 * RUN_FANOUT;
@@ -140,6 +141,8 @@ pub(crate) struct SstMeta {
     pub(crate) footer_crc32c: u32,
     pub(crate) entry_count: u64,
     pub(crate) has_tombstones: bool,
+    /// The file is a [`HeaderArchive`], which also is in the runs of other tables.
+    pub(crate) is_archive: bool,
     pub(crate) min_key: Box<[u8]>,
     pub(crate) max_key: Box<[u8]>,
 }
@@ -161,7 +164,7 @@ impl SstMeta {
         write(&self.file_len.to_le_bytes())?;
         write(&self.footer_crc32c.to_le_bytes())?;
         write(&self.entry_count.to_le_bytes())?;
-        write(&[u8::from(self.has_tombstones)])?;
+        write(&[u8::from(self.has_tombstones) | u8::from(self.is_archive) << 1])?;
         let min_len = u32::try_from(self.min_key.len())
             .map_err(|_| StoreError::Custom("SST min_key exceeds u32::MAX".to_string()))?;
         write(&min_len.to_le_bytes())?;
@@ -185,12 +188,13 @@ impl SstMeta {
         let file_len = read_u64(bytes)?;
         let footer_crc32c = read_u32(bytes)?;
         let entry_count = read_u64(bytes)?;
-        let has_tombstones = match read_u8(bytes)? {
-            0 => false,
-            1 => true,
+        let (has_tombstones, is_archive) = match read_u8(bytes)? {
+            0 => (false, false),
+            1 => (true, false),
+            2 => (false, true),
             other => {
                 return Err(StoreError::Custom(format!(
-                    "corrupt manifest SST meta: invalid has_tombstones byte {other}"
+                    "corrupt manifest SST meta: invalid flags {other}"
                 )));
             }
         };
@@ -210,6 +214,7 @@ impl SstMeta {
             footer_crc32c,
             entry_count,
             has_tombstones,
+            is_archive,
             min_key,
             max_key,
         })
@@ -267,6 +272,19 @@ pub(super) struct SstRun {
 }
 
 impl SstRun {
+    /// The oldest run of a table that `file` holds rows of.
+    pub(super) fn archive(file: SstMeta) -> Self {
+        Self {
+            level: MAX_RUN_LEVEL,
+            files: vec![Arc::new(file)],
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn is_archive(&self) -> bool {
+        self.files.iter().any(|file| file.is_archive)
+    }
+
     fn holds(&self, key: &[u8]) -> bool {
         self.resume_at.as_deref().is_none_or(|resume| key >= resume)
     }
@@ -388,6 +406,14 @@ pub(super) fn validate_runs(runs: &[Arc<SstRun>]) -> Result<(), StoreError> {
     }
     if runs.iter().any(|run| run.level > MAX_RUN_LEVEL) {
         return corrupt("unknown level");
+    }
+    let is_plain = |run: &SstRun| run.files.len() == 1 && run.level == MAX_RUN_LEVEL;
+    let newest_archive = runs.partition_point(|run| !run.is_archive());
+    if runs[newest_archive..]
+        .iter()
+        .any(|run| !run.is_archive() || !is_plain(run))
+    {
+        return corrupt("a header archive is not among the oldest runs");
     }
     let mut inputs = 0;
     for (at, output) in runs.iter().enumerate().filter(|(_, run)| run.merging > 0) {
@@ -774,7 +800,15 @@ impl SstFooter {
 }
 
 /// Fast O(1) footer-only integrity check against a manifest's [`SstMeta`] (single 80-byte pread).
-pub(crate) fn verify_sst_file_footer(file: &File, meta: &SstMeta) -> Result<SstFooter, StoreError> {
+/// Check that `file` is the one that `meta` describes, by its length and footer.
+pub(crate) fn verify_index_file(file: &File, meta: &SstMeta) -> Result<(), StoreError> {
+    if meta.is_archive {
+        return header_archive::verify_footer(file, meta);
+    }
+    verify_sst_file_footer(file, meta).map(drop)
+}
+
+fn verify_sst_file_footer(file: &File, meta: &SstMeta) -> Result<SstFooter, StoreError> {
     let actual_len = file
         .metadata()
         .map_err(|e| StoreError::Custom(format!("failed fstat idx-{:06}.sst: {e}", meta.sst_id)))?
@@ -1222,10 +1256,26 @@ impl SstWriter {
             footer_crc32c,
             entry_count: self.entry_count,
             has_tombstones: self.has_tombstones,
+            is_archive: false,
             min_key: self.min_key.unwrap_or_default(),
             max_key: self.max_key.unwrap_or_default(),
         };
         Ok((sst_meta, file_id, self.seg_extents))
+    }
+}
+
+/// What finds the blocks of an open file.
+enum LoadedFile {
+    Sst(Arc<SstLoaded>),
+    Archive(Arc<HeaderArchive>),
+}
+
+impl LoadedFile {
+    fn block_count(&self, meta: &SstMeta) -> Result<usize, StoreError> {
+        match self {
+            Self::Sst(loaded) => Ok(loaded.blocks.len()),
+            Self::Archive(archive) => archive.block_count(meta.table_id),
+        }
     }
 }
 
@@ -1427,6 +1477,7 @@ pub(super) struct SstReaderPool {
     history_dir: HistoryDirHandle,
     fds: Mutex<LruCache<u64, Arc<File>>>,
     loaded: RwLock<LoadedSsts>,
+    archives: RwLock<FxHashMap<u64, Arc<HeaderArchive>>>,
     blocks: Mutex<SstBlockCache>,
     /// The files are not trusted: insist on the order and sizes that the writer produces, so
     /// that reading a file costs no more than its length suggests.
@@ -1451,6 +1502,7 @@ impl SstReaderPool {
                 NonZeroUsize::new(MAX_OPEN_SST_FDS).unwrap_or(NonZeroUsize::MIN),
             )),
             loaded: RwLock::new(LoadedSsts::default()),
+            archives: RwLock::default(),
             blocks: Mutex::new(SstBlockCache::new(block_cache_bytes)),
             strict: false,
         }
@@ -1478,6 +1530,63 @@ impl SstReaderPool {
             .map_err(|_| StoreError::Custom("SST FD pool lock poisoned".to_string()))?;
         fds.put(meta.sst_id, Arc::clone(&arc));
         Ok(arc)
+    }
+
+    pub(super) fn archive(&self, meta: &SstMeta) -> Result<Arc<HeaderArchive>, StoreError> {
+        let poisoned = |_| StoreError::Custom("header archive lock poisoned".to_string());
+        if let Some(archive) = self.archives.read().map_err(poisoned)?.get(&meta.sst_id) {
+            return Ok(Arc::clone(archive));
+        }
+        let name = sst_filename(meta.sst_id);
+        let file = self
+            .history_dir
+            .open_ro_nofollow_regular(&name, false, None)?;
+        let archive = Arc::new(HeaderArchive::open(file, meta)?);
+        let poisoned = |_| StoreError::Custom("header archive lock poisoned".to_string());
+        let mut archives = self.archives.write().map_err(poisoned)?;
+        archives.insert(meta.sst_id, Arc::clone(&archive));
+        Ok(archive)
+    }
+
+    fn load(&self, meta: &SstMeta) -> Result<LoadedFile, StoreError> {
+        Ok(if meta.is_archive {
+            LoadedFile::Archive(self.archive(meta)?)
+        } else {
+            LoadedFile::Sst(self.get_or_load_meta(meta)?)
+        })
+    }
+
+    /// Rows of the block at `at`, in key order.
+    fn block_at(
+        &self,
+        meta: &SstMeta,
+        loaded: &LoadedFile,
+        at: usize,
+        fill_cache: bool,
+    ) -> Result<DecodedBlock, StoreError> {
+        match loaded {
+            LoadedFile::Sst(loaded) => {
+                let block = &loaded.blocks[at];
+                self.read_block(meta, block.offset, block.len, fill_cache)
+            }
+            LoadedFile::Archive(archive) => {
+                let rows = archive.block(meta.table_id, at)?;
+                if self.strict {
+                    self.check_order(meta, &rows)?;
+                }
+                Ok(Arc::new(rows))
+            }
+        }
+    }
+
+    fn check_order(&self, meta: &SstMeta, rows: &[SstKeyEntry]) -> Result<(), StoreError> {
+        if rows.is_sorted_by(|(left, _), (right, _)| left < right) {
+            return Ok(());
+        }
+        Err(StoreError::Custom(format!(
+            "rows in idx-{:06}.sst are repeated or out of order",
+            meta.sst_id
+        )))
     }
 
     fn get_or_load_meta(&self, meta: &SstMeta) -> Result<Arc<SstLoaded>, StoreError> {
@@ -1623,11 +1732,8 @@ impl SstReaderPool {
             ))
         })?;
         let decoded = decode_data_block(&raw, meta.sst_id)?;
-        if self.strict && !decoded.is_sorted_by(|(left, _), (right, _)| left < right) {
-            return Err(StoreError::Custom(format!(
-                "rows in idx-{:06}.sst are repeated or out of order",
-                meta.sst_id
-            )));
+        if self.strict {
+            self.check_order(meta, &decoded)?;
         }
         let approx = block_approx_bytes(&decoded);
         let arc = Arc::new(decoded);
@@ -1674,6 +1780,9 @@ impl SstReaderPool {
     ) -> Result<Option<SstEntry>, StoreError> {
         if !meta.may_contain_key_range(key) {
             return Ok(None);
+        }
+        if meta.is_archive {
+            return self.archive(meta)?.get(meta.table_id, key);
         }
         let loaded = self.get_or_load_meta(meta)?;
         let version = loaded.bloom.version;
@@ -1726,15 +1835,16 @@ impl SstReaderPool {
         {
             return Ok(SstRangeIter::empty());
         }
-        let loaded = self.get_or_load_meta(&meta)?;
-        let start_block = match start_key {
-            None => 0,
-            Some(sk) => {
+        let loaded = self.load(&meta)?;
+        let start_block = match (start_key, &loaded) {
+            (None, _) => 0,
+            (Some(sk), LoadedFile::Sst(loaded)) => {
                 let p = loaded
                     .blocks
                     .partition_point(|b| b.first_key.as_ref() <= sk);
                 p.saturating_sub(1)
             }
+            (Some(sk), LoadedFile::Archive(archive)) => archive.block_of(meta.table_id, sk)?,
         };
         let mut iter = SstRangeIter {
             pool: Some(Arc::clone(self)),
@@ -1757,6 +1867,9 @@ impl SstReaderPool {
         }
         if let Ok(mut loaded) = self.loaded.write() {
             loaded.remove(sst_id);
+        }
+        if let Ok(mut archives) = self.archives.write() {
+            archives.remove(&sst_id);
         }
         if let Ok(mut cache) = self.blocks.lock() {
             cache.evict_sst(sst_id);
@@ -1804,8 +1917,8 @@ impl SstReaderPool {
         meta: Arc<SstMeta>,
         fill_cache: bool,
     ) -> Result<SstRevIter, StoreError> {
-        let loaded = self.get_or_load_meta(&meta)?;
-        let next_block_idx = loaded.blocks.len();
+        let loaded = self.load(&meta)?;
+        let next_block_idx = loaded.block_count(&meta)?;
         Ok(SstRevIter {
             pool: Arc::clone(self),
             meta,
@@ -1904,7 +2017,7 @@ impl RunDeletes {
 struct SstRevIter {
     pool: Arc<SstReaderPool>,
     meta: Arc<SstMeta>,
-    loaded: Arc<SstLoaded>,
+    loaded: LoadedFile,
     next_block_idx: usize,
     cur_block: Option<DecodedBlock>,
     cur_entry_idx: usize,
@@ -1925,10 +2038,12 @@ impl SstRevIter {
                 return Ok(None);
             }
             self.next_block_idx -= 1;
-            let b = &self.loaded.blocks[self.next_block_idx];
-            let decoded = self
-                .pool
-                .read_block(&self.meta, b.offset, b.len, self.fill_cache)?;
+            let decoded = self.pool.block_at(
+                &self.meta,
+                &self.loaded,
+                self.next_block_idx,
+                self.fill_cache,
+            )?;
             let len = decoded.len();
             self.cur_block = Some(decoded);
             self.cur_entry_idx = len;
@@ -2087,7 +2202,7 @@ pub(super) fn table_last_live_key(
 pub(super) struct SstRangeIter {
     pool: Option<Arc<SstReaderPool>>,
     meta: Option<Arc<SstMeta>>,
-    loaded: Option<Arc<SstLoaded>>,
+    loaded: Option<LoadedFile>,
     next_block_idx: usize,
     cur_block: Option<DecodedBlock>,
     cur_entry_idx: usize,
@@ -2129,13 +2244,12 @@ impl SstRangeIter {
         else {
             return Ok(false);
         };
-        if self.next_block_idx >= loaded.blocks.len() {
+        if self.next_block_idx >= loaded.block_count(meta)? {
             self.cur_block = None;
             return Ok(false);
         }
-        let b = &loaded.blocks[self.next_block_idx];
+        let decoded = pool.block_at(meta, loaded, self.next_block_idx, self.fill_cache)?;
         self.next_block_idx += 1;
-        let decoded = pool.read_block(meta, b.offset, b.len, self.fill_cache)?;
         self.cur_block = Some(decoded);
         self.cur_entry_idx = 0;
         Ok(true)
