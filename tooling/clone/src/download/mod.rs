@@ -178,7 +178,7 @@ impl Entry {
 
 /// The snapshot contradicts the trusted block, as opposed to something failing locally.
 #[derive(Debug)]
-pub(crate) struct BadSnapshot(String);
+pub(crate) struct BadSnapshot(pub(crate) String);
 
 impl std::fmt::Display for BadSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

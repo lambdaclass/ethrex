@@ -2668,15 +2668,17 @@ pub async fn init_l1(
     let cancel_token = tokio_util::sync::CancellationToken::new();
     if let Some(stop) = store.follower_stop_signal() {
         let shutdown = cancel_token.clone();
-        tracker.spawn(async move {
-            tokio::select! {
-                _ = stop.notified() => {
-                    tracing::error!("Stopping unverified Instant Boot follower after a validation failure");
-                    shutdown.cancel();
+        spawn_fatal(
+            &tracker,
+            cancel_token.clone(),
+            "Instant Boot follower",
+            async move {
+                tokio::select! {
+                    _ = stop.notified() => Err("validation failed on unverified state"),
+                    _ = shutdown.cancelled() => Ok(()),
                 }
-                _ = shutdown.cancelled() => {}
-            }
-        });
+            },
+        );
     }
 
     let p2p_context = P2PContext::new(

@@ -5,6 +5,8 @@ it into reusable content-addressed objects. Or build a new datadir from a
 snapshot on an untrusted host. Stop the writer before capture. Use a local
 filesystem and paths you control.
 
+For a non-producing follower during download, see [Instant Boot](../../docs/l1/architecture/instant_boot.md).
+
 ## Download a snapshot (Linux)
 
 ```sh

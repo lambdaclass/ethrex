@@ -626,6 +626,27 @@ impl Boot {
         Ok(())
     }
 
+    fn check_space(&self, before_hydration: bool) -> Result<()> {
+        let mut needed = 0u64;
+        let mut total = 0u64;
+        for f in &self.files {
+            let bytes = f.layout.bytes;
+            total = total.saturating_add(bytes);
+            // Budget a complete rebuild, a temporary copy of all sidecars,
+            // and the cache still to allocate (sparse file length can lie).
+            needed = needed.saturating_add(bytes);
+            if f.number != 0 {
+                needed = needed.saturating_add(bytes);
+            }
+            if before_hydration {
+                let allocated = f.file.metadata()?.blocks().saturating_mul(512);
+                needed = needed.saturating_add(bytes.saturating_sub(allocated));
+            }
+        }
+        let reserve = total / 20 + 1_000_000_000;
+        crate::download::require_space(&self.dir, needed.saturating_add(reserve))
+    }
+
     fn publish(&self) -> Result<()> {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
         let ready = self.dir.join("verified");
@@ -633,11 +654,7 @@ impl Boot {
             File::open(&self.dir)?.sync_all()?;
             return Ok(());
         }
-        let total = self.files.iter().map(|f| f.layout.bytes).sum::<u64>();
-        crate::download::require_space(
-            &self.dir,
-            total.saturating_add(total - self.files[0].layout.bytes),
-        )?;
+        self.check_space(false)?;
         let stage = private_dir(&self.dir, ".audit-")?;
         let root = &stage.path().join("archive");
         fs::create_dir(root)?;
@@ -663,8 +680,18 @@ impl Boot {
                 out.sync_all()?;
             }
         }
+        let publish = stage.path().join("ready");
+        self.audit(root, &publish).map_err(audit_error)?;
+        File::open(&publish)?.sync_all()?;
+        renameat_with(CWD, &publish, CWD, &ready, RenameFlags::NOREPLACE)?;
+        self.published.store(true, Ordering::Release);
+        File::open(&self.dir)?.sync_all()?;
+        Ok(())
+    }
+
+    fn audit(&self, root: &Path, publish: &Path) -> Result<()> {
         let pending = self.dir.join("0.part");
-        verify(&pending, &self.anchor.checkpoint).map_err(audit_error)?;
+        verify(&pending, &self.anchor.checkpoint)?;
         ethrex_storage::verify_pure_rust_history_readonly(root)?;
         let archive = HistoryArchive::open(root)?;
         let n = self.anchor.checkpoint.block_number;
@@ -679,7 +706,6 @@ impl Boot {
         drop(archive);
         // Rebuild native indexes and Merkle nodes from canonical records.
         // No publisher metadata or replay tail enters the published store.
-        let publish = stage.path().join("ready");
         let build = publish.join(&self.suffix);
         fs::create_dir_all(&build)?;
         crate::download::rebuild_instant(
@@ -700,23 +726,35 @@ impl Boot {
             crate::download::bad("wrong rebuilt chain or epoch")
         );
         drop(guard);
-        File::open(&publish)?.sync_all()?;
-        renameat_with(CWD, &publish, CWD, &ready, RenameFlags::NOREPLACE)?;
-        self.published.store(true, Ordering::Release);
-        File::open(&self.dir)?.sync_all()?;
         Ok(())
     }
 }
 
+// Local failures must remain retryable even when wrapped in the importer's
+// BadSnapshot context. The history backend still flattens some OS errors
+// into StoreError::Custom strings, so retain those for retry as well.
 fn audit_error(error: anyhow::Error) -> anyhow::Error {
-    if error.chain().any(|cause| {
+    use ethrex_storage::error::StoreError;
+    let transient = error.chain().any(|cause| {
         cause.is::<io::Error>()
+            || cause.is::<rustix::io::Errno>()
+            || matches!(
+                cause.downcast_ref::<StoreError>(),
+                Some(StoreError::ReadError | StoreError::LockError)
+            )
             || matches!(
                 cause.downcast_ref::<ethrexdb::IoError>(),
-                Some(ethrexdb::IoError::FileLocked | ethrexdb::IoError::ShortWrite { .. })
+                Some(
+                    ethrexdb::IoError::FileLocked
+                        | ethrexdb::IoError::ShortWrite { .. }
+                        | ethrexdb::IoError::Os(_)
+                )
             )
-    }) {
-        error
+            || cause.to_string().contains("(os error ")
+    });
+    if transient {
+        // Strip any BadSnapshot marker so record_failure keeps retrying.
+        anyhow::anyhow!("local audit error: {error:#}")
     } else {
         crate::download::bad(error)
     }
@@ -913,6 +951,7 @@ impl Boot {
         // Never trust a persisted phase, even Verified. Only the atomic
         // publication of a completely audited directory can enable a builder.
         boot.set_phase(Phase::Hydrating)?;
+        boot.check_space(true)?;
         Ok(boot)
     }
 
@@ -1108,6 +1147,21 @@ mod tests {
             },
             genesis,
         ))
+    }
+
+    #[test]
+    fn classify_audit_failures() {
+        use crate::download::BadSnapshot;
+        for error in [
+            anyhow::Error::new(io::Error::from_raw_os_error(24))
+                .context(BadSnapshot("open".into())),
+            ethrexdb::IoError::FileLocked.into(),
+            ethrex_storage::error::StoreError::Custom("failed to read history (os error 5)".into())
+                .into(),
+        ] {
+            assert!(!audit_error(error).is::<BadSnapshot>());
+        }
+        assert!(audit_error(anyhow::anyhow!("missing checkpoint")).is::<BadSnapshot>());
     }
 
     #[test]

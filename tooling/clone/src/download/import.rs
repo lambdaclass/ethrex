@@ -34,6 +34,15 @@ pub(super) struct Target<'a> {
     pub(super) data_epoch: Option<&'a str>,
 }
 
+// Keep the typed cause for Instant Boot. Clone also needs the marker to
+// decide when to revalidate the downloaded files after a failed import.
+fn archive_error(error: impl Into<anyhow::Error>) -> anyhow::Error {
+    let error = error.into();
+    error.context(super::BadSnapshot(
+        "snapshot record could not be read".into(),
+    ))
+}
+
 /// Build a datadir at `build` from `archive`. Return the first block with body and receipts.
 pub(super) fn import(archive: &Path, build: &Path, target: &Target<'_>) -> Result<u64> {
     import_with_state(archive, build, target, None)
@@ -49,7 +58,7 @@ pub(super) fn import_with_state(
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let history = HistoryArchive::open(archive).map_err(bad)?;
+        let history = HistoryArchive::open(archive).map_err(archive_error)?;
         let mut store = Store::new(build, EngineType::EthrexDbPureRust)?;
         store.add_initial_state(target.genesis.clone()).await?;
         let state = archive.join(ETHREXDB_STATE_FILENAME);
@@ -154,7 +163,7 @@ fn headers(history: &HistoryArchive, store: &Store, target: &Target<'_>) -> Resu
     });
     written?;
     read.map_err(|_| anyhow!("header reader crashed"))?
-        .map_err(bad)
+        .map_err(archive_error)
 }
 
 async fn blocks(history: &HistoryArchive, store: &Store, target: &Target<'_>) -> Result<u64> {
@@ -176,7 +185,7 @@ async fn blocks(history: &HistoryArchive, store: &Store, target: &Target<'_>) ->
         }
         let loaded = headers
             .into_par_iter()
-            .map(|header| Ok((history.block_data(&header).map_err(bad)?, header)))
+            .map(|header| Ok((history.block_data(&header).map_err(archive_error)?, header)))
             .collect::<Result<Vec<_>>>()?;
         let (mut good, mut stopped) = (Vec::new(), None);
         for (data, header) in loaded {
@@ -214,7 +223,7 @@ fn state(
     target: &Target<'_>,
 ) -> Result<std::collections::HashSet<H256>> {
     let header = target.header;
-    let db = open(path).map_err(bad)?;
+    let db = open(path).map_err(archive_error)?;
     let head = db.durable_head().block;
     if (head.number, head.hash.0, head.state_root.0)
         != (header.number, target.hash.0, header.state_root.0)
@@ -222,7 +231,9 @@ fn state(
         return Err(bad("the state is for another block"));
     }
     // Proves that every page has one owner, so that walking the tree ends.
-    timed("audited state pages", || db.audit_allocator().map_err(bad))?;
+    timed("audited state pages", || {
+        db.audit_allocator().map_err(archive_error)
+    })?;
     let file = Arc::new(PosixFileStore::open_read_only(path)?);
     let source = ArchiveState::new(&db, file)?;
     store
@@ -238,7 +249,11 @@ fn state(
             // certain to be the snapshot's fault.
             let snapshot = matches!(err, StoreError::StateRootMismatch(_))
                 || err.to_string().contains("snapshot state: ");
-            if snapshot { bad(err) } else { err.into() }
+            if snapshot {
+                archive_error(err)
+            } else {
+                err.into()
+            }
         })?;
     store.complete_pivot_installation(header.number, target.hash, header.state_root)?;
     Ok(source.into_codes())
@@ -255,7 +270,7 @@ async fn codes(
         .try_exists()?
         .then(|| ethrexdb::CodeSlab::open_read_only(&path, 0))
         .transpose()
-        .map_err(bad)?;
+        .map_err(archive_error)?;
     let mut hashes: Vec<_> = hashes.into_iter().collect();
     hashes.retain(|hash| *hash != *EMPTY_KECCAK_HASH);
     hashes.sort_unstable();
@@ -266,7 +281,7 @@ async fn codes(
                 let stored = match &slab {
                     Some(slab) => slab
                         .get(ethrexdb::H256(hash.0))
-                        .map_err(bad)?
+                        .map_err(archive_error)?
                         .filter(|code| keccak_hash(code) == hash.0)
                         .map(|code| code.to_vec()),
                     None => None,
@@ -275,7 +290,7 @@ async fn codes(
                     Some(code) => code,
                     None => history
                         .bytecode(*hash)
-                        .map_err(bad)?
+                        .map_err(archive_error)?
                         .ok_or_else(|| bad(format!("bytecode {hash:#x} is missing or wrong")))?,
                 };
                 // Built from the bytes alone, so nothing stored beside them comes along.

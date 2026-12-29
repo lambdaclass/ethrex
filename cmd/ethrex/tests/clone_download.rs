@@ -1913,7 +1913,7 @@ async fn instant_boot_follows_but_never_builds() {
     let state = object(&files[0]);
     fs::rename(&state, chain.path("state-held")).unwrap();
     fs::rename(&objects, chain.path("offline")).unwrap();
-    let (node, _) = start(&chain, "second", &extra);
+    let (mut node, _) = start(&chain, "second", &extra);
     check(&node).await;
     assert!(!scratch.exists());
     fs::rename(chain.path("offline"), &objects).unwrap();
@@ -1949,6 +1949,15 @@ async fn instant_boot_follows_but_never_builds() {
         .unwrap();
     assert!(response["error"].is_object(), "{response}");
     assert!(response["result"].is_null(), "{response}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = node.0.try_wait().unwrap() {
+            assert!(status.code().is_some_and(|code| code != 0));
+            break;
+        }
+        assert!(Instant::now() < deadline, "follower did not stop");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     drop(node);
     let mut store = Store::new(
         work.join("verified/chain-1729"),
