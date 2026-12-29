@@ -2529,6 +2529,27 @@ async fn an_older_database_is_verified_on_request() {
     Verification::new(Method::Existing, &header, old)
         .write(&reorged)
         .unwrap();
+    // The checks notice it themselves, and go on with the other block.
+    copy_tree(&chain.path("reorged"), &chain.path("noticed"));
+    let noticed = chain.path("noticed/chain-1729");
+    let old_id = record(&noticed).unwrap().id;
+    let store = Store::new(&noticed, EngineType::EthrexDbPureRust).unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let checks = tokio::spawn(ethrex::verification::run(store.clone(), cancel.clone()));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while record(&noticed).is_some_and(|r| r.id == old_id || r.passed.is_empty()) {
+        assert!(Instant::now() < deadline && !checks.is_finished());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    cancel.cancel();
+    checks.await.unwrap().unwrap();
+    let now = record(&noticed).unwrap();
+    assert_eq!(
+        chain.blocks[now.block_number as usize - 1].hash(),
+        now.block_hash
+    );
+    assert_eq!(now.failed, None);
+    drop(store);
     let store = Store::new(&reorged, EngineType::EthrexDbPureRust).unwrap();
     // A check of the replaced block that ends only now says nothing.
     let replaced_block = record(&reorged).unwrap();
@@ -2667,6 +2688,15 @@ async fn an_older_database_is_verified_on_request() {
     let args = [ask[0].clone(), "--nat.extip=nowhere".into()];
     failed(run_node(&chain, "setting", &args), "nat.extip");
     assert!(Verification::is_requested(&chain.path("setting/chain-1729")).unwrap());
+    // Someone's file by that name is neither taken for a request nor deleted.
+    copy_tree(&chain.path("node"), &chain.path("named"));
+    let mine = chain.path("named/chain-1729/verification.request");
+    fs::write(&mine, "mine").unwrap();
+    for args in [&[][..], &ask[..]] {
+        failed(run_node(&chain, "named", args), "is not a file of ethrex");
+        assert_eq!(fs::read(&mine).unwrap(), b"mine");
+    }
+    assert_eq!(record(&chain.path("named/chain-1729")), None);
     // An L2 could not use its database any more.
     copy_tree(&chain.path("node"), &chain.path("rollup"));
     let rollup = chain.path("rollup/chain-1729");

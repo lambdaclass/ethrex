@@ -218,7 +218,8 @@ impl Verification {
 
     pub fn is_requested(datadir: &Path) -> std::io::Result<bool> {
         match std::fs::symlink_metadata(datadir.join(VERIFICATION_REQUEST_FILENAME)) {
-            Ok(file) if file.is_file() => Ok(true),
+            // It never has contents. One with them is someone's, and would be deleted in the end.
+            Ok(file) if file.is_file() && file.len() == 0 => Ok(true),
             Ok(_) => Err(std::io::Error::other(format!(
                 "{VERIFICATION_REQUEST_FILENAME} in {} is not a file of ethrex",
                 datadir.display()

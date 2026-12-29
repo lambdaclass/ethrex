@@ -107,7 +107,7 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
                     }
                     tokio::select! {
                         _ = cancel.cancelled() => return Ok(()),
-                        _ = tokio::time::sleep(PAUSE) => {}
+                        _ = tokio::time::sleep(reorg_tries.pause.max(PAUSE)) => {}
                     }
                     continue;
                 }
