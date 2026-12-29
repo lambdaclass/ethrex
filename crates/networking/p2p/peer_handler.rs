@@ -136,7 +136,8 @@ impl HeaderPeerBackoff {
             1 => 5,
             2 => 15,
             3 => 45,
-            _ => 120,
+            // Less than a batch waits for progress, so that it can still use the peer.
+            _ => 60,
         };
         if let Some(until) = now.checked_add(Duration::from_secs(backoff_secs)) {
             self.cooldown_until = until;
@@ -293,20 +294,25 @@ impl HeaderLoads {
     }
 
     /// Counts a request to `peer_id` until the result is dropped, also if nobody waits for the answer
-    /// any more. `None` if the peer, or all together, have no room for it. Also returns the generation
+    /// any more. `None` if the peer, or all together, have no room for it, or the
+    /// peer has failed since it was selected. Also returns the generation
     /// for [`Self::answered`] and [`Self::failed`].
     fn try_start(&self, peer_id: H256) -> Option<(HeaderRequestGuard, u64)> {
         let generation = self.with(|loads| {
-            if loads.inflight >= Self::MAX_INFLIGHT_CHUNKS {
+            let backoff = loads.backoffs.get(&peer_id);
+            if loads.inflight >= Self::MAX_INFLIGHT_CHUNKS
+                || backoff.is_some_and(|b| b.is_cooling_down(Instant::now()))
+            {
                 return None;
             }
+            let generation = backoff.map_or(0, |b| b.generation);
             let load = loads.peers.entry(peer_id).or_default();
             if load.is_full() {
                 return None;
             }
             load.started();
             loads.inflight = loads.inflight.saturating_add(1);
-            Some(loads.backoffs.get(&peer_id).map_or(0, |b| b.generation))
+            Some(generation)
         })?;
         let guard = HeaderRequestGuard {
             loads: self.clone(),
@@ -2110,6 +2116,8 @@ mod tests {
         assert!(loads.failed(peer, 0));
         assert!(!loads.clone().failed(peer, 0));
         drop(requests);
+        // It was selected before that, but does not get another request now.
+        assert!(loads.try_start(peer).is_none());
         assert_eq!(inflight(&loads), (0, 0));
         let unavailable = loads.unavailable(Instant::now());
         assert_eq!(

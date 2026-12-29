@@ -1244,17 +1244,20 @@ impl<T> HeaderFetches<T> {
         Self::give_up(std::mem::take(&mut self.running)).await
     }
 
-    /// Stops batches whose headers are not needed. One that has failed by itself is still reported.
+    /// Stops batches whose headers are not needed, and waits until they have ended. One that has failed
+    /// by itself, even while it was stopped, is still reported.
     async fn give_up(fetches: VecDeque<(u64, HeaderFetch<T>)>) -> Result<(), SyncError> {
+        for (_, fetch) in &fetches {
+            fetch.abort();
+        }
         let mut results = Vec::new();
         for (_, fetch) in fetches {
-            if fetch.is_finished() {
-                results.push(match fetch.await {
-                    Ok(Ok(_)) => Ok(()),
-                    Ok(Err(err)) => Err(err.into()),
-                    Err(err) => Err(err.into()),
-                });
-            }
+            results.push(match fetch.await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(err)) => Err(err.into()),
+                Err(err) if err.is_cancelled() => Ok(()),
+                Err(err) => Err(err.into()),
+            });
         }
         SyncError::worst(results)
     }
@@ -10798,6 +10801,21 @@ mod block_sync_state_tests {
         finish(35, Err(PeerHandlerError::BlockHeaders));
         settle().await;
         assert!(fetches.align(17, 45, start).await.is_err());
+
+        // Or it fails while it is being stopped.
+        let stuck = |first: u64| {
+            AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                (first != 11)
+                    .then_some(first)
+                    .ok_or(PeerHandlerError::BlockHeaders)
+            }))
+        };
+        let mut fetches = new();
+        fetches.align(1, 25, stuck).await.unwrap();
+        settle().await;
+        assert!(!fetches.running[1].1.is_finished());
+        assert!(fetches.close().await.is_err());
 
         // At the end as well, also if it panics, which must not be tried again.
         let mut fetches = new();
