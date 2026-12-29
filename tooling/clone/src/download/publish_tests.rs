@@ -406,6 +406,65 @@ fn packed_snapshots_are_published_whole() -> Result<()> {
     Ok(())
 }
 
+/// Rewrite the packed snapshot of [`pack`] so that its files need something.
+fn require(dir: &Path, id: &str, need: &str) -> String {
+    let mut bundle: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join(id)).unwrap()).unwrap();
+    bundle["requires"] = json!([need]);
+    let data = bundle.to_string();
+    let new = digest(data.as_bytes());
+    fs::write(dir.join(&new), data).unwrap();
+    fs::write(dir.join(format!("{new}.sig")), "signature").unwrap();
+    let index = fs::read_to_string(dir.join(INDEX)).unwrap();
+    fs::write(dir.join(INDEX), index.replace(id, &new)).unwrap();
+    new
+}
+
+/// An old publisher neither publishes, replaces nor deletes what it does not understand.
+#[test]
+fn snapshots_for_newer_versions_are_left_alone() -> Result<()> {
+    let server = FakeS3::start();
+    let (dir, id) = pack(100, &["one"]);
+    let id = require(dir.path(), &id, "code-slab-2");
+    at(&server, START, &args(dir.path()))?;
+    assert_eq!(server.listed(), [id]);
+
+    let unchanged = |result: Result<serde_json::Value>, before: State| {
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("state-7") && err.contains("Update"), "{err}");
+        server.with(|state| {
+            assert!(state.writes.is_empty(), "{:?}", state.writes);
+            assert!(state.objects == before.objects);
+        });
+    };
+    let clear = || {
+        server.with(|state| {
+            state.writes.clear();
+            State {
+                objects: state.objects.clone(),
+                ..Default::default()
+            }
+        })
+    };
+    // Its own snapshot.
+    let (newer, id) = pack(101, &["two"]);
+    let id = require(newer.path(), &id, "state-7");
+    let before = clear();
+    unchanged(at(&server, START + HOUR, &args(newer.path())), before);
+
+    // One that a newer publisher has listed.
+    for entry in fs::read_dir(newer.path())? {
+        let entry = entry?;
+        let name = entry.file_name().into_string().unwrap();
+        server.put(&name, &fs::read(entry.path())?);
+    }
+    let (dir, _) = pack(102, &["three"]);
+    let before = clear();
+    unchanged(at(&server, START + 2 * HOUR, &args(dir.path())), before);
+    assert!(server.has(&id));
+    Ok(())
+}
+
 #[test]
 fn unknown_objects_go_only_when_old() -> Result<()> {
     let server = FakeS3::start();

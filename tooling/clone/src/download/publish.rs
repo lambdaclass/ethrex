@@ -11,7 +11,7 @@ use super::{
 use crate::{
     Manifest,
     bundle::{Anchor, Bundle, parse_packing},
-    read_object, sign, timed,
+    read_object, requires, sign, timed,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::Args;
@@ -232,13 +232,15 @@ fn compact_time(text: &str) -> Option<String> {
     valid.then_some(text)
 }
 
-/// Every object of a snapshot except its signature, with its size.
+/// Every object of a snapshot except its signature, with its size. A publisher that is too old for a
+/// snapshot leaves it alone.
 fn objects_of(
     manifest: &str,
     read: impl Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<BTreeMap<String, u64>> {
     let raw = read(manifest)?;
     let bundle: Bundle = parse_json(&raw, "directory manifest")?;
+    requires::check(&bundle.requires)?;
     let raw_state = read(&bundle.state_manifest)?;
     let state: Manifest = parse_json(&raw_state, "state manifest")?;
     let mut all = BTreeMap::from([
@@ -322,7 +324,7 @@ pub(crate) fn run(args: &Publish) -> Result<()> {
     Ok(())
 }
 
-/// Refuse to mix chains at one address.
+/// Refuse to mix chains at one address, and to replace the work of a newer publisher.
 fn check_chain(bucket: &Bucket, listed: &Index, anchor: &Anchor) -> Result<()> {
     for id in ids(listed) {
         let raw = match get_hashed(&bucket.source, id, MAX_MANIFEST, None, &bucket.stop) {
@@ -334,6 +336,7 @@ fn check_chain(bucket: &Bucket, listed: &Index, anchor: &Anchor) -> Result<()> {
             answer => answer.with_context(|| format!("read listed snapshot {id}"))?,
         };
         let other: Bundle = parse_json(&raw, "directory manifest")?;
+        requires::check(&other.requires).with_context(|| format!("listed snapshot {id}"))?;
         ensure!(
             other.anchor.is_same_chain(anchor),
             "the address holds snapshots of another chain"
