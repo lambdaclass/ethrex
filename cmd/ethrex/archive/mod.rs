@@ -40,7 +40,7 @@ use crate::{
     initializers::{
         get_network, init_blockchain, init_store_with_config_and_backend, init_tracing,
         load_store_with_config_and_backend, migrate_datadir_if_needed, open_restored_store,
-        open_store_with_backend, regenerate_head_state,
+        open_store_with_backend, regenerate_head_state, with_shutdown,
     },
     labs_self_heal::refuse_unfinished_snapshot_restore,
     utils::{cancel_on_shutdown_signal, init_datadir, is_memory_datadir},
@@ -1737,6 +1737,20 @@ impl BackfillJoinCommand {
         let (_filter, _guard) = init_tracing(&self.opts);
         let (target_store, target_archive, target_archive_path) =
             open_settled_for_inspection(&self.opts).await?;
+        let joined = self
+            .join(&target_store, &target_archive, &target_archive_path)
+            .await;
+        with_shutdown(&target_store, joined).await
+    }
+
+    /// Joins the history to `target_archive` and its database `target_store`, which the caller
+    /// shuts down.
+    async fn join(
+        &self,
+        target_store: &Store,
+        target_archive: &Arc<RocksDbArchiveStore>,
+        target_archive_path: &Path,
+    ) -> eyre::Result<()> {
         let pivot_base = match target_archive.pivot_base()? {
             Some(base) => base,
             None => {
@@ -1755,11 +1769,16 @@ impl BackfillJoinCommand {
                         let finish = async {
                             match (archive_pending, store_pending) {
                                 (
-                                    Some(ethrex_archive::store::PendingEarliestFloor::Bound(arch_id)),
+                                    Some(ethrex_archive::store::PendingEarliestFloor::Bound(
+                                        arch_id,
+                                    )),
                                     Some(store_id),
                                 ) => {
-                                    if (arch_id.block_number, arch_id.block_hash, arch_id.state_root)
-                                        != store_id
+                                    if (
+                                        arch_id.block_number,
+                                        arch_id.block_hash,
+                                        arch_id.state_root,
+                                    ) != store_id
                                     {
                                         return Err(eyre::eyre!(
                                             "pending backfill-join identity mismatch: archive \
@@ -1837,204 +1856,195 @@ impl BackfillJoinCommand {
                                 target_archive_path.display()
                             );
                             Ok(())
-                        }
-                        .await;
-                        return with_shutdown(&target_store, finish).await;
+                        };
+                        return finish.await;
                     }
-                    let err = eyre::eyre!(
+                    return Err(eyre::eyre!(
                         "archive at {} already covers from genesis (block 0)",
                         target_archive_path.display()
-                    );
-                    return with_shutdown(&target_store, Err(err)).await;
+                    ));
                 }
-                let err = eyre::eyre!(
+                return Err(eyre::eyre!(
                     "archive at {} has no SnapSync pivot base recorded",
                     target_archive_path.display()
-                );
-                return with_shutdown(&target_store, Err(err)).await;
+                ));
             }
         };
 
         // Before anything is written, the fence that keeps nodes off the database included.
-        if let Err(error) = target_archive.require_no_segments() {
-            return with_shutdown(&target_store, Err(error.into())).await;
-        }
+        target_archive.require_no_segments()?;
         let bf_archive_path = self
             .backfill_archive_dir
             .clone()
             .unwrap_or_else(|| self.backfill_datadir.join("archive"));
-        let body = async {
-            if !has_valid_db(&self.backfill_datadir) {
-                return Err(eyre::eyre!(
-                    "no backfill database at {}",
-                    self.backfill_datadir.display()
-                ));
-            }
-            if !bf_archive_path.is_dir() {
-                return Err(eyre::eyre!(
-                    "no backfill archive at {}",
+        if !has_valid_db(&self.backfill_datadir) {
+            return Err(eyre::eyre!(
+                "no backfill database at {}",
+                self.backfill_datadir.display()
+            ));
+        }
+        if !bf_archive_path.is_dir() {
+            return Err(eyre::eyre!(
+                "no backfill archive at {}",
+                bf_archive_path.display()
+            ));
+        }
+        let bf_archive = Arc::new(
+            RocksDbArchiveStore::open_existing(&bf_archive_path).map_err(|error| {
+                eyre::eyre!(
+                    "Failed to open backfill archive at {}: {error}",
                     bf_archive_path.display()
+                )
+            })?,
+        );
+        let (backend_override, _) = resolve_archive_backend(&self.opts)?;
+        let genesis = get_network(&self.opts).get_genesis()?;
+        let bf_store_config = other_store_config(&self.opts, Some(bf_archive.clone()));
+        let mut bf_store =
+            open_store_with_backend(&self.backfill_datadir, backend_override, bf_store_config)
+                .map_err(|error| {
+                    eyre::eyre!(
+                        "Failed to open backfill database at {}: {error}",
+                        self.backfill_datadir.display()
+                    )
+                })?;
+        let joined = async {
+            bf_store
+                .add_initial_state(genesis)
+                .await
+                .map_err(|error| eyre::eyre!("Failed to load backfill database: {error}"))?;
+
+            // Cryptographically verify the backfill store's durable state matches the live
+            // archive's recorded SnapSync pivot `(block_number, block_hash, state_root)`.
+            let bf_end_state_root = if let Some((bf_num, bf_hash, bf_root)) =
+                bf_store.inline_merkle_v2_durable_head_block()
+            {
+                if bf_num != pivot_base.block_number || bf_hash != pivot_base.block_hash {
+                    return Err(eyre::eyre!(
+                        "backfill durable head is block {bf_num} ({bf_hash:#x}), expected pivot \
+                         block {} ({:#x})",
+                        pivot_base.block_number,
+                        pivot_base.block_hash
+                    ));
+                }
+                bf_root
+            } else {
+                let snap = bf_store.disk_snapshot()?;
+                if snap.edge_block != Some(pivot_base.block_number)
+                    || snap.edge_hash != Some(pivot_base.block_hash)
+                {
+                    return Err(eyre::eyre!(
+                        "backfill disk edge is ({:?}, {:?}), expected pivot block {} ({:#x})",
+                        snap.edge_block,
+                        snap.edge_hash,
+                        pivot_base.block_number,
+                        pivot_base.block_hash
+                    ));
+                }
+                snap.view
+                    .state_root()
+                    .or_else(|| {
+                        bf_store
+                            .get_block_header(pivot_base.block_number)
+                            .ok()
+                            .flatten()
+                            .map(|h| h.state_root)
+                    })
+                    .ok_or_else(|| {
+                        eyre::eyre!(
+                            "backfill database has no header or state_root at pivot block {}",
+                            pivot_base.block_number
+                        )
+                    })?
+            };
+            if bf_end_state_root != pivot_base.state_root {
+                return Err(eyre::eyre!(
+                    "backfill state_root {bf_end_state_root:#x} at pivot block {} does not match \
+                     target pivot state_root {:#x}",
+                    pivot_base.block_number,
+                    pivot_base.state_root
                 ));
             }
-            let bf_archive = Arc::new(
-                RocksDbArchiveStore::open_existing(&bf_archive_path).map_err(|error| {
-                    eyre::eyre!(
-                        "Failed to open backfill archive at {}: {error}",
-                        bf_archive_path.display()
-                    )
-                })?,
-            );
-            let (backend_override, _) = resolve_archive_backend(&self.opts)?;
-            let genesis = get_network(&self.opts).get_genesis()?;
-            let bf_store_config = other_store_config(&self.opts, Some(bf_archive.clone()));
-            let mut bf_store =
-                open_store_with_backend(&self.backfill_datadir, backend_override, bf_store_config)
-                    .map_err(|error| {
-                        eyre::eyre!(
-                            "Failed to open backfill database at {}: {error}",
-                            self.backfill_datadir.display()
-                        )
-                    })?;
-            let joined = async {
-                bf_store
-                    .add_initial_state(genesis)
-                    .await
-                    .map_err(|error| eyre::eyre!("Failed to load backfill database: {error}"))?;
-
-                // Cryptographically verify the backfill store's durable state matches the live
-                // archive's recorded SnapSync pivot `(block_number, block_hash, state_root)`.
-                let bf_end_state_root = if let Some((bf_num, bf_hash, bf_root)) =
-                    bf_store.inline_merkle_v2_durable_head_block()
-                {
-                    if bf_num != pivot_base.block_number || bf_hash != pivot_base.block_hash {
-                        return Err(eyre::eyre!(
-                            "backfill durable head is block {bf_num} ({bf_hash:#x}), expected pivot \
-                             block {} ({:#x})",
-                            pivot_base.block_number,
-                            pivot_base.block_hash
-                        ));
-                    }
-                    bf_root
-                } else {
-                    let snap = bf_store.disk_snapshot()?;
-                    if snap.edge_block != Some(pivot_base.block_number)
-                        || snap.edge_hash != Some(pivot_base.block_hash)
-                    {
-                        return Err(eyre::eyre!(
-                            "backfill disk edge is ({:?}, {:?}), expected pivot block {} ({:#x})",
-                            snap.edge_block,
-                            snap.edge_hash,
-                            pivot_base.block_number,
-                            pivot_base.block_hash
-                        ));
-                    }
-                    snap.view
-                        .state_root()
-                        .or_else(|| {
-                            bf_store
-                                .get_block_header(pivot_base.block_number)
-                                .ok()
-                                .flatten()
-                                .map(|h| h.state_root)
-                        })
-                        .ok_or_else(|| {
-                            eyre::eyre!(
-                                "backfill database has no header or state_root at pivot block {}",
-                                pivot_base.block_number
-                            )
-                        })?
-                };
-                if bf_end_state_root != pivot_base.state_root {
-                    return Err(eyre::eyre!(
-                        "backfill state_root {bf_end_state_root:#x} at pivot block {} does not match \
-                         target pivot state_root {:#x}",
-                        pivot_base.block_number,
-                        pivot_base.state_root
-                    ));
-                }
-                // Validate archive compatibility and genesis-through-pivot bounds BEFORE mutating
-                // the target main database.
-                bf_archive.require_no_segments()?;
-                if bf_archive.schema() != target_archive.schema()
-                    || bf_archive.mode() != target_archive.mode()
-                    || bf_archive.trie_stride() != target_archive.trie_stride()
-                {
-                    return Err(eyre::eyre!(
-                        "backfill archive ({}, layout v{}, stride {:?}) does not match target archive \
-                         ({}, layout v{}, stride {:?})",
-                        bf_archive.mode(),
-                        bf_archive.schema().version(),
-                        bf_archive.trie_stride(),
-                        target_archive.mode(),
-                        target_archive.schema().version(),
-                        target_archive.trie_stride(),
-                    ));
-                }
-                if bf_archive.oldest_archived_block()? != Some(0)
-                    || bf_archive.highest_archived_block()? != Some(pivot_base.block_number)
-                {
-                    return Err(eyre::eyre!(
-                        "backfill archive coverage ({:?}..={:?}) must be exactly 0..={}",
-                        bf_archive.oldest_archived_block()?,
-                        bf_archive.highest_archived_block()?,
-                        pivot_base.block_number
-                    ));
-                }
-
-                // Cryptographically verify every historical header, parent link, body commitment,
-                // receipt completeness/root, and transaction index entry across `0..=P` BEFORE
-                // writing a single row to the target store or archive.
-                bf_store
-                    .verify_history_range(0, pivot_base.block_number, pivot_base.block_hash)
-                    .await?;
-
-                // Durably fence live node startup BEFORE mutating the target store or archive so an
-                // interrupted join can never expose partial history or confuse frontier reconciliation.
-                target_store.set_pending_backfill_join(
-                    pivot_base.block_number,
-                    pivot_base.block_hash,
-                    pivot_base.state_root,
-                )?;
-
-                // Import pre-pivot historical blocks, receipts, tx locations, and contract bytecodes
-                // (including EthrexDB CodeSlab entries) BEFORE publishing expanded archive bounds,
-                // then atomically publish `earliest_block_number=0` + `tx_index_floor=0` once the
-                // verified archive join is durable, and clear the outer join fence LAST.
-                let main_entries = target_store
-                    .import_history_from(&bf_store, 0, pivot_base.block_number)
-                    .await?;
-                target_store.flush_code_slab()?;
-                target_store.flush_all_cfs()?;
-
-                let archive_entries = target_archive.prepend_verified_backfill(
-                    &bf_archive,
-                    bf_end_state_root,
-                    pivot_base.block_hash,
-                    pivot_base.state_root,
-                )?;
-                target_store.publish_backfill_history_bounds(0, 0).await?;
-                target_store.flush_all_cfs()?;
-                target_archive.clear_pending_earliest_floor()?;
-                target_store.clear_pending_backfill_join()?;
-                Ok((archive_entries, main_entries))
+            // Validate archive compatibility and genesis-through-pivot bounds BEFORE mutating
+            // the target main database.
+            bf_archive.require_no_segments()?;
+            if bf_archive.schema() != target_archive.schema()
+                || bf_archive.mode() != target_archive.mode()
+                || bf_archive.trie_stride() != target_archive.trie_stride()
+            {
+                return Err(eyre::eyre!(
+                    "backfill archive ({}, layout v{}, stride {:?}) does not match target archive \
+                     ({}, layout v{}, stride {:?})",
+                    bf_archive.mode(),
+                    bf_archive.schema().version(),
+                    bf_archive.trie_stride(),
+                    target_archive.mode(),
+                    target_archive.schema().version(),
+                    target_archive.trie_stride(),
+                ));
             }
-            .await;
-            let (archive_entries, main_entries) = with_shutdown(&bf_store, joined).await?;
+            if bf_archive.oldest_archived_block()? != Some(0)
+                || bf_archive.highest_archived_block()? != Some(pivot_base.block_number)
+            {
+                return Err(eyre::eyre!(
+                    "backfill archive coverage ({:?}..={:?}) must be exactly 0..={}",
+                    bf_archive.oldest_archived_block()?,
+                    bf_archive.highest_archived_block()?,
+                    pivot_base.block_number
+                ));
+            }
 
-            let highest = target_archive.highest_archived_block()?;
-            println!(
-                "verified backfill 0..={} joined into {}: {} archive records and {} history/code \
-                 entries imported; archive now serves 0..={}",
+            // Cryptographically verify every historical header, parent link, body commitment,
+            // receipt completeness/root, and transaction index entry across `0..=P` BEFORE
+            // writing a single row to the target store or archive.
+            bf_store
+                .verify_history_range(0, pivot_base.block_number, pivot_base.block_hash)
+                .await?;
+
+            // Durably fence live node startup BEFORE mutating the target store or archive so an
+            // interrupted join can never expose partial history or confuse frontier reconciliation.
+            target_store.set_pending_backfill_join(
                 pivot_base.block_number,
-                target_archive_path.display(),
-                archive_entries,
-                main_entries,
-                highest.map_or_else(|| pivot_base.block_number.to_string(), |h| h.to_string())
-            );
-            Ok(())
+                pivot_base.block_hash,
+                pivot_base.state_root,
+            )?;
+
+            // Import pre-pivot historical blocks, receipts, tx locations, and contract bytecodes
+            // (including EthrexDB CodeSlab entries) BEFORE publishing expanded archive bounds,
+            // then atomically publish `earliest_block_number=0` + `tx_index_floor=0` once the
+            // verified archive join is durable, and clear the outer join fence LAST.
+            let main_entries = target_store
+                .import_history_from(&bf_store, 0, pivot_base.block_number)
+                .await?;
+            target_store.flush_code_slab()?;
+            target_store.flush_all_cfs()?;
+
+            let archive_entries = target_archive.prepend_verified_backfill(
+                &bf_archive,
+                bf_end_state_root,
+                pivot_base.block_hash,
+                pivot_base.state_root,
+            )?;
+            target_store.publish_backfill_history_bounds(0, 0).await?;
+            target_store.flush_all_cfs()?;
+            target_archive.clear_pending_earliest_floor()?;
+            target_store.clear_pending_backfill_join()?;
+            Ok((archive_entries, main_entries))
         }
         .await;
-        with_shutdown(&target_store, body).await
+        let (archive_entries, main_entries) = with_shutdown(&bf_store, joined).await?;
+
+        let highest = target_archive.highest_archived_block()?;
+        println!(
+            "verified backfill 0..={} joined into {}: {} archive records and {} history/code \
+             entries imported; archive now serves 0..={}",
+            pivot_base.block_number,
+            target_archive_path.display(),
+            archive_entries,
+            main_entries,
+            highest.map_or_else(|| pivot_base.block_number.to_string(), |h| h.to_string())
+        );
+        Ok(())
     }
 }
 
@@ -2490,15 +2500,6 @@ async fn open_for_inspection(
         return Err(error);
     }
     Ok((store, archive, archive_path))
-}
-
-/// Runs `body` on an inspected database, then flushes the database whatever `body`
-/// returned. The body's error comes first.
-async fn with_shutdown<T>(store: &Store, body: eyre::Result<T>) -> eyre::Result<T> {
-    let shutdown = store.shutdown().await;
-    let value = body?;
-    shutdown?;
-    Ok(value)
 }
 
 /// `ethrex archive stats`.
