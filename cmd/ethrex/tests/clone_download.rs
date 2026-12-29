@@ -551,12 +551,22 @@ fn free_port() -> u16 {
 
 /// Start `ethrex` as an operator would and wait for its enode.
 fn start(chain: &Fixture, datadir: &str, extra: &[String]) -> (Node, String) {
+    start_with_epoch(chain, datadir, extra, None)
+}
+
+fn start_with_epoch(
+    chain: &Fixture,
+    datadir: &str,
+    extra: &[String],
+    epoch: Option<&str>,
+) -> (Node, String) {
     let (auth, http, p2p) = (free_port(), free_port(), free_port());
     let log = chain.path(&format!("{datadir}.log"));
     let file = fs::File::create(&log).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_ethrex"))
         .current_dir(chain.tmp.path())
         .env_clear()
+        .envs(epoch.map(|value| ("ETHREX_DATA_EPOCH", value)))
         .env("HOME", chain.tmp.path())
         .env("ETHREXDB_IO_BACKEND", "posix")
         .args(["--network", "genesis.json", "--datadir", datadir])
@@ -1782,9 +1792,30 @@ async fn a_lack_of_file_handles_keeps_a_signed_download() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn instant_boot_follows_but_never_builds() {
+    exercise_instant_boot(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn instant_boot_with_signed_epoch_survives_restart() {
+    exercise_instant_boot(Some(COMPILED_DATA_EPOCH)).await;
+}
+
+async fn exercise_instant_boot(epoch: Option<&str>) {
     use ethrex_rpc::types::fork_choice::PayloadAttributesV3;
     let chain = Fixture::new(TAIL + 1).await;
     let head = chain.head();
+    if let Some(epoch) = epoch {
+        let record = serde_json::json!({
+            "backend": "ethrexdb-pure", "data_epoch": epoch, "sync_mode": "snap",
+            "chain_id": chain.genesis.config.chain_id,
+            "genesis_hash": format!("{:#x}", chain.genesis.get_block().hash()),
+        });
+        fs::write(
+            chain.path("source/ethrex_storage_meta.json"),
+            record.to_string(),
+        )
+        .unwrap();
+    }
     let secret = Bytes::from(vec![5; 32]);
     fs::write(chain.path("jwt.hex"), hex::encode(&secret)).unwrap();
     fs::write(chain.path("key.pem"), SIGNING_KEY).unwrap();
@@ -1864,7 +1895,7 @@ async fn instant_boot_follows_but_never_builds() {
             PayloadValidationStatus::Valid
         );
     };
-    let (node, _) = start(&chain, "first", &extra);
+    let (node, _) = start_with_epoch(&chain, "first", &extra, epoch);
     check(&node).await;
     use serde_json::json;
     let jwt=jsonwebtoken::encode(&jsonwebtoken::Header::default(),&json!({"iat":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()}),&jsonwebtoken::EncodingKey::from_secret(&secret)).unwrap();
@@ -1980,6 +2011,18 @@ async fn instant_boot_follows_but_never_builds() {
         .join("chain-1729");
     assert_eq!(fs::metadata(scratch.join("ethrexdb.dat")).unwrap().len(), 0);
     assert!(Store::new(&scratch, EngineType::EthrexDbPureRust).is_err());
+    let mut extra = extra.to_vec();
+    if let Some(epoch) = epoch {
+        let record = read_storage_meta_checked(&scratch).unwrap().unwrap();
+        assert_eq!(record.data_epoch.as_deref(), Some(epoch));
+        assert_eq!(record.sync_mode.as_deref(), Some("full"));
+        fs::write(
+            chain.path("restart.toml"),
+            format!("[storage.self_heal]\ndata_epoch = {epoch:?}\n"),
+        )
+        .unwrap();
+        extra.push("--config=restart.toml".into());
+    }
     let state = object(&files[0]);
     fs::rename(&state, chain.path("state-held")).unwrap();
     fs::rename(&objects, chain.path("offline")).unwrap();
@@ -2029,6 +2072,10 @@ async fn instant_boot_follows_but_never_builds() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     drop(node);
+    let record = read_storage_meta_checked(&work.join("verified/chain-1729"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.data_epoch.as_deref(), epoch);
     let mut store = Store::new(
         work.join("verified/chain-1729"),
         EngineType::EthrexDbPureRust,

@@ -730,6 +730,33 @@ impl Boot {
     }
 }
 
+// Some storage paths (including map_db_err during bulk import) retain only
+// the display text. Match operational errors without masking corrupt pages.
+fn local_resource_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    ethrex_storage::mentions_lock_status_text(&lower)
+        || [
+            "(os error ",
+            "no space left",
+            "enospc",
+            "disk full",
+            "disk quota exceeded",
+            "read-only file system",
+            "permission denied",
+            "input/output error",
+            "short write",
+            "too many open files",
+            "resource temporarily unavailable",
+            "out of memory",
+            "not enough memory",
+            "cannot allocate memory",
+            "enomem",
+            "poisoned",
+        ]
+        .iter()
+        .any(|text| lower.contains(text))
+}
+
 // Local failures must remain retryable even when wrapped in the importer's
 // BadSnapshot context. The history backend still flattens some OS errors
 // into StoreError::Custom strings, so retain those for retry as well.
@@ -746,11 +773,12 @@ fn audit_error(error: anyhow::Error) -> anyhow::Error {
                 cause.downcast_ref::<ethrexdb::IoError>(),
                 Some(
                     ethrexdb::IoError::FileLocked
+                        | ethrexdb::IoError::NoSpace
                         | ethrexdb::IoError::ShortWrite { .. }
                         | ethrexdb::IoError::Os(_)
                 )
             )
-            || cause.to_string().contains("(os error ")
+            || local_resource_error(&cause.to_string())
     });
     if transient {
         // Strip any BadSnapshot marker so record_failure keeps retrying.
@@ -807,11 +835,18 @@ fn authenticate(
         .check(&s.manifest, &sig)
         .context("invalid publisher signature")?;
     ensure!(
-        statement.chain_config == genesis.config
-            && statement.data_epoch.as_deref() == epoch
-            && statement.history_from <= s.history_from
+        statement.data_epoch.as_deref() == epoch,
+        "snapshot data epoch {:?} differs from configured data epoch {epoch:?}",
+        statement.data_epoch
+    );
+    ensure!(
+        statement.chain_config == genesis.config,
+        "unexpected chain config"
+    );
+    ensure!(
+        statement.history_from <= s.history_from
             && s.history_from <= s.anchor.checkpoint.block_number,
-        "unexpected chain config, epoch or history"
+        "unexpected history range"
     );
     let bytes = remote.get(&s.manifest, None, MAX_MANIFEST as usize)?;
     ensure!(hash(&bytes) == s.manifest, "bad manifest hash");
@@ -1025,7 +1060,20 @@ impl Boot {
                 .await?;
             store.finish_offline_import(head)?;
             store.shutdown().await?;
-            Ok(())
+            // The next L1 open checks identity before mounting the follower.
+            // Only use the authenticated statement and pinned chain here.
+            let record = serde_json::json!({
+                "backend": "ethrexdb-pure",
+                "data_epoch": self.statement.data_epoch,
+                "sync_mode": "full",
+                "chain_id": self.anchor.chain_id,
+                "genesis_hash": self.anchor.genesis_hash,
+            });
+            save(
+                dir,
+                ethrex_storage::STORAGE_META_FILENAME,
+                &serde_json::to_vec(&record)?,
+            )
         })
     }
 }
@@ -1156,12 +1204,29 @@ mod tests {
             anyhow::Error::new(io::Error::from_raw_os_error(24))
                 .context(BadSnapshot("open".into())),
             ethrexdb::IoError::FileLocked.into(),
+            ethrexdb::IoError::NoSpace.into(),
             ethrex_storage::error::StoreError::Custom("failed to read history (os error 5)".into())
                 .into(),
         ] {
             assert!(!audit_error(error).is::<BadSnapshot>());
         }
-        assert!(audit_error(anyhow::anyhow!("missing checkpoint")).is::<BadSnapshot>());
+        for message in [
+            "ethrexdb: I/O error: no space left on device (ENOSPC)",
+            "file is already exclusively locked by another process",
+            "short write on page 1",
+            "not enough memory for the chain's hashes",
+            "poisoned lock",
+        ] {
+            let error = ethrex_storage::error::StoreError::Custom(message.into());
+            let wrapped = anyhow::Error::new(error).context(BadSnapshot("import".into()));
+            assert!(!audit_error(wrapped).is::<BadSnapshot>(), "{message}");
+        }
+        for message in [
+            "missing checkpoint",
+            "ethrexdb: I/O error: page validation error: checksum mismatch",
+        ] {
+            assert!(audit_error(anyhow::anyhow!(message)).is::<BadSnapshot>());
+        }
     }
 
     #[test]
@@ -1255,6 +1320,12 @@ mod tests {
         let error = boot.hydrate().unwrap_err();
         assert_eq!(hold.status()["phase"], "Verifying");
         assert!(!boot.record_failure(&audit_error(io::Error::other("transient").into())));
+        let full = ethrex_storage::error::StoreError::Custom(format!(
+            "ethrexdb: {}",
+            ethrexdb::DbError::Io(ethrexdb::IoError::NoSpace)
+        ));
+        assert!(!boot.record_failure(&audit_error(full.into())));
+        assert_eq!(hold.status()["phase"], "Verifying");
         assert!(boot.record_failure(&error), "{error:#}");
         assert_eq!(hold.status()["phase"], "Failed");
         assert!(hold.status()["error"].is_string());
@@ -1269,7 +1340,13 @@ mod tests {
         let source = Source::new(s.source.clone())?;
         let check = |s: &Settings, g: &Genesis| authenticate(s, g, Some("one"), &source);
         check(&s, &g)?;
-        assert!(authenticate(&s, &g, Some("two"), &source).is_err());
+        let err = authenticate(&s, &g, Some("two"), &source)
+            .err()
+            .context("accepted wrong epoch")?;
+        assert!(
+            err.to_string().contains("one") && err.to_string().contains("two"),
+            "{err}"
+        );
         let mut other = g.clone();
         other.config.chain_id += 1;
         assert!(check(&s, &other).is_err());
