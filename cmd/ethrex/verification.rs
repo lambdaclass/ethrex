@@ -370,6 +370,13 @@ pub fn request_with_lock(datadir: &Path) -> Result<(), StoreError> {
 pub fn request_if_needed(datadir: &Path) -> Result<bool, StoreError> {
     let needed = Verification::read(datadir)?.is_none() && has_blocks(datadir);
     if needed && !Verification::is_requested(datadir)? {
+        // An L1 does not use one of these, and an L2 none that waits for its verification.
+        if crate::labs_self_heal::has_l2_datadir_artifacts(datadir)? {
+            return Err(StoreError::Custom(format!(
+                "{} belongs to an L2, and --verify-database is for L1 nodes",
+                datadir.display()
+            )));
+        }
         // Before anything changes. If a crash left the history so that it has to be repaired first, opening the
         // database finds out.
         let history = ethrex_storage::offline_import::HistoryArchive::open(datadir);

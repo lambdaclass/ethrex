@@ -2466,6 +2466,12 @@ async fn an_older_database_is_verified_on_request() {
     let args = [ask[0].clone(), "--nat.extip=nowhere".into()];
     failed(run_node(&chain, "setting", &args), "nat.extip");
     assert!(Verification::is_requested(&chain.path("setting/chain-1729")).unwrap());
+    // An L2 could not use its database any more.
+    copy_tree(&chain.path("node"), &chain.path("rollup"));
+    let rollup = chain.path("rollup/chain-1729");
+    fs::create_dir(rollup.join("rollup_store")).unwrap();
+    failed(run_node(&chain, "rollup", &ask), "belongs to an L2");
+    assert!(!Verification::is_requested(&rollup).unwrap());
     // Nor does it matter if the head is behind the state, or missing. The start ends after the request here.
     for (name, head) in [("behind", Some(0u64)), ("headless", None)] {
         copy_tree(&chain.path("node"), &chain.path(name));
