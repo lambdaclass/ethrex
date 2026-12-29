@@ -5057,9 +5057,19 @@ impl SnapFlatStaging {
     /// Populates exact `SubtrieSummary` buckets at depth `max_cache_depth` (clamped to `<= 5`)
     /// in a single O(1)-RAM pass per shard and propagates bottom-up `depth -> 0` so subsequent
     /// healing waves update ONLY dirty leaf buckets in O(dirty) time without rescanning shards.
+    #[cfg(test)]
     pub fn build_account_hash_index(
         &self,
         max_cache_depth: usize,
+    ) -> Result<(H256, FlatAccountHashIndex), SyncError> {
+        self.build_account_hash_index_on(max_cache_depth, None)
+    }
+
+    /// [`Self::build_account_hash_index`] on `threads`, or one shard after another without them.
+    pub(crate) fn build_account_hash_index_on(
+        &self,
+        max_cache_depth: usize,
+        threads: Option<&rayon::ThreadPool>,
     ) -> Result<(H256, FlatAccountHashIndex), SyncError> {
         let depth = max_cache_depth.min(MAX_FLAT_ACCOUNT_CACHE_DEPTH);
         let mut index = FlatAccountHashIndex::empty(depth);
@@ -5078,55 +5088,55 @@ impl SnapFlatStaging {
             Vec::with_capacity(SHARD_COUNT);
         for wave_start in (0..SHARD_COUNT).step_by(scan_wave_width) {
             let wave_end = wave_start.saturating_add(scan_wave_width).min(SHARD_COUNT);
-            let wave_res: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> = (wave_start
-                ..wave_end)
-                .into_par_iter()
-                .map(|shard| {
-                    let mut iter = self
-                        .open_account_shard_range(shard, H256::zero(), H256::repeat_byte(0xff))?
-                        .peekable();
-                    let mut out = Vec::new();
-                    let mut scratch = SubtrieHashScratch::new();
-                    let mut buf = Vec::with_capacity(512);
-                    while let Some(peek_res) = iter.peek() {
-                        let first_key = match peek_res {
-                            Ok((k, _)) => *k,
-                            Err(_) => {
-                                if let Some(Err(e)) = iter.next() {
-                                    return Err(e);
-                                }
-                                break;
+            let scan = |shard: usize| -> Result<Vec<(usize, SubtrieSummary)>, SyncError> {
+                let mut iter = self
+                    .open_account_shard_range(shard, H256::zero(), H256::repeat_byte(0xff))?
+                    .peekable();
+                let mut out = Vec::new();
+                let mut scratch = SubtrieHashScratch::new();
+                let mut buf = Vec::with_capacity(512);
+                while let Some(peek_res) = iter.peek() {
+                    let first_key = match peek_res {
+                        Ok((k, _)) => *k,
+                        Err(_) => {
+                            if let Some(Err(e)) = iter.next() {
+                                return Err(e);
                             }
-                        };
-                        let bucket_idx = key_prefix_index(first_key, depth);
-                        let mut bucket_iter = std::iter::from_fn(|| match iter.peek() {
-                            Some(Ok((k, _))) if key_prefix_index(*k, depth) == bucket_idx => {
-                                iter.next().map(|res| {
-                                    res.map(|(k, acct)| {
-                                        (
-                                            Nibbles::from_bytes(&k.0).slice(depth, 65),
-                                            acct.encode_to_vec(),
-                                        )
-                                    })
-                                })
-                            }
-                            Some(Err(_)) => iter.next().map(|res| match res {
-                                Err(e) => Err(e),
-                                Ok(_) => unreachable!(),
-                            }),
-                            _ => None,
-                        });
-                        if let Some(node) =
-                            hash_sorted_subtrie_stream_with_scratch(&mut bucket_iter, &mut scratch)?
-                        {
-                            let summary = SubtrieSummary::from_node(node, &mut buf);
-                            out.push((bucket_idx, summary));
+                            break;
                         }
+                    };
+                    let bucket_idx = key_prefix_index(first_key, depth);
+                    let mut bucket_iter = std::iter::from_fn(|| match iter.peek() {
+                        Some(Ok((k, _))) if key_prefix_index(*k, depth) == bucket_idx => {
+                            iter.next().map(|res| {
+                                res.map(|(k, acct)| {
+                                    (
+                                        Nibbles::from_bytes(&k.0).slice(depth, 65),
+                                        acct.encode_to_vec(),
+                                    )
+                                })
+                            })
+                        }
+                        Some(Err(_)) => iter.next().map(|res| match res {
+                            Err(e) => Err(e),
+                            Ok(_) => unreachable!(),
+                        }),
+                        _ => None,
+                    });
+                    if let Some(node) =
+                        hash_sorted_subtrie_stream_with_scratch(&mut bucket_iter, &mut scratch)?
+                    {
+                        let summary = SubtrieSummary::from_node(node, &mut buf);
+                        out.push((bucket_idx, summary));
                     }
-                    Ok(out)
-                })
-                .collect();
-            shard_buckets.extend(wave_res);
+                }
+                Ok(out)
+            };
+            let wave = wave_start..wave_end;
+            shard_buckets.extend(match threads {
+                Some(threads) => threads.install(|| wave.into_par_iter().map(scan).collect()),
+                None => wave.map(scan).collect::<Vec<_>>(),
+            });
         }
 
         let mut buf = Vec::with_capacity(512);
@@ -6398,13 +6408,6 @@ pub(crate) fn own_threads(name: &'static str, threads: usize) -> Option<rayon::T
         .num_threads(threads.max(1))
         .thread_name(move |i| format!("{name}-{i}"))
         .build()
-        .or_else(|_| {
-            // The calling thread alone.
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(1)
-                .use_current_thread()
-                .build()
-        })
         .inspect_err(|err| tracing::warn!(%err, name, "No threads for parallel work"))
         .ok()
 }
