@@ -187,6 +187,9 @@ pub(crate) fn spawn_history_metrics_collector(
 
     tracker.spawn(async move {
         loop {
+            if let Some(status) = store.instant_boot_status() {
+                METRICS_DB.set_instant_boot(&status);
+            }
             if let Some(stats) = store.storage_stats() {
                 METRICS_DB.set_history_cache(
                     stats.block_cache_usage_bytes,
@@ -481,7 +484,14 @@ async fn init_rpc_api_with_prebound(
     #[cfg(not(feature = "quote"))]
     let quotes = Default::default();
     #[cfg(feature = "quote")]
-    let quotes = (opts.quote_any || !opts.quote_pairs.is_empty()).then(|| {
+    // Keep subscriptions, maker requests and quotes for blocks being built
+    // off for the entire lifetime of an Instant Boot follower.
+    let quotes = if !opts.quote_any && opts.quote_pairs.is_empty() {
+        None
+    } else if let Err(error) = store.require_block_production() {
+        warn!(%error, "Disabling quotes");
+        None
+    } else {
         let new = if opts.quote_any {
             ethrex_quote_engine::QuoteEngine::for_any_token
         } else {
@@ -504,8 +514,8 @@ async fn init_rpc_api_with_prebound(
             let engine = Arc::clone(&engine);
             tracker.spawn(ethrex_rpc::follow_makers(engine, url, cancel_token.clone()));
         }
-        engine
-    });
+        Some(engine)
+    };
 
     let (http_addr, authrpc_addr, ws_addr) = match prebound.as_ref() {
         Some(p) => (p.http_addr, p.authrpc_addr, p.ws_addr),
@@ -1794,6 +1804,49 @@ pub async fn init_l1(
     // a transient read/decode failure on a custom `--network <path>` can never collapse
     // `datadir_suffix()` to `None`.
     let genesis = network.get_genesis()?;
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    if let Some(settings) = opts.instant_boot.clone() {
+        eyre::ensure!(
+            !opts.dev
+                && !opts.skip_genesis_validation
+                && opts.ethrexdb_config.code_slab != Some(false)
+                && std::env::var_os("ETHREXDB_CODE_SLAB").is_none_or(|v| v.to_str().is_some_and(
+                    |s| matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "" | "1" | "true" | "on"
+                    )
+                ))
+                && opts.ethrexdb_config.code_slab_path.is_none()
+                && std::env::var_os("ETHREXDB_CODE_SLAB_PATH").is_none(),
+            "Instant Boot requires validated L1 genesis and a managed slab"
+        );
+        let suffix = crate::cli::compute_effective_datadir_with_genesis(
+            Path::new(""),
+            &network,
+            &genesis,
+            false,
+        );
+        let epoch =
+            crate::labs_self_heal::requested_data_epoch_from_env_or_config(&opts.self_heal_config)?;
+        let initial = genesis.clone();
+        let (base, follower) = tokio::task::spawn_blocking(move || {
+            ethrex_clone::instant::prepare(&settings, initial, epoch, &suffix)
+        })
+        .await?
+        .map_err(|e| eyre::eyre!("{e:#}"))?;
+        opts.datadir = base;
+        opts.ethrexdb_config.follower = Some(follower);
+        opts.syncmode = SyncMode::Full;
+    }
+    // From here on it is a node with snap sync, that may find its datadir filled below.
+    #[cfg_attr(
+        not(all(feature = "ethrexdb", target_os = "linux")),
+        allow(unused_variables)
+    )]
+    let auto_sync = opts.syncmode == SyncMode::Auto;
+    if auto_sync {
+        opts.syncmode = SyncMode::Snap;
+    }
     let datadir = crate::cli::compute_effective_datadir_with_genesis(
         &opts.datadir,
         &network,
@@ -1954,6 +2007,15 @@ pub async fn init_l1(
         opts.dev,
         &opts.self_heal_config,
     )?;
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    if opts.instant_boot.is_some() {
+        eyre::ensure!(
+            storage_policy.backend == "ethrexdb-pure"
+                && !storage_policy.auto_reset_on_corrupt
+                && !storage_policy.auto_reset_on_mismatch,
+            "Instant Boot requires ethrexdb-pure without automatic resets"
+        );
+    }
     let requested_backend = storage_policy.backend;
     let requested_epoch = storage_policy.data_epoch.clone();
     let auto_reset_on_mismatch = storage_policy.auto_reset_on_mismatch;
@@ -1994,22 +2056,25 @@ pub async fn init_l1(
     // history metadata lookups when a wipe is pending, while ALWAYS validating configured I/O
     // capabilities, external CodeSlab headers/locks, `.cidx`/`.cidx.tmp` index paths, and
     // identity collisions BEFORE any destructive deletion occurs.
-    let pending_pre_open_wipe = if !is_memory_datadir(&datadir) {
-        matches!(
-            crate::labs_self_heal::assess_datadir_transition_readonly(
-                &datadir,
-                &storage_policy,
-                Some(&expected_identity),
-                opts.skip_genesis_validation,
-            )?,
+    let assessment = if is_memory_datadir(&datadir) {
+        None
+    } else {
+        Some(crate::labs_self_heal::assess_datadir_transition_readonly(
+            &datadir,
+            &storage_policy,
+            Some(&expected_identity),
+            opts.skip_genesis_validation,
+        )?)
+    };
+    let pending_pre_open_wipe = matches!(
+        assessment,
+        Some(
             crate::labs_self_heal::DatadirTransitionAssessment::PendingReset {
                 pre_open_wipe: true,
                 ..
             }
         )
-    } else {
-        false
-    };
+    );
     if crate::labs_self_heal::is_ethrexdb_backend(requested_backend) && !is_memory_datadir(&datadir)
     {
         ethrex_storage::probe_ethrexdb_io_capabilities_with_config_opts(
@@ -2202,6 +2267,34 @@ pub async fn init_l1(
             })?;
         drop((udp_probe, tcp_probe));
     }
+
+    // All settings are valid and the ports are free, so nothing silly can fail after a download.
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    let (storage_policy, requested_epoch) = if crate::auto_sync::bootstrap(
+        auto_sync,
+        &opts,
+        &datadir,
+        &genesis,
+        assessment.as_ref(),
+        datadir_lock.as_ref(),
+    )
+    .await?
+    {
+        // What the datadir holds now decides over the data epoch.
+        let policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
+            &datadir,
+            false,
+            opts.storage_backend
+                .map(crate::cli::StorageBackendArg::as_str),
+            &opts.syncmode,
+            opts.dev,
+            &opts.self_heal_config,
+        )?;
+        let epoch = policy.data_epoch.clone();
+        (policy, epoch)
+    } else {
+        (storage_policy, requested_epoch)
+    };
 
     let prepare_outcome = if let Some(ref lock) = datadir_lock {
         crate::labs_self_heal::prepare_datadir_for_l1_policy_checked(
@@ -2443,6 +2536,12 @@ pub async fn init_l1(
             })?;
     }
 
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    eyre::ensure!(
+        opts.instant_boot.is_none() || store.follower_stop_signal().is_some(),
+        "Instant Boot requires the gated page reader"
+    );
+
     // Complete non-DB configuration/resource initialization (`set_sync_block`, `Blockchain::new`,
     // thread-pool & mempool allocation) BEFORE arming `record_in_flight_boot` so invalid test
     // env vars or resource/config panics can never increment the crash-loop counter.
@@ -2651,6 +2750,20 @@ pub async fn init_l1(
     let tracker = TaskTracker::new();
 
     let cancel_token = tokio_util::sync::CancellationToken::new();
+    if let Some(stop) = store.follower_stop_signal() {
+        let shutdown = cancel_token.clone();
+        spawn_fatal(
+            &tracker,
+            cancel_token.clone(),
+            "Instant Boot follower",
+            async move {
+                tokio::select! {
+                    _ = stop.notified() => Err("validation failed on unverified state"),
+                    _ = shutdown.cancelled() => Ok(()),
+                }
+            },
+        );
+    }
 
     let p2p_context = P2PContext::new(
         local_p2p_node.clone(),

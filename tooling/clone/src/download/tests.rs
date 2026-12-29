@@ -11,6 +11,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Instant,
 };
 
 type Handler = dyn Fn(&str, usize, &mut TcpStream) -> std::io::Result<()> + Send + Sync;
@@ -109,6 +110,25 @@ fn hopeless_answers_stop_at_once() {
     }
 }
 
+/// Neither the server nor the growing pauses between attempts hold a request beyond its deadline.
+#[test]
+fn no_pause_outlasts_the_deadline() {
+    for header in ["Retry-After: 50\r\n", ""] {
+        let address = serve(move |_, _, stream| {
+            write!(
+                stream,
+                "HTTP/1.1 503 Service Unavailable\r\n{header}Content-Length: 0\r\n\r\n"
+            )
+        });
+        let start = Instant::now();
+        let source = HttpSource::new(&address).unwrap();
+        let source = source.until(start + Duration::from_secs(2));
+        let stop = AtomicBool::new(false);
+        fetch::get_hashed(&source, &digest(b"x"), 1, None, &stop).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
+}
+
 #[test]
 fn oversized_and_endless_bodies_are_cut_off() {
     let sent = Arc::new(AtomicUsize::new(0));
@@ -168,13 +188,13 @@ fn downloads_resume_and_repair() -> Result<()> {
     });
     let source = HttpSource::new(&address)?;
     let tmp = tempfile::tempdir()?;
-    let err = fetch::download(&source, tmp.path(), &files, None, 1).unwrap_err();
+    let err = fetch::download(&source, tmp.path(), &files, None, 1, None).unwrap_err();
     assert!(err.to_string().contains("404"), "{err:#}");
     assert_eq!(requests.load(Ordering::SeqCst), 3);
 
     // Only the missing chunk is fetched, and a damaged one once more.
     down.store(false, Ordering::SeqCst);
-    fetch::download(&source, tmp.path(), &files, None, 4)?;
+    fetch::download(&source, tmp.path(), &files, None, 4, None)?;
     assert_eq!(requests.load(Ordering::SeqCst), 4);
     assert_eq!(fs::read(tmp.path().join("big"))?, contents);
     assert_eq!(fs::read(tmp.path().join("empty"))?, b"");
@@ -186,14 +206,14 @@ fn downloads_resume_and_repair() -> Result<()> {
     fs::write(tmp.path().join("big"), damaged)?;
     assert!(!fetch::is_intact(tmp.path(), &files)?);
     assert!(fetch::read_back(tmp.path(), &files[0]).is_err());
-    fetch::download(&source, tmp.path(), &files, None, 4)?;
+    fetch::download(&source, tmp.path(), &files, None, 4, None)?;
     assert_eq!(requests.load(Ordering::SeqCst), 5);
     assert_eq!(fs::read(tmp.path().join("big"))?, contents);
 
     // An archive entry that became a link is not followed.
     fs::remove_file(tmp.path().join("big"))?;
     std::os::unix::fs::symlink("/dev/null", tmp.path().join("big"))?;
-    assert!(fetch::download(&source, tmp.path(), &files, None, 1).is_err());
+    assert!(fetch::download(&source, tmp.path(), &files, None, 1, None).is_err());
     Ok(())
 }
 
@@ -213,7 +233,7 @@ fn many_small_files_are_downloaded() -> Result<()> {
     let address = serve(move |path, _, stream| reply(stream, "200 OK", &objects[path]));
     let source = HttpSource::new(&address)?;
     let tmp = tempfile::tempdir()?;
-    fetch::download(&source, tmp.path(), &files, None, 8)?;
+    fetch::download(&source, tmp.path(), &files, None, 8, None)?;
     assert!(fetch::is_intact(tmp.path(), &files)?);
     Ok(())
 }
@@ -235,7 +255,7 @@ fn a_late_write_error_stops_the_download() -> Result<()> {
     let address = serve(move |path, _, stream| reply(stream, "200 OK", &objects[path]));
     let source = HttpSource::new(&address)?;
     let tmp = tempfile::tempdir()?;
-    let get = |sync| fetch::download_with(&source, tmp.path(), &files, None, 4, sync);
+    let get = |sync| fetch::download_with(&source, tmp.path(), &files, None, 4, None, sync);
     let err = get(|_| match SYNCS.fetch_add(1, Ordering::SeqCst) {
         0 => Err(std::io::Error::other("the disk is broken")),
         _ => Ok(()),

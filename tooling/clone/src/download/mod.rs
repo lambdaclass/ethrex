@@ -1,6 +1,7 @@
 //! Bootstrap a datadir from a snapshot on a host that is not trusted.
 //! See `docs/l1/architecture/clone_download.md` for the design and its trust model.
 mod anchor;
+pub mod bootstrap;
 mod fetch;
 mod import;
 pub(crate) mod publish;
@@ -15,7 +16,7 @@ use crate::{
     bundle::{self, Bundle, Sidecar},
     object,
     packing::{Packed, Packing, SLOTS_FILENAME},
-    sign::{self, TrustedKey},
+    sign::{self, Statement, TrustedKey},
     timed,
 };
 use anchor::{Answer, BeaconNode, ask_all};
@@ -45,7 +46,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const INDEX: &str = "index.json";
@@ -129,6 +130,9 @@ pub(crate) struct Download {
     /// Refuse snapshots of blocks older than this.
     #[arg(long, default_value_t = 7)]
     max_age_days: u64,
+    /// The same for callers that count in hours.
+    #[arg(skip)]
+    max_age_hours: Option<u64>,
     /// Refuse snapshots larger than this.
     #[arg(long, default_value_t = 1024)]
     max_size_gb: u64,
@@ -161,9 +165,8 @@ struct Candidate {
     header: BlockHeader,
     hash: H256,
     bytes: u64,
-    /// First block whose history a trusted publisher checked, and the data epoch of their node.
-    /// Only set with --trusted-key.
-    signed: (u64, Option<String>),
+    /// What a trusted publisher states. Only set with --trusted-key.
+    signed: Option<Statement>,
 }
 
 impl Entry {
@@ -180,14 +183,14 @@ impl Entry {
             hash: header.compute_block_hash(&NativeCrypto),
             header,
             bytes: self.bytes,
-            signed: (0, None),
+            signed: None,
         })
     }
 }
 
 /// The snapshot contradicts the trusted block, as opposed to something failing locally.
 #[derive(Debug)]
-struct BadSnapshot(String);
+pub(crate) struct BadSnapshot(pub(crate) String);
 
 impl std::fmt::Display for BadSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -198,7 +201,7 @@ impl std::fmt::Display for BadSnapshot {
 impl std::error::Error for BadSnapshot {}
 
 /// Mark a failure as the snapshot's fault.
-fn bad(err: impl std::fmt::Display) -> anyhow::Error {
+pub(crate) fn bad(err: impl std::fmt::Display) -> anyhow::Error {
     BadSnapshot(printable(format!("{err:#}"))).into()
 }
 
@@ -233,6 +236,8 @@ pub(crate) fn check_logs(files: &[Sidecar]) -> Result<()> {
 enum Trust {
     Beacon(Vec<BeaconNode>),
     Hash(H256),
+    /// The publisher's signed word that the block is final.
+    Publisher,
 }
 
 impl Trust {
@@ -276,6 +281,8 @@ impl Trust {
         Ok(match self {
             Self::Hash(hash) if *hash == candidate.hash => Ok(()),
             Self::Hash(_) => Err("not the block given with --block-hash".into()),
+            Self::Publisher if candidate.signed.as_ref().is_some_and(|s| s.finalized) => Ok(()),
+            Self::Publisher => Err("its publisher does not say that the block is final".into()),
             Self::Beacon(nodes) => match ask_all(nodes, &candidate.header, candidate.hash)? {
                 Answer::Finalized => Ok(()),
                 Answer::NotFinalized => Err("not finalized yet".into()),
@@ -287,6 +294,9 @@ impl Trust {
         })
     }
 }
+
+/// How the names of unfinished files in a staging directory start.
+const TEMPORARY: &str = ".ethrex-clone-tmp-";
 
 /// Private working directory next to the destination, held by one process at a time.
 struct Staging {
@@ -323,8 +333,15 @@ impl Staging {
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-            .open(&lock_path)?;
+            // Neither follow a link nor wait for the other end of a pipe.
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+            .open(&lock_path)
+            .with_context(|| format!("open {}", lock_path.display()))?;
+        ensure!(
+            lock.metadata()?.is_file(),
+            "{} is not a file",
+            lock_path.display()
+        );
         lock.try_lock()
             .map_err(|_| anyhow!("another download into this destination is running"))?;
         // The previous holder may have deleted the directory just before the lock was taken.
@@ -350,16 +367,27 @@ impl Staging {
 
     /// Replace a small file so that a crash leaves the old or the new contents.
     fn write(&self, name: &str, text: &str) -> Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(&self.path)?;
+        let mut file = tempfile::Builder::new()
+            .prefix(TEMPORARY)
+            .tempfile_in(&self.path)?;
         file.write_all(text.as_bytes())?;
         file.as_file().sync_all()?;
         file.persist(self.join(name))?;
         Ok(File::open(&self.path)?.sync_all()?)
     }
 
+    fn is_auto(&self) -> Result<bool> {
+        Ok(self.join(bootstrap::AUTO).try_exists()?)
+    }
+
     fn remove(&self, name: &str) -> Result<()> {
         let path = self.join(name);
         let result = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() && self.is_auto()? => {
+                // At a node's start nobody asks before anything is deleted.
+                ensure!(name == "archive", bootstrap::foreign(&path));
+                return bootstrap::delete_archive(&path);
+            }
             Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
             Ok(_) => fs::remove_file(path),
             Err(err) => Err(err),
@@ -493,7 +521,13 @@ pub(crate) fn run(args: &Download, host: &Host) -> Result<()> {
         return Ok(());
     }
     let staging = Staging::open(path)?;
-    let result = attempt(args, host, &trust, &source, &genesis, &staging);
+    let node = Node {
+        genesis: &genesis,
+        data_epoch: (host.data_epoch)(&args.destination)?,
+        epoch_requested: (host.requested_epoch)()?.is_some(),
+    };
+    let result = prepare(args, &trust, &source, &node, &staging)
+        .and_then(|ready| complete(args, &source, &node, &staging, &ready, None, &publish_new));
     match result {
         Ok(summary) => {
             staging.delete()?;
@@ -521,79 +555,139 @@ pub(crate) fn run(args: &Download, host: &Host) -> Result<()> {
     }
 }
 
-fn attempt(
+/// The node that the datadir is for.
+struct Node<'a> {
+    genesis: &'a Genesis,
+    /// The data epoch that a new datadir would get.
+    data_epoch: Option<String>,
+    epoch_requested: bool,
+}
+
+impl Node<'_> {
+    fn target<'a>(&'a self, chosen: &'a Candidate) -> Target<'a> {
+        Target {
+            genesis: self.genesis,
+            header: &chosen.header,
+            hash: chosen.hash,
+            // Files that are used as they are keep their epoch.
+            data_epoch: match &chosen.signed {
+                Some(statement) => statement.data_epoch.as_deref(),
+                None => self.data_epoch.as_deref(),
+            },
+        }
+    }
+}
+
+/// A snapshot that fits, with everything known about it but its files.
+struct Ready {
+    chosen: Candidate,
+    contents: Contents,
+    /// Bytes still to fetch, which is less than what they take on the disk.
+    wire_bytes: u64,
+}
+
+/// Choose a snapshot, and check its manifests and the free space.
+fn prepare(
     args: &Download,
-    host: &Host,
     trust: &Trust,
     source: &dyn Source,
-    genesis: &Genesis,
+    node: &Node<'_>,
     staging: &Staging,
-) -> Result<serde_json::Value> {
-    let data_epoch = (host.data_epoch)(&args.destination)?;
+) -> Result<Ready> {
     let own = Own {
-        config: &genesis.config,
-        data_epoch: data_epoch.as_deref(),
-        epoch_requested: (host.requested_epoch)()?.is_some(),
+        config: &node.genesis.config,
+        data_epoch: node.data_epoch.as_deref(),
+        epoch_requested: node.epoch_requested,
     };
     let chosen = choose(args, trust, source, staging, &own)?;
-    let target = Target {
-        genesis,
-        header: &chosen.header,
-        hash: chosen.hash,
-        // Files that are used as they are keep their epoch.
-        data_epoch: match args.trusted_key {
-            Some(_) => chosen.signed.1.as_deref(),
-            None => data_epoch.as_deref(),
-        },
-    };
-    let Contents { files, packed } = manifests(
+    let contents = manifests(
         source,
         &chosen,
-        &target,
+        &node.target(&chosen),
         args.max_size_gb.saturating_mul(GB),
     )?;
-    let total: u64 = files.iter().map(|file| file.bytes).sum();
     let archive = staging.join("archive");
     check_archive(&archive)?;
-    staging.write("manifest", &chosen.manifest)?;
-    fs::create_dir_all(archive.join(CHAIN_HISTORY_SUBDIR))?;
+    // They take space, and nothing continues them.
     for leftover in ["publishing", "build"] {
         staging.remove(leftover)?;
     }
-    // A signed snapshot becomes the datadir. Otherwise the datadir is built next to the archive.
-    let rebuilt = match args.trusted_key {
+    let needed = contents.missing_bytes(staging) + rebuilt_bytes(args, &contents.files);
+    require_space(&staging.path, needed)?;
+    Ok(Ready {
+        chosen,
+        wire_bytes: contents.wire_bytes(staging),
+        contents,
+    })
+}
+
+/// A signed snapshot becomes the datadir. Otherwise the datadir is built next to the archive.
+fn rebuilt_bytes(args: &Download, files: &[Sidecar]) -> u64 {
+    let total: u64 = files.iter().map(|file| file.bytes).sum();
+    match args.trusted_key {
         Some(_) => GB,
         None => total + total / 20 + GB,
-    };
-    require_space(
-        &staging.path,
-        fetch::missing_bytes(&archive, &files)
-            + packed.as_ref().map_or(0, |(slots, _)| {
-                fetch::missing_bytes(&staging.path, std::slice::from_ref(slots))
+    }
+}
+
+/// Move a finished datadir to a place where there is nothing yet.
+fn publish_new(build: &Path, destination: &Path) -> Result<()> {
+    renameat_with(CWD, build, CWD, destination, RenameFlags::NOREPLACE)
+        .context("publish the datadir")
+}
+
+/// Bring the archive to what the manifests say.
+fn fetch_all(
+    args: &Download,
+    source: &dyn Source,
+    staging: &Staging,
+    Contents { files, packed }: &Contents,
+    limit: Option<Duration>,
+) -> Result<()> {
+    let start = Instant::now();
+    let smaller = match packed {
+        None => None,
+        Some((slots, objects)) => {
+            // Kept in a file until the end, so that a resumed download has it.
+            let table = std::slice::from_ref(slots);
+            fetch::download(source, &staging.path, table, None, args.jobs, limit)?;
+            Some(fetch::Smaller {
+                objects,
+                slots: fetch::read_back(&staging.path, slots)?,
             })
-            + rebuilt,
-    )?;
+        }
+    };
+    let limit = limit.map(|limit| limit.saturating_sub(start.elapsed()));
+    let archive = staging.join("archive");
+    fetch::download(source, &archive, files, smaller.as_ref(), args.jobs, limit)
+}
+
+/// Download, check and publish a snapshot. Gives up if fetching takes longer than `limit`.
+fn complete(
+    args: &Download,
+    source: &dyn Source,
+    node: &Node<'_>,
+    staging: &Staging,
+    Ready {
+        chosen, contents, ..
+    }: &Ready,
+    limit: Option<Duration>,
+    publish: &dyn Fn(&Path, &Path) -> Result<()>,
+) -> Result<serde_json::Value> {
+    let (target, genesis) = (node.target(chosen), node.genesis);
+    let files = &contents.files;
+    let archive = staging.join("archive");
+    staging.write("manifest", &chosen.manifest)?;
+    fs::create_dir_all(archive.join(CHAIN_HISTORY_SUBDIR))?;
     timed("downloaded", || {
-        let smaller = match packed {
-            None => None,
-            Some((slots, objects)) => {
-                // Kept in a file until the end, so that a resumed download has it.
-                let files = std::slice::from_ref(&slots);
-                fetch::download(source, &staging.path, files, None, args.jobs)?;
-                Some(fetch::Smaller {
-                    objects,
-                    slots: fetch::read_back(&staging.path, &slots)?,
-                })
-            }
-        };
-        fetch::download(source, &archive, &files, smaller.as_ref(), args.jobs)
+        fetch_all(args, source, staging, contents, limit)
     })
     .map_err(|err| match err.downcast_ref::<BadSnapshot>() {
         Some(_) => reject(err, staging, &chosen.manifest),
         None => err.context("the download is incomplete. Run the same command again to resume it"),
     })?;
     staging.remove(SLOTS_FILENAME)?;
-    require_space(&staging.path, rebuilt)?;
+    require_space(&staging.path, rebuilt_bytes(args, files))?;
 
     let build = match args.trusted_key {
         Some(_) => archive.clone(),
@@ -602,8 +696,11 @@ fn attempt(
     let attempt = || match args.trusted_key {
         // The files may hold older history, but the publisher did not vouch for it.
         Some(_) => {
-            let first = chosen.signed.0;
-            raw::adopt(&archive, &files, &target, first, args.deep_verify).map(|()| first)
+            let first = chosen.signed.as_ref().map_or(u64::MAX, |s| s.history_from);
+            if staging.is_auto()? {
+                bootstrap::check_contents(&archive)?;
+            }
+            raw::adopt(&archive, files, &target, first, args.deep_verify).map(|()| first)
         }
         None => rebuild(&archive, &build, &target),
     };
@@ -619,7 +716,7 @@ fn attempt(
     }
     let first = match result {
         Ok(first) => first,
-        Err(err) => return Err(explain(err, staging, &archive, &files, &chosen.manifest)),
+        Err(err) => return Err(explain(err, staging, &archive, files, &chosen.manifest)),
     };
     if let Some(wanted) = args.require_history_from {
         ensure!(
@@ -642,8 +739,7 @@ fn attempt(
         result: result.clone(),
     };
     staging.write("publishing", &serde_json::to_string(&marker)?)?;
-    renameat_with(CWD, &build, CWD, &args.destination, RenameFlags::NOREPLACE)
-        .context("publish the datadir")?;
+    publish(&build, &args.destination)?;
     File::open(parent(&args.destination))
         .and_then(|dir| dir.sync_all())
         .context("datadir published, durability unknown")?;
@@ -697,7 +793,30 @@ fn reject(err: anyhow::Error, staging: &Staging, manifest: &str) -> anyhow::Erro
     ))
 }
 
-fn require_space(dir: &Path, needed: u64) -> Result<()> {
+pub(crate) fn rebuild_instant(
+    archive: &Path,
+    state: &Path,
+    build: &Path,
+    genesis: &Genesis,
+    header: &BlockHeader,
+    statement: &sign::Statement,
+) -> Result<()> {
+    let target = Target {
+        genesis,
+        header,
+        hash: header.compute_block_hash(&NativeCrypto),
+        data_epoch: statement.data_epoch.as_deref(),
+    };
+    import::import_with_state(
+        archive,
+        build,
+        &target,
+        Some((state, statement.history_from)),
+    )?;
+    import::seal(build, &target)
+}
+
+pub(crate) fn require_space(dir: &Path, needed: u64) -> Result<()> {
     let stat = statvfs(dir)?;
     let free = stat.f_bavail.saturating_mul(stat.f_frsize);
     ensure!(
@@ -744,13 +863,21 @@ fn choose(
     let clock = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let now = clock.max(trust.finalized_time()?.unwrap_or_default());
     let usable = |candidate: &mut Candidate| -> Result<std::result::Result<(), String>> {
-        let age = now.saturating_sub(candidate.header.timestamp) / 86_400;
-        if age >= args.max_age_days.max(1) {
-            return Ok(Err(format!("{age} days old, see --max-age-days")));
+        let hours = now.saturating_sub(candidate.header.timestamp) / 3_600;
+        match args.max_age_hours {
+            Some(max) if hours >= max => {
+                return Ok(Err(format!(
+                    "{hours} hours old, but at most {max} are allowed"
+                )));
+            }
+            None if hours / 24 >= args.max_age_days.max(1) => {
+                return Ok(Err(format!("{} days old, see --max-age-days", hours / 24)));
+            }
+            _ => {}
         }
         if let Some(key) = &args.trusted_key {
             match check_signature(source, key, candidate, own, args.require_history_from)? {
-                Ok(signed) => candidate.signed = signed,
+                Ok(statement) => candidate.signed = Some(statement),
                 Err(why) => return Ok(Err(why)),
             }
         }
@@ -810,7 +937,7 @@ fn choose(
     bail!("the index has no snapshot that can be used")
 }
 
-/// The first block with checked history, if the publisher with this key signed the manifest for a
+/// The publisher's statement, if the owner of this key signed the manifest for a
 /// node with this chain configuration and data epoch. The reason is for the user.
 fn check_signature(
     source: &dyn Source,
@@ -818,7 +945,7 @@ fn check_signature(
     candidate: &Candidate,
     own: &Own<'_>,
     history_wanted: Option<u64>,
-) -> Result<std::result::Result<(u64, Option<String>), String>> {
+) -> Result<std::result::Result<Statement, String>> {
     let name = sign::object_name(&candidate.manifest);
     let stop = AtomicBool::new(false);
     // Some hosts answer with a web page instead of "not found".
@@ -839,7 +966,7 @@ fn check_signature(
                 (first, Some(wanted)) if first > wanted => Err(format!(
                     "it has bodies and receipts from block {first} on, not from {wanted}"
                 )),
-                (first, _) => Ok((first, statement.data_epoch)),
+                _ => Ok(statement),
             },
         }),
         Err(err) if !err.retry => Ok(Err(format!("no signature for --trusted-key: {err}"))),
@@ -873,6 +1000,47 @@ struct Contents {
     /// The table of common slot hashes and the objects for each file, if chunks are stored in a
     /// smaller form.
     packed: Option<(Sidecar, Vec<Vec<Packed>>)>,
+}
+
+impl Contents {
+    /// Bytes that the download still adds to the disk.
+    fn missing_bytes(&self, staging: &Staging) -> u64 {
+        let archive = fetch::missing_bytes(&staging.join("archive"), &self.files);
+        let slots = self.packed.as_ref().map_or(0, |(slots, _)| {
+            fetch::missing_bytes(&staging.path, std::slice::from_ref(slots))
+        });
+        archive + slots
+    }
+
+    /// About how many bytes there are still to fetch. Exact if nothing or everything is.
+    fn wire_bytes(&self, staging: &Staging) -> u64 {
+        let Some((slots, objects)) = &self.packed else {
+            return self.missing_bytes(staging);
+        };
+        let archive = staging.join("archive");
+        let files = self.files.iter().zip(objects).map(|(file, objects)| {
+            let all: u64 = objects.iter().map(|Packed(_, bytes)| bytes).sum();
+            let missing = fetch::missing_bytes(&archive, std::slice::from_ref(file));
+            (u128::from(all) * u128::from(missing) / u128::from(file.bytes.max(1))) as u64
+        });
+        let slots = fetch::missing_bytes(&staging.path, std::slice::from_ref(slots));
+        files.sum::<u64>() + slots
+    }
+
+    /// Every object that a download fetches after the manifests.
+    fn objects(&self) -> Vec<&str> {
+        match &self.packed {
+            None => {
+                let chunks = self.files.iter().flat_map(|file| &file.chunks);
+                chunks.map(String::as_str).collect()
+            }
+            Some((slots, objects)) => {
+                let objects = objects.iter().flatten().map(|Packed(id, _)| id);
+                let all = slots.chunks.iter().chain(objects);
+                all.map(String::as_str).collect()
+            }
+        }
+    }
 }
 
 /// Read the manifests and return what the archive holds, or fail on anything out of bounds.

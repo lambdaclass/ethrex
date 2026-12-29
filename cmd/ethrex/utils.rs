@@ -125,11 +125,12 @@ pub fn parse_token_pair(s: &str) -> eyre::Result<(ethrex_common::Address, ethrex
 
 pub fn parse_sync_mode(s: &str) -> eyre::Result<SyncMode> {
     match s {
+        "auto" => Ok(SyncMode::Auto),
         "full" => Ok(SyncMode::Full),
         "snap" => Ok(SyncMode::Snap),
         "witness" => Ok(SyncMode::Witness),
         other => Err(eyre::eyre!(
-            "Invalid syncmode {other:?} expected \"full\", \"snap\", or \"witness\"",
+            "Invalid syncmode {other:?} expected \"auto\", \"full\", \"snap\", or \"witness\"",
         )),
     }
 }

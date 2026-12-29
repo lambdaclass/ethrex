@@ -89,10 +89,11 @@ impl OpenFiles<'_> {
     }
 }
 
-/// Run `work` until it succeeds, retrying what may pass.
+/// Run `work` until it succeeds, retrying what may pass, but never waiting beyond `until`.
 pub(super) fn with_retry<T>(
     name: &str,
     stop: &AtomicBool,
+    until: Option<Instant>,
     work: impl Fn() -> Result<T, FetchError>,
 ) -> Result<T, FetchError> {
     let mut delay = FIRST_DELAY;
@@ -101,18 +102,31 @@ pub(super) fn with_retry<T>(
             Ok(result) => return Ok(result),
             Err(err) => err,
         };
-        if !err.retry || attempt == ATTEMPTS || stop.load(Ordering::Relaxed) {
-            return Err(FetchError {
-                message: format!("{name}: {} (attempt {attempt})", err.message),
-                ..err
-            });
-        }
         // Spread workers out so that they do not return together.
         let nanos = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |now| now.subsec_nanos());
         let wait = delay.mul_f64(0.5 + f64::from(nanos % 1_000) / 2_000.0);
-        std::thread::sleep(err.after.unwrap_or(wait));
+        let end = Instant::now() + err.after.unwrap_or(wait);
+        let late = until.is_some_and(|until| end >= until);
+        if !err.retry || attempt == ATTEMPTS || stop.load(Ordering::Relaxed) || late {
+            let late = if err.retry && late {
+                ", out of time"
+            } else {
+                ""
+            };
+            return Err(FetchError {
+                message: format!("{name}: {} (attempt {attempt}{late})", err.message),
+                ..err
+            });
+        }
+        // Workers whose download was given up must not hold it.
+        while Instant::now() < end && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(
+                end.saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(50)),
+            );
+        }
         delay = (delay * 2).min(MAX_DELAY);
     }
     unreachable!("the loop returns")
@@ -126,7 +140,7 @@ pub(super) fn get_with_retry(
     stop: &AtomicBool,
     check: impl Fn(&[u8]) -> Result<(), FetchError>,
 ) -> Result<Vec<u8>, FetchError> {
-    with_retry(name, stop, || {
+    with_retry(name, stop, source.deadline(), || {
         let data = source.get(name, limit)?;
         check(&data).map(|()| data)
     })
@@ -161,9 +175,9 @@ struct Chunk<'a> {
 }
 
 /// Where to get chunks that are not stored as they are.
-pub(super) struct Smaller {
+pub(super) struct Smaller<'a> {
     /// Objects for the chunks of each file.
-    pub(super) objects: Vec<Vec<Packed>>,
+    pub(super) objects: &'a [Vec<Packed>],
     /// The table of common slot hashes, one after the other.
     pub(super) slots: Vec<u8>,
 }
@@ -238,10 +252,11 @@ pub(super) fn download(
     source: &dyn Source,
     dir: &Path,
     files: &[Sidecar],
-    smaller: Option<&Smaller>,
+    smaller: Option<&Smaller<'_>>,
     jobs: usize,
+    limit: Option<Duration>,
 ) -> Result<()> {
-    download_with(source, dir, files, smaller, jobs, File::sync_data)
+    download_with(source, dir, files, smaller, jobs, limit, File::sync_data)
 }
 
 /// Bring every file to its exact contents. Chunks that are already right are kept. A worker fetches,
@@ -250,8 +265,9 @@ pub(super) fn download_with(
     source: &dyn Source,
     dir: &Path,
     files: &[Sidecar],
-    smaller: Option<&Smaller>,
+    smaller: Option<&Smaller<'_>>,
     jobs: usize,
+    limit: Option<Duration>,
     sync: fn(&File) -> std::io::Result<()>,
 ) -> Result<()> {
     for entry in files {
@@ -322,6 +338,12 @@ pub(super) fn download_with(
         let (start, mut reported) = (Instant::now(), Instant::now());
         while !workers.iter().all(|worker| worker.is_finished()) {
             std::thread::sleep(Duration::from_millis(50));
+            if limit.is_some_and(|limit| start.elapsed() > limit)
+                && !stop.swap(true, Ordering::Relaxed)
+                && let Ok(mut slot) = failure.lock()
+            {
+                slot.get_or_insert(anyhow!("the download takes too long"));
+            }
             if reported.elapsed() >= Duration::from_secs(10) {
                 reported = Instant::now();
                 let (done, fetched) = (
@@ -369,7 +391,7 @@ pub(super) fn download_with(
 fn get_chunk(
     source: &dyn Source,
     chunk: &Chunk<'_>,
-    smaller: Option<&Smaller>,
+    smaller: Option<&Smaller<'_>>,
     stop: &AtomicBool,
     spent: &Spent,
 ) -> Result<(Vec<u8>, u64)> {

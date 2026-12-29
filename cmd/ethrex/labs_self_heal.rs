@@ -1133,8 +1133,7 @@ pub fn resolve_l1_storage_policy_with_inputs(
 ) -> Result<L1StoragePolicy, StoreError> {
     let explicit_trimmed = explicit_backend.map(str::trim).filter(|s| !s.is_empty());
     let is_default_backend = explicit_trimmed.is_none();
-    let is_l1_snap_production =
-        !is_memory && matches!(syncmode, SyncMode::Snap | SyncMode::Witness) && !dev;
+    let is_l1_snap_production = !is_memory && *syncmode != SyncMode::Full && !dev;
     let mut auto_detected_existing_backend = false;
     let mut preserved_existing_epoch = None;
 
@@ -1739,7 +1738,7 @@ fn is_warm_start_temp_filename(name: &str) -> bool {
         && seq.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn is_protected_operator_filename(name: &str) -> bool {
+pub(crate) fn is_protected_operator_filename(name: &str) -> bool {
     matches!(
         name,
         DATADIR_LOCK_FILENAME

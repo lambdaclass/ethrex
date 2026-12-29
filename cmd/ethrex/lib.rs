@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+pub mod auto_sync;
 pub mod cli;
 pub mod config;
 pub mod doctor;

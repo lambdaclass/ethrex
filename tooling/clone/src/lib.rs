@@ -25,6 +25,14 @@ pub struct CloneCommand {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Publish signed Instant Boot pages from a stopped v6 node.
+    #[cfg(all(feature = "datadir", target_os = "linux"))]
+    PackInstant {
+        source: PathBuf,
+        objects: PathBuf,
+        #[arg(long)]
+        signing_key: PathBuf,
+    },
     /// Clone a stopped pure EthrexDB datadir directly, without an intermediate object store.
     #[cfg(all(feature = "datadir", target_os = "linux"))]
     Local {
@@ -390,11 +398,13 @@ mod bundle;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
 mod download;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
+pub mod instant;
+#[cfg(all(feature = "datadir", target_os = "linux"))]
 mod packing;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
 mod sign;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
-pub use download::Host;
+pub use download::{Host, bootstrap};
 
 /// The caller may be inside an async runtime, where neither the blocking HTTP client nor another
 /// runtime can be used.
@@ -436,6 +446,12 @@ impl CloneCommand {
                 destination,
                 anchor,
             } => bundle::local(&source, &destination, &anchor)?,
+            #[cfg(all(feature = "datadir", target_os = "linux"))]
+            Command::PackInstant {
+                source,
+                objects,
+                signing_key,
+            } => println!("{}", instant::pack(&source, &objects, &signing_key)?),
             #[cfg(all(feature = "datadir", target_os = "linux"))]
             Command::Inspect { directory } => bundle::inspect(&directory)?,
             #[cfg(all(feature = "datadir", target_os = "linux"))]

@@ -143,7 +143,7 @@ impl Bucket {
                 "{query}list-type=2&prefix={}",
                 encode(&self.prefix)
             )));
-            let raw = with_retry("listing", &self.stop, || {
+            let raw = with_retry("listing", &self.stop, None, || {
                 let answer = self.source.send(Method::GET, &url, &[], Vec::new())?;
                 read_body(answer, MAX_LISTING)
             })?;
@@ -167,7 +167,7 @@ impl Bucket {
 
     fn put(&self, name: &str, data: &[u8], cache: &str) -> Result<()> {
         let url = self.source.url(name);
-        with_retry(name, &self.stop, || {
+        with_retry(name, &self.stop, None, || {
             let headers = [("cache-control", cache)];
             self.source
                 .send(Method::PUT, &url, &headers, data.to_vec())
@@ -178,7 +178,7 @@ impl Bucket {
 
     fn delete(&self, name: &str) -> Result<()> {
         let url = self.source.url(name);
-        let result = with_retry(name, &self.stop, || {
+        let result = with_retry(name, &self.stop, None, || {
             self.source
                 .send(Method::DELETE, &url, &[], Vec::new())
                 .map(drop)
@@ -191,7 +191,7 @@ impl Bucket {
 
     /// A small mutable object. Only a clear "not found" counts as absent.
     fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
-        match with_retry(name, &self.stop, || self.source.get(name, MAX_INDEX)) {
+        match with_retry(name, &self.stop, None, || self.source.get(name, MAX_INDEX)) {
             Ok(data) => Ok(Some(data)),
             Err(err) if err.missing => Ok(None),
             Err(err) => Err(err.into()),

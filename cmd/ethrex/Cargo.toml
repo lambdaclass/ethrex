@@ -165,6 +165,7 @@ serde_json = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 
 [dev-dependencies]
+jsonwebtoken.workspace = true
 axum.workspace = true
 ethrex-blockchain = { workspace = true, features = ["testing"] }
 ethrex-storage = { workspace = true, features = ["testing"] }

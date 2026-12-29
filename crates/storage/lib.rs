@@ -89,6 +89,8 @@ pub mod error;
 pub mod failpoint;
 #[cfg(all(test, feature = "ethrexdb"))]
 mod history_scale_tests;
+#[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+pub mod instant;
 pub mod integrity;
 pub mod journal;
 mod layering;
@@ -454,6 +456,12 @@ pub fn configured_external_code_slab_paths_with_config_opts(
         let _ = (datadir, cfg, skip_persisted);
         Ok(Vec::new())
     }
+}
+
+/// Whether the environment or the config file turns the bytecode file off.
+#[cfg(feature = "ethrexdb")]
+pub fn is_code_slab_disabled(config: &EthrexDbConfig) -> Result<bool, error::StoreError> {
+    backend::ethrexdb_hybrid::is_code_slab_disabled(config)
 }
 
 /// Returns configured external CodeSlab paths (`ETHREXDB_CODE_SLAB_PATH` / `[storage.ethrexdb]`)

@@ -187,7 +187,10 @@ impl SyncManager {
         // `snap_enabled = true` so the interrupted recovery completes on restart without
         // permanently overriding `--syncmode full` for future unrelated failures.
         let witness_mode_configured = matches!(sync_mode, SyncMode::Witness);
-        let snap_permitted = matches!(sync_mode, SyncMode::Snap | SyncMode::Witness);
+        let snap_permitted = matches!(
+            sync_mode,
+            SyncMode::Snap | SyncMode::Auto | SyncMode::Witness
+        );
         // Configured Snap mode (`snap_enabled`) is distinct from `store.is_snap_sync_active()`:
         // `store.is_snap_sync_active()` is only raised while an actual Snap sync or Full->Snap
         // recovery cycle is running (or fail-closed when startup recovery status is unknown), so

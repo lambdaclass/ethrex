@@ -34,20 +34,74 @@ pub(super) struct Target<'a> {
     pub(super) data_epoch: Option<&'a str>,
 }
 
+// Keep the typed cause for Instant Boot. Clone also needs the marker to
+// decide when to revalidate the downloaded files after a failed import.
+fn archive_error(error: impl Into<anyhow::Error>) -> anyhow::Error {
+    let error = error.into();
+    let detail = printable(format!("{error:#}"));
+    error.context(super::BadSnapshot(detail))
+}
+
 /// Build a datadir at `build` from `archive`. Return the first block with body and receipts.
 pub(super) fn import(archive: &Path, build: &Path, target: &Target<'_>) -> Result<u64> {
+    import_with_state(archive, build, target, None)
+}
+
+pub(super) fn import_with_state(
+    archive: &Path,
+    build: &Path,
+    target: &Target<'_>,
+    instant: Option<(&Path, u64)>,
+) -> Result<u64> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let history = HistoryArchive::open(archive).map_err(bad)?;
+        let history = HistoryArchive::open(archive).map_err(archive_error)?;
         let mut store = Store::new(build, EngineType::EthrexDbPureRust)?;
         store.add_initial_state(target.genesis.clone()).await?;
-        let result = fill(&history, archive, &store, target).await;
+        let state = archive.join(ETHREXDB_STATE_FILENAME);
+        let metadata = ethrex_storage::STORE_METADATA_FILENAME;
+        let original = if instant.is_some() {
+            let original = fs::read(build.join(metadata))?;
+            // A killed import must never be mistaken for a usable native DB.
+            crate::instant::save(
+                build,
+                metadata,
+                br#"{"schema_version":18446744073709551615}"#,
+            )?;
+            Some(original)
+        } else {
+            None
+        };
+        let result = fill(
+            &history,
+            archive,
+            instant.map_or(state.as_path(), |(path, _)| path),
+            &store,
+            target,
+        )
+        .await;
         // Close it either way. The caller may delete the directory.
         let closed = store.shutdown().await;
         let first = result?;
         closed?;
+        // shutdown drains the writers, Drop releases the exclusive file lock.
+        drop(store);
+        if let Some(original) = original {
+            if instant.is_some_and(|(_, floor)| first > floor) {
+                return Err(bad("incomplete required history"));
+            }
+            crate::verify(
+                &build.join(ETHREXDB_STATE_FILENAME),
+                &crate::Checkpoint {
+                    block_number: target.header.number,
+                    block_hash: format!("{:#x}", target.hash),
+                    state_root: format!("{:#x}", target.header.state_root),
+                },
+            )?;
+            crate::instant::save(build, metadata, &original)?;
+        }
         Ok(first)
     })
 }
@@ -55,6 +109,7 @@ pub(super) fn import(archive: &Path, build: &Path, target: &Target<'_>) -> Resul
 async fn fill(
     history: &HistoryArchive,
     archive: &Path,
+    state_path: &Path,
     store: &Store,
     target: &Target<'_>,
 ) -> Result<u64> {
@@ -65,7 +120,7 @@ async fn fill(
         "clone: imported bodies and receipts from block {first} in {:.2?}",
         start.elapsed()
     );
-    let hashes = timed("built state", || state(archive, store, target))?;
+    let hashes = timed("built state", || state(state_path, store, target))?;
     let start = std::time::Instant::now();
     codes(history, archive, store, hashes).await?;
     eprintln!("clone: imported bytecode in {:.2?}", start.elapsed());
@@ -107,7 +162,7 @@ fn headers(history: &HistoryArchive, store: &Store, target: &Target<'_>) -> Resu
     });
     written?;
     read.map_err(|_| anyhow!("header reader crashed"))?
-        .map_err(bad)
+        .map_err(archive_error)
 }
 
 async fn blocks(history: &HistoryArchive, store: &Store, target: &Target<'_>) -> Result<u64> {
@@ -129,7 +184,7 @@ async fn blocks(history: &HistoryArchive, store: &Store, target: &Target<'_>) ->
         }
         let loaded = headers
             .into_par_iter()
-            .map(|header| Ok((history.block_data(&header).map_err(bad)?, header)))
+            .map(|header| Ok((history.block_data(&header).map_err(archive_error)?, header)))
             .collect::<Result<Vec<_>>>()?;
         let (mut good, mut stopped) = (Vec::new(), None);
         for (data, header) in loaded {
@@ -162,13 +217,12 @@ async fn blocks(history: &HistoryArchive, store: &Store, target: &Target<'_>) ->
 }
 
 fn state(
-    archive: &Path,
+    path: &Path,
     store: &Store,
     target: &Target<'_>,
 ) -> Result<std::collections::HashSet<H256>> {
-    let path = archive.join(ETHREXDB_STATE_FILENAME);
     let header = target.header;
-    let db = open(&path).map_err(bad)?;
+    let db = open(path).map_err(archive_error)?;
     let head = db.durable_head().block;
     if (head.number, head.hash.0, head.state_root.0)
         != (header.number, target.hash.0, header.state_root.0)
@@ -176,8 +230,10 @@ fn state(
         return Err(bad("the state is for another block"));
     }
     // Proves that every page has one owner, so that walking the tree ends.
-    timed("audited state pages", || db.audit_allocator().map_err(bad))?;
-    let file = Arc::new(PosixFileStore::open_read_only(&path)?);
+    timed("audited state pages", || {
+        db.audit_allocator().map_err(archive_error)
+    })?;
+    let file = Arc::new(PosixFileStore::open_read_only(path)?);
     let source = ArchiveState::new(&db, file)?;
     store
         .bulk_load_inline_merkle_v2_sharded_staged_pivot(
@@ -192,7 +248,11 @@ fn state(
             // certain to be the snapshot's fault.
             let snapshot = matches!(err, StoreError::StateRootMismatch(_))
                 || err.to_string().contains("snapshot state: ");
-            if snapshot { bad(err) } else { err.into() }
+            if snapshot {
+                archive_error(err)
+            } else {
+                err.into()
+            }
         })?;
     store.complete_pivot_installation(header.number, target.hash, header.state_root)?;
     Ok(source.into_codes())
@@ -209,7 +269,7 @@ async fn codes(
         .try_exists()?
         .then(|| ethrexdb::CodeSlab::open_read_only(&path, 0))
         .transpose()
-        .map_err(bad)?;
+        .map_err(archive_error)?;
     let mut hashes: Vec<_> = hashes.into_iter().collect();
     hashes.retain(|hash| *hash != *EMPTY_KECCAK_HASH);
     hashes.sort_unstable();
@@ -220,7 +280,7 @@ async fn codes(
                 let stored = match &slab {
                     Some(slab) => slab
                         .get(ethrexdb::H256(hash.0))
-                        .map_err(bad)?
+                        .map_err(archive_error)?
                         .filter(|code| keccak_hash(code) == hash.0)
                         .map(|code| code.to_vec()),
                     None => None,
@@ -229,7 +289,7 @@ async fn codes(
                     Some(code) => code,
                     None => history
                         .bytecode(*hash)
-                        .map_err(bad)?
+                        .map_err(archive_error)?
                         .ok_or_else(|| bad(format!("bytecode {hash:#x} is missing or wrong")))?,
                 };
                 // Built from the bytes alone, so nothing stored beside them comes along.
