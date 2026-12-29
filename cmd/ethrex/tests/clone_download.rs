@@ -2282,6 +2282,74 @@ async fn a_node_survives_interruptions_of_its_start() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn instant_boot_candidate_rechecks_identity_and_joins_before_handoff() {
+    use ethrex_clone::instant::{Candidate, Issue, Outcome, Phase, issue, prepare_candidate};
+
+    let chain = Fixture::recent(TAIL + 1).await;
+    fs::write(chain.path("key.pem"), SIGNING_KEY).unwrap();
+    fs::set_permissions(chain.path("key.pem"), fs::Permissions::from_mode(0o600)).unwrap();
+    let packed = chain.run(
+        &[
+            "pack-instant",
+            "source",
+            "objects",
+            "--signing-key",
+            "key.pem",
+        ],
+        &[],
+    );
+    assert!(packed.status.success(), "{}", text(&packed));
+    let manifest = std::str::from_utf8(&packed.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    tokio::task::spawn_blocking(move || {
+        let candidate = || Candidate {
+            source: chain.path("objects").display().to_string(),
+            work: chain.path("auto-work"),
+            manifest: manifest.clone(),
+            trusted_key: TRUSTED_KEY.into(),
+            header: chain.head().header.clone(),
+            history_from: SNAPSHOT as u64,
+            max_bytes: 1_000_000_000,
+            require_publisher_finality: true,
+        };
+        let prepare = |c| {
+            prepare_candidate(
+                c,
+                chain.genesis.clone(),
+                None,
+                std::path::Path::new("chain-1729"),
+            )
+        };
+        let mut wrong = candidate();
+        wrong.header.state_root = H256::zero();
+        assert_eq!(issue(&prepare(wrong).err().unwrap()), Issue::Rejected);
+        let mut wrong = candidate();
+        wrong.trusted_key = "00".repeat(32);
+        assert_eq!(issue(&prepare(wrong).err().unwrap()), Issue::Rejected);
+
+        let session = prepare(candidate()).unwrap();
+        let status = session.status();
+        let reader = session.follower();
+        let scratch = session.directory().to_owned();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while status.borrow().phase != Phase::Verified {
+            assert!(Instant::now() < deadline, "{:?}", *status.borrow());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(reader.0.status()["productionAllowed"], false);
+        drop(reader);
+        let expected = candidate().work.join(&manifest).join("verified");
+        assert_eq!(session.join().unwrap(), Outcome::Verified(expected.clone()));
+        assert!(!scratch.exists());
+        assert!(expected.join("chain-1729/ethrexdb.dat").is_file());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn instant_boot_follows_but_never_builds() {
     exercise_instant_boot(None).await;
 }

@@ -112,3 +112,32 @@ ethrex --network mainnet --datadir "/data/instant/$MANIFEST/verified" --authrpc.
 
 Let the new node replay from the checkpoint and catch up before resuming
 validator duties. Keep the checkpoint recent to minimize replay time.
+
+## Supervising a follower from auto sync
+
+The typed API is available for integration. Auto selection remains separate.
+Call `instant::prepare_candidate` on a blocking thread after applying local
+trust, freshness and download policy. Pass the selected header, the exact
+epoch allowed for that snapshot, the manifest digest and publisher key.
+The reader checks the signature and manifest again, including when offline.
+The publisher's finality flag is selection evidence only.
+
+Use `Session::directory` and `Session::follower` together. Subscribe with
+`Session::status` and copy the current value before waiting for changes.
+The watch channel retains the latest status. It can coalesce events, so
+the foreground failure counter and latest foreground issue survive progress
+by the background worker. Use `Status::issue_after` with the local verification
+budget. Slow verification alone does not indicate source failure.
+
+- A source error can be temporary. Apply a stall budget before falling back.
+- Preserve the cache on local resource errors. Restarting with the same
+  manifest rechecks each chunk before reuse.
+- A rejected candidate failed a trust or policy check. A corrupt signed image
+  must never be reused as a trusted fallback.
+- To abandon a session, stop admitting work, request cancellation, drain
+  the node and drop all follower handles. Call `join` on a blocking thread.
+  Active database checks must return before the worker can exit. Dropping the
+  session alone does not wait for completion.
+- Check the join result before switching. A rename can win the race with
+  cancellation. An error means the caller cannot assume a clean handoff.
+  Even a verified directory needs separate consensus and production checks.

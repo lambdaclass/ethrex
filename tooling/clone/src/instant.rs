@@ -29,9 +29,9 @@ use std::{
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const SIZE: usize = 65536;
@@ -340,7 +340,8 @@ impl Cached {
             local
         } else {
             let bytes = boot.fetch(id, None, len * ENTRY, strict)?;
-            let map = decode_map(&bytes, id, len)?;
+            ensure!(hash(&bytes) == *id, Unavailable);
+            let map = decode_map(&bytes, id, len).map_err(crate::download::bad)?;
             if let Err(e) = save(&boot.dir, id, &bytes) {
                 if strict {
                     return Err(e);
@@ -355,6 +356,7 @@ impl Cached {
         Ok(leaf)
     }
     fn chunk(&self, boot: &Boot, i: usize, strict: bool) -> Result<Vec<u8>> {
+        boot.check_running()?;
         let leaf = self.leaf(boot, i, strict)?;
         let offset = i as u64 * SIZE as u64;
         let n = (self.layout.bytes - offset).min(SIZE as u64) as usize;
@@ -392,15 +394,15 @@ impl Cached {
             leaf.size,
             strict,
         )?;
+        ensure!(*blake3::hash(&wire).as_bytes() == leaf.wire, Unavailable);
         ensure!(
-            *blake3::hash(&wire).as_bytes() == leaf.wire,
-            "bad compressed page hash"
-        );
-        ensure!(
-            snap::raw::decompress_len(&wire)? == n
-                && snap::raw::Decoder::new().decompress(&wire, &mut buf)? == n
+            snap::raw::decompress_len(&wire).map_err(crate::download::bad)? == n
+                && snap::raw::Decoder::new()
+                    .decompress(&wire, &mut buf)
+                    .map_err(crate::download::bad)?
+                    == n
                 && *blake3::hash(&buf).as_bytes() == leaf.raw,
-            "invalid snapshot page"
+            crate::download::bad("invalid snapshot page")
         );
         match self.file.write_all_at(&buf, offset) {
             Ok(()) => bit()?[i / 8] |= mask,
@@ -466,12 +468,118 @@ fn pack_bootstrap(source: &Path, dir: &Path, head: &BlockHeader) -> Result<Vec<u
     Ok(starts)
 }
 
-#[derive(Clone, Copy, Serialize, Debug)]
-enum Phase {
+/// Download phase only. Verified never grants permission to produce.
+#[derive(Clone, Copy, Serialize, Debug, PartialEq, Eq)]
+pub enum Phase {
     Hydrating,
     Verifying,
     Verified,
     Failed,
+}
+
+/// Selected by auto after freshness, trust and network policy checks. The
+/// checkpoint is pinned again to the signed image before any pages are read.
+pub struct Candidate {
+    pub source: String,
+    pub work: PathBuf,
+    pub manifest: String,
+    pub trusted_key: String,
+    pub header: BlockHeader,
+    pub history_from: u64,
+    pub max_bytes: u64,
+    /// Set unless selection used independent finality evidence.
+    pub require_publisher_finality: bool,
+}
+
+/// An unavailable source is not evidence against a signed snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Issue {
+    SourceStalled,
+    SlowVerification,
+    LocalIo,
+    /// Selection, trust or policy mismatch. This does not condemn cached data.
+    Rejected,
+    Corrupt,
+}
+
+#[derive(Clone, Debug)]
+pub struct Status {
+    pub phase: Phase,
+    /// A long Verifying phase without an issue is slow local work, not a stall.
+    pub phase_since: Instant,
+    pub checked_chunks: u64,
+    pub total_chunks: u64,
+    pub last_progress: Instant,
+    pub issue: Option<Issue>,
+    pub error: Option<String>,
+    pub foreground_failures: u64,
+    /// Retained across background progress so a fast streamer cannot hide
+    /// repeated page faults from a slower supervisor.
+    pub last_foreground_issue: Option<(Issue, Instant)>,
+}
+
+impl Status {
+    /// The caller owns timeout policy. A slow verifier is never a reason to
+    /// switch sources or trust unverified state.
+    pub fn issue_after(&self, verification_budget: Duration) -> Option<Issue> {
+        self.issue.or_else(|| {
+            (self.phase == Phase::Verifying && self.phase_since.elapsed() >= verification_budget)
+                .then_some(Issue::SlowVerification)
+        })
+    }
+
+    fn new(total_chunks: u64) -> Self {
+        let now = Instant::now();
+        Self {
+            phase: Phase::Hydrating,
+            phase_since: now,
+            checked_chunks: 0,
+            total_chunks,
+            last_progress: now,
+            issue: None,
+            error: None,
+            foreground_failures: 0,
+            last_foreground_issue: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Unavailable;
+
+#[derive(Debug)]
+struct LocalFailure;
+
+impl std::fmt::Display for LocalFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("local Instant Boot failure")
+    }
+}
+impl std::error::Error for LocalFailure {}
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("snapshot source unavailable")
+    }
+}
+impl std::error::Error for Unavailable {}
+
+/// Classify preparation errors and worker failures without parsing messages.
+pub fn issue(error: &anyhow::Error) -> Issue {
+    if error.is::<Unavailable>() {
+        Issue::SourceStalled
+    } else if error.is::<crate::download::BadSnapshot>() {
+        Issue::Corrupt
+    } else if error.chain().any(|e| {
+        e.is::<io::Error>()
+            || e.is::<rustix::io::Errno>()
+            || e.is::<ethrex_storage::error::StoreError>()
+    }) || error.is::<LocalFailure>()
+    {
+        Issue::LocalIo
+    } else {
+        Issue::Rejected
+    }
 }
 
 struct Boot {
@@ -485,12 +593,13 @@ struct Boot {
     prefixes: Vec<u64>,
     anchor: Anchor,
     statement: Statement,
-    phase: Mutex<Phase>,
-    error: Mutex<Option<String>>,
+    status_tx: tokio::sync::watch::Sender<Status>,
+    cancelled: AtomicBool,
+    // Serializes cancellation with the only rename visible outside scratch.
+    publication: Mutex<()>,
     genesis: Genesis,
     published: std::sync::atomic::AtomicBool,
     downloaded: AtomicU64,
-    checked: AtomicU64,
     failures: AtomicU64,
     pool: rayon::ThreadPool,
 }
@@ -517,7 +626,7 @@ impl Cached {
 
 impl Boot {
     fn cache_error(&self, error: &dyn std::fmt::Display) {
-        self.failures.fetch_add(1, Ordering::Relaxed);
+        self.report(Issue::LocalIo, error.to_string(), true);
         eprintln!("Instant Boot cache write failed: {error}");
     }
 
@@ -528,8 +637,9 @@ impl Boot {
         limit: usize,
         strict: bool,
     ) -> Result<Vec<u8>> {
+        self.check_running()?;
         if strict {
-            return self.remote.get(name, offset, limit);
+            return self.remote.get(name, offset, limit).context(Unavailable);
         }
         // install() can yield to another Rayon job on the caller's pool
         // while we hold a chunk lock. Block without re-entering that pool.
@@ -539,7 +649,16 @@ impl Boot {
         self.pool.spawn(move || {
             let _ = send.send(source.get(&name, offset, limit));
         });
-        recv.recv()?
+        recv.recv()?.context(Unavailable)
+    }
+
+    fn foreground<T>(&self, result: Result<T>) -> io::Result<T> {
+        result.map_err(|error| {
+            if !self.cancelled.load(Ordering::Acquire) {
+                self.report(issue(&error), format!("{error:#}"), true);
+            }
+            io::Error::other(error)
+        })
     }
 
     fn file(&self, name: &str) -> Result<&Cached> {
@@ -572,30 +691,65 @@ impl Boot {
     }
     fn set_phase(&self, next: Phase) -> Result<()> {
         save(&self.dir, "phase", &serde_json::to_vec(&next)?)?;
-        *self
-            .phase
-            .lock()
-            .map_err(|_| io::Error::other("phase lock"))? = next;
+        self.status_tx.send_modify(|status| {
+            if status.phase != next {
+                status.phase = next;
+                status.phase_since = Instant::now();
+            }
+            if next != Phase::Failed {
+                status.issue = None;
+                status.error = None;
+            }
+        });
         eprintln!("Instant Boot {next:?}");
         Ok(())
     }
-    fn record_failure(&self, error: &anyhow::Error) -> bool {
+
+    fn report(&self, cause: Issue, message: String, foreground: bool) {
         self.failures.fetch_add(1, Ordering::Relaxed);
-        let message = format!("{error:#}");
-        eprintln!("Instant Boot: {message}");
-        *self.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
-        if error.is::<crate::download::BadSnapshot>() {
+        self.status_tx.send_modify(|status| {
+            if matches!(status.phase, Phase::Verified | Phase::Failed)
+                || status.issue == Some(Issue::Corrupt)
+            {
+                return;
+            }
+            if foreground {
+                status.foreground_failures += 1;
+                status.last_foreground_issue = Some((cause, Instant::now()));
+            }
+            status.error = Some(message);
+            status.issue = Some(cause);
+        });
+    }
+
+    fn record_failure(&self, error: &anyhow::Error) -> bool {
+        let cause = issue(error);
+        eprintln!("Instant Boot: {error:#}");
+        self.report(cause, format!("{error:#}"), false);
+        if cause == Issue::Corrupt {
             if let Err(e) = self.set_phase(Phase::Failed) {
+                self.status_tx.send_modify(|status| {
+                    status.phase = Phase::Failed;
+                    status.phase_since = Instant::now();
+                });
                 eprintln!("Cannot persist audit failure: {e}");
-                return false;
             }
             return true;
         }
         false
     }
 
+    fn check_running(&self) -> Result<()> {
+        ensure!(
+            !self.cancelled.load(Ordering::Acquire),
+            "Instant Boot cancelled"
+        );
+        Ok(())
+    }
+
     fn hydrate(self: &Arc<Self>) -> Result<()> {
         let mut completed = 0;
+        let checked = self.status_tx.borrow().checked_chunks;
         for f in &self.files {
             for start in (0..f.count()).step_by(GROUP) {
                 let end = f.count().min(start + GROUP);
@@ -603,7 +757,7 @@ impl Boot {
                     anyhow::bail!("follower stopped")
                 }
                 completed += (end - start) as u64;
-                if completed <= self.checked.load(Ordering::Relaxed) {
+                if completed <= checked {
                     continue;
                 }
                 let result = (start..end)
@@ -611,7 +765,12 @@ impl Boot {
                     .try_for_each(|i| f.chunk(self, i, true).map(drop));
                 f.persist(&self.dir)?;
                 result?;
-                self.checked.store(completed, Ordering::Relaxed);
+                self.status_tx.send_modify(|status| {
+                    status.checked_chunks = completed;
+                    status.last_progress = Instant::now();
+                    status.issue = None;
+                    status.error = None;
+                });
             }
             ensure!(
                 f.file.metadata()?.len() == f.layout.bytes,
@@ -622,9 +781,7 @@ impl Boot {
         // Recheck the signed bytes as we construct the private audit copy.
         self.set_phase(Phase::Verifying)?;
         self.publish()?;
-        self.set_phase(Phase::Verified)?;
-        *self.error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        Ok(())
+        self.set_phase(Phase::Verified)
     }
 
     fn check_space(&self, before_hydration: bool) -> Result<()> {
@@ -646,6 +803,7 @@ impl Boot {
         }
         let reserve = total / 20 + 1_000_000_000;
         crate::download::require_space(&self.dir, needed.saturating_add(reserve))
+            .context(LocalFailure)
     }
 
     fn publish(&self) -> Result<()> {
@@ -682,7 +840,13 @@ impl Boot {
             }
         }
         let publish = stage.path().join("ready");
+        self.check_running()?;
         self.audit(root, &publish).map_err(audit_error)?;
+        let _publish = self
+            .publication
+            .lock()
+            .map_err(|_| io::Error::other("publication poisoned"))?;
+        self.check_running()?;
         File::open(&publish)?.sync_all()?;
         renameat_with(CWD, &publish, CWD, &ready, RenameFlags::NOREPLACE)?;
         self.published.store(true, Ordering::Release);
@@ -752,7 +916,11 @@ fn local_resource_error(message: &str) -> bool {
             "not enough memory",
             "cannot allocate memory",
             "enomem",
-            "poisoned",
+            "poisoned lock",
+            "lock poisoned",
+            "mutex poisoned",
+            "durable writer tainted",
+            "task panicked:",
         ]
         .iter()
         .any(|text| lower.contains(text))
@@ -783,7 +951,7 @@ fn audit_error(error: anyhow::Error) -> anyhow::Error {
     });
     if transient {
         // Strip any BadSnapshot marker so record_failure keeps retrying.
-        anyhow::anyhow!("local audit error: {error:#}")
+        anyhow::anyhow!("local audit error: {error:#}").context(LocalFailure)
     } else {
         crate::download::bad(error)
     }
@@ -806,20 +974,26 @@ impl Snapshot for Boot {
         if id >= self.pages() {
             return Err(io::Error::other("out of range"));
         }
-        let bytes = self.files[0]
-            .range(self, id * PAGE_SIZE as u64, PAGE_SIZE)
-            .map_err(io::Error::other)?;
+        let bytes = self.foreground(self.files[0].range(self, id * PAGE_SIZE as u64, PAGE_SIZE))?;
         let mut page = AlignedPage([0; PAGE_SIZE]);
         page.0.copy_from_slice(&bytes);
         Ok(Arc::new(page))
     }
     fn code(&self, key: &[u8; 32]) -> io::Result<Option<Vec<u8>>> {
-        self.code_bytes(key).map_err(io::Error::other)
+        self.foreground(self.code_bytes(key))
     }
     fn status(&self) -> serde_json::Value {
-        serde_json::json!({"phase":*self.phase.lock().unwrap_or_else(|e|e.into_inner()),"checkpoint":self.anchor.checkpoint.block_number,
-        "checkedChunks":self.checked.load(Ordering::Relaxed),"totalChunks":self.files.iter().map(Cached::count).sum::<usize>(),
-        "downloadedBytes":self.downloaded.load(Ordering::Relaxed),"failures":self.failures.load(Ordering::Relaxed),"productionAllowed":false, "error":*self.error.lock().unwrap_or_else(|e|e.into_inner())})
+        let status = self.status_tx.borrow();
+        serde_json::json!({
+            "phase": status.phase,
+            "checkpoint": self.anchor.checkpoint.block_number,
+            "checkedChunks": status.checked_chunks,
+            "totalChunks": status.total_chunks,
+            "downloadedBytes": self.downloaded.load(Ordering::Relaxed),
+            "failures": self.failures.load(Ordering::Relaxed),
+            "productionAllowed": false,
+            "error": status.error,
+        })
     }
 }
 
@@ -831,7 +1005,9 @@ fn authenticate(
 ) -> Result<(Image, Statement)> {
     object(Path::new("."), &s.manifest)?;
     let key: TrustedKey = s.trusted_key.parse().map_err(anyhow::Error::msg)?;
-    let sig = remote.get(&crate::sign::object_name(&s.manifest), None, 1024 * 1024)?;
+    let sig = remote
+        .get(&crate::sign::object_name(&s.manifest), None, 1024 * 1024)
+        .context(Unavailable)?;
     let statement = key
         .check(&s.manifest, &sig)
         .context("invalid publisher signature")?;
@@ -849,7 +1025,9 @@ fn authenticate(
             && s.history_from <= s.anchor.checkpoint.block_number,
         "unexpected history range"
     );
-    let bytes = remote.get(&s.manifest, None, MAX_MANIFEST as usize)?;
+    let bytes = remote
+        .get(&s.manifest, None, MAX_MANIFEST as usize)
+        .context(Unavailable)?;
     ensure!(hash(&bytes) == s.manifest, "bad manifest hash");
     let image: Image = serde_json::from_slice(&bytes)?;
     ensure!(
@@ -930,7 +1108,9 @@ impl Boot {
         }
         ethrex_storage::verify_dir_path_no_symlink(&dir)?;
         let lock = cache_file(&dir.join("lock"))?;
-        lock.try_lock().context("Instant Boot cache busy")?;
+        lock.try_lock()
+            .context("Instant Boot cache busy")
+            .context(LocalFailure)?;
         ensure!(
             !dir.join("verified").try_exists()?,
             "verified directory already exists. Start from it without --instant-boot"
@@ -955,8 +1135,15 @@ impl Boot {
         }
         File::open(&dir)?.sync_all()?;
         let local = Source::new(dir.canonicalize()?.display().to_string())?;
-        let (image, statement) = authenticate(&s, genesis, epoch, &local)
-            .or_else(|_| authenticate(&s, genesis, epoch, &remote))?;
+        let (image, statement) = authenticate(&s, genesis, epoch, &local).or_else(|cached| {
+            authenticate(&s, genesis, epoch, &remote).map_err(|remote| {
+                if issue(&remote) == Issue::SourceStalled && issue(&cached) == Issue::Rejected {
+                    cached
+                } else {
+                    remote
+                }
+            })
+        })?;
         let files = image
             .files
             .into_iter()
@@ -970,16 +1157,19 @@ impl Boot {
             scratch,
             remote: Arc::new(remote),
             local,
+            status_tx: tokio::sync::watch::channel(Status::new(
+                files.iter().map(|f| f.count() as u64).sum(),
+            ))
+            .0,
             files,
             dir,
             prefixes: image.prefixes,
             anchor: image.anchor,
             statement,
-            phase: Mutex::new(Phase::Hydrating),
-            error: Mutex::new(None),
+            cancelled: AtomicBool::new(false),
+            publication: Mutex::new(()),
             genesis: genesis.clone(),
             published: std::sync::atomic::AtomicBool::new(false),
-            checked: AtomicU64::new(0),
             failures: AtomicU64::new(0),
             downloaded: AtomicU64::new(0),
             pool: rayon::ThreadPoolBuilder::new().num_threads(24).build()?,
@@ -994,7 +1184,14 @@ impl Boot {
     fn bootstrap(self: &Arc<Self>, dir: &Path, genesis: Genesis) -> Result<()> {
         let f = self.file(BOOTSTRAP)?;
         let raw = f.range(self, 0, f.layout.bytes.try_into()?)?;
-        let (headers, body, receipts): (Vec<u8>, Vec<u8>, Vec<u8>) = serde_json::from_slice(&raw)?;
+        let (headers, body, receipts) =
+            self.decode_bootstrap(&raw).map_err(crate::download::bad)?;
+        let head = headers.last().context("missing checkpoint header")?;
+        self.mount_bootstrap(dir, genesis, &headers, head, body, receipts)
+    }
+
+    fn decode_bootstrap(&self, raw: &[u8]) -> Result<(Vec<BlockHeader>, BlockBody, Vec<Receipt>)> {
+        let (headers, body, receipts): (Vec<u8>, Vec<u8>, Vec<u8>) = serde_json::from_slice(raw)?;
         let headers = Vec::<BlockHeader>::decode(&headers)?;
         let body = BlockBody::decode(&body)?;
         let receipts = Vec::<Receipt>::decode(&receipts)?;
@@ -1022,6 +1219,18 @@ impl Boot {
                     == (head.receipts_root, head.logs_bloom),
             "invalid checkpoint receipts"
         );
+        Ok((headers, body, receipts))
+    }
+
+    fn mount_bootstrap(
+        self: &Arc<Self>,
+        dir: &Path,
+        genesis: Genesis,
+        headers: &[BlockHeader],
+        head: &BlockHeader,
+        body: BlockBody,
+        receipts: Vec<Receipt>,
+    ) -> Result<()> {
         fs::create_dir_all(dir)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -1079,55 +1288,196 @@ impl Boot {
     }
 }
 
-/// Run on a blocking worker before normal L1 initialization.
+/// A verified directory still needs the node's independent verification gate.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Verified(PathBuf),
+    Corrupt,
+    Cancelled,
+}
+
+/// Supervised by auto. Stop the node generation and release all follower
+/// handles before joining on a blocking thread. Dropping requests cancellation
+/// but does not drain the worker. Only a successful join permits a handoff.
+#[must_use]
+pub struct Session {
+    boot: Arc<Boot>,
+    worker: Option<std::thread::JoinHandle<Result<Outcome>>>,
+}
+
+impl Session {
+    pub fn directory(&self) -> &Path {
+        self.boot.scratch.path()
+    }
+
+    pub fn follower(&self) -> Follower {
+        Follower(self.boot.clone())
+    }
+
+    /// Observe the latest state, including the time verification began.
+    /// Copy snapshots before waiting or calling into the session.
+    pub fn status(&self) -> tokio::sync::watch::Receiver<Status> {
+        self.boot.status_tx.subscribe()
+    }
+
+    /// Interrupt retry sleeps and stop scheduling page requests. An audit
+    /// already inside the database has to return before join can complete.
+    pub fn cancel(&self) {
+        let _guard = self
+            .boot
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.boot.cancelled.store(true, Ordering::Release);
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
+        }
+    }
+
+    pub fn join(mut self) -> Result<Outcome> {
+        let result = self
+            .worker
+            .take()
+            .context("missing hydration worker")?
+            .join()
+            .map_err(|_| anyhow::anyhow!("hydration worker panicked"))??;
+        ensure!(
+            Arc::strong_count(&self.boot) == 1,
+            "follower still in use, cannot hand off"
+        );
+        Ok(result)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.worker.is_some() {
+            self.cancel();
+        }
+    }
+}
+
+/// For auto. The epoch must be the exact one selected under local policy.
+/// The selected header is checked against the signed manifest, never accepted
+/// as consensus evidence. Run on a blocking thread.
+pub fn prepare_candidate(
+    candidate: Candidate,
+    genesis: Genesis,
+    epoch: Option<String>,
+    suffix: &Path,
+) -> Result<Session> {
+    let anchor = Anchor::new(
+        genesis.config.chain_id,
+        genesis.get_block().hash(),
+        &candidate.header,
+        candidate.header.compute_block_hash(&NativeCrypto),
+    );
+    let settings = Settings {
+        anchor,
+        source: candidate.source,
+        work: candidate.work,
+        manifest: candidate.manifest,
+        trusted_key: candidate.trusted_key,
+        history_from: candidate.history_from,
+        max_bytes: candidate.max_bytes,
+    };
+    start(
+        settings,
+        genesis,
+        epoch,
+        suffix,
+        candidate.require_publisher_finality,
+    )
+}
+
+/// JSON wrapper for explicit --instant-boot. The node owns the follower
+/// directly and the detached worker stops when the last reader disappears.
 pub fn prepare(
     settings: &Path,
     genesis: Genesis,
     epoch: Option<String>,
     suffix: &Path,
 ) -> Result<(PathBuf, Follower)> {
+    let settings = serde_json::from_reader(File::open(settings)?)?;
+    let mut session = start(settings, genesis, epoch, suffix, false)?;
+    drop(session.worker.take());
+    Ok((session.directory().to_owned(), session.follower()))
+}
+
+fn start(
+    s: Settings,
+    genesis: Genesis,
+    epoch: Option<String>,
+    suffix: &Path,
+    require_finality: bool,
+) -> Result<Session> {
     ensure!(
         suffix
             .components()
             .all(|c| matches!(c, std::path::Component::Normal(_))),
         "invalid network suffix"
     );
-    let s: Settings = serde_json::from_reader(File::open(settings)?)?;
     let boot = Boot::open(s, &genesis, epoch.as_deref(), suffix)?;
-    let base = boot.scratch.path().to_owned();
-    boot.bootstrap(&base.join(suffix), genesis)?;
+    ensure!(
+        !require_finality || boot.statement.finalized,
+        "publisher did not confirm finality"
+    );
+    if let Err(error) = boot.bootstrap(&boot.scratch.path().join(suffix), genesis) {
+        // The DB may have converted a foreground page fault to a string.
+        return Err(match boot.status_tx.borrow().issue {
+            Some(Issue::SourceStalled) => error.context(Unavailable),
+            Some(Issue::Corrupt) => crate::download::bad(error),
+            _ => error,
+        });
+    }
     for file in &boot.files {
         if file.number == 0 || file.layout.name == BOOTSTRAP {
             file.persist(&boot.dir)?;
         }
     }
+    supervise(boot)
+}
+
+fn supervise(boot: Arc<Boot>) -> Result<Session> {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build()?;
     let weak = Arc::downgrade(&boot);
-    std::thread::Builder::new()
+    let worker = std::thread::Builder::new()
         .name("instant-boot".into())
         .spawn(move || {
             let mut retry = 1;
             while let Some(boot) = weak.upgrade() {
+                if boot.cancelled.load(Ordering::Acquire) || Arc::strong_count(&boot) == 1 {
+                    break;
+                }
                 match pool.install(|| boot.hydrate()) {
                     Ok(()) => {
-                        eprintln!(
-                            "Verified snapshot in {}",
-                            boot.dir.join("verified").display()
-                        );
-                        break;
+                        let path = boot.dir.join("verified");
+                        eprintln!("Verified snapshot in {}", path.display());
+                        return Ok(Outcome::Verified(path));
                     }
                     Err(e) => {
-                        if boot.record_failure(&e) {
+                        if boot.cancelled.load(Ordering::Acquire) && issue(&e) != Issue::Corrupt {
+                            ensure!(
+                                !boot.published.load(Ordering::Acquire),
+                                "publication interrupted after rename, inspect verified directory"
+                            );
                             break;
+                        }
+                        if boot.record_failure(&e) {
+                            return Ok(Outcome::Corrupt);
                         }
                     }
                 }
                 drop(boot);
-                std::thread::sleep(Duration::from_secs(retry));
+                std::thread::park_timeout(Duration::from_secs(retry));
                 retry = (2 * retry).min(60);
             }
+            Ok(Outcome::Cancelled)
         })?;
-    Ok((base, Follower(boot)))
+    Ok(Session {
+        boot,
+        worker: Some(worker),
+    })
 }
 
 #[cfg(test)]
@@ -1218,6 +1568,8 @@ mod tests {
             "short write on page 1",
             "not enough memory for the chain's hashes",
             "poisoned lock",
+            "durable writer tainted after failed commit",
+            "Task panicked: writer",
         ] {
             let error = ethrex_storage::error::StoreError::Custom(message.into());
             let wrapped = anyhow::Error::new(error).context(BadSnapshot("import".into()));
@@ -1225,10 +1577,87 @@ mod tests {
         }
         for message in [
             "missing checkpoint",
+            "bad database root in /tmp/poisoned/state",
             "ethrexdb: I/O error: page validation error: checksum mismatch",
         ] {
             assert!(audit_error(anyhow::anyhow!(message)).is::<BadSnapshot>());
         }
+    }
+
+    #[test]
+    fn session_distinguishes_stalls_from_audit_and_drains_on_cancel() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (s, g) = fixture(dir.path())?;
+        let boot = Boot::open(s, &g, Some("one"), Path::new("net"))?;
+        let root = boot.dir.clone();
+        let pack = dir
+            .path()
+            .join(format!("{}.pack", boot.files[0].layout.groups[0]));
+        fs::remove_file(pack)?;
+        let session = supervise(boot)?;
+        let status = session.status();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while status.borrow().issue.is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(status.borrow().issue, Some(Issue::SourceStalled));
+        let reader = session.follower();
+        assert!(reader.0.read(0).is_err());
+        assert_eq!(status.borrow().foreground_failures, 1);
+        drop(reader);
+        session.cancel();
+        assert_eq!(session.join()?, Outcome::Cancelled);
+        assert!(!root.join("verified").exists());
+        cache_file(&root.join("lock"))?.try_lock()?;
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_session_refuses_handoff_with_a_live_reader() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (s, g) = fixture(dir.path())?;
+        let boot = Boot::open(s, &g, Some("one"), Path::new("net"))?;
+        let root = boot.dir.clone();
+        let session = supervise(boot)?;
+        let reader = session.follower();
+        session.cancel();
+        assert!(reader.0.read(0).is_err());
+        assert!(
+            session
+                .join()
+                .unwrap_err()
+                .to_string()
+                .contains("still in use")
+        );
+        assert!(cache_file(&root.join("lock"))?.try_lock().is_err());
+        drop(reader);
+        cache_file(&root.join("lock"))?.try_lock()?;
+        assert!(!root.join("verified").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn session_reports_corruption_and_slow_verification_separately() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (s, g) = fixture(dir.path())?;
+        let boot = Boot::open(s, &g, Some("one"), Path::new("net"))?;
+        boot.set_phase(Phase::Verifying)?;
+        assert_eq!(
+            boot.status_tx.borrow().issue_after(Duration::ZERO),
+            Some(Issue::SlowVerification)
+        );
+        boot.record_failure(&audit_error(ethrexdb::IoError::NoSpace.into()));
+        assert_eq!(
+            boot.status_tx.borrow().issue_after(Duration::ZERO),
+            Some(Issue::LocalIo)
+        );
+        let session = supervise(boot)?;
+        let status = session.status();
+        assert_eq!(session.join()?, Outcome::Corrupt);
+        assert_eq!(status.borrow().phase, Phase::Failed);
+        assert_eq!(status.borrow().issue, Some(Issue::Corrupt));
+        Ok(())
     }
 
     #[test]
@@ -1332,6 +1761,35 @@ mod tests {
         assert_eq!(hold.status()["phase"], "Failed");
         assert!(hold.status()["error"].is_string());
         assert!(!root.join("verified").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn offline_epoch_mismatch_preserves_the_policy_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (s, g) = fixture(dir.path())?;
+        let manifest = s.manifest.clone();
+        let work = s.work.clone();
+        let trusted_key = s.trusted_key.clone();
+        drop(Boot::open(s, &g, Some("one"), Path::new("net"))?);
+        let candidate = Candidate {
+            source: dir.path().join("offline").display().to_string(),
+            work,
+            manifest,
+            trusted_key,
+            header: g.get_block().header,
+            history_from: 0,
+            max_bytes: 1 << 20,
+            require_publisher_finality: true,
+        };
+        let err = prepare_candidate(candidate, g, Some("two".into()), Path::new("net"))
+            .err()
+            .context("wrong epoch accepted")?;
+        assert_eq!(issue(&err), Issue::Rejected);
+        assert!(
+            err.to_string().contains("one") && err.to_string().contains("two"),
+            "{err}"
+        );
         Ok(())
     }
 
