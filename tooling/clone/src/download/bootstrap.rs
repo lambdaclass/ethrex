@@ -163,23 +163,56 @@ pub fn run(
 /// not continue it.
 pub fn clean_up(datadir: &Path) -> Result<bool> {
     let path = Staging::path_for(datadir)?;
-    let is_marked = fs::symlink_metadata(path.join(AUTO)).is_ok();
-    if !is_marked {
-        // One that is new, or whose deletion was interrupted at the very end, holds nothing but its lock.
-        let is_bare = |dir| -> Result<bool> {
-            let mut names = fs::read_dir(dir)?.map(|entry| Ok(entry?.file_name()));
-            names.try_fold(true, |bare, name: Result<_>| Ok(bare && name? == "lock"))
+    let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+    let Some(staging) = is_dir.then(|| open_own(path)).transpose()?.flatten() else {
+        return Ok(false);
+    };
+    delete(&staging, datadir)?;
+    Ok(true)
+}
+
+/// Open the staging directory of automatic clones, and mark it if it is new. Nothing if it is someone
+/// else's, and then nothing in it changes.
+fn open_own(path: PathBuf) -> Result<Option<Staging>> {
+    let is_marked = || fs::symlink_metadata(path.join(AUTO)).is_ok();
+    let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+    if is_dir && !is_marked() && !is_bare(&path)? {
+        return Ok(None);
+    }
+    let staging = Staging::open(path.clone())?;
+    // Someone else's download may have held the lock until now, and have got further.
+    if !is_marked() {
+        if !is_bare(&path)? {
+            return Ok(None);
+        }
+        staging.write(AUTO, AUTO_TEXT)?;
+    }
+    Ok(Some(staging))
+}
+
+/// Whether a staging directory holds nothing but its lock: it is new, or its deletion was interrupted at the
+/// very end. An interruption while the mark was written has left a temporary file with a part of it,
+/// and the lock from before. To be asked before [`Staging::open`] too, as that makes a lock.
+fn is_bare(staging: &Path) -> Result<bool> {
+    let has_lock = fs::symlink_metadata(staging.join("lock")).is_ok();
+    for (path, name, kind) in entries(staging)? {
+        let is_part_of_mark = || -> Result<bool> {
+            Ok(has_lock
+                && is_temporary(&name)
+                && fs::symlink_metadata(&path)?.len() <= AUTO_TEXT.len() as u64
+                && AUTO_TEXT.as_bytes().starts_with(&fs::read(&path)?))
         };
-        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) || !is_bare(&path)? {
+        if !kind.is_file() || name != "lock" && !is_part_of_mark()? {
             return Ok(false);
         }
     }
-    let staging = Staging::open(path)?;
-    if !is_marked {
-        staging.write(AUTO, AUTO_TEXT)?;
-    }
-    delete(&staging, datadir)?;
     Ok(true)
+}
+
+/// Whether [`Staging::write`] can have given a file this name. `tempfile` adds six letters or digits.
+fn is_temporary(name: &str) -> bool {
+    name.strip_prefix(TEMPORARY)
+        .is_some_and(|end| end.len() == 6 && end.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// Delete a staging directory, but nothing that someone else has put there.
@@ -219,7 +252,7 @@ fn contents(staging: &Staging, datadir: &Path) -> Result<Vec<PathBuf>> {
         match name.as_str() {
             AUTO | "lock" => continue,
             "manifest" | "rejected" | "publishing" | SLOTS_FILENAME if kind.is_file() => {}
-            name if name.starts_with(TEMPORARY) && kind.is_file() => {}
+            name if is_temporary(name) && kind.is_file() => {}
             "exchange-1" | "exchange-2" if kind.is_dir() => {
                 if let Some((path, ..)) = entries(&path)?.first() {
                     return Err(foreign(path));
@@ -315,11 +348,8 @@ fn in_staging(
     fresh: &Fresh<'_>,
     starting: &(dyn Fn(&Estimate) + Sync),
 ) -> Result<Outcome> {
-    let staging = Staging::open(Staging::path_for(fresh.datadir)?)?;
-    // It is new, or its deletion was interrupted at the very end.
-    if fs::read_dir(&staging.path)?.count() == 1 {
-        staging.write(AUTO, AUTO_TEXT)?;
-    }
+    let path = Staging::path_for(fresh.datadir)?;
+    let staging = open_own(path.clone())?.ok_or_else(|| foreign(&path))?;
     // A process that ended just before the exchange has put the files of the datadir there.
     let archive = staging.join("archive");
     remove_all(
@@ -555,12 +585,44 @@ fn replace(build: &Path, datadir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::DirBuilderExt;
 
     const HOUR: u64 = 3_600;
     const MAINNET: u64 = 191_200_000_000;
 
     fn mainnet(age: u64, missing: u64, speed: f64) -> Estimate {
         Estimate::new(1, age, (MAINNET, missing), speed, None)
+    }
+
+    #[test]
+    fn an_interrupted_first_write_is_not_in_the_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let datadir = dir.path().join("node");
+        let path = Staging::path_for(&datadir).unwrap();
+        let temporary = path.join(format!("{TEMPORARY}aB3xYz"));
+        for part in ["", &AUTO_TEXT[..9], AUTO_TEXT] {
+            drop(Staging::open(path.clone()).unwrap());
+            fs::write(&temporary, part).unwrap();
+            assert!(clean_up(&datadir).unwrap());
+            assert!(!path.exists() && !clean_up(&datadir).unwrap());
+        }
+        // Without a lock it is not from here, as that comes first.
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        fs::write(&temporary, &AUTO_TEXT[..4]).unwrap();
+        // Neither a clone nor the cleaning up of a later start changes that.
+        assert!(open_own(path.clone()).unwrap().is_none());
+        assert!(!clean_up(&datadir).unwrap());
+        assert!(temporary.exists() && !path.join("lock").exists());
+        fs::remove_dir_all(&path).unwrap();
+        // Anything else there may be someone's, such as the first file of a download by hand.
+        drop(Staging::open(path.clone()).unwrap());
+        let notes = path.join(format!("{TEMPORARY}notes.txt"));
+        for (name, text) in [(&temporary, "{"), (&notes, ""), (&path.join("notes"), "")] {
+            fs::write(name, text).unwrap();
+            assert!(!is_bare(&path).unwrap() && !clean_up(&datadir).unwrap());
+            assert_eq!(fs::read_dir(&path).unwrap().count(), 2);
+            fs::remove_file(name).unwrap();
+        }
     }
 
     #[test]
@@ -628,6 +690,18 @@ mod tests {
         // Killed before the mark was there, or after it was deleted.
         drop(Staging::open(path.clone())?);
         assert!(clean_up(&datadir)? && !path.exists());
+        // Someone's file by the name of the lock, without the mark and with it.
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        for text in [None, Some(AUTO_TEXT)] {
+            if let Some(text) = text {
+                fs::write(path.join(AUTO), text)?;
+            }
+            fs::write(path.join("lock"), "mine")?;
+            let err = clean_up(&datadir).unwrap_err().to_string();
+            assert!(err.contains("it has contents"), "{err}");
+            assert_eq!(fs::read(path.join("lock"))?, b"mine");
+        }
+        fs::remove_dir_all(&path)?;
         let make = |name: &str, text: &str| -> Result<()> {
             let staging = Staging::open(path.clone())?;
             staging.write(name, text)
@@ -656,6 +730,7 @@ mod tests {
             "exchange-1/notes",
             "build/ethrexdb.dat",
             ".tmp-mine",
+            ".ethrex-clone-tmp-notes.txt",
         ] {
             let file = path.join(name);
             let made = !parent(&file).exists();
@@ -704,10 +779,14 @@ mod tests {
         drop(Staging::open(path.clone())?);
         fs::write(path.join(AUTO), "mine")?;
         fs::remove_file(path.join("lock"))?;
-        let made = std::process::Command::new("mkfifo")
-            .arg(path.join("lock"))
-            .status()?;
-        assert!(made.success());
+        // Not with a command: until it runs, a new process holds the locks of the other tests.
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            path.join("lock"),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )?;
         assert!(clean_up(&datadir).is_err());
         // Also with someone at the other end.
         let _reader = File::options()
