@@ -319,6 +319,8 @@ After merge, `import-parallel` runs the ordinary `archive verify` checks over th
 
 Omitting `--consume-eras` retains the source databases and uses the ordinary merge, requiring space for the source eras and assembled output.
 
+`SIGTERM` and Ctrl-C stop `import-parallel` with an error. The era workers and the verification end at once, and a merge before it opens its next era, which can take long. An ordinary merge that was stopped leaves an incomplete output datadir: delete it before running the command again.
+
 #### Partition by cumulative gas
 
 Equal block counts do not imply equal execution work. Empty or light pre-Merge blocks can occupy a long range, while a shorter post-Shanghai range contains most of the gas. A block-count split can leave one worker executing heavy blocks after the others finish. Merge overhead can then make parallel import slower than serial import.
