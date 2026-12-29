@@ -462,6 +462,18 @@ pub fn fatal_shutdown_cause() -> Option<&'static str> {
     FATAL_SHUTDOWN_CAUSE.get().map(String::as_str)
 }
 
+/// Fails if the node is shutting down because a subsystem failed, so that it exits non-zero:
+/// orchestrators (systemd `Restart=on-failure`, Docker restart policies) can then tell a crashed
+/// node from one that was asked to stop.
+pub fn fail_if_fatal_shutdown() -> eyre::Result<()> {
+    match fatal_shutdown_cause() {
+        Some(cause) => Err(eyre::eyre!(
+            "node shut down after a fatal subsystem failure: {cause}"
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Spawns a subsystem whose failure is fatal to the node. On an error raised *before*
 /// shutdown has begun it logs loudly, records the cause (so `main` exits non-zero), and
 /// cancels the node's token so the main loop tears everything down. An error surfacing
