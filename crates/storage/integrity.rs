@@ -494,6 +494,29 @@ fn check_backend(
     check_snapshot(view.as_ref(), opts, root)
 }
 
+/// Checks the chain and reads every history record while blocks go on. Each record has a checksum.
+pub(crate) fn check_live(
+    backend: &dyn crate::api::StorageBackend,
+    opts: &IntegrityOptions,
+) -> Result<IntegrityReport, StoreError> {
+    // The state on disk is behind the executed one. Its block is in the history before it is on disk,
+    // so a view that is taken afterwards has it.
+    let durable = backend
+        .inline_merkle_v2_durable_head_block()
+        .map(|(_, _, root)| root);
+    let view = backend.begin_snapshot_read()?;
+    let report = check_snapshot(view.as_ref(), opts, durable)?;
+    for table in crate::api::tables::TABLES {
+        if crate::backend::ethrexdb_hybrid::is_ethrexdb_state_table(table) {
+            continue;
+        }
+        for row in view.prefix_iterator(table, &[])? {
+            row?;
+        }
+    }
+    Ok(report)
+}
+
 /// Runs the checks against one read view. See [`Store::check_integrity`].
 pub fn check_view(
     view: &dyn StorageReadView,

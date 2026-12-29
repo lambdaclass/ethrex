@@ -15177,8 +15177,15 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         // Reads past the caches, so it sees what is on disk.
         let pages = PosixFileStore::open_read_only(&path)
             .map_err(|err| StoreError::Custom(format!("cannot read the state file: {err}")))?;
+        let replaced = || !Arc::ptr_eq(&state, &self.state_store());
+        if replaced() {
+            return Err(StoreError::Custom("the state was replaced".into()));
+        }
         let started = std::time::Instant::now();
         let (block, audit) = crate::merkle_audit::audit_durable(state.database(), &pages)?;
+        if replaced() {
+            return Err(StoreError::Custom("the state was replaced".into()));
+        }
         info!(
             block = block.number,
             accounts = audit.accounts,

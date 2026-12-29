@@ -5700,7 +5700,7 @@ impl Store {
         Ok((number, hash))
     }
 
-    /// Check pages, bytecode, history records and all headers while blocks go on.
+    /// Check pages, bytecode, every history record and all headers while blocks go on.
     pub fn check_structure(&self) -> Result<(), StoreError> {
         self.backend.audit_state_pages(false)?;
         self.backend.scrub_code_slab_on_disk()?;
@@ -5710,10 +5710,11 @@ impl Store {
             flat: false,
             ..Default::default()
         };
-        let view = self.backend.begin_snapshot_read()?;
-        let report = crate::integrity::check_view(view.as_ref(), &options)?;
+        let report = crate::integrity::check_live(self.backend.as_ref(), &options)?;
         if !report.is_consistent() {
-            return Err(StoreError::Custom(format!("inconsistent database: {report}")));
+            return Err(StoreError::Custom(format!(
+                "inconsistent database: {report}"
+            )));
         }
         Ok(())
     }
@@ -28230,14 +28231,12 @@ pub fn inspect_migrating_db_state(path: &Path) -> Result<MigratingDbState, Store
     }
     // The schema file is written before any other. If a process ended right after it, there is only
     // that file, with the version of either backend.
-    let expected_max_version = if layout.has_ethrexdb_files
-        || layout.has_any_pure_rust()
-        || !layout.has_rocksdb_files
-    {
-        ETHREXDB_STORE_SCHEMA_VERSION
-    } else {
-        STORE_SCHEMA_VERSION
-    };
+    let expected_max_version =
+        if layout.has_ethrexdb_files || layout.has_any_pure_rust() || !layout.has_rocksdb_files {
+            ETHREXDB_STORE_SCHEMA_VERSION
+        } else {
+            STORE_SCHEMA_VERSION
+        };
     match read_store_schema_version(path)? {
         Some(v) if (1..=expected_max_version).contains(&v) => {
             if layout.has_existing_db_artifacts() {

@@ -694,9 +694,7 @@ fn complete(
     // The node has to find the rest out by itself, see `ethrex_storage::verification`.
     let mut record = Verification::new(Method::Clone, &chosen.header, chosen.hash);
     if args.trusted_key.is_some() {
-        for check in [Check::State, Check::Structure] {
-            record.pass(check, chosen.header.number, chosen.hash);
-        }
+        record.pass(Check::State, chosen.header.number, chosen.hash);
     }
     record.write(&build)?;
     let result = serde_json::json!({

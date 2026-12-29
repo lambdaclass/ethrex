@@ -9,6 +9,7 @@ use ethrex_quote_engine::{
     Ahead, Exchange, Feed, Kind, MAKERS, Order, Pool, QuoteEngine, Route, SWAP_GAS, Snapshot,
     State, SwapError,
 };
+use ethrex_storage::{Store, verification::Gate};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 use spawned_concurrency::error::ActorError;
@@ -19,9 +20,19 @@ use tokio::sync::{Semaphore, mpsc::Sender};
 const LEG_GAS: f64 = 120_000.0;
 
 fn snapshot(context: &RpcApiContext) -> Result<Arc<Snapshot>, RpcErr> {
-    engine(context)?.snapshot().ok_or_else(|| {
+    let snapshot = engine(context)?.snapshot().ok_or_else(|| {
         RpcErr::ServerError("no quotes yet; the node has no state for its head".to_string())
-    })
+    })?;
+    // Once more, as the gate may have closed for the state that this snapshot is of.
+    require_verified(&context.storage)?;
+    Ok(snapshot)
+}
+
+/// A state that was downloaded and not checked yet is no base for quotes.
+fn require_verified(storage: &Store) -> Result<(), RpcErr> {
+    storage
+        .require_block_production()
+        .map_err(|error| RpcErr::ServerError(format!("no quotes: {error}")))
 }
 
 fn parse_one<T: DeserializeOwned>(params: &Option<Vec<Box<RawValue>>>) -> Result<T, RpcErr> {
@@ -300,11 +311,13 @@ impl After {
 }
 
 fn engine(context: &RpcApiContext) -> Result<Arc<QuoteEngine>, RpcErr> {
-    context.quotes.clone().ok_or_else(|| {
+    let engine = context.quotes.clone().ok_or_else(|| {
         RpcErr::ServerError(
             "quotes are off; start the node with --quote.pairs or --quote.any".to_string(),
         )
-    })
+    })?;
+    require_verified(&context.storage)?;
+    Ok(engine)
 }
 
 /// Has the engine follow two tokens, if it follows any token and does not know these yet.
@@ -438,6 +451,7 @@ pub(crate) async fn subscribe_route(
     // Tell the current route at once.
     changes.mark_changed();
     let subscription = id.clone();
+    let gate = context.storage.verification_gate().clone();
     tokio::spawn(async move {
         let mut told: Option<Option<Route>> = None;
         loop {
@@ -450,7 +464,7 @@ pub(crate) async fn subscribe_route(
             if let Err(error) = follow(&engine, request.token_in, request.token_out).await {
                 tracing::debug!(%error, "Tokens of a subscription not followed");
             }
-            let Some(snapshot) = engine.snapshot() else {
+            let Some(snapshot) = engine.snapshot().filter(|_| !gate.is_closed()) else {
                 continue;
             };
             // Tenths of a millisecond: not worth another thread.
@@ -523,11 +537,12 @@ pub(crate) async fn subscribe_pools(
         Err(error) => return Ok(Err(error)),
     };
     let subscription = id.clone();
+    let gate = context.storage.verification_gate().clone();
     tokio::spawn(async move {
         tokio::select! {
             () = stop.cancelled() => {}
             () = sender.closed() => {}
-            () = stream_pools(&engine, request.pairs, &subscription, &sender) => {}
+            () = stream_pools(&engine, &gate, request.pairs, &subscription, &sender) => {}
         }
     });
     Ok(Ok(Some(id)))
@@ -536,6 +551,7 @@ pub(crate) async fn subscribe_pools(
 /// Sends the pools and their changes for as long as the engine runs.
 async fn stream_pools(
     engine: &Arc<QuoteEngine>,
+    gate: &Gate,
     pairs: Vec<(Address, Address)>,
     subscription: &str,
     sender: &Sender<String>,
@@ -554,7 +570,7 @@ async fn stream_pools(
             while sender.max_capacity() - sender.capacity() > MAX_WAITING {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            let Some(snapshot) = engine.snapshot() else {
+            let Some(snapshot) = engine.snapshot().filter(|_| !gate.is_closed()) else {
                 break;
             };
             // Up to some milliseconds for hundreds of pools at once.

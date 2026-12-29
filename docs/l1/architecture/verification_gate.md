@@ -13,7 +13,7 @@ it before it has been checked. The gate is one place that decides this for all t
 |---|---|
 | `engine_newPayload` | Executes the block if it can, and answers `SYNCING`. `INVALID` only for faults that do not depend on the state |
 | `engine_forkchoiceUpdated` | Follows the head, answers `SYNCING`, starts no payload |
-| `engine_getPayload`, building, bundles, quotes | Refused |
+| `engine_getPayload`, building, bundles, quotes | Refused. Quote subscriptions pause |
 | `eth_syncing` | An object that says what is still missing |
 
 A consensus client whose execution client answers `SYNCING` is optimistic, so its validators neither
@@ -24,13 +24,16 @@ attest nor propose. No new agreement with consensus clients is needed.
 All checks refer to one block `B`, the snapshot block or the pivot.
 
 1. **Anchor.** The block that the node's own consensus client last named as finalized in a forkchoice
-   update is `B` or has it as an ancestor: the headers from there down to `B` link by their hashes. The
+   update is `B` or has it as an ancestor: the headers from there down to `B` link by their hashes,
+   which are recomputed. The
    word of a publisher or a peer does not count.
 2. **State.** The state root is recomputed from accounts and slots alone and equals the one in the
    header. Every stored Merkle hash equals the recomputed one. A clone does this for `B` before it
    is used. After a snap sync it happens in the background, for the newest state on disk, which was
    executed on that of `B`.
-3. **Structure.** Page allocation, the bytecode of all accounts, history indexes and headers.
+3. **Structure.** Page allocation, the bytecode of all accounts, all headers, and every record of the
+   history with its checksum. This runs in the background for every method. Of `check-db --deep` only the
+   page of the previous state root is left out: that command reports it, but does not fail on it.
 4. **Execution.** 64 canonical blocks after `B` were executed on this state, with matching state
    roots, receipts and gas. They count when they are executed, so nothing runs twice.
 
@@ -38,7 +41,8 @@ Block `B` has to be canonical for all of them. The order does not matter.
 
 ## The record
 
-The file `verification.json` lies next to the database. It names `B`, its state root, the method, and
+The file `verification.json` lies next to the database. It has an ID of its own for each arrival of a
+state, so a check that began before another snap sync does not count for it. It names `B`, its state root, the method, and
 each check that passed with its block, time and ethrex version. It is replaced as a whole, so a crash
 leaves the old or the new one. It is no part of a snapshot, so nobody inherits the word of a publisher.
 

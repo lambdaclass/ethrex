@@ -2,6 +2,7 @@
 //! rid of a state that fails one. See `docs/l1/architecture/verification_gate.md`.
 use crate::labs_self_heal::{DatadirLock, ExpectedDbIdentity, discard_unverified_state};
 use ethrex_common::H256;
+use ethrex_crypto::NativeCrypto;
 use ethrex_storage::{
     Store,
     error::StoreError,
@@ -38,15 +39,17 @@ impl From<StoreError> for Failure {
 pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> {
     let gate = store.verification_gate().clone();
     let mut threads = None;
-    let mut failures = (H256::zero(), [0; Check::ALL.len()]);
+    let mut failures = (String::new(), [0; Check::ALL.len()]);
     loop {
         let record = gate.record().filter(|_| gate.is_closed());
-        if let Some(record) = record.filter(|_| !store.is_snap_sync_active()) {
-            if let Some(reason) = record.failed {
+        // After a failure there is nothing to check until snap sync has brought a new state.
+        let record = record.filter(|record| !record.discarded && !store.is_snap_sync_active());
+        if let Some(record) = record {
+            if let Some(reason) = record.failed.clone() {
                 return Err(reason);
             }
-            if failures.0 != record.block_hash {
-                failures = (record.block_hash, [0; Check::ALL.len()]);
+            if failures.0 != record.id {
+                failures = (record.id.clone(), [0; Check::ALL.len()]);
             }
             let pool = match &threads {
                 Some(pool) => Arc::clone(pool),
@@ -66,7 +69,7 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
                     Ok(None) => continue,
                     Ok(Some((number, hash))) => {
                         let open = gate
-                            .pass(record.block_hash, check, number, hash)
+                            .pass(&record.id, check, number, hash)
                             .map_err(|err| err.to_string())?;
                         info!(
                             ?check,
@@ -92,12 +95,9 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
                     }
                 };
                 // A new snap sync may have replaced the state meanwhile.
-                if gate
-                    .record()
-                    .is_some_and(|now| now.block_hash == record.block_hash)
-                {
+                if gate.record().is_some_and(|now| now.id == record.id) {
                     let reason = format!("{check:?} check: {reason}");
-                    gate.fail(record.block_hash, &reason)
+                    gate.fail(&record.id, &reason)
                         .map_err(|err| err.to_string())?;
                     return Err(reason);
                 }
@@ -169,11 +169,21 @@ fn anchor(store: &Store, record: &Verification) -> Outcome {
         return Ok(None);
     };
     let mut hash = finalized;
+    let mut above = None;
     loop {
         // It may not have been downloaded yet.
         let Some(header) = store.get_block_header_by_hash(hash)? else {
             return Ok(None);
         };
+        // The database names a header by its hash. It came from elsewhere, so do not believe it.
+        if header.compute_block_hash(&NativeCrypto) != hash
+            || above.is_some_and(|above| header.number.checked_add(1) != Some(above))
+        {
+            return Err(Failure::Wrong(format!(
+                "the header of {hash:#x} is not its own"
+            )));
+        }
+        above = Some(header.number);
         if header.number < record.block_number {
             // Not final yet, or it was replaced by blocks without it.
             return Ok(None);
@@ -224,4 +234,59 @@ pub fn discard_failed(
     discard_unverified_state(lock, backend, epoch, identity, &reason)?;
     record.discarded = true;
     record.write(datadir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethrex_common::types::BlockHeader;
+    use ethrex_storage::{EngineType, verification::Method};
+
+    fn header(number: u64, parent_hash: H256) -> (H256, BlockHeader) {
+        let header = BlockHeader {
+            number,
+            parent_hash,
+            ..Default::default()
+        };
+        (header.compute_block_hash(&NativeCrypto), header)
+    }
+
+    #[tokio::test]
+    async fn finality_has_to_lead_to_the_block() -> Result<(), StoreError> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path(), EngineType::EthrexDbPureRust)?;
+        let (first, origin) = header(5, H256::zero());
+        let (next, child) = header(6, first);
+        let (last, grandchild) = header(7, next);
+        let (other, stranger) = header(5, H256::repeat_byte(1));
+        let (fork, fork_child) = header(6, other);
+        let record = Verification::new(Method::Clone, &origin, first);
+        let gate = store.verification_gate();
+        let anchor = |finalized| {
+            gate.set_finalized(finalized);
+            anchor(&store, &record)
+        };
+        // Nothing is known of it yet.
+        assert!(matches!(anchor(last), Ok(None)));
+        store.add_block_header(last, grandchild).await?;
+        assert!(matches!(anchor(last), Ok(None)));
+        store.add_block_header(next, child).await?;
+        store.add_block_header(first, origin.clone()).await?;
+        assert!(matches!(anchor(last), Ok(Some((7, hash))) if hash == last));
+        assert!(matches!(anchor(first), Ok(Some((5, hash))) if hash == first));
+        // Another chain.
+        store.add_block_header(other, stranger).await?;
+        store.add_block_header(fork, fork_child).await?;
+        assert!(matches!(anchor(fork), Err(Failure::Wrong(_))));
+        // A block that the database calls by that hash, with a parent that fits.
+        let (_, forged) = header(6, first);
+        let claimed = H256::repeat_byte(9);
+        store.add_block_header(claimed, forged).await?;
+        assert!(matches!(anchor(claimed), Err(Failure::Wrong(_))));
+        // One that leaves out heights.
+        let (jump, forged) = header(9, next);
+        store.add_block_header(jump, forged).await?;
+        assert!(matches!(anchor(jump), Err(Failure::Wrong(_))));
+        Ok(())
+    }
 }

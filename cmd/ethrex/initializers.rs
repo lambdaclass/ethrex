@@ -488,8 +488,8 @@ async fn init_rpc_api_with_prebound(
     // off for the entire lifetime of an Instant Boot follower.
     let quotes = if !opts.quote_any && opts.quote_pairs.is_empty() {
         None
-    } else if let Err(error) = store.require_block_production() {
-        warn!(%error, "Disabling quotes");
+    } else if store.follower_stop_signal().is_some() {
+        warn!("An Instant Boot follower has no quotes");
         None
     } else {
         let new = if opts.quote_any {

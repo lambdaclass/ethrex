@@ -2075,6 +2075,40 @@ async fn a_node_does_not_start_from_an_old_snapshot() {
     assert!(log(&chain, "older").contains("not clearly faster"));
 }
 
+/// Every record of the history is read, also those that nothing else looks at.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_history_record_is_found() {
+    let chain = Fixture::new(TAIL + 1).await;
+    copy_tree(&chain.path("source"), &chain.path("damaged"));
+    let check = |dir: &str| {
+        let store = Store::new(chain.path(dir), EngineType::EthrexDbPureRust)?;
+        store.check_structure()
+    };
+    check("source").unwrap();
+    let history = chain.path("damaged/chain_history");
+    // Receipts of an early block, which are no part of the header chain.
+    let file = fs::read_dir(&history).unwrap().map(|e| e.unwrap().path());
+    let file = file.max_by_key(|path| fs::metadata(path).unwrap().len());
+    let file = file.unwrap();
+    let mut bytes = fs::read(&file).unwrap();
+    let mut found = 0;
+    for at in (bytes.len() / 8..bytes.len()).step_by(bytes.len() / 16) {
+        let old = bytes[at];
+        bytes[at] ^= 1;
+        fs::write(&file, &bytes).unwrap();
+        found += usize::from(check("damaged").is_err());
+        bytes[at] = old;
+    }
+    println!("{}: {found} damaged bytes found", file.display());
+    assert!(found > 0);
+}
+
+fn ports_answer(node: &Node) -> bool {
+    [node.1, node.2]
+        .iter()
+        .all(|port| std::net::TcpStream::connect(("127.0.0.1", *port)).is_ok())
+}
+
 /// A downloaded state that turns out to be wrong is deleted, and snap sync takes its place, also if
 /// the process is killed at any moment of that.
 #[tokio::test(flavor = "multi_thread")]
@@ -2086,7 +2120,7 @@ async fn a_wrong_state_is_replaced_by_snap_sync() {
     drop(start(&chain, "good", &args));
     let record = Verification::read(&chain.path("good/chain-1729")).unwrap();
     let record = record.unwrap();
-    assert!(record.has_passed(Check::State) && record.has_passed(Check::Structure));
+    assert!(record.has_passed(Check::State));
     assert!(!record.is_verified(), "nothing was executed on it");
     // The same database with other accounts, under a root that looks right.
     let head = chain.head();
@@ -2120,6 +2154,9 @@ async fn a_wrong_state_is_replaced_by_snap_sync() {
     let (node, _) = start(&chain, "spoiled", &args);
     let twice = |text: &str| text.matches("Auth-RPC server listening on").count() == 2;
     wait("spoiled", &twice);
+    // It stays up from here on.
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(ports_answer(&node), "{}", log(&chain, "spoiled"));
     let found = log(&chain, "spoiled");
     assert!(found.contains("Starting again without"), "{found}");
     assert!(!found.contains("looking for a snapshot"), "{found}");

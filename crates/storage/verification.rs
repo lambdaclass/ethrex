@@ -14,9 +14,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub const VERIFICATION_FILENAME: &str = "verification.json";
@@ -62,6 +62,8 @@ pub struct Passed {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verification {
     version: u8,
+    /// Which arrival of a state this is about. The same block can arrive twice.
+    pub id: String,
     pub method: Method,
     /// The first block whose state is here.
     pub block_number: u64,
@@ -75,10 +77,24 @@ pub struct Verification {
     pub discarded: bool,
 }
 
+fn unix_time() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
 impl Verification {
     pub fn new(method: Method, header: &BlockHeader, hash: H256) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = format!(
+            "{}-{}-{}",
+            unix_time().as_nanos(),
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
         Self {
             version: VERSION,
+            id,
             method,
             block_number: header.number,
             block_hash: hash,
@@ -103,9 +119,7 @@ impl Verification {
                 check,
                 block_number,
                 block_hash,
-                unix_seconds: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |now| now.as_secs()),
+                unix_seconds: unix_time().as_secs(),
                 version: env!("CARGO_PKG_VERSION").into(),
             });
         }
@@ -234,38 +248,32 @@ impl Gate {
         Ok(())
     }
 
-    /// Record a check of the state that began at `origin`. The last one opens the gate. Returns
+    /// Record a check of the state whose record has this `id`. The last one opens the gate. Returns
     /// whether it is open, and false for a state that has been replaced.
     pub fn pass(
         &self,
-        origin: H256,
+        id: &str,
         check: Check,
         block_number: u64,
         block_hash: H256,
     ) -> Result<bool, StoreError> {
-        self.change(origin, |record| {
-            record.pass(check, block_number, block_hash)
-        })
+        self.change(id, |record| record.pass(check, block_number, block_hash))
     }
 
-    /// Record that the state that began at `origin` is wrong. The gate stays closed for good.
-    pub fn fail(&self, origin: H256, reason: &str) -> Result<(), StoreError> {
-        self.change(origin, |record| {
+    /// Record that this state is wrong. The gate stays closed for good.
+    pub fn fail(&self, id: &str, reason: &str) -> Result<(), StoreError> {
+        self.change(id, |record| {
             record.failed.get_or_insert_with(|| reason.to_owned());
         })
         .map(drop)
     }
 
-    fn change(
-        &self,
-        origin: H256,
-        change: impl FnOnce(&mut Verification),
-    ) -> Result<bool, StoreError> {
+    fn change(&self, id: &str, change: impl FnOnce(&mut Verification)) -> Result<bool, StoreError> {
         let mut current = self.lock();
         let (Some(datadir), Some(record)) = (&self.datadir, current.as_mut()) else {
             return Ok(false);
         };
-        if record.block_hash != origin {
+        if record.id != id {
             return Ok(false);
         }
         let mut next = record.clone();
@@ -284,14 +292,16 @@ impl Gate {
 mod tests {
     use super::*;
 
-    fn block(number: u64) -> (Verification, H256) {
+    fn block(number: u64) -> (Verification, String, H256) {
         let header = BlockHeader {
             number,
             state_root: H256::from_low_u64_be(number + 100),
             ..Default::default()
         };
         let hash = H256::from_low_u64_be(number);
-        (Verification::new(Method::Clone, &header, hash), hash)
+        let record = Verification::new(Method::Clone, &header, hash);
+        let id = record.id.clone();
+        (record, id, hash)
     }
 
     #[test]
@@ -299,7 +309,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let gate = Gate::open(Some(tmp.path()))?;
         assert!(!gate.is_closed(), "a database without a record is used");
-        let (record, hash) = block(7);
+        let (record, id, hash) = block(7);
         gate.close(record)?;
         for (index, check) in Check::ALL.into_iter().enumerate() {
             assert!(gate.is_closed());
@@ -309,7 +319,7 @@ mod tests {
             assert_eq!(again.record(), gate.record());
             // Twice is not two checks.
             for _ in 0..2 {
-                let open = gate.pass(hash, check, 9, H256::from_low_u64_be(9))?;
+                let open = gate.pass(&id, check, 9, H256::from_low_u64_be(9))?;
                 assert_eq!(open, index == 3);
             }
         }
@@ -322,12 +332,12 @@ mod tests {
     fn a_failure_is_for_good() -> Result<(), StoreError> {
         let tmp = tempfile::tempdir()?;
         let gate = Gate::open(Some(tmp.path()))?;
-        let (record, hash) = block(7);
+        let (record, id, hash) = block(7);
         gate.close(record)?;
-        gate.fail(hash, "wrong root")?;
-        gate.fail(hash, "something later")?;
+        gate.fail(&id, "wrong root")?;
+        gate.fail(&id, "something later")?;
         for check in Check::ALL {
-            assert!(!gate.pass(hash, check, 7, hash)?);
+            assert!(!gate.pass(&id, check, 7, hash)?);
         }
         let again = Gate::open(Some(tmp.path()))?;
         assert!(gate.is_closed() && again.is_closed());
@@ -341,20 +351,21 @@ mod tests {
     fn checks_of_a_replaced_state_do_not_count() -> Result<(), StoreError> {
         let tmp = tempfile::tempdir()?;
         let gate = Gate::open(Some(tmp.path()))?;
-        let ((old, old_hash), (new, new_hash)) = (block(7), block(8));
+        // Even the same block.
+        let ((old, old_id, hash), (new, new_id, _)) = (block(7), block(7));
         gate.close(old)?;
         for check in Check::ALL {
-            gate.pass(old_hash, check, 7, old_hash)?;
+            gate.pass(&old_id, check, 7, hash)?;
         }
         assert!(!gate.is_closed());
         gate.close(new.clone())?;
         for check in Check::ALL {
-            assert!(!gate.pass(old_hash, check, 7, old_hash)?);
+            assert!(!gate.pass(&old_id, check, 7, hash)?);
         }
-        gate.fail(old_hash, "wrong root")?;
+        gate.fail(&old_id, "wrong root")?;
         assert!(gate.is_closed());
         assert_eq!(gate.record(), Some(new));
-        assert!(gate.pass(new_hash, Check::State, 8, new_hash).is_ok());
+        assert!(gate.pass(&new_id, Check::State, 7, hash).is_ok());
         Ok(())
     }
 
@@ -362,7 +373,7 @@ mod tests {
     fn an_unreadable_record_is_not_a_missing_one() -> Result<(), StoreError> {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join(VERIFICATION_FILENAME);
-        let (record, _) = block(7);
+        let (record, ..) = block(7);
         record.write(tmp.path())?;
         let text = std::fs::read_to_string(&path)?;
         for bad in ["", "{}", &text.replace("\"version\": 1", "\"version\": 2")] {
