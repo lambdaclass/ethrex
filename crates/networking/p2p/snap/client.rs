@@ -1524,6 +1524,7 @@ async fn download_account_ranges_inner(
         // P1-4: Align outgoing `GetAccountRange.response_bytes` to <= 1 MiB so even compact slim
         // EOA ranges fit comfortably inside `MAX_ACCEPTED_ACCOUNTS_PER_RESP = 32,768`.
         tuning.response_bytes = tuning.response_bytes.min(MAX_ACCOUNT_RANGE_REQUEST_BYTES);
+        tuning = tuning.hedged_near_the_end(tasks_queue_not_started.len());
 
         // Charge the exact codec-enforced worst-case primary decoded footprint (8 MiB); hedges
         // acquire an additional 8 MiB on demand from the same shared `response_budget`.

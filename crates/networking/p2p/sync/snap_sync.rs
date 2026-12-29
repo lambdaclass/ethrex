@@ -9388,8 +9388,9 @@ pub(crate) fn projected_pivot_overrun(
     elapsed: Duration,
     progress_at_start: f64,
     progress: f64,
+    share: f64,
 ) -> Option<Duration> {
-    let remaining = projected_storage_time(elapsed, progress_at_start, progress)?;
+    let remaining = projected_storage_time(elapsed, progress_at_start, progress, share)?;
     let expected_age = PIVOT_DISTANCE.saturating_mul(*SECONDS_PER_BLOCK);
     rotation_is_worthwhile(
         pivot_timestamp,
@@ -9401,10 +9402,14 @@ pub(crate) fn projected_pivot_overrun(
 }
 
 /// Time the rest of bulk storage takes at the rate of this round, once there is enough of it to tell.
+///
+/// `share` is what storage had of the bytes received in the round. The headers and bytecodes that had
+/// the rest are done early, so the link is free for storage then.
 fn projected_storage_time(
     elapsed: Duration,
     progress_at_start: f64,
     progress: f64,
+    share: f64,
 ) -> Option<Duration> {
     const MIN_ELAPSED: Duration = Duration::from_secs(120);
     const MIN_PROGRESS: f64 = 0.05;
@@ -9413,7 +9418,8 @@ fn projected_storage_time(
     if elapsed < MIN_ELAPSED || done < MIN_PROGRESS {
         return None;
     }
-    Duration::try_from_secs_f64(elapsed.as_secs_f64() * (1.0 - progress).max(0.0) / done).ok()
+    Duration::try_from_secs_f64(elapsed.as_secs_f64() * (1.0 - progress).max(0.0) / done * share)
+        .ok()
 }
 
 /// Whether bulk storage is projected to finish on its pivot, with a tenth to spare. A refresh would
@@ -9424,8 +9430,9 @@ pub(crate) fn rest_fits_on_pivot(
     elapsed: Duration,
     progress_at_start: f64,
     progress: f64,
+    share: f64,
 ) -> bool {
-    projected_storage_time(elapsed, progress_at_start, progress).is_some_and(|remaining| {
+    projected_storage_time(elapsed, progress_at_start, progress, share).is_some_and(|remaining| {
         remaining.mul_f64(1.1) <= usable_pivot_time(now.saturating_sub(pivot_timestamp))
     })
 }
@@ -11208,6 +11215,7 @@ mod block_sync_state_tests {
                 Duration::from_secs(elapsed),
                 start,
                 progress,
+                1.0,
             )
             .is_some()
         };
@@ -11242,11 +11250,21 @@ mod block_sync_state_tests {
                 Duration::from_secs(elapsed),
                 start,
                 progress,
+                1.0,
             )
         };
         // 40% in 400 s leaves 600 s of work, 660 s with the margin.
         assert!(fits(800, 400, 0.0, 0.4), "676 s left");
         assert!(!fits(830, 400, 0.0, 0.4), "646 s left");
+        // Half of what arrived was something else, which is done before: 300 s.
+        assert!(rest_fits_on_pivot(
+            now - 1_100,
+            now,
+            Duration::from_secs(400),
+            0.0,
+            0.4,
+            0.5
+        ));
         // Never while it cannot be told.
         assert!(!fits(430, 119, 0.0, 0.5));
         assert!(!fits(430, 400, 0.0, 0.04));
