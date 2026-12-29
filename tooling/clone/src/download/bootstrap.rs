@@ -45,12 +45,9 @@ const WARM_UP: Duration = Duration::from_secs(1);
 const SNAP_START_SECONDS: f64 = 91.0;
 /// The rest of a snap sync of 1,844 s, by snapshot size. It was limited by a 1 Gbit/s link.
 const SNAP_SECONDS_PER_GB: f64 = (1_844.0 - SNAP_START_SECONDS) / 191.2;
-/// Opening a snapshot with 128 blocks to replay.
-const OPEN_SECONDS_PER_GB: f64 = 60.0 / 191.2;
-/// Checking a downloaded snapshot: 331 s with 32 threads, and 1,115 s with 4 on another machine. One
-/// part of it takes the same time everywhere, and the other is divided among the threads.
-const CHECK_SECONDS_PER_GB: f64 = 219.0 / 191.2;
-const CHECK_THREAD_SECONDS_PER_GB: f64 = 3_584.0 / 191.2;
+/// From the last chunk to a running node, with 128 blocks to replay: 31 s to open the files, 34 s to sync
+/// them, and 13 s for the start. The checks go on behind the gate, as they do after a snap sync.
+const START_SECONDS_PER_GB: f64 = 78.0 / 191.2;
 /// Executing a missing block.
 const SECONDS_PER_BLOCK: f64 = 0.064;
 const SECONDS_PER_SLOT: f64 = 12.0;
@@ -91,7 +88,7 @@ pub struct Estimate {
     /// Bytes still to download.
     pub wire_bytes: u64,
     pub bytes_per_second: f64,
-    /// Checking, opening and catching up.
+    /// Opening, starting and catching up.
     pub work_seconds: f64,
     pub clone_seconds: f64,
     pub snap_sync_seconds: f64,
@@ -104,15 +101,10 @@ impl Estimate {
         (total_bytes, wire_bytes): (u64, u64),
         bytes_per_second: f64,
         snap_sync_seconds: Option<u64>,
-        threads: usize,
     ) -> Self {
         let gigabytes = total_bytes as f64 / 1e9;
         let missed_blocks = age_seconds as f64 / SECONDS_PER_SLOT;
-        // Snap sync is slower on a small machine too, but by how much is not known. So this errs on
-        // its side.
-        let check = CHECK_SECONDS_PER_GB + CHECK_THREAD_SECONDS_PER_GB / threads.max(1) as f64;
-        let work_seconds =
-            gigabytes * (check + OPEN_SECONDS_PER_GB) + missed_blocks * SECONDS_PER_BLOCK;
+        let work_seconds = gigabytes * START_SECONDS_PER_GB + missed_blocks * SECONDS_PER_BLOCK;
         Self {
             block_number,
             age_seconds,
@@ -171,10 +163,22 @@ pub fn run(
 /// not continue it.
 pub fn clean_up(datadir: &Path) -> Result<bool> {
     let path = Staging::path_for(datadir)?;
-    if fs::symlink_metadata(path.join(AUTO)).is_err() {
-        return Ok(false);
+    let is_marked = fs::symlink_metadata(path.join(AUTO)).is_ok();
+    if !is_marked {
+        // One that is new, or whose deletion was interrupted at the very end, holds nothing but its lock.
+        let is_bare = |dir| -> Result<bool> {
+            let mut names = fs::read_dir(dir)?.map(|entry| Ok(entry?.file_name()));
+            names.try_fold(true, |bare, name: Result<_>| Ok(bare && name? == "lock"))
+        };
+        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) || !is_bare(&path)? {
+            return Ok(false);
+        }
     }
-    delete(&Staging::open(path)?, datadir)?;
+    let staging = Staging::open(path)?;
+    if !is_marked {
+        staging.write(AUTO, AUTO_TEXT)?;
+    }
+    delete(&staging, datadir)?;
     Ok(true)
 }
 
@@ -400,7 +404,6 @@ fn attempt(
         ),
         measure_speed(&source, &ready),
         settings.snap_sync_seconds,
-        checking_threads(),
     );
     if !estimate.clone_is_faster() {
         return Ok(Outcome::SnapSync(format!(
@@ -415,13 +418,10 @@ fn attempt(
         let _turn = fresh.exchange.lock().unwrap_or_else(|err| err.into_inner());
         replace(build, datadir)
     };
-    complete(&args, &source, &node, staging, &ready, limit, &publish).map(Outcome::Cloned)
-}
-
-/// The checks run in the global pool, which the operator can limit.
-fn checking_threads() -> usize {
-    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-    rayon::current_num_threads().min(cpus)
+    complete(
+        &args, &source, &node, staging, &ready, limit, &publish, true,
+    )
+    .map(Outcome::Cloned)
 }
 
 /// Bytes per second that the source delivers to as many connections as the download uses.
@@ -560,18 +560,18 @@ mod tests {
     const MAINNET: u64 = 191_200_000_000;
 
     fn mainnet(age: u64, missing: u64, speed: f64) -> Estimate {
-        Estimate::new(1, age, (MAINNET, missing), speed, None, 32)
+        Estimate::new(1, age, (MAINNET, missing), speed, None)
     }
 
     #[test]
     fn a_clone_has_to_be_clearly_faster() {
-        // 1 Gbit/s, where both take about half an hour, and 10 Gbit/s.
+        // 1 Gbit/s, where both take about half an hour, and 10 Gbit/s. Not compressed.
         let slow = mainnet(HOUR, MAINNET, 121e6);
-        assert!((1_970.0..2_000.0).contains(&slow.clone_seconds), "{slow:?}");
+        assert!((1_670.0..1_685.0).contains(&slow.clone_seconds), "{slow:?}");
         assert!((1_840.0..1_850.0).contains(&slow.snap_sync_seconds));
         assert!(!slow.clone_is_faster());
         let fast = mainnet(HOUR, MAINNET, 1_210e6);
-        assert!((560.0..580.0).contains(&fast.clone_seconds), "{fast:?}");
+        assert!((250.0..260.0).contains(&fast.clone_seconds), "{fast:?}");
         assert!(fast.clone_is_faster());
         // Most of it is here already.
         assert!(mainnet(HOUR, MAINNET / 4, 121e6).clone_is_faster());
@@ -587,17 +587,13 @@ mod tests {
         }
         assert!(mainnet(HOUR, 0, 0.0).clone_is_faster());
         // The operator knows better.
-        let known =
-            |seconds| Estimate::new(1, HOUR, (MAINNET, MAINNET), 1_210e6, Some(seconds), 32);
-        assert!(!known(600).clone_is_faster());
-        assert!(known(900).clone_is_faster());
-        // Compressed, over 1 Gbit/s. With 4 threads the checks take longer than the download.
-        let packed =
-            |threads| Estimate::new(1, 0, (MAINNET, 107_730_000_000), 121e6, None, threads);
-        assert!((1_270.0..1_290.0).contains(&packed(32).clone_seconds));
-        assert!(packed(32).clone_is_faster());
-        assert!((2_060.0..2_070.0).contains(&packed(4).clone_seconds));
-        assert!(!packed(4).clone_is_faster());
+        let known = |seconds| Estimate::new(1, HOUR, (MAINNET, MAINNET), 1_210e6, Some(seconds));
+        assert!(!known(300).clone_is_faster());
+        assert!(known(400).clone_is_faster());
+        // Compressed, over 1 Gbit/s.
+        let packed = Estimate::new(1, 0, (MAINNET, 107_730_000_000), 121e6, None);
+        assert!((960.0..975.0).contains(&packed.clone_seconds), "{packed:?}");
+        assert!(packed.clone_is_faster());
     }
 
     #[test]
@@ -618,7 +614,7 @@ mod tests {
         assert!((limit + fast.work_seconds - fast.snap_sync_seconds).abs() < 1.0);
         assert!(limit > MAINNET as f64 / fast.bytes_per_second);
         assert_eq!(
-            Estimate::new(1, 0, (MAINNET, 0), 1.0, Some(1), 32).fetch_limit(),
+            Estimate::new(1, 0, (MAINNET, 0), 1.0, Some(1)).fetch_limit(),
             Duration::from_secs(1)
         );
     }
@@ -629,6 +625,9 @@ mod tests {
         let datadir = tmp.path().join("node");
         let path = Staging::path_for(&datadir)?;
         assert!(!clean_up(&datadir)?);
+        // Killed before the mark was there, or after it was deleted.
+        drop(Staging::open(path.clone())?);
+        assert!(clean_up(&datadir)? && !path.exists());
         let make = |name: &str, text: &str| -> Result<()> {
             let staging = Staging::open(path.clone())?;
             staging.write(name, text)

@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
-use ethrexdb::{Config, Database, PAGE_SIZE, PosixFileStore};
+use ethrexdb::{Config, Database, PAGE_SIZE, PageStore, PosixFileStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -146,9 +146,12 @@ fn timed<T>(phase: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 
 fn open(path: &Path) -> Result<Database> {
-    let store = PosixFileStore::open_read_only_shared_lock(path)?;
+    open_pages(Arc::new(PosixFileStore::open_read_only_shared_lock(path)?))
+}
+
+fn open_pages(pages: Arc<dyn PageStore>) -> Result<Database> {
     let db = Database::open_read_only(
-        Arc::new(store),
+        pages,
         Config::default()
             .cache_bytes(16 * 1024 * 1024)
             .async_checkpoint(false),

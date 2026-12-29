@@ -202,6 +202,17 @@ With `--trusted-key` the client
    statement. Other failures of these checks can have local causes, so the download is kept,
 7. writes its own node record, syncs all files and renames the directory into place.
 
+Steps 4 and 5 begin while the files are still being downloaded. The history and the bytecode come first,
+and the state after them. A check that needs a chunk waits until its hash was found right and it is
+written, and the download fetches that chunk next. The checks read from disk, so they see the same bytes
+as they would afterwards. The bytecode that accounts have is collected by the recomputation of the state
+root, which reads every account anyway.
+
+`ethrex clone download` waits for all of them. A node that starts with `--syncmode auto` does not: it
+stops what is still running once the files are complete, belong to the trusted block, have a replay tail
+that it can execute, and are synced to disk. Then it does the rest behind the [verification
+gate](./verification_gate.md).
+
 `--deep-verify` also decodes everything stored next to the accounts and slots and checks its
 structure. It takes several minutes more.
 
@@ -211,7 +222,7 @@ structure. It takes several minutes more.
 | Headers, bodies and claimed receipts | finalized block | finalized block |
 | Contract code | finalized block | finalized block |
 | Page allocator | built locally | audited |
-| Stored Merkle nodes | built locally | publisher. The database has no check of their hashes, `--deep-verify` checks their structure |
+| Stored Merkle nodes | built locally | recomputed and compared. `--deep-verify` also checks their structure |
 | Transaction lookups, receipts older than claimed, side records | built locally or left out | publisher |
 | Blocks above the snapshot's block (up to 128) | left out | publisher, then executed by the node when it starts |
 
@@ -309,9 +320,9 @@ every client can read, the directory manifest names it in one more field:
 ```
 
 A client that does not know a name stops before it downloads any chunk and asks for an update. A
-node that starts with `--syncmode auto` uses snap sync. A publisher that is too old neither
+node that starts with `--syncmode auto` uses snap sync. A `clone publish` that is too old neither
 publishes nor replaces such a snapshot, and deletes nothing while one is listed or left the index
-recently. Clients from before this field refuse every manifest that has it.
+recently. An old `pack-dir --index` can still replace its entry in a local `index.json`. Clients from before this field refuse every manifest that has it.
 
 The manifest of Instant Boot has the same field with the same meaning. When it stops, its cache
 directory may be there already, without any pages.

@@ -494,6 +494,15 @@ pub trait InlineMerkleV2ProofReader: Send + Sync {
     ) -> Result<InlineMerkleV2Proof, StoreError>;
 }
 
+/// The state on disk, after [`StorageBackend::audit_state`].
+pub struct AuditedState {
+    pub block_number: u64,
+    pub block_hash: ethrex_common::H256,
+    pub state_root: ethrex_common::H256,
+    /// The hashes of all bytecode that its accounts have.
+    pub codes: std::collections::HashSet<ethrex_common::H256>,
+}
+
 /// This trait provides a minimal set of operations required from a database backend.
 /// Implementations should focus on providing efficient access to the underlying storage
 /// without implementing business logic.
@@ -1263,11 +1272,24 @@ pub trait StorageBackend: Debug + Send + Sync {
     }
 
     /// Recompute the state root of the durable state from accounts and slots, and compare every
-    /// stored Merkle hash. Blocks can go on meanwhile. Returns the block's number, hash and root.
-    fn audit_state(
-        &self,
-    ) -> Result<Option<(u64, ethrex_common::H256, ethrex_common::H256)>, StoreError> {
+    /// stored Merkle hash. Blocks can go on meanwhile.
+    fn audit_state(&self) -> Result<Option<AuditedState>, StoreError> {
         Ok(None)
+    }
+
+    /// The hashes of all bytecode that is stored outside of the bytecode file. `stop` ends it with an error.
+    fn codes_in_history(
+        &self,
+        _stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<std::collections::HashSet<ethrex_common::H256>, StoreError> {
+        Ok(Default::default())
+    }
+
+    /// The hashes of all bytecode that accounts of the newest state have.
+    fn live_account_codes(
+        &self,
+    ) -> Result<std::collections::HashSet<ethrex_common::H256>, StoreError> {
+        Ok(Default::default())
     }
 
     /// Offline-only scan for contracts referring to unavailable bytecode.

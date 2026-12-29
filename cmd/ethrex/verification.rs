@@ -6,11 +6,16 @@ use ethrex_crypto::NativeCrypto;
 use ethrex_storage::{
     Store,
     error::StoreError,
-    verification::{Check, Verification},
+    verification::{Check, Method, Verification},
 };
 use std::{
+    collections::HashSet,
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -85,17 +90,48 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
                 Some(pool) => Arc::clone(pool),
                 None => threads.insert(Arc::new(pool()?)).clone(),
             };
+            let begin = |check, codes: Codes| {
+                let (work, origin, pool) = (store.clone(), record.clone(), pool.clone());
+                tokio::task::spawn_blocking(move || perform(&work, &origin, check, codes, &pool))
+            };
+            let is_due = |tries: &[Tries; Check::ALL.len()], check| {
+                let index = Check::ALL.iter().position(|one| *one == check);
+                !record.has_passed(check) && !index.is_some_and(|index| tries[index].is_waiting())
+            };
+            // These two read different things for minutes, and the first one finds what the second one needs
+            // in the end.
+            let mut structure = None;
+            let mut found = None;
+            if is_due(&tries.1, Check::State)
+                && is_due(&tries.1, Check::Structure)
+                && !cancel.is_cancelled()
+            {
+                let (send, receive) = mpsc::channel();
+                found = Some(send);
+                structure = Some(begin(
+                    Check::Structure,
+                    Codes::Wanted(receive, cancel.clone()),
+                ));
+            }
             for (index, check) in Check::ALL.into_iter().enumerate() {
-                let tries = &mut tries.1[index];
-                if record.has_passed(check) || tries.is_waiting() || cancel.is_cancelled() {
+                let is_running = check == Check::Structure && structure.is_some();
+                if !is_running && !is_due(&tries.1, check) || cancel.is_cancelled() {
                     continue;
                 }
-                let (work, origin, pool) = (store.clone(), record.clone(), pool.clone());
-                let result = tokio::task::spawn_blocking(move || {
-                    pool.install(|| perform(&work, &origin, check))
-                })
-                .await
-                .unwrap_or_else(|err| Err(StoreError::Custom(err.to_string()).into()));
+                let tries = &mut tries.1[index];
+                let task = match structure.take_if(|_| is_running) {
+                    Some(task) => task,
+                    None => begin(
+                        check,
+                        match found.take_if(|_| check == Check::State) {
+                            Some(send) => Codes::Found(send),
+                            None => Codes::None,
+                        },
+                    ),
+                };
+                let result = task
+                    .await
+                    .unwrap_or_else(|err| Err(StoreError::Custom(err.to_string()).into()));
                 let reason = match result {
                     Ok(None) => continue,
                     Ok(Some((number, hash))) => {
@@ -155,7 +191,7 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
 
 /// For the checks that take minutes. Blocks are executed at the same time.
 fn pool() -> Result<rayon::ThreadPool, String> {
-    let threads = std::thread::available_parallelism().map_or(1, |all| (all.get() / 4).max(1));
+    let threads = std::thread::available_parallelism().map_or(1, |all| (all.get() / 2).max(1));
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|index| format!("verify-{index}"))
@@ -163,7 +199,21 @@ fn pool() -> Result<rayon::ThreadPool, String> {
         .map_err(|err| err.to_string())
 }
 
-fn perform(store: &Store, record: &Verification, check: Check) -> Outcome {
+/// The hashes of all bytecode that accounts have go from the check of the state to the one of the
+/// structure. If that fails or finds nothing, the other one reads the accounts itself.
+enum Codes {
+    None,
+    Found(mpsc::Sender<HashSet<H256>>),
+    Wanted(mpsc::Receiver<HashSet<H256>>, CancellationToken),
+}
+
+fn perform(
+    store: &Store,
+    record: &Verification,
+    check: Check,
+    codes: Codes,
+    pool: &rayon::ThreadPool,
+) -> Outcome {
     let (number, hash) = (record.block_number, record.block_hash);
     // Until snap sync has published the block there is nothing to check.
     if store.get_canonical_block_hash_sync(number)? != Some(hash) {
@@ -172,16 +222,34 @@ fn perform(store: &Store, record: &Verification, check: Check) -> Outcome {
     match check {
         Check::Anchor => anchor(store, record),
         Check::Execution => execution(store, number),
-        Check::State => state(store, number),
+        Check::State => pool.install(|| state(store, number, codes)),
         Check::Structure => {
-            store.check_structure()?;
+            pool.install(|| {
+                // The other methods made the history themselves.
+                if record.method == Method::Clone {
+                    store.check_history_to(number, hash, record.history_from)?;
+                }
+                store.check_records()
+            })?;
+            // Never wait in the pool: the check of the state needs its threads.
+            let codes = match codes {
+                Codes::Wanted(codes, cancel) => {
+                    let codes = codes.recv().ok();
+                    if codes.is_none() && cancel.is_cancelled() {
+                        return Ok(None);
+                    }
+                    codes
+                }
+                _ => None,
+            };
+            pool.install(|| store.check_account_codes(codes))?;
             Ok(Some((number, hash)))
         }
     }
 }
 
 /// The newest state on disk, which has to be the one of block `first` or of a later one.
-fn state(store: &Store, first: u64) -> Outcome {
+fn state(store: &Store, first: u64, codes: Codes) -> Outcome {
     // This takes minutes, so look first whether the state on disk can count.
     let on_disk = store.inline_merkle_v2_durable_head_block();
     if !on_disk.is_some_and(|(on_disk, ..)| on_disk >= first) {
@@ -195,8 +263,15 @@ fn state(store: &Store, first: u64) -> Outcome {
         Err(err) => return Err(err.into()),
     };
     // After a reorg, look again.
-    let on_chain = store.get_canonical_block_hash_sync(checked.0)? == Some(checked.1);
-    Ok((on_chain && checked.0 >= first).then_some(checked))
+    let (number, hash) = (checked.block_number, checked.block_hash);
+    if store.get_canonical_block_hash_sync(number)? != Some(hash) || number < first {
+        return Ok(None);
+    }
+    if let Codes::Found(found) = codes {
+        // Nobody may want them any more.
+        let _ = found.send(checked.codes);
+    }
+    Ok(Some((number, hash)))
 }
 
 /// The executed blocks of the canonical chain after the first one. Each had the state root,
@@ -255,6 +330,76 @@ fn anchor(store: &Store, record: &Verification) -> Outcome {
     }
 }
 
+/// The start of this process failed because of a snapshot, which is noted. Another start will do without.
+static FAILED_START: AtomicBool = AtomicBool::new(false);
+
+pub fn start_failed_on_a_snapshot() -> bool {
+    FAILED_START.load(Ordering::Relaxed)
+}
+
+/// A start failed. If its database is a snapshot whose files were not all checked yet, look whether they
+/// are the reason, as no start would get to the checks then. A setting or this machine can be the reason as
+/// well, so the data is only given up for what is wrong in it. This takes minutes on Mainnet. If the start
+/// got as far as opening the `store`, its state is checked too.
+pub fn blame_snapshot(datadir: &Path, store: Option<&Store>, error: &str) {
+    let Ok(Some(mut record)) = Verification::read(datadir) else {
+        return;
+    };
+    if record.method != Method::Clone
+        || record.failed.is_some()
+        || (record.has_passed(Check::Structure) && record.has_passed(Check::State))
+        || ethrex_storage::mentions_local_failure(error)
+    {
+        return;
+    }
+    warn!("The start failed. Checking the files of the snapshot that it used");
+    let checked = check_files(datadir).and_then(|()| match store.map(Store::check_state) {
+        Some(Err(err)) => Err(err),
+        _ => Ok(()),
+    });
+    let wrong = match checked {
+        Ok(()) => {
+            warn!(
+                "The files of the snapshot are fine, so it is kept. The reason is something else, such as a setting. If you want to give it up anyway, delete it with `ethrex removedb`"
+            );
+            return;
+        }
+        Err(err) if err.is_local_failure() || store.is_some_and(Store::needs_restart) => {
+            warn!("Could not check the files of the snapshot: {err}");
+            return;
+        }
+        Err(err) => err,
+    };
+    record.failed = Some(format!("the node could not start with it: {wrong}"));
+    match record.write(datadir) {
+        Ok(()) => FAILED_START.store(true, Ordering::Relaxed),
+        Err(err) => warn!("Could not note that the snapshot is wrong: {err}"),
+    }
+}
+
+/// What a start reads before the checks can run. Their own files, whatever the settings
+/// say.
+fn check_files(datadir: &Path) -> Result<(), StoreError> {
+    use ethrex_storage::{
+        ETHREXDB_CODE_FILENAME, EthrexDbStateIntegrity, offline_import::HistoryArchive,
+    };
+    ethrex_storage::verify_pure_rust_history_readonly(datadir)?;
+    let history = HistoryArchive::open(datadir)?;
+    history.verify_pointers()?;
+    match ethrex_storage::validate_ethrexdb_state_file_readonly(datadir) {
+        EthrexDbStateIntegrity::Ok { .. } => {}
+        EthrexDbStateIntegrity::CorruptResettable { reason } => {
+            return Err(StoreError::Custom(reason));
+        }
+        // Such as missing permissions. What it says about the data was looked at before the first start.
+        EthrexDbStateIntegrity::HardError { reason } => {
+            warn!("Could not check the state file: {reason}");
+            return Err(StoreError::ReadError);
+        }
+    }
+    history.verify_code(&datadir.join(ETHREXDB_CODE_FILENAME))
+}
+
 /// Whether the node has to use snap sync, because the state that it had downloaded was wrong. This
 /// holds until a snap sync has replaced it.
 pub fn needs_snap_sync(datadir: &Path) -> Result<bool, StoreError> {
@@ -291,7 +436,7 @@ pub fn discard_failed(
 mod tests {
     use super::*;
     use ethrex_common::types::BlockHeader;
-    use ethrex_storage::{EngineType, verification::Method};
+    use ethrex_storage::EngineType;
 
     fn header(number: u64, parent_hash: H256) -> (H256, BlockHeader) {
         let header = BlockHeader {
@@ -335,8 +480,8 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let mut store = Store::new(tmp.path(), EngineType::EthrexDbPureRust)?;
         store.add_initial_state(Default::default()).await?;
-        assert!(matches!(state(&store, 0), Ok(Some((0, _)))));
-        assert!(matches!(state(&store, 1), Ok(None)));
+        assert!(matches!(state(&store, 0, Codes::None), Ok(Some((0, _)))));
+        assert!(matches!(state(&store, 1, Codes::None), Ok(None)));
         Ok(())
     }
 

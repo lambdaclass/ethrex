@@ -11895,18 +11895,33 @@ fn verify_code_slab_file_identity_and_extent(
 pub(crate) fn verify_snapshot_code_floor(
     view: &dyn StorageReadView,
     path: &Path,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Result<bool, StoreError> {
     let Some(raw) = view.get(MISC_VALUES, CODE_SLAB_FLOOR_META_KEY)? else {
         return Ok(false);
     };
     let (bytes, codes, digest) = decode_code_slab_floor(&raw)?;
-    verify_code_slab_durable_prefix_readonly(path, bytes, codes, digest)?;
+    verify_code_slab_prefix_unless(path, bytes, codes, digest, stop)?;
     Ok(bytes != 0
         && path
             .metadata()
             .map_err(|e| StoreError::Custom(format!("failed to stat snapshot slab: {e}")))?
             .len()
             == bytes)
+}
+
+struct StoppableRead<'a> {
+    file: &'a std::fs::File,
+    stop: &'a std::sync::atomic::AtomicBool,
+}
+
+impl std::io::Read for StoppableRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(std::io::Error::other("the check was stopped"));
+        }
+        self.file.read(buf)
+    }
 }
 
 /// Bytes read ahead while a bytecode file is checked.
@@ -12134,6 +12149,18 @@ fn verify_code_slab_durable_prefix_readonly(
     floor_codes: u64,
     expected_digest: Option<[u8; 32]>,
 ) -> Result<[u8; 32], StoreError> {
+    let never = Default::default();
+    verify_code_slab_prefix_unless(code_path, floor_bytes, floor_codes, expected_digest, &never)
+}
+
+/// [`verify_code_slab_durable_prefix_readonly`], which ends with an error soon after `stop` is set.
+fn verify_code_slab_prefix_unless(
+    code_path: &Path,
+    floor_bytes: u64,
+    floor_codes: u64,
+    expected_digest: Option<[u8; 32]>,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<[u8; 32], StoreError> {
     use std::io::{BufReader, Read};
     const CODE_MAGIC: &[u8; 8] = b"EDBCODE1";
     const CODE_HEADER_LEN: usize = 64;
@@ -12205,7 +12232,8 @@ fn verify_code_slab_durable_prefix_readonly(
             // Entries of an earlier check are of no use from here on.
             CheckedCodeSlab::lock().take();
             let may_keep = stamp.is_some_and(CodeSlabStamp::is_settled);
-            let mut br = BufReader::with_capacity(CODE_READ_BYTES, &file);
+            let reader = StoppableRead { file: &file, stop };
+            let mut br = BufReader::with_capacity(CODE_READ_BYTES, reader);
             let mut hdr = [0u8; CODE_HEADER_LEN];
             br.read_exact(&mut hdr).map_err(|e| {
                 StoreError::Custom(format!(
@@ -15390,25 +15418,14 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             return Ok(());
         }
         let audit = database.audit_allocator().map_err(map_db_err)?;
-        let known =
-            audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages;
-        // The first two pages are the roots.
-        if known != audit.next_id.saturating_sub(2) {
-            return Err(StoreError::Custom(format!(
-                "state file: {known} of {} pages are in use or free",
-                audit.next_id.saturating_sub(2)
-            )));
-        }
-        Ok(())
+        crate::merkle_audit::check_page_count(&audit)
     }
 
     fn scrub_history_records(&self) -> Result<(), StoreError> {
         self.history.scrub_history_records()
     }
 
-    fn audit_state(
-        &self,
-    ) -> Result<Option<(u64, ethrex_common::H256, ethrex_common::H256)>, StoreError> {
+    fn audit_state(&self) -> Result<Option<crate::api::AuditedState>, StoreError> {
         let state = self.state_store();
         let path = self.verified_op_dir()?.join(ETHREXDB_STATE_FILENAME);
         // Reads past the caches, so it sees what is on disk.
@@ -15419,7 +15436,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             return Err(StoreError::Custom("the state was replaced".into()));
         }
         let started = std::time::Instant::now();
-        let (block, audit) = crate::merkle_audit::audit_durable(state.database(), &pages)?;
+        let (block, audit, codes) = crate::merkle_audit::audit_durable(state.database(), &pages)?;
         if replaced() {
             return Err(StoreError::Custom("the state was replaced".into()));
         }
@@ -15431,11 +15448,49 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             seconds = started.elapsed().as_secs(),
             "Recomputed the state root and every stored Merkle hash"
         );
-        Ok(Some((
-            block.number,
-            ethrex_common::H256(block.hash.0),
-            ethrex_common::H256(block.state_root.0),
-        )))
+        Ok(Some(crate::api::AuditedState {
+            block_number: block.number,
+            block_hash: ethrex_common::H256(block.hash.0),
+            state_root: ethrex_common::H256(block.state_root.0),
+            codes: codes.into_iter().map(ethrex_common::H256).collect(),
+        }))
+    }
+
+    fn codes_in_history(
+        &self,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<std::collections::HashSet<ethrex_common::H256>, StoreError> {
+        let view = self.history.begin_read()?;
+        view.prefix_iterator(ACCOUNT_CODES, &[])?
+            .map(|row| {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(StoreError::Custom("the check was stopped".into()));
+                }
+                let (key, _) = row?;
+                let key: &[u8; 32] = key
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| StoreError::Custom("a bytecode row has a malformed key".into()))?;
+                Ok(ethrex_common::H256(*key))
+            })
+            .collect()
+    }
+
+    fn live_account_codes(
+        &self,
+    ) -> Result<std::collections::HashSet<ethrex_common::H256>, StoreError> {
+        let mut codes = std::collections::HashSet::new();
+        let store = self.state_store();
+        let snapshot = store.database().begin_read(At::Head).map_err(map_db_err)?;
+        snapshot
+            .visit_live_accounts(|_, state| {
+                if state.code_hash != ethrexdb::EMPTY_KECCAK_HASH {
+                    codes.insert(ethrex_common::H256(state.code_hash.0));
+                }
+                Ok(())
+            })
+            .map_err(map_db_err)?;
+        Ok(codes)
     }
 
     fn verify_live_account_code(&self) -> Result<(), StoreError> {
