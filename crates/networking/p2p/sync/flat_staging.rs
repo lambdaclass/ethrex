@@ -1481,6 +1481,8 @@ pub struct SnapFlatStaging {
     /// overlay flush is in flight outside the shard write lock, even when quiescent). Storage needs
     /// no counterpart: in-flight storage entries stay visible in `StorageShard::flushing_overlay`.
     acct_phys_epoch: [AtomicU64; SHARD_COUNT],
+    /// Raised with every change of an account, see [`Self::account_gen`].
+    account_gen: AtomicU64,
 }
 
 fn io_err(msg: impl Into<String>) -> SyncError {
@@ -1680,6 +1682,7 @@ impl SnapFlatStaging {
             retired_committed_files: Mutex::new(Vec::new()),
             byte_shard_gen: std::array::from_fn(|_| AtomicU64::new(0)),
             acct_phys_epoch: std::array::from_fn(|_| AtomicU64::new(0)),
+            account_gen: AtomicU64::new(0),
         })
     }
 
@@ -1852,6 +1855,7 @@ impl SnapFlatStaging {
             retired_committed_files: Mutex::new(Vec::new()),
             byte_shard_gen: std::array::from_fn(|_| AtomicU64::new(0)),
             acct_phys_epoch: std::array::from_fn(|_| AtomicU64::new(0)),
+            account_gen: AtomicU64::new(0),
         }))
     }
 
@@ -1977,6 +1981,17 @@ impl SnapFlatStaging {
             .filter(|r| r.max_account >= lo && r.min_account <= hi)
             .count();
         Ok((accounts, storage))
+    }
+
+    /// Differs from an earlier value if any account was written, replaced or deleted since. Changes of
+    /// storage slots do not count.
+    pub fn account_gen(&self) -> u64 {
+        self.account_gen.load(Ordering::SeqCst)
+    }
+
+    /// Call under the write lock of the shard, together with the change.
+    fn bump_account_gen(&self) {
+        self.account_gen.fetch_add(1, Ordering::SeqCst);
     }
 
     #[inline]
@@ -2538,6 +2553,16 @@ impl SnapFlatStaging {
         Ok(())
     }
 
+    /// Writes what is only in memory to runs, and syncs every run that is not synced yet.
+    fn sync_all_runs(&self) -> Result<(), SyncError> {
+        self.flush_all_overlays()?;
+        let _drain_guard = self
+            .fd_drain_lock
+            .lock()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+        self.drain_all_shards_unsynced_fds_to_cap(0)
+    }
+
     /// Drain excess retained unsynced writing FDs across ALL 16 account + 16 storage shards down
     /// to `fd_cap` per shard. Acquires only brief leaf shard read/write locks (never `io_locks`),
     /// so it is deadlock-free even when invoked while holding another shard's `io_lock`.
@@ -2988,6 +3013,7 @@ impl SnapFlatStaging {
             guard.runs.sort_by_key(|r| r.seq);
             guard.runs_epoch = guard.runs_epoch.wrapping_add(1);
             self.bump_byte_shard_mask(&touched_bytes);
+            self.bump_account_gen();
             guard.runs.len()
         };
         if let Some(cap) = self.headroom_run_cap_for_runs(runs_len) {
@@ -3175,6 +3201,7 @@ impl SnapFlatStaging {
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
             guard.overlay.insert(account_hash, Some(state));
             self.bump_byte_shard_gen(account_hash.0[0]);
+            self.bump_account_gen();
             guard.overlay.len() >= ACCOUNT_OVERLAY_FLUSH_LIMIT
         };
         if needs_flush {
@@ -3200,6 +3227,7 @@ impl SnapFlatStaging {
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
             guard.overlay.insert(account_hash, Some(state));
             self.bump_byte_shard_gen(account_hash.0[0]);
+            self.bump_account_gen();
             guard.overlay.len() >= ACCOUNT_OVERLAY_FLUSH_LIMIT
         };
         if needs_flush {
@@ -3245,6 +3273,7 @@ impl SnapFlatStaging {
                 }
             }
             self.bump_byte_shard_mask(&touched_bytes);
+            self.bump_account_gen();
             guard.overlay.len() >= ACCOUNT_OVERLAY_FLUSH_LIMIT
         };
         if needs_flush {
@@ -7438,12 +7467,23 @@ impl StreamingV6BulkCoordinator {
         // for them if they already are that many, see `build_rest_in_background`),
         // and propagate any authoritative staging compaction/durability/reader error fail-closed.
         let drain_t0 = Instant::now();
-        if self.draining {
-            self.join_bg_workers();
-        } else {
-            self.stop_and_join_bg_workers();
-        }
+        // Nothing writes to the staging area any more except the workers, which merge runs, so most of
+        // it can be synced while they build. Step 3 syncs what they add.
+        let staging = Arc::clone(&self.staging);
+        let synced = std::thread::scope(|scope| {
+            let sync = std::thread::Builder::new()
+                .name("v6-staging-sync".into())
+                .spawn_scoped(scope, || staging.sync_all_runs())
+                .map_err(|err| io_err(format!("start the sync of the staging area: {err}")));
+            if self.draining {
+                self.join_bg_workers();
+            } else {
+                self.stop_and_join_bg_workers();
+            }
+            sync?.join().unwrap_or(Err(SyncError::FlatStatePoisoned))
+        });
         self.take_staging_error()?;
+        synced?;
         let drain_ms = u64::try_from(drain_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         // Step 2: Unwrap the sole `ShardedBulkLoadSession` owner to read its planned `max_workers`.
@@ -7463,15 +7503,7 @@ impl StreamingV6BulkCoordinator {
         // Step 3: Flush overlays, drain retained unsynced FDs, and size the per-shard run limit to
         // live FD headroom for actual `session.max_workers()` (P1-4).
         let compact_t0 = Instant::now();
-        self.staging.flush_all_overlays()?;
-        {
-            let _drain_guard = self
-                .staging
-                .fd_drain_lock
-                .lock()
-                .map_err(|_| SyncError::FlatStatePoisoned)?;
-            self.staging.drain_all_shards_unsynced_fds_to_cap(0)?;
-        }
+        self.staging.sync_all_runs()?;
         let (soft_limit, open_fds) = probe_fd_limits_atomic();
         let planned_workers = session.max_workers();
         let ingest_run_limit = compute_ingest_run_limit_for_workers(
@@ -16040,5 +16072,58 @@ mod tests {
         st.acct_phys_epoch[2].fetch_add(1, Ordering::SeqCst);
         assert!(st.byte_shard_has_pending_overlay(0x26));
         assert!(!st.byte_shard_has_pending_overlay(0x36));
+    }
+
+    #[test]
+    fn only_changes_of_accounts_make_an_early_root_outdated() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = SnapFlatStaging::open_fresh(dir.path().join("staging")).unwrap();
+        let acct = H256::repeat_byte(0x25);
+        let shard = shard_for_account(acct);
+        let state = |nonce| AccountState {
+            nonce,
+            ..Default::default()
+        };
+        let root = |st: &SnapFlatStaging| st.build_account_hash_index(2).unwrap().0;
+        let mut last = (st.account_gen(), root(&st));
+        let mut changed = |what: &str| {
+            let now = (st.account_gen(), root(&st));
+            assert_ne!(now.0, last.0, "{what}: generation");
+            assert_ne!(now.1, last.1, "{what}: root");
+            last = now;
+        };
+
+        st.write_account_batch(shard, vec![(acct, state(1))])
+            .unwrap();
+        changed("batch");
+        st.upsert_account(acct, state(2)).unwrap();
+        changed("upsert");
+        st.upsert_account_releasing_caches(
+            &mut AccountShardReaderCache::new(),
+            &mut StorageShardReaderCache::new(),
+            acct,
+            state(3),
+        )
+        .unwrap();
+        changed("upsert with caches");
+        st.delete_account_range(acct, acct, None, |_| Ok(()))
+            .unwrap();
+        changed("delete");
+
+        st.upsert_account(acct, state(4)).unwrap();
+        let before = (st.account_gen(), root(&st));
+        let slot = H256::repeat_byte(0x77);
+        st.upsert_slot(acct, slot, U256::one()).unwrap();
+        st.write_storage_batch(shard, vec![(acct, slot, U256::from(2))])
+            .unwrap();
+        st.clear_accounts_storage_for_replacement_batch(shard, &[acct])
+            .unwrap();
+        st.sync_all_runs().unwrap();
+        assert_eq!((st.account_gen(), root(&st)), before);
+        let accounts = st.account_shards[shard].read().unwrap();
+        let storage = st.storage_shards[shard].read().unwrap();
+        assert!(!accounts.runs.is_empty());
+        assert!(accounts.runs.iter().all(|r| r.pending_sync_file.is_none()));
+        assert!(storage.runs.iter().all(|r| r.pending_sync_file.is_none()));
     }
 }
