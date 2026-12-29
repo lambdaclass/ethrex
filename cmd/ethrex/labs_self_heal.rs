@@ -17,6 +17,7 @@
 
 use ethrex_p2p::sync::SyncMode;
 use ethrex_storage::error::StoreError;
+use ethrex_storage::verification::Verification;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -2383,7 +2384,7 @@ pub fn is_corrupt_reset_eligible_for_datadir(
     datadir: &Path,
     expected_sync_mode: &str,
 ) -> Result<bool, StoreError> {
-    if expected_sync_mode != "snap" {
+    if expected_sync_mode != "snap" || Verification::protects(datadir)? {
         return Ok(false);
     }
     if let Some(meta) = read_storage_meta_checked(datadir)?
@@ -2672,6 +2673,13 @@ fn atomic_transition_wipe_and_write_meta(
     reason: &str,
 ) -> Result<(), StoreError> {
     let datadir = lock.datadir();
+    // Every automatic deletion comes through here. `ethrex removedb` does not.
+    if Verification::protects(datadir)? {
+        return Err(StoreError::Custom(format!(
+            "not deleting the database in {}, whose operator asked for its verification: {reason}. Delete it with `ethrex removedb` if it is no longer needed",
+            datadir.display()
+        )));
+    }
     // Validate identity symlink safety AND reserved pure-Rust history/trash/staging ownership
     // BEFORE durably publishing `.ethrex_transition_in_progress`, so a refused wipe can NEVER
     // leave an armed transition marker behind on disk.
@@ -4198,6 +4206,34 @@ mod tests {
                 expected: 5,
             }
         ));
+    }
+
+    /// Starts that fail while an operator's own database is verified say nothing about it.
+    #[test]
+    fn a_database_under_verification_is_never_reset() {
+        use ethrex_storage::verification::{Check, Method};
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("ethrexdb.dat");
+        fs::write(&state, "state").unwrap();
+        let hash = ethrex_common::H256::repeat_byte(1);
+        let mut record = Verification::new(Method::Existing, &Default::default(), hash);
+        let lock = DatadirLock::try_acquire(tmp.path()).unwrap();
+        for failed in [None, Some("wrong root".to_owned())] {
+            record.failed = failed;
+            record.write(tmp.path()).unwrap();
+            assert!(!is_corrupt_reset_eligible_for_datadir(tmp.path(), "snap").unwrap());
+            let result = execute_crash_loop_reset(&lock, "ethrexdb-pure", None, 9, 3);
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("asked for its verification"), "{error}");
+            assert_eq!(fs::read(&state).unwrap(), b"state");
+        }
+        // Afterwards it is a database like any other.
+        record.failed = None;
+        for check in Check::ALL {
+            record.pass(check, 0, hash);
+        }
+        record.write(tmp.path()).unwrap();
+        assert!(is_corrupt_reset_eligible_for_datadir(tmp.path(), "snap").unwrap());
     }
 
     #[test]

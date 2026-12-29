@@ -178,6 +178,13 @@ impl Verification {
         self.failed.is_some() && self.method.is_download()
     }
 
+    /// Whether an operator asked to verify their own database, and that is not done. Nothing may delete
+    /// it by itself then: a start that fails can have to do with the check.
+    pub fn protects(datadir: &Path) -> Result<bool, StoreError> {
+        let record = Self::read(datadir)?;
+        Ok(record.is_some_and(|record| !record.method.is_download() && !record.is_verified()))
+    }
+
     /// Delete the record of a database that is deleted, unless the reason was a failed check.
     pub fn forget(datadir: &Path) -> std::io::Result<()> {
         if Self::read(datadir).is_ok_and(|r| r.is_some_and(|r| r.is_failed_download())) {

@@ -81,16 +81,24 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
             if tries.0 != record.id {
                 tries = (record.id.clone(), Default::default());
             }
-            let pool = match &threads {
-                Some(pool) => Arc::clone(pool),
-                None => threads.insert(Arc::new(pool()?)).clone(),
+            if threads.is_none() {
+                match pool() {
+                    Ok(pool) => threads = Some(Arc::new(pool)),
+                    Err(err) => warn!("No threads for the verification, trying again: {err}"),
+                }
+            }
+            let checks = if threads.is_some() {
+                &Check::ALL[..]
+            } else {
+                &[]
             };
-            for (index, check) in Check::ALL.into_iter().enumerate() {
+            for (index, check) in checks.iter().copied().enumerate() {
+                let Some(pool) = threads.clone() else { break };
                 let tries = &mut tries.1[index];
                 if record.has_passed(check) || tries.is_waiting() || cancel.is_cancelled() {
                     continue;
                 }
-                let (work, origin, pool) = (store.clone(), record.clone(), pool.clone());
+                let (work, origin) = (store.clone(), record.clone());
                 let result = tokio::task::spawn_blocking(move || {
                     pool.install(|| perform(&work, &origin, check))
                 })
