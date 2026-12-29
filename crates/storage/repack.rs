@@ -1,0 +1,456 @@
+//! Offline rewrite of an EthrexDB datadir into a new, smaller one.
+//!
+//! The state goes into a fresh file with denser pages, the bytecode into a compressed one, and the
+//! chain history is copied. The source is only read. Nothing replaces it: the caller swaps the
+//! directories after checking the result.
+//!
+//! Only the datadir of a node that stopped cleanly is accepted. Whatever a node would finish or
+//! repair when it starts is refused, because the copy would lose the trace of it.
+
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::{DirBuilder, OpenOptions};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use ethrexdb::{BulkConfig, CodeSlab, Config, Database, PosixFileStore};
+use tracing::info;
+
+use crate::backend::ethrexdb_hybrid::{bind_repacked_code_slab, verify_code_slab_floor_readonly};
+use crate::error::StoreError;
+use crate::{CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, Store, StoreConfig};
+
+const STATE: &str = "ethrexdb.dat";
+const CODE: &str = "ethrexdb.code";
+/// Not copied: written anew here or by the node.
+const REBUILT: [&str; 7] = [
+    STATE,
+    "ethrexdb.dat.lidx",
+    "ethrexdb.dat.sflt",
+    "ethrexdb.dat.hotpages",
+    CODE,
+    "ethrexdb.code.cidx",
+    "ethrexdb.hotpages",
+];
+/// Empty files, created anew: closing a copy's source would release the lock held on it.
+const LOCKS: [&str; 2] = ["LOCK", DATADIR_LOCK_FILENAME];
+/// Left in a datadir, or its parent, while startup moves a database into its network's folder.
+const MIGRATION_MARKER: &str = ".ethrex_migration_in_progress";
+/// The node's `l3hot64m` empty-slot filter.
+const FILTER_BYTES: usize = 64 * 1024 * 1024;
+const FILTER_FINGERPRINT_BITS: u8 = 7;
+
+/// How full to make the pages of the new state file, from 0 to 1.
+#[derive(Clone, Copy, Debug)]
+pub struct PageFill {
+    /// Leaves with free space take new rows without splitting, but cost space and reads.
+    pub leaf: f64,
+    pub branch: f64,
+}
+
+impl Default for PageFill {
+    /// Room for about four new rows in a leaf.
+    fn default() -> Self {
+        Self {
+            leaf: 0.95,
+            branch: 0.97,
+        }
+    }
+}
+
+/// Bytes of the state and bytecode files before and after.
+#[derive(Clone, Copy, Debug)]
+pub struct RepackReport {
+    pub state: (u64, u64),
+    pub code: (u64, u64),
+}
+
+/// Write the datadir `src` to `dst`, which must not exist and not lie inside `src`.
+///
+/// The state file appears last, once its root matched the source's. A directory without one is
+/// what a failed run left, and no node opens it.
+pub fn repack_datadir(src: &Path, dst: &Path, fill: PageFill) -> Result<RepackReport, StoreError> {
+    let bulk = BulkConfig {
+        target_leaf_fill: fill.leaf,
+        target_branch_fill: fill.branch,
+        ..BulkConfig::default()
+    };
+    bulk.validate().map_err(custom)?;
+    let src = &src.canonicalize()?;
+    let dst = &resolve_new_dir(dst)?;
+    if dst.starts_with(src) || src.starts_with(dst) {
+        return refuse(format!("{} overlaps {}", dst.display(), src.display()));
+    }
+
+    // Shared locks on the datadir, its state and bytecode, so that no node starts on the source. The
+    // mount also refuses unfinished sync and an unknown schema, and writes nothing.
+    let (mounted, _) = Store::open_read_only_strict_with_config(src, StoreConfig::default(), None)?;
+    // The mount reads the history without a lock of its own. This is the one its writers take.
+    let _history = crate::acquire_history_lock_guard(src)?;
+    let entries = entries_to_copy(src)?;
+    if mounted.pending_l2_rewind()?.is_some() {
+        return refuse("an L2 rewind is unfinished; start the node once".into());
+    }
+    if mounted.has_pending_canonical_staging()? {
+        return refuse(
+            "a sync is about to publish its chain; let it finish, then stop the node".into(),
+        );
+    }
+    if let Some(path) = crate::configured_external_code_slab_paths(src)?.first() {
+        return refuse(format!(
+            "the bytecode is outside the datadir, in {}",
+            path.display()
+        ));
+    }
+    // Nothing of what the history calls durable is missing in the file, and nothing of what is in the
+    // file is missing in the index, which says what to copy.
+    verify_code_slab_floor_readonly(src, &src.join(CODE))?;
+    let source_code = CodeSlab::open_read_only(&src.join(CODE), 0).map_err(custom)?;
+    source_code.scrub_all().map_err(custom)?;
+    let codes = source_code.hashes_in_file_order();
+    let store = PosixFileStore::open_read_only_shared_lock(src.join(STATE)).map_err(custom)?;
+    let source = Database::open_read_only(Arc::new(store), config()).map_err(custom)?;
+
+    // Fails if it exists, so two runs never share one.
+    create_private_dir(dst)?;
+    info!("Copying the chain history");
+    for name in entries {
+        if LOCKS.iter().any(|lock| name == *lock) {
+            create_file(&dst.join(&name))?.sync_all()?;
+        } else if name == CHAIN_HISTORY_SUBDIR {
+            copy_history(&src.join(&name), &dst.join(&name))?;
+        } else {
+            copy_file(&src.join(&name), &dst.join(&name))?;
+        }
+    }
+    sync_dir(dst)?;
+    if let Some(parent) = dst.parent() {
+        sync_dir(parent)?;
+    }
+
+    info!("Compressing the bytecode");
+    let code_path = dst.join(CODE);
+    let code = CodeSlab::open_or_create_compressed(&code_path, 0).map_err(custom)?;
+    let stats = code
+        .bulk_load(codes.iter().map(|&hash| {
+            let code = source_code.get(hash)?;
+            code.map(|code| (hash, code))
+                .ok_or(ethrexdb::DbError::StateUnavailable)
+        }))
+        .map_err(custom)?;
+    if stats.num_codes != codes.len() as u64 {
+        return refuse(format!(
+            "wrote {} of {} bytecodes",
+            stats.num_codes,
+            codes.len()
+        ));
+    }
+    drop(code);
+    bind_repacked_code_slab(dst, &code_path)?;
+
+    info!("Rewriting the state");
+    let state_path = dst.join(STATE);
+    let state = source.migrate_to_v6(&state_path, bulk).map_err(custom)?;
+    let source_filter = filter_path(&src.join(STATE));
+    build_filter(&source, &source_filter, &state_path, FILTER_BYTES)?;
+    let report = RepackReport {
+        state: (state.source_bytes, state.target_bytes),
+        code: (source_code.stats().data_bytes, stats.data_bytes),
+    };
+    info!(?report, "Wrote the new datadir");
+    drop(mounted);
+    Ok(report)
+}
+
+fn custom(error: impl std::fmt::Display) -> StoreError {
+    StoreError::Custom(error.to_string())
+}
+
+fn refuse<T>(why: String) -> Result<T, StoreError> {
+    Err(StoreError::Custom(format!("cannot repack: {why}")))
+}
+
+fn config() -> Config {
+    Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .async_checkpoint(false)
+}
+
+/// `path` with everything that exists of it resolved. `path` itself must not exist.
+fn resolve_new_dir(path: &Path) -> Result<PathBuf, StoreError> {
+    let path = std::path::absolute(path)?;
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+        Ok(_) => return refuse(format!("{} exists", path.display())),
+    }
+    let mut existing = path.as_path();
+    let mut missing = Vec::new();
+    let resolved = loop {
+        match existing.symlink_metadata() {
+            Ok(_) => break existing.canonicalize()?,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let (Some(parent), Some(Component::Normal(name))) =
+            (existing.parent(), existing.components().next_back())
+        else {
+            return refuse(format!("{} is not a plain path", path.display()));
+        };
+        missing.push(name.to_owned());
+        existing = parent;
+    };
+    Ok(missing
+        .iter()
+        .rev()
+        .fold(resolved, |dir, name| dir.join(name)))
+}
+
+/// Names in `src` to copy. Refuses whatever says that a node has something left to do, and every
+/// file of the database or of L2 that this module does not know how to carry over.
+fn entries_to_copy(src: &Path) -> Result<Vec<std::ffi::OsString>, StoreError> {
+    if let Some(base) = src.parent()
+        && base.join(MIGRATION_MARKER).symlink_metadata().is_ok()
+    {
+        return refuse(format!(
+            "a datadir migration in {} is unfinished",
+            base.display()
+        ));
+    }
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let (name, kind) = (entry.file_name(), entry.file_type()?);
+        let text = name.to_string_lossy();
+        let is_rebuilt = REBUILT.contains(&text.as_ref());
+        let is_unknown = ["ethrexdb.", ".ethrex_", "rollup_store", "checkpoint_batch_"]
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
+            && !is_rebuilt
+            && text != DATADIR_LOCK_FILENAME;
+        if is_unknown {
+            return refuse(format!(
+                "{text} is unfinished or unsupported; start the node and stop it cleanly, L2 nodes \
+                 are not supported"
+            ));
+        }
+        let expected = if text == CHAIN_HISTORY_SUBDIR {
+            kind.is_dir()
+        } else {
+            kind.is_file()
+        };
+        if !expected {
+            return refuse(format!(
+                "{text} is not a regular file; move it out of the datadir"
+            ));
+        }
+        if !is_rebuilt {
+            found.push(name);
+        }
+    }
+    if !found.iter().any(|name| name == CHAIN_HISTORY_SUBDIR) {
+        return refuse("there is no chain history".into());
+    }
+    Ok(found)
+}
+
+fn copy_history(src: &Path, dst: &Path) -> Result<(), StoreError> {
+    create_private_dir(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        // The history lost writes after a disk error.
+        if !entry.file_type()?.is_file() || is_taint(&name) {
+            return refuse(format!("unexpected {}", entry.path().display()));
+        }
+        copy_file(&entry.path(), &dst.join(&name))?;
+    }
+    sync_dir(dst)
+}
+
+fn is_taint(name: &OsStr) -> bool {
+    name.to_string_lossy().contains("taint")
+}
+
+/// Create a file for the owner only, as `node.key` may be among them.
+fn create_file(path: &Path) -> Result<std::fs::File, StoreError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    Ok(options.open(path)?)
+}
+
+/// The sync goes through the descriptor that wrote, which is the one that learns of a failed write.
+fn copy_file(src: &Path, dst: &Path) -> Result<(), StoreError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        rustix::fs::OFlags::NOFOLLOW.bits() as i32,
+    );
+    let mut out = create_file(dst)?;
+    std::io::copy(&mut options.open(src)?, &mut out)?;
+    out.sync_all()?;
+    Ok(())
+}
+
+/// Create `dir`, which must not exist, for the owner only. Its parents get the usual mode.
+fn create_private_dir(dir: &Path) -> Result<(), StoreError> {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)?;
+    Ok(())
+}
+
+fn sync_dir(dir: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// The `.sflt` next to a state file.
+fn filter_path(state_path: &Path) -> PathBuf {
+    let mut path = state_path.as_os_str().to_owned();
+    path.push(".sflt");
+    path.into()
+}
+
+/// Give the new state file a filter for the same contracts as the source's. A node learns from the
+/// blocks it executes which contracts those are, and keeps the filter it finds. So without one to
+/// go by there is none, and the node makes its own.
+fn build_filter(
+    source: &Database,
+    source_filter: &Path,
+    state_path: &Path,
+    max_bytes: usize,
+) -> Result<(), StoreError> {
+    let found = source.load_storage_filter(source_filter).map_err(custom)?;
+    if found.is_none() {
+        info!("The source has no current empty-slot filter, the node will build one");
+        return Ok(());
+    }
+    // All storage fits into the filter if it does not name contracts.
+    let contracts = source.storage_filter_contracts().unwrap_or_default();
+    let store = PosixFileStore::open(state_path).map_err(custom)?;
+    let db = Database::open(Arc::new(store), config()).map_err(custom)?;
+    let built = db
+        .build_storage_filter_l3_hot_for(max_bytes, FILTER_FINGERPRINT_BITS, &contracts)
+        .map_err(custom)?;
+    info!(?found, ?built, "Built the empty-slot filter");
+    if !db
+        .save_storage_filter(&filter_path(state_path))
+        .map_err(custom)?
+    {
+        return refuse("the empty-slot filter was not saved".into());
+    }
+    db.shutdown().map_err(custom)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use ethrexdb::key::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, SlotHash, U256, keccak256};
+    use ethrexdb::{AccountHash, AccountState, At, BulkError, EthrexStateStore};
+
+    const SMALL: usize = 8 * 1024;
+
+    fn account(i: u64) -> AccountHash {
+        AccountHash(keccak256(&i.to_be_bytes()))
+    }
+
+    fn slot(i: u64, s: u64) -> SlotHash {
+        SlotHash(keccak256(&[i.to_be_bytes(), s.to_be_bytes()].concat()))
+    }
+
+    /// A small filter holds one of the contracts 0 and 41. 1 to 40 have a few slots each.
+    fn write_state(path: &Path) {
+        let mut rows: Vec<_> = (0..42u64)
+            .map(|i| {
+                let slots = match i {
+                    0 => 4_000,
+                    41 => 3_800,
+                    _ => 30,
+                };
+                let mut storage: Vec<_> = (0..slots)
+                    .map(|s| (slot(i, s), U256::from_u64(s + 1)))
+                    .collect();
+                storage.sort_by_key(|(slot, _)| *slot);
+                let state = AccountState {
+                    nonce: 1,
+                    balance: U256::from_u64(i),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                };
+                (account(i), state, storage)
+            })
+            .collect();
+        rows.sort_by_key(|(account, ..)| *account);
+        let (store, ..) = EthrexStateStore::bulk_load_v6_streaming_path(
+            path,
+            config(),
+            1,
+            keccak256(b"block"),
+            BulkConfig::default(),
+            rows.into_iter().map(Ok::<_, BulkError>),
+        )
+        .unwrap();
+        store.shutdown().unwrap();
+    }
+
+    fn open(path: &Path) -> Database {
+        Database::open(Arc::new(PosixFileStore::open(path).unwrap()), config()).unwrap()
+    }
+
+    /// The copy covers the contracts the source had chosen, not the largest one. A filter that does
+    /// not belong to the source's state is not used at all.
+    #[test]
+    fn a_filter_keeps_the_contracts_of_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let [src, dst, other] = ["src.dat", "dst.dat", "other.dat"].map(|n| dir.path().join(n));
+        for path in [&src, &dst, &other] {
+            write_state(path);
+        }
+        let chosen: Vec<_> = (1..41).map(account).collect();
+        let source = open(&src);
+        source
+            .build_storage_filter_l3_hot_for(SMALL, 7, &chosen)
+            .unwrap();
+        assert!(source.save_storage_filter(&filter_path(&src)).unwrap());
+
+        build_filter(&source, &filter_path(&src), &dst, SMALL).unwrap();
+        let copy = open(&dst);
+        assert!(
+            copy.load_storage_filter(&filter_path(&dst))
+                .unwrap()
+                .is_some()
+        );
+        let covered = copy.storage_filter_contracts().unwrap();
+        assert!(chosen.iter().all(|contract| covered.contains(contract)));
+        let snapshot = copy.begin_read(At::Head).unwrap();
+        for i in 0..42 {
+            for s in 0..30 {
+                let value = snapshot.storage(account(i), slot(i, s)).unwrap();
+                assert_eq!(value, Some(U256::from_u64(s + 1)));
+            }
+            assert_eq!(snapshot.storage(account(i), slot(i, 9_999)).unwrap(), None);
+        }
+
+        // `other` has another identity than `src`.
+        std::fs::copy(filter_path(&src), dir.path().join("foreign.sflt")).unwrap();
+        let foreign = open(&other);
+        std::fs::remove_file(filter_path(&dst)).unwrap();
+        build_filter(&foreign, &dir.path().join("foreign.sflt"), &dst, SMALL).unwrap();
+        assert!(!filter_path(&dst).exists());
+    }
+}

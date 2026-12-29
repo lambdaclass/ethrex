@@ -100,6 +100,8 @@ pub mod migrations;
 pub mod offline_import;
 mod recent_headers;
 pub mod reorg_marker;
+#[cfg(feature = "ethrexdb")]
+pub mod repack;
 pub mod rlp;
 pub mod slot_hashes;
 pub mod speculative_block;
