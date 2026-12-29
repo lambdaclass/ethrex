@@ -2661,7 +2661,20 @@ pub async fn init_l1(
 
     blockchain.warm_up_for_execution();
 
-    let effective_syncmode = if opts.dev {
+    // Before the recovery, which can go back to genesis and hide that there were blocks. And before the
+    // start counts as one that may fail: trouble with the record is no reason to reset the database.
+    if opts.verify_database {
+        #[cfg(feature = "ethrexdb")]
+        // An Instant Boot follower downloads its state, and has it verified like any other download.
+        if !is_memory_datadir(&datadir) && store.follower_stop_signal().is_none() {
+            crate::verification::verify_existing(&store, &datadir, had_blocks).await?;
+        }
+        #[cfg(not(feature = "ethrexdb"))]
+        eyre::bail!("--verify-database needs a binary built with the `ethrexdb` feature");
+    }
+
+    // As in `init_rpc_api`.
+    let effective_syncmode = if opts.dev || store.verification_gate().protects_database() {
         SyncMode::Full
     } else {
         opts.syncmode.clone()
@@ -2686,18 +2699,6 @@ pub async fn init_l1(
     // operational DB read error here (in either Full or Snap mode) can never increment the
     // crash-loop counter without protected restoration, and reuse the result during regeneration.
     let snap_recovery_in_progress = store.is_snap_recovery_in_progress()?;
-
-    // Before the recovery, which can go back to genesis and hide that there were blocks. And before the
-    // start counts as one that may fail: trouble with the record is no reason to reset the database.
-    if opts.verify_database {
-        #[cfg(feature = "ethrexdb")]
-        // An Instant Boot follower downloads its state, and has it verified like any other download.
-        if !is_memory_datadir(&datadir) && store.follower_stop_signal().is_none() {
-            crate::verification::verify_existing(&store, &datadir, had_blocks).await?;
-        }
-        #[cfg(not(feature = "ethrexdb"))]
-        eyre::bail!("--verify-database needs a binary built with the `ethrexdb` feature");
-    }
 
     let should_generate_fkv = effective_syncmode == SyncMode::Full && !snap_recovery_in_progress;
 

@@ -2553,30 +2553,42 @@ async fn an_older_database_is_verified_on_request() {
     let store = Store::new(&reorged, EngineType::EthrexDbPureRust).unwrap();
     // A check of the replaced block that ends only now says nothing.
     let replaced_block = record(&reorged).unwrap();
-    assert!(
-        !store
-            .fail_verification(&replaced_block, "wrong root")
+    assert_eq!(
+        store
+            .note_check(&replaced_block, Err("wrong root"))
             .await
-            .unwrap()
+            .unwrap(),
+        None
     );
+    // Nor does it open the gate, whatever has passed before.
+    let last = (Check::Anchor, TIP as u64, chain.head().hash());
+    let gate = store.verification_gate().clone();
+    for check in [Check::State, Check::Structure, Check::Execution] {
+        assert!(!gate.pass(&replaced_block.id, check, 0, old).unwrap());
+    }
+    let replaced_block = record(&reorged).unwrap();
+    assert_eq!(
+        store.note_check(&replaced_block, Ok(last)).await.unwrap(),
+        None
+    );
+    assert!(gate.is_closed());
     assert_eq!(record(&reorged), Some(replaced_block.clone()));
     assert!(store.verify_after_reorg().await.unwrap());
-    assert!(
-        !store
-            .fail_verification(&replaced_block, "wrong root")
-            .await
-            .unwrap()
+    assert_eq!(
+        store.note_check(&replaced_block, Ok(last)).await.unwrap(),
+        None
     );
     assert!(!store.verify_after_reorg().await.unwrap());
     assert!(record(&reorged).is_some_and(|r| {
         chain.blocks[r.block_number as usize - 1].hash() == r.block_hash && r.passed.is_empty()
     }));
     let block_now = record(&reorged).unwrap();
-    assert!(
+    assert_eq!(
         store
-            .fail_verification(&block_now, "wrong root")
+            .note_check(&block_now, Err("wrong root"))
             .await
-            .unwrap()
+            .unwrap(),
+        Some(false)
     );
     assert!(record(&reorged).unwrap().failed.is_some());
     drop(store);
@@ -2677,6 +2689,8 @@ async fn an_older_database_is_verified_on_request() {
         history.flush().unwrap();
     }
     // Nor if that start fails before it can write the record, and the next one is not asked again.
+    // The request is there first, or the start would refuse the directory in the way before it notes one.
+    Verification::request(&stuck).unwrap();
     fs::create_dir(stuck.join("verification.json.tmp")).unwrap();
     failed(run_node(&chain, "stuck", &ask), "verification.json");
     assert!(Verification::protects(&stuck).unwrap());
@@ -2697,6 +2711,21 @@ async fn an_older_database_is_verified_on_request() {
         assert_eq!(fs::read(&mine).unwrap(), b"mine");
     }
     assert_eq!(record(&chain.path("named/chain-1729")), None);
+    fs::remove_file(&mine).unwrap();
+    let mine = chain.path("named/chain-1729/verification.json.tmp");
+    fs::write(&mine, "mine").unwrap();
+    failed(run_node(&chain, "named", &ask), "is in the way");
+    assert_eq!(fs::read(&mine).unwrap(), b"mine");
+    // Nothing prepares another way to sync than the one it uses until then.
+    copy_tree(&chain.path("node"), &chain.path("witness"));
+    let args = [ask[0].clone(), "--syncmode=witness".into()];
+    drop(start(&chain, "witness", &args));
+    let found = log(&chain, "witness");
+    assert!(
+        !found.contains("Instant Sync (--syncmode witness) enabled"),
+        "{found}"
+    );
+    assert!(record(&chain.path("witness/chain-1729")).is_some());
     // An L2 could not use its database any more.
     copy_tree(&chain.path("node"), &chain.path("rollup"));
     let rollup = chain.path("rollup/chain-1729");

@@ -186,8 +186,15 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
                 let reason = match result {
                     Ok(None) => continue,
                     Ok(Some((number, hash))) => {
-                        match gate.pass(&record.id, check, number, hash) {
-                            Ok(open) => {
+                        match store.note_check(&record, Ok((check, number, hash))).await {
+                            Ok(None) => {
+                                info!(
+                                    ?check,
+                                    "The block of this check was replaced, so its result does not count"
+                                );
+                                *tries = Tries::default();
+                            }
+                            Ok(Some(open)) => {
                                 info!(?check, block = number, "The {subject} passed a check");
                                 if open {
                                     info!(
@@ -219,9 +226,9 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
                 // the last step has failed. A new snap sync may have replaced the state meanwhile.
                 let reason = format!("{check:?} check: {reason}");
                 loop {
-                    let err = match store.fail_verification(&record, &reason).await {
-                        Ok(true) => return Err(reason),
-                        Ok(false) => {
+                    let err = match store.note_check(&record, Err(&reason)).await {
+                        Ok(Some(_)) => return Err(reason),
+                        Ok(None) => {
                             info!(
                                 ?check,
                                 "The block of this check was replaced, so its failure does not count"
@@ -545,6 +552,14 @@ pub fn request_if_needed(datadir: &Path) -> Result<bool, StoreError> {
         }
         // Before anything changes. If a crash left the history so that it has to be repaired first, opening the
         // database finds out.
+        // Without a record or a request there has been no write of one that a crash could have interrupted.
+        let temporary = datadir.join(ethrex_storage::verification::VERIFICATION_TEMPORARY_FILENAME);
+        if temporary.symlink_metadata().is_ok() {
+            return Err(StoreError::Custom(format!(
+                "{} is in the way of --verify-database, which would replace it. Move or delete it first",
+                temporary.display()
+            )));
+        }
         let history = ethrex_storage::offline_import::HistoryArchive::open(datadir);
         match history.and_then(|history| history.is_snap_recovery_in_progress()) {
             Ok(false) => {}
