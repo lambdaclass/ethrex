@@ -3023,7 +3023,8 @@ async fn collect_ancestry_canonical_entries(
 /// Adds one chain of blocks and makes its last block the canonical head. Returns the
 /// number of blocks in the chain, including any that were already stored.
 ///
-/// If a block fails, the error is returned and the head stays where it was. The blocks
+/// If a block fails, the error is returned and the head stays where it was, or, in a file too
+/// long to be taken back, at the last chunk before (see [`import_chain_v2_bounded`]). The blocks
 /// ahead of the failed one stay in the store, and become canonical once a later chain
 /// builds on them: a chain makes canonical every stored block below it, down to the
 /// first one that already is.
@@ -3068,10 +3069,10 @@ async fn import_chain(
 ///   (`<= window - 1` blocks), executes the entire file before publishing FCU once (preserving
 ///   strict file-level head immutability on failure) and derives canonical mappings strictly from
 ///   the final head's actual ancestry.
-/// - For files exceeding the atomic rollback window, refuses partial canonical publication by
-///   default unless `ETHREX_IMPORT_ALLOW_PARTIAL=1` is explicitly set to opt into resumable
-///   chunked import (which requires strictly contiguous linear ancestry and commits canonical/safe/
-///   finalized + durable checkpoints at each chunk boundary).
+/// - Longer files cannot be taken back as a whole. They have to be one linear chain, which is checked
+///   first, and are imported in chunks. Each chunk becomes canonical, safe, finalized and durable, so
+///   after a failure the head is the last block of the chunk before, and the same import goes on from
+///   there. `ETHREX_IMPORT_ALLOW_PARTIAL=0` refuses such files instead.
 async fn import_chain_v2_bounded(
     store: &Store,
     blockchain: &Blockchain,
@@ -3138,16 +3139,16 @@ async fn import_chain_v2_bounded(
         }
     }
 
-    let allow_partial = std::env::var("ETHREX_IMPORT_ALLOW_PARTIAL")
+    let refuse_partial = std::env::var("ETHREX_IMPORT_ALLOW_PARTIAL")
         .ok()
-        .is_some_and(|v| v.trim() == "1");
+        .is_some_and(|v| v.trim() == "0");
 
     // The first block of a short import that its checks reject.
     let mut rejected: Option<ChainError> = None;
     if remaining.len() > max_unsealed {
-        if !allow_partial {
+        if refuse_partial {
             return Err(ChainError::Custom(format!(
-                "chain file has {} non-canonical blocks which exceeds EthrexDB's atomic rollback window ({} blocks); refusing partial canonical advance on failure (set ETHREX_IMPORT_ALLOW_PARTIAL=1 for resumable chunked import)",
+                "chain file has {} non-canonical blocks which exceeds EthrexDB's atomic rollback window ({} blocks); refusing it, as ETHREX_IMPORT_ALLOW_PARTIAL=0 asks (without that it is imported in chunks)",
                 remaining.len(),
                 max_unsealed
             )));
@@ -3182,10 +3183,10 @@ async fn import_chain_v2_bounded(
             }
             check_before_adding(store, block, &remaining[..idx]).await?;
         }
-        warn!(
+        info!(
             blocks = remaining.len(),
             chunk_limit = max_unsealed,
-            "ETHREX_IMPORT_ALLOW_PARTIAL=1: running resumable chunked EthrexDB import (each committed chunk advances canonical/safe/finalized and checkpoints durably)"
+            "Importing a long chain in chunks. Each one becomes canonical and durable"
         );
     } else {
         // Validate short imports up front BEFORE any capacity-preparation checkpoint so an
