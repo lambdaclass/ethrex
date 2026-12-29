@@ -235,6 +235,22 @@ fn detaching_an_archive_is_asked_for_each_time() {
     assert!(!help.contains("ETHREX_ARCHIVE_DETACH"), "{help}");
 }
 
+/// A malformed setting of EthrexDB SHALL stop the command, not be replaced by a default.
+#[test]
+fn malformed_ethrexdb_settings_are_refused() {
+    let chain = fixture("blockchain/l2-loadtest.rlp");
+    let ethrexdb = ["--storage-backend", "ethrexdb"];
+    for name in ["ETHREXDB_MAX_DELTA_RUNS", "ETHREXDB_MAX_DELTA_BYTES"] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let import = |value: &str| {
+            let command = ["import", &chain];
+            ethrex_with_env(dir.path(), &ethrexdb, &command, &[(name, value)])
+        };
+        assert_refused(&import("4k"), &format!("invalid {name} value '4k'"));
+        assert_succeeds(&import(" 0 "));
+    }
+}
+
 /// While a snapshot restore is not finished, nothing but the restore SHALL touch the datadir: no
 /// node, import or archive command opens it, and no reset deletes what was downloaded.
 #[test]

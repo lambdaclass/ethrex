@@ -2814,6 +2814,49 @@ fn read_env_utf8_strict(var: &str) -> Result<Option<String>, StoreError> {
     }
 }
 
+/// Where `ETHREXDB_CODE_SLAB_PATH`, or else `config_path`, has databases keep their bytecode.
+fn requested_code_slab_path(config_path: Option<&Path>) -> Result<Option<String>, StoreError> {
+    if let Some(raw) =
+        read_env_utf8_strict("ETHREXDB_CODE_SLAB_PATH")?.filter(|raw| !raw.trim().is_empty())
+    {
+        return Ok(Some(raw));
+    }
+    let Some(path) = config_path else {
+        return Ok(None);
+    };
+    let raw = path.to_str().ok_or_else(|| {
+        StoreError::Custom(format!(
+            "non-UTF-8 storage.ethrexdb.code_slab_path {}",
+            path.display()
+        ))
+    })?;
+    Ok((!raw.trim().is_empty()).then(|| raw.to_string()))
+}
+
+/// The number in the environment variable `var`, or `None` if it is unset or blank. Anything else
+/// is an error, as a default in its place would go unnoticed.
+fn read_env_usize_strict(var: &str) -> Result<Option<usize>, StoreError> {
+    parse_usize_setting(var, read_env_utf8_strict(var)?)
+}
+
+fn parse_usize_setting(var: &str, raw: Option<String>) -> Result<Option<usize>, StoreError> {
+    let Some(raw) = raw.filter(|raw| !raw.trim().is_empty()) else {
+        return Ok(None);
+    };
+    raw.trim()
+        .parse()
+        .map(Some)
+        .map_err(|err| StoreError::Custom(format!("invalid {var} value '{}': {err}", raw.trim())))
+}
+
+/// `ETHREXDB_MAX_DELTA_RUNS` and `ETHREXDB_MAX_DELTA_BYTES`.
+fn env_delta_limits() -> Result<(Option<usize>, Option<usize>), StoreError> {
+    Ok((
+        read_env_usize_strict("ETHREXDB_MAX_DELTA_RUNS")?,
+        read_env_usize_strict("ETHREXDB_MAX_DELTA_BYTES")?,
+    ))
+}
+
 impl EthrexDbIoMode {
     fn from_env_and_config_values(
         io_backend: Option<&str>,
@@ -2956,6 +2999,7 @@ pub(crate) fn validate_ethrexdb_io_config(
     cfg: &crate::store::EthrexDbConfig,
 ) -> Result<(), StoreError> {
     let _ = EthrexDbIoMode::from_env_and_config(cfg)?;
+    let _ = env_delta_limits()?;
     Ok(())
 }
 
@@ -3202,25 +3246,7 @@ pub(crate) fn configured_external_code_slab_paths_for<H: ChainHistoryStore>(
         }
     };
 
-    let effective_slab_raw = match read_env_utf8_strict("ETHREXDB_CODE_SLAB_PATH")? {
-        Some(raw) if !raw.trim().is_empty() => Some(raw),
-        _ => match config_code_slab_path {
-            Some(path) if !path.as_os_str().is_empty() => {
-                let s = path.to_str().ok_or_else(|| {
-                    StoreError::Custom(format!(
-                        "non-UTF-8 storage.ethrexdb.code_slab_path {}",
-                        path.display()
-                    ))
-                })?;
-                if s.trim().is_empty() {
-                    None
-                } else {
-                    Some(s.to_string())
-                }
-            }
-            _ => None,
-        },
-    };
+    let effective_slab_raw = requested_code_slab_path(config_code_slab_path)?;
     if let Some(slab_raw) = effective_slab_raw {
         let normalized = normalize(&slab_raw)?;
         ensure_code_slab_path_outside_datadir_conflicts(datadir, &slab_raw, &normalized)?;
@@ -3443,25 +3469,7 @@ pub(crate) fn validate_ethrexdb_code_slab_config_readonly(
         Ok(normalized)
     };
 
-    let effective_slab_raw = match read_env_utf8_strict("ETHREXDB_CODE_SLAB_PATH")? {
-        Some(raw) if !raw.trim().is_empty() => Some(raw),
-        _ => match cfg.code_slab_path.as_deref() {
-            Some(path) if !path.as_os_str().is_empty() => {
-                let s = path.to_str().ok_or_else(|| {
-                    StoreError::Custom(format!(
-                        "non-UTF-8 storage.ethrexdb.code_slab_path {}",
-                        path.display()
-                    ))
-                })?;
-                if s.trim().is_empty() {
-                    None
-                } else {
-                    Some(s.to_string())
-                }
-            }
-            _ => None,
-        },
-    };
+    let effective_slab_raw = requested_code_slab_path(cfg.code_slab_path.as_deref())?;
 
     let requested_external_slab = match effective_slab_raw {
         Some(raw) => {
@@ -3771,25 +3779,7 @@ pub(crate) fn probe_ethrexdb_io_capabilities_with_config(
     let parsed_code_slab = parse_code_slab_env(code_slab_env.as_deref())?.or(cfg.code_slab);
     let explicit_disable_code_slab = parsed_code_slab == Some(false);
     let mut external_slab_path = None;
-    let effective_slab_raw = match read_env_utf8_strict("ETHREXDB_CODE_SLAB_PATH")? {
-        Some(raw) if !raw.trim().is_empty() => Some(raw),
-        _ => match cfg.code_slab_path.as_deref() {
-            Some(path) if !path.as_os_str().is_empty() => {
-                let s = path.to_str().ok_or_else(|| {
-                    StoreError::Custom(format!(
-                        "non-UTF-8 storage.ethrexdb.code_slab_path {}",
-                        path.display()
-                    ))
-                })?;
-                if s.trim().is_empty() {
-                    None
-                } else {
-                    Some(s.to_string())
-                }
-            }
-            _ => None,
-        },
-    };
+    let effective_slab_raw = requested_code_slab_path(cfg.code_slab_path.as_deref())?;
     if let Some(slab_raw) = effective_slab_raw {
         let slab_path = PathBuf::from(&slab_raw);
         let normalized = if slab_path.is_absolute() {
@@ -5866,25 +5856,15 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
                 }
             })
             .transpose()?;
-        let code_slab_env = std::env::var("ETHREXDB_CODE_SLAB")
-            .ok()
+        let code_slab_env = read_env_utf8_strict("ETHREXDB_CODE_SLAB")?
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
                 ethrexdb_cfg
                     .code_slab
                     .map(|b| if b { "1" } else { "0" }.to_string())
             });
-        let env_code_slab_path_raw = std::env::var("ETHREXDB_CODE_SLAB_PATH")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                ethrexdb_cfg
-                    .code_slab_path
-                    .as_deref()
-                    .and_then(|p| p.to_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string)
-            });
+        let env_code_slab_path_raw =
+            requested_code_slab_path(ethrexdb_cfg.code_slab_path.as_deref())?;
         let (code_slab_env, env_code_slab_path_raw) = if ethrexdb_cfg.own_code_slab {
             (None, None)
         } else {
@@ -6119,25 +6099,15 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
         bulk_ingest: bool,
         ethrexdb_cfg: &crate::store::EthrexDbConfig,
     ) -> Result<Self, StoreError> {
-        let code_slab_env = std::env::var("ETHREXDB_CODE_SLAB")
-            .ok()
+        let code_slab_env = read_env_utf8_strict("ETHREXDB_CODE_SLAB")?
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
                 ethrexdb_cfg
                     .code_slab
                     .map(|b| if b { "1" } else { "0" }.to_string())
             });
-        let env_code_slab_path_raw = std::env::var("ETHREXDB_CODE_SLAB_PATH")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                ethrexdb_cfg
-                    .code_slab_path
-                    .as_deref()
-                    .and_then(|p| p.to_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string)
-            });
+        let env_code_slab_path_raw =
+            requested_code_slab_path(ethrexdb_cfg.code_slab_path.as_deref())?;
         let (history, history_block_cache_size) = if bulk_ingest {
             let cache = bulk_sidecar_block_cache_bytes(block_cache_size);
             (RocksDbChainHistory::open(path.as_ref(), cache)?, cache)
@@ -6349,25 +6319,15 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         archive_attached: bool,
         ethrexdb_cfg: &crate::store::EthrexDbConfig,
     ) -> Result<Self, StoreError> {
-        let code_slab_env = std::env::var("ETHREXDB_CODE_SLAB")
-            .ok()
+        let code_slab_env = read_env_utf8_strict("ETHREXDB_CODE_SLAB")?
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
                 ethrexdb_cfg
                     .code_slab
                     .map(|b| if b { "1" } else { "0" }.to_string())
             });
-        let env_code_slab_path_raw = std::env::var("ETHREXDB_CODE_SLAB_PATH")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                ethrexdb_cfg
-                    .code_slab_path
-                    .as_deref()
-                    .and_then(|p| p.to_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string)
-            });
+        let env_code_slab_path_raw =
+            requested_code_slab_path(ethrexdb_cfg.code_slab_path.as_deref())?;
         Self::open_with_history_and_code_slab_env(
             path.as_ref(),
             block_cache_size,
@@ -6464,19 +6424,15 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             overlay_budget_bytes: budget.overlay_bytes,
         });
         let (default_delta_runs, default_delta_bytes) = (budget.delta_runs, budget.delta_bytes);
-        let max_durable_delta_runs = std::env::var("ETHREXDB_MAX_DELTA_RUNS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
+        let (env_delta_runs, env_delta_bytes) = env_delta_limits()?;
+        let max_durable_delta_runs = env_delta_runs
             .unwrap_or(default_delta_runs)
             .min(ethrexdb::MAX_DURABLE_DELTA_RUNS);
-        let max_durable_delta_bytes = std::env::var("ETHREXDB_MAX_DELTA_BYTES")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(if max_durable_delta_runs > 0 {
-                default_delta_bytes.max(BULK_MID_MAX_DURABLE_DELTA_BYTES)
-            } else {
-                0
-            });
+        let max_durable_delta_bytes = env_delta_bytes.unwrap_or(if max_durable_delta_runs > 0 {
+            default_delta_bytes.max(BULK_MID_MAX_DURABLE_DELTA_BYTES)
+        } else {
+            0
+        });
         let max_pending_sealed = DEFAULT_MAX_PENDING_SEALED;
         // Always run explicit checkpoints synchronously on the hybrid backend (`Store` already
         // runs the ones that follow a forkchoice update on its own thread) so `durable_head` and
@@ -15685,6 +15641,28 @@ mod tests {
     ) -> Result<EthrexDbHybridBackend, String> {
         EthrexDbHybridBackend::open_with_config(dir, 16 * 1024 * 1024, cfg)
             .map_err(|err| err.to_string())
+    }
+
+    /// A setting that cannot be read as it was given SHALL be an error, never a default.
+    #[test]
+    fn malformed_numbers_in_the_environment_are_refused() {
+        const VAR: &str = "ETHREXDB_MAX_DELTA_RUNS";
+        let parse = |raw: Option<&str>| {
+            parse_usize_setting(VAR, raw.map(str::to_string)).map_err(|err| err.to_string())
+        };
+        assert_eq!(parse(None), Ok(None));
+        assert_eq!(parse(Some("  ")), Ok(None));
+        assert_eq!(parse(Some("0")), Ok(Some(0)));
+        assert_eq!(parse(Some(" 8 ")), Ok(Some(8)));
+        for malformed in ["8k", "-1", "1.5", "0x10", "99999999999999999999999"] {
+            let error = parse(Some(malformed)).expect_err(malformed);
+            assert!(
+                error.contains(&format!("invalid {VAR} value '{malformed}'")),
+                "{error}"
+            );
+        }
+        let bad_path = Path::new(std::ffi::OsStr::new("  "));
+        assert_eq!(requested_code_slab_path(Some(bad_path)).unwrap(), None);
     }
 
     /// A database not bound to a CodeSlab yet whose managed one holds bytecode, as a restored
