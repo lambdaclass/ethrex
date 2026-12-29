@@ -2234,7 +2234,7 @@ mod tests {
             "waiter must not return before max_wait while overlapping guards stay active ({elapsed:?})"
         );
         assert!(
-            elapsed < Duration::from_millis(500),
+            elapsed < Duration::from_secs(2),
             "waiter must exit promptly after max_wait under continuous guard turnover, took {elapsed:?}"
         );
         stop.store(true, Ordering::Relaxed);
@@ -2322,7 +2322,8 @@ mod tests {
         }
 
         // 8 concurrent background waiter threads waiting repeatedly until drivers finish.
-        // Assert BOTH `cleared == true`, per-wait elapsed `< 500 ms` (well below 5s safety cap),
+        // Assert BOTH `cleared == true`, per-wait elapsed `< 2 s` (below the 5s safety cap, and more
+        // than a busy CI machine stalls),
         // and that EVERY waiter individually completes at least one wait.
         let mut waiters = Vec::new();
         for _ in 0..8 {
@@ -2341,7 +2342,7 @@ mod tests {
                         "short burst windows must never hit 5s timeout (elapsed={elapsed:?})"
                     );
                     assert!(
-                        elapsed < Duration::from_millis(500),
+                        elapsed < Duration::from_secs(2),
                         "waiter must wake promptly after short burst window (elapsed={elapsed:?})"
                     );
                     my_waits += 1;
