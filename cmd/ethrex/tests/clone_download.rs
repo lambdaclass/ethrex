@@ -2350,6 +2350,8 @@ async fn an_older_database_is_verified_on_request() {
     // A record that cannot be written says nothing about the database, however often that happens.
     copy_tree(&chain.path("wrong"), &chain.path("blocked"));
     let blocked = chain.path("blocked/chain-1729");
+    // A killed node may have left the file.
+    let _ = fs::remove_file(blocked.join("verification.json.tmp"));
     fs::create_dir(blocked.join("verification.json.tmp")).unwrap();
     let before = fs::read(blocked.join("ethrexdb.dat")).unwrap();
     for _ in 0..5 {

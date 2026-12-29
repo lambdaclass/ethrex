@@ -8652,6 +8652,8 @@ impl Store {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             let _fcu_guard = fcu_guard;
+            // The first step that takes the place of the state.
+            store.gate.check_replaceable()?;
             if store.fcu_state_indeterminate.load(Ordering::Acquire) {
                 return Err(StoreError::Custom(
                     "canonical forkchoice state is indeterminate after prior ambiguous commit; refusing destructive Snap invalidation until restart"

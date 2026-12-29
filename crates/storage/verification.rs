@@ -181,8 +181,11 @@ impl Verification {
     /// Whether an operator asked to verify their own database, and that is not done. Nothing may delete
     /// it by itself then: a start that fails can have to do with the check.
     pub fn protects(datadir: &Path) -> Result<bool, StoreError> {
-        let record = Self::read(datadir)?;
-        Ok(record.is_some_and(|record| !record.method.is_download() && !record.is_verified()))
+        Ok(Self::read(datadir)?.is_some_and(|record| record.is_protected()))
+    }
+
+    fn is_protected(&self) -> bool {
+        !self.method.is_download() && !self.is_verified()
     }
 
     /// Delete the record of a database that is deleted, unless the reason was a failed check.
@@ -282,6 +285,16 @@ impl Gate {
         *self.finalized.lock().unwrap_or_else(|err| err.into_inner())
     }
 
+    /// Fail if other data must not take the place of the database: see [`Verification::protects`].
+    pub(crate) fn check_replaceable(&self) -> Result<(), StoreError> {
+        if self.lock().as_ref().is_some_and(Verification::is_protected) {
+            return Err(StoreError::Custom(
+                "snap sync would replace this database, whose operator asked for its verification. Let the verification end, or delete the database with `ethrex removedb`".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
@@ -365,6 +378,7 @@ impl Gate {
         let Some(datadir) = &self.datadir else {
             return Ok(());
         };
+        self.check_replaceable()?;
         let mut current = self.lock();
         if !record.installed {
             record.previous = Self::in_use(current.clone(), &arrived)?.map(Box::new);
@@ -505,6 +519,35 @@ mod tests {
             assert_eq!(restart(&never)?.record(), gate.record());
         }
         Ok(())
+    }
+
+    /// Only once it is verified, it is a database like any other.
+    #[test]
+    fn snap_sync_does_not_replace_a_database_under_verification() -> Result<(), StoreError> {
+        let tmp = tempfile::tempdir()?;
+        let gate = open(tmp.path())?;
+        let (mut record, id, hash) = block(7);
+        record.method = Method::Existing;
+        gate.close(record, never)?;
+        for reason in [None, Some("wrong root")] {
+            if let Some(reason) = reason {
+                gate.fail(&id, reason)?;
+            }
+            let before = gate.record();
+            assert!(gate.check_replaceable().is_err());
+            assert!(gate.close(block(9).0, never).is_err());
+            assert_eq!((gate.record(), gate.is_closed()), (before, true));
+        }
+        let tmp = tempfile::tempdir()?;
+        let gate = open(tmp.path())?;
+        let (mut record, id, _) = block(7);
+        record.method = Method::Existing;
+        gate.close(record, never)?;
+        for check in Check::ALL {
+            gate.pass(&id, check, 7, hash)?;
+        }
+        gate.check_replaceable()?;
+        gate.close(block(9).0, never)
     }
 
     #[test]
