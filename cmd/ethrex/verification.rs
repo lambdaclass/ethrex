@@ -121,7 +121,16 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
                     pool.install(|| perform(&work, &origin, check))
                 })
                 .await
-                .unwrap_or_else(|err| Err(StoreError::Custom(err.to_string()).into()));
+                .unwrap_or_else(|err| {
+                    // Wrong data can do that. An operator's own database gets the benefit of the doubt: this
+                    // text counts as local trouble.
+                    let origin = if record.method.is_download() {
+                        "the check crashed"
+                    } else {
+                        "task panicked"
+                    };
+                    Err(StoreError::Custom(format!("{origin}: {err}")).into())
+                });
                 let reason = match result {
                     Ok(None) => continue,
                     Ok(Some((number, hash))) => {
@@ -336,6 +345,15 @@ fn has_blocks(datadir: &Path) -> bool {
                 true
             }
         }
+}
+
+/// [`request_if_needed`] for a datadir that is not locked yet. Creates none.
+pub fn request_with_lock(datadir: &Path) -> Result<(), StoreError> {
+    if has_blocks(datadir) {
+        let _lock = DatadirLock::try_acquire(datadir)?;
+        request_if_needed(datadir)?;
+    }
+    Ok(())
 }
 
 /// Note durably that a database from before the gate is to be verified, if there is one with blocks in this

@@ -1863,6 +1863,11 @@ pub async fn init_l1(
         opts.dev,
     );
 
+    // First of all, so that no error loses it. An old datadir that is moved here is looked at below.
+    #[cfg(feature = "ethrexdb")]
+    if opts.verify_database && !is_memory_datadir(&datadir) {
+        crate::verification::request_with_lock(&datadir)?;
+    }
     #[cfg(feature = "ethrexdb")]
     if !opts.dev && !is_memory_datadir(&datadir) && crate::verification::needs_snap_sync(&datadir)?
     {
