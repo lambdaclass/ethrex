@@ -3658,6 +3658,7 @@ fn log_snap_sync_complete_telemetry(
         hedges_won = final_report.hedges_won,
         "Snap sync complete separated telemetry summary"
     );
+    crate::snap::telemetry::WIRE_BYTES.log();
 }
 
 async fn cleanup_scratch_dir(dir: &Path, cancel: tokio_util::sync::CancellationToken) {
