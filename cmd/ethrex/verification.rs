@@ -554,11 +554,15 @@ pub fn request_if_needed(datadir: &Path) -> Result<bool, StoreError> {
         // database finds out.
         // Without a record or a request there has been no write of one that a crash could have interrupted.
         let temporary = datadir.join(ethrex_storage::verification::VERIFICATION_TEMPORARY_FILENAME);
-        if temporary.symlink_metadata().is_ok() {
-            return Err(StoreError::Custom(format!(
-                "{} is in the way of --verify-database, which would replace it. Move or delete it first",
-                temporary.display()
-            )));
+        match temporary.symlink_metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+            Ok(_) => {
+                return Err(StoreError::Custom(format!(
+                    "{} is in the way of --verify-database, which would replace it. Move or delete it first",
+                    temporary.display()
+                )));
+            }
         }
         let history = ethrex_storage::offline_import::HistoryArchive::open(datadir);
         match history.and_then(|history| history.is_snap_recovery_in_progress()) {

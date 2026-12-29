@@ -14926,7 +14926,16 @@ impl Store {
     /// DB completion, canonical snapshot publication, and epoch advancement even
     /// if the awaiting RPC future is cancelled.
     pub async fn lock_fcu(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        self.fcu_lock.clone().lock_owned().await
+        let guard = self.fcu_lock.clone().lock_owned().await;
+        // Whoever changes the canonical chain comes through here. So this sees every block that another one
+        // replaces, however soon it is back.
+        if self.gate.is_closed()
+            && let Some((number, hash)) = self.gate.own_block()
+            && let Ok(canonical) = self.get_canonical_block_hash_sync(number)
+        {
+            self.gate.saw_own_block(canonical == Some(hash));
+        }
+        guard
     }
 
     /// Updates the canonical chain while the caller already holds [`Self::lock_fcu`],

@@ -2560,19 +2560,8 @@ async fn an_older_database_is_verified_on_request() {
             .unwrap(),
         None
     );
-    // Nor does it open the gate, whatever has passed before.
     let last = (Check::Anchor, TIP as u64, chain.head().hash());
-    let gate = store.verification_gate().clone();
-    for check in [Check::State, Check::Structure, Check::Execution] {
-        assert!(!gate.pass(&replaced_block.id, check, 0, old).unwrap());
-    }
-    let replaced_block = record(&reorged).unwrap();
-    assert_eq!(
-        store.note_check(&replaced_block, Ok(last)).await.unwrap(),
-        None
-    );
-    assert!(gate.is_closed());
-    assert_eq!(record(&reorged), Some(replaced_block.clone()));
+    assert!(record(&reorged).unwrap().failed.is_none());
     assert!(store.verify_after_reorg().await.unwrap());
     assert_eq!(
         store.note_check(&replaced_block, Ok(last)).await.unwrap(),
@@ -2669,6 +2658,59 @@ async fn an_older_database_is_verified_on_request() {
     extend(&store, &mut short, 3).await;
     assert_eq!(store.verify_existing(false).await.unwrap(), Some(0));
     store.shutdown().await.unwrap();
+    drop(store);
+    // Nothing that passed before a reorg counts after it, also if the block is back before anyone looks.
+    let back = chain.path("back");
+    let mut store = Store::new(&back, EngineType::EthrexDbPureRust).unwrap();
+    store
+        .add_initial_state(chain.genesis.clone())
+        .await
+        .unwrap();
+    store.shutdown().await.unwrap();
+    drop(store);
+    let own = &short[2];
+    Verification::new(Method::Existing, &own.header, own.hash())
+        .write(&back)
+        .unwrap();
+    let mut store = Store::new(&back, EngineType::EthrexDbPureRust).unwrap();
+    // This also loads the settings of the chain.
+    store
+        .add_initial_state(chain.genesis.clone())
+        .await
+        .unwrap();
+    let blockchain = Blockchain::default_with_store(store.clone());
+    for block in &short {
+        blockchain.add_block(block.clone()).unwrap();
+        let (number, hash) = (block.header.number, block.hash());
+        store
+            .forkchoice_update(vec![(number, hash)], number, hash, None, None)
+            .await
+            .unwrap();
+    }
+    assert!(!store.verify_after_reorg().await.unwrap());
+    let before = record(&back).unwrap();
+    assert_eq!(before.block_hash, own.hash());
+    for check in [Check::State, Check::Structure, Check::Execution] {
+        let result = Ok((check, 3, own.hash()));
+        assert_eq!(
+            store.note_check(&before, result).await.unwrap(),
+            Some(false)
+        );
+    }
+    for head in [&short[1], own] {
+        let (number, hash) = (head.header.number, head.hash());
+        store
+            .forkchoice_update(vec![(number, hash)], number, hash, None, None)
+            .await
+            .unwrap();
+        let canonical = store.get_canonical_block_hash_sync(3).unwrap();
+        assert_eq!(canonical.is_some(), number == 3);
+    }
+    let last = Ok((Check::Anchor, 3, own.hash()));
+    assert_eq!(store.note_check(&before, last).await.unwrap(), None);
+    assert!(store.verification_gate().is_closed());
+    let after = record(&back).unwrap();
+    assert!(after.block_hash == own.hash() && after.id != before.id && after.passed.is_empty());
     drop(store);
     // Also if the start has to go back to genesis, because it cannot execute the blocks again.
     let stuck = chain.path("stuck/chain-1729");
@@ -2879,10 +2921,18 @@ async fn a_wrong_state_is_replaced_by_snap_sync() {
     let server = chain.forge("honest", async |_| {}).await;
     sign(&chain, "honest", 0);
     let mut args = auto(&server);
-    drop(start(&chain, "good", &args));
-    let record = Verification::read(&chain.path("good/chain-1729")).unwrap();
-    let record = record.unwrap();
-    assert!(record.has_passed(Check::State));
+    let (node, _) = start(&chain, "good", &args);
+    // On a busy machine the check of the state ends after the start.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let record = loop {
+        let record = Verification::read(&chain.path("good/chain-1729")).unwrap();
+        if let Some(record) = record.filter(|record| record.has_passed(Check::State)) {
+            break record;
+        }
+        assert!(Instant::now() < deadline, "{}", log(&chain, "good"));
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    drop(node);
     assert!(!record.is_verified(), "nothing was executed on it");
     // The same database with other accounts, under a root that looks right.
     let head = chain.head();

@@ -105,17 +105,20 @@ fn unix_time() -> Duration {
 }
 
 impl Verification {
-    pub fn new(method: Method, header: &BlockHeader, hash: H256) -> Self {
+    fn new_id() -> String {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = format!(
+        format!(
             "{}-{}-{}",
             unix_time().as_nanos(),
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
-        );
+        )
+    }
+
+    pub fn new(method: Method, header: &BlockHeader, hash: H256) -> Self {
         Self {
             version: VERSION,
-            id,
+            id: Self::new_id(),
             method,
             block_number: header.number,
             block_hash: hash,
@@ -290,6 +293,8 @@ pub struct Gate {
     /// Whether this process reads a state that is still being downloaded. No check opens that.
     follower: bool,
     finalized: Mutex<Option<H256>>,
+    /// Whether a reorg has replaced the block of an operator's own database, and the record knows.
+    replaced: AtomicBool,
 }
 
 impl Gate {
@@ -322,6 +327,7 @@ impl Gate {
             record: Mutex::new(record),
             follower: false,
             finalized: Mutex::new(None),
+            replaced: AtomicBool::new(false),
         })
     }
 
@@ -349,6 +355,32 @@ impl Gate {
             ));
         }
         Ok(())
+    }
+
+    /// The block of an operator's own database, while its verification goes on.
+    pub(crate) fn own_block(&self) -> Option<(u64, H256)> {
+        let current = self.lock();
+        let record = current.as_ref().filter(|record| record.is_protected());
+        record
+            .filter(|record| record.failed.is_none())
+            .map(|record| (record.block_number, record.block_hash))
+    }
+
+    /// Tell whether [`Gate::own_block`] is canonical, before that can change. Once it is not, nothing
+    /// counts that was checked until then, also if it becomes canonical again.
+    pub(crate) fn saw_own_block(&self, is_canonical: bool) {
+        let was_replaced = self.replaced.swap(!is_canonical, Ordering::AcqRel);
+        if is_canonical || was_replaced {
+            return;
+        }
+        let mut current = self.lock();
+        if let (Some(datadir), Some(record)) = (&self.datadir, current.as_mut()) {
+            (record.id, record.passed) = (Verification::new_id(), Vec::new());
+            // The next check that passes writes it again.
+            if let Err(err) = record.write(datadir) {
+                tracing::warn!("Could not record that a reorg replaced the verified block: {err}");
+            }
+        }
     }
 
     pub fn is_closed(&self) -> bool {
