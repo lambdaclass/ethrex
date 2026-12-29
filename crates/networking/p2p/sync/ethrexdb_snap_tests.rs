@@ -8245,7 +8245,8 @@ impl RotatingChain {
         let diagnostics = Arc::new(RwLock::new(SyncDiagnostics::default()));
         let result = tokio::time::timeout(
             Duration::from_secs(90),
-            super::snap_sync::run_overlapped_snap_cycle_toward(
+            // Too large for the stack of a test thread in an unoptimized build.
+            Box::pin(super::snap_sync::run_overlapped_snap_cycle_toward(
                 &mut peers,
                 client.blockchain.clone(),
                 self.first_pivot.clone(),
@@ -8253,7 +8254,7 @@ impl RotatingChain {
                 store,
                 datadir,
                 &diagnostics,
-            ),
+            )),
         )
         .await;
         reveal_head.abort();
