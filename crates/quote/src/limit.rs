@@ -121,17 +121,18 @@ impl AnyPool<'_> {
         } else {
             let (mut low, mut high) = (guess, guess);
             let below = (0..128).map_while(|i| guess.checked_sub(step(i)));
-            // About halfway a trade beats the price by the most. The last is nothing, which is no
-            // trade. Each is below the one before, or `high` could end up below `low`.
-            let half = guess / 2;
-            let above = below.clone().take_while(|amount| *amount > half);
-            let rest = below.skip_while(|amount| *amount >= half);
-            for amount in above.chain([half]).chain(rest).chain([0]) {
+            // From one down to nothing, which is no trade. About halfway a trade beats the price by
+            // the most.
+            for amount in below.chain([guess / 2, 0]) {
                 low = amount;
                 if amount == 0 || good(amount) {
                     break;
                 }
                 high = amount;
+            }
+            // Half the guess comes after amounts that can be smaller. The guess itself is bad too.
+            if high < low {
+                high = guess;
             }
             last(low, high, good)
         };
