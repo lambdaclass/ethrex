@@ -149,11 +149,11 @@ fn block_access_lists_out_of_order_pass_the_round_trip_target() {
     use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 
     let account = |byte| AccountChanges::new(ethereum_types::Address::repeat_byte(byte));
-    let selector = ethrex_fuzz::rlp_selector("BlockAccessList").unwrap();
+    let selector = ethrex_fuzz::rlp_selector("BlockAccessList").expect("a type of the target");
     for (accounts, in_order) in [([1, 2], true), ([2, 1], false), ([1, 1], false)] {
         // A plain list keeps the order.
         let bytes = accounts.map(account).to_vec().encode_to_vec();
-        let decoded = BlockAccessList::decode(&bytes).unwrap();
+        let decoded = BlockAccessList::decode(&bytes).expect("any order decodes");
         assert_eq!(decoded.validate_ordering().is_ok(), in_order);
         roundtrip_selected(selector, &bytes);
     }
