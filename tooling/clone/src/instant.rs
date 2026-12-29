@@ -911,9 +911,23 @@ impl Boot {
 // into StoreError::Custom strings, so retain those for retry as well.
 fn audit_error(error: anyhow::Error) -> anyhow::Error {
     use ethrex_storage::error::StoreError;
+    // A file that the snapshot lacks, or that ends early, will not come back.
+    let passes = |err: &io::Error| {
+        !matches!(
+            err.kind(),
+            io::ErrorKind::NotFound
+                | io::ErrorKind::NotADirectory
+                | io::ErrorKind::IsADirectory
+                | io::ErrorKind::InvalidData
+                | io::ErrorKind::InvalidInput
+                | io::ErrorKind::UnexpectedEof
+        )
+    };
     let transient = error.chain().any(|cause| {
-        cause.is::<io::Error>()
-            || cause.is::<rustix::io::Errno>()
+        cause.downcast_ref::<io::Error>().is_some_and(passes)
+            || cause
+                .downcast_ref::<rustix::io::Errno>()
+                .is_some_and(|errno| passes(&(*errno).into()))
             || matches!(
                 cause.downcast_ref::<StoreError>(),
                 Some(StoreError::ReadError | StoreError::LockError)
@@ -924,9 +938,9 @@ fn audit_error(error: anyhow::Error) -> anyhow::Error {
                     ethrexdb::IoError::FileLocked
                         | ethrexdb::IoError::NoSpace
                         | ethrexdb::IoError::ShortWrite { .. }
-                        | ethrexdb::IoError::Os(_)
                 )
             )
+            || matches!(cause.downcast_ref::<ethrexdb::IoError>(), Some(ethrexdb::IoError::Os(err)) if passes(err))
             || ethrex_storage::mentions_local_failure(&cause.to_string())
     });
     if transient {
@@ -1566,6 +1580,10 @@ mod tests {
         ] {
             assert!(audit_error(anyhow::anyhow!(message)).is::<BadSnapshot>());
         }
+        // A signed snapshot without a file that it needs stays without it.
+        let missing = io::Error::from_raw_os_error(2);
+        assert!(audit_error(anyhow::anyhow!("format.id: {missing}")).is::<BadSnapshot>());
+        assert!(audit_error(missing.into()).is::<BadSnapshot>());
     }
 
     #[test]

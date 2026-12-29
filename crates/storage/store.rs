@@ -5737,6 +5737,12 @@ impl Store {
         Ok(())
     }
 
+    /// Whether the outcome of a write is not known, so that only a restart helps. Until then no check of
+    /// the data says anything.
+    pub fn needs_restart(&self) -> bool {
+        self.is_fcu_state_indeterminate() || self.trie_commits.is_indeterminate()
+    }
+
     /// Whether the state of this database has been checked.
     pub fn verification_gate(&self) -> &Arc<Gate> {
         &self.gate
@@ -32309,10 +32315,21 @@ pub fn mentions_exact_lock_path(lower: &str) -> bool {
 /// Whether an error is about this machine and not about the data: disk space, permissions, memory,
 /// file handles, locks or a failed read. Some paths keep only the text of such an error.
 pub fn mentions_local_failure(message: &str) -> bool {
+    // Paths can contain anything.
+    let is_path = |word: &str| {
+        word.contains('/') && word.trim_matches(|c: char| !c.is_alphanumeric()) != "input/output"
+    };
     let lower = message.to_ascii_lowercase();
-    mentions_lock_status_text(&lower)
+    let words: Vec<&str> = lower.split_whitespace().filter(|w| !is_path(w)).collect();
+    let text = words.join(" ");
+    // A file that is missing or is no file (ENOENT, ENOTDIR, EISDIR, EINVAL, ELOOP) is a fault of the data.
+    let system_error = text.split("(os error ").skip(1).any(|rest| {
+        let code = rest.split(')').next().and_then(|code| code.parse().ok());
+        code.is_some_and(|code: i32| ![2, 20, 21, 22, 40].contains(&code))
+    });
+    system_error
+        || mentions_lock_status_text(&lower)
         || [
-            "(os error ",
             "no space left",
             "enospc",
             "disk full",
@@ -32334,7 +32351,7 @@ pub fn mentions_local_failure(message: &str) -> bool {
             "task panicked:",
         ]
         .iter()
-        .any(|text| lower.contains(text))
+        .any(|known| text.contains(known))
 }
 
 impl StoreError {

@@ -1951,6 +1951,8 @@ async fn indeterminate_fcu_commit_preserves_quiesce_and_fails_closed_on_reads() 
         "unconfirmed canonical mapping for block 1 must never populate the canonical cache"
     );
     assert!(store.is_fcu_state_indeterminate());
+    // No check of the data means anything until then.
+    assert!(store.needs_restart());
     assert!(
         !store.is_known_synced(),
         "is_known_synced must return false once fcu_state_indeterminate is latched"

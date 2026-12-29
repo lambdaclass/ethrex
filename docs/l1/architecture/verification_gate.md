@@ -61,7 +61,7 @@ While the state is not verified, a block that fails is not called invalid: the s
 wrong. The node answers with an error, and the check of the state finds out.
 
 A wrong state root, a wrong stored hash or a different finalized block is final at once. Trouble of this
-machine, such as a full disk, a failed read or a lack of memory, says nothing about the data: the gate stays
+machine, such as a full disk, a failed read, a lack of memory or a write with an unknown outcome, says nothing about the data: the gate stays
 closed, and the check is repeated for as long as it takes, with pauses of up to five minutes. Any other
 failure is final the third time. Then:
 

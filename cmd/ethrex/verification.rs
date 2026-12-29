@@ -73,7 +73,7 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
     let mut tries = (String::new(), [Tries::default(); Check::ALL.len()]);
     loop {
         let record = gate.record().filter(|_| gate.is_closed());
-        let record = record.filter(|_| !store.is_snap_sync_active());
+        let record = record.filter(|_| !store.is_snap_sync_active() && !store.needs_restart());
         if let Some(record) = record {
             if let Some(reason) = record.failed.clone() {
                 return Err(reason);
@@ -123,7 +123,7 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
                     }
                     Err(Failure::Wrong(reason)) => reason,
                     Err(Failure::Unclear(err)) => {
-                        let local = err.is_local_failure();
+                        let local = err.is_local_failure() || store.needs_restart();
                         let give_up = tries.give_up(local);
                         warn!(?check, local, "Check of the downloaded state failed: {err}");
                         if !give_up {
@@ -301,6 +301,7 @@ mod tests {
             "cannot read the state: Input/output error (os error 5)",
             "failed reading block: No space left on device",
             "cannot write verification.json: Too many open files",
+            "failed to open /data/node/history: Permission denied (os error 13)",
         ] {
             assert!(error(text), "{text}");
         }
@@ -308,6 +309,8 @@ mod tests {
         for text in [
             "inconsistent database: 1 problem",
             "segment record payload CRC32C mismatch in seg-000001.dat",
+            "failed to open format.id: No such file or directory (os error 2)",
+            "CRC32C mismatch in /srv/enospc/out/of/memory/format.id",
         ] {
             assert!(!error(text), "{text}");
         }
