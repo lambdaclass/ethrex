@@ -295,6 +295,10 @@ and ask for an update.
 `pack-dir --format` selects `columns`, `zstd` (codings 0 and 1, level 3, no table) or `raw` (version 3 of
 the directory manifest). Clients read all three.
 
+The decoders see bytes that a stranger may have made when a snapshot is not signed. They are safe
+Rust, check every length against what is there, and limit the columns of a chunk to about twice its
+size before unpacking them. The table is limited to 4 GiB.
+
 ### What the files need
 
 Clone passes database files on and does not look at their own formats. If a file has a format that not
@@ -304,11 +308,15 @@ every client can read, the directory manifest names it in one more field:
 "requires": ["code-slab-2"]
 ```
 
-A client that does not know a name stops before it downloads any chunk and asks for an update. A node
-that starts with `--syncmode auto` uses snap sync. A publisher that is too old neither
-publishes nor replaces such a snapshot, and deletes nothing while one left the index recently. Clients from before this field
-refuse every manifest that has it. The manifest of Instant Boot has the same field with the same
-meaning. Its cache directory may be there already when it stops, without any pages. So far there is one name:
+A client that does not know a name stops before it downloads any chunk and asks for an update. A
+node that starts with `--syncmode auto` uses snap sync. A publisher that is too old neither
+publishes nor replaces such a snapshot, and deletes nothing while one is listed or left the index
+recently. Clients from before this field refuse every manifest that has it.
+
+The manifest of Instant Boot has the same field with the same meaning. When it stops, its cache
+directory may be there already, without any pages.
+
+So far there is one name:
 
 | Name | Meaning |
 |---|---|
@@ -316,10 +324,6 @@ meaning. Its cache directory may be there already when it stops, without any pag
 
 The publisher reads the version from the file. A snapshot without such files has no field, and the
 same ID as before.
-
-The decoders see bytes that a stranger may have made when a snapshot is not signed. They are safe
-Rust, check every length against what is there, and limit the columns of a chunk to about twice its
-size before unpacking them. The table is limited to 4 GiB.
 
 ### Publishing
 
