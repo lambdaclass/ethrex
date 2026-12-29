@@ -5640,21 +5640,25 @@ impl Store {
             // A checkpoint in progress may be waiting for the persist worker, so let it finish
             // before that worker exits. The flush below seals up to the canonical tip anyway.
             checkpoint_worker.0.shutdown_and_join();
-            let (ack_tx, ack_rx) = sync_channel::<Result<(), StoreError>>(1);
-            {
-                // Atomically close future submissions and enqueue `Shutdown` under the
-                // same lock `apply_updates` holds while staging + sending, so no block
-                // can ever be accepted after `Shutdown` is queued.
-                let mut guard = persist_tx.lock().map_err(|_| StoreError::LockError)?;
-                let tx = guard.take().ok_or_else(|| {
-                    StoreError::Custom("shutdown send: store already shut down".to_string())
-                })?;
-                tx.send(PersistMessage::Shutdown { ack: ack_tx })
-                    .map_err(|e| StoreError::Custom(format!("shutdown send: {e}")))?;
-            }
-            ack_rx
-                .recv()
-                .map_err(|e| StoreError::Custom(format!("shutdown ack: {e}")))??;
+            let drain_persist_worker = || -> Result<(), StoreError> {
+                let (ack_tx, ack_rx) = sync_channel::<Result<(), StoreError>>(1);
+                {
+                    // Atomically close future submissions and enqueue `Shutdown` under the
+                    // same lock `apply_updates` holds while staging + sending, so no block
+                    // can ever be accepted after `Shutdown` is queued.
+                    let mut guard = persist_tx.lock().map_err(|_| StoreError::LockError)?;
+                    let tx = guard.take().ok_or_else(|| {
+                        StoreError::Custom("shutdown send: store already shut down".to_string())
+                    })?;
+                    tx.send(PersistMessage::Shutdown { ack: ack_tx })
+                        .map_err(|e| StoreError::Custom(format!("shutdown send: {e}")))?;
+                }
+                ack_rx
+                    .recv()
+                    .map_err(|e| StoreError::Custom(format!("shutdown ack: {e}")))?
+            };
+            // Returned only after the threads below stopped: the process may exit right after.
+            let drained = drain_persist_worker();
             // Reap any cancelled background CF flush before the authoritative shutdown flush.
             bg_flush_guard.cancel_and_join();
             // Shards of warming cancelled just before may still be read, on threads that nothing
@@ -5662,6 +5666,9 @@ impl Store {
             if !SHARD_QUEUE.wait_speculative_idle(std::time::Duration::from_secs(1)) {
                 tracing::warn!("Speculative reads are still running at shutdown");
             }
+            // Block data that never reached the disk must not end up below a durable state that
+            // is sealed now, so nothing is flushed after an error.
+            drained?;
             // Worker has flushed block data to the WAL/memtables; make canonical metadata and state
             // durable for a clean restart. An archived live node keeps the live checkpoint lag, so
             // that a shallow reorg across the restart stays executable; anything else, offline
@@ -36876,6 +36883,48 @@ mod execution_record_tests {
 
     fn receipt(cumulative_gas_used: u64) -> Receipt {
         Receipt::new(TxType::Legacy, true, cumulative_gas_used, vec![])
+    }
+
+    /// A shutdown that reports what an earlier flush could not write SHALL first wait for the
+    /// speculative reads that still run: the process may exit as soon as it returns.
+    #[tokio::test]
+    async fn a_failed_shutdown_still_waits_for_speculative_reads() {
+        let setup = Setup::new();
+        setup.execute();
+        setup.fail_next.store(true, Ordering::SeqCst);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let read_over = Arc::new(AtomicBool::new(false));
+        let (reading, is_reading) = std::sync::mpsc::channel();
+        let batch = std::thread::spawn({
+            let (cancel, read_over) = (cancel.clone(), read_over.clone());
+            move || {
+                let queue = shard_queue().expect("shard-read threads");
+                run_shards_on_queue(queue, 1, 1, false, Some(&cancel), |_| {
+                    let (reading, read_over) = (reading.clone(), read_over.clone());
+                    Box::new(move || {
+                        reading.send(()).unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        read_over.store(true, Ordering::SeqCst);
+                    })
+                })
+            }
+        });
+        is_reading.recv().unwrap();
+        cancel.store(true, Ordering::SeqCst);
+
+        let error = setup.store.shutdown().await.unwrap_err();
+        assert!(
+            error.to_string().contains("simulated write failure"),
+            "{error}"
+        );
+        assert!(
+            read_over.load(Ordering::SeqCst),
+            "the shard was still being read"
+        );
+        batch.join().unwrap();
+        // The first error is not the last word on the block that was not written.
+        assert!(setup.store.shutdown().await.is_err(), "it is shut down");
     }
 
     /// A replayed block whose flush fails stays in the buffer for the next flush. Restoring
