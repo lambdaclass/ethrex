@@ -1865,7 +1865,7 @@ impl<T> Drop for AbortOnDrop<T> {
 ///   hashes, eliminating the ~2–4 minute post-storage bytecode tail.
 /// - **Single-pass off-runtime verification**: `Code::from_bytecode` (`keccak256` + `JUMPDEST`)
 ///   runs once on `spawn_blocking` inside each worker instead of hashing twice or blocking Tokio.
-/// - **Pipelined bounded persistence**: a dedicated writer task batches up to 1,024 codes / 8 MiB
+/// - **Pipelined bounded persistence**: a dedicated writer task batches up to 4,096 codes / 16 MiB
 ///   (or flushes after 250 ms idle), inserts verified hashes into `verified_codes` strictly AFTER
 ///   `store.write_account_code_batch` succeeds, and drains cleanly before returning on `cancel`.
 /// - **Bounded retries**: chunks failing `max_failures_per_chunk` times are dropped cleanly so
@@ -1899,8 +1899,8 @@ pub(crate) async fn request_bytecodes_speculative_streaming(
     const MAX_BG_SPEC_INFLIGHT: usize = 64;
     const MAX_SPEC_RETRY_QUEUE: usize = 256;
     const BG_PERSIST_CHANNEL_CAP: usize = 8;
-    const BG_PERSIST_BATCH_CODES: usize = 1_024;
-    const BG_PERSIST_BATCH_BYTES: usize = 8 * 1024 * 1024;
+    const BG_PERSIST_BATCH_CODES: usize = 4_096;
+    const BG_PERSIST_BATCH_BYTES: usize = 16 * 1024 * 1024;
     const BG_PERSIST_IDLE_FLUSH: Duration = Duration::from_millis(250);
     const BG_BYTECODE_MAX_RESPONSE_BYTES: u64 = 1_048_576;
 
@@ -2454,7 +2454,7 @@ pub(crate) async fn request_bytecodes_streaming_with_limits(
     const MAX_STREAM_INFLIGHT: usize = 128;
     const MAX_QUEUED_WIRE_TASKS: usize = 256;
     const MAX_SCANNER_BATCHES_PER_ITER: usize = 8;
-    const CODE_WRITE_FLUSH_COUNT: usize = 1_000;
+    const CODE_WRITE_FLUSH_COUNT: usize = 4_000;
     const CODE_WRITE_FLUSH_BYTES: usize = 16 * 1024 * 1024;
 
     struct StreamTaskResult {
