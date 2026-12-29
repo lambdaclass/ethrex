@@ -12,6 +12,7 @@ use crate::api::{StorageBackend, StorageReadView};
 use crate::backend::pure_rust_history::{
     CHAIN_HISTORY_SUBDIR, EthrexDbChainHistory, HistorySnapshot, scrub_pure_rust_history,
 };
+use crate::backend::pure_rust_index::MAX_OPEN_ARCHIVES;
 
 type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -277,6 +278,58 @@ fn oversized_buckets_are_refused() {
             valid,
             "{ends:?}"
         );
+    }
+}
+
+/// The same check guards the writer, lookups, scans and scrubs.
+#[test]
+fn buckets_with_too_many_hashes_that_look_the_same_are_refused() {
+    let file = tempfile::tempfile().unwrap();
+    for (same, valid) in [(16, true), (17, false)] {
+        assert_eq!(
+            super::is_searchable((0..40).map(|at| at / same)),
+            valid,
+            "{same}"
+        );
+        // As many zeros in front are 24 bits in one bucket.
+        let hashes: Vec<H256> = (0..same)
+            .map(|at| H256::from_low_u64_be(at.into()))
+            .collect();
+        let written = super::write(file.try_clone().unwrap(), 1, 0, &hashes, |_| {
+            Err(crate::error::StoreError::Custom("no header".into()))
+        });
+        // With a valid bucket it goes on to the headers.
+        let error = written.unwrap_err().to_string();
+        assert_eq!(error.contains("no header"), valid, "{error}");
+    }
+    assert!(!super::is_searchable([2, 1].into_iter()));
+}
+
+/// More archives than the pool keeps open.
+#[test]
+fn a_scan_over_many_archives_finds_everything() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut model = Model::default();
+    let count = MAX_OPEN_ARCHIVES as u64 + 8;
+    for at in 0..count {
+        fill(&db, &mut model, at * 10..at * 10 + 10);
+        assert_eq!(db.archive_headers(at * 10 + 10).unwrap(), 10);
+    }
+    model.check(db.begin_read().unwrap().as_ref(), "many archives");
+    #[cfg(target_os = "linux")]
+    {
+        let view = db.begin_read().unwrap();
+        let mut scan = view.prefix_iterator(HEADERS, b"").unwrap();
+        assert!(scan.next().is_some());
+        let all = archives(dir.path());
+        assert_eq!(all.len() as u64, count);
+        let descriptors = std::fs::read_dir("/proc/self/fd").unwrap();
+        let open = descriptors
+            .filter_map(|fd| std::fs::read_link(fd.unwrap().path()).ok())
+            .filter(|path| all.contains(path))
+            .count();
+        assert_eq!(open, MAX_OPEN_ARCHIVES);
     }
 }
 

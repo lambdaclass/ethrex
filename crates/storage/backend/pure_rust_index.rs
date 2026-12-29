@@ -72,7 +72,7 @@ const MAX_SST_BLOCK_CACHE_ENTRIES: usize = 4_096;
 /// Upper cap for open read-only SST file descriptors.
 const MAX_OPEN_SST_FDS: usize = 256;
 /// Header archives kept open, each with a descriptor and about 3 MB for all blocks of Mainnet.
-const MAX_OPEN_ARCHIVES: usize = 32;
+pub(super) const MAX_OPEN_ARCHIVES: usize = 32;
 /// Byte budget for cached SST metadata (sparse index + Bloom filter). It takes about 2.4 bytes per
 /// row with 32-byte keys, so this covers some 170 million rows. Past that, lookups read filters
 /// from disk again.
@@ -1269,14 +1269,18 @@ impl SstWriter {
 /// What finds the blocks of an open file.
 enum LoadedFile {
     Sst(Arc<SstLoaded>),
-    Archive(Arc<HeaderArchive>),
+    /// Not the archive itself: a scan has one of these for each, and only the pool limits how many
+    /// are open.
+    Archive {
+        blocks: usize,
+    },
 }
 
 impl LoadedFile {
-    fn block_count(&self, meta: &SstMeta) -> Result<usize, StoreError> {
+    fn block_count(&self) -> usize {
         match self {
-            Self::Sst(loaded) => Ok(loaded.blocks.len()),
-            Self::Archive(archive) => archive.block_count(meta.table_id),
+            Self::Sst(loaded) => loaded.blocks.len(),
+            Self::Archive { blocks } => *blocks,
         }
     }
 }
@@ -1542,7 +1546,9 @@ impl SstReaderPool {
 
     fn load(&self, meta: &SstMeta) -> Result<LoadedFile, StoreError> {
         Ok(if meta.is_archive {
-            LoadedFile::Archive(self.archive(meta)?)
+            LoadedFile::Archive {
+                blocks: self.archive(meta)?.block_count(meta.table_id)?,
+            }
         } else {
             LoadedFile::Sst(self.get_or_load_meta(meta)?)
         })
@@ -1561,8 +1567,8 @@ impl SstReaderPool {
                 let block = &loaded.blocks[at];
                 self.read_block(meta, block.offset, block.len, fill_cache)
             }
-            LoadedFile::Archive(archive) => {
-                let rows = archive.block(meta.table_id, at)?;
+            LoadedFile::Archive { .. } => {
+                let rows = self.archive(meta)?.block(meta.table_id, at)?;
                 if self.strict {
                     self.check_order(meta, &rows)?;
                 }
@@ -1822,7 +1828,9 @@ impl SstReaderPool {
                     .partition_point(|b| b.first_key.as_ref() <= sk);
                 p.saturating_sub(1)
             }
-            (Some(sk), LoadedFile::Archive(archive)) => archive.block_of(meta.table_id, sk)?,
+            (Some(sk), LoadedFile::Archive { .. }) => {
+                self.archive(&meta)?.block_of(meta.table_id, sk)?
+            }
         };
         let mut iter = SstRangeIter {
             pool: Some(Arc::clone(self)),
@@ -1896,7 +1904,7 @@ impl SstReaderPool {
         fill_cache: bool,
     ) -> Result<SstRevIter, StoreError> {
         let loaded = self.load(&meta)?;
-        let next_block_idx = loaded.block_count(&meta)?;
+        let next_block_idx = loaded.block_count();
         Ok(SstRevIter {
             pool: Arc::clone(self),
             meta,
@@ -2222,7 +2230,7 @@ impl SstRangeIter {
         else {
             return Ok(false);
         };
-        if self.next_block_idx >= loaded.block_count(meta)? {
+        if self.next_block_idx >= loaded.block_count() {
             self.cur_block = None;
             return Ok(false);
         }
