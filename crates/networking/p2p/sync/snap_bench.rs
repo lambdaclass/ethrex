@@ -275,7 +275,10 @@ async fn snap_loopback() {
     );
 }
 
-async fn connect_peers(provider: &Store, store: Store) -> (PeerHandler, Arc<Blockchain>) {
+pub(super) async fn connect_peers(
+    provider: &Store,
+    store: Store,
+) -> (PeerHandler, Arc<Blockchain>) {
     // A single server cannot serve all 800 account ranges within one
     // rate-limit window. Share the same immutable pivot across six peers.
     let mut targets = Vec::new();

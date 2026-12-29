@@ -3,7 +3,7 @@
 //! This module contains the logic for snap synchronization mode where state is
 //! fetched via snap p2p requests while blocks and receipts are fetched in parallel.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,10 +19,13 @@ use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::{Store, error::StoreError, store::ValidatedCanonicalChain};
 use rayon::iter::{IntoParallelIterator, ParallelBridge, ParallelIterator};
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::metrics::{CurrentStepValue, METRICS};
-use crate::peer_handler::{BlockRequestOrder, HeaderFetchOutcome, PeerHandler};
+use crate::peer_handler::{
+    BlockRequestOrder, HeaderFetchOutcome, HeaderLoads, PeerHandler, PeerHandlerError,
+};
 use crate::peer_table::PeerTableServerProtocol as _;
 use crate::rlpx::p2p::{Capability, SUPPORTED_ETH_CAPABILITIES};
 use crate::snap::stall_probe::Wait;
@@ -1192,6 +1195,11 @@ async fn anchored_history(
     /// on the oneshot barrier, without falsely aborting slow-but-making-progress 500k batches).
     const ANCHORED_HEADER_STALL_TIMEOUT: Duration = Duration::from_secs(90);
     const ANCHORED_HEADER_POLL_INTERVAL: Duration = Duration::from_secs(5);
+    /// Headers of a batch, and batches that are downloaded at once. The last answers of a batch take 10
+    /// to 20 seconds on a full link, as long as all others together, and the next batches use that time.
+    /// Small in tests, so that short chains take several.
+    const HEADER_BATCH: u64 = if cfg!(test) { 3 } else { 250_000 };
+    const HEADER_BATCHES_AT_ONCE: usize = 4;
 
     let mut state = SnapBlockSyncState::new(store.clone()).with_target(sync_target.clone());
     let mut approved_rev = sync_target.target_rev;
@@ -1286,12 +1294,33 @@ async fn anchored_history(
         Ok(())
     }
 
+    type HeaderFetch = AbortOnDropHandle<Result<Option<Vec<BlockHeader>>, PeerHandlerError>>;
+
     enum FetchOutcome {
         Batch(Option<Vec<BlockHeader>>),
         Cancelled,
     }
 
     let mut pending_write: Option<PendingHeaderWrite> = None;
+    // Batches by their first number, in order. They are checked and stored one after another.
+    let mut fetches: VecDeque<(u64, HeaderFetch)> = VecDeque::new();
+    let loads = HeaderLoads::default();
+    let start_fetch = |peers: &PeerHandler, start: u64| {
+        let (mut peers, loads, height) = (peers.clone(), loads.clone(), head.number);
+        let task = tokio::spawn(async move {
+            peers
+                .request_headers_at_height(
+                    start,
+                    target,
+                    height,
+                    SystemTime::now(),
+                    HEADER_BATCH,
+                    &loads,
+                )
+                .await
+        });
+        (start, AbortOnDropHandle::new(task))
+    };
 
     while next <= head.number {
         if tx.is_closed() {
@@ -1309,19 +1338,34 @@ async fn anchored_history(
         // with fetching the next 500k-header batch from peers (bounded to 1 in-flight batch via
         // cooperative `tx.closed()` + `tokio::join!`: zero detached blocking writes even when
         // account download fails mid-write, strict sequential checkpoints!).
+        fetches.retain(|(start, _)| {
+            start
+                .checked_sub(next)
+                .is_some_and(|ahead| ahead.is_multiple_of(HEADER_BATCH))
+        });
+        if fetches.front().is_none_or(|(start, _)| *start != next) {
+            // The first one, or the last one failed.
+            fetches.push_front(start_fetch(peers, next));
+        }
+        while fetches.len() < HEADER_BATCHES_AT_ONCE
+            && let Some(start) = fetches
+                .back()
+                .and_then(|(start, _)| start.checked_add(HEADER_BATCH))
+            && start <= head.number
+        {
+            fetches.push_back(start_fetch(peers, start));
+        }
+        let (_, mut req_fut) = fetches.pop_front().ok_or(SyncError::NoBlockHeaders)?;
         let fetch_fut = async {
-            let mut req_fut = Box::pin(peers.request_headers_at_height(
-                next,
-                target,
-                head.number,
-                SystemTime::now(),
-            ));
             let mut last_downloaded = METRICS.downloaded_headers.get();
             let mut last_progress = Instant::now();
             loop {
                 tokio::select! {
                     _ = tx.closed() => break Ok(FetchOutcome::Cancelled),
-                    res = &mut req_fut => break res.map(FetchOutcome::Batch).map_err(SyncError::from),
+                    res = &mut req_fut => break match res {
+                        Ok(res) => res.map(FetchOutcome::Batch).map_err(SyncError::from),
+                        Err(join_err) => Err(SyncError::from(join_err)),
+                    },
                     _ = tokio::time::sleep(ANCHORED_HEADER_POLL_INTERVAL) => {
                         if sync_target.is_cancelled()
                             || store.fcu_epoch() != sync_target.target_fcu_epoch
@@ -10621,6 +10665,73 @@ mod block_sync_state_tests {
             ..Default::default()
         };
         assert!(!eligible_probe(&post_fork, post_fork.hash()));
+    }
+
+    /// The batches of the chain are downloaded at the same time, but checked and stored in order.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn history_arrives_complete_in_overlapping_batches() {
+        let mut genesis = ethrex_common::types::Genesis::try_from(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../fixtures/genesis/l1.json"
+        )))
+        .unwrap();
+        genesis.alloc.clear();
+        // Batches have 3 headers in tests. The last one is full, then has one header, then two.
+        for count in [30u64, 31, 32] {
+            let mut provider = Store::new("", EngineType::InMemory).unwrap();
+            let mut store = Store::new("", EngineType::InMemory).unwrap();
+            provider.add_initial_state(genesis.clone()).await.unwrap();
+            store.add_initial_state(genesis.clone()).await.unwrap();
+            let mut header = genesis.get_block().header;
+            let mut chain = Vec::new();
+            for number in 1..=count {
+                header.parent_hash = header.hash();
+                header.number = number;
+                header.timestamp = current_unix_time() - (count - number) * 12;
+                header.hash = Default::default();
+                chain.push(header.clone());
+            }
+            let hashes: Vec<_> = chain.iter().map(|h| (h.number, h.hash())).collect();
+            provider.add_block_headers(chain).await.unwrap();
+            let body = ethrex_common::types::BlockBody::default();
+            provider
+                .add_block(Block::new(header.clone(), body))
+                .await
+                .unwrap();
+            provider
+                .forkchoice_update(hashes.clone(), count, header.hash(), None, None)
+                .await
+                .unwrap();
+            let (mut peers, _) =
+                super::super::snap_bench::connect_peers(&provider, store.clone()).await;
+            store.set_snap_sync_active(true);
+            let target =
+                super::super::full::SyncTargetGuard::from_epoch(store.fcu_epoch(), header.hash());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                anchored_history(
+                    &mut peers,
+                    &store,
+                    &header,
+                    &Default::default(),
+                    &target,
+                    tx,
+                ),
+            )
+            .await
+            .expect("history arrives")
+            .unwrap();
+            let history = rx.await.unwrap();
+            let expected: Vec<_> = hashes.iter().map(|(_, hash)| *hash).collect();
+            assert_eq!(history.block_hashes, expected);
+            assert_eq!(history.verified_tip, Some((count, header.hash())));
+            assert!(history.verified_contiguous);
+            for hash in expected {
+                assert!(store.get_block_header_by_hash(hash).unwrap().is_some());
+            }
+        }
     }
 
     #[cfg(feature = "ethrexdb")]
