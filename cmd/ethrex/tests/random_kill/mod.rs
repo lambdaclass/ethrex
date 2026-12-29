@@ -271,6 +271,7 @@ pub fn run_and_kill(
     );
     let spawned = Instant::now();
     let mut started = None;
+    let mut booted = false;
     let mut finished = None;
     loop {
         if let Some(status) = process.try_wait().unwrap() {
@@ -279,7 +280,8 @@ pub fn run_and_kill(
         }
         if let Some(seen) = ledger.since_start(starts) {
             let since = *started.get_or_insert_with(Instant::now);
-            if !seen.is_empty() && events > 0 {
+            if !seen.is_empty() && events > 0 && !booted {
+                booted = true;
                 // Follows the machine, so that kills during recovery cover all of it.
                 *boot = (*boot).max(since.elapsed());
             }
