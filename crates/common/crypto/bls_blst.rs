@@ -717,7 +717,7 @@ fn kzg_y_g1(y_le: &[u8; 32]) -> blst_p1 {
     let table = kzg_g1_table();
     let mut sum = blst_p1::default();
     let digits = y_le.iter().flat_map(|b| [b & 15, b >> 4]);
-    for (row, digit) in table.chunks_exact(15).zip(digits) {
+    for (row, digit) in table.as_chunks::<15>().0.iter().zip(digits) {
         if digit != 0 {
             let mut next = blst_p1::default();
             // SAFETY: sum starts at infinity and all table entries are valid G1 points.
