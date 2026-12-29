@@ -344,6 +344,8 @@ pub enum NativeBlockProducerError {
 pub trait NativeBlockProducerProtocol: Send + Sync {
     fn produce(&self) -> Result<(), ActorError>;
     fn enqueue_l1_messages(&self, messages: Vec<L1Message>) -> Result<(), ActorError>;
+    /// Stops the actor after what it is doing.
+    fn abort(&self) -> Result<(), ActorError>;
 }
 
 pub struct NativeBlockProducer {
@@ -1349,6 +1351,15 @@ impl NativeBlockProducer {
     }
 
     #[send_handler]
+    async fn handle_abort(
+        &mut self,
+        _msg: native_block_producer_protocol::Abort,
+        ctx: &Context<Self>,
+    ) {
+        ctx.stop();
+    }
+
+    #[send_handler]
     async fn handle_enqueue_l1_messages(
         &mut self,
         msg: native_block_producer_protocol::EnqueueL1Messages,
@@ -1678,6 +1689,33 @@ mod tests {
         for block in blocks {
             validator.add_block(block.clone()).expect("valid block");
         }
+    }
+
+    /// A producer told to stop SHALL end, and produce no block after it did: the store is shut down
+    /// then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_aborted_producer_ends_and_produces_no_more() {
+        let (producer, store) = producer(&genesis(840_000, vec![], &[]), &[]).await;
+        let block_time = Duration::from_millis(producer.config.block_time_ms);
+        let actor = producer.start();
+        let wait = Duration::from_secs(20);
+        let produced = async {
+            while store.get_latest_block_number().unwrap() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(wait, produced).await.expect("a block");
+
+        actor
+            .send(super::native_block_producer_protocol::Abort)
+            .unwrap();
+        tokio::time::timeout(wait, actor.join())
+            .await
+            .expect("ended");
+        let head = store.get_latest_block_number().unwrap();
+        tokio::time::sleep(block_time * 2).await;
+        assert_eq!(store.get_latest_block_number().unwrap(), head);
+        store.shutdown().await.unwrap();
     }
 
     /// A mempool transaction after which the block would end past the EIP-7928 item cap stays

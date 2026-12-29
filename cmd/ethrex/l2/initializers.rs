@@ -7,7 +7,7 @@ use crate::initializers::{
 use crate::l2::{L2Options, SequencerOptions};
 use crate::utils::{
     NodeConfigFile, get_channel, get_client_version, get_client_version_string, init_datadir,
-    read_jwtsecret_file, stop_discovery_at_shutdown, store_node_config_file,
+    read_jwtsecret_file, shutdown_signal, stop_discovery_at_shutdown, store_node_config_file,
 };
 use ethrex_blockchain::{Blockchain, BlockchainType, L2Config};
 use ethrex_common::Address;
@@ -16,6 +16,7 @@ use ethrex_common::types::fee_config::{FeeConfig, L1FeeConfig, OperatorFeeConfig
 use ethrex_l2::SequencerConfig;
 use ethrex_l2::sequencer::block_producer::{self, block_producer_protocol};
 use ethrex_l2::sequencer::l1_committer::{self, l1_committer_protocol, regenerate_state};
+use ethrex_l2::sequencer::native_rollup::block_producer::native_block_producer_protocol;
 use ethrex_l2::sequencer::native_rollup::settlement::check_l2_rules;
 use ethrex_l2::sequencer::{SequencerState, initial_sequencer_status, initial_trusted_sequencer};
 use ethrex_l2_sdk::get_native_rollup_chain_id;
@@ -44,7 +45,7 @@ use spawned_concurrency::tasks::ActorRef;
 use std::{fs::read_to_string, path::Path, sync::Arc, time::Duration};
 use tokio::task::JoinSet;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::{EnvFilter, Registry, layer::SubscriberExt, reload};
 use tui_logger::{LevelFilter, TuiTracingSubscriberLayer};
 use url::Url;
@@ -220,6 +221,55 @@ async fn shutdown_sequencer_handles(
     }
 }
 
+/// How long a node that is shutting down waits for what uses its store.
+const SHUTDOWN_DRAIN_BUDGET: Duration = Duration::from_secs(5);
+
+/// Shuts the store of an L2 node down, which makes its last blocks durable, once nothing uses it any
+/// more: the block producer, told to stop before, which `producer_stopped` waits for, the payload
+/// builds, the snap requests, which `snap_drained` waits for, and the execution witness builds.
+/// Returns whether it did. It leaves the store alone if one of them is not over within `budget`.
+async fn shut_down_store(
+    store: &Store,
+    blockchain: &Arc<Blockchain>,
+    producer_stopped: impl Future<Output = ()>,
+    snap_drained: impl Future<Output = bool>,
+    budget: Duration,
+) -> bool {
+    let (producer, payloads, snap, witnesses) = tokio::join!(
+        tokio::time::timeout(budget, producer_stopped),
+        blockchain.cancel_and_drain_payload_builds(budget),
+        snap_drained,
+        initializers::stop_witness_builds(blockchain, budget),
+    );
+    let mut drained = true;
+    for (over, what) in [
+        (producer.is_ok(), "The block producer"),
+        (payloads, "Active payload-building work"),
+        (snap, "Active snap-serving work"),
+        (witnesses, "An execution witness build"),
+    ] {
+        if !over {
+            error!(
+                "{what} did not finish within the L2 shutdown drain budget; skipping the database flush"
+            );
+            drained = false;
+        }
+    }
+    if !drained {
+        return false;
+    }
+    match store.shutdown().await {
+        Ok(()) => {
+            info!("Database flushed to disk");
+            true
+        }
+        Err(err) => {
+            error!("Failed to flush the database on shutdown: {err}");
+            false
+        }
+    }
+}
+
 /// Fails when `opts` names local history files: an L2 chain has none.
 fn refuse_history_files(opts: &L2Options) -> eyre::Result<()> {
     if opts.node_opts.history_era_dir.is_some() {
@@ -268,6 +318,7 @@ pub async fn init_l2(
         .rocksdb_block_cache_size
         .map(StoreConfig::with_rocksdb_block_cache_size)
         .unwrap_or_default();
+    let shutdown_signal = shutdown_signal()?;
     let store = init_store_with_config(&datadir, genesis.clone(), store_config).await?;
     if store.is_inline_merkle_v2() {
         return Err(eyre::eyre!(
@@ -490,7 +541,7 @@ pub async fn init_l2(
     ))
     .map_err(|err| eyre::eyre!("Failed to parse L2 RPC URL: {err}"))?;
     let (committer_handle, block_producer_handle, l2_sequencer) = ethrex_l2::start_l2(
-        store,
+        store.clone(),
         rollup_store,
         blockchain.clone(),
         sequencer_cfg,
@@ -507,46 +558,49 @@ pub async fn init_l2(
     join_set.spawn(l2_sequencer);
 
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
-            shutdown_sequencer_handles(
-                committer_handle.clone(),
-                block_producer_handle.clone()
-            ).await;
-            join_set.abort_all();
-        }
-        _ = sequencer_cancellation_token.cancelled() => {
-            shutdown_sequencer_handles(committer_handle.clone(), block_producer_handle.clone()).await;
-        }
+        () = shutdown_signal => {}
+        _ = sequencer_cancellation_token.cancelled() => {}
     }
     info!("Server shut down started...");
+    shutdown_sequencer_handles(committer_handle.clone(), block_producer_handle.clone()).await;
+    join_set.abort_all();
     let node_config_path = datadir.join("node_config.json");
     info!(path = %node_config_path.display(), "Storing node config");
     cancel_token.cancel();
     if let Some(ref p2p_ctx) = p2p_context {
         p2p_ctx.begin_snap_serving_shutdown();
     }
-    if !blockchain
-        .cancel_and_drain_payload_builds(Duration::from_secs(5))
-        .await
-    {
-        tracing::error!(
-            "Active payload-building blocking work did not finish within L2 shutdown drain budget"
-        );
-    }
-    if let Some(ref p2p_ctx) = p2p_context
-        && !p2p_ctx.drain_snap_serving(Duration::from_secs(5)).await
-    {
-        tracing::error!(
-            "Active snap-serving blocking work did not finish within L2 shutdown drain budget"
-        );
-    }
-    // The witness builder has a thread of its own that nothing else joins: left running, it would
-    // still use the database while the process exits.
-    if !initializers::stop_witness_builds(&blockchain, Duration::from_secs(5)).await {
-        tracing::error!(
-            "An execution witness build did not finish within L2 shutdown drain budget"
-        );
-    }
+    // The committer only reads the store and makes checkpoints of it, and can be waiting for the L1.
+    let committer_stopped = async {
+        if let Some(committer) = &committer_handle
+            && tokio::time::timeout(SHUTDOWN_DRAIN_BUDGET, committer.join())
+                .await
+                .is_err()
+        {
+            warn!("The L1 committer did not stop within the L2 shutdown drain budget");
+        }
+    };
+    let producer_stopped = async {
+        if let Some(producer) = &block_producer_handle {
+            producer.join().await;
+        }
+    };
+    let snap_drained = async {
+        match &p2p_context {
+            Some(p2p_ctx) => p2p_ctx.drain_snap_serving(SHUTDOWN_DRAIN_BUDGET).await,
+            None => true,
+        }
+    };
+    tokio::join!(
+        committer_stopped,
+        shut_down_store(
+            &store,
+            &blockchain,
+            producer_stopped,
+            snap_drained,
+            SHUTDOWN_DRAIN_BUDGET
+        ),
+    );
     if let Some(ref p2p_ctx) = p2p_context {
         let peer_handler = peer_handler.ok_or_eyre("Peer handler not initialized")?;
         stop_discovery_at_shutdown(p2p_ctx, &shared_local_node).await;
@@ -651,6 +705,7 @@ pub async fn init_native_rollup_l2(
     // The hash of the genesis block does not cover the chain id either. This is before the store is
     // opened, as opening it writes the chain config of the genesis to it.
     check_l2_chain_id(&l1_rpc_urls, contract_address, genesis.config.chain_id).await?;
+    let shutdown_signal = shutdown_signal()?;
     let store = init_store(&datadir, genesis).await?;
     if store.is_inline_merkle_v2() {
         return Err(eyre::eyre!(
@@ -712,12 +767,9 @@ pub async fn init_native_rollup_l2(
         ethrex_l2::sequencer::utils::get_l2_gas_limit(l1_rpc_urls.clone(), contract_address)
             .await?;
 
-    // Fresh token: this native-rollup devnet RPC path has no graceful-shutdown
-    // wiring, so the token is never cancelled (matches prior behavior).
     let cancel_token = CancellationToken::new();
     // No sync manager runs here to reconcile the history bounds of a database created
     // before they were tracked, and `eth_capabilities` reports no history until then.
-    // This path has no graceful shutdown, so nothing waits for the task either.
     tracker.spawn(reconcile_history_bounds_at_startup(
         store.clone(),
         cancel_token.clone(),
@@ -735,7 +787,7 @@ pub async fn init_native_rollup_l2(
         log_filter_handler,
         block_gas_limit,
         None, // no websocket for the native rollup devnet RPC
-        cancel_token,
+        cancel_token.clone(),
     )
     .await?;
 
@@ -763,15 +815,28 @@ pub async fn init_native_rollup_l2(
         l1_signer,
     };
 
-    let (_watcher_handle, _producer_handle, _advancer_handle) =
-        ethrex_l2::start_native_rollup_l2(store, rollup_store, blockchain, config)
+    let (_watcher_handle, producer_handle, _advancer_handle) =
+        ethrex_l2::start_native_rollup_l2(store.clone(), rollup_store, blockchain.clone(), config)
             .map_err(|e| eyre::eyre!("Failed to start native rollup L2: {e}"))?;
 
     info!("Native Rollup L2 started, press Ctrl+C to stop");
 
-    tokio::signal::ctrl_c().await?;
+    shutdown_signal.await;
 
     info!("Shutting down Native Rollup L2...");
+    cancel_token.cancel();
+    if let Err(err) = producer_handle.send(native_block_producer_protocol::Abort) {
+        warn!("Failed to send native block producer abort: {err:?}");
+    }
+    shut_down_store(
+        &store,
+        &blockchain,
+        producer_handle.join(),
+        // It has no peers.
+        async { true },
+        SHUTDOWN_DRAIN_BUDGET,
+    )
+    .await;
     Ok(())
 }
 
@@ -842,6 +907,70 @@ pub fn get_operator_fee_config(
             None
         };
     Ok(operator_fee_config)
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn node() -> (Store, Arc<Blockchain>) {
+        let store = Store::new("", ethrex_storage::EngineType::InMemory).expect("store");
+        let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+        (store, blockchain)
+    }
+
+    /// Whether the store still takes blocks, which it does until it is shut down. Shuts it down.
+    async fn was_open(store: &Store) -> bool {
+        store.shutdown().await.is_ok()
+    }
+
+    /// The store of a node that stops SHALL be shut down, and only once nothing uses it any more.
+    #[tokio::test]
+    async fn the_store_is_shut_down_after_what_uses_it() {
+        let (store, blockchain) = node();
+        let (producing, serving) = (AtomicBool::new(true), AtomicBool::new(true));
+        let stops = |used: &'static str, flag| {
+            let store = store.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                store.flush_all_cfs().expect(used);
+                AtomicBool::store(flag, false, Ordering::SeqCst);
+            }
+        };
+        let snap = async {
+            stops("snap", &serving).await;
+            true
+        };
+        let budget = Duration::from_secs(20);
+        assert!(
+            shut_down_store(
+                &store,
+                &blockchain,
+                stops("producer", &producing),
+                snap,
+                budget
+            )
+            .await
+        );
+        assert!(!producing.load(Ordering::SeqCst) && !serving.load(Ordering::SeqCst));
+        assert!(!was_open(&store).await, "the store was not shut down");
+    }
+
+    /// It SHALL be left alone when something may still use it, and the node SHALL not wait for
+    /// that any longer than it is told to.
+    #[tokio::test]
+    async fn a_store_in_use_is_not_shut_down() {
+        let budget = Duration::from_millis(50);
+        let (store, blockchain) = node();
+        let stuck = std::future::pending::<()>();
+        assert!(!shut_down_store(&store, &blockchain, stuck, async { true }, budget).await);
+        assert!(was_open(&store).await);
+
+        let (store, blockchain) = node();
+        assert!(!shut_down_store(&store, &blockchain, async {}, async { false }, budget).await);
+        assert!(was_open(&store).await);
+    }
 }
 
 #[cfg(test)]

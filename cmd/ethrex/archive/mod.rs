@@ -43,7 +43,7 @@ use crate::{
         open_store_with_backend, regenerate_head_state,
     },
     labs_self_heal::refuse_unfinished_snapshot_restore,
-    utils::{init_datadir, is_memory_datadir},
+    utils::{cancel_on_shutdown_signal, init_datadir, is_memory_datadir},
 };
 
 /// How often the wait for flat key-value generation reports that it is still waiting.
@@ -498,15 +498,8 @@ impl ImportEra1Command {
                 "Importing era1 files"
             );
             let cancel = CancellationToken::new();
-            let ctrl_c = {
-                let cancel = cancel.clone();
-                tokio::spawn(async move {
-                    if tokio::signal::ctrl_c().await.is_ok() {
-                        info!("Stopping the import after the current block");
-                        cancel.cancel();
-                    }
-                })
-            };
+            let signal =
+                cancel_on_shutdown_signal(&cancel, "Stopping the import after the current block")?;
             let result = import_era1_dir(
                 &store,
                 &blockchain,
@@ -516,7 +509,7 @@ impl ImportEra1Command {
                 &cancel,
             )
             .await;
-            ctrl_c.abort();
+            signal.abort();
             Ok(result?)
         }
         .await;
@@ -809,15 +802,10 @@ impl ImportEraCommand {
                 "Running an era"
             );
             let cancel = CancellationToken::new();
-            let ctrl_c = {
-                let cancel = cancel.clone();
-                tokio::spawn(async move {
-                    if tokio::signal::ctrl_c().await.is_ok() {
-                        info!("Stopping the era after the current blocks; run it again to resume");
-                        cancel.cancel();
-                    }
-                })
-            };
+            let signal = cancel_on_shutdown_signal(
+                &cancel,
+                "Stopping the era after the current blocks; run it again to resume",
+            )?;
             let result = import_era_from_source(
                 &store,
                 &blockchain,
@@ -828,7 +816,7 @@ impl ImportEraCommand {
                 &cancel,
             )
             .await;
-            ctrl_c.abort();
+            signal.abort();
             drop(source);
             let result = result.map_err(|error| eyre::eyre!("The era failed: {error}"));
             match source_store {
@@ -1279,15 +1267,10 @@ impl ImportParallelCommand {
             }
             let slot_rx = Arc::new(tokio::sync::Mutex::new(slot_rx));
             let cancel = CancellationToken::new();
-            let ctrl_c = {
-                let cancel = cancel.clone();
-                tokio::spawn(async move {
-                    if tokio::signal::ctrl_c().await.is_ok() {
-                        warn!("Received Ctrl-C; terminating parallel era workers");
-                        cancel.cancel();
-                    }
-                })
-            };
+            let signal = cancel_on_shutdown_signal(
+                &cancel,
+                "Asked to stop; terminating the parallel era workers",
+            )?;
 
             let settings = Arc::new(EraWorkerSettings::new(
                 &self.opts.ethrexdb_config,
@@ -1462,18 +1445,18 @@ impl ImportParallelCommand {
                     Ok(Err(err)) => {
                         cancel.cancel();
                         while join_set.join_next().await.is_some() {}
-                        ctrl_c.abort();
+                        signal.abort();
                         return Err(err);
                     }
                     Err(join_err) => {
                         cancel.cancel();
                         while join_set.join_next().await.is_some() {}
-                        ctrl_c.abort();
+                        signal.abort();
                         return Err(eyre::eyre!("era worker task panicked: {join_err}"));
                     }
                 }
             }
-            ctrl_c.abort();
+            signal.abort();
             worker_times.sort_by_key(|(idx, _)| *idx);
             exec_start.elapsed()
         };

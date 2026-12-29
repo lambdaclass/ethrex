@@ -44,8 +44,8 @@ use crate::initializers::{
     get_local_node_record, get_local_p2p_node, get_network, get_signer, init_network, init_tracing,
 };
 use crate::utils::{
-    NodeConfigFile, get_client_version_string, is_memory_datadir, stop_discovery_at_shutdown,
-    store_node_config_file,
+    NodeConfigFile, get_client_version_string, is_memory_datadir, shutdown_signal,
+    stop_discovery_at_shutdown, store_node_config_file,
 };
 
 /// `ethrex partial-stateful-node`.
@@ -310,7 +310,7 @@ impl PartialCommand {
             }
         });
 
-        tokio::signal::ctrl_c().await?;
+        shutdown_signal()?.await;
         info!("shutting down");
         p2p_context_shutdown.begin_snap_serving_shutdown();
         cancel.cancel();
