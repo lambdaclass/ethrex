@@ -805,6 +805,7 @@ async fn superseded_snap_pivot_does_not_leave_unexecuted_body_canonicalizable_by
 
 /// A sync that restarts takes the headers it had checked from the rows written with them, and only
 /// walks the ones stored without rows. It then writes the missing rows for the next restart.
+#[cfg(feature = "ethrexdb")]
 #[tokio::test]
 async fn a_restarted_download_does_not_check_its_headers_again() {
     use crate::sync::full::SyncTargetGuard;
@@ -852,7 +853,9 @@ async fn a_restarted_download_does_not_check_its_headers_again() {
             );
             assert!(staged.unwrap());
         } else {
-            store_downloaded_headers(&store, batch.to_vec()).await.unwrap();
+            store_downloaded_headers(&store, batch.to_vec())
+                .await
+                .unwrap();
         }
     }
     // Headers that are not linked get no rows.
@@ -860,7 +863,10 @@ async fn a_restarted_download_does_not_check_its_headers_again() {
     unlinked.remove(5);
     store_downloaded_headers(&store, unlinked).await.unwrap();
     assert_eq!(store.staged_canonical_tip(), Some((6_000, hashes[5_999])));
-    store.add_block_headers(headers[6_000..].to_vec()).await.unwrap();
+    store
+        .add_block_headers(headers[6_000..].to_vec())
+        .await
+        .unwrap();
 
     let pivot = headers.last().unwrap();
     for (restart, staged) in [(1, 6_000), (2, 10_000 - UNSTAGED_TAIL)] {
