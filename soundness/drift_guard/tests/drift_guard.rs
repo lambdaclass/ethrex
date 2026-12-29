@@ -4618,7 +4618,9 @@ fn archive_protocol_ordering_and_safety_anchors() {
     // 1. EthrexDB v6 3-DB archive checkpoint ordering, whatever asks for the checkpoint:
     //    `seal_durable_head` MUST commit the attached archive (`before_superblock_seal`), and
     //    propagate its error, strictly BEFORE it advances EthrexDB's superblock, and MUST settle
-    //    the archive (`after_superblock_seal`) with the outcome strictly AFTER.
+    //    the archive (`after_superblock_seal`) with the outcome strictly AFTER. What the archive
+    //    could not settle MUST NOT turn a seal that went through into an error, nor hide the error
+    //    of one that did not.
     const HYBRID: &str = "crates/storage/backend/ethrexdb_hybrid.rs";
     const HYBRID_BACKEND: Option<&str> = Some("EthrexDbHybridBackend");
     assert_token_order(
@@ -4629,8 +4631,10 @@ fn archive_protocol_ordering_and_safety_anchors() {
             "let token = archive.map(|hook| hook.before_superblock_seal(&seal)).transpose()?;",
             "let sealed = self.advance_superblock(store, target);",
             "self.sealed_rollback_floor.fetch_max(selected.number, Ordering::AcqRel);",
-            "hook.after_superblock_seal(&seal, token, &sealed)?;",
+            "if let Err(error) = hook.after_superblock_seal(&seal, token, &sealed) {",
+            "warn!(",
             "sealed?;",
+            "Ok((durable.number, seal_time))",
         ],
     );
     //    Both the checkpoints of the background worker, of capacity relief, of explicit requests,
