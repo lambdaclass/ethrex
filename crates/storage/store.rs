@@ -9368,6 +9368,9 @@ impl Store {
 
     /// CAUTION: This method writes directly to the underlying database, bypassing any caching layer.
     /// For updating the state after block execution, use [`Self::store_block_updates`].
+    ///
+    /// With an EthrexDB code file the bytecodes may not be durable until [`Self::flush_code_slab`], see
+    /// [`StorageWriteBatch::defer_code_flush`](crate::api::StorageWriteBatch::defer_code_flush).
     pub async fn write_account_code_batch(
         &self,
         account_codes: Vec<(H256, Code)>,
@@ -9394,6 +9397,7 @@ impl Store {
         tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
             let commit_res = (|| -> Result<(), StoreError> {
                 let mut tx = backend.begin_write()?;
+                tx.defer_code_flush();
                 for (key, val) in code_batch_items {
                     tx.put(ACCOUNT_CODES, &key, &val)?;
                 }

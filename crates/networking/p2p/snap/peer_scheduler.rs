@@ -46,6 +46,10 @@ pub const MAX_HEDGE_AFTER: Duration = Duration::from_millis(3_000);
 
 /// Maximum pipelined concurrent requests allowed on a single blazing-fast low-RTT snap peer.
 pub const MAX_PIPELINED_PER_PEER: usize = 48;
+/// Concurrent requests that the snap peers that are both close and fast share.
+const NEARBY_FAST_REQUESTS: usize = 48;
+/// The most of them for one peer.
+const MAX_NEARBY_FAST_CONCURRENCY: usize = 32;
 /// Reference throughput per concurrent request slot (256 KiB/s -> 1 slot).
 const THROUGHPUT_PER_SLOT_BPS: f64 = 256.0 * 1024.0;
 /// EWMA smoothing factor for throughput and RTT observations.
@@ -99,6 +103,22 @@ pub struct PeerRequestTuning {
     pub timeout: Duration,
     /// Duration after which a lingering request may be hedged onto a higher-ranked peer.
     pub hedge_after: Duration,
+}
+
+impl PeerRequestTuning {
+    /// Work that has to be queued for a request not to be hedged. A duplicate then only takes bandwidth
+    /// from the queued work, and the slower of the two answers is thrown away.
+    pub const UNHEDGED_QUEUE: usize = 64;
+
+    /// Hedges only if little other work is `queued`. Otherwise it gives the peer twice as long, since
+    /// the answer of a request that is given up late is also thrown away when it arrives.
+    pub fn hedged_near_the_end(mut self, queued: usize) -> Self {
+        if queued >= Self::UNHEDGED_QUEUE {
+            self.timeout = self.timeout.saturating_mul(2);
+            self.hedge_after = self.timeout.saturating_mul(2);
+        }
+        self
+    }
 }
 
 impl Default for PeerRequestTuning {
@@ -305,6 +325,33 @@ impl PeerSnapStats {
             3
         };
         base.min(pool_cap)
+    }
+
+    /// Whether the peer is both close and fast, as shown within the last minute.
+    fn is_nearby_and_fast(&self, now: Instant) -> bool {
+        self.success_count > 0
+            && self.timeout_or_empty_streak == 0
+            && self.verified_bytes_per_sec >= 4.0 * 1024.0 * 1024.0
+            && self.ewma_rtt_ms <= 300.0
+            && self
+                .last_success
+                .is_some_and(|ts| now.saturating_duration_since(ts) <= Duration::from_secs(60))
+    }
+
+    /// [`Self::max_concurrency_for_pool`], or this peer's part of [`NEARBY_FAST_REQUESTS`] if that is
+    /// more and it is one of the `nearby_fast` peers that are close and fast. On Mainnet a single such
+    /// peer can deliver most of the state. If it gets too much, its answers take longer and it is no
+    /// longer one of them.
+    fn concurrency_cap(&self, proven_pool_size: usize, nearby_fast: usize, now: Instant) -> usize {
+        let cap = self.max_concurrency_for_pool(proven_pool_size, now);
+        if !self.is_nearby_and_fast(now) {
+            return cap;
+        }
+        let part = NEARBY_FAST_REQUESTS
+            .checked_div(nearby_fast)
+            .unwrap_or(NEARBY_FAST_REQUESTS)
+            .min(MAX_NEARBY_FAST_CONCURRENCY);
+        cap.max(part.min(self.max_concurrency(now)))
     }
 
     /// Expected completion time (seconds) for dispatching one more request of `target_bytes`.
@@ -667,6 +714,16 @@ impl SnapPeerScheduler {
             })
             .count();
 
+        let nearby_fast = candidates
+            .iter()
+            .filter(|(id, _)| {
+                inner
+                    .peers
+                    .get(id)
+                    .is_some_and(|s| s.is_nearby_and_fast(now) && !s.is_banned(now))
+            })
+            .count();
+
         let primary_waiting = inner
             .primary_priority_until
             .is_some_and(|until| now < until);
@@ -684,7 +741,7 @@ impl SnapPeerScheduler {
                 if s.is_banned(now) || s.is_in_cooldown(now) {
                     continue;
                 }
-                let cap = s.max_concurrency_for_pool(proven_count, now);
+                let cap = s.concurrency_cap(proven_count, nearby_fast, now);
                 let sched_free = cap.saturating_sub(s.in_flight_requests);
                 let actual_free = sched_free.min(conn_rem);
                 // Include `in_flight_requests` even when `conn_rem == 0` so consuming a peer's
@@ -723,7 +780,7 @@ impl SnapPeerScheduler {
                         && s.probe_preemptions == 0
                         && !s.is_banned(now)
                         && !s.is_in_cooldown(now)
-                        && s.in_flight_requests < s.max_concurrency_for_pool(proven_count, now)
+                        && s.in_flight_requests < s.concurrency_cap(proven_count, nearby_fast, now)
                     {
                         Some((id, s.first_seen))
                     } else {
@@ -746,7 +803,8 @@ impl SnapPeerScheduler {
                 if stats.is_banned(now) || stats.is_in_cooldown(now) {
                     continue;
                 }
-                if stats.in_flight_requests >= stats.max_concurrency_for_pool(proven_count, now) {
+                if stats.in_flight_requests >= stats.concurrency_cap(proven_count, nearby_fast, now)
+                {
                     continue;
                 }
                 // For hedging, prefer proven peers and require beating the primary peer.
@@ -1006,6 +1064,16 @@ mod tests {
         assert_eq!(sched.stats_for(fast).unwrap().in_flight_requests, 4);
         drop(guards);
         assert_eq!(sched.stats_for(fast).unwrap().in_flight_requests, 0);
+    }
+
+    #[test]
+    fn hedges_only_near_the_end_of_the_work() {
+        let tuning = PeerRequestTuning::default();
+        let queue = PeerRequestTuning::UNHEDGED_QUEUE;
+        assert_eq!(tuning.hedged_near_the_end(queue - 1), tuning);
+        let unhedged = tuning.hedged_near_the_end(queue);
+        assert_eq!(unhedged.timeout, tuning.timeout * 2);
+        assert!(unhedged.hedge_after > unhedged.timeout);
     }
 
     #[test]
@@ -1567,6 +1635,43 @@ mod tests {
         let recovered = sched.stats_for(p).unwrap();
         assert!(!recovered.is_in_cooldown(t_after));
         assert_eq!(recovered.timeout_or_empty_streak, 0);
+    }
+
+    #[test]
+    fn lone_nearby_fast_peer_gets_more_requests() {
+        let now = Instant::now();
+        let in_flight_of_fast = |fast: u64| {
+            let sched = Arc::new(SnapPeerScheduler::new());
+            let candidates: Vec<H256> = (1..=60).map(peer).collect();
+            for (i, &id) in (1..).zip(&candidates) {
+                let rtt = if i <= fast { 100 } else { 2_000 };
+                for _ in 0..3 {
+                    sched.record_success(id, 1024 * 1024, Duration::from_millis(rtt), now);
+                }
+            }
+            let guards: Vec<_> = (0..100)
+                .map(|_| sched.select_peer(&candidates, now).expect("free slot"))
+                .collect();
+            let busiest = (1..=fast)
+                .map(|i| sched.stats_for(peer(i)).unwrap().in_flight_requests)
+                .max();
+            drop(guards);
+            busiest.unwrap()
+        };
+        assert_eq!([1, 2, 6, 10].map(in_flight_of_fast), [32, 24, 8, 8]);
+
+        // Not once its answers take longer, or stopped coming.
+        let sched = SnapPeerScheduler::new();
+        sched.record_success(peer(1), 1024 * 1024, Duration::from_millis(100), now);
+        let stats = sched.stats_for(peer(1)).unwrap();
+        assert_eq!(stats.concurrency_cap(60, 1, now), 32);
+        assert_eq!(
+            stats.concurrency_cap(60, 1, now + Duration::from_secs(61)),
+            3
+        );
+        sched.record_success(peer(1), 1024 * 1024, Duration::from_millis(1_500), now);
+        let stats = sched.stats_for(peer(1)).unwrap();
+        assert_eq!(stats.concurrency_cap(60, 1, now), 6, "the next tier");
     }
 
     #[test]

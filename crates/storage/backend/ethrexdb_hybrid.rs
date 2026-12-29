@@ -6399,6 +6399,9 @@ pub struct EthrexDbHybridBackend<H: ChainHistoryStore = EthrexDbChainHistory> {
     /// verification succeeds, so a failed slab flush after `put_batch()` can NEVER contaminate a
     /// subsequent history-only commit's persisted floor!
     confirmed_flushed_code_slab: Arc<Mutex<(u64, u64, [u8; 32])>>,
+    /// Length of `ethrexdb.code` with the last batch that left its bytecodes unconfirmed, or 0. See
+    /// [`StorageWriteBatch::defer_code_flush`].
+    unconfirmed_code_bytes: Arc<AtomicU64>,
     commit_seq: Arc<AtomicU64>,
     /// Serializes explicit synchronous `checkpoint_through` calls so `in_flight_ckpt_floor`
     /// and `in_flight_ckpt_target` always reflect the single active checkpoint target and reset
@@ -6973,6 +6976,7 @@ impl EthrexDbHybridBackend<HistorySnapshot> {
                 floor_digest.unwrap_or_default(),
             )),
             confirmed_flushed_code_slab: Arc::new(Mutex::new((0, 0, [0u8; 32]))),
+            unconfirmed_code_bytes: Default::default(),
             code_slab_path,
             commit_seq: Arc::new(AtomicU64::new(head.number)),
             ckpt_lock: Mutex::new(()),
@@ -7640,6 +7644,27 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                         "failed to stat CodeSlab path {}: {e}",
                         code_path.display()
                     )));
+                }
+            }
+            // The slab refuses a file with this marker too, but only after the recovery below, which may
+            // cut the file and write an index of what the page cache still shows.
+            if let Ok(real) = std::fs::canonicalize(&code_path) {
+                let marker = CodeSlab::taint_path_for(&real);
+                match std::fs::symlink_metadata(&marker) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(StoreError::Custom(format!(
+                            "cannot tell whether {} exists: {e}",
+                            marker.display()
+                        )));
+                    }
+                    Ok(_) => {
+                        return Err(StoreError::Custom(format!(
+                            "bytecode file {} may be missing writes: {} exists. Reboot or remount the file system and check the storage before removing it",
+                            real.display(),
+                            marker.display()
+                        )));
+                    }
                 }
             }
             if let Some((floor_bytes, floor_codes, floor_digest)) = persisted_code_slab_floor {
@@ -8417,6 +8442,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                     .map(|st| (st.data_bytes, st.num_codes, code_slab_initial_digest))
                     .unwrap_or((0, 0, [0u8; 32])),
             )),
+            unconfirmed_code_bytes: Default::default(),
             commit_seq: Arc::new(AtomicU64::new(head.number)),
             ckpt_lock: Mutex::new(()),
             v2_branch_lock: V2BranchLock::default(),
@@ -8496,6 +8522,54 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         verify_code_slab_file_identity_and_extent(op_path, pinned_fd, expected_data_bytes)
     }
 
+    /// Flushes the attached slab and records what is confirmed now, which it returns with the digest.
+    /// Every flush of the live slab but the one in a commit goes through here, and the caller holds
+    /// `code_slab_write_lock` exclusively, so that no batch appends meanwhile.
+    fn flush_and_confirm_code_slab(
+        &self,
+        store: &EthrexStateStore,
+    ) -> Result<Option<(ethrexdb::CodeSlabStats, [u8; 32])>, StoreError> {
+        // If this fails, what is unconfirmed is no longer so on purpose, and the history has to wait.
+        self.unconfirmed_code_bytes.store(0, Ordering::Release);
+        let Some(slab) = store.code_slab() else {
+            return Ok(None);
+        };
+        let pre_st = slab.stats();
+        self.verify_live_code_slab_identity_and_extent(pre_st.data_bytes)?;
+        if let Some(ref op_path) = self.code_slab_op_path {
+            verify_code_slab_aux_paths_safe(op_path)?;
+        }
+        store.flush_code_slab().map_err(map_db_err)?;
+        let st = slab.stats();
+        self.verify_live_code_slab_identity_and_extent(st.data_bytes)?;
+        let mut confirmed = self.confirmed_flushed_code_slab.lock().map_err(|_| {
+            StoreError::Custom("confirmed_flushed_code_slab mutex poisoned".to_string())
+        })?;
+        if st.data_bytes > confirmed.0 {
+            let op_path = self.code_slab_op_path.as_ref().ok_or_else(|| {
+                StoreError::Custom("CodeSlab enabled without operational path".to_string())
+            })?;
+            let pinned_fd = self.code_slab_ro_file.as_ref().ok_or_else(|| {
+                StoreError::Custom("CodeSlab enabled without pinned descriptor".to_string())
+            })?;
+            let updated_digest = advance_code_slab_digest_from_fd(
+                pinned_fd,
+                op_path,
+                confirmed.0,
+                confirmed.2,
+                st.data_bytes,
+            )?;
+            confirmed.0 = st.data_bytes;
+            confirmed.1 = confirmed.1.max(st.num_codes);
+            confirmed.2 = updated_digest;
+        } else {
+            confirmed.1 = confirmed.1.max(st.num_codes);
+        }
+        let digest = confirmed.2;
+        drop(confirmed);
+        Ok(Some((st, digest)))
+    }
+
     /// Atomically flushes `CodeSlab`, verifies the live slab's identity, link count, and physical
     /// extent against `slab.stats()`, writes `CODE_SLAB_FLOOR_META_KEY` to `history` if advanced,
     /// runs the required `history` durability barrier (`flush()` or `sync_wal()`), and advances
@@ -8511,45 +8585,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 "code_slab_write_lock poisoned during durability barrier".to_string(),
             )
         })?;
-        if let Some(slab) = store.code_slab() {
-            let pre_st = slab.stats();
-            self.verify_live_code_slab_identity_and_extent(pre_st.data_bytes)?;
-            if let Some(ref op_path) = self.code_slab_op_path {
-                verify_code_slab_aux_paths_safe(op_path)?;
-            }
-        }
-        store.flush_code_slab().map_err(map_db_err)?;
-
         let mut pending_floor: Option<(u64, u64, [u8; 32])> = None;
-        if let Some(slab) = store.code_slab() {
-            let st = slab.stats();
-            self.verify_live_code_slab_identity_and_extent(st.data_bytes)?;
-            let next_digest = {
-                let mut confirmed = self.confirmed_flushed_code_slab.lock().map_err(|_| {
-                    StoreError::Custom("confirmed_flushed_code_slab mutex poisoned".to_string())
-                })?;
-                if st.data_bytes > confirmed.0 {
-                    let op_path = self.code_slab_op_path.as_ref().ok_or_else(|| {
-                        StoreError::Custom("CodeSlab enabled without operational path".to_string())
-                    })?;
-                    let pinned_fd = self.code_slab_ro_file.as_ref().ok_or_else(|| {
-                        StoreError::Custom("CodeSlab enabled without pinned descriptor".to_string())
-                    })?;
-                    let updated_digest = advance_code_slab_digest_from_fd(
-                        pinned_fd,
-                        op_path,
-                        confirmed.0,
-                        confirmed.2,
-                        st.data_bytes,
-                    )?;
-                    confirmed.0 = st.data_bytes;
-                    confirmed.1 = confirmed.1.max(st.num_codes);
-                    confirmed.2 = updated_digest;
-                } else {
-                    confirmed.1 = confirmed.1.max(st.num_codes);
-                }
-                confirmed.2
-            };
+        if let Some((st, next_digest)) = self.flush_and_confirm_code_slab(store)? {
             let (prev_bytes, prev_codes, _) =
                 *self.persisted_code_slab_floor.lock().map_err(|_| {
                     StoreError::Custom("persisted_code_slab_floor mutex poisoned".to_string())
@@ -10266,7 +10303,12 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         // touching the live destination file.
         let open_t0 = std::time::Instant::now();
         let existing_store = self.state_store();
-        existing_store.flush_code_slab().map_err(map_db_err)?;
+        {
+            let _slab_guard = self.code_slab_write_lock.write().map_err(|_| {
+                StoreError::Custom("code_slab_write_lock poisoned during activation".to_string())
+            })?;
+            self.flush_and_confirm_code_slab(&existing_store)?;
+        }
         let existing_code_slab = existing_store.code_slab();
         let new_db = open_existing_database_with_mode(
             &staging_path,
@@ -13682,6 +13724,10 @@ impl StorageLockedView for EthrexDbHistoryLockedView {
     }
 }
 
+/// Bytecode that batches with a deferred flush may leave unconfirmed. Mainnet has 18 GB, and an index of
+/// 130 MB at the end, which every flush writes again.
+const MAX_UNCONFIRMED_CODE_BYTES: u64 = if cfg!(test) { 64 << 10 } else { 512 << 20 };
+
 struct EthrexDbHybridWriteBatch {
     history_tx: Box<dyn StorageWriteBatch + 'static>,
     history_tx_dirty: bool,
@@ -13692,6 +13738,8 @@ struct EthrexDbHybridWriteBatch {
     code_slab_ro_file: Option<Arc<std::fs::File>>,
     code_slab_write_lock: Arc<std::sync::RwLock<()>>,
     confirmed_flushed_code_slab: Arc<Mutex<(u64, u64, [u8; 32])>>,
+    unconfirmed_code_bytes: Arc<AtomicU64>,
+    defer_code_flush: bool,
     staged_codes: Vec<(H256, Vec<u8>)>,
     /// Deferred `ACCOUNT_CODE_METADATA` writes while `CodeSlab` is active. Flushed to
     /// `self.history_tx` on `commit()` only for hashes absent from `CodeSlab` (preserving
@@ -13835,6 +13883,10 @@ impl EthrexDbHybridWriteBatch {
 }
 
 impl StorageWriteBatch for EthrexDbHybridWriteBatch {
+    fn defer_code_flush(&mut self) {
+        self.defer_code_flush = true;
+    }
+
     fn put(&mut self, table: &'static str, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
         if is_ethrexdb_state_table(table) {
             return self.stage_state_kv(key, Some(value));
@@ -13989,6 +14041,78 @@ impl EthrexDbHybridWriteBatch {
         res
     }
 
+    /// Appends the bytecodes of a batch with a deferred flush without making them durable, and returns
+    /// whether it did. The caller holds `code_slab_write_lock`.
+    ///
+    /// Nothing may rely on them yet: the confirmed extent and the floor in the history stay as they are, so
+    /// a crash may lose them. The next flush by the slab itself, which notices failed writes, confirms
+    /// them. Only for a batch that holds nothing else.
+    fn append_unconfirmed_codes(&mut self) -> Result<bool, StoreError> {
+        let Some(slab) = self.code_slab.as_ref() else {
+            return Ok(false);
+        };
+        if !self.defer_code_flush
+            || self.staged_codes.is_empty()
+            || self.history_tx_dirty
+            || self.has_state_writes
+        {
+            return Ok(false);
+        }
+        let staged: std::collections::HashSet<H256> =
+            self.staged_codes.iter().map(|(hash, _)| *hash).collect();
+        if !self
+            .staged_code_metadata
+            .iter()
+            .all(|(hash, _)| staged.contains(hash) || slab.contains(*hash))
+        {
+            return Ok(false);
+        }
+        let confirmed = self
+            .confirmed_flushed_code_slab
+            .lock()
+            .map_err(|_| {
+                StoreError::Custom("confirmed_flushed_code_slab mutex poisoned".to_string())
+            })?
+            .0;
+        let staged_bytes: u64 = self
+            .staged_codes
+            .iter()
+            .map(|(_, code)| 40u64.saturating_add(code.len() as u64))
+            .sum();
+        let before = slab.stats().data_bytes;
+        let left = before
+            .saturating_add(staged_bytes)
+            .saturating_sub(confirmed);
+        // Also flush if an earlier batch failed to: what it appended is not left on purpose.
+        let on_purpose =
+            before <= confirmed || before <= self.unconfirmed_code_bytes.load(Ordering::Acquire);
+        if left > MAX_UNCONFIRMED_CODE_BYTES || !on_purpose {
+            return Ok(false);
+        }
+        let check = |bytes| match (&self.code_slab_op_path, &self.code_slab_ro_file) {
+            (Some(op_path), Some(pinned_fd)) => {
+                verify_code_slab_file_identity_and_extent(op_path, pinned_fd, bytes)
+            }
+            _ => Ok(()),
+        };
+        check(before)?;
+        if let Some(op_path) = &self.code_slab_op_path {
+            verify_code_slab_aux_paths_safe(op_path)?;
+        }
+        let items: Vec<(H256, &[u8])> = self
+            .staged_codes
+            .iter()
+            .map(|(hash, code)| (*hash, code.as_slice()))
+            .collect();
+        slab.put_batch(&items).map_err(map_db_err)?;
+        let after = slab.stats().data_bytes;
+        check(after)?;
+        self.unconfirmed_code_bytes.store(after, Ordering::Release);
+        self.staged_codes.clear();
+        self.staged_code_metadata.clear();
+        Ok(true)
+    }
+
     fn commit_inner(
         &mut self,
         mut caller_pre_hook: Option<&mut dyn FnMut() -> Result<(), StoreError>>,
@@ -14011,20 +14135,24 @@ impl EthrexDbHybridWriteBatch {
         //      ENOSPC), ZERO history is committed; and if history auto-compacts immediately or on
         //      any subsequent batch, `ethrexdb.code` is ALREADY durably fsynced AND its matching
         //      `CODE_SLAB_FLOOR_META_KEY` is atomically committed alongside the history records!
+        let slab_lock = Arc::clone(&self.code_slab_write_lock);
         let _slab_write_guard = if self.code_slab.is_some() && !self.staged_codes.is_empty() {
-            Some(self.code_slab_write_lock.write().map_err(|_| {
+            Some(slab_lock.write().map_err(|_| {
                 StoreError::Custom("code_slab_write_lock poisoned during commit".to_string())
             })?)
         } else {
             None
         };
         let _slab_read_guard = if self.code_slab.is_some() && self.staged_codes.is_empty() {
-            Some(self.code_slab_write_lock.read().map_err(|_| {
+            Some(slab_lock.read().map_err(|_| {
                 StoreError::Custom("code_slab_write_lock poisoned during commit".to_string())
             })?)
         } else {
             None
         };
+        if caller_pre_hook.is_none() && self.append_unconfirmed_codes()? {
+            return Ok(());
+        }
         let mut expected_post_slab_floor: Option<(u64, u64, [u8; 32])> = None;
         if let Some(ref slab) = self.code_slab {
             if !self.staged_codes.is_empty() {
@@ -14099,7 +14227,16 @@ impl EthrexDbHybridWriteBatch {
                         added_codes = added_codes.saturating_add(1);
                     }
                 }
-                if added_codes > 0 {
+                // Also if all of them are there already, but not confirmed yet: the flush below confirms them,
+                // and this history may rely on them.
+                let confirmed_bytes = self
+                    .confirmed_flushed_code_slab
+                    .lock()
+                    .map_err(|_| {
+                        StoreError::Custom("confirmed_flushed_code_slab mutex poisoned".to_string())
+                    })?
+                    .0;
+                if added_codes > 0 || pre_stats.data_bytes > confirmed_bytes {
                     let next_bytes =
                         pre_stats
                             .data_bytes
@@ -14140,7 +14277,13 @@ impl EthrexDbHybridWriteBatch {
                                 "confirmed_flushed_code_slab mutex poisoned".to_string(),
                             )
                         })?;
-                        if cur.data_bytes > confirmed.0 || cur.num_codes > confirmed.1 {
+                        // Bytecodes left unconfirmed on purpose are not part of the floor written here.
+                        let unconfirmed = self.unconfirmed_code_bytes.load(Ordering::Acquire);
+                        let left_on_purpose =
+                            cur.data_bytes > confirmed.0 && cur.data_bytes <= unconfirmed;
+                        if !left_on_purpose
+                            && (cur.data_bytes > confirmed.0 || cur.num_codes > confirmed.1)
+                        {
                             return Err(StoreError::Custom(format!(
                                 "CodeSlab has unconfirmed unflushed writes ({} bytes / {} codes > confirmed {} bytes / {} codes); refusing history commit until flush() succeeds",
                                 cur.data_bytes, cur.num_codes, confirmed.0, confirmed.1
@@ -14163,6 +14306,7 @@ impl EthrexDbHybridWriteBatch {
         let slab_op_path = self.code_slab_op_path.as_deref();
         let slab_ro_file = self.code_slab_ro_file.as_deref();
         let confirmed_flushed = &self.confirmed_flushed_code_slab;
+        let unconfirmed = &self.unconfirmed_code_bytes;
         let staged_codes = &mut self.staged_codes;
         let mut publish_codes = || -> Result<(), StoreError> {
             if let Some(ref mut hook) = caller_pre_hook {
@@ -14179,6 +14323,7 @@ impl EthrexDbHybridWriteBatch {
                     .map(|(h, b)| (*h, b.as_slice()))
                     .collect();
                 slab.put_batch(&items).map_err(map_db_err)?;
+                unconfirmed.store(0, Ordering::Release);
                 state_store.flush_code_slab().map_err(map_db_err)?;
                 let post_stats = slab.stats();
                 if let Some((exp_bytes, exp_codes, _)) = expected_post_slab_floor
@@ -15128,7 +15273,10 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
     fn scrub_code_slab_on_disk(&self) -> Result<(), StoreError> {
         let existing_store = self.state_store();
         if !self.read_only {
-            existing_store.flush_code_slab().map_err(map_db_err)?;
+            let _slab_guard = self.code_slab_write_lock.write().map_err(|_| {
+                StoreError::Custom("code_slab_write_lock poisoned during scrub".to_string())
+            })?;
+            self.flush_and_confirm_code_slab(&existing_store)?;
         }
         if let Some(slab) = existing_store.code_slab() {
             slab.scrub_all().map_err(map_db_err)?;
@@ -15921,6 +16069,8 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             code_slab_ro_file: self.code_slab_ro_file.clone(),
             code_slab_write_lock: Arc::clone(&self.code_slab_write_lock),
             confirmed_flushed_code_slab: Arc::clone(&self.confirmed_flushed_code_slab),
+            unconfirmed_code_bytes: Arc::clone(&self.unconfirmed_code_bytes),
+            defer_code_flush: false,
             state_store: store,
             staged_codes: Vec::new(),
             staged_code_metadata: Vec::new(),
@@ -16373,11 +16523,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
                                 .to_string(),
                         )
                     })?;
-                    self.verify_live_code_slab_identity_and_extent(live_slab.stats().data_bytes)?;
-                    if let Some(ref op_path) = self.code_slab_op_path {
-                        verify_code_slab_aux_paths_safe(op_path)?;
-                    }
-                    store.flush_code_slab().map_err(map_db_err)?;
+                    self.flush_and_confirm_code_slab(&store)?;
                     let live_stats = live_slab.stats();
                     self.verify_live_code_slab_identity_and_extent(live_stats.data_bytes)?;
                     let src_code = self.code_slab_op_path.as_ref().ok_or_else(|| {
@@ -16568,11 +16714,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
                     "CodeSlab enabled without attached live CodeSlab during checkpoint".to_string(),
                 )
             })?;
-            self.verify_live_code_slab_identity_and_extent(live_slab.stats().data_bytes)?;
-            if let Some(ref op_path) = self.code_slab_op_path {
-                verify_code_slab_aux_paths_safe(op_path)?;
-            }
-            store.flush_code_slab().map_err(map_db_err)?;
+            self.flush_and_confirm_code_slab(&store)?;
             let live_stats = live_slab.stats();
             self.verify_live_code_slab_identity_and_extent(live_stats.data_bytes)?;
             let src_code = self.code_slab_op_path.as_ref().ok_or_else(|| {
@@ -22798,6 +22940,173 @@ mod tests {
         // The counter does count the views that pin the state.
         let _view = backend.begin_read().expect("begin_read");
         assert_eq!(backend.state_snapshots_opened(), opened_before + 1);
+    }
+
+    /// Batches of snap sync are durable, and part of the floor in the history, only after a flush.
+    #[tokio::test]
+    async fn deferred_code_flush_claims_nothing_early() {
+        use crate::Store;
+        use ethrex_common::Bytes;
+        use ethrex_common::types::Code;
+
+        fn copy_dir(from: &Path) -> tempfile::TempDir {
+            let copy = tempfile::tempdir().expect("tempdir");
+            let mut dirs = vec![(from.to_path_buf(), copy.path().to_path_buf())];
+            while let Some((from, to)) = dirs.pop() {
+                std::fs::create_dir_all(&to).expect("mkdir");
+                for entry in std::fs::read_dir(from).expect("read_dir") {
+                    let entry = entry.expect("entry");
+                    let to = to.join(entry.file_name());
+                    if entry.file_type().expect("type").is_dir() {
+                        dirs.push((entry.path(), to));
+                    } else {
+                        std::fs::copy(entry.path(), to).expect("copy");
+                    }
+                }
+            }
+            copy
+        }
+        let open = |path: &Path| {
+            EthrexDbHybridBackend::open_with_code_slab_env(
+                path,
+                16 * 1024 * 1024,
+                Some("1".to_string()),
+                None,
+            )
+            .map(Arc::new)
+        };
+        let cut = |dir: &Path, len: u64| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join(ETHREXDB_CODE_FILENAME))
+                .and_then(|f| f.set_len(len))
+                .expect("cut");
+        };
+        let code = |i: u32, words: usize| {
+            let raw = Bytes::from(i.to_be_bytes().repeat(words));
+            let code = Code::from_bytecode(raw, &ethrex_crypto::NativeCrypto);
+            (code.hash, code)
+        };
+        let batch = |from: u32| (from..from + 10).map(|i| code(i, 50)).collect::<Vec<_>>();
+        let encoded = |code: &Code| {
+            let mut raw = Vec::new();
+            code.code().encode(&mut raw);
+            code.jumpdests().encode(&mut raw);
+            raw
+        };
+        let has = |store: &Store, from: u32| {
+            batch(from)
+                .iter()
+                .filter(|(hash, _)| store.verify_account_code_integrity(*hash).expect("verify"))
+                .count()
+        };
+        let commit_history = |backend: &EthrexDbHybridBackend| {
+            let mut tx = backend.begin_write().expect("begin_write");
+            tx.put(MISC_VALUES, b"unrelated", b"value").expect("put");
+            tx.commit()
+        };
+        let floor = |backend: &EthrexDbHybridBackend| {
+            let view = backend.begin_read().expect("begin_read");
+            view.get(MISC_VALUES, CODE_SLAB_FLOOR_META_KEY)
+                .expect("get")
+                .map_or(0, |raw| decode_code_slab_floor(&raw).expect("floor").0)
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = open(dir.path()).expect("open");
+        let store = Store::from_backend_for_test(backend.clone(), dir.path()).expect("store");
+        let slab = backend.state_store().code_slab().expect("slab");
+
+        store
+            .write_account_code_batch(batch(0))
+            .await
+            .expect("write");
+        backend.flush_code_slab().expect("flush");
+        let (saves, confirmed) = (slab.index_saves(), slab.stats().data_bytes);
+        for from in [10, 20, 30] {
+            store
+                .write_account_code_batch(batch(from))
+                .await
+                .expect("write");
+            commit_history(&backend).expect("history commits in between");
+        }
+        assert_eq!(slab.index_saves(), saves, "no batch writes the index");
+        let appended = slab.stats().data_bytes;
+        assert!(appended > confirmed);
+        assert_eq!(floor(&backend), confirmed);
+        backend.history.sync_wal().expect("sync history");
+
+        // A kill leaves the files as they are, a power cut may lose what was not flushed.
+        let killed = copy_dir(dir.path());
+        let reopened = open(killed.path()).expect("open");
+        let copy = Store::from_backend_for_test(reopened, killed.path()).expect("store");
+        assert_eq!([0, 10, 20, 30].map(|from| has(&copy, from)), [10; 4]);
+        let lost = copy_dir(dir.path());
+        cut(lost.path(), confirmed + 7);
+        let reopened = open(lost.path()).expect("open");
+        let copy = Store::from_backend_for_test(reopened, lost.path()).expect("store");
+        assert_eq!([0, 10, 20, 30].map(|from| has(&copy, from)), [10, 0, 0, 0]);
+        copy.write_account_code_batch(batch(10))
+            .await
+            .expect("again");
+        assert_eq!(has(&copy, 10), 10);
+
+        // After the flush, which a snap sync does before it publishes, a loss is noticed.
+        backend.flush_code_slab().expect("flush");
+        assert_eq!((slab.index_saves(), floor(&backend)), (saves + 1, appended));
+        backend.history.sync_wal().expect("sync history");
+        let lost = copy_dir(dir.path());
+        cut(lost.path(), confirmed + 7);
+        assert!(open(lost.path()).is_err());
+
+        // So does any other flush: the history goes on after a scrub.
+        store
+            .write_account_code_batch(batch(70))
+            .await
+            .expect("write");
+        backend.scrub_code_slab_on_disk().expect("scrub");
+        let stats = slab.stats();
+        let confirmed = *backend.confirmed_flushed_code_slab.lock().unwrap();
+        assert_eq!(
+            (confirmed.0, confirmed.1),
+            (stats.data_bytes, stats.num_codes)
+        );
+        commit_history(&backend).expect("history commits after a scrub");
+        assert_eq!(floor(&backend), stats.data_bytes);
+
+        // An ordinary batch with the same bytecodes confirms them, and its history says so.
+        store
+            .write_account_code_batch(batch(60))
+            .await
+            .expect("write");
+        let mut tx = backend.begin_write().expect("begin_write");
+        for (hash, code) in batch(60) {
+            tx.put(ACCOUNT_CODES, hash.as_bytes(), &encoded(&code))
+                .expect("put");
+        }
+        tx.put(MISC_VALUES, b"unrelated", b"other").expect("put");
+        tx.commit().expect("commit");
+        assert_eq!(floor(&backend), slab.stats().data_bytes);
+        let saves = slab.index_saves();
+
+        // Large batches are flushed on the way.
+        for i in 100..105 {
+            let large = vec![code(i, 5_000)];
+            store.write_account_code_batch(large).await.expect("write");
+        }
+        assert_eq!(slab.index_saves(), saves + 1);
+
+        // A failed flush is final, and the history does not go on without the bytecodes.
+        store
+            .write_account_code_batch(batch(40))
+            .await
+            .expect("write");
+        commit_history(&backend).expect("left unconfirmed on purpose");
+        cut(dir.path(), slab.stats().data_bytes - 1);
+        assert!(backend.flush_code_slab().is_err());
+        assert!(commit_history(&backend).is_err());
+        assert!(store.write_account_code_batch(batch(50)).await.is_err());
+        assert!(backend.flush_code_slab().is_err());
     }
 
     #[tokio::test]

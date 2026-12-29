@@ -20,6 +20,92 @@ use std::{
 /// Global process-wide snap sync telemetry counters.
 pub static SNAP_TELEMETRY: SnapTelemetry = SnapTelemetry::new();
 
+/// Bytes of received RLPx frames, compressed as on the wire, by what they carry.
+pub static WIRE_BYTES: WireBytes = WireBytes::new();
+
+/// What a received frame carries.
+#[derive(Clone, Copy, Debug)]
+#[repr(usize)]
+pub enum WireKind {
+    Headers,
+    Accounts,
+    Storage,
+    Codes,
+    OtherSnap,
+    Transactions,
+    OtherEth,
+    /// Responses that came after their request was given up, such as the slower one of a hedged
+    /// request.
+    Discarded,
+}
+
+#[derive(Debug)]
+pub struct WireBytes([AtomicU64; 8]);
+
+impl WireBytes {
+    pub const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; 8])
+    }
+
+    #[inline]
+    #[allow(clippy::as_conversions)] // the discriminant of a `repr(usize)` enum
+    pub fn record(&self, kind: WireKind, bytes: u64) {
+        if let Some(counter) = self.0.get(kind as usize) {
+            counter.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// Bytes of contract storage, and of it together with the headers, accounts and bytecodes, which are
+    /// complete before it. Other traffic goes on.
+    #[allow(clippy::as_conversions)] // the discriminant of a `repr(usize)` enum
+    pub fn storage_and_all(&self) -> (u64, u64) {
+        let get = |kind: WireKind| {
+            self.0
+                .get(kind as usize)
+                .map_or(0, |n| n.load(Ordering::Relaxed))
+        };
+        let storage = get(WireKind::Storage);
+        let done_before = [WireKind::Headers, WireKind::Accounts, WireKind::Codes]
+            .into_iter()
+            .map(get)
+            .sum::<u64>();
+        (storage, storage.saturating_add(done_before))
+    }
+
+    /// Totals since the start of the process, in MB.
+    pub fn log(&self) {
+        let [
+            headers,
+            accounts,
+            storage,
+            codes,
+            other_snap,
+            transactions,
+            other_eth,
+            discarded,
+        ] = std::array::from_fn(|i| {
+            self.0.get(i).map_or(0, |n| n.load(Ordering::Relaxed)) / 1_000_000
+        });
+        tracing::info!(
+            headers,
+            accounts,
+            storage,
+            codes,
+            other_snap,
+            transactions,
+            other_eth,
+            discarded,
+            "Received MB by kind"
+        );
+    }
+}
+
+impl Default for WireBytes {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// RAII timer that records elapsed duration into either `rebuild_ms` or `healing_ms`
 /// when dropped (covering normal completion, early returns, and error exits).
 #[must_use = "dropping this guard immediately records the phase duration"]
