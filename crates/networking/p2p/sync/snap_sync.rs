@@ -49,7 +49,7 @@ use crate::sync::flat_healing::{
 };
 use crate::sync::flat_staging::{
     ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, ReconciledFlatBytecodes, SHARD_COUNT,
-    SnapFlatStaging, StreamingV6BulkCoordinator, VerifiedCodeSet, log_staging_summary,
+    SnapFlatStaging, StreamingV6BulkCoordinator, VerifiedCodeSet, log_staging_summary, own_threads,
 };
 use crate::sync::healing::{heal_state_trie_wrap_with_barrier, heal_storage_trie_with_barrier};
 use crate::sync::snap2::{
@@ -4564,7 +4564,7 @@ async fn snap1_ethrexdb_direct_sync(
                 let idx_res = tokio::task::spawn_blocking(move || {
                     let _guard = idx_guard;
                     staging_for_idx.flush_all_overlays()?;
-                    staging_for_idx.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+                    account_hash_index_apart(&staging_for_idx)
                 })
                 .await;
                 let pair = match idx_res {
@@ -5409,7 +5409,7 @@ async fn snap1_ethrexdb_direct_sync(
             let pair = match tokio::task::spawn_blocking(move || {
                 let _guard = idx_guard;
                 staging_for_idx.flush_all_overlays()?;
-                staging_for_idx.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+                account_hash_index_apart(&staging_for_idx)
             })
             .await
             {
@@ -6357,56 +6357,50 @@ async fn reconcile_required_flat_bytecodes(
         let shard_concurrency =
             compute_storage_prep_concurrency(&staging_codes).clamp(1, MAX_CODE_SCAN_PARALLELISM);
         let shards: Vec<usize> = (0..SHARD_COUNT).collect();
+        let threads = own_threads("code-scan", shard_concurrency);
         for shard_chunk in shards.chunks(shard_concurrency) {
             if cancel_worker.load(Ordering::Acquire) {
                 return Ok(commitments);
             }
-            let results: Vec<Result<(usize, ShardCodeCommitments), SyncError>> = shard_chunk
-                .into_par_iter()
-                .map(
-                    |&shard| -> Result<(usize, ShardCodeCommitments), SyncError> {
-                        let mut sub_hashers: [Sha256; 16] = std::array::from_fn(|_| Sha256::new());
-                        let mut batch = Vec::with_capacity(RECONCILE_SCAN_CHUNK);
-                        let mut batch_seen = rustc_hash::FxHashSet::with_capacity_and_hasher(
-                            RECONCILE_SCAN_CHUNK,
-                            Default::default(),
+            let scan = |&shard: &usize| -> Result<(usize, ShardCodeCommitments), SyncError> {
+                let mut sub_hashers: [Sha256; 16] = std::array::from_fn(|_| Sha256::new());
+                let mut batch = Vec::with_capacity(RECONCILE_SCAN_CHUNK);
+                let mut batch_seen = rustc_hash::FxHashSet::with_capacity_and_hasher(
+                    RECONCILE_SCAN_CHUNK,
+                    Default::default(),
+                );
+                let mut local_present = rustc_hash::FxHashSet::default();
+                for (scanned, entry) in staging_codes.iter_account_shard_all(shard)?.enumerate() {
+                    if scanned.is_multiple_of(4_096) && cancel_worker.load(Ordering::Acquire) {
+                        return Ok((shard, [[0u8; 32]; 16]));
+                    }
+                    let (acct_hash, acct) = entry?;
+                    if acct.code_hash == *EMPTY_KECCAK_HASH {
+                        continue;
+                    }
+                    // P1-5: Hash every non-empty `(acct_hash, code_hash)` pair in ascending
+                    // key order BEFORE duplicate-skip filtering so the per-byte-shard
+                    // commitment matches `SnapStagingShardedSource` bit-for-bit.
+                    let sub_idx = usize::from(acct_hash.0[0] & 0x0f);
+                    if let Some(hasher) = sub_hashers.get_mut(sub_idx) {
+                        crate::sync::flat_staging::update_shard_code_commitment(
+                            hasher,
+                            acct_hash,
+                            acct.code_hash,
                         );
-                        let mut local_present = rustc_hash::FxHashSet::default();
-                        for (scanned, entry) in
-                            staging_codes.iter_account_shard_all(shard)?.enumerate()
-                        {
-                            if scanned.is_multiple_of(4_096)
-                                && cancel_worker.load(Ordering::Acquire)
-                            {
-                                return Ok((shard, [[0u8; 32]; 16]));
-                            }
-                            let (acct_hash, acct) = entry?;
-                            if acct.code_hash == *EMPTY_KECCAK_HASH {
-                                continue;
-                            }
-                            // P1-5: Hash every non-empty `(acct_hash, code_hash)` pair in ascending
-                            // key order BEFORE duplicate-skip filtering so the per-byte-shard
-                            // commitment matches `SnapStagingShardedSource` bit-for-bit.
-                            let sub_idx = usize::from(acct_hash.0[0] & 0x0f);
-                            if let Some(hasher) = sub_hashers.get_mut(sub_idx) {
-                                crate::sync::flat_staging::update_shard_code_commitment(
-                                    hasher,
-                                    acct_hash,
-                                    acct.code_hash,
-                                );
-                            }
-                            if local_present.contains(&acct.code_hash)
-                                || batch_seen.contains(&acct.code_hash)
-                            {
-                                continue;
-                            }
-                            if verified_codes_scan.contains(&acct.code_hash) {
-                                if local_present.len() < LOCAL_PRESENT_CACHE_CAP {
-                                    local_present.insert(acct.code_hash);
-                                }
-                                continue;
-                            }
-                            if store_codes
+                    }
+                    if local_present.contains(&acct.code_hash)
+                        || batch_seen.contains(&acct.code_hash)
+                    {
+                        continue;
+                    }
+                    if verified_codes_scan.contains(&acct.code_hash) {
+                        if local_present.len() < LOCAL_PRESENT_CACHE_CAP {
+                            local_present.insert(acct.code_hash);
+                        }
+                        continue;
+                    }
+                    if store_codes
                                 .verify_account_code_integrity(acct.code_hash)
                                 .map_err(|err| {
                                     SyncError::FileSystem(format!(
@@ -6421,31 +6415,33 @@ async fn reconcile_required_flat_bytecodes(
                                 }
                                 continue;
                             }
-                            // P1-4: Only insert missing code hashes into `batch_seen` so its size is
-                            // strictly bounded by `RECONCILE_SCAN_CHUNK`.
-                            batch_seen.insert(acct.code_hash);
-                            batch.push(acct.code_hash);
-                            if batch.len() >= RECONCILE_SCAN_CHUNK {
-                                let to_send = std::mem::replace(
-                                    &mut batch,
-                                    Vec::with_capacity(RECONCILE_SCAN_CHUNK),
-                                );
-                                batch_seen.clear();
-                                if tx.blocking_send(to_send).is_err() {
-                                    cancel_worker.store(true, Ordering::Release);
-                                    return Ok((shard, [[0u8; 32]; 16]));
-                                }
-                            }
+                    // P1-4: Only insert missing code hashes into `batch_seen` so its size is
+                    // strictly bounded by `RECONCILE_SCAN_CHUNK`.
+                    batch_seen.insert(acct.code_hash);
+                    batch.push(acct.code_hash);
+                    if batch.len() >= RECONCILE_SCAN_CHUNK {
+                        let to_send =
+                            std::mem::replace(&mut batch, Vec::with_capacity(RECONCILE_SCAN_CHUNK));
+                        batch_seen.clear();
+                        if tx.blocking_send(to_send).is_err() {
+                            cancel_worker.store(true, Ordering::Release);
+                            return Ok((shard, [[0u8; 32]; 16]));
                         }
-                        if !batch.is_empty() && !cancel_worker.load(Ordering::Acquire) {
-                            let _ = tx.blocking_send(batch);
-                        }
-                        let digests: ShardCodeCommitments =
-                            sub_hashers.map(|hasher| hasher.finalize().into());
-                        Ok((shard, digests))
-                    },
-                )
-                .collect();
+                    }
+                }
+                if !batch.is_empty() && !cancel_worker.load(Ordering::Acquire) {
+                    let _ = tx.blocking_send(batch);
+                }
+                let digests: ShardCodeCommitments =
+                    sub_hashers.map(|hasher| hasher.finalize().into());
+                Ok((shard, digests))
+            };
+            let results: Vec<Result<(usize, ShardCodeCommitments), SyncError>> = match &threads {
+                Some(threads) => {
+                    threads.install(|| shard_chunk.into_par_iter().map(scan).collect())
+                }
+                None => shard_chunk.iter().map(scan).collect(),
+            };
             for res in results {
                 let (shard, digests) = res?;
                 let base = shard.saturating_mul(16);
@@ -8573,6 +8569,15 @@ impl ChainValidation {
     }
 }
 
+/// [`SnapFlatStaging::build_account_hash_index`] on own threads.
+fn account_hash_index_apart(staging: &SnapFlatStaging) -> Result<AccountRootIndex, SyncError> {
+    let build = || staging.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH);
+    match own_threads("account-root", rayon::current_num_threads()) {
+        Some(threads) => threads.install(build),
+        None => build(),
+    }
+}
+
 /// The root of the staged accounts and its hash index, computed before they are needed.
 #[derive(Clone, Default)]
 struct EarlyAccountRoot(Arc<std::sync::Mutex<Option<(u64, AccountRootIndex)>>>);
@@ -8592,22 +8597,13 @@ impl EarlyAccountRoot {
             let _guard = cycle_guard;
             staging.flush_all_overlays()?;
             let account_gen = staging.account_gen();
-            // Not in the shared pool: the scan takes all its threads for half a minute, and the storage
-            // download, the header chain and, through the chain database, the peer table wait for them.
-            let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get() / 4);
-            let pool = match rayon::ThreadPoolBuilder::new()
-                .num_threads(threads.clamp(1, 4))
-                .thread_name(|i| format!("early-root-{i}"))
-                .build()
-            {
-                Ok(pool) => pool,
-                Err(err) => {
-                    warn!(%err, "The account root is computed after the download");
-                    return Ok(());
-                }
+            let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+            // Otherwise it is computed when it is needed.
+            let Some(threads) = own_threads("early-root", (cores / 4).clamp(1, 4)) else {
+                return Ok(());
             };
             let index =
-                pool.install(|| staging.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH))?;
+                threads.install(|| staging.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH))?;
             *result.lock().map_err(|_| SyncError::FlatStatePoisoned)? = Some((account_gen, index));
             Ok(())
         })
@@ -10751,11 +10747,14 @@ mod block_sync_state_tests {
         assert!(early.take(&staging).is_none(), "taken");
 
         // It does not wait for the shared pool, nor keep others waiting for it.
-        let released = Arc::new(std::sync::Barrier::new(rayon::current_num_threads() + 1));
-        let blocker = Arc::clone(&released);
+        let all = || Arc::new(std::sync::Barrier::new(rayon::current_num_threads() + 1));
+        let (blocked, released) = (all(), all());
+        let barriers = (Arc::clone(&blocked), Arc::clone(&released));
         rayon::spawn_broadcast(move |_| {
-            blocker.wait();
+            barriers.0.wait();
+            barriers.1.wait();
         });
+        blocked.wait();
         let done = tokio::time::timeout(Duration::from_secs(30), start()).await;
         released.wait();
         done.expect("independent of the shared pool")

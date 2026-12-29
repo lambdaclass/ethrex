@@ -406,95 +406,87 @@ fn try_validate_hint_hashes(
 
         const PREFIX_MULTI_GET_BATCH: usize = 4_096;
         let any_invalid = AtomicBool::new(false);
-        let check = || -> Result<(), StoreError> {
-            buckets
-            .into_par_iter()
-            .try_for_each_init(
-                || backend.begin_read(),
-                |view_res, bucket_indices| -> Result<(), StoreError> {
-                    if bucket_indices.is_empty() || any_invalid.load(Ordering::Acquire) {
-                        return Ok(());
+        let check = |view_res: &mut Result<Arc<dyn StorageReadView>, StoreError>,
+                     bucket_indices: Vec<usize>|
+         -> Result<(), StoreError> {
+            if bucket_indices.is_empty() || any_invalid.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let view = match view_res.as_ref() {
+                Ok(v) => v.as_ref(),
+                Err(e) => return Err(StoreError::Custom(e.to_string())),
+            };
+
+            let mut entries: Vec<([u8; 33], usize)> = Vec::with_capacity(bucket_indices.len());
+            for orig_idx in bucket_indices {
+                entries.push((encode_h256_rlp_stack(slice[orig_idx]), orig_idx));
+            }
+            entries.sort_unstable_by_key(|a| a.0);
+            if entries.windows(2).any(|w| w[0].0 == w[1].0) {
+                any_invalid.store(true, Ordering::Release);
+                return Ok(());
+            }
+
+            for batch in entries.chunks(PREFIX_MULTI_GET_BATCH) {
+                if any_invalid.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let key_refs: Vec<&[u8]> = batch.iter().map(|(k, _)| k.as_slice()).collect();
+                let count = batch.len();
+                let mut seen = 0usize;
+                let mut valid = true;
+                let mut backend_err: Option<StoreError> = None;
+
+                view.multi_get_pinned_with(HEADERS, &key_refs, &mut |sorted_pos, res| {
+                    seen += 1;
+                    if !valid || backend_err.is_some() {
+                        return;
                     }
-                    let view = match view_res.as_ref() {
-                        Ok(v) => v.as_ref(),
-                        Err(e) => return Err(StoreError::Custom(e.to_string())),
+                    let orig_idx = batch[sorted_pos].1;
+                    let expected_num = eff_start_num + orig_idx as u64;
+                    let expected_hash = slice[orig_idx];
+                    let expected_parent = if orig_idx == 0 {
+                        eff_anchor_hash
+                    } else {
+                        slice[orig_idx - 1]
                     };
-
-                    let mut entries: Vec<([u8; 33], usize)> =
-                        Vec::with_capacity(bucket_indices.len());
-                    for orig_idx in bucket_indices {
-                        entries.push((encode_h256_rlp_stack(slice[orig_idx]), orig_idx));
-                    }
-                    entries.sort_unstable_by_key(|a| a.0);
-                    if entries.windows(2).any(|w| w[0].0 == w[1].0) {
-                        any_invalid.store(true, Ordering::Release);
-                        return Ok(());
-                    }
-
-                    for batch in entries.chunks(PREFIX_MULTI_GET_BATCH) {
-                        if any_invalid.load(Ordering::Acquire) {
-                            return Ok(());
-                        }
-                        let key_refs: Vec<&[u8]> =
-                            batch.iter().map(|(k, _)| k.as_slice()).collect();
-                        let count = batch.len();
-                        let mut seen = 0usize;
-                        let mut valid = true;
-                        let mut backend_err: Option<StoreError> = None;
-
-                        view.multi_get_pinned_with(HEADERS, &key_refs, &mut |sorted_pos, res| {
-                            seen += 1;
-                            if !valid || backend_err.is_some() {
+                    match res {
+                        Ok(Some(rlp_bytes)) => {
+                            if keccak(rlp_bytes) != expected_hash {
+                                valid = false;
                                 return;
                             }
-                            let orig_idx = batch[sorted_pos].1;
-                            let expected_num = eff_start_num + orig_idx as u64;
-                            let expected_hash = slice[orig_idx];
-                            let expected_parent = if orig_idx == 0 {
-                                eff_anchor_hash
-                            } else {
-                                slice[orig_idx - 1]
-                            };
-                            match res {
-                                Ok(Some(rlp_bytes)) => {
-                                    if keccak(rlp_bytes) != expected_hash {
-                                        valid = false;
-                                        return;
-                                    }
-                                    match decode_header_parent_and_number(rlp_bytes) {
-                                        Ok((parent, num))
-                                            if parent == expected_parent
-                                                && num == expected_num => {}
-                                        _ => {
-                                            valid = false;
-                                        }
-                                    }
-                                }
-                                Ok(None) => {
+                            match decode_header_parent_and_number(rlp_bytes) {
+                                Ok((parent, num))
+                                    if parent == expected_parent && num == expected_num => {}
+                                _ => {
                                     valid = false;
                                 }
-                                Err(e) => {
-                                    backend_err = Some(e);
-                                }
                             }
-                        });
-
-                        if let Some(err) = backend_err {
-                            return Err(err);
                         }
-                        if seen != count {
-                            return Err(StoreError::Custom(format!(
-                                "HEADERS multi_get callback count mismatch: expected {count}, got {seen}"
-                            )));
+                        Ok(None) => {
+                            valid = false;
                         }
-                        if !valid {
-                            any_invalid.store(true, Ordering::Release);
-                            return Ok(());
+                        Err(e) => {
+                            backend_err = Some(e);
                         }
                     }
-                    Ok(())
-                },
-            )
+                });
+
+                if let Some(err) = backend_err {
+                    return Err(err);
+                }
+                if seen != count {
+                    return Err(StoreError::Custom(format!(
+                        "HEADERS multi_get callback count mismatch: expected {count}, got {seen}"
+                    )));
+                }
+                if !valid {
+                    any_invalid.store(true, Ordering::Release);
+                    return Ok(());
+                }
+            }
+            Ok(())
         };
         // Not in the shared pool: this keeps all threads busy for half a minute, and other parts of a
         // node that syncs, like the peer table, would wait for them.
@@ -503,10 +495,17 @@ fn try_validate_hint_hashes(
             .thread_name(|i| format!("header-check-{i}"))
             .build();
         match pool {
-            Ok(pool) => pool.install(check)?,
+            Ok(pool) => pool.install(|| {
+                buckets
+                    .into_par_iter()
+                    .try_for_each_init(|| backend.begin_read(), check)
+            })?,
             Err(err) => {
-                tracing::warn!(%err, "Checking the header chain in the shared thread pool");
-                check()?;
+                tracing::warn!(%err, "Checking the header chain on one thread");
+                let mut view = backend.begin_read();
+                buckets
+                    .into_iter()
+                    .try_for_each(|bucket| check(&mut view, bucket))?;
             }
         }
         if any_invalid.load(Ordering::Acquire) {

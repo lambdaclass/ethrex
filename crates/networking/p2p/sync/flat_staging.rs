@@ -6390,6 +6390,25 @@ impl ShardedFlatStateSource for SnapStagingShardedSource<'_> {
     }
 }
 
+/// Threads for long parallel work of a sync. In the shared pool it would hold up everything else that
+/// uses it for as long as it takes, up to the peer table, whose requests then time out. `None` if the
+/// threads can not be started: do the work one by one then.
+pub(crate) fn own_threads(name: &'static str, threads: usize) -> Option<rayon::ThreadPool> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .thread_name(move |i| format!("{name}-{i}"))
+        .build()
+        .or_else(|_| {
+            // The calling thread alone.
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .use_current_thread()
+                .build()
+        })
+        .inspect_err(|err| tracing::warn!(%err, name, "No threads for parallel work"))
+        .ok()
+}
+
 #[derive(Default)]
 struct BgV6ShardQueue {
     /// Quiescent byte-shards grouped as `(weight_bytes, top_shard, byte_shards)` awaiting overlay
@@ -7624,11 +7643,17 @@ impl StreamingV6BulkCoordinator {
             self.staging
                 .prepare_byte_shards_for_ingest(shard, bytes, ingest_run_limit)
         };
-        if ingest_run_limit >= MAX_INGEST_RUNS_PER_SHARD {
-            remaining_by_top
-                .par_iter()
-                .enumerate()
-                .try_for_each(prepare_shard)?;
+        let threads = (ingest_run_limit >= MAX_INGEST_RUNS_PER_SHARD
+            && !remaining_shards.is_empty())
+        .then(|| own_threads("v6-prepare", rayon::current_num_threads()))
+        .flatten();
+        if let Some(threads) = threads {
+            threads.install(|| {
+                remaining_by_top
+                    .par_iter()
+                    .enumerate()
+                    .try_for_each(prepare_shard)
+            })?;
         } else {
             remaining_by_top
                 .iter()
