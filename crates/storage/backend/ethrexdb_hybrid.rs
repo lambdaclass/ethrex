@@ -883,38 +883,22 @@ fn map_codec_err(err: ethrexdb::CodecError) -> StoreError {
     StoreError::Custom(format!("ethrexdb codec error: {err}"))
 }
 
-fn env_usize(name: &str) -> Option<usize> {
-    std::env::var(name).ok()?.trim().parse::<usize>().ok()
-}
-
-fn env_bool_default(name: &str, default: bool) -> bool {
-    match std::env::var(name) {
-        Ok(v) => match v.trim() {
-            "1" | "true" | "TRUE" | "on" | "ON" => true,
-            "0" | "false" | "FALSE" | "off" | "OFF" => false,
-            _ => default,
-        },
-        Err(_) => default,
-    }
-}
-
 fn default_sflt_path(db_path: &Path) -> PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
     os.push(".sflt");
     PathBuf::from(os)
 }
 
-fn auto_lidx_enabled_with_config(config_lidx: Option<bool>) -> bool {
+fn auto_lidx_enabled_with_config(config_lidx: Option<bool>) -> Result<bool, StoreError> {
     // Respect the underlying `ethrexdb` disable switch (`ETHREXDB_LIDX`), then `ethrex.toml`.
-    if std::env::var_os("ETHREXDB_LIDX").is_some() {
-        return env_bool_default("ETHREXDB_LIDX", true);
-    }
-    config_lidx.unwrap_or(true)
+    Ok(read_env_bool_strict("ETHREXDB_LIDX")?
+        .or(config_lidx)
+        .unwrap_or(true))
 }
 
 #[cfg(test)]
 fn auto_lidx_enabled() -> bool {
-    auto_lidx_enabled_with_config(None)
+    auto_lidx_enabled_with_config(None).expect("ETHREXDB_LIDX")
 }
 
 fn resolve_sflt_load_path(state_path: &Path, config_sflt_path: Option<&Path>) -> (PathBuf, bool) {
@@ -1120,15 +1104,6 @@ fn default_auto_sflt_workers_for(cpus: usize) -> usize {
 }
 
 #[inline]
-fn parse_bool_str(raw: Option<&str>, default: bool) -> bool {
-    match raw.map(str::trim) {
-        Some("1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON") => true,
-        Some("0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF") => false,
-        _ => default,
-    }
-}
-
-#[inline]
 fn memory_headroom_sufficient(
     mem_available: Option<usize>,
     cgroup_headroom: Option<usize>,
@@ -1245,7 +1220,9 @@ struct AutoSfltConfig {
 impl AutoSfltConfig {
     #[cfg(test)]
     fn from_env_values(enabled_raw: Option<&str>, cpus: usize) -> Self {
-        let enabled = parse_bool_str(enabled_raw, true);
+        let enabled = parse_bool_setting("ETHREXDB_AUTO_SFLT", enabled_raw.map(str::to_string))
+            .expect("a flag")
+            .unwrap_or(true);
         Self {
             enabled,
             budget_bytes: DEFAULT_AUTO_SFLT_BUDGET_MIB * 1024 * 1024,
@@ -1254,17 +1231,17 @@ impl AutoSfltConfig {
         }
     }
 
-    fn from_env_and_config(config_enabled: Option<bool>) -> Self {
+    fn from_env_and_config(config_enabled: Option<bool>) -> Result<Self, StoreError> {
         let cpus = ethrex_common::utils::effective_fast_cpus();
-        let env_raw = std::env::var("ETHREXDB_AUTO_SFLT").ok();
-        let default_enabled = config_enabled.unwrap_or(true);
-        let enabled = parse_bool_str(env_raw.as_deref(), default_enabled);
-        Self {
+        let enabled = read_env_bool_strict("ETHREXDB_AUTO_SFLT")?
+            .or(config_enabled)
+            .unwrap_or(true);
+        Ok(Self {
             enabled,
             budget_bytes: DEFAULT_AUTO_SFLT_BUDGET_MIB * 1024 * 1024,
             trigger_blocks: DEFAULT_AUTO_SFLT_TRIGGER_BLOCKS,
             max_workers: default_auto_sflt_workers_for(cpus),
-        }
+        })
     }
 }
 
@@ -2917,6 +2894,27 @@ fn parse_usize_setting(var: &str, raw: Option<String>) -> Result<Option<usize>, 
         .map_err(|err| StoreError::Custom(format!("invalid {var} value '{}': {err}", raw.trim())))
 }
 
+/// As [`read_env_usize_strict`], for a flag.
+fn read_env_bool_strict(var: &str) -> Result<Option<bool>, StoreError> {
+    parse_bool_setting(var, read_env_utf8_strict(var)?)
+}
+
+fn parse_bool_setting(var: &str, raw: Option<String>) -> Result<Option<bool>, StoreError> {
+    match raw.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some("1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON") => Ok(Some(true)),
+        Some("0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF") => Ok(Some(false)),
+        Some(other) => Err(StoreError::Custom(format!(
+            "invalid {var} value '{other}': expected 0/1/true/false/yes/no/on/off"
+        ))),
+    }
+}
+
+/// `ETHREXDB_FLAT_CACHE_MIB`, or else `config`.
+pub(crate) fn flat_cache_mib(config: Option<usize>) -> Result<Option<usize>, StoreError> {
+    Ok(read_env_usize_strict("ETHREXDB_FLAT_CACHE_MIB")?.or(config))
+}
+
 /// `ETHREXDB_MAX_DELTA_RUNS` and `ETHREXDB_MAX_DELTA_BYTES`.
 fn env_delta_limits() -> Result<(Option<usize>, Option<usize>), StoreError> {
     Ok((
@@ -3048,7 +3046,7 @@ impl EthrexDbIoMode {
     }
 }
 
-fn resolve_uring_params(config_workers: Option<usize>) -> (usize, usize) {
+fn resolve_uring_params(config_workers: Option<usize>) -> Result<(usize, usize), StoreError> {
     #[cfg(target_os = "linux")]
     let queue_depth = RECOMMENDED_ETHREX_BATCH_QUEUE_DEPTH;
     #[cfg(not(target_os = "linux"))]
@@ -3057,17 +3055,33 @@ fn resolve_uring_params(config_workers: Option<usize>) -> (usize, usize) {
     let default_workers = RECOMMENDED_ETHREX_WORKERS;
     #[cfg(not(target_os = "linux"))]
     let default_workers = 4;
-    let workers = env_usize("ETHREXDB_WORKERS")
+    let workers = read_env_usize_strict("ETHREXDB_WORKERS")?
         .or(config_workers)
         .unwrap_or(default_workers);
-    (queue_depth, workers)
+    Ok((queue_depth, workers))
 }
 
+/// Fails if a setting of the environment, or how `cfg` completes it, cannot be used as it was given.
 pub(crate) fn validate_ethrexdb_io_config(
     cfg: &crate::store::EthrexDbConfig,
 ) -> Result<(), StoreError> {
     let _ = EthrexDbIoMode::from_env_and_config(cfg)?;
     let _ = env_delta_limits()?;
+    for number in [
+        "ETHREXDB_CACHE_BYTES",
+        "ETHREXDB_WORKERS",
+        "ETHREXDB_FLAT_CACHE_MIB",
+    ] {
+        let _ = read_env_usize_strict(number)?;
+    }
+    for flag in [
+        "ETHREXDB_LIDX",
+        "ETHREXDB_AUTO_SFLT",
+        "ETHREXDB_LIDX_SYNC_REFRESH",
+        "ETHREXDB_PIN_BASE_SNAPSHOT",
+    ] {
+        let _ = read_env_bool_strict(flag)?;
+    }
     Ok(())
 }
 
@@ -4053,7 +4067,7 @@ pub(crate) fn probe_ethrexdb_io_capabilities_with_config(
     }
 
     // 3) Probe actual page-store creation with production queue_depth & workers.
-    let (queue_depth, workers) = resolve_uring_params(cfg.workers);
+    let (queue_depth, workers) = resolve_uring_params(cfg.workers)?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -5013,7 +5027,7 @@ fn open_page_store(
     mode: EthrexDbIoMode,
     config_workers: Option<usize>,
 ) -> Result<(Arc<dyn PageStore>, EthrexDbIoMode), StoreError> {
-    let (queue_depth, workers) = resolve_uring_params(config_workers);
+    let (queue_depth, workers) = resolve_uring_params(config_workers)?;
     open_page_store_with_params(path, open_mode, mode, queue_depth, workers)
 }
 
@@ -5801,7 +5815,7 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
 
         let history = Arc::new(RocksDbChainHistory::open_read_only(&dir)?);
         let requested_io_mode = EthrexDbIoMode::from_env_and_config(ethrexdb_cfg)?;
-        let (queue_depth, workers) = resolve_uring_params(ethrexdb_cfg.workers);
+        let (queue_depth, workers) = resolve_uring_params(ethrexdb_cfg.workers)?;
 
         let state_cache_bytes = ethrexdb_cfg.cache_bytes.unwrap_or(512 * 1024 * 1024);
         let cfg = Config::default()
@@ -5893,7 +5907,7 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
         let db = Arc::new(Database::open_read_only(page_store, cfg).map_err(map_db_err)?);
         let state_store = Arc::new(EthrexStateStore::new(db));
 
-        let lidx_enabled = auto_lidx_enabled_with_config(ethrexdb_cfg.lidx);
+        let lidx_enabled = auto_lidx_enabled_with_config(ethrexdb_cfg.lidx)?;
         if !lidx_enabled {
             state_store.database().clear_leaf_directory();
         }
@@ -6482,6 +6496,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         ethrexdb_cfg: &crate::store::EthrexDbConfig,
         unsealed_limits: Option<UnsealedLimits>,
     ) -> Result<Self, StoreError> {
+        // Before anything is created or recovered.
+        validate_ethrexdb_io_config(ethrexdb_cfg)?;
         let dir = path.to_path_buf();
         // Safe to recover any incomplete pivot installation and remove leftover staging files
         // once the archival sidecar holds any exclusive datadir lock.
@@ -6496,7 +6512,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             archive_attached,
             bulk_ingest,
         );
-        let state_cache_bytes = env_usize("ETHREXDB_CACHE_BYTES")
+        let state_cache_bytes = read_env_usize_strict("ETHREXDB_CACHE_BYTES")?
             .or(ethrexdb_cfg.cache_bytes)
             .unwrap_or(budget.page_cache_bytes);
         let UnsealedLimits {
@@ -6553,7 +6569,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         let storage_row_cache_bytes = cfg.storage_row_cache_bytes;
         let (eff_page_bytes, eff_row_bytes, eff_og_bytes) = cfg.effective_cache_budgets();
 
-        let (queue_depth, workers) = resolve_uring_params(ethrexdb_cfg.workers);
+        let (queue_depth, workers) = resolve_uring_params(ethrexdb_cfg.workers)?;
 
         let state_path = dir.join(ETHREXDB_STATE_FILENAME);
         let existed = state_path.exists();
@@ -6599,7 +6615,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             )
         };
 
-        let lidx_enabled = auto_lidx_enabled_with_config(ethrexdb_cfg.lidx);
+        let lidx_enabled = auto_lidx_enabled_with_config(ethrexdb_cfg.lidx)?;
 
         // Automatically load or build the 1-hop `.lidx` leaf directory for non-empty Format v2–v6
         // databases (~0.75 s from L1 branches, zero L0 leaf reads) so full M58 speed is active out
@@ -6622,10 +6638,9 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             ethrexdb_cfg.sflt_path.as_deref(),
         );
 
-        let pin_base_snapshot = match std::env::var("ETHREXDB_PIN_BASE_SNAPSHOT").ok() {
-            Some(v) => matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"),
-            None => ethrexdb_cfg.pin_base_snapshot.unwrap_or(false),
-        };
+        let pin_base_snapshot = read_env_bool_strict("ETHREXDB_PIN_BASE_SNAPSHOT")?
+            .or(ethrexdb_cfg.pin_base_snapshot)
+            .unwrap_or(false);
         if pin_base_snapshot {
             // Opened before the backend exists, so nothing counts this snapshot.
             let snap = state_store
@@ -6806,7 +6821,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             Arc::clone(&pub_fence),
             AutoSfltConfig::from_env_and_config(
                 ethrexdb_cfg.auto_sflt.or(bulk_ingest.then_some(false)),
-            ),
+            )?,
             sflt_loaded,
         ));
 
@@ -6862,10 +6877,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             // During bulk historical ingest on hosts with >= 4 GiB total configured EthrexDB
             // cache, skip synchronous `.lidx` rebuilds on every checkpoint unless explicitly
             // forced via `ETHREXDB_LIDX_SYNC_REFRESH=1`.
-            lidx_sync_refresh: parse_bool_str(
-                std::env::var("ETHREXDB_LIDX_SYNC_REFRESH").ok().as_deref(),
-                !(bulk_ingest && state_cache_bytes >= 4 * 1024 * 1024 * 1024),
-            ),
+            lidx_sync_refresh: read_env_bool_strict("ETHREXDB_LIDX_SYNC_REFRESH")?
+                .unwrap_or(!(bulk_ingest && state_cache_bytes >= 4 * 1024 * 1024 * 1024)),
             lookahead_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(any(test, feature = "testing"))]
             state_snapshots_opened: AtomicU64::new(0),
@@ -15739,7 +15752,7 @@ mod tests {
 
     /// A setting that cannot be read as it was given SHALL be an error, never a default.
     #[test]
-    fn malformed_numbers_in_the_environment_are_refused() {
+    fn malformed_settings_in_the_environment_are_refused() {
         const VAR: &str = "ETHREXDB_MAX_DELTA_RUNS";
         let parse = |raw: Option<&str>| {
             parse_usize_setting(VAR, raw.map(str::to_string)).map_err(|err| err.to_string())
@@ -15750,6 +15763,31 @@ mod tests {
         assert_eq!(parse(Some(" 8 ")), Ok(Some(8)));
         for malformed in ["8k", "-1", "1.5", "0x10", "99999999999999999999999"] {
             let error = parse(Some(malformed)).expect_err(malformed);
+            assert!(
+                error.contains(&format!("invalid {VAR} value '{malformed}'")),
+                "{error}"
+            );
+        }
+        let flag = |raw: Option<&str>| {
+            parse_bool_setting(VAR, raw.map(str::to_string)).map_err(|err| err.to_string())
+        };
+        for unset in [None, Some("  ")] {
+            assert_eq!(flag(unset), Ok(None));
+        }
+        for (raw, on) in [
+            ("1", true),
+            ("TRUE", true),
+            (" yes ", true),
+            ("on", true),
+            ("0", false),
+            ("false", false),
+            ("NO", false),
+            ("off", false),
+        ] {
+            assert_eq!(flag(Some(raw)), Ok(Some(on)), "{raw}");
+        }
+        for malformed in ["maybe", "True", "2", "-1", "yes please"] {
+            let error = flag(Some(malformed)).expect_err(malformed);
             assert!(
                 error.contains(&format!("invalid {VAR} value '{malformed}'")),
                 "{error}"

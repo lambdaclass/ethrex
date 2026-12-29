@@ -538,10 +538,9 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
     }
 
     // Effective EthrexDB page cache override (`ETHREXDB_CACHE_BYTES` env > TOML `cache_bytes`).
-    let effective_cache_bytes = resolve_effective_cache_bytes(
-        std::env::var("ETHREXDB_CACHE_BYTES").ok().as_deref(),
-        ethrexdb_cfg.cache_bytes,
-    );
+    let effective_cache_bytes = read_env_utf8_strict("ETHREXDB_CACHE_BYTES")
+        .ok()
+        .and_then(|raw| resolve_effective_cache_bytes(raw.as_deref(), ethrexdb_cfg.cache_bytes));
     if !in_memory && effective_backend == Some("ethrexdb") {
         if let Some(cache) = effective_cache_bytes {
             config_details.push(format!(
@@ -753,13 +752,15 @@ fn read_env_utf8_strict(var: &str) -> Result<Option<String>, String> {
     }
 }
 
+/// `None` also for a malformed variable, which stops the node: the configured size never applies.
 fn resolve_effective_cache_bytes(
     env_raw: Option<&str>,
     config_cache_bytes: Option<usize>,
 ) -> Option<usize> {
-    env_raw
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .or(config_cache_bytes)
+    match env_raw.map(str::trim).filter(|raw| !raw.is_empty()) {
+        Some(raw) => raw.parse().ok(),
+        None => config_cache_bytes,
+    }
 }
 
 fn resolve_effective_io_selection(
@@ -1403,6 +1404,24 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::{NamedTempFile, TempDir};
+
+    /// A malformed cache size stops the node, so `doctor` SHALL not name another one as in effect.
+    #[test]
+    fn a_malformed_cache_size_does_not_give_way_to_the_configured_one() {
+        let configured = Some(5);
+        for (raw, effective) in [
+            (None, configured),
+            (Some("  "), configured),
+            (Some(" 7 "), Some(7)),
+            (Some("4G"), None),
+        ] {
+            assert_eq!(
+                resolve_effective_cache_bytes(raw, configured),
+                effective,
+                "{raw:?}"
+            );
+        }
+    }
 
     #[test]
     fn parse_proc_limits_handles_numeric_and_unlimited() {

@@ -62,11 +62,11 @@ fn ethrex_with_env(
     ] {
         run.env_remove(name);
     }
+    run.env("ETHREXDB_CACHE_BYTES", "67108864");
     run.envs(env.iter().copied());
     // The archive's commands have these options themselves, after their name.
     let datadir = ["--datadir", datadir.to_str().expect("a UTF-8 path")];
     let network = ["--network", &fixture("genesis/perf-ci.json")].map(str::to_string);
-    run.env("ETHREXDB_CACHE_BYTES", "67108864");
     if command.first() == Some(&"archive") {
         run.args(command).args(network).args(datadir).args(options);
     } else {
@@ -376,14 +376,43 @@ fn a_catalog_of_another_chain_is_refused_before_any_download() {
 fn malformed_ethrexdb_settings_are_refused() {
     let chain = fixture("blockchain/l2-loadtest.rlp");
     let ethrexdb = ["--storage-backend", "ethrexdb"];
-    for name in ["ETHREXDB_MAX_DELTA_RUNS", "ETHREXDB_MAX_DELTA_BYTES"] {
+    let hash = format!("{:#x}", H256::zero());
+    let eras = [format!("0:1:{hash}"), format!("1:2:{hash}:checkpoint")];
+    for (name, malformed, valid) in [
+        ("ETHREXDB_MAX_DELTA_RUNS", "4k", " 0 "),
+        ("ETHREXDB_MAX_DELTA_BYTES", "4k", " 0 "),
+        ("ETHREXDB_CACHE_BYTES", "4G", " 67108864 "),
+        ("ETHREXDB_WORKERS", "two", " 2 "),
+        ("ETHREXDB_FLAT_CACHE_MIB", "64M", " 64 "),
+        ("ETHREXDB_LIDX", "none", " off "),
+        ("ETHREXDB_AUTO_SFLT", "disabled", " no "),
+        ("ETHREXDB_LIDX_SYNC_REFRESH", "2", " 1 "),
+        ("ETHREXDB_PIN_BASE_SNAPSHOT", "maybe", " true "),
+    ] {
         let dir = tempfile::tempdir().expect("temp dir");
-        let import = |value: &str| {
-            let command = ["import", &chain];
-            ethrex_with_env(dir.path(), &ethrexdb, &command, &[(name, value)])
+        let run = |command: &[&str], value: &str| {
+            ethrex_with_env(dir.path(), &ethrexdb, command, &[(name, value)])
         };
-        assert_refused(&import("4k"), &format!("invalid {name} value '4k'"));
-        assert_succeeds(&import(" 0 "));
+        let refusal = format!("invalid {name} value '{malformed}'");
+        // The last one before its workers run, which do not see all of the settings.
+        let import_parallel = [
+            &["archive", "import-parallel", "--blocks-file", &chain][..],
+            &["--era", &eras[0], "--era", &eras[1]],
+            &["--work-dir", "work", "--out-datadir", "out"],
+        ]
+        .concat();
+        for command in [&["import", &chain][..], &["doctor"], &import_parallel] {
+            assert_refused(&run(command, malformed), &refusal);
+        }
+        // The lock file is the one thing a refused command may add.
+        let mut left = contents(dir.path()).into_keys();
+        assert!(
+            left.all(|file| file.ends_with(DATADIR_LOCK_FILENAME)),
+            "{name}"
+        );
+        assert_succeeds(&run(&["import", &chain], valid));
+        let doctor = run(&["doctor"], valid);
+        assert!(!doctor.text.contains(&format!("invalid {name}")), "{name}");
     }
 }
 
