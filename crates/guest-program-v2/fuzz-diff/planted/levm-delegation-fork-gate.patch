@@ -1,0 +1,17 @@
+Expect: levm opcode 0xef at pc 0 depth 1
+
+LEVM takes 0xef0100 || address code as a delegation only from Amsterdam instead of Prague.
+
+diff --git a/crates/vm/levm/src/utils.rs b/crates/vm/levm/src/utils.rs
+index 80cf1512ab..a3d6773c93 100644
+--- a/crates/vm/levm/src/utils.rs
++++ b/crates/vm/levm/src/utils.rs
+@@ -232,7 +232,7 @@ pub fn code_has_delegation(code: &[u8], fork: Fork) -> Result<bool, VMError> {
+     // Delegate to the canonical predicate in `ethrex-common` so the
+     // EIP-7702 designation check (`0xef0100 || address`, exactly 23 bytes)
+     // has a single source of truth.
+-    Ok(ethrex_common::types::is_eip7702_delegation(code) && fork >= Fork::Prague)
++    Ok(ethrex_common::types::is_eip7702_delegation(code) && fork >= Fork::Amsterdam)
+ }
+ 
+ /// Gets the address inside the bytecode if it has been
