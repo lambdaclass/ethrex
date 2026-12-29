@@ -22,7 +22,10 @@ use ethrex_rpc::{
     EngineClient,
     types::{fork_choice::ForkChoiceState, payload::PayloadValidationStatus},
 };
-use ethrex_storage::{EngineType, Store, ethrexdb};
+use ethrex_storage::{
+    EngineType, Store, ethrexdb,
+    verification::{Check, Method, Verification},
+};
 use secp256k1::{Message, SECP256K1, SecretKey};
 use sha2::{Digest, Sha256};
 use std::{
@@ -661,7 +664,23 @@ async fn catch_up_with(chain: &Fixture, extra: &[String]) {
     let args = [extra, &[format!("--bootnodes={enode}")]].concat();
     let (node, _) = start(chain, "node", &args);
     let started = Instant::now();
-    while update(&node, hash(TIP)).await != PayloadValidationStatus::Valid {
+    let mut answers = Vec::new();
+    loop {
+        let status = update(&node, hash(TIP)).await;
+        let record = Verification::read(&chain.path("node/chain-1729")).unwrap();
+        let record = record.expect("a record of the clone");
+        if status == PayloadValidationStatus::Valid {
+            // Nothing was answered before all of this node's own checks had passed.
+            assert!(record.is_verified(), "{record:?}");
+            assert_eq!(record.block_hash, hash(SNAPSHOT));
+            assert!(
+                answers
+                    .iter()
+                    .all(|s| *s == PayloadValidationStatus::Syncing)
+            );
+            break;
+        }
+        answers.push(status);
         if started.elapsed() > Duration::from_secs(120) {
             let log = fs::read_to_string(chain.path("node.log")).unwrap();
             panic!("the downloaded node did not catch up:\n{log}");
@@ -2054,6 +2073,89 @@ async fn a_node_does_not_start_from_an_old_snapshot() {
     // Old enough that catching up takes longer than any snap sync.
     drop(start(&chain, "older", &args));
     assert!(log(&chain, "older").contains("not clearly faster"));
+}
+
+/// A downloaded state that turns out to be wrong is deleted, and snap sync takes its place, also if
+/// the process is killed at any moment of that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_state_is_replaced_by_snap_sync() {
+    let chain = Fixture::recent(TAIL + 1).await;
+    let server = chain.forge("honest", async |_| {}).await;
+    sign(&chain, "honest", 0);
+    let mut args = auto(&server);
+    drop(start(&chain, "good", &args));
+    let record = Verification::read(&chain.path("good/chain-1729")).unwrap();
+    let record = record.unwrap();
+    assert!(record.has_passed(Check::State) && record.has_passed(Check::Structure));
+    assert!(!record.is_verified(), "nothing was executed on it");
+    // The same database with other accounts, under a root that looks right.
+    let head = chain.head();
+    let spoil = |name: &str| {
+        copy_tree(&chain.path("good"), &chain.path(name));
+        let datadir = chain.path(name).join("chain-1729");
+        let path = datadir.join("ethrexdb.dat");
+        for name in ["ethrexdb.dat", "ethrexdb.dat.lidx", "ethrexdb.dat.hotpages"] {
+            let _ = fs::remove_file(datadir.join(name));
+        }
+        forge_state(&path, head);
+        Verification::new(Method::Clone, &head.header, head.hash())
+            .write(&datadir)
+            .unwrap();
+    };
+    let discarded = |name: &str| {
+        let record = Verification::read(&chain.path(name).join("chain-1729")).unwrap();
+        record.is_some_and(|record| record.discarded && record.failed.is_some())
+    };
+    let wait = |name: &str, done: &dyn Fn(&str) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !done(&log(&chain, name)) {
+            assert!(Instant::now() < deadline, "{}", log(&chain, name));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // Also with a setting that has no use for snap sync.
+    args.push("--syncmode=full".into());
+
+    spoil("spoiled");
+    let (node, _) = start(&chain, "spoiled", &args);
+    let twice = |text: &str| text.matches("Auth-RPC server listening on").count() == 2;
+    wait("spoiled", &twice);
+    let found = log(&chain, "spoiled");
+    assert!(found.contains("Starting again without"), "{found}");
+    assert!(!found.contains("looking for a snapshot"), "{found}");
+    assert!(discarded("spoiled"));
+    drop(node);
+    assert_eq!(stored_head(&chain, "spoiled"), 0);
+    // It is deleted once, and the unfinished snap sync goes on.
+    drop(start(&chain, "spoiled", &args));
+    assert!(!log(&chain, "spoiled").contains("Deleting the downloaded state"));
+    assert!(!log(&chain, "spoiled").contains("looking for a snapshot"));
+
+    for (index, step) in ["shutting down the node", "Starting again", "Deleting the"]
+        .into_iter()
+        .flat_map(|step| [0, 3, 10, 30, 100].map(|pause| (step, pause)))
+        .enumerate()
+    {
+        let name = format!("killed-{index}");
+        spoil(&name);
+        let (node, _) = start(&chain, &name, &args);
+        wait(&name, &|text| text.contains(step.0));
+        std::thread::sleep(Duration::from_millis(step.1));
+        drop(node);
+        // This start may still have to restart itself.
+        let (node, _) = start(&chain, &name, &args);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !discarded(&name) {
+            assert!(
+                Instant::now() < deadline,
+                "{step:?}: {}",
+                log(&chain, &name)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(node);
+        assert_eq!(stored_head(&chain, &name), 0, "{step:?}");
+    }
 }
 
 /// A process that stops gives up its lock on the datadir before its threads end. It must not

@@ -20,7 +20,7 @@
 //! with one path of anchors in memory.
 use crate::error::StoreError;
 use ethrexdb::{
-    AccountHash, AccountState, At, Database, DbKey, H256, PageRef, PageStore, S3FifoPageCache,
+    AccountHash, AccountState, At, BlockId, Database, DbKey, H256, PageRef, PageStore, S3FifoPageCache,
     SlotHash, U256,
     codec::{FlatAccountRow, FlatStorageRow},
     key::{KeyTag, NibblePath},
@@ -47,8 +47,20 @@ pub struct MerkleAudit {
     pub anchors: u64,
 }
 
+const WRONG: &str = "wrong state data: ";
+
 fn bad(what: impl std::fmt::Display) -> StoreError {
-    StoreError::Custom(format!("stored Merkle data: {what}"))
+    StoreError::Custom(format!("{WRONG}{what}"))
+}
+
+/// The pages could not be read. That may be a local problem.
+fn unread(what: impl std::fmt::Display) -> StoreError {
+    StoreError::Custom(format!("cannot read the state: {what}"))
+}
+
+/// Whether an audit found data that is surely wrong.
+pub fn is_wrong_data(err: &StoreError) -> bool {
+    matches!(err, StoreError::Custom(text) if text.starts_with(WRONG))
 }
 
 /// Check the durable state of `db`, whose pages `store` reads. Its root has to be `state_root`.
@@ -57,12 +69,29 @@ pub fn audit_merkle(
     store: &dyn PageStore,
     state_root: ethrex_common::H256,
 ) -> Result<MerkleAudit, StoreError> {
+    let (block, audit) = audit_durable(db, store)?;
+    if block.state_root.0 != state_root.0 {
+        return Err(bad(format!(
+            "the root is {:?} and not {state_root:?}",
+            block.state_root
+        )));
+    }
+    Ok(audit)
+}
+
+/// Check the durable state of `db` against the state root that it names, while blocks go on. The
+/// caller has to compare the block with the chain.
+pub fn audit_durable(
+    db: &Database,
+    store: &dyn PageStore,
+) -> Result<(BlockId, MerkleAudit), StoreError> {
     if !db.is_format_v6() {
         return Err(bad("only database format v6 can be checked"));
     }
     // Pins the pages.
-    let snapshot = db.begin_read(At::Head).map_err(bad)?;
-    let (_, _, state, merkle, next_id, _, _) = snapshot.ring_snapshot_info();
+    let snapshot = db.begin_read(At::Head).map_err(unread)?;
+    let (_, block, state, merkle, next_id, _, _) = snapshot.ring_snapshot_info();
+    let state_root = ethrex_common::H256(block.state_root.0);
     let (accounts, slots, anchors) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     // Topmost anchors belong to one value of the first byte, and so does everything below them.
     let parts = (0..=u8::MAX)
@@ -98,11 +127,12 @@ pub fn audit_merkle(
         })
         .collect::<Result<Vec<_>, StoreError>>()?;
     check_root(parts.into_iter().flatten(), state_root)?;
-    Ok(MerkleAudit {
+    let audit = MerkleAudit {
         accounts: accounts.into_inner(),
         slots: slots.into_inner(),
         anchors: anchors.into_inner(),
-    })
+    };
+    Ok((block, audit))
 }
 
 fn check_root(
@@ -141,7 +171,7 @@ fn scan(
     let high = DbKey::flat_storage(AccountHash(H256(last)), SlotHash(H256([0xff; 32])));
     // Small, so that pages come from the disk and not from an earlier use.
     let cache = S3FifoPageCache::new(4 * 1024 * 1024);
-    scan_range(root, next_id, low, high, store, &cache, visit).map_err(bad)
+    scan_range(root, next_id, low, high, store, &cache, visit).map_err(unread)
 }
 
 type Entry = (DbKey, Vec<u8>);

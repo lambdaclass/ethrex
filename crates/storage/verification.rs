@@ -70,6 +70,9 @@ pub struct Verification {
     pub passed: Vec<Passed>,
     /// Why the data must not be used.
     pub failed: Option<String>,
+    /// After a failure: the data is gone.
+    #[serde(default)]
+    pub discarded: bool,
 }
 
 impl Verification {
@@ -82,6 +85,7 @@ impl Verification {
             state_root: header.state_root,
             passed: Vec::new(),
             failed: None,
+            discarded: false,
         }
     }
 

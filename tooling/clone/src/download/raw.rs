@@ -1,12 +1,15 @@
 //! Use the files of a signed snapshot as they are. The signature says who made them. Everything that
 //! can be checked against the trusted block is checked here again, so that a publisher's mistake,
-//! damage before signing or a stolen key does not go unnoticed. What remains to be trusted are
-//! hashes that the database keeps next to the accounts and slots, see the design document.
+//! damage before signing or a stolen key does not go unnoticed. That includes the hashes that the
+//! database keeps next to the accounts and slots.
 use super::{Sidecar, Target, bad, check_history, check_logs};
 use crate::{bundle, timed};
 use anyhow::{Context, Result, anyhow};
-use ethrex_storage::{CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_STATE_FILENAME};
-use ethrexdb::{DbError, DiffError};
+use ethrex_storage::{
+    CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_STATE_FILENAME,
+    merkle_audit::{audit_merkle, is_wrong_data},
+};
+use ethrexdb::{DbError, DiffError, PosixFileStore};
 use std::{
     collections::HashSet,
     fs::{self, File, Permissions},
@@ -70,13 +73,22 @@ fn check_state(dir: &Path, target: &Target<'_>, deep: bool) -> Result<()> {
         timed("audited state pages", || {
             db.audit_allocator().context(UNSURE)
         })?;
-        timed("recomputed state root", || {
-            db.verify_inline_merkle_v2().map_err(classify)
-        })?
+        head.state_root
     };
     if root.0 != target.header.state_root.0 {
         return Err(bad(WRONG_ROOT));
     }
+    // From accounts and slots alone, and then every hash that is stored next to them.
+    timed("recomputed state root and stored hashes", || {
+        let pages = PosixFileStore::open_read_only_shared_lock(&path)?;
+        audit_merkle(&db, &pages, target.header.state_root).map_err(|err| {
+            if is_wrong_data(&err) {
+                bad(format!("{WRONG_ROOT}: {err}"))
+            } else {
+                anyhow::Error::from(err).context(UNSURE)
+            }
+        })
+    })?;
     Ok(())
 }
 

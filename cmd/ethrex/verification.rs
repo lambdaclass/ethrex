@@ -1,0 +1,227 @@
+//! Runs the checks that a downloaded state still needs, while the node follows the chain, and gets
+//! rid of a state that fails one. See `docs/l1/architecture/verification_gate.md`.
+use crate::labs_self_heal::{DatadirLock, ExpectedDbIdentity, discard_unverified_state};
+use ethrex_common::H256;
+use ethrex_storage::{
+    Store,
+    error::StoreError,
+    verification::{Check, Verification},
+};
+use std::{path::Path, sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
+
+/// Blocks to execute on a downloaded state before it counts as good.
+pub const MIN_BLOCKS: u64 = 64;
+/// How often a check may fail before the data is given up. It can fail for a passing reason, such
+/// as a lack of memory.
+const ATTEMPTS: u32 = 3;
+const PAUSE: Duration = Duration::from_secs(2);
+
+/// The block that a check was about, if it passed. Nothing if it is too early for it.
+type Outcome = Result<Option<(u64, H256)>, Failure>;
+
+enum Failure {
+    /// The data is wrong.
+    Wrong(String),
+    /// The check could not be done, or the reason is not clear.
+    Unclear(StoreError),
+}
+
+impl From<StoreError> for Failure {
+    fn from(err: StoreError) -> Self {
+        Self::Unclear(err)
+    }
+}
+
+/// Work until the gate is open or the data turns out to be wrong. The error is the reason.
+pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> {
+    let gate = store.verification_gate().clone();
+    let mut threads = None;
+    let mut failures = (H256::zero(), [0; Check::ALL.len()]);
+    loop {
+        let record = gate.record().filter(|_| gate.is_closed());
+        if let Some(record) = record.filter(|_| !store.is_snap_sync_active()) {
+            if let Some(reason) = record.failed {
+                return Err(reason);
+            }
+            if failures.0 != record.block_hash {
+                failures = (record.block_hash, [0; Check::ALL.len()]);
+            }
+            let pool = match &threads {
+                Some(pool) => Arc::clone(pool),
+                None => threads.insert(Arc::new(pool()?)).clone(),
+            };
+            for (index, check) in Check::ALL.into_iter().enumerate() {
+                if record.has_passed(check) || cancel.is_cancelled() {
+                    continue;
+                }
+                let (work, origin, pool) = (store.clone(), record.clone(), pool.clone());
+                let result = tokio::task::spawn_blocking(move || {
+                    pool.install(|| perform(&work, &origin, check))
+                })
+                .await
+                .unwrap_or_else(|err| Err(StoreError::Custom(err.to_string()).into()));
+                let reason = match result {
+                    Ok(None) => continue,
+                    Ok(Some((number, hash))) => {
+                        let open = gate
+                            .pass(record.block_hash, check, number, hash)
+                            .map_err(|err| err.to_string())?;
+                        info!(
+                            ?check,
+                            block = number,
+                            "The downloaded state passed a check"
+                        );
+                        if open {
+                            info!(
+                                block = record.block_number,
+                                "The downloaded state is verified. The node vouches for blocks now"
+                            );
+                        }
+                        continue;
+                    }
+                    Err(Failure::Wrong(reason)) => reason,
+                    Err(Failure::Unclear(err)) => {
+                        failures.1[index] += 1;
+                        warn!(?check, attempt = failures.1[index], "Check failed: {err}");
+                        if failures.1[index] < ATTEMPTS {
+                            continue;
+                        }
+                        err.to_string()
+                    }
+                };
+                // A new snap sync may have replaced the state meanwhile.
+                if gate
+                    .record()
+                    .is_some_and(|now| now.block_hash == record.block_hash)
+                {
+                    let reason = format!("{check:?} check: {reason}");
+                    gate.fail(record.block_hash, &reason)
+                        .map_err(|err| err.to_string())?;
+                    return Err(reason);
+                }
+            }
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            _ = tokio::time::sleep(PAUSE) => {}
+        }
+    }
+}
+
+/// For the checks that take minutes. Blocks are executed at the same time.
+fn pool() -> Result<rayon::ThreadPool, String> {
+    let threads = std::thread::available_parallelism().map_or(1, |all| (all.get() / 4).max(1));
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|index| format!("verify-{index}"))
+        .build()
+        .map_err(|err| err.to_string())
+}
+
+fn perform(store: &Store, record: &Verification, check: Check) -> Outcome {
+    let (number, hash) = (record.block_number, record.block_hash);
+    // Until snap sync has published the block there is nothing to check.
+    if store.get_canonical_block_hash_sync(number)? != Some(hash) {
+        return Ok(None);
+    }
+    match check {
+        Check::Anchor => anchor(store, record),
+        Check::Execution => execution(store, number),
+        Check::State => {
+            let checked = match store.check_state() {
+                Ok(checked) => checked,
+                Err(err) if ethrex_storage::merkle_audit::is_wrong_data(&err) => {
+                    return Err(Failure::Wrong(err.to_string()));
+                }
+                Err(err) => return Err(err.into()),
+            };
+            // After a reorg, look again.
+            let on_chain = store.get_canonical_block_hash_sync(checked.0)? == Some(checked.1);
+            Ok((on_chain && checked.0 >= number).then_some(checked))
+        }
+        Check::Structure => {
+            store.check_structure()?;
+            Ok(Some((number, hash)))
+        }
+    }
+}
+
+/// The executed blocks of the canonical chain after the first one. Each had the state root,
+/// receipts and gas that its header names, or it would not be there.
+fn execution(store: &Store, first: u64) -> Outcome {
+    let Some((head, hash, _)) = store.inline_merkle_v2_head_block() else {
+        return Ok(None);
+    };
+    let last = first + MIN_BLOCKS;
+    if head < last || store.get_canonical_block_hash_sync(head)? != Some(hash) {
+        return Ok(None);
+    }
+    Ok(store
+        .get_canonical_block_hash_sync(last)?
+        .map(|hash| (last, hash)))
+}
+
+/// Follow the parents of the block that our consensus client calls final down to the first one.
+fn anchor(store: &Store, record: &Verification) -> Outcome {
+    let Some(finalized) = store.verification_gate().finalized() else {
+        return Ok(None);
+    };
+    let mut hash = finalized;
+    loop {
+        // It may not have been downloaded yet.
+        let Some(header) = store.get_block_header_by_hash(hash)? else {
+            return Ok(None);
+        };
+        if header.number < record.block_number {
+            // Not final yet, or it was replaced by blocks without it.
+            return Ok(None);
+        }
+        if header.number == record.block_number {
+            if hash != record.block_hash {
+                return Err(Failure::Wrong(format!(
+                    "the consensus client's finalized chain has block {hash:#x} at height {}, and not {:#x}",
+                    record.block_number, record.block_hash
+                )));
+            }
+            let number = store
+                .get_block_header_by_hash(finalized)?
+                .map_or(header.number, |header| header.number);
+            return Ok(Some((number, finalized)));
+        }
+        hash = header.parent_hash;
+    }
+}
+
+/// Whether the node has to use snap sync, because the state that it had downloaded was wrong. This
+/// holds until a snap sync has replaced it.
+pub fn needs_snap_sync(datadir: &Path) -> Result<bool, StoreError> {
+    Ok(Verification::read(datadir)?.is_some_and(|record| record.failed.is_some()))
+}
+
+/// Delete a database that failed a check, once. The record stays, so that nothing uses a snapshot
+/// again or takes an unfinished snap sync for a good database.
+pub fn discard_failed(
+    lock: &DatadirLock,
+    backend: &str,
+    epoch: Option<&str>,
+    identity: &ExpectedDbIdentity,
+) -> Result<(), StoreError> {
+    let datadir = lock.datadir();
+    let Some(mut record) = Verification::read(datadir)? else {
+        return Ok(());
+    };
+    let Some(reason) = record.failed.clone().filter(|_| !record.discarded) else {
+        return Ok(());
+    };
+    error!(
+        block = record.block_number,
+        method = ?record.method,
+        %reason,
+        "Deleting the downloaded state, which failed a check. Snap sync starts over"
+    );
+    discard_unverified_state(lock, backend, epoch, identity, &reason)?;
+    record.discarded = true;
+    record.write(datadir)
+}

@@ -1256,6 +1256,14 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(())
     }
 
+    /// Recompute the state root of the durable state from accounts and slots, and compare every
+    /// stored Merkle hash. Blocks can go on meanwhile. Returns the block's number, hash and root.
+    fn audit_state(
+        &self,
+    ) -> Result<Option<(u64, ethrex_common::H256, ethrex_common::H256)>, StoreError> {
+        Ok(None)
+    }
+
     /// Offline-only scan for contracts referring to unavailable bytecode.
     fn verify_live_account_code(&self) -> Result<(), StoreError> {
         Ok(())

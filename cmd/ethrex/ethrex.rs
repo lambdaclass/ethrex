@@ -474,6 +474,21 @@ async fn async_main(
         tracing::error!("Failed to write CPU profile: {e}");
     }
 
+    // The next start deletes the state that failed a check and uses snap sync. Do not wait for
+    // somebody to start the node. Locks and ports end with this program.
+    let failed = store.verification_gate().record();
+    if failed.is_some_and(|record| record.failed.is_some() && !record.discarded)
+        && ethrex::initializers::fatal_shutdown_cause().is_some()
+    {
+        use std::os::unix::process::CommandExt;
+        error!("Starting again without the downloaded state");
+        let program = std::env::current_exe()?;
+        return Err(std::process::Command::new(program)
+            .args(std::env::args_os().skip(1))
+            .exec()
+            .into());
+    }
+
     // A shutdown initiated by a failing subsystem exits non-zero so orchestrators
     // (systemd `Restart=on-failure`, Docker restart policies) can tell a crashed node
     // from a clean signal-triggered stop.

@@ -1843,7 +1843,7 @@ pub async fn init_l1(
         not(all(feature = "ethrexdb", target_os = "linux")),
         allow(unused_variables)
     )]
-    let auto_sync = opts.syncmode == SyncMode::Auto;
+    let mut auto_sync = opts.syncmode == SyncMode::Auto;
     if auto_sync {
         opts.syncmode = SyncMode::Snap;
     }
@@ -1853,6 +1853,14 @@ pub async fn init_l1(
         &genesis,
         opts.dev,
     );
+
+    #[cfg(feature = "ethrexdb")]
+    if !opts.dev && !is_memory_datadir(&datadir) && crate::verification::needs_snap_sync(&datadir)?
+    {
+        // Whatever the settings say: no other state is here, and no snapshot is tried again.
+        opts.syncmode = SyncMode::Snap;
+        auto_sync = false;
+    }
 
     raise_fd_limit()?;
 
@@ -2296,6 +2304,15 @@ pub async fn init_l1(
         (storage_policy, requested_epoch)
     };
 
+    #[cfg(feature = "ethrexdb")]
+    if let Some(ref lock) = datadir_lock {
+        crate::verification::discard_failed(
+            lock,
+            requested_backend,
+            requested_epoch.as_deref(),
+            &expected_identity,
+        )?;
+    }
     let prepare_outcome = if let Some(ref lock) = datadir_lock {
         crate::labs_self_heal::prepare_datadir_for_l1_policy_checked(
             lock,
@@ -2762,6 +2779,17 @@ pub async fn init_l1(
                     _ = shutdown.cancelled() => Ok(()),
                 }
             },
+        );
+    }
+
+    #[cfg(feature = "ethrexdb")]
+    if !is_memory_datadir(&datadir) {
+        let check = crate::verification::run(store.clone(), cancel_token.clone());
+        spawn_fatal(
+            &tracker,
+            cancel_token.clone(),
+            "Verification of the downloaded state",
+            check,
         );
     }
 

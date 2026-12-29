@@ -15169,6 +15169,31 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         Ok(())
     }
 
+    fn audit_state(
+        &self,
+    ) -> Result<Option<(u64, ethrex_common::H256, ethrex_common::H256)>, StoreError> {
+        let state = self.state_store();
+        let path = self.verified_op_dir()?.join(ETHREXDB_STATE_FILENAME);
+        // Reads past the caches, so it sees what is on disk.
+        let pages = PosixFileStore::open_read_only(&path)
+            .map_err(|err| StoreError::Custom(format!("cannot read the state file: {err}")))?;
+        let started = std::time::Instant::now();
+        let (block, audit) = crate::merkle_audit::audit_durable(state.database(), &pages)?;
+        info!(
+            block = block.number,
+            accounts = audit.accounts,
+            slots = audit.slots,
+            anchors = audit.anchors,
+            seconds = started.elapsed().as_secs(),
+            "Recomputed the state root and every stored Merkle hash"
+        );
+        Ok(Some((
+            block.number,
+            ethrex_common::H256(block.hash.0),
+            ethrex_common::H256(block.state_root.0),
+        )))
+    }
+
     fn verify_live_account_code(&self) -> Result<(), StoreError> {
         let existing_store = self.state_store();
         let mut seen = std::collections::HashSet::new();

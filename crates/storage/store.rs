@@ -5683,6 +5683,41 @@ impl Store {
         Ok(())
     }
 
+    /// Check the durable state while blocks go on. Returns the number and hash of its block, which
+    /// has the state root that its header names.
+    pub fn check_state(&self) -> Result<(BlockNumber, BlockHash), StoreError> {
+        let Some((number, hash, root)) = self.backend.audit_state()? else {
+            return Err(StoreError::Custom(
+                "this database has no state that can be checked".into(),
+            ));
+        };
+        let header = self.get_block_header_by_hash(hash)?;
+        if header.is_none_or(|header| (header.number, header.state_root) != (number, root)) {
+            return Err(StoreError::Custom(format!(
+                "the state is not the one of block {number} ({hash:#x})"
+            )));
+        }
+        Ok((number, hash))
+    }
+
+    /// Check pages, bytecode, history records and all headers while blocks go on.
+    pub fn check_structure(&self) -> Result<(), StoreError> {
+        self.backend.audit_state_pages(false)?;
+        self.backend.scrub_code_slab_on_disk()?;
+        self.backend.verify_live_account_code()?;
+        let options = crate::integrity::IntegrityOptions {
+            trie: false,
+            flat: false,
+            ..Default::default()
+        };
+        let view = self.backend.begin_snapshot_read()?;
+        let report = crate::integrity::check_view(view.as_ref(), &options)?;
+        if !report.is_consistent() {
+            return Err(StoreError::Custom(format!("inconsistent database: {report}")));
+        }
+        Ok(())
+    }
+
     /// Whether the state of this database has been checked.
     pub fn verification_gate(&self) -> &Arc<Gate> {
         &self.gate
