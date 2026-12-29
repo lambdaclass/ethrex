@@ -1710,7 +1710,7 @@ async fn packed_downloads_resume_and_refuse_wrong_objects() {
     let discard = [&anchor[..], &["--discard-partial"]].concat();
 
     // Files that this version cannot read are refused before any of them is fetched.
-    let mut newer = bundle.clone();
+    let mut newer = bundle;
     newer["requires"] = serde_json::json!(["code-slab-2", "state-7"]);
     let newer = put(&newer);
     let listed = index.replace(&id, &newer);

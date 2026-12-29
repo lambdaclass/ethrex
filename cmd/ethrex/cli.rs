@@ -4726,18 +4726,6 @@ mod tests {
     #[cfg(feature = "l2")]
     #[test]
     fn l2_nested_and_root_cli_options_survive_from_matches_with_config() {
-        let required_l2_args = [
-            "--l1.bridge-address",
-            "0x0000000000000000000000000000000000000001",
-            "--l1.on-chain-proposer-address",
-            "0x0000000000000000000000000000000000000002",
-            "--block-producer.coinbase-address",
-            "0x0000000000000000000000000000000000000003",
-            "--committer.l1-private-key",
-            "0x0000000000000000000000000000000000000000000000000000000000000001",
-            "--proof-coordinator.l1-private-key",
-            "0x0000000000000000000000000000000000000000000000000000000000000002",
-        ];
         let mut nested_args = vec![
             "ethrex",
             "l2",
@@ -4748,7 +4736,7 @@ mod tests {
             "--storage-backend",
             "ethrexdb-pure",
         ];
-        nested_args.extend_from_slice(&required_l2_args);
+        nested_args.extend_from_slice(REQUIRED_L2_ARGS);
         let matches = CLI::command().try_get_matches_from(nested_args).unwrap();
         let (cli, _) = CLI::from_matches_with_config(&matches).unwrap();
         let Some(Subcommand::L2(l2_cmd)) = cli.command else {
@@ -4777,7 +4765,7 @@ mod tests {
             "--http.port",
             "18546",
         ];
-        root_args.extend_from_slice(&required_l2_args);
+        root_args.extend_from_slice(REQUIRED_L2_ARGS);
         let root_override_matches = CLI::command().try_get_matches_from(root_args).unwrap();
         let (root_cli, _) = CLI::from_matches_with_config(&root_override_matches).unwrap();
         let Some(Subcommand::L2(root_l2)) = root_cli.command else {
@@ -4795,6 +4783,21 @@ mod tests {
         );
     }
 
+    /// What the CLI wants to be told for an L2.
+    #[cfg(feature = "l2")]
+    const REQUIRED_L2_ARGS: &[&str] = &[
+        "--l1.bridge-address",
+        "0x0000000000000000000000000000000000000001",
+        "--l1.on-chain-proposer-address",
+        "0x0000000000000000000000000000000000000002",
+        "--block-producer.coinbase-address",
+        "0x0000000000000000000000000000000000000003",
+        "--committer.l1-private-key",
+        "0x0000000000000000000000000000000000000000000000000000000000000001",
+        "--proof-coordinator.l1-private-key",
+        "0x0000000000000000000000000000000000000000000000000000000000000002",
+    ];
+
     /// Dev mode of an L2 deletes databases, so this has to fail before, wherever the option stands.
     #[cfg(feature = "l2")]
     #[tokio::test]
@@ -4803,6 +4806,7 @@ mod tests {
             ["ethrex", "--verify-database", "l2"],
             ["ethrex", "l2", "--verify-database"],
         ] {
+            let args = args.iter().chain(REQUIRED_L2_ARGS);
             let matches = CLI::command().try_get_matches_from(args).unwrap();
             let (cli, _) = CLI::from_matches_with_config(&matches).unwrap();
             let result = cli.command.unwrap().run(&cli.opts).await;
