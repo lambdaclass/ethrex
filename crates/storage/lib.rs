@@ -97,6 +97,7 @@ pub mod offline_import;
 mod recent_headers;
 pub mod reorg_marker;
 pub mod rlp;
+pub mod slot_hashes;
 pub mod speculative_block;
 pub mod store;
 pub mod trie;

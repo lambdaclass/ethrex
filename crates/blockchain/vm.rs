@@ -1450,6 +1450,8 @@ impl VmDatabase for StoreVmDatabase {
         fields(namespace = "block_execution")
     )]
     fn get_account_state(&self, address: Address) -> Result<Option<AccountState>, EvmError> {
+        #[cfg(feature = "bench-profile")]
+        let _timer = ethrex_common::bench_profile::READ.start();
         Ok(self
             .get_cached_account_state_entry(address)?
             .map(|entry| entry.state))
@@ -1459,6 +1461,8 @@ impl VmDatabase for StoreVmDatabase {
         &self,
         address: Address,
     ) -> Result<ethrex_vm::VmAccountStateWithRootHint, EvmError> {
+        #[cfg(feature = "bench-profile")]
+        let _timer = ethrex_common::bench_profile::READ.start();
         Ok(match self.get_cached_account_state_entry(address)? {
             Some(entry) => (
                 Some(entry.state),
@@ -1472,6 +1476,8 @@ impl VmDatabase for StoreVmDatabase {
         &self,
         addresses: &[Address],
     ) -> Result<Vec<Option<AccountState>>, EvmError> {
+        #[cfg(feature = "bench-profile")]
+        let _timer = ethrex_common::bench_profile::READ.start();
         self.get_account_states_batch_inner(addresses, false)
             .map(|(entries, _)| entries.into_iter().map(|e| e.map(|x| x.state)).collect())
     }
@@ -1480,6 +1486,8 @@ impl VmDatabase for StoreVmDatabase {
         &self,
         addresses: &[Address],
     ) -> Result<Vec<ethrex_vm::VmAccountStateWithRootHint>, EvmError> {
+        #[cfg(feature = "bench-profile")]
+        let _timer = ethrex_common::bench_profile::READ.start();
         self.get_account_states_batch_inner(addresses, false)
             .map(|(entries, _)| {
                 entries
@@ -1505,6 +1513,8 @@ impl VmDatabase for StoreVmDatabase {
         ),
         EvmError,
     > {
+        #[cfg(feature = "bench-profile")]
+        let _timer = ethrex_common::bench_profile::READ.start();
         self.get_account_states_batch_inner(addresses, true)
             .map(|(entries, counts)| {
                 (
@@ -1524,6 +1534,8 @@ impl VmDatabase for StoreVmDatabase {
         ),
         EvmError,
     > {
+        #[cfg(feature = "bench-profile")]
+        let _timer = ethrex_common::bench_profile::READ.start();
         self.get_account_states_batch_inner(addresses, true)
             .map(|(entries, counts)| {
                 (
@@ -1549,6 +1561,8 @@ impl VmDatabase for StoreVmDatabase {
         fields(namespace = "block_execution")
     )]
     fn get_storage_slot(&self, address: Address, key: H256) -> Result<Option<U256>, EvmError> {
+        #[cfg(feature = "bench-profile")]
+        let _timer = ethrex_common::bench_profile::READ.start();
         let Some(entry) = self.get_cached_account_state_entry(address)? else {
             return Ok(None);
         };
@@ -1577,6 +1591,8 @@ impl VmDatabase for StoreVmDatabase {
         storage_root: H256,
         hashed_address: Option<H256>,
     ) -> Result<Option<U256>, EvmError> {
+        #[cfg(feature = "bench-profile")]
+        let _timer = ethrex_common::bench_profile::READ.start();
         if storage_root == *EMPTY_TRIE_HASH {
             return Ok(None);
         }
@@ -1612,6 +1628,8 @@ impl VmDatabase for StoreVmDatabase {
         &self,
         keys: &[(Address, H256)],
     ) -> Result<Vec<Option<U256>>, EvmError> {
+        #[cfg(feature = "bench-profile")]
+        let _timer = ethrex_common::bench_profile::READ.start();
         self.get_storage_slots_batch_inner(keys, false)
             .map(|(values, _)| values)
     }
@@ -1626,6 +1644,8 @@ impl VmDatabase for StoreVmDatabase {
         ),
         EvmError,
     > {
+        #[cfg(feature = "bench-profile")]
+        let _timer = ethrex_common::bench_profile::READ.start();
         self.get_storage_slots_batch_inner(keys, true)
     }
 
@@ -1681,6 +1701,8 @@ impl VmDatabase for StoreVmDatabase {
         )>,
         EvmError,
     > {
+        #[cfg(feature = "bench-profile")]
+        let _timer = ethrex_common::bench_profile::READ.start();
         let Some(view) = &self.state_view else {
             return Ok(None);
         };
@@ -1832,6 +1854,8 @@ impl VmDatabase for StoreVmDatabase {
         fields(namespace = "block_execution")
     )]
     fn get_account_code(&self, code_hash: H256) -> Result<Code, EvmError> {
+        #[cfg(feature = "bench-profile")]
+        let _timer = ethrex_common::bench_profile::READ.start();
         if code_hash == *EMPTY_KECCAK_HASH {
             return Ok(Code::default());
         }
@@ -1845,6 +1869,8 @@ impl VmDatabase for StoreVmDatabase {
     }
 
     fn get_account_codes_batch(&self, code_hashes: &[H256]) -> Result<Vec<Option<Code>>, EvmError> {
+        #[cfg(feature = "bench-profile")]
+        let _timer = ethrex_common::bench_profile::READ.start();
         self.get_account_codes_batch_inner(code_hashes, false)
             .map(|(codes, _)| codes)
     }
@@ -1859,6 +1885,8 @@ impl VmDatabase for StoreVmDatabase {
         ),
         EvmError,
     > {
+        #[cfg(feature = "bench-profile")]
+        let _timer = ethrex_common::bench_profile::READ.start();
         self.get_account_codes_batch_inner(code_hashes, true)
     }
 
@@ -1869,6 +1897,8 @@ impl VmDatabase for StoreVmDatabase {
         fields(namespace = "block_execution")
     )]
     fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, EvmError> {
+        #[cfg(feature = "bench-profile")]
+        let _timer = ethrex_common::bench_profile::READ.start();
         use ethrex_common::constants::EMPTY_KECCAK_HASH;
 
         if code_hash == *EMPTY_KECCAK_HASH {

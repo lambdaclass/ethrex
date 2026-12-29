@@ -3473,6 +3473,7 @@ struct FcuMaintenanceState {
 struct ValidatedTxHeadContext {
     header_no: BlockNumber,
     header: BlockHeader,
+    fork: Fork,
     chain_id: u64,
     is_frame_tx: bool,
     tx_cost: U256,
@@ -3952,14 +3953,16 @@ struct V2Wave1BridgeEarly {
 
 #[cfg(feature = "rayon")]
 struct V2Wave1PrefetchBridge {
+    slot_hashes: Option<Arc<ethrex_storage::slot_hashes::SlotHashes>>,
     fast_handle: std::sync::OnceLock<Arc<dyn ethrex_storage::api::InlineMerkleV2PrefetchHandle>>,
     early: std::sync::Mutex<V2Wave1BridgeEarly>,
 }
 
 #[cfg(feature = "rayon")]
 impl V2Wave1PrefetchBridge {
-    fn new() -> Self {
+    fn new(store: &Store) -> Self {
         Self {
+            slot_hashes: store.slot_hashes().cloned(),
             fast_handle: std::sync::OnceLock::new(),
             early: std::sync::Mutex::new(V2Wave1BridgeEarly::default()),
         }
@@ -4149,7 +4152,12 @@ impl V2Wave1PrefetchSink {
                     h
                 }
             };
-            hashed_slots.push((acct_hash, keccak(slot).0));
+            let slot_hash = self
+                .bridge
+                .slot_hashes
+                .as_ref()
+                .map_or_else(|| keccak(slot).0, |table| table.digest(&slot));
+            hashed_slots.push((acct_hash, slot_hash));
         }
         if self.is_stopped() {
             return;
@@ -5984,7 +5992,7 @@ impl Blockchain {
             let v2_prefetch_bridge = (self.storage.is_inline_merkle_v2()
                 && !collect_witness
                 && !merkleizes_synthesized_updates)
-                .then(|| Arc::new(V2Wave1PrefetchBridge::new()));
+                .then(|| Arc::new(V2Wave1PrefetchBridge::new(&self.storage)));
             // The warmer reads the shared cache directly, beneath any witness log.
             #[cfg(feature = "rayon")]
             let mut warm_handle = Some(
@@ -10657,6 +10665,8 @@ impl Blockchain {
                 stream_account_updates,
             )
         });
+        #[cfg(feature = "bench-profile")]
+        let store_start = Instant::now();
         let result = self.store_block_arc_with_depth_and_parent_root(
             sized_block.into_block(),
             account_updates_list,
@@ -10664,6 +10674,8 @@ impl Blockchain {
             commit_depth,
             parent_state_root,
         );
+        #[cfg(feature = "bench-profile")]
+        ethrex_common::bench_profile::STORE.add(store_start.elapsed());
         if result.is_ok() {
             v2_rollback_guard.disarm();
             if let (Some(hub), Some(block_data)) = (self.stream_hub.get(), pending_stream_block) {
@@ -10740,6 +10752,13 @@ impl Blockchain {
                 instants[5],
                 stored,
             ];
+            #[cfg(feature = "bench-profile")]
+            {
+                use ethrex_common::bench_profile::{DRAIN, TRIE, VM};
+                VM.add(vm_exec_end_instant.saturating_duration_since(exec_start_instant));
+                TRIE.add(instants[7].saturating_duration_since(instants[5]));
+                DRAIN.add(instants[7].saturating_duration_since(instants[6]));
+            }
             let timings =
                 PipelineTimings::from_instants(gas_used, setup_start, warmer_timing, instants);
             let source = if payload_telemetry.is_payload {
@@ -12410,6 +12429,7 @@ impl Blockchain {
         Ok(Some(ValidatedTxHeadContext {
             header_no,
             header,
+            fork,
             chain_id: config.chain_id,
             is_frame_tx,
             tx_cost,
@@ -12443,7 +12463,9 @@ impl Blockchain {
 
             // EIP-3607: reject txs from senders with deployed code, unless
             // the code is an EIP-7702 delegation designation (the account is
-            // still an EOA in spirit, just pointing at delegate code).
+            // still an EOA in spirit, just pointing at delegate code). Before
+            // Prague there are no delegations and the same bytes are ordinary
+            // code, so execution rejects the sender too.
             //
             // Frame transactions are exempt: EIP-8141 ("Transaction
             // origination") explicitly does NOT apply the EIP-3607 restriction
@@ -12461,7 +12483,9 @@ impl Blockchain {
                     .storage
                     .get_code_metadata(sender_acc_info.code_hash)?
                     .map(|m| m.length);
-                let is_delegation = if metadata_len == Some(EIP7702_DELEGATED_CODE_LEN as u64) {
+                let is_delegation = if ctx.fork >= Fork::Prague
+                    && metadata_len == Some(EIP7702_DELEGATED_CODE_LEN as u64)
+                {
                     // Metadata says the code is delegation-shaped; if the
                     // bytecode is then missing from the store, the DB is
                     // inconsistent — surface that as `StoreError` instead of
