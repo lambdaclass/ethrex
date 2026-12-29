@@ -671,10 +671,12 @@ pub(crate) fn rebuild_instant(
         hash: header.compute_block_hash(&NativeCrypto),
         data_epoch: statement.data_epoch.as_deref(),
     };
-    let first = import::import_with_state(archive, build, &target, Some(state))?;
-    if first > statement.history_from {
-        return Err(bad("incomplete required history"));
-    }
+    import::import_with_state(
+        archive,
+        build,
+        &target,
+        Some((state, statement.history_from)),
+    )?;
     import::seal(build, &target)
 }
 

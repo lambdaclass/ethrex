@@ -43,7 +43,7 @@ pub(super) fn import_with_state(
     archive: &Path,
     build: &Path,
     target: &Target<'_>,
-    instant_state: Option<&Path>,
+    instant: Option<(&Path, u64)>,
 ) -> Result<u64> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -54,7 +54,7 @@ pub(super) fn import_with_state(
         store.add_initial_state(target.genesis.clone()).await?;
         let state = archive.join(ETHREXDB_STATE_FILENAME);
         let metadata = ethrex_storage::STORE_METADATA_FILENAME;
-        let original = if instant_state.is_some() {
+        let original = if instant.is_some() {
             let original = fs::read(build.join(metadata))?;
             // A killed import must never be mistaken for a usable native DB.
             crate::instant::save(
@@ -69,7 +69,7 @@ pub(super) fn import_with_state(
         let result = fill(
             &history,
             archive,
-            instant_state.unwrap_or(&state),
+            instant.map_or(state.as_path(), |(path, _)| path),
             &store,
             target,
         )
@@ -78,7 +78,12 @@ pub(super) fn import_with_state(
         let closed = store.shutdown().await;
         let first = result?;
         closed?;
+        // shutdown drains the writers, Drop releases the exclusive file lock.
+        drop(store);
         if let Some(original) = original {
+            if instant.is_some_and(|(_, floor)| first > floor) {
+                return Err(bad("incomplete required history"));
+            }
             crate::verify(
                 &build.join(ETHREXDB_STATE_FILENAME),
                 &crate::Checkpoint {
