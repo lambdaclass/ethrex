@@ -22,7 +22,7 @@ tracing.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json = "1.0.117"
-ethrexdb = { git = "https://github.com/lambdaclass/ethrexdb.git", rev = "be75f4e5ddb19daab297c341613c528e26c71d5b", optional = true }
+ethrexdb = { git = "https://github.com/lambdaclass/ethrexdb.git", rev = "be9988fffb1898e6411be859980996759938a253", optional = true }
 rustc-hash.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 fastbloom = "0.14"
