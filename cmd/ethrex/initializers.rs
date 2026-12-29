@@ -1934,18 +1934,17 @@ pub async fn init_l1(
         #[cfg(feature = "ethrexdb")]
         let requested =
             opts.verify_database && crate::verification::request_if_needed(&opts.datadir)?.1;
-        let migrated = migrate_datadir_if_needed_with_chain_id(
+        migrate_datadir_if_needed_with_chain_id(
             &opts.datadir,
             &datadir,
             &network,
             genesis.config.chain_id,
             opts.no_migrate,
-        );
+        )?;
         #[cfg(feature = "ethrexdb")]
-        if requested && !opts.datadir.join(MIGRATION_MARKER_FILENAME).exists() {
+        if requested {
             ethrex_storage::verification::Verification::clear_request(&opts.datadir)?;
         }
-        migrated?;
     }
 
     // Refuse traversing a symlinked network-suffixed subdirectory (e.g. `<base>/mainnet -> /other`).

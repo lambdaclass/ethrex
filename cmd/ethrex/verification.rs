@@ -327,7 +327,8 @@ fn has_blocks(datadir: &Path) -> bool {
     if Verification::is_requested(datadir).unwrap_or(true) {
         return true;
     }
-    datadir.join(ethrex_storage::CHAIN_HISTORY_SUBDIR).exists()
+    let history = datadir.join(ethrex_storage::CHAIN_HISTORY_SUBDIR);
+    history.try_exists().unwrap_or(true)
         && match latest() {
             Ok(latest) => latest.is_some_and(|latest| latest > 0),
             Err(err) => {
