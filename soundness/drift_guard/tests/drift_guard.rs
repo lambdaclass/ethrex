@@ -1807,7 +1807,8 @@ fn protocol_ordering_anchors_new_payload_persistence_and_reorg() {
 
     // 5b. Node shutdown: the mempool prewarmer reads the database on a thread nothing else joins,
     //     so it MUST be stopped before anything is awaited and the store flushed only once it has
-    //     exited.
+    //     exited. The execution witness builds, on a thread of their own too, also write to it, so
+    //     the flush MUST wait for them as well.
     assert_ordered_fn_top_level_stmts(
         "cmd/ethrex/ethrex.rs",
         None,
@@ -1816,10 +1817,10 @@ fn protocol_ordering_anchors_new_payload_persistence_and_reorg() {
             TopLevelExpectation::Unconditional("authrpc_shutdown.begin_prewarm_shutdown();"),
             TopLevelExpectation::Unconditional("blockchain.begin_payload_build_shutdown().await;"),
             TopLevelExpectation::DirectStmtPrefix(
-                "let (payload_drained, snap_drained, warm_start_drained, prewarm_drained) = tokio::join!(",
+                "let (payload_drained, snap_drained, warm_start_drained, prewarm_drained, witness_drained) = tokio::join!(",
             ),
             TopLevelExpectation::DirectStmtPrefix(
-                "let store_shutdown_ok = if authrpc_drained && payload_drained && snap_drained && prewarm_drained {",
+                "let store_shutdown_ok = if authrpc_drained && payload_drained && snap_drained && prewarm_drained && witness_drained {",
             ),
         ],
     );

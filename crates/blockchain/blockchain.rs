@@ -8587,13 +8587,15 @@ impl Blockchain {
     }
 
     /// Stops building the witnesses `--precompute-witnesses` stores: the builds waiting are
-    /// dropped and one already running finishes, so call it before the store shuts down, and
-    /// no witness is written to it afterwards. Blocks until that build ends. Calling it again
-    /// does nothing more.
-    pub fn shutdown_witness_worker(&self) {
-        if let Some(worker) = &self.witness_worker {
-            worker.shutdown();
-        }
+    /// dropped and one already running gives up, so call it before the store shuts down, and
+    /// no witness is written to it afterwards. Blocks until that build ends.
+    ///
+    /// Waits for `timeout` at most, and returns whether the builds are over. If not, one of them
+    /// may still use the store, which must not be shut down then.
+    pub fn shutdown_witness_worker(&self, timeout: Duration) -> bool {
+        self.witness_worker
+            .as_ref()
+            .is_none_or(|worker| worker.shutdown(timeout))
     }
 
     /// The witness of a stored block, serialized as `debug_executionWitness` answers with.
@@ -20212,7 +20214,7 @@ mod tests {
             Err(other) => panic!("expected the store to refuse the block, got {other:?}"),
             Ok(_) => panic!("a store closed to new blocks refuses the block"),
         }
-        blockchain.shutdown_witness_worker();
+        assert!(blockchain.shutdown_witness_worker(Duration::from_secs(20)));
         assert!(store.witness_cache().get(&hash).is_none(), "kept in memory");
         assert!(
             store.witness_cache().begin(hash).is_some(),

@@ -1,6 +1,6 @@
 use ethrex::{
     cli::CLI,
-    initializers::{init_l1, init_tracing},
+    initializers::{init_l1, init_tracing, stop_witness_builds},
     utils::{
         NodeConfigFile, get_client_version, is_memory_datadir, stop_discovery_at_shutdown,
         store_node_config_file,
@@ -102,14 +102,6 @@ async fn server_shutdown(
             "Auth-RPC handlers/executors did not finish within shutdown drain budget; skipping database flush to avoid overlapping live storage access"
         );
     }
-    // No block is imported any more: stop the witness builds before the store shuts down, so
-    // none writes to it afterwards. A build already running finishes first.
-    let witness_blockchain = Arc::clone(blockchain);
-    if let Err(err) =
-        tokio::task::spawn_blocking(move || witness_blockchain.shutdown_witness_worker()).await
-    {
-        error!("Failed to stop the execution witness builds: {err}");
-    }
     // Drain the persist worker, force-flush the block-data buffer, and fsync the
     // DB. Without this an abrupt exit (e.g. `docker restart -t 0`) loses the
     // buffered block-data tail and leaves the DB needing WAL recovery on next
@@ -120,12 +112,15 @@ async fn server_shutdown(
     // exit before flushing storage. Enforce Auth-RPC, payload-builder, snap-serving and
     // prewarmer drain results at the flush boundary so `store.shutdown()` does not overlap
     // those drained subsystems. The prewarmer has a thread of its own that nothing else joins:
-    // left running, it would still read the database while the process exits.
-    let (payload_drained, snap_drained, warm_start_drained, prewarm_drained) = tokio::join!(
+    // left running, it would still read the database while the process exits. So have the
+    // execution witness builds, which also write to it. No block is imported any more, so none
+    // starts after they stop.
+    let (payload_drained, snap_drained, warm_start_drained, prewarm_drained, witness_drained) = tokio::join!(
         blockchain.cancel_and_drain_payload_builds(Duration::from_secs(5)),
         p2p_context.drain_snap_serving(Duration::from_secs(5)),
         blockchain.drain_warm_start_db_reads(Duration::from_secs(5)),
         authrpc_shutdown.drain_prewarm(Duration::from_secs(5)),
+        stop_witness_builds(blockchain, Duration::from_secs(5)),
     );
     if !payload_drained {
         tracing::error!(
@@ -147,19 +142,25 @@ async fn server_shutdown(
             "The mempool prewarmer did not stop within shutdown drain budget; skipping database flush to avoid overlapping live storage access"
         );
     }
-    let store_shutdown_ok = if authrpc_drained && payload_drained && snap_drained && prewarm_drained
-    {
-        info!("Flushing database to disk...");
-        match store.shutdown_preserving_reorg_lag().await {
-            Ok(()) => true,
-            Err(err) => {
-                error!("Failed to flush database on shutdown: {err}");
-                false
+    if !witness_drained {
+        tracing::error!(
+            "An execution witness build did not stop within shutdown drain budget; skipping database flush to avoid overlapping live storage access"
+        );
+    }
+    let store_shutdown_ok =
+        if authrpc_drained && payload_drained && snap_drained && prewarm_drained && witness_drained
+        {
+            info!("Flushing database to disk...");
+            match store.shutdown_preserving_reorg_lag().await {
+                Ok(()) => true,
+                Err(err) => {
+                    error!("Failed to flush database on shutdown: {err}");
+                    false
+                }
             }
-        }
-    } else {
-        false
-    };
+        } else {
+            false
+        };
     let canonical_head = store.get_latest_block_number().unwrap_or(0);
     let durable_head = store
         .inline_merkle_v2_durable_head_block()
@@ -173,6 +174,7 @@ async fn server_shutdown(
         snap_drained,
         warm_start_drained,
         prewarm_drained,
+        witness_drained,
         store_shutdown_ok,
         canonical_head,
         durable_head,

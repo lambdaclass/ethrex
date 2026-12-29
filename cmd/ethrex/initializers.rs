@@ -42,7 +42,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{Level, debug, error, info, warn};
@@ -284,6 +284,25 @@ pub async fn init_store_with_config_and_backend(
     let mut store = open_store_with_backend(datadir.as_ref(), backend_override, config)?;
     store.add_initial_state(genesis).await?;
     Ok(store)
+}
+
+/// Shuts `store` down after a command used it, whatever `body` it ended with, so that what it wrote
+/// is on disk. The error of the command comes first.
+pub async fn with_shutdown<T>(store: &Store, body: eyre::Result<T>) -> eyre::Result<T> {
+    let shutdown = store.shutdown().await;
+    let value = body?;
+    shutdown?;
+    Ok(value)
+}
+
+/// Stops the execution witness builds, which have a thread of their own that nothing else joins,
+/// and returns whether they are over within `budget`. If not, one may still use the store.
+pub async fn stop_witness_builds(blockchain: &Arc<Blockchain>, budget: Duration) -> bool {
+    let blockchain = Arc::clone(blockchain);
+    tokio::task::spawn_blocking(move || blockchain.shutdown_witness_worker(budget))
+        .await
+        .inspect_err(|err| error!("Failed to stop the execution witness builds: {err}"))
+        .unwrap_or(false)
 }
 
 /// Opens a Store with the supplied [`StoreConfig`] and loads the initial state.
