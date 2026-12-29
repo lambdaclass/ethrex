@@ -80,8 +80,23 @@ fn header_chain_at(delay: u64, count: u64) -> Vec<BlockHeader> {
     headers
 }
 
+/// Opens the store at `dir`. The lock of a store that was just closed can live on for a moment, in a child
+/// process that another test is starting and that has not dropped the inherited descriptors yet.
 async fn open(dir: &Path) -> Store {
-    let mut store = Store::new(dir, EngineType::EthrexDbPureRust).unwrap();
+    let started = std::time::Instant::now();
+    let mut store = loop {
+        match Store::new(dir, EngineType::EthrexDbPureRust) {
+            Err(err)
+                if err
+                    .to_string()
+                    .contains("is locked by another ethrex process")
+                    && started.elapsed() < std::time::Duration::from_secs(5) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            opened => break opened.unwrap(),
+        }
+    };
     store.add_initial_state(Genesis::default()).await.unwrap();
     store
 }
