@@ -6633,6 +6633,36 @@ impl CodeScrub {
             None => Self::run(store),
         }
     }
+
+    /// `error`, which ended the build, or what the scrub in `early` found if that is worse.
+    fn or_worse(early: &Mutex<Option<Self>>, error: SyncError) -> SyncError {
+        let handle = early
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|scrub| scrub.0.take());
+        let scrubbed = handle.map_or(Ok(()), |handle| {
+            handle.join().map_or_else(
+                |_| Err(StoreError::Custom("bytecode scrub panicked".to_string())),
+                |(scrubbed, _)| scrubbed,
+            )
+        });
+        match scrubbed {
+            Ok(()) => error,
+            Err(scrub) => {
+                tracing::error!(%scrub, %error, "The bytecodes are bad, and the build failed as well");
+                SyncError::more_severe(error, scrub_error(scrub))
+            }
+        }
+    }
+}
+
+/// What a failed scrub of the bytecodes means for a sync: bad data on this machine, which trying again
+/// does not mend.
+fn scrub_error(err: StoreError) -> SyncError {
+    SyncError::FileSystem(format!(
+        "ethrexdb CodeSlab integrity scrub failed before pivot activation: {err}"
+    ))
 }
 
 impl Drop for CodeScrub {
@@ -7465,7 +7495,7 @@ impl StreamingV6BulkCoordinator {
 
     #[allow(clippy::type_complexity)]
     fn finish_inner(
-        mut self,
+        self,
         pivot_number: u64,
         pivot_hash: H256,
         pivot_state_root: H256,
@@ -7477,7 +7507,6 @@ impl StreamingV6BulkCoordinator {
         ),
         SyncError,
     > {
-        let total_t0 = Instant::now();
         // Every required bytecode is stored by now and none is written before the activation, so the scrub
         // can go on beside all that follows.
         let early_scrub = Mutex::new(
@@ -7485,6 +7514,32 @@ impl StreamingV6BulkCoordinator {
                 .is_some()
                 .then(|| CodeScrub::start(self.store.clone())),
         );
+        self.finish_beside_scrub(
+            pivot_number,
+            pivot_hash,
+            pivot_state_root,
+            reconciled,
+            &early_scrub,
+        )
+        .map_err(|err| CodeScrub::or_worse(&early_scrub, err))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn finish_beside_scrub(
+        mut self,
+        pivot_number: u64,
+        pivot_hash: H256,
+        pivot_state_root: H256,
+        reconciled: Option<ReconciledFlatBytecodes>,
+        early_scrub: &Mutex<Option<CodeScrub>>,
+    ) -> Result<
+        (
+            Box<dyn StagedInlineMerkleV2Pivot>,
+            (usize, usize, usize, usize, bool),
+        ),
+        SyncError,
+    > {
+        let total_t0 = Instant::now();
         // Step 1: Stop background workers immediately so remaining shards burst at full
         // `max_workers` (32 on UTILITY / 8 on SIGMA) rather than draining at 2–4 threads (or wait
         // for them if they already are that many, see `build_rest_in_background`),
@@ -7826,20 +7881,17 @@ impl StreamingV6BulkCoordinator {
             let burst_staging_err_ref: &Arc<Mutex<Option<SyncError>>> = &burst_staging_err;
             let scrub_err_ref: &Mutex<Option<SyncError>> = &scrub_err;
             let scrub_ms_ref: &AtomicU64 = &scrub_ms_atomic;
-            let early_scrub_ref = &early_scrub;
 
             std::thread::scope(|scope| {
                 let abort_flag_scrub = &abort_flag;
                 let run_scrub = move || {
-                    let (scrubbed, elapsed_ms) = CodeScrub::finish(early_scrub_ref, store_ref);
+                    let (scrubbed, elapsed_ms) = CodeScrub::finish(early_scrub, store_ref);
                     if let Err(err) = scrubbed {
                         abort_flag_scrub.store(true, Ordering::Release);
                         if let Ok(mut slot) = scrub_err_ref.lock()
                             && slot.is_none()
                         {
-                            *slot = Some(SyncError::FileSystem(format!(
-                                "ethrexdb CodeSlab integrity scrub failed before pivot activation: {err}"
-                            )));
+                            *slot = Some(scrub_error(err));
                         }
                     }
                     scrub_ms_ref.store(elapsed_ms, Ordering::Release);
@@ -7947,12 +7999,8 @@ impl StreamingV6BulkCoordinator {
         } else {
             // All 256 shards were pre-built cleanly: still run mandatory uncached on-disk
             // `CodeSlab::scrub_all()` right before stitching/publication.
-            let (scrubbed, elapsed_ms) = CodeScrub::finish(&early_scrub, &self.store);
-            scrubbed.map_err(|err| {
-                SyncError::FileSystem(format!(
-                    "ethrexdb CodeSlab integrity scrub failed before pivot activation: {err}"
-                ))
-            })?;
+            let (scrubbed, elapsed_ms) = CodeScrub::finish(early_scrub, &self.store);
+            scrubbed.map_err(scrub_error)?;
             elapsed_ms
         };
         let burst_ms = u64::try_from(burst_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -16167,5 +16215,26 @@ mod tests {
         assert!(accounts.runs.iter().all(|r| r.pending_sync_file.is_none()));
         assert!(!storage.runs.is_empty());
         assert!(storage.runs.iter().all(|r| r.pending_sync_file.is_none()));
+    }
+
+    /// Bad bytecodes SHALL NOT disappear behind an error of the build that is worth another try.
+    #[test]
+    fn a_failed_build_reports_what_the_scrub_beside_it_found() {
+        let scrub = |result: Result<(), StoreError>| {
+            let thread = std::thread::spawn(move || (result, 0));
+            Mutex::new(Some(CodeScrub(Some(thread))))
+        };
+        let build = || SyncError::Store(StoreError::Custom("too few file descriptors".to_string()));
+        assert!(build().is_recoverable());
+
+        let bad = scrub(Err(StoreError::Custom("keccak mismatch".to_string())));
+        let err = CodeScrub::or_worse(&bad, build());
+        assert!(!err.is_recoverable(), "{err}");
+        assert!(err.to_string().contains("keccak mismatch"), "{err}");
+
+        for early in [scrub(Ok(())), Mutex::new(None)] {
+            let err = CodeScrub::or_worse(&early, build());
+            assert!(err.to_string().contains("too few"), "{err}");
+        }
     }
 }
