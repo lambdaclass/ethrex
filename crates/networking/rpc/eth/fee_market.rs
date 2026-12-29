@@ -761,6 +761,15 @@ mod tests {
     use super::*;
     use crate::test_utils::{add_eip1559_tx_blocks, default_context_with_storage, setup_store};
 
+    #[test]
+    fn trailing_zero_preserves_reward_percentile() {
+        let params =
+            serde_json::from_str(r#"["0x1","latest",[99.911714336229110,99.91171433622911]]"#)
+                .unwrap();
+        let request = FeeHistoryRequest::parse(&params).unwrap();
+        assert_eq!(request.reward_percentiles, [99.91171433622911; 2]);
+    }
+
     /// Receipts of `transactions` that used `gas_used` gas each, in order.
     fn receipts_using(transactions: &[Transaction], gas_used: &[u64]) -> Vec<Receipt> {
         assert_eq!(transactions.len(), gas_used.len());

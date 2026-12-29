@@ -24,7 +24,7 @@ hyper-util = { version = "0.1", features = [
     "http2",
 ] }
 serde.workspace = true
-serde_json = { version = "1.0.117", features = ["raw_value"] }
+serde_json = { version = "1.0.117", features = ["raw_value", "float_roundtrip"] }
 tokio = { workspace = true, features = ["full"] }
 bytes.workspace = true
 futures.workspace = true
