@@ -102,8 +102,15 @@ eth_simulateV1 remain disabled even when the phase reaches Verified.
 
 The audit checks the downloaded state root and allocator, validates canonical
 history and code, rebuilds the native database, scrubs the result against the
-trusted checkpoint and syncs it before a no-replace rename. Stop the follower,
-then start from the published directory using the same network and epoch.
+trusted checkpoint and syncs it before a no-replace rename. Before that rename,
+the node writes a fresh Instant Boot verification record next to the native
+database. No follower checks carry over. The native rebuild does not run
+`audit_merkle`, so the restarted node must complete all four checks of the
+[verification gate](verification_gate.md), including State. The hydration
+phase `Verified` alone never enables block production.
+
+Stop the follower, then start from the published directory using the same
+network and epoch.
 If interrupted just after the rename, Instant Boot refuses a second publication.
 Use only the published directory. Never start from a hidden scratch directory.
 
@@ -111,8 +118,8 @@ Use only the published directory. Never start from a hidden scratch directory.
 ethrex --network mainnet --datadir "/data/instant/$MANIFEST/verified" --authrpc.jwtsecret jwt.hex
 ```
 
-Let the new node replay from the checkpoint and catch up before resuming
-validator duties. Keep the checkpoint recent to minimize replay time.
+Wait for the new node to catch up and the verification gate to open before
+resuming validator duties. Keep the checkpoint recent to minimize replay time.
 
 ## Supervising a follower from auto sync
 

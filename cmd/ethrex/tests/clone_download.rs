@@ -2534,7 +2534,15 @@ async fn instant_boot_candidate_rechecks_identity_and_joins_before_handoff() {
         let expected = candidate().work.join(&manifest).join("verified");
         assert_eq!(session.join().unwrap(), Outcome::Verified(expected.clone()));
         assert!(!scratch.exists());
-        assert!(expected.join("chain-1729/ethrexdb.dat").is_file());
+        let native = expected.join("chain-1729");
+        assert!(native.join("ethrexdb.dat").is_file());
+        let record = Verification::read(&native).unwrap().unwrap();
+        assert_eq!(record.method, Method::InstantBoot);
+        assert_eq!(record.block_number, chain.head().header.number);
+        assert_eq!(record.block_hash, chain.head().hash());
+        assert_eq!(record.state_root, chain.head().header.state_root);
+        assert!(record.passed.is_empty());
+        assert!(!record.is_good());
     })
     .await
     .unwrap();
@@ -2850,10 +2858,20 @@ async fn exercise_instant_boot(epoch: Option<&str>) {
         .add_initial_state(chain.genesis.clone())
         .await
         .unwrap();
-    store.require_block_production().unwrap();
-    let mut blocks = chain.blocks[..SNAPSHOT].to_vec();
-    extend(&store, &mut blocks, SNAPSHOT + 1).await;
-    assert_eq!(blocks[SNAPSHOT].hash(), child.hash());
+    let gate = store.verification_gate();
+    let arrival = gate.record().unwrap();
+    assert_eq!(arrival.method, Method::InstantBoot);
+    assert_eq!(arrival.block_hash, head.hash());
+    assert!(arrival.passed.is_empty());
+    assert!(store.require_block_production().is_err());
+    // Replay an existing child without asking the gated node to build it.
+    let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+    blockchain.add_block(child.clone()).unwrap();
+    apply_fork_choice_with_deep_reorg(&blockchain, child.hash(), H256::zero(), H256::zero())
+        .await
+        .unwrap();
+    assert!(store.require_block_production().is_err());
+    drop(blockchain);
     assert_eq!(
         store.inline_merkle_v2_durable_head_block(),
         Some((SNAPSHOT as u64, head.hash(), head.header.state_root))

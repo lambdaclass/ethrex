@@ -1,8 +1,8 @@
 # The verification gate
 
-Status: built for snap sync and Clone (`ethrex_storage::verification`, `cmd/ethrex/verification.rs`). Not
+Status: built for snap sync, Clone and Instant Boot (`ethrex_storage::verification`, `cmd/ethrex/verification.rs`). Not
 measured on Mainnet yet. The gate of an Instant Boot follower is closed for as long as it runs. The
-verified database that it leaves needs a record of its own, which it does not write yet.
+rebuilt database gets a fresh record before publication. All four checks start pending.
 
 A node that got its state from somewhere else, by snap sync, a clone or Instant Boot, must not act on
 it before it has been checked. The gate is one place that decides this for all three.
@@ -47,7 +47,8 @@ each check that passed with its block, time and ethrex version. It is replaced a
 leaves the old or the new one. It is no part of a snapshot, so nobody inherits the word of a publisher.
 
 - It is written before the first byte of foreign state can be used: before snap sync activates its
-  pivot, and into a clone before that replaces the datadir.
+  pivot, into a clone before that replaces the datadir, and into the rebuilt Instant Boot database
+  before its directory is renamed.
 - If that pivot is not installed after all, because of an error or a crash, what the file said before
   holds again. It keeps that until the pivot is there for good, after the history is synced to disk.
   Until then, the content of the database decides which of the two applies.
@@ -80,6 +81,6 @@ gate exists for it. `--syncmode clone` skips Instant Boot.
 
 ## Open points
 
-- Instant Boot: the record in the database that it rebuilds, and the change to it without a restart.
+- Switching from an Instant Boot follower to the rebuilt database without a restart.
 - The page check locks out checkpoints for its duration, about two minutes on Mainnet.
 - Durations on Mainnet: the state check, and all of it after a snap sync.

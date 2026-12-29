@@ -15,6 +15,7 @@ use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::{
     CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_STATE_FILENAME,
     instant::{Follower, Snapshot},
+    verification::{Method, Verification},
 };
 use ethrex_storage::{
     ETHREXDB_CODE_FILENAME, EngineType, Store, StoreConfig,
@@ -841,7 +842,9 @@ impl Boot {
         }
         let publish = stage.path().join("ready");
         self.check_running()?;
-        self.audit(root, &publish).map_err(audit_error)?;
+        let record = self.audit(root, &publish).map_err(audit_error)?;
+        // A failed record write is local and retryable. Never publish without it.
+        record.write(&publish.join(&self.suffix))?;
         let _publish = self
             .publication
             .lock()
@@ -854,7 +857,7 @@ impl Boot {
         Ok(())
     }
 
-    fn audit(&self, root: &Path, publish: &Path) -> Result<()> {
+    fn audit(&self, root: &Path, publish: &Path) -> Result<Verification> {
         let pending = self.dir.join("0.part");
         verify(&pending, &self.anchor.checkpoint)?;
         ethrex_storage::verify_pure_rust_history_readonly(root)?;
@@ -862,9 +865,9 @@ impl Boot {
         let n = self.anchor.checkpoint.block_number;
         let headers = archive.canonical_headers(n..=n)?;
         let head = headers.first().context("missing checkpoint")?;
+        let hash = head.compute_block_hash(&NativeCrypto);
         ensure!(
-            format!("{:#x}", head.compute_block_hash(&NativeCrypto))
-                == self.anchor.checkpoint.block_hash
+            format!("{hash:#x}") == self.anchor.checkpoint.block_hash
                 && format!("{:#x}", head.state_root) == self.anchor.checkpoint.state_root,
             crate::download::bad("wrong history head")
         );
@@ -891,7 +894,9 @@ impl Boot {
             crate::download::bad("wrong rebuilt chain or epoch")
         );
         drop(guard);
-        Ok(())
+        // The rebuild does not run audit_merkle on the native database.
+        // Start every check afresh, including State, on the restarted node.
+        Ok(Verification::new(Method::InstantBoot, head, hash))
     }
 }
 
