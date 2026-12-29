@@ -14,7 +14,7 @@ use ethrex_common::types::Genesis;
 use ethrex_storage::{
     CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, HISTORY_TAINT_FILENAME,
     is_ethrexdb_artifact_filename, is_pure_rust_history_snapshot_file,
-    verification::VERIFICATION_FILENAME,
+    verification::{VERIFICATION_FILENAME, VERIFICATION_TEMPORARY_FILENAME},
 };
 use rustix::fs::{AtFlags, CWD, RenameFlags, StatxAttributes, StatxFlags, renameat_with, statx};
 use std::{
@@ -280,8 +280,10 @@ fn entries(dir: &Path) -> Result<Vec<(PathBuf, String, FileType)>> {
 
 /// Files directly in the datadir that hold a snapshot, or that opening the database makes.
 fn is_database(name: &str) -> bool {
-    matches!(name, DATADIR_LOCK_FILENAME | VERIFICATION_FILENAME)
-        || bundle::allowed(name)
+    matches!(
+        name,
+        DATADIR_LOCK_FILENAME | VERIFICATION_FILENAME | VERIFICATION_TEMPORARY_FILENAME
+    ) || bundle::allowed(name)
         || is_ethrexdb_artifact_filename(name)
 }
 
@@ -398,7 +400,7 @@ fn attempt(
         ),
         measure_speed(&source, &ready),
         settings.snap_sync_seconds,
-        std::thread::available_parallelism().map_or(1, usize::from),
+        checking_threads(),
     );
     if !estimate.clone_is_faster() {
         return Ok(Outcome::SnapSync(format!(
@@ -414,6 +416,12 @@ fn attempt(
         replace(build, datadir)
     };
     complete(&args, &source, &node, staging, &ready, limit, &publish).map(Outcome::Cloned)
+}
+
+/// The checks run in the global pool, which the operator can limit.
+fn checking_threads() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    rayon::current_num_threads().min(cpus)
 }
 
 /// Bytes per second that the source delivers to as many connections as the download uses.
@@ -669,6 +677,8 @@ mod tests {
             "archive/ethrexdb.dat",
             "archive/ethrexdb.code",
             "archive/metadata.json",
+            "archive/verification.json",
+            "archive/verification.json.tmp",
             "archive/chain_history/manifest.bin",
             "archive/chain_history/seg-000000.dat",
         ] {

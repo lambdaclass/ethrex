@@ -20,6 +20,8 @@ use std::{
 };
 
 pub const VERIFICATION_FILENAME: &str = "verification.json";
+/// The next record, until it is complete.
+pub const VERIFICATION_TEMPORARY_FILENAME: &str = "verification.json.tmp";
 const VERSION: u8 = 1;
 
 /// How the state came here.
@@ -179,7 +181,7 @@ impl Verification {
         };
         let text = serde_json::to_vec_pretty(self)
             .map_err(|err| StoreError::Custom(format!("{VERIFICATION_FILENAME}: {err}")))?;
-        let temporary = datadir.join(format!("{VERIFICATION_FILENAME}.tmp"));
+        let temporary = datadir.join(VERIFICATION_TEMPORARY_FILENAME);
         match std::fs::remove_file(&temporary) {
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(io(err)),
             _ => {}
