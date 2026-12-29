@@ -141,22 +141,41 @@ fn seeds_pass_the_targets_checks() {
     }
 }
 
-/// A block access list out of order decodes, and its ordering check refuses it. The target
-/// SHALL take that, as the fuzzer finds such lists within seconds.
+/// The `rlp_roundtrip` target SHALL take block access lists out of order, which the fuzzer finds
+/// within seconds: they decode, the encoder sorts them, and their ordering check refuses them.
 #[test]
 fn block_access_lists_out_of_order_pass_the_round_trip_target() {
+    use ethereum_types::{Address, U256};
     use ethrex_common::types::block_access_list::{AccountChanges, BlockAccessList};
     use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 
-    let account = |byte| AccountChanges::new(ethereum_types::Address::repeat_byte(byte));
+    let account = |byte| AccountChanges::new(Address::repeat_byte(byte));
     let selector = ethrex_fuzz::rlp_selector("BlockAccessList").expect("a type of the target");
-    for (accounts, in_order) in [([1, 2], true), ([2, 1], false), ([1, 1], false)] {
-        // A plain list keeps the order.
-        let bytes = accounts.map(account).to_vec().encode_to_vec();
-        let decoded = BlockAccessList::decode(&bytes).expect("any order decodes");
+    let check = |bytes: &[u8], in_order: bool, reordered: bool| {
+        let decoded = BlockAccessList::decode(bytes).expect("any order decodes");
         assert_eq!(decoded.validate_ordering().is_ok(), in_order);
-        roundtrip_selected(selector, &bytes);
+        assert_eq!(decoded.encode_to_vec() != bytes, reordered);
+        roundtrip_selected(selector, bytes);
+    };
+    // A plain list keeps the order. Equal accounts are refused, but sorting leaves them alone.
+    for (accounts, in_order, reordered) in [
+        ([1, 2], true, false),
+        ([2, 1], false, true),
+        ([1, 1], false, false),
+    ] {
+        let list = accounts.map(account).to_vec();
+        check(&list.encode_to_vec(), in_order, reordered);
     }
+    // The same inside an account. The encoder sorts there too, so the reads are swapped after.
+    let reads = account(1).with_storage_reads(vec![U256::from(5), U256::from(9)]);
+    let mut bytes = vec![reads].encode_to_vec();
+    check(&bytes, true, false);
+    let five = bytes
+        .windows(3)
+        .position(|window| window == [0xc2, 5, 9])
+        .expect("the list of the two reads");
+    bytes.swap(five + 1, five + 2);
+    check(&bytes, false, true);
 }
 
 mod discovery {
