@@ -282,13 +282,18 @@ impl Blockchain {
         let base_block_number = parent.number.saturating_add(1);
         let evm = match options.replay {
             None => {
-                let mut evm = self
-                    .new_overlaid_evm(store_db, overrides, base_block_number)
-                    .map_err(internal)?;
+                // The block's system calls run before the overrides are there, as the replayed
+                // block's do below: an override of a system contract must neither run without
+                // the bundle's limits nor be overwritten by the call.
+                let mut before = Vec::new();
                 if matches!(self.options.r#type, BlockchainType::L1) {
+                    let mut evm = self.new_evm(store_db.clone()).map_err(internal)?;
                     evm.apply_system_calls(header).map_err(internal)?;
+                    before = evm.get_state_transitions().map_err(internal)?;
                 }
-                evm
+                let started = ReplayedVmDatabase::new(store_db, before);
+                self.new_overlaid_evm(started, overrides, base_block_number)
+                    .map_err(internal)?
             }
             Some(replay) => {
                 replay.check_fits(parent)?;
@@ -909,5 +914,57 @@ mod tests {
             "{result:?}"
         );
         assert!(checks.load(Ordering::Relaxed) >= 2);
+    }
+
+    /// Overrides SHALL go on top of the block's system calls: a call neither runs code that the
+    /// request put at a system contract, nor overwrites storage that it set there.
+    #[tokio::test]
+    async fn overrides_of_system_contracts_apply_after_the_system_calls() {
+        use crate::vm::{StateOverride, StorageMode, synthetic_code};
+        let (blockchain, genesis) = chain().await;
+        let chain_id = blockchain.storage.get_chain_config().chain_id;
+        let beacon_roots = ethrex_vm::system_contracts::BEACON_ROOTS_ADDRESS.address;
+        let mut header = bundle_header(&genesis);
+        header.parent_beacon_block_root = Some(H256::repeat_byte(0xbe));
+        let Transaction::EIP1559Transaction(mut call) = looping_tx(chain_id) else {
+            unreachable!()
+        };
+        call.to = TxKind::Call(beacon_roots);
+        // The contract's own question: the root for a time.
+        call.data = Bytes::copy_from_slice(&U256::from(header.timestamp).to_big_endian());
+        let txs = [(Transaction::EIP1559Transaction(call), SENDER)];
+        let run = |looks: Option<StateOverride>| {
+            let overrides = looks.map(|looks| Arc::new(BTreeMap::from([(beacon_roots, looks)])));
+            let options = CallBundleOptions {
+                state_overrides: overrides,
+                ..Default::default()
+            };
+            let result = blockchain.call_bundle_with_options(&genesis, &header, &txs, options);
+            result.unwrap().results.remove(0)
+        };
+        // The call has set the root.
+        let plain = run(None);
+        assert!(plain.success, "{plain:?}");
+        assert_eq!(plain.output.as_ref(), [0xbe; 32]);
+        // Another time in its slot stays there, so the contract does not know the one asked for.
+        let slot = H256::from_low_u64_be(header.timestamp % 8191);
+        let moved = run(Some(StateOverride {
+            storage_mode: StorageMode::Diff(BTreeMap::from([(slot, U256::from(1))])),
+            ..Default::default()
+        }));
+        assert!(!moved.success, "{moved:?}");
+        // Code that counts its runs, and only ends if this is the first: `PUSH1 1; PUSH0; SLOAD; ADD;
+        // DUP1; PUSH0; SSTORE; PUSH1 1; EQ; PUSH1 end; JUMPI; loop: JUMPDEST; PUSH1 loop; JUMP; end:
+        // JUMPDEST; STOP`.
+        const COUNTS: [u8; 20] = [
+            0x60, 0x01, 0x5f, 0x54, 0x01, 0x80, 0x5f, 0x55, 0x60, 0x01, 0x14, 0x60, 0x12, 0x57,
+            0x5b, 0x60, 0x0e, 0x56, 0x5b, 0x00,
+        ];
+        let first = run(Some(StateOverride {
+            code: Some(synthetic_code(Bytes::from_static(&COUNTS))),
+            storage_mode: StorageMode::Diff(BTreeMap::from([(H256::zero(), U256::zero())])),
+            ..Default::default()
+        }));
+        assert!(first.success, "{first:?}");
     }
 }

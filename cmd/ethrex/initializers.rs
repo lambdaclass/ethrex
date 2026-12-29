@@ -325,6 +325,12 @@ pub fn open_store_with_backend(
                     .filter(|v| !v.is_empty())
             });
         crate::labs_self_heal::normalize_storage_backend_name(requested_raw)?;
+        #[cfg(not(feature = "ethrexdb"))]
+        return Err(StoreError::Custom(format!(
+            "this binary was built without the `ethrexdb` feature, so it can only use an in-memory database, not {}",
+            datadir.display()
+        )));
+        #[cfg(feature = "ethrexdb")]
         Store::new_with_config(datadir, EngineType::EthrexDbPureRust, config)
     }
 }
@@ -475,6 +481,42 @@ async fn init_rpc_api_with_prebound(
     )
     .await;
 
+    #[cfg(not(feature = "quote"))]
+    let quotes = Default::default();
+    #[cfg(feature = "quote")]
+    // Keep subscriptions, maker requests and quotes for blocks being built
+    // off for the entire lifetime of an Instant Boot follower.
+    let quotes = if !opts.quote_any && opts.quote_pairs.is_empty() {
+        None
+    } else if let Err(error) = store.require_block_production() {
+        warn!(%error, "Disabling quotes");
+        None
+    } else {
+        let new = if opts.quote_any {
+            ethrex_quote_engine::QuoteEngine::for_any_token
+        } else {
+            ethrex_quote_engine::QuoteEngine::new
+        };
+        let engine = Arc::new(new(store.clone(), &opts.quote_pairs));
+        tracker.spawn(Arc::clone(&engine).run(cancel_token.clone()));
+        // Never hand these to the RPC server: they tell what is in a block before it is proposed.
+        if let Some(blocks) = blockchain.follow_built_blocks() {
+            let building = ethrex_quote_engine::BuildingQuotes::new(Arc::clone(&engine));
+            tracker.spawn(Arc::new(building).run(blocks, cancel_token.clone()));
+        }
+        if let Some(url) = opts.quote_euclid.clone() {
+            match ethrex_rpc::Euclid::new(url, tokio::runtime::Handle::current()) {
+                Ok(euclid) => engine.ask_maker(Box::new(euclid)),
+                Err(error) => warn!(%error, "Euclid is off"),
+            }
+        }
+        if let Some(url) = opts.quote_makers.clone() {
+            let engine = Arc::clone(&engine);
+            tracker.spawn(ethrex_rpc::follow_makers(engine, url, cancel_token.clone()));
+        }
+        Some(engine)
+    };
+
     let (http_addr, authrpc_addr, ws_addr) = match prebound.as_ref() {
         Some(p) => (p.http_addr, p.authrpc_addr, p.ws_addr),
         None => (
@@ -521,6 +563,7 @@ async fn init_rpc_api_with_prebound(
                 get_log_query_limits(opts),
                 // Saturating: the budget is clamped to what the semaphore can count anyway.
                 usize::try_from(opts.authrpc_max_inflight_body_size).unwrap_or(usize::MAX),
+                quotes,
                 prebound,
             )
             .await?
@@ -551,6 +594,7 @@ async fn init_rpc_api_with_prebound(
                 get_log_query_limits(opts),
                 // Saturating: the budget is clamped to what the semaphore can count anyway.
                 usize::try_from(opts.authrpc_max_inflight_body_size).unwrap_or(usize::MAX),
+                quotes,
                 ipc,
             )
             .await?

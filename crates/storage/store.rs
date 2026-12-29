@@ -9182,6 +9182,22 @@ impl Store {
             .await
     }
 
+    /// [`Self::set_latest_valid_ancestor`] for several blocks that share it, in one write.
+    pub async fn set_latest_valid_ancestors(
+        &self,
+        bad_blocks: impl IntoIterator<Item = BlockHash>,
+        latest_valid: BlockHash,
+    ) -> Result<(), StoreError> {
+        let value = latest_valid.encode_to_vec();
+        let rows = bad_blocks
+            .into_iter()
+            .map(|hash| (hash.as_bytes().to_vec(), value.clone()))
+            .collect();
+        // Before the write, as above.
+        self.has_invalid_chains.store(true, Ordering::Release);
+        self.write_batch_async(INVALID_CHAINS, rows).await
+    }
+
     /// Returns the latest valid ancestor hash for a given invalid block hash.
     /// Used to provide `latest_valid_hash` in the Engine API when processing invalid payloads.
     pub async fn get_latest_valid_ancestor(
@@ -9653,6 +9669,10 @@ impl Store {
             commit_depth,
             false,
         )
+    }
+
+    pub fn slot_hashes(&self) -> Option<&Arc<crate::slot_hashes::SlotHashes>> {
+        self.backend.slot_hashes()
     }
 
     /// Returns `true` iff the underlying storage backend runs Format v2 Unified Inline-Merkle.
@@ -25099,7 +25119,10 @@ impl StateView {
             && pinned.storage_flat_trusted
             && !pinned.pinned_root.overlay_serves()
         {
-            let hashed_key = hash_key_fixed(&storage_key);
+            let hashed_key = self.store.slot_hashes().map_or_else(
+                || hash_key_fixed(&storage_key),
+                |table| table.digest(&storage_key),
+            );
             if self.store.is_inline_merkle_v2() {
                 let io_start = ethrex_common::utils::backend_read_metrics::is_active()
                     .then(std::time::Instant::now);

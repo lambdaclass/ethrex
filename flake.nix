@@ -112,7 +112,7 @@
           # PGO (llvm-profdata) and, where CI uses it, post-link BOLT.
           perf = mkDevShell {
             toolchain = rust.override { extensions = [ "llvm-tools" ]; };
-            extraPackages = lib.optional (system == "x86_64-linux") pkgs.llvmPackages_20.bolt;
+            extraPackages = lib.optionals (system == "x86_64-linux") [ pkgs.llvmPackages_20.bolt pkgs.flamegraph ];
           };
         }
       );

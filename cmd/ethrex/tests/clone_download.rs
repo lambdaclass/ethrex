@@ -1767,7 +1767,13 @@ async fn instant_boot_follows_but_never_builds() {
     );
     fs::rename(&missing, chain.path("held")).unwrap();
     let work = chain.path("work").join(id);
-    let extra = ["--instant-boot=boot.json".into()];
+    let extra = [
+        "--instant-boot=boot.json".into(),
+        #[cfg(feature = "quote")]
+        "--quote.any".into(),
+        #[cfg(feature = "quote")]
+        "--http.api=eth,net,web3,quote".into(),
+    ];
     let check = async |node: &Node| {
         let client = EngineClient::new(&format!("http://127.0.0.1:{}", node.1), secret.clone());
         let state = || ForkChoiceState {
@@ -1819,6 +1825,11 @@ async fn instant_boot_follows_but_never_builds() {
     };
     let status = rpc("eth_instantBootStatus", json!([])).await;
     assert_eq!(status["result"]["phase"], "Hydrating", "{status}");
+    #[cfg(feature = "quote")]
+    {
+        let pools = rpc("quote_pools", json!([])).await;
+        assert!(pools.to_string().contains("quotes are off"), "{pools}");
+    }
     let contract = ethrex_common::evm::calculate_create_address(sender(), 49);
     let code = rpc("eth_getCode", json!([contract, "latest"])).await;
     assert_eq!(

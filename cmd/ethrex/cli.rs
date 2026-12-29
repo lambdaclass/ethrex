@@ -443,6 +443,10 @@ impl CLI {
 }
 
 #[derive(ClapParser, Debug, Clone)]
+#[cfg_attr(
+    feature = "quote",
+    command(group(clap::ArgGroup::new("quotes").multiple(true).args(["quote_pairs", "quote_any"])))
+)]
 pub struct Options {
     /// Follow from a signed snapshot without enabling payload production (Linux).
     #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
@@ -795,6 +799,50 @@ pub struct Options {
         env = "ETHREX_HTTP_API"
     )]
     pub http_api: Vec<ethrex_rpc::RpcNamespace>,
+    #[cfg(feature = "quote")]
+    #[arg(
+        long = "quote.pairs",
+        value_name = "PAIRS",
+        value_delimiter = ',',
+        value_parser = utils::parse_token_pair,
+        help = "Token pairs to quote swaps for, as TOKEN/TOKEN addresses separated by commas. Off unless set.",
+        long_help = "Token pairs to keep exact swap quotes for, as TOKEN/TOKEN addresses separated by commas. The node follows the mainnet pools of each pair on Uniswap V2, V3 and V4 (without swap hooks), SushiSwap V2 and V3, PancakeSwap V2 and V3, Lista, Ring Swap, Slipstream (Aerodrome's design), Fluid, Curve, Balancer V2, Maverick V2, staking (Lido, ether.fi, Rocket Pool), and Sky, and answers `quote_exactInput`, `quote_route`, `quote_swap` and `quote_pools`; routes go through every token of the pairs; add `quote` to `--http.api` to serve them. Off unless set.",
+        help_heading = "RPC options",
+        env = "ETHREX_QUOTE_PAIRS"
+    )]
+    pub quote_pairs: Vec<(ethrex_common::Address, ethrex_common::Address)>,
+    #[cfg(feature = "quote")]
+    #[arg(
+        long = "quote.any",
+        default_value = "false",
+        help = "Quote swaps for any token. Off unless set.",
+        long_help = "Keep exact swap quotes for WETH, USDC, USDT, WBTC and DAI, and for any other token from the first request that names it. The node then finds that token's pools with those five, and those between the two tokens of the request, on the same exchanges as for `--quote.pairs`, and follows them. It follows the 1,000 tokens asked for last. The tokens of `--quote.pairs`, if given too, count as one more of the five. Off unless set.",
+        help_heading = "RPC options",
+        env = "ETHREX_QUOTE_ANY"
+    )]
+    pub quote_any: bool,
+    #[cfg(feature = "quote")]
+    #[arg(
+        long = "quote.makers",
+        value_name = "URL",
+        requires = "quotes",
+        help = "Where to read the live prices of market makers, for quotes that ask for them. Off unless set.",
+        long_help = "Endpoint that serves the prices market makers have given a block builder, such as Titan's https://eu.data.titanbuilder.xyz/data. The node asks it every second, and counts the makers in for `quote_route` and `quote_swap` requests with `makers: true`. In a block without those prices, `quote_swap` transactions take a second route through other pools. Off unless set.",
+        help_heading = "RPC options",
+        env = "ETHREX_QUOTE_MAKERS"
+    )]
+    pub quote_makers: Option<String>,
+    #[cfg(feature = "quote")]
+    #[arg(
+        long = "quote.euclid",
+        value_name = "URL",
+        requires = "quotes",
+        help = "Where to ask the market maker Euclid for signed orders, for swaps that ask for it. Off unless set.",
+        long_help = "Address of Euclid's service, https://rfq.liquideuclid.com/tycho. For `quote_swap` requests with `requests: true` and a sender, the node looks at the prices there. If they beat the best route, it asks for a signed order, which tells Euclid of the trade, the sender and the recipient, and answers with that if it gives more when tried. Off unless set.",
+        help_heading = "RPC options",
+        env = "ETHREX_QUOTE_EUCLID"
+    )]
+    pub quote_euclid: Option<String>,
     #[arg(
         long = "rpc.gascap",
         default_value_t = ethrex_rpc::DEFAULT_RPC_GAS_CAP,
@@ -1122,6 +1170,14 @@ impl Default for Options {
             http_addr: Default::default(),
             http_port: Default::default(),
             http_api: ethrex_rpc::DEFAULT_HTTP_API.to_vec(),
+            #[cfg(feature = "quote")]
+            quote_pairs: vec![],
+            #[cfg(feature = "quote")]
+            quote_any: false,
+            #[cfg(feature = "quote")]
+            quote_makers: None,
+            #[cfg(feature = "quote")]
+            quote_euclid: None,
             rpc_gas_cap: ethrex_rpc::DEFAULT_RPC_GAS_CAP,
             ws_enabled: false,
             ws_addr: Default::default(),
@@ -1249,6 +1305,7 @@ pub enum Subcommand {
         )]
         with_bal: Option<String>,
     },
+    #[cfg(feature = "ethrexdb")]
     #[command(
         name = "pgo-train",
         hide = true,
@@ -1918,6 +1975,7 @@ impl Subcommand {
                 )
                 .await?;
             }
+            #[cfg(feature = "ethrexdb")]
             Subcommand::PgoTrain { dir, chain, phase } => {
                 let genesis = network.get_genesis()?;
                 crate::pgo_train::run_pgo_train(&dir, &chain, genesis, phase).await?;
@@ -4252,6 +4310,30 @@ mod tests {
             cli.opts.http_api,
             vec![RpcNamespace::Eth, RpcNamespace::Debug, RpcNamespace::Admin]
         );
+    }
+
+    #[cfg(feature = "quote")]
+    #[test]
+    fn quote_pairs_parse_and_reject_bad_input() {
+        use ethrex_common::Address;
+        let (a, b) = (Address::repeat_byte(0x11), Address::repeat_byte(0x22));
+        assert!(CLI::parse_from(["ethrex"]).opts.quote_pairs.is_empty());
+        let pairs = format!("{a:#x}/{b:#x},{b:#x}/{a:#x}");
+        let cli = CLI::parse_from(["ethrex", "--quote.pairs", &pairs]);
+        assert_eq!(cli.opts.quote_pairs, vec![(a, b), (b, a)]);
+        for bad in [
+            format!("{a:#x}"),
+            format!("{a:#x}/{a:#x}"),
+            "x/y".to_string(),
+        ] {
+            assert!(CLI::try_parse_from(["ethrex", "--quote.pairs", &bad]).is_err());
+        }
+        let any = CLI::parse_from(["ethrex", "--quote.any", "--quote.pairs", &pairs]);
+        assert!(any.opts.quote_any && !cli.opts.quote_any);
+        // Makers need one of the two.
+        let makers = ["ethrex", "--quote.makers", "http://localhost"];
+        assert!(CLI::try_parse_from(makers).is_err());
+        assert!(CLI::try_parse_from(makers.into_iter().chain(["--quote.any"])).is_ok());
     }
 
     #[test]
