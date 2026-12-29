@@ -4828,8 +4828,9 @@ fn archive_protocol_ordering_and_safety_anchors() {
 
     // 7b. A restore MUST look for a database at its destination before it writes its journal,
     //     MUST make files durable before the journal counts on them, and MUST publish
-    //     `segments.json`, which makes the archive look finished, only after the headers and the
-    //     block are checked and the archive is anchored. The command MUST hold the datadir lock
+    //     `segments.json`, which makes the archive look finished, only after the headers, the
+    //     block, and the bodies and receipts of the last ones are checked and the archive is
+    //     anchored. The command MUST hold the datadir lock
     //     before any of it, and end the restore after everything.
     const RESTORE: &str = "tooling/archive/src/snapshot_sync.rs";
     const RESTORE_TYPE: Option<&str> = Some("SnapshotRestore");
@@ -4862,6 +4863,7 @@ fn archive_protocol_ordering_and_safety_anchors() {
         &[
             "verify_canonical_header_chain(store, genesis_hash, plan.target_block, plan.target_hash)?;",
             "if held != target",
+            "check_restored_tail(store, plan.target_block).await?;",
             "store.anchor_archive_at_current_head(&tip)?;",
             ".check(block_hash, state_root,",
             ".write_atomic(self.archive_dir)?;",
