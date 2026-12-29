@@ -1385,6 +1385,7 @@ fn log_separated_telemetry_interval(
         hedges_won = report.hedges_won,
         "Snap sync separated telemetry"
     );
+    crate::snap::telemetry::WIRE_BYTES.log();
 }
 
 /// Push snap sync progress to Prometheus gauges (from METRICS atomics).
