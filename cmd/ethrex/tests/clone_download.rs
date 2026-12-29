@@ -2382,6 +2382,22 @@ async fn an_older_database_is_verified_on_request() {
     drop(store);
     failed(run_node(&chain, "replaced", &ask), "has begun to replace");
     assert_eq!(record(&replaced), None);
+    // A reorg can replace the block, as long as that is not final.
+    copy_tree(&chain.path("node"), &chain.path("reorged"));
+    let reorged = chain.path("reorged/chain-1729");
+    let mut header = chain.blocks[SNAPSHOT - 1].header.clone();
+    header.gas_limit += 1;
+    let old = H256(keccak(header.encode_to_vec()).0);
+    Verification::new(Method::Existing, &header, old)
+        .write(&reorged)
+        .unwrap();
+    let store = Store::new(&reorged, EngineType::EthrexDbPureRust).unwrap();
+    assert!(store.verify_after_reorg().await.unwrap());
+    assert!(!store.verify_after_reorg().await.unwrap());
+    assert!(record(&reorged).is_some_and(|r| {
+        chain.blocks[r.block_number as usize - 1].hash() == r.block_hash && r.passed.is_empty()
+    }));
+    drop(store);
     // While one waits for the checks, no snap sync begins.
     copy_tree(&chain.path("node"), &chain.path("asked"));
     let store = Store::new(chain.path("asked/chain-1729"), EngineType::EthrexDbPureRust).unwrap();

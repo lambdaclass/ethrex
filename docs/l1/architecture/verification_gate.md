@@ -80,7 +80,8 @@ A crash between any of these steps leads to the same end.
 A database without a record is used as before. With `--verify-database` its operator asks for the same
 checks: the start writes a record for the state on disk, and the gate closes until they have passed. That
 happens once, and goes on after a restart, also without the option. A validator on that node does not
-attest meanwhile. The checks need 64 blocks after the state on disk, some of which the start may execute
+attest meanwhile. If a reorg replaces that block before it is final, the verification begins again with the
+state that is on disk then. The checks need 64 blocks after the state on disk, some of which the start may execute
 again, and finality for its block. On Mainnet expect up to about 13 minutes, and longer on a slow machine.
 
 From the start that asks for it until the checks have passed, such a database is never deleted, also not

@@ -2435,6 +2435,11 @@ pub fn is_reserved_datadir_artifact_name(name: &str) -> bool {
         || is_wipeable_db_file(name)
         || is_wipeable_db_dir(name)
         || ethrex_storage::is_ethrexdb_artifact_filename(name)
+        || matches!(
+            name,
+            ethrex_storage::verification::VERIFICATION_FILENAME
+                | ethrex_storage::verification::VERIFICATION_TEMPORARY_FILENAME
+        )
 }
 
 /// Returns `true` when `name` is a reserved storage, lock, marker, L2, or node-key path inside

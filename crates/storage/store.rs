@@ -5786,6 +5786,37 @@ impl Store {
         Ok(Some(number))
     }
 
+    /// The block of an operator's own database need not be final when its verification begins. If a reorg
+    /// has replaced it, begin again with the canonical block of the state that is on disk now. Returns
+    /// whether that happened.
+    pub async fn verify_after_reorg(&self) -> Result<bool, StoreError> {
+        let is_canonical = |number, hash| -> Result<bool, StoreError> {
+            Ok(self.get_canonical_block_hash_sync(number)? == Some(hash))
+        };
+        let _fcu_guard = self.lock_fcu().await;
+        let record = self.gate.record().filter(|record| {
+            record.method == Method::Existing && record.failed.is_none() && !record.is_verified()
+        });
+        let Some(record) = record else {
+            return Ok(false);
+        };
+        if is_canonical(record.block_number, record.block_hash)? {
+            return Ok(false);
+        }
+        let Some((number, hash, _)) = self.inline_merkle_v2_durable_head_block() else {
+            return Ok(false);
+        };
+        if !is_canonical(number, hash)? {
+            return Ok(false);
+        }
+        let Some(header) = self.get_block_header_by_hash(hash)? else {
+            return Ok(false);
+        };
+        let record = Verification::new(Method::Existing, &header, hash);
+        self.gate.close(record, |_| Ok(true))?;
+        Ok(true)
+    }
+
     /// Whether the outcome of a write is not known, so that only a restart helps. Until then no check of
     /// the data says anything.
     pub fn needs_restart(&self) -> bool {

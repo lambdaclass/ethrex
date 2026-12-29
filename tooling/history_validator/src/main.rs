@@ -21,7 +21,7 @@ use clap::Parser;
 use ethrex_common::constants::DEFAULT_OMMERS_HASH;
 use ethrex_common::types::{compute_receipts_root, validate_block_body};
 use ethrex_crypto::NativeCrypto;
-use ethrex_storage::{EngineType, Store};
+use ethrex_storage::Store;
 
 #[derive(Parser)]
 #[command(about = "Re-derive tx/receipt roots for a block range and compare to headers")]
@@ -50,7 +50,7 @@ struct Counts {
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
-    let store = Store::new(&args.datadir, EngineType::EthrexDbPureRust).expect("open store");
+    let store = Store::open_read_only(&args.datadir).expect("open store");
     let counts = Arc::new(Counts::default());
     let total = args.last - args.first + 1;
     let started = Instant::now();

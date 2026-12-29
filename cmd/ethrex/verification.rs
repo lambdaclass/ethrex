@@ -78,6 +78,16 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
             if let Some(reason) = record.failed.clone() {
                 return Err(reason);
             }
+            match store.verify_after_reorg().await {
+                Ok(false) => {}
+                Ok(true) => {
+                    info!(
+                        "--verify-database: a reorg replaced the block, so the state after it is verified"
+                    );
+                    continue;
+                }
+                Err(err) => warn!("Could not look for a reorg: {err}"),
+            }
             if tries.0 != record.id {
                 tries = (record.id.clone(), Default::default());
             }
@@ -173,9 +183,13 @@ fn pool() -> Result<rayon::ThreadPool, String> {
 
 fn perform(store: &Store, record: &Verification, check: Check) -> Outcome {
     let (number, hash) = (record.block_number, record.block_hash);
-    // Until snap sync has published the block there is nothing to check.
     if store.get_canonical_block_hash_sync(number)? != Some(hash) {
-        return Ok(None);
+        // Until snap sync has published the block there is nothing to check. After that, another block
+        // took its place, and that may be final.
+        return match check {
+            Check::Anchor if record.is_installed() => anchor(store, record).map(|_| None),
+            _ => Ok(None),
+        };
     }
     match check {
         Check::Anchor => anchor(store, record),
@@ -453,6 +467,11 @@ mod tests {
         store.add_block_header(other, stranger).await?;
         store.add_block_header(fork, fork_child).await?;
         assert!(matches!(anchor(fork), Err(Failure::Wrong(_))));
+        // None of these blocks is canonical, and that does not hide it.
+        let perform = || perform(&store, &record, Check::Anchor);
+        assert!(matches!(perform(), Err(Failure::Wrong(_))));
+        gate.set_finalized(last);
+        assert!(matches!(perform(), Ok(None)));
         // A block that the database calls by that hash, with a parent that fits.
         let (_, forged) = header(6, first);
         let claimed = H256::repeat_byte(9);

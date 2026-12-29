@@ -127,6 +127,11 @@ impl Verification {
         self.passed.iter().any(|passed| passed.check == check)
     }
 
+    /// Whether the state is in the database for good.
+    pub fn is_installed(&self) -> bool {
+        self.installed
+    }
+
     pub fn is_verified(&self) -> bool {
         self.failed.is_none() && Check::ALL.iter().all(|check| self.has_passed(*check))
     }
@@ -383,7 +388,10 @@ impl Gate {
         let Some(datadir) = &self.datadir else {
             return Ok(());
         };
-        self.check_replaceable()?;
+        // Only its own verification can begin again.
+        if record.method.is_download() {
+            self.check_replaceable()?;
+        }
         let mut current = self.lock();
         if !record.installed {
             record.previous = Self::in_use(current.clone(), &arrived)?.map(Box::new);
