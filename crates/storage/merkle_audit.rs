@@ -934,8 +934,7 @@ mod tests {
     /// Flip a bit in the last byte of `needle` wherever it is in the file, with valid checksums.
     fn tamper(path: &std::path::Path, needle: &[u8; 32]) {
         let mut file = std::fs::read(path).unwrap();
-        for page in file.chunks_exact_mut(ethrexdb::PAGE_SIZE) {
-            let page: &mut [u8; ethrexdb::PAGE_SIZE] = page.try_into().unwrap();
+        for page in file.as_chunks_mut::<{ ethrexdb::PAGE_SIZE }>().0 {
             let found: Vec<_> = page
                 .windows(32)
                 .enumerate()
