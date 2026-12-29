@@ -115,8 +115,8 @@ These settings only act on a mismatch or on corruption. A datadir that matches i
 
 | Setting | Without it | With it |
 | --- | --- | --- |
-| `ETHREX_AUTO_RESET_ON_MISMATCH` / `auto_reset_on_mismatch` | A datadir whose backend differs is refused. The one automatic reset is an explicit `data_epoch` that differs from the stored one, in a snap-sync node that omits `--storage-backend`. | `1`: delete the database and resync. `0`: always refuse. |
-| `ETHREX_DATA_EPOCH` / `data_epoch` | New EthrexDB datadirs are tagged with the epoch built into the binary. | An explicit value different from the stored tag requests a reset. Removing the setting preserves the existing tag. |
+| `ETHREX_AUTO_RESET_ON_MISMATCH` / `auto_reset_on_mismatch` | A datadir whose backend differs is refused. So is one whose epoch differs from an explicit `data_epoch`. | `1`: delete the database and resync. `0`: always refuse. |
+| `ETHREX_DATA_EPOCH` / `data_epoch` | New EthrexDB datadirs are tagged with the epoch built into the binary. | An explicit value different from the stored tag asks for a reset, which also needs `auto_reset_on_mismatch`. Removing the setting preserves the existing tag. |
 | `ETHREX_AUTO_RESET_ON_CORRUPT` / `auto_reset_on_corrupt` | A corrupt database is refused and kept. | `1`: delete it and resync, also after `max_boot_failures` (3) failed starts in a row. |
 
 The Docker images set none of them.
