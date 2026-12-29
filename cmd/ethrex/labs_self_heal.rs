@@ -8,8 +8,9 @@
 //! identity, secrets, configuration, and application logs (`jwt.hex`, `node.key`, `nodekey`,
 //! `node_config.json`, `peers*`, `ethrex_*.log`, `.ethrex_datadir.lock`):
 //! - Fresh persistent nodes use `ethrexdb-pure`. Legacy RocksDB files are refused.
-//! - Default L1 snap sync uses [`COMPILED_DATA_EPOCH`]. Opt out of mismatch and corruption
-//!   recovery with `ETHREX_AUTO_RESET_ON_MISMATCH=0` and `ETHREX_AUTO_RESET_ON_CORRUPT=0`.
+//! - Default L1 snap sync uses [`COMPILED_DATA_EPOCH`]. Opt out of the reset to another epoch with
+//!   `ETHREX_AUTO_RESET_ON_MISMATCH=0`. Corrupt databases are deleted only with
+//!   `ETHREX_AUTO_RESET_ON_CORRUPT=1`.
 //! - Full sync and archive data are protected from automatic resets.
 //! - **Protected errors** (newer-schema downgrade, wrong network / chain ID, concurrent DB lock,
 //!   config/env errors, permission / read-only / disk-full / OOM / FD-exhaustion errors) NEVER
@@ -1176,17 +1177,18 @@ pub fn resolve_l1_storage_policy_with_inputs(
         None => None,
     };
 
-    // Only implicit production snap sync can request default recovery.
-    let default_auto_reset = linux_l1_auto_transition_supported
+    // Only implicit production snap sync resets by default, and only to another data epoch. A database is
+    // never deleted for suspected corruption, or after failed boots, unless the operator allows it.
+    let default_mismatch_reset = linux_l1_auto_transition_supported
         && is_default_backend
         && is_l1_snap_production
         && backend == "ethrexdb-pure";
     // Full-sync (and archive) datadirs are never reset, whatever the operator set.
     let mismatch_reset_allowed = dev || *syncmode != SyncMode::Full;
     let auto_reset_on_mismatch =
-        mismatch_reset_allowed && env_auto_reset_on_mismatch.unwrap_or(default_auto_reset);
-    let auto_reset_on_corrupt = env_auto_reset_on_corrupt.unwrap_or(default_auto_reset);
+        mismatch_reset_allowed && env_auto_reset_on_mismatch.unwrap_or(default_mismatch_reset);
     let explicit_corrupt_opt_in = env_auto_reset_on_corrupt == Some(true);
+    let auto_reset_on_corrupt = explicit_corrupt_opt_in;
 
     Ok(L1StoragePolicy {
         backend,
@@ -4677,7 +4679,7 @@ mod tests {
         fs::write(dir.join("jwt.hex"), b"snap-jwt").unwrap();
         fs::write(dir.join("node.key"), b"snap-node-key").unwrap();
 
-        // Default L1 snap-sync ethrexdb policy has auto_reset_on_corrupt == true.
+        // The operator allows resets of a corrupt database.
         let snap_policy = resolve_l1_storage_policy_with_inputs(
             &dir,
             false,
@@ -4690,7 +4692,7 @@ mod tests {
             COMPILED_DATA_EPOCH,
             None,
             None,
-            None,
+            Some(true),
             DEFAULT_MAX_BOOT_FAILURES,
         )
         .unwrap();
@@ -5572,7 +5574,9 @@ mod tests {
         let corrupt_err =
             prepare_datadir_for_l1_policy_checked(&lock, &implicit_snap_policy, &id).unwrap_err();
         assert!(
-            corrupt_err.to_string().contains("auto_reset_on_corrupt"),
+            corrupt_err
+                .to_string()
+                .contains("interrupted Corrupt transition marker"),
             "startup must refuse implicit corrupt resume involving ethrexdb-pure, got: {corrupt_err}"
         );
         assert!(dir.join(ethrex_storage::CHAIN_HISTORY_SUBDIR).is_dir());

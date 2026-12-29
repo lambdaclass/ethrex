@@ -166,7 +166,9 @@ jobs:
           fi
           # `doctor` may exit non-zero for reasons that belong to the runner.
           report="$("$bin" doctor --datadir "$RUNNER_TEMP/empty-datadir" || true)"
-          if ! grep -qF 'storage.backend (effective): ethrexdb' <<< "$report"; then
+          # It names the backend also if the binary was built without it.
+          if ! grep -qF 'storage.backend (effective): ethrexdb-pure' <<< "$report" ||
+            grep -qF 'compiled without the' <<< "$report"; then
             printf '%s\n' "$report"
             echo "::error::a new snap-sync datadir would not use EthrexDB"
             exit 1
