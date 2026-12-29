@@ -2460,6 +2460,13 @@ async fn an_older_database_is_verified_on_request() {
     fs::remove_dir(stuck.join("verification.json.tmp")).unwrap();
     drop(start(&chain, "stuck", &[]));
     assert!(!Verification::is_requested(&stuck).unwrap());
+    // A database that is moved into the directory of its network first takes the request along.
+    copy_tree(&chain.path("short"), &chain.path("moved"));
+    fs::remove_file(chain.path("moved/verification.json")).unwrap();
+    drop(start(&chain, "moved", &ask));
+    assert!(record(&chain.path("moved/chain-1729")).is_some_and(|r| r.method == Method::Existing));
+    assert!(!Verification::is_requested(&chain.path("moved")).unwrap());
+    assert!(!Verification::is_requested(&chain.path("moved/chain-1729")).unwrap());
     assert!(record(&stuck).is_some_and(|r| r.method == Method::Existing && r.block_number == 0));
     assert_eq!(stored_head(&chain, "stuck"), 0);
     // It answers VALID only after all checks have passed, see there.

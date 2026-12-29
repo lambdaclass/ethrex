@@ -1929,13 +1929,23 @@ pub async fn init_l1(
     // `migrate_datadir_if_needed` skip migrating an existing unsuffixed database).
     if !is_memory_datadir(&datadir) && opts.datadir != datadir && opts.datadir.exists() {
         let _base_migration_lock = crate::labs_self_heal::DatadirLock::try_acquire(&opts.datadir)?;
-        migrate_datadir_if_needed_with_chain_id(
+        // The migration moves everything, so the request goes along. One that stays behind was not for the
+        // database of this start.
+        #[cfg(feature = "ethrexdb")]
+        let requested =
+            opts.verify_database && crate::verification::request_if_needed(&opts.datadir)?;
+        let migrated = migrate_datadir_if_needed_with_chain_id(
             &opts.datadir,
             &datadir,
             &network,
             genesis.config.chain_id,
             opts.no_migrate,
-        )?;
+        );
+        #[cfg(feature = "ethrexdb")]
+        if requested && !opts.datadir.join(MIGRATION_MARKER_FILENAME).exists() {
+            ethrex_storage::verification::Verification::clear_request(&opts.datadir)?;
+        }
+        migrated?;
     }
 
     // Refuse traversing a symlinked network-suffixed subdirectory (e.g. `<base>/mainnet -> /other`).
@@ -2415,16 +2425,11 @@ pub async fn init_l1(
             }
         }
     };
+    // Before anything can change.
     #[cfg(feature = "ethrexdb")]
     let had_blocks = opts.verify_database
         && !is_memory_datadir(&datadir)
-        && ethrex_storage::verification::Verification::read(&datadir)?.is_none()
-        && crate::verification::has_blocks(&datadir);
-    // Before anything can change.
-    #[cfg(feature = "ethrexdb")]
-    if had_blocks {
-        ethrex_storage::verification::Verification::request(&datadir)?;
-    }
+        && crate::verification::request_if_needed(&datadir)?;
     let mut store_result = open_l1_store(genesis.clone(), store_config.clone()).await;
     if let Err(ref err) = store_result {
         // Pre-bind RPC listeners and validate replacement post-wipe EthrexDB / CodeSlab

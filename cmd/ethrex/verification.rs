@@ -273,6 +273,11 @@ fn anchor(store: &Store, record: &Verification) -> Outcome {
             return Ok(None);
         }
         if header.number == record.block_number {
+            if hash != record.block_hash && !record.method.is_download() {
+                // It was not final when its verification began. The forkchoice that names the final block may
+                // not be applied yet, and after that `Store::verify_after_reorg` begins again.
+                return Ok(None);
+            }
             if hash != record.block_hash {
                 return Err(Failure::Wrong(format!(
                     "the consensus client's finalized chain has block {hash:#x} at height {}, and not {:#x}",
@@ -315,7 +320,7 @@ fn refuse_failed_record(record: Option<&Verification>, datadir: &Path) -> Result
 /// Whether the database in a datadir has blocks after genesis. To be asked before it is opened, which can
 /// remove those that cannot be executed again. A history that a crash left behind may only be readable
 /// after that. Then there is something to verify.
-pub fn has_blocks(datadir: &Path) -> bool {
+fn has_blocks(datadir: &Path) -> bool {
     let latest =
         || ethrex_storage::offline_import::HistoryArchive::open(datadir)?.latest_block_number();
     // An earlier start has asked this already, and may have removed them.
@@ -330,6 +335,16 @@ pub fn has_blocks(datadir: &Path) -> bool {
                 true
             }
         }
+}
+
+/// Note durably that a database from before the gate is to be verified, if there is one with blocks in this
+/// datadir. Returns whether there is.
+pub fn request_if_needed(datadir: &Path) -> Result<bool, StoreError> {
+    let needed = Verification::read(datadir)?.is_none() && has_blocks(datadir);
+    if needed {
+        Verification::request(datadir)?;
+    }
+    Ok(needed)
 }
 
 /// What `--verify-database` does: mark a database from before the gate as not verified, once.
@@ -497,6 +512,10 @@ mod tests {
         assert!(matches!(perform(), Err(Failure::Wrong(_))));
         gate.set_finalized(last);
         assert!(matches!(perform(), Ok(None)));
+        // An operator's own database can have had a block that was not final, and follows the reorg.
+        let own = Verification::new(Method::Existing, &origin, first);
+        gate.set_finalized(fork);
+        assert!(matches!(super::anchor(&store, &own), Ok(None)));
         // A block that the database calls by that hash, with a parent that fits.
         let (_, forged) = header(6, first);
         let claimed = H256::repeat_byte(9);
