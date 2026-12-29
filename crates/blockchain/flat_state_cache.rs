@@ -4476,12 +4476,14 @@ mod tests {
         assert!(now.account(address(3)).is_none());
     }
 
-    /// Waits until no worker is scheduled, so a block a test queues by hand is applied only
-    /// where the test applies it.
+    /// Waits until no worker is scheduled or holds the lock, so a block a test queues by hand is
+    /// applied only where the test applies it, and `try_view_at` finds the lock free.
     fn quiesce(cache: &FlatStateCache) {
         while cache.worker_running.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
+        // The worker clears its flag just before it lets go of the lock.
+        drop(cache.control());
     }
 
     /// `changes`, as taken from the cache's current state.
@@ -5486,6 +5488,8 @@ mod tests {
         assert_eq!(slot(&view1, 2, 20), Some(333));
 
         // Speculative try_view_at shares the snapshot and respects wipe_gen for peek and fill.
+        // It declines while the worker that the block started still holds the lock.
+        quiesce(&cache);
         let TryViewOutcome::Attached {
             view: spec_view, ..
         } = cache.try_view_at(hash(1), FORK)
