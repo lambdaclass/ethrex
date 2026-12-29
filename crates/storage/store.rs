@@ -28147,7 +28147,12 @@ pub fn inspect_migrating_db_state(path: &Path) -> Result<MigratingDbState, Store
             path.display()
         )));
     }
-    let expected_max_version = if layout.has_ethrexdb_files || layout.has_any_pure_rust() {
+    // The schema file is written before any other. If a process ended right after it, there is only
+    // that file, with the version of either backend.
+    let expected_max_version = if layout.has_ethrexdb_files
+        || layout.has_any_pure_rust()
+        || !layout.has_rocksdb_files
+    {
         ETHREXDB_STORE_SCHEMA_VERSION
     } else {
         STORE_SCHEMA_VERSION
