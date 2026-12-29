@@ -1,0 +1,217 @@
+==========================================================================
+ETHREXDB EXACT BYTE AUDIT (GiB = 2^30 bytes) — /var/lib/t3-agents/datasets/ethrex-mainnet/26723627-174b3f6/db/mainnet
+==========================================================================
+
+### 1. Top-Level File Inventory
+Component                           Files Apparent GiB    Alloc GiB   Share
+chain_history/idx-*.sst              1270       4.1412       4.1443   2.32%
+chain_history/meta+wal                  4       0.0001       0.0002   0.00%
+chain_history/seg-*.dat                58      14.3655      14.3657   8.04%
+ethrexdb.code (bytecode)                1      17.1267      17.1267   9.59%
+ethrexdb.code.cidx (code index)         1       0.1336       0.1336   0.07%
+ethrexdb.dat (state+trie)               1     142.4198     142.4201  79.72%
+ethrexdb.dat.hotpages                   1       0.0076       0.0076   0.00%
+ethrexdb.dat.lidx (leaf dir)            1       0.3858       0.3858   0.22%
+ethrexdb.dat.sflt (ribbon filter)       1       0.0633       0.0633   0.04%
+other metadata/locks                    6       0.0000       0.0000   0.00%
+TOTAL                                1344     178.6435     178.6472 100.00%
+
+### 2. Full ethrexdb.dat Byte Breakdown (142.4198 GiB, scanned in 62.65s, diff=0 B)
+Structure                                       GiB          Bytes   Share
+Storage slot keys                           49.7264    53393325414  34.92%
+Storage slot values                         17.8925    19211873454  12.56%
+Co-located T5 anchors (phys)                13.3238    14306350704   9.36%
+Account keys                                11.5153    12364470224   8.09%
+Leaf slack (stor-row blocked by T5)          9.6153    10324310800   6.75%
+Co-located T4 anchors (phys)                 8.6315     9268030700   6.06%
+Leaf slack (mixed)                           7.1125     7636971562   4.99%
+Slot directories (4B/row)                    6.3472     6815208188   4.46%
+Leaf slack (columnar storage)                3.7086     3982055798   2.60%
+Account code_hash                            2.8815     3093999072   2.02%
+Leaf headers (64B)                           2.2100     2372935808   1.55%
+Upper merkle anchors (merkle_root)           1.9915     2138350280   1.40%
+Account balance                              1.2655     1358828093   0.89%
+Account SlimHeader (3B+gen)                  1.2316     1322404647   0.86%
+Account storage_root                         0.8756      940186016   0.61%
+BranchV3 payload+hdr                         0.8531      916055069   0.60%
+Leaf prefixes + owner_cnt                    0.8498      912459609   0.60%
+Owner dictionaries                           0.8460      908389790   0.59%
+Columnar metadata                            0.4487      481819981   0.32%
+Account nonce                                0.3992      428657033   0.28%
+Leaf slack (upper merkle)                    0.3345      359118524   0.23%
+Leaf slack (account-only)                    0.2266      243324557   0.16%
+BranchV3 slack                               0.1273      136694755   0.09%
+Account extra/misc                           0.0044        4734175   0.00%
+FreeList pages                               0.0013        1388544   0.00%
+Leaf slack (stor-row unblocked)              0.0001          87283   0.00%
+FanOut pages                                 0.0000          28672   0.00%
+RootPage                                     0.0000           8192   0.00%
+
+### 2b. Page & Row Counts
+  accounts_with_code                         96687471
+  accounts_with_storage                      29380813
+  coloc_t4_anchors                           16409002
+  coloc_t5_anchors                           24660891
+  pages_branch                                 257019
+  pages_fanout                                      7
+  pages_freelist                                  339
+  pages_leaf_acct_only                         337973
+  pages_leaf_col_storage                      6318140
+  pages_leaf_mixed                           11290140
+  pages_leaf_stor_row_blocked_by_t5          18504257
+  pages_leaf_stor_row_unblocked                   163
+  pages_leaf_total                           37077122
+  pages_leaf_upper_merkle                      626449
+  pages_root                                        2
+  rows_accounts                             440800417
+  rows_slots                               1714857832
+  rows_slots_blocked_by_t5                 1084458779
+  rows_slots_columnar                       496650731
+  rows_slots_rowleaf                       1218207101
+  rows_slots_unblocked_row                       8620
+  rows_state_anchors                         17544997
+  rows_storage_anchors                       27249532
+  upper_t4_anchors                            1135995
+  upper_t5_anchors                            2588641
+
+### 2c. Stored Merkle Anchors by Depth (incl. 4B slot dir + key + val)
+  State T4 Anchors:
+    D=3 :         5400 anchors,   0.0029 GiB (569.8 B/anchor)
+    D=4 :        67988 anchors,   0.0361 GiB (569.8 B/anchor)
+    D=5 :      1062607 anchors,   0.5651 GiB (571.0 B/anchor)
+    D=6 :     16409002 anchors,   8.6927 GiB (568.8 B/anchor)
+  Storage T5 Anchors:
+    D=0 :      1121326 anchors,   0.6378 GiB (610.7 B/anchor)
+    D=1 :      2725909 anchors,   1.4981 GiB (590.1 B/anchor)
+    D=2 :      6558172 anchors,   3.5578 GiB (582.5 B/anchor)
+    D=3 :      6654249 anchors,   3.5794 GiB (577.6 B/anchor)
+    D=4 :      6743668 anchors,   3.6818 GiB (586.2 B/anchor)
+    D=5 :      3402367 anchors,   1.8407 GiB (580.9 B/anchor)
+    D=6 :        43841 anchors,   0.0215 GiB (525.5 B/anchor)
+  Anchor Internal Byte Parts:
+    T4 children_framing           :   0.0666 GiB
+    T4 children_hashes            :   2.2234 GiB
+    T4 children_singletons        :   6.3047 GiB
+    T4 header+own_root            :   0.6209 GiB
+    T5 non-split16 wire           :  14.6557 GiB
+
+### 2d. Exact D=6 State Bucket Distribution (all 16.77M buckets, 16777216 non-empty, 440800417 accts, max=126, mean=26.27)
+  State threshold >   16:   16407280 D=6 buckets still split -> ~8.710 GiB D=6 anchors
+  State threshold >   20:   14635465 D=6 buckets still split -> ~7.769 GiB D=6 anchors
+  State threshold >   32:    1921147 D=6 buckets still split -> ~1.020 GiB D=6 anchors
+  State threshold >   48:       1725 D=6 buckets still split -> ~0.001 GiB D=6 anchors
+  State threshold >   64:        213 D=6 buckets still split -> ~0.000 GiB D=6 anchors
+  State threshold >   96:         10 D=6 buckets still split -> ~0.000 GiB D=6 anchors
+  State threshold >  128:          0 D=6 buckets still split -> ~0.000 GiB D=6 anchors
+  State threshold >  256:          0 D=6 buckets still split -> ~0.000 GiB D=6 anchors
+  State threshold >  512:          0 D=6 buckets still split -> ~0.000 GiB D=6 anchors
+  State threshold > 1024:          0 D=6 buckets still split -> ~0.000 GiB D=6 anchors
+
+### 2e. Storage Contracts Distribution (shard 0x0* = 1/16th exact: 1835932 contracts, 102118089 slots)
+  Storage threshold >   16:   1494784 contracts (>th), ~  34216459 T5 anchors -> ~18.323 GiB T5 anchors
+  Storage threshold >   20:   1117632 contracts (>th), ~  27249531 T5 anchors -> ~14.592 GiB T5 anchors
+  Storage threshold >   32:    754576 contracts (>th), ~  16948497 T5 anchors -> ~9.076 GiB T5 anchors
+  Storage threshold >   48:    582272 contracts (>th), ~  11269378 T5 anchors -> ~6.035 GiB T5 anchors
+  Storage threshold >   64:    484032 contracts (>th), ~   8434770 T5 anchors -> ~4.517 GiB T5 anchors
+  Storage threshold >   96:    374144 contracts (>th), ~   5605242 T5 anchors -> ~3.002 GiB T5 anchors
+  Storage threshold >  128:    309568 contracts (>th), ~   4191433 T5 anchors -> ~2.245 GiB T5 anchors
+  Storage threshold >  256:    197824 contracts (>th), ~   2080288 T5 anchors -> ~1.114 GiB T5 anchors
+  Storage threshold >  512:    125904 contracts (>th), ~   1029506 T5 anchors -> ~0.551 GiB T5 anchors
+  Storage threshold > 1024:     80064 contracts (>th), ~    507656 T5 anchors -> ~0.272 GiB T5 anchors
+
+### 2f. Value & Account Field Distributions
+  Storage value TZ-trimmed count: 148118289 (8.64%)
+  Accounts: nonce_len<=1: 99.75%, bal_len<=15: 100.00%
+
+### 3. chain_history/ Exact Breakdown
+  manifest.bin: 0.146 MiB
+  SST Index Files (1270 files):
+  Table                         SSTs      Entries Total GiB  Data GiB Bloom MiB   Idx MiB
+  HEADERS (hash->ValueLoc)       412     26723418    1.4980    1.4439     50.97      4.44
+  RECEIPTS_V2                     12        73855    0.0044    0.0043      0.14      0.02
+  CANONICAL_BLOCK_HASHES         410     26723418    1.2964    1.2447     50.97      1.88
+  BLOCK_NUMBERS (hash->num)      424     27509850    1.3365    1.2813     52.47      3.95
+  TX_LOCS                         12        74377    0.0059    0.0057      0.14      0.02
+  SST Total: 4.1412 GiB
+  Segment Files (58 files, 14.3655 GiB total):
+    Headers:          26723630 recs,  14.0176 GiB payload (563.2 B/hdr avg)
+    Bodies+Receipts:     25656 recs,   0.0490 GiB payload (50.13 MiB)
+    EDBH framing:     26749286 recs,   0.2989 GiB (306.12 MiB)
+
+### 4. ethrexdb.code + .cidx Exact Breakdown
+  Contracts: 3260170, file=17.1267 GiB, raw_code=17.0053 GiB, rec_headers=0.1215 GiB (124.37 MiB)
+  Mean len: 5600.7 B, zero_bytes: 0.9962 GiB (5.9%), tiny(<=64B): 101590, EIP-1167(45B): 39479
+
+==========================================================================
+PROTOTYPE 1: ANCHOR-FREE LEAF / THRESHOLD SWEEP + REAL MPT KECCAK BENCH
+==========================================================================
+  Loaded shard 0x80 tree: 242465 leaves
+  Decoded 442097 real accounts, 1994901 real storage slots
+
+  Real Single-Thread Scalar tiny-keccak MPT Bucket Rehash Latency (Note: AVX-512 8-lane SIMD is ~3.5-5x faster):
+  Kind          BucketN     p50 us     p95 us     p99 us  8-core blk ms  AVX512 est ms
+  Account            16       8.54       9.74      12.53          0.945          0.067
+  Account            32      16.67      18.14      21.95          1.619          0.131
+  Account            64      33.48      36.03      38.32          2.091          0.262
+  Account           128      65.06      68.45      70.78          3.976          0.509
+  Account           256     129.26     134.40     136.90          7.961          1.011
+  Account           512     257.31     265.89     269.15         14.957          2.014
+  Storage            16       8.81       9.86      11.80          1.106          0.110
+  Storage            32      16.64      18.45      20.19          1.785          0.210
+  Storage            64      32.16      34.73      37.23          3.210          0.405
+  Storage           128      63.64      66.92      69.28          6.278          0.797
+  Storage           256     125.54     130.53     133.05         11.797          1.572
+  Storage           512     247.91     255.12     258.99         23.018          3.102
+
+==========================================================================
+PROTOTYPE 2: COLD IMMUTABLE PACKED COLUMNAR TIER + GLOBAL SLOTDICT/CODEDICT
+==========================================================================
+  Built keccak(0..262144) zero-table map in 0.02s
+  Training SlotDict & CodeDict strictly on shards 0x00..=0x0F (1/16th mainnet, strictly disjoint from test shard 0x80)...
+  Scanned training shards 0x00..=0x0F in 27.9s: 23734571 accts, 91614264 slots, 72511046 distinct non-kn slot hashes, 214704 distinct code hashes
+  Built SlotDict (3701792 entries with count>=2 in 1/16th DB) & CodeDict (65536 entries)
+  Loaded HELD-OUT shard 0x80: 242465 leaves (0.9249 GiB baseline -> x256 = 236.78 GiB), 1516468 accts, 12043676 slots
+  Trained held-out 64 KiB storage-value zstd dict from 3060 samples on shard 0x81
+
+  ### Held-Out Hit Rates on Shard 0x80 (12043676 slots, 1516468 accounts):
+    keccak(0..262144):   242174 hits (2.01% of slots, 0 B dict -> saves ~1.62 GiB mainnet)
+    SlotDict(cap=   65536, actual=   65536): hit=3.99% (incl kn=6.00%), dict=0.002 GiB, gross=3.33 GiB, NET=3.32 GiB
+    SlotDict(cap= 1000000, actual= 1000000): hit=6.47% (incl kn=8.48%), dict=0.030 GiB, gross=5.31 GiB, NET=5.28 GiB
+    SlotDict(cap= 4000000, actual= 3701792): hit=7.40% (incl kn=9.41%), dict=0.110 GiB, gross=6.07 GiB, NET=5.96 GiB
+    SlotDict(cap= 8000000, actual= 3701792): hit=7.40% (incl kn=9.41%), dict=0.110 GiB, gross=6.07 GiB, NET=5.96 GiB
+    SlotDict(cap=16000000, actual= 3701792): hit=7.40% (incl kn=9.41%), dict=0.110 GiB, gross=6.07 GiB, NET=5.96 GiB
+
+  ### Packed Columnar Accounts (Shard 0x80 x256, roundtrip_errs=101518):
+    Keys=10.87 GiB | RawPayloads=5.87 GiB -> SlimV2+CodeDict=2.86 GiB -> +zstd3=2.59 GiB | Total Acct Block=13.74 GiB (zstd3: 13.46 GiB)
+
+  ### Real Binary Cold Storage Block Matrix (Shard 0x80 x256, Bit-Exact Roundtrip + 20k Point Lookup Bench):
+  Configuration                                 StorGiB +DictGiB +AcctGiB Hit p50us Miss p50us      Errs
+  4K col raw (no dicts, no zstd)                 133.56   133.57   147.03      0.69      0.17         0
+  16K col raw (no dicts, no zstd)                132.77   132.77   146.23      0.99      0.21         0
+  4K col + ValZstd3+dict (no SlotDict)           103.35   103.36   116.82      1.44      0.19         0
+  16K col + ValZstd3+dict (no SlotDict)          101.13   101.13   114.59      3.15      0.23         0
+  16K col + kn + SlotDict(4M) + ValZstd3          93.18    93.29   106.75      3.19      0.23         0
+  16K col + kn + SlotDict(8M) + FC + Zstd3        91.23    91.34   104.80      3.22      0.25         0
+  32K col + kn + SlotDict(8M) + FC + Zstd3        90.65    90.77   104.23      4.80      0.26         0
+  32K col + kn + SlotDict(16M) + FC + Zstd6       89.80    89.92   103.38      4.43      0.26         0
+  64K col + kn + SlotDict(16M) + FC + Zstd6       89.40    89.52   102.98      6.97      0.27         0
+
+==========================================================================
+PROTOTYPE 3: SIMILARITY-CLUSTERED CODESLAB V3 & COLUMNAR ZSTD HEADERS
+==========================================================================
+  Scanning ethrexdb.code (17.1267 GiB) for similarity sort keys...
+  Indexed 3260170 contracts (17.0053 GiB raw) in 9.8s
+  Evaluating CodeSlab v3 on 815104 clustered contracts (4.248 GiB, scale=4.003x):
+  CodeSlab v3 Mode                        Est GiB    Ratio Read p50us Read p95us KeccakErr
+  32K raw-code  zstd-6                       6.75    2.57x      16.34      24.84        0
+  64K raw-code  zstd-6                       5.68    3.07x      28.75      45.30        0
+  64K evm-split zstd-6                       5.72    3.05x      36.43      65.26        0
+  128K evm-split zstd-6                      5.08    3.44x      54.18      94.20        0
+  256K evm-split zstd-6                      4.77    3.66x      87.77     141.73        0
+  128K evm-split zstd-9                      5.05    3.46x      52.56      91.12        0
+
+  Evaluating 256-header Columnar Zstd Chunks across 10 stratified mainnet segments...
+  Sampled 4665521 real headers (2.448 GiB raw -> scale 5.73x to 26.72M headers, errs=0):
+    256-hdr Columnar zstd-3: headers=9.30 GiB + flat_idx=1.02 GiB = 10.32 GiB total (decode p50=55.1 us, p95=111.7 us)
+    256-hdr Columnar zstd-6: headers=9.27 GiB + flat_idx=1.02 GiB = 10.29 GiB total
+    Post-Merge only (11.2M hdrs, est): ~4.63 GiB | Rolling 90k hdrs: ~0.05 GiB

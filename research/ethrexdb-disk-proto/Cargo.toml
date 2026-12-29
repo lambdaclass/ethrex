@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "ethrexdb-disk-proto"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rayon = "=1.11.0"
+rustc-hash = "=2.1.1"
+tiny-keccak = { version = "=2.0.2", features = ["keccak"] }
+zstd = "=0.13.6"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,31 @@
+
+==========================================================================
+PROTOTYPE 2: COLD IMMUTABLE PACKED COLUMNAR TIER + GLOBAL SLOTDICT/CODEDICT
+==========================================================================
+  Built keccak(0..262144) zero-table map in 0.03s
+  Training SlotDict & CodeDict strictly on shards 0x00..=0x0F (1/16th mainnet, strictly disjoint from test shard 0x80)...
+  Scanned training shards 0x00..=0x0F in 19.2s: 23734571 accts, 91614264 slots, 72511046 distinct non-kn slot hashes, 214704 distinct code hashes
+  Built SlotDict (3701792 entries with count>=2 in 1/16th DB) & CodeDict (65536 entries)
+  Loaded STRATIFIED HELD-OUT shards [37, 77, b7, f7]: 455321 leaves (1.7369 GiB), 5865001 accts (scale=75.16x), 19666754 slots (scale=87.20x)
+  Trained held-out 64 KiB storage-value zstd dict from 3060 samples on shard 0x81
+
+  ### Held-Out Hit Rates on Stratified 4 Shards (19666754 slots, 5865001 accounts; trained on 1/16th DB):
+    keccak(0..262144):  1040561 hits (5.29% of slots, 0 B dict -> saves ~2.37 GiB mainnet)
+    SlotDict(cap=   65536, actual=   65536): hit=8.64% (incl kn=13.93%), dict=0.002 GiB, gross=4.00 GiB, NET=4.00 GiB
+    SlotDict(cap= 1000000, actual= 1000000): hit=14.92% (incl kn=20.21%), dict=0.030 GiB, gross=6.81 GiB, NET=6.78 GiB
+    SlotDict(cap= 4000000, actual= 3701792): hit=18.08% (incl kn=23.37%), dict=0.110 GiB, gross=8.22 GiB, NET=8.11 GiB
+
+  ### Packed Columnar Accounts (Exact Mainnet Normalized, roundtrip_errs=0):
+    Keys=12.35 GiB | RawPayloads=6.66 GiB -> SlimV2+CodeDict=3.31 GiB -> +zstd3=2.95 GiB | Total Acct Block=15.65 GiB (zstd3: 15.29 GiB)
+
+  ### Real Binary Cold Storage Block Matrix (Normalized to EXACT 1,714.86M Mainnet Slots + 440.80M Accts):
+  Configuration                                 StorGiB +DictGiB +AcctGiB Hit p50us Miss p50us      Errs
+  4K col raw (no dicts, no zstd)                  76.57    76.57    91.87      0.86      0.17         0
+  16K col raw (no dicts, no zstd)                 76.29    76.30    91.59      1.05      0.20         0
+  4K col + ValZstd3+dict (no SlotDict)            65.36    65.36    80.66      1.79      0.19         0
+  16K col + ValZstd3+dict (no SlotDict)           64.28    64.28    79.58      4.05      0.22         0
+  16K col + kn + SlotDict(4M-1/16) + Zstd3        53.33    53.44    68.74      4.15      0.22         0
+  16K col + kn + SlotDict(4M) + FC + Zstd3        52.43    52.55    67.84      4.25      0.24         0
+  32K col + kn + SlotDict(4M) + FC + Zstd3        52.02    52.13    67.43      6.92      0.25         0
+  32K col + kn + SlotDict(4M) + FC + Zstd6        51.61    51.72    67.01      7.33      0.25         0
+  64K col + kn + SlotDict(4M) + FC + Zstd6        51.29    51.40    66.69     10.82      0.27         0
