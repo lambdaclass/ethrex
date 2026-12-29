@@ -13,12 +13,14 @@ use secp256k1::{PublicKey, SecretKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs::File,
+    future::Future,
     io,
     net::{SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 #[derive(Serialize, Deserialize)]
@@ -160,6 +162,44 @@ pub fn default_datadir() -> PathBuf {
 ///
 /// Panics if the path points to something different than a directory, or
 /// if the directory cannot be created.
+/// Completes when the process is asked to stop: with Ctrl-C, or with `SIGTERM`, as service managers
+/// and containers do.
+///
+/// `SIGTERM` is taken from the moment this is called, so that one that comes before the future is
+/// awaited still counts. Ctrl-C ends the process until then.
+pub fn shutdown_signal() -> io::Result<impl Future<Output = ()> + Send + 'static> {
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let terminated = async move {
+        terminate.recv().await;
+    };
+    #[cfg(not(unix))]
+    let terminated = std::future::pending::<()>();
+    Ok(async move {
+        tokio::select! {
+            interrupted = tokio::signal::ctrl_c() => if let Err(error) = interrupted {
+                error!("Failed to wait for Ctrl-C: {error}");
+            },
+            () = terminated => {}
+        }
+    })
+}
+
+/// Cancels `cancel` when the process is asked to stop (see [`shutdown_signal`]), logging `notice`.
+/// The task ends with that, or when it is aborted.
+pub fn cancel_on_shutdown_signal(
+    cancel: &CancellationToken,
+    notice: &'static str,
+) -> io::Result<tokio::task::JoinHandle<()>> {
+    let (cancel, signal) = (cancel.clone(), shutdown_signal()?);
+    Ok(tokio::spawn(async move {
+        signal.await;
+        info!("{notice}");
+        cancel.cancel();
+    }))
+}
+
 pub fn init_datadir(datadir: &Path) {
     if datadir.exists() {
         if !datadir.is_dir() {
@@ -392,6 +432,35 @@ pub fn is_memory_datadir(datadir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `SIGTERM` SHALL stop what waits for a request to stop, as Ctrl-C does, also when it comes
+    /// before the wait, and SHALL not end the process.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_is_a_request_to_stop() {
+        let terminate = || {
+            let pid = std::process::id().to_string();
+            let kill = std::process::Command::new("kill")
+                .args(["-TERM", &pid])
+                .status();
+            assert!(kill.expect("kill").success());
+        };
+        let soon = std::time::Duration::from_secs(20);
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = super::cancel_on_shutdown_signal(&cancel, "stopping").expect("a handler");
+        let signal = super::shutdown_signal().expect("a handler");
+        tokio::task::yield_now().await;
+        assert!(!cancel.is_cancelled());
+        terminate();
+        tokio::time::timeout(soon, cancel.cancelled())
+            .await
+            .expect("cancelled");
+        task.await.expect("the task ends");
+        tokio::time::timeout(soon, signal)
+            .await
+            .expect("the signal came before the wait");
+    }
     use ethrex_p2p::{
         peer_table::PeerTableServer, types::LocalNode, utils::public_key_from_signing_key,
     };

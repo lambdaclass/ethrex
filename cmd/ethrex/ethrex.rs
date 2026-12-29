@@ -2,8 +2,8 @@ use ethrex::{
     cli::CLI,
     initializers::{init_l1, init_tracing, stop_witness_builds},
     utils::{
-        NodeConfigFile, get_client_version, is_memory_datadir, stop_discovery_at_shutdown,
-        store_node_config_file,
+        NodeConfigFile, get_client_version, is_memory_datadir, shutdown_signal,
+        stop_discovery_at_shutdown, store_node_config_file,
     },
 };
 use ethrex_blockchain::Blockchain;
@@ -12,7 +12,6 @@ use ethrex_storage::Store;
 use eyre::Context as _;
 use serde::Deserialize;
 use std::{path::Path, sync::Arc, time::Duration};
-use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
@@ -445,7 +444,7 @@ async fn async_main(
     // Install SIGTERM handling BEFORE `init_l1` so an overlapping rollout termination arriving
     // while RPC/P2P are still initializing is queued for graceful `server_shutdown()` instead of
     // killing the process with the default signal disposition.
-    let mut signal_terminate = signal(SignalKind::terminate())?;
+    let shutdown_signal = shutdown_signal()?;
 
     let (
         datadir,
@@ -462,10 +461,7 @@ async fn async_main(
     log_global_allocator();
 
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_shutdown, peer_table, shared_local_node, &store, &blockchain, &p2p_context, true).await;
-        }
-        _ = signal_terminate.recv() => {
+        () = shutdown_signal => {
             server_shutdown(&datadir, &cancel_token, &authrpc_shutdown, peer_table, shared_local_node, &store, &blockchain, &p2p_context, true).await;
         }
         // A fatal subsystem (e.g. the RPC server) cancels the token to abort the node.
