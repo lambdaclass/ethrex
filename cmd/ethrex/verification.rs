@@ -259,15 +259,20 @@ fn anchor(store: &Store, record: &Verification) -> Outcome {
 /// holds until a snap sync has replaced it.
 pub fn needs_snap_sync(datadir: &Path) -> Result<bool, StoreError> {
     let record = Verification::read(datadir)?;
-    if let Some(record) = &record
-        && let (Some(reason), false) = (&record.failed, record.method.is_download())
-    {
-        return Err(StoreError::Custom(format!(
+    refuse_failed(record.as_ref(), datadir)?;
+    Ok(record.is_some_and(|record| record.is_failed_download()))
+}
+
+/// An operator's own database that failed a check is neither used nor deleted.
+fn refuse_failed(record: Option<&Verification>, datadir: &Path) -> Result<(), StoreError> {
+    let failed = record.filter(|record| !record.method.is_download());
+    match failed.and_then(|record| record.failed.as_ref()) {
+        Some(reason) => Err(StoreError::Custom(format!(
             "the database in {} failed the check that --verify-database asked for: {reason}. It was not changed, and the node does not use it. Restore a backup, or delete it with `ethrex removedb` and sync again",
             datadir.display()
-        )));
+        ))),
+        None => Ok(()),
     }
-    Ok(record.is_some_and(|record| record.is_failed_download()))
 }
 
 /// What `--verify-database` does: mark a database from before the gate as not verified, once.
@@ -288,7 +293,7 @@ pub fn verify_existing(store: &Store) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Delete a database that failed a check, once. The record stays, so that nothing uses a snapshot
+/// Delete a downloaded database that failed a check, once. The record stays, so that nothing uses a snapshot
 /// again or takes an unfinished snap sync for a good database.
 pub fn discard_failed(
     lock: &DatadirLock,
@@ -300,6 +305,8 @@ pub fn discard_failed(
     let Some(mut record) = Verification::read(datadir)? else {
         return Ok(());
     };
+    // Here as well, as the record can have come with a migration, and this is what deletes.
+    refuse_failed(Some(&record), datadir)?;
     let Some(reason) = record.failed.clone().filter(|_| !record.discarded) else {
         return Ok(());
     };
@@ -327,6 +334,30 @@ mod tests {
             ..Default::default()
         };
         (header.compute_block_hash(&NativeCrypto), header)
+    }
+
+    /// Whatever way a start takes to the deletion.
+    #[test]
+    fn an_operators_database_is_never_deleted() -> eyre::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("ethrexdb.dat");
+        std::fs::write(&state, "state")?;
+        let (hash, block) = header(5, H256::zero());
+        let mut record = Verification::new(Method::Existing, &block, hash);
+        record.failed = Some("wrong root".into());
+        record.write(tmp.path())?;
+        assert!(needs_snap_sync(tmp.path()).is_err());
+        let lock = DatadirLock::try_acquire(tmp.path())?;
+        let identity = ExpectedDbIdentity {
+            chain_id: 1,
+            genesis_hash: hash,
+            sync_mode: "snap",
+        };
+        let result = discard_failed(&lock, "ethrexdb-pure", None, &identity);
+        assert!(result.is_err_and(|err| err.to_string().contains("It was not changed")));
+        assert_eq!(std::fs::read(&state)?, b"state");
+        assert_eq!(Verification::read(tmp.path())?, Some(record));
+        Ok(())
     }
 
     #[test]

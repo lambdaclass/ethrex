@@ -1988,7 +1988,9 @@ fn auto(server: &str) -> Vec<String> {
 
 /// The node's log without the picture that it starts with.
 fn log(chain: &Fixture, datadir: &str) -> String {
-    let text = fs::read_to_string(chain.path(&format!("{datadir}.log"))).unwrap();
+    // The end can be half a character while the node writes.
+    let text = fs::read(chain.path(&format!("{datadir}.log"))).unwrap();
+    let text = String::from_utf8_lossy(&text);
     let lines = text.lines().filter(|line| !line.contains(['░', '▒']));
     lines.collect::<Vec<_>>().join("\n")
 }
@@ -2345,6 +2347,25 @@ async fn an_older_database_is_verified_on_request() {
     drop(start(&chain, "node", &ask));
     assert!(log(&chain, "node").contains("is verified already"));
 
+    // A record that cannot be written says nothing about the database, however often that happens.
+    copy_tree(&chain.path("wrong"), &chain.path("blocked"));
+    let blocked = chain.path("blocked/chain-1729");
+    fs::create_dir(blocked.join("verification.json.tmp")).unwrap();
+    let before = fs::read(blocked.join("ethrexdb.dat")).unwrap();
+    for _ in 0..5 {
+        failed(run_node(&chain, "blocked", &ask), "verification.json");
+        assert!(blocked.join("ethrexdb.dat").exists());
+    }
+    assert_eq!(
+        fs::read(blocked.join("ethrexdb.dat")).unwrap().len(),
+        before.len()
+    );
+    let both = ["--dev".to_owned(), "--verify-database".to_owned()];
+    failed(
+        run_node(&chain, "blocked", &both),
+        "cannot be used with --dev",
+    );
+
     let (mut node, _) = start(&chain, "wrong", &ask);
     let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
@@ -2359,23 +2380,26 @@ async fn an_older_database_is_verified_on_request() {
     assert!(!found.contains("Starting again"), "{found}");
     // Neither used nor deleted, with or without the option.
     for args in [&ask[..], &[]] {
-        let output = Command::new(env!("CARGO_BIN_EXE_ethrex"))
-            .current_dir(chain.tmp.path())
-            .env_clear()
-            .env("HOME", chain.tmp.path())
-            .args(["--network", "genesis.json", "--datadir", "wrong"])
-            .args(["--authrpc.jwtsecret", "jwt.hex", "--p2p.addr", "127.0.0.1"])
-            .args(
-                ["authrpc", "http", "p2p", "discovery"]
-                    .map(|n| format!("--{n}.port={}", free_port())),
-            )
-            .args(args)
-            .output()
-            .unwrap();
-        failed(output, "It was not changed");
+        failed(run_node(&chain, "wrong", args), "It was not changed");
         assert!(wrong.join("ethrexdb.dat").exists());
         assert!(record(&wrong).is_some_and(|r| r.failed.is_some() && !r.discarded));
     }
+}
+
+/// Run a node that is expected to end by itself.
+fn run_node(chain: &Fixture, datadir: &str, args: &[String]) -> Output {
+    let ports = ["authrpc", "http", "p2p", "discovery"];
+    Command::new(env!("CARGO_BIN_EXE_ethrex"))
+        .current_dir(chain.tmp.path())
+        .env_clear()
+        .env("HOME", chain.tmp.path())
+        .env("ETHREXDB_IO_BACKEND", "posix")
+        .args(["--network", "genesis.json", "--datadir", datadir])
+        .args(["--authrpc.jwtsecret", "jwt.hex", "--p2p.addr", "127.0.0.1"])
+        .args(ports.map(|name| format!("--{name}.port={}", free_port())))
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 fn ports_answer(node: &Node) -> bool {

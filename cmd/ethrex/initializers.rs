@@ -1799,6 +1799,10 @@ pub async fn init_l1(
     P2PContext,
     &'static str,
 )> {
+    eyre::ensure!(
+        !(opts.dev && opts.verify_database),
+        "--verify-database cannot be used with --dev: that chain only goes on when this node builds, which an unverified node does not"
+    );
     let network = get_network(&opts);
     // Validate genesis ONCE up front and derive `datadir` strictly from that validated genesis so
     // a transient read/decode failure on a custom `--network <path>` can never collapse
@@ -2700,15 +2704,6 @@ pub async fn init_l1(
         "Storage initialized and reconciled"
     );
 
-    if opts.verify_database {
-        #[cfg(feature = "ethrexdb")]
-        if !is_memory_datadir(&datadir) {
-            crate::verification::verify_existing(&store)?;
-        }
-        #[cfg(not(feature = "ethrexdb"))]
-        eyre::bail!("--verify-database needs a binary built with the `ethrexdb` feature");
-    }
-
     // RAII unwind/error guard covering post-recovery configuration, listener binding, JWT, and
     // networking setup: if ANY of those steps returns an error OR panics (e.g. invalid
     // `ETHREX_HTTP_PORT`, P2P/WS port, or JWT permissions), `Drop` restores `prior_boot_state`
@@ -2732,6 +2727,16 @@ pub async fn init_l1(
         prior: prior_boot_state,
         armed: auto_reset_on_corrupt_for_boot,
     };
+
+    // Under the guard: trouble with the record is no reason to reset the database.
+    if opts.verify_database {
+        #[cfg(feature = "ethrexdb")]
+        if !is_memory_datadir(&datadir) {
+            crate::verification::verify_existing(&store)?;
+        }
+        #[cfg(not(feature = "ethrexdb"))]
+        eyre::bail!("--verify-database needs a binary built with the `ethrexdb` feature");
+    }
 
     // Re-warm head storage in case recovery adopted a committed head whose state root was not
     // yet active before `regenerate_head_state_with_recovery_status`.
