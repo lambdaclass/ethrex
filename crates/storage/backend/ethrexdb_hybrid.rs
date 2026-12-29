@@ -7551,7 +7551,18 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         }
         if let Some((hook, token)) = archive.zip(token) {
             let started = Instant::now();
-            hook.after_superblock_seal(&seal, token, &sealed)?;
+            // The durable head is where the seal left it, whatever the archive did not finish: it
+            // goes on with that at its next write. A checkpoint that advanced must not be reported
+            // as failed, nor a failed one with the error of the archive.
+            if let Err(error) = hook.after_superblock_seal(&seal, token, &sealed) {
+                warn!(
+                    target_number = selected.number,
+                    target_hash = %selected.hash,
+                    sealed = sealed.is_ok(),
+                    %error,
+                    "The archive did not settle after a checkpoint of EthrexDB"
+                );
+            }
             if sealed.is_ok() {
                 self.log_archived_checkpoint(
                     durable.number,
@@ -19711,6 +19722,71 @@ mod tests {
 
     fn durable_number<H: ChainHistoryStore>(backend: &EthrexDbHybridBackend<H>) -> u64 {
         backend.inline_merkle_v2_durable_head_block().unwrap().0
+    }
+
+    /// An archive that fails to settle after every seal, as when its next write does not land.
+    #[derive(Debug, Default)]
+    struct UnsettledArchive {
+        gate: std::sync::Mutex<()>,
+        /// Whether each seal that ended had gone through.
+        sealed: std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl CheckpointArchiveHook for UnsettledArchive {
+        fn enter(&self) -> Result<std::sync::MutexGuard<'_, ()>, StoreError> {
+            self.gate.lock().map_err(|_| StoreError::LockError)
+        }
+
+        fn before_superblock_seal(
+            &self,
+            _seal: &CheckpointSeal<'_>,
+        ) -> Result<crate::api::ArchiveSealToken, StoreError> {
+            Ok(crate::api::ArchiveSealToken::default())
+        }
+
+        fn after_superblock_seal(
+            &self,
+            _seal: &CheckpointSeal<'_>,
+            _token: crate::api::ArchiveSealToken,
+            seal_result: &Result<(), StoreError>,
+        ) -> Result<(), StoreError> {
+            self.sealed.lock().unwrap().push(seal_result.is_ok());
+            Err(StoreError::Custom("the archive did not settle".to_string()))
+        }
+    }
+
+    /// A checkpoint whose seal went through SHALL count as such, whatever the archive could not
+    /// finish after it: the durable head is there, and the room it made is free. One whose seal
+    /// failed SHALL fail with the error of the seal.
+    #[test]
+    fn a_seal_that_went_through_is_not_undone_by_the_archive() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let backend = EthrexDbHybridBackend::open(dir.path(), 16 * 1024 * 1024).unwrap();
+        let headers = canonical_chain(&backend, 10);
+        let archive = Arc::new(UnsettledArchive::default());
+        backend.set_checkpoint_archive_hook(archive.clone());
+        backend
+            .overlay_budget_exhausted
+            .store(true, Ordering::Release);
+
+        let outcome = backend
+            .checkpoint_inline_merkle_v2_canonical(&below_canonical_tip(3))
+            .expect("the seal went through");
+        assert!(
+            matches!(outcome, CanonicalCheckpointOutcome::Advanced(advance)
+                if (advance.block_number, advance.block_hash) == (7, headers[7].hash())),
+            "{outcome:?}"
+        );
+        assert_eq!(durable_number(&backend), 7);
+        assert!(!backend.overlay_budget_exhausted.load(Ordering::Acquire));
+
+        backend.fail_next_checkpoint_for_test(false);
+        let error = backend
+            .checkpoint_inline_merkle_v2_canonical(&below_canonical_tip(1))
+            .expect_err("the seal failed");
+        assert!(!error.to_string().contains("did not settle"), "{error}");
+        assert_eq!(*archive.sealed.lock().unwrap(), [true, false]);
+        assert_eq!(durable_number(&backend), 7);
     }
 
     /// The target SHALL be the canonical block `retain` below the canonical head as the history

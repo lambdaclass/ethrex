@@ -324,7 +324,8 @@ pub trait CheckpointArchiveHook: Debug + Send + Sync {
 
     /// Settles what [`Self::before_superblock_seal`] committed. After a failed seal, either durable
     /// head may be the one on disk, so the blocks stay archived and every later checkpoint is
-    /// refused until a restart brings the archive in line with the head it finds.
+    /// refused until a restart brings the archive in line with the head it finds. An error is only
+    /// logged: it does not change how the seal went.
     fn after_superblock_seal(
         &self,
         seal: &CheckpointSeal<'_>,
