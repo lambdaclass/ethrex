@@ -222,7 +222,11 @@ jobs:
           run_tests() {
             local log="$RUNNER_TEMP/archive-safety.log"
             cargo test --locked "$@" 2>&1 | tee "$log"
-            if ! grep -qE '^running [1-9]' "$log" || grep -qE '^running 0 tests' "$log"; then
+            # An ignored test is one of those that `running` counts, so every binary has to say that
+            # some passed.
+            if ! grep -qE '^running [1-9]' "$log" || grep -qE '^running 0 tests' "$log" ||
+              ! grep -qE '^test result: ok\. [1-9]' "$log" ||
+              grep -qE '^test result: ok\. 0 passed' "$log"; then
               echo "::error::a test binary ran no test: cargo test $*"
               exit 1
             fi
@@ -844,7 +848,10 @@ jobs:
     name: Integration Test
     runs-on: ubuntu-26.04
     needs: [detect-changes, run-assertoor, run-hive, check-cargo-locks, engine-ef-tests, ef-tests-flat-state-cache, goevmlab-trace-compat, ef-tests-store-modes, archive-safety-soundness]
-    if: ${{ always() && (needs.detect-changes.result != 'success' || needs.detect-changes.outputs.run_tests == 'true') }}
+    # A required check that is skipped counts as passed, so this one also runs whenever the archive
+    # job had something to check or did not succeed, although no other suite runs then: a change of
+    # the Python snapshot tools alone is no code change in the merge queue.
+    if: ${{ always() && (needs.detect-changes.result != 'success' || needs.detect-changes.outputs.run_tests == 'true' || needs.detect-changes.outputs.archive_safety_changed == 'true' || (needs.archive-safety-soundness.result != 'success' && needs.archive-safety-soundness.result != 'skipped')) }}
     steps:
       - name: Check change detection and dependency pins
         run: |
@@ -853,7 +860,8 @@ jobs:
             exit 1
           fi
 
-          if [ "${{ needs.check-cargo-locks.result }}" != "success" ]; then
+          if [ "${{ needs.detect-changes.outputs.run_tests }}" == "true" ] &&
+            [ "${{ needs.check-cargo-locks.result }}" != "success" ]; then
             echo "Cargo lockfile and pin checks did not succeed"
             exit 1
           fi
@@ -861,9 +869,9 @@ jobs:
       - name: Check archive safety
         # Unlike the suites below, it runs in the merge queue.
         run: |
-          # Skipped when a pull request touches none of its paths.
-          case "${{ needs.archive-safety-soundness.result }}" in
-            success|skipped) ;;
+          # Skipped only when a pull request touches none of its paths.
+          case "${{ needs.archive-safety-soundness.result }}-${{ needs.detect-changes.outputs.archive_safety_changed }}" in
+            success-*|skipped-false) ;;
             *)
               echo "Archive safety & soundness did not succeed"
               exit 1
@@ -871,8 +879,9 @@ jobs:
           esac
 
       - name: Check integration suites
-        # These suites are intentionally skipped in the merge queue.
-        if: ${{ github.event_name != 'merge_group' }}
+        # These suites are intentionally skipped in the merge queue, and when nothing they build
+        # changed.
+        if: ${{ github.event_name != 'merge_group' && needs.detect-changes.outputs.run_tests == 'true' }}
         run: |
           if [ "${{ needs.run-assertoor.result }}" != "success" ]; then
             echo "Assertoor did not succeed"
