@@ -1974,6 +1974,11 @@ pub async fn init_l1(
         None
     };
 
+    // Again, as another process may have held the lock until now.
+    if !is_memory_datadir(&datadir) {
+        refuse_half_a_database(&datadir)?;
+    }
+
     // A start that was asked for it and failed before the record was there counts like the option.
     #[cfg(feature = "ethrexdb")]
     if !is_memory_datadir(&datadir)
@@ -3279,27 +3284,8 @@ pub(crate) fn assess_legacy_datadir_migration_prelock(
 ) -> Result<bool, StoreError> {
     use ethrex_storage::MigratingDbState;
 
-    // Also if this is the directory that one was moved into: files that belong to it, such as the request for
-    // its verification, can still be in the other one.
-    let migration_marker = interrupted_migration(base_datadir).map_err(|e| {
-        StoreError::Custom(format!(
-            "failed to look for the marker of a migration of {}: {e}",
-            base_datadir.display()
-        ))
-    })?;
-    if let Some(migration_marker) = migration_marker {
-        let is_own = migration_marker == base_datadir.join(MIGRATION_MARKER_FILENAME);
-        let target = if is_own {
-            network_datadir
-        } else {
-            base_datadir
-        };
-        return Err(StoreError::Custom(format!(
-            "interrupted datadir migration marker {} exists; resolve or finish moving database files into {} before restarting",
-            migration_marker.display(),
-            target.display()
-        )));
-    }
+    refuse_half_a_database(base_datadir)?;
+    refuse_half_a_database(network_datadir)?;
     if base_datadir == network_datadir {
         return Ok(false);
     }
@@ -3455,6 +3441,36 @@ pub fn migrate_datadir_if_needed(
 }
 
 pub(crate) const MIGRATION_MARKER_FILENAME: &str = ".ethrex_migration_in_progress";
+
+/// Files that belong to a database, such as the request for its verification, can still be in the other
+/// directory if its migration was interrupted. So neither half is used.
+fn refuse_half_a_database(datadir: &Path) -> Result<(), StoreError> {
+    let marker = interrupted_migration(datadir).map_err(|err| {
+        StoreError::Custom(format!(
+            "failed to look for the marker of a migration of {}: {err}",
+            datadir.display()
+        ))
+    })?;
+    match marker {
+        Some(marker) => Err(StoreError::Custom(format!(
+            "interrupted datadir migration marker {} exists; resolve it or finish moving the database files next to it into the directory that it names before restarting",
+            marker.display()
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// An L2 does not do the checks that a downloaded state needs, or that `--verify-database` asks for. So it
+/// leaves such a database alone until an L1 node has done them.
+pub(crate) fn refuse_database_under_verification(datadir: &Path) -> Result<(), StoreError> {
+    if ethrex_storage::verification::Verification::is_unverified(datadir)? {
+        return Err(StoreError::Custom(format!(
+            "the database in {} is not verified yet, or failed that. An L2 neither uses nor deletes it. `ethrex removedb` deletes it",
+            datadir.display()
+        )));
+    }
+    refuse_half_a_database(datadir)
+}
 
 /// The marker of an interrupted migration out of this datadir, or into it from the directory above.
 pub(crate) fn interrupted_migration(datadir: &Path) -> std::io::Result<Option<PathBuf>> {
@@ -4979,12 +4995,15 @@ fn half_a_migrated_database_is_not_used_from_either_side() {
         "target=mainnet\n",
     )
     .unwrap();
-    // The files go to the same place, whichever half was given.
-    let into = format!("into {} before", half.display());
-    assert!(assess(base.path()).unwrap_err().contains(&into));
-    assert!(assess(&half).unwrap_err().contains(&into));
-    assert!(assess(&half.join(".")).is_err());
+    for base in [base.path(), &half, &half.join(".")] {
+        assert!(assess(base).unwrap_err().contains("interrupted"));
+    }
+    // Two levels below, it is another database.
     assert!(!assess(&half.join("deeper")).unwrap());
+    // The other way round: the database that this would use was being moved further down.
+    let marker = base.path().join(MIGRATION_MARKER_FILENAME);
+    std::fs::rename(marker, half.join(MIGRATION_MARKER_FILENAME)).unwrap();
+    assert!(assess(base.path()).unwrap_err().contains("interrupted"));
 }
 
 #[cfg(test)]

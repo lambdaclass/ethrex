@@ -118,6 +118,11 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
                     }
                 },
             };
+            let subject = if record.method.is_download() {
+                "downloaded state"
+            } else {
+                "database"
+            };
             let begin = |check, codes: Codes| {
                 let (work, origin, pool) = (store.clone(), record.clone(), pool.clone());
                 tokio::task::spawn_blocking(move || perform(&work, &origin, check, codes, &pool))
@@ -172,15 +177,11 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
                     Ok(Some((number, hash))) => {
                         match gate.pass(&record.id, check, number, hash) {
                             Ok(open) => {
-                                info!(
-                                    ?check,
-                                    block = number,
-                                    "The downloaded state passed a check"
-                                );
+                                info!(?check, block = number, "The {subject} passed a check");
                                 if open {
                                     info!(
                                         block = record.block_number,
-                                        "The downloaded state is verified. The node vouches for blocks now"
+                                        "The {subject} is verified. The node vouches for blocks now"
                                     );
                                 }
                             }
@@ -196,7 +197,7 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
                     Err(Failure::Unclear(err)) => {
                         let local = err.is_local_failure() || store.needs_restart();
                         let give_up = tries.give_up(local);
-                        warn!(?check, local, "Check of the downloaded state failed: {err}");
+                        warn!(?check, local, "Check of the {subject} failed: {err}");
                         if !give_up {
                             continue;
                         }

@@ -196,6 +196,12 @@ impl Verification {
             || Self::read(datadir)?.is_some_and(|record| record.is_protected()))
     }
 
+    /// Whether a database, of whatever origin, still has to be verified or failed that.
+    pub fn is_unverified(datadir: &Path) -> Result<bool, StoreError> {
+        Ok(Self::is_requested(datadir)?
+            || Self::read(datadir)?.is_some_and(|record| !record.is_verified()))
+    }
+
     /// Note that the verification of the database was asked for. Opening it can change what it holds, and
     /// only then the block for the record is known. Returns whether that was not noted before.
     pub fn request(datadir: &Path) -> std::io::Result<bool> {

@@ -2931,6 +2931,9 @@ async fn import_blocks_with_backend_and_lock(
     } else {
         None
     };
+    if !is_l1 && !is_memory_datadir(datadir) {
+        crate::initializers::refuse_database_under_verification(datadir)?;
+    }
     let (existing_backend, existing_epoch) = if !is_memory_datadir(datadir)
         && !datadir
             .join(crate::labs_self_heal::TRANSITION_MARKER_FILENAME)
@@ -3772,6 +3775,9 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
     } else {
         None
     };
+    if !is_l1 && !is_memory_datadir(datadir) {
+        crate::initializers::refuse_database_under_verification(datadir)?;
+    }
     let (existing_backend, existing_epoch) = if !is_memory_datadir(datadir)
         && !datadir
             .join(crate::labs_self_heal::TRANSITION_MARKER_FILENAME)

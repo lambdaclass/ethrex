@@ -2611,6 +2611,17 @@ async fn an_older_database_is_verified_on_request() {
         "interrupted datadir migration",
     );
     assert!(!chain.path("half/chain-1729/chain-1729").exists());
+    // Nor if it was being moved further down.
+    copy_tree(&chain.path("node"), &chain.path("down"));
+    fs::write(
+        chain.path("down/chain-1729/.ethrex_migration_in_progress"),
+        "target=chain-1729\n",
+    )
+    .unwrap();
+    failed(
+        run_node(&chain, "down", &[]),
+        "interrupted datadir migration",
+    );
     // Nor does it matter if the head is behind the state, or missing. The start ends after the request here.
     for (name, head) in [("behind", Some(0u64)), ("headless", None)] {
         copy_tree(&chain.path("node"), &chain.path(name));

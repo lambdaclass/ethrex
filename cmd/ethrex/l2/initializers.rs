@@ -241,25 +241,6 @@ pub(crate) fn validate_l2_storage_backend_and_datadir(
     Ok(())
 }
 
-/// An L2 does not do the checks that `--verify-database` asks for, so it leaves such a database alone until
-/// an L1 node has done them.
-pub(crate) fn refuse_database_under_verification(datadir: &Path) -> eyre::Result<()> {
-    eyre::ensure!(
-        !ethrex_storage::verification::Verification::protects(datadir)?,
-        "the database in {} waits for the verification that --verify-database asked for, or failed it. An L2 neither uses nor deletes it. `ethrex removedb` deletes it",
-        datadir.display()
-    );
-    // The request may be in the other half of a database that is being moved.
-    if let Some(marker) = crate::initializers::interrupted_migration(datadir)? {
-        eyre::bail!(
-            "the migration of the database in {} was interrupted ({}). An L2 neither uses nor deletes it",
-            datadir.display(),
-            marker.display()
-        );
-    }
-    Ok(())
-}
-
 /// Whether to use an L2 journal, and if so whether it can be created. Creation is explicit: later
 /// starts find the file, or require it if `mode` is `existing`.
 ///
@@ -397,7 +378,7 @@ pub async fn init_l2(
     } else {
         None
     };
-    refuse_database_under_verification(&datadir)?;
+    crate::initializers::refuse_database_under_verification(&datadir)?;
 
     let rollup_store_dir = datadir.join("rollup_store");
 
@@ -771,7 +752,7 @@ pub async fn init_native_rollup_l2(
     } else {
         None
     };
-    refuse_database_under_verification(&datadir)?;
+    crate::initializers::refuse_database_under_verification(&datadir)?;
 
     let network = get_network(&opts.node_opts);
     let genesis = network.get_genesis()?;
@@ -994,22 +975,29 @@ mod tests {
     /// Before anything is written next to it: an L1 node refuses a datadir with a rollup store.
     #[test]
     fn a_database_under_verification_is_left_alone() {
+        use crate::initializers::refuse_database_under_verification;
         use ethrex_storage::verification::{Check, Method, Verification};
         let dir = tempfile::tempdir().unwrap();
         let refuses = || refuse_database_under_verification(dir.path()).is_err();
         assert!(!refuses());
         let header = Default::default();
-        let mut record = Verification::new(Method::Existing, &header, Default::default());
-        record.write(dir.path()).unwrap();
+        Verification::request(dir.path()).unwrap();
         assert!(refuses());
-        for check in Check::ALL {
-            record.pass(check, 0, Default::default());
+        // A downloaded one too.
+        for method in [Method::SnapSync, Method::Clone, Method::Existing] {
+            let mut record = Verification::new(method, &header, Default::default());
+            record.write(dir.path()).unwrap();
+            Verification::clear_request(dir.path()).unwrap();
+            assert!(refuses());
+            for check in Check::ALL {
+                record.pass(check, 0, Default::default());
+            }
+            record.write(dir.path()).unwrap();
+            assert!(!refuses());
+            record.failed = Some("wrong root".into());
+            record.write(dir.path()).unwrap();
+            assert!(refuses());
         }
-        record.write(dir.path()).unwrap();
-        assert!(!refuses());
-        record.failed = Some("wrong root".into());
-        record.write(dir.path()).unwrap();
-        assert!(refuses());
         Verification::forget(dir.path()).unwrap();
         assert!(!refuses());
         // Half of a database, whichever half is asked about.
