@@ -8592,7 +8592,22 @@ impl EarlyAccountRoot {
             let _guard = cycle_guard;
             staging.flush_all_overlays()?;
             let account_gen = staging.account_gen();
-            let index = staging.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)?;
+            // Not in the shared pool: the scan takes all its threads for half a minute, and the storage
+            // download, the header chain and, through the chain database, the peer table wait for them.
+            let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get() / 4);
+            let pool = match rayon::ThreadPoolBuilder::new()
+                .num_threads(threads.clamp(1, 4))
+                .thread_name(|i| format!("early-root-{i}"))
+                .build()
+            {
+                Ok(pool) => pool,
+                Err(err) => {
+                    warn!(%err, "The account root is computed after the download");
+                    return Ok(());
+                }
+            };
+            let index =
+                pool.install(|| staging.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH))?;
             *result.lock().map_err(|_| SyncError::FlatStatePoisoned)? = Some((account_gen, index));
             Ok(())
         })
@@ -10735,7 +10750,17 @@ mod block_sync_state_tests {
         assert_eq!(root, Some(now()));
         assert!(early.take(&staging).is_none(), "taken");
 
-        start().await.unwrap().unwrap();
+        // It does not wait for the shared pool, nor keep others waiting for it.
+        let released = Arc::new(std::sync::Barrier::new(rayon::current_num_threads() + 1));
+        let blocker = Arc::clone(&released);
+        rayon::spawn_broadcast(move |_| {
+            blocker.wait();
+        });
+        let done = tokio::time::timeout(Duration::from_secs(30), start()).await;
+        released.wait();
+        done.expect("independent of the shared pool")
+            .unwrap()
+            .unwrap();
         staging.upsert_account(key, account(2)).unwrap();
         assert!(early.take(&staging).is_none(), "outdated");
 
