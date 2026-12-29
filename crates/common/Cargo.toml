@@ -51,6 +51,7 @@ libssz-merkle = { workspace = true }
 libssz-derive = { workspace = true }
 
 [features]
+bench-profile = []
 default = ["secp256k1", "rayon"]            
 c-kzg = ["ethrex-crypto/c-kzg"]         
 rayon = ["dep:rayon"]                                                                                                                                                                       

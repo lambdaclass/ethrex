@@ -77,7 +77,7 @@ pub(crate) fn batch_rows() -> usize {
 pub const CANONICAL_STAGING_KEY: &[u8] = b"canonical_staging_v1";
 
 /// Key in `MISC_VALUES` of the record of the rows staged during a download.
-pub const EARLY_ROWS_KEY: &[u8] = b"canonical_early_rows_v1";
+pub const EARLY_ROWS_KEY: &[u8] = b"canonical_early_rows_v2";
 
 /// Heights that may hold rows which are not canonical, where they are above the head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,7 +246,11 @@ fn read_rows(
 }
 
 fn add_to_digest(digest: u64, hash: &BlockHash) -> u64 {
-    (digest.rotate_left(5) ^ hash.to_low_u64_le()).wrapping_mul(0x517c_c1b7_2722_0a95)
+    let (words, _) = hash.as_bytes().as_chunks::<8>();
+    words.iter().fold(digest, |digest, word| {
+        let word = u64::from_le_bytes(*word);
+        (digest.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95)
+    })
 }
 
 impl EarlyRun {
@@ -358,9 +362,9 @@ impl EarlyRows {
         );
         let hashes = read_rows(view.as_ref(), rows.first, last)?;
         if !run.checked {
-            run.checked = hashes.as_ref().is_some_and(|hashes| {
-                run.is_part_of((rows.first..).zip(hashes.iter().copied()))
-            });
+            run.checked = hashes
+                .as_ref()
+                .is_some_and(|hashes| run.is_part_of((rows.first..).zip(hashes.iter().copied())));
             if !run.checked {
                 // The marker stays, so the publication replaces them.
                 *guard = None;
@@ -407,13 +411,11 @@ impl EarlyRows {
             if let Some(rows) = run.as_ref().map(|run| run.rows)
                 && (rows.first..=rows.last).contains(&first)
             {
-                let last = first
-                    .saturating_add(batch.len() as u64 - 1)
-                    .min(rows.last);
+                let last = first.saturating_add(batch.len() as u64 - 1).min(rows.last);
                 let known = read_rows(view.as_ref(), first, last)?;
                 if let Some(known) = known.filter(|known| batch.starts_with(known)) {
-                    let linked = first == rows.first
-                        || read_row(view.as_ref(), first - 1)? == Some(parent);
+                    let linked =
+                        first == rows.first || read_row(view.as_ref(), first - 1)? == Some(parent);
                     if !linked {
                         return Ok(false);
                     }
@@ -425,9 +427,8 @@ impl EarlyRows {
             if batch.is_empty() {
                 continue;
             }
-            let follows = |run: &EarlyRun| {
-                run.rows.last.checked_add(1) == Some(first) && run.tip == parent
-            };
+            let follows =
+                |run: &EarlyRun| run.rows.last.checked_add(1) == Some(first) && run.tip == parent;
             let after_head = head.checked_add(1) == Some(first)
                 && read_row(view.as_ref(), head)? == Some(parent);
             drop(view);

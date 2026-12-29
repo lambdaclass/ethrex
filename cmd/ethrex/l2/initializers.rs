@@ -354,6 +354,11 @@ pub async fn init_l2(
     log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
 ) -> eyre::Result<()> {
     raise_fd_limit()?;
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    eyre::ensure!(
+        opts.node_opts.instant_boot.is_none(),
+        "Instant Boot is only supported on L1"
+    );
     let datadir = opts.node_opts.datadir.clone();
     validate_l2_storage_backend_and_datadir(opts.node_opts.storage_backend, Some(&datadir), "L2")?;
     check_rollup_store_outlives_a_restart(&datadir, ROLLUP_STORE_ENGINE)?;

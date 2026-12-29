@@ -37,7 +37,7 @@
 //! tiers and in steps, so a commit never waits for a table to be rewritten.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 #[cfg(not(unix))]
 use std::fs::OpenOptions;
@@ -45,7 +45,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use lru::LruCache;
@@ -527,6 +527,122 @@ pub(super) struct HistoryDirHandle {
     path: PathBuf,
     #[cfg(unix)]
     dir_fd: Arc<rustix::fd::OwnedFd>,
+    /// Whether a sync of anything in the directory failed, for all clones.
+    tainted: Arc<AtomicBool>,
+}
+
+/// Left in `chain_history/` when the kernel reported that a write did not reach the disk. Linux
+/// reports that once, and can keep the pages in memory, marked clean: the next process would read
+/// records that the disk does not have, and its own syncs would succeed. EthrexDB does the same for
+/// its bytecode file. The marker is written to storage that just failed, so this process also
+/// remembers ([`TAINTED_DIRS`]).
+pub const TAINT_FILENAME: &str = "writeback.taint";
+const TAINT_TEXT: &[u8] = b"A write to this chain history may not have reached the disk.\n\
+    Stop the node, reboot or remount the file system, check the storage, and then\n\
+    delete this file. If the node does not start after that, sync again.\n";
+
+/// Inodes of the directories tainted since this process started.
+static TAINTED_DIRS: Mutex<BTreeSet<(u64, u64)>> = Mutex::new(BTreeSet::new());
+
+/// Directories whose next sync of a file reports an error.
+#[cfg(test)]
+static FAIL_SYNC_IN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Directories whose own next sync reports an error.
+#[cfg(test)]
+static FAIL_DIR_SYNC_IN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+impl HistoryDirHandle {
+    fn inode(&self) -> Option<(u64, u64)> {
+        #[cfg(unix)]
+        {
+            let stat = rustix::fs::fstat(&*self.dir_fd).ok()?;
+            Some(crate::store::unix_file_id_from_stat(&stat))
+        }
+        #[cfg(not(unix))]
+        None
+    }
+
+    /// Syncs a file whose contents are, or will be, relied on after a restart.
+    fn sync_file(&self, file: &File) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            let mut failing = FAIL_SYNC_IN.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(index) = failing.iter().position(|dir| *dir == self.path) {
+                failing.remove(index);
+                let err = io::Error::other("injected sync failure");
+                self.taint(&err);
+                return Err(err);
+            }
+        }
+        file.sync_all().inspect_err(|err| self.taint(err))
+    }
+
+    /// Records that what was written here may not be on disk.
+    fn taint(&self, err: &dyn fmt::Display) {
+        self.tainted.store(true, Ordering::Release);
+        if let Some(inode) = self.inode() {
+            TAINTED_DIRS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(inode);
+        }
+        let marker = self.entry_display(TAINT_FILENAME);
+        // It counts as soon as it exists, whatever becomes of its text.
+        let written = match self.entry_exists(TAINT_FILENAME) {
+            Ok(true) => Ok(()),
+            _ => self
+                .create_new_rw(TAINT_FILENAME)
+                .and_then(|mut file| {
+                    file.write_all(TAINT_TEXT)
+                        .and_then(|()| file.sync_all())
+                        .map_err(|e| StoreError::Custom(e.to_string()))
+                })
+                .and_then(|()| self.sync_dir_entries()),
+        };
+        tracing::error!(
+            %err,
+            marker = %marker.display(),
+            marker_error = written.err().map(|e| e.to_string()),
+            "A write to the chain history may not have reached the disk. It cannot be opened again until the marker is deleted, see its text"
+        );
+    }
+
+    /// Fails while the directory is tainted.
+    fn check_not_tainted(&self) -> Result<(), StoreError> {
+        self.check_not_tainted_here()?;
+        let inode = self.inode();
+        if cfg!(unix) && inode.is_none() {
+            return Err(StoreError::Custom(format!(
+                "failed to identify {}",
+                self.path.display()
+            )));
+        }
+        let by_another_handle = inode.is_some_and(|inode| {
+            TAINTED_DIRS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&inode)
+        });
+        self.refuse_if(by_another_handle || self.entry_exists(TAINT_FILENAME)?)
+    }
+
+    /// Fails if this handle has tainted the directory. For every write and copy, also after a
+    /// failure that left the files as they were: syncs can no longer be trusted.
+    fn check_not_tainted_here(&self) -> Result<(), StoreError> {
+        self.refuse_if(self.tainted.load(Ordering::Acquire))
+    }
+
+    fn refuse_if(&self, tainted: bool) -> Result<(), StoreError> {
+        if tainted {
+            return Err(StoreError::Custom(format!(
+                "a write to {} may not have reached the disk. Reboot or remount the file system, check the storage, and then delete {}",
+                self.path.display(),
+                self.entry_display(TAINT_FILENAME).display()
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for HistoryDirHandle {
@@ -557,6 +673,7 @@ impl HistoryDirHandle {
             Ok(Self {
                 path: path.to_path_buf(),
                 dir_fd: Arc::new(fd),
+                tainted: Default::default(),
             })
         }
         #[cfg(not(unix))]
@@ -575,6 +692,7 @@ impl HistoryDirHandle {
             }
             Ok(Self {
                 path: path.to_path_buf(),
+                tainted: Default::default(),
             })
         }
     }
@@ -601,6 +719,7 @@ impl HistoryDirHandle {
         Ok(Self {
             path: display_path.to_path_buf(),
             dir_fd: Arc::new(fd),
+            tainted: Default::default(),
         })
     }
 
@@ -609,6 +728,7 @@ impl HistoryDirHandle {
         Self {
             path,
             dir_fd: Arc::new(fd),
+            tainted: Default::default(),
         }
     }
 
@@ -617,6 +737,7 @@ impl HistoryDirHandle {
         Self {
             path,
             dir_fd: Arc::clone(&self.dir_fd),
+            tainted: Arc::clone(&self.tainted),
         }
     }
 
@@ -1011,7 +1132,7 @@ impl HistoryDirHandle {
                     meta.len()
                 )));
             }
-            f.sync_all().map_err(|e| {
+            self.sync_file(&f).map_err(|e| {
                 StoreError::Custom(format!(
                     "failed fsyncing {}: {e}",
                     self.entry_display(name).display()
@@ -1048,7 +1169,7 @@ impl HistoryDirHandle {
                 .map_err(|e| {
                     StoreError::Custom(format!("failed opening {} for fsync: {e}", disp.display()))
                 })?;
-            f.sync_all()
+            self.sync_file(&f)
                 .map_err(|e| StoreError::Custom(format!("failed fsyncing {}: {e}", disp.display())))
         }
     }
@@ -1327,6 +1448,18 @@ impl HistoryDirHandle {
     }
 
     fn fsync_dir(&self) -> Result<(), StoreError> {
+        self.sync_dir_entries().inspect_err(|err| self.taint(err))
+    }
+
+    fn sync_dir_entries(&self) -> Result<(), StoreError> {
+        #[cfg(test)]
+        {
+            let mut failing = FAIL_DIR_SYNC_IN.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(index) = failing.iter().position(|dir| *dir == self.path) {
+                failing.remove(index);
+                return Err(StoreError::Custom("injected directory sync failure".into()));
+            }
+        }
         #[cfg(unix)]
         {
             rustix::fs::fsync(&*self.dir_fd).map_err(|e| {
@@ -1896,6 +2029,8 @@ struct SegmentReaderPool {
     history_dir: HistoryDirHandle,
     readers: Mutex<LruCache<u32, Arc<ReadSegment>>>,
     cache: Mutex<BoundedValueCache>,
+    /// Longest value this pool reads. Lower for files that are not trusted.
+    max_value_bytes: u32,
 }
 
 impl SegmentReaderPool {
@@ -1905,6 +2040,7 @@ impl SegmentReaderPool {
             history_dir,
             readers: Mutex::new(LruCache::new(fd_cap)),
             cache: Mutex::new(BoundedValueCache::new(cache_bytes)),
+            max_value_bytes: MAX_RECORD_VALUE_BYTES,
         }
     }
 
@@ -1937,10 +2073,10 @@ impl SegmentReaderPool {
     }
 
     fn read_value(&self, loc: ValueLoc, use_cache: bool) -> Result<Arc<[u8]>, StoreError> {
-        if loc.len > MAX_RECORD_VALUE_BYTES {
+        if loc.len > self.max_value_bytes {
             return Err(StoreError::Custom(format!(
                 "segment record length {} exceeds limit {} in seg-{:06}.dat",
-                loc.len, MAX_RECORD_VALUE_BYTES, loc.seg_id
+                loc.len, self.max_value_bytes, loc.seg_id
             )));
         }
         if use_cache {
@@ -2136,7 +2272,7 @@ impl WriterState {
             }
             // Fsync rotating segment BEFORE removing it from `dirty_segments`.
             if self.dirty_segments.contains(&self.active_seg_id) {
-                if let Err(e) = self.active_seg_file.sync_all() {
+                if let Err(e) = history_dir.sync_file(&self.active_seg_file) {
                     let msg = format!(
                         "failed to fsync rotating segment seg-{:06}.dat: {e}",
                         self.active_seg_id
@@ -2385,6 +2521,7 @@ impl WriterState {
         snapshot: &IndexState,
     ) -> Result<(), StoreError> {
         self.check_not_poisoned()?;
+        history_dir.check_not_tainted_here()?;
 
         // 0. Verify the full recovery dependency set (lock, dir attachment, `format.id`,
         //    `manifest.bin`, `durable.bin`, all referenced sealed segments, pending segments,
@@ -2403,8 +2540,8 @@ impl WriterState {
         dirty_ids.sort_unstable();
         for seg_id in dirty_ids {
             let res: Result<(), StoreError> = if seg_id == self.active_seg_id {
-                self.active_seg_file
-                    .sync_all()
+                history_dir
+                    .sync_file(&self.active_seg_file)
                     .map_err(|e| StoreError::Custom(e.to_string()))
             } else {
                 let (exp_id, min_len) = self
@@ -2478,7 +2615,7 @@ impl WriterState {
                 let msg = format!("failed writing WAL sync barrier seq={seq}: {e}");
                 return Err(self.poison(msg));
             }
-            if let Err(e) = self.active_wal_file.sync_all() {
+            if let Err(e) = history_dir.sync_file(&self.active_wal_file) {
                 let msg = format!("failed to fsync WAL wal-{:06}.log: {e}", self.active_wal_id);
                 return Err(self.poison(msg));
             }
@@ -2746,6 +2883,7 @@ impl EthrexDbChainHistory {
                 dir_handle,
                 IndexState::default(),
                 RecoveryInfo {
+                    manifest_version: MANIFEST_VERSION,
                     min_wal_id: 0,
                     active_seg_id: 0,
                     active_wal_id: 0,
@@ -2906,12 +3044,14 @@ impl EthrexDbChainHistory {
                                     history_dir_handle.entry_display(&active_seg_name).display()
                                 ))
                             })?;
-                        active_seg_file.sync_all().map_err(|e| {
-                            StoreError::Custom(format!(
-                                "failed fsyncing active segment {} after tail reclaim: {e}",
-                                history_dir_handle.entry_display(&active_seg_name).display()
-                            ))
-                        })?;
+                        history_dir_handle
+                            .sync_file(&active_seg_file)
+                            .map_err(|e| {
+                                StoreError::Custom(format!(
+                                    "failed fsyncing active segment {} after tail reclaim: {e}",
+                                    history_dir_handle.entry_display(&active_seg_name).display()
+                                ))
+                            })?;
                         Ok(())
                     })();
                     let _ = flock(&active_seg_file, FlockOperation::Unlock);
@@ -3044,12 +3184,14 @@ impl EthrexDbChainHistory {
                         history_dir_handle.entry_display(&active_wal_name).display()
                     ))
                 })?;
-            active_wal_file.sync_all().map_err(|e| {
-                StoreError::Custom(format!(
-                    "failed fsyncing recovered WAL {}: {e}",
-                    history_dir_handle.entry_display(&active_wal_name).display()
-                ))
-            })?;
+            history_dir_handle
+                .sync_file(&active_wal_file)
+                .map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed fsyncing recovered WAL {}: {e}",
+                        history_dir_handle.entry_display(&active_wal_name).display()
+                    ))
+                })?;
             verify_recovery_files(new_wal_len)?;
             last_durable_identity = write_durable_mark_atomic(
                 &history_dir_handle,
@@ -3067,12 +3209,14 @@ impl EthrexDbChainHistory {
             active_wal_len = new_wal_len;
             next_seq = new_next_seq;
         } else if recovery.needs_recovery_durable_mark_update {
-            active_wal_file.sync_all().map_err(|e| {
-                StoreError::Custom(format!(
-                    "failed fsyncing recovered WAL {}: {e}",
-                    history_dir_handle.entry_display(&active_wal_name).display()
-                ))
-            })?;
+            history_dir_handle
+                .sync_file(&active_wal_file)
+                .map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed fsyncing recovered WAL {}: {e}",
+                        history_dir_handle.entry_display(&active_wal_name).display()
+                    ))
+                })?;
             verify_recovery_files(active_wal_len)?;
             last_durable_identity = write_durable_mark_atomic(
                 &history_dir_handle,
@@ -3088,12 +3232,14 @@ impl EthrexDbChainHistory {
                 None,
             )?;
         } else if recovery.replayed_any_wal_frames {
-            active_wal_file.sync_all().map_err(|e| {
-                StoreError::Custom(format!(
-                    "failed fsyncing recovered WAL {}: {e}",
-                    history_dir_handle.entry_display(&active_wal_name).display()
-                ))
-            })?;
+            history_dir_handle
+                .sync_file(&active_wal_file)
+                .map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed fsyncing recovered WAL {}: {e}",
+                        history_dir_handle.entry_display(&active_wal_name).display()
+                    ))
+                })?;
             verify_recovery_files(active_wal_len)?;
         }
 
@@ -3118,7 +3264,9 @@ impl EthrexDbChainHistory {
         #[cfg(not(unix))]
         fsync_dir(datadir)?;
 
-        let manifest_clean = active_wal_len == 0 && !recovery.replayed_any_wal_frames;
+        let old_manifest = recovery.manifest_version < MANIFEST_VERSION;
+        let manifest_clean =
+            active_wal_len == 0 && !recovery.replayed_any_wal_frames && !old_manifest;
         let cache_budget = block_cache_size.clamp(MIN_VALUE_CACHE_BYTES, MAX_VALUE_CACHE_BYTES);
         let sst_cache_budget =
             block_cache_size.clamp(MIN_VALUE_CACHE_BYTES, DEFAULT_SST_BLOCK_CACHE_BYTES);
@@ -3131,7 +3279,7 @@ impl EthrexDbChainHistory {
             sst_cache_budget,
         ));
 
-        Ok(Self {
+        let history = Self {
             inner: Arc::new(PureRustHistoryInner {
                 datadir: datadir.to_path_buf(),
                 history_dir: history_dir_handle,
@@ -3173,7 +3321,23 @@ impl EthrexDbChainHistory {
                 active_snapshots: AtomicUsize::new(0),
                 exclusive_datadir_lock: std::sync::OnceLock::new(),
             }),
-        })
+        };
+        if old_manifest {
+            // Binaries that wrote this version know neither the canonical rows that may be staged
+            // above the head nor the marker for them, and would take such rows for canonical. They
+            // refuse the current version, so it has to be on disk before the first of those rows.
+            // Otherwise that takes until the next compaction.
+            let mut writer = history.inner.writer.lock().map_err(|_| {
+                StoreError::Custom("chain history writer lock poisoned".to_string())
+            })?;
+            history.inner.compact_manifest_locked(&mut writer)?;
+            tracing::info!(
+                from = recovery.manifest_version,
+                to = MANIFEST_VERSION,
+                "Upgraded the chain history manifest; older versions of ethrex can no longer open this database"
+            );
+        }
+        Ok(history)
     }
 
     pub(crate) fn value_cache_stats(&self) -> (usize, usize) {
@@ -3239,6 +3403,7 @@ impl PureRustHistoryInner {
             .lock()
             .map_err(|_| StoreError::Custom("chain history writer lock poisoned".to_string()))?;
         writer.check_not_poisoned()?;
+        self.history_dir.check_not_tainted_here()?;
 
         if ops.is_empty() {
             if let Some(hook) = pre_commit {
@@ -3580,6 +3745,7 @@ impl PureRustHistoryInner {
         force_flush_mem: bool,
     ) -> Result<(), StoreError> {
         writer.check_not_poisoned()?;
+        self.history_dir.check_not_tainted_here()?;
         let snapshot = {
             let idx = self.index.read().map_err(|_| {
                 StoreError::Custom("chain history index read lock poisoned".to_string())
@@ -4294,6 +4460,7 @@ impl StorageBackend for EthrexDbChainHistory {
                 StoreError::Custom("chain history writer lock poisoned".to_string())
             })?;
         writer.check_not_poisoned()?;
+        self.inner.history_dir.check_not_tainted_here()?;
 
         // Validate destination and pin its ancestor directory descriptor BEFORE creating ANY
         // directory on disk: rejects non-empty existing directories (including RocksDB or
@@ -4459,6 +4626,7 @@ impl EthrexDbChainHistory {
     ) -> Result<crate::backend::chain_history::StagedHistoryCheckpoint, StoreError> {
         use rustix::fs::{FlockOperation, Mode, OFlags, flock, fstat, fsync, openat};
         writer.check_not_poisoned()?;
+        self.inner.history_dir.check_not_tainted_here()?;
         self.inner.compact_manifest_locked(writer)?;
 
         let compacted_index = {
@@ -5599,6 +5767,28 @@ pub struct PureRustHistoryHealth {
 pub fn inspect_pure_rust_history_readonly(
     datadir: &Path,
 ) -> Result<Option<PureRustHistoryHealth>, StoreError> {
+    inspect_history(datadir, Some(MAX_READONLY_FULL_SEGMENT_CRC_BYTES))
+}
+
+/// [`inspect_pure_rust_history_readonly`] that always reads every record, however many there are.
+pub fn scrub_pure_rust_history(
+    datadir: &Path,
+) -> Result<Option<PureRustHistoryHealth>, StoreError> {
+    inspect_history(datadir, None)
+}
+
+/// [`scrub_pure_rust_history`] of a history that has to exist.
+pub fn verify_pure_rust_history_readonly(
+    datadir: &Path,
+) -> Result<PureRustHistoryHealth, StoreError> {
+    scrub_pure_rust_history(datadir)?
+        .ok_or_else(|| StoreError::Custom("missing pure history".into()))
+}
+
+fn inspect_history(
+    datadir: &Path,
+    max_segment_bytes: Option<u64>,
+) -> Result<Option<PureRustHistoryHealth>, StoreError> {
     let history_dir = datadir.join(CHAIN_HISTORY_SUBDIR);
     let history_dir_handle = match fs::symlink_metadata(&history_dir) {
         Ok(meta) => {
@@ -5635,7 +5825,7 @@ pub fn inspect_pure_rust_history_readonly(
                 &history_dir_handle,
                 &index,
                 &rec,
-                Some(MAX_READONLY_FULL_SEGMENT_CRC_BYTES),
+                max_segment_bytes,
                 "read-only health check",
             )?;
             let segment_count = rec.seg_physical_lengths.len();
@@ -5711,11 +5901,16 @@ pub fn inspect_pure_rust_history_readonly(
 fn is_known_pure_rust_history_entry_name(name: &str) -> bool {
     matches!(
         name,
-        FORMAT_ID_FILENAME
-            | "manifest.bin"
-            | "manifest.bin.tmp"
-            | DURABLE_MARK_FILENAME
-            | "durable.bin.tmp"
+        "manifest.bin.tmp" | "durable.bin.tmp" | TAINT_FILENAME
+    ) || is_pure_rust_history_snapshot_file(name)
+}
+
+/// True only for canonical, persistent file basenames in chain_history.
+/// Temporary publication files must never travel with a snapshot.
+pub fn is_pure_rust_history_snapshot_file(name: &str) -> bool {
+    matches!(
+        name,
+        FORMAT_ID_FILENAME | "manifest.bin" | DURABLE_MARK_FILENAME
     ) || is_canonical_u32_name(name, "seg-", ".dat").is_some()
         || is_canonical_u64_name(name, "wal-", ".log").is_some()
         || is_canonical_u64_name(name, "idx-", ".sst").is_some()
@@ -6488,6 +6683,24 @@ fn validate_pure_rust_history_dir_non_unix(
 pub(crate) fn open_pure_rust_history_read_only_view(
     datadir: &Path,
 ) -> Result<Option<Arc<dyn StorageReadView>>, StoreError> {
+    let views = open_history_read_only_views(datadir, [MAX_RECORD_VALUE_BYTES], false)?;
+    Ok(views.map(|[view]| view))
+}
+
+/// Views of history files that are not trusted, one per limit on the size of the values that it
+/// loads. The limit holds however many keys point to the same value.
+pub(crate) fn open_untrusted_history_views<const N: usize>(
+    datadir: &Path,
+    max_value_bytes: [u32; N],
+) -> Result<Option<[Arc<dyn StorageReadView>; N]>, StoreError> {
+    open_history_read_only_views(datadir, max_value_bytes, true)
+}
+
+fn open_history_read_only_views<const N: usize>(
+    datadir: &Path,
+    max_value_bytes: [u32; N],
+    strict: bool,
+) -> Result<Option<[Arc<dyn StorageReadView>; N]>, StoreError> {
     let history_dir = datadir.join(CHAIN_HISTORY_SUBDIR);
     let history_dir_handle = match fs::symlink_metadata(&history_dir) {
         Ok(meta) => {
@@ -6517,19 +6730,18 @@ pub(crate) fn open_pure_rust_history_read_only_view(
             continue;
         }
         let (index, _) = attempt?;
-        let pool = Arc::new(SegmentReaderPool::new(
-            history_dir_handle.clone(),
-            MIN_VALUE_CACHE_BYTES,
-        ));
-        let sst_pool = Arc::new(SstReaderPool::new(
-            history_dir_handle,
-            MIN_VALUE_CACHE_BYTES,
-        ));
-        return Ok(Some(Arc::new(PureRustReadView {
-            owner: None,
-            segments: pool,
-            ssts: sst_pool,
-            snapshot: index,
+        let sst_pool = SstReaderPool::new(history_dir_handle.clone(), MIN_VALUE_CACHE_BYTES);
+        let sst_pool = Arc::new(if strict { sst_pool.strict() } else { sst_pool });
+        return Ok(Some(max_value_bytes.map(|limit| {
+            let mut pool =
+                SegmentReaderPool::new(history_dir_handle.clone(), MIN_VALUE_CACHE_BYTES);
+            pool.max_value_bytes = limit.min(MAX_RECORD_VALUE_BYTES);
+            Arc::new(PureRustReadView {
+                owner: None,
+                segments: Arc::new(pool),
+                ssts: Arc::clone(&sst_pool),
+                snapshot: index.clone(),
+            }) as Arc<dyn StorageReadView>
         })));
     }
     Err(StoreError::Custom(format!(
@@ -7858,6 +8070,7 @@ struct ManifestMeta {
     next_seq: u64,
     active_seg_id: u32,
     next_sst_id: u64,
+    version: u32,
 }
 
 fn decode_manifest(bytes: &[u8]) -> Result<(IndexState, ManifestMeta), StoreError> {
@@ -8031,6 +8244,7 @@ fn decode_manifest(bytes: &[u8]) -> Result<(IndexState, ManifestMeta), StoreErro
     Ok((
         index,
         ManifestMeta {
+            version,
             next_wal_id,
             next_seq,
             active_seg_id,
@@ -8646,6 +8860,7 @@ fn verify_format_id_with_identity(
 }
 
 struct RecoveryInfo {
+    manifest_version: u32,
     min_wal_id: u64,
     active_seg_id: u32,
     active_wal_id: u64,
@@ -8687,6 +8902,7 @@ fn load_and_recover_state(
     history_dir: &HistoryDirHandle,
     allow_tail_truncate: bool,
 ) -> Result<(IndexState, RecoveryInfo), StoreError> {
+    history_dir.check_not_tainted()?;
     // Verify format identity, `manifest.bin`, and `durable.bin` strictly via `history_dir`.
     let format_id_identity = verify_format_id_with_identity(history_dir)?;
 
@@ -9318,7 +9534,7 @@ fn load_and_recover_state(
                         wdisp.display()
                     ))
                 })?;
-                wal_file.sync_all().map_err(|e| {
+                history_dir.sync_file(&wal_file).map_err(|e| {
                     StoreError::Custom(format!(
                         "failed fsyncing truncated WAL {}: {e}",
                         wdisp.display()
@@ -9368,6 +9584,7 @@ fn load_and_recover_state(
     Ok((
         index,
         RecoveryInfo {
+            manifest_version: meta.version,
             min_wal_id,
             active_seg_id,
             active_wal_id,
@@ -9419,9 +9636,15 @@ fn verify_indexed_segment_records(
         history_dir.clone(),
         MIN_VALUE_CACHE_BYTES,
     ));
+    // Verified in parts, each in the order of the segments, as Mainnet has tens of millions.
     let mut refs: Vec<ValueLoc> = Vec::new();
+    let verify_full_part = |refs: &mut Vec<ValueLoc>| {
+        if refs.len() < SCRUB_PART_RECORDS {
+            return Ok(());
+        }
+        verify_segment_records(history_dir, info, refs, context)
+    };
     let mut total_live_bytes: u64 = 0;
-
     // Collect & validate every live cold segment reference from BOTH `mem` AND every
     // referenced immutable SST (which simultaneously verifies every SST's Bloom filter,
     // sparse index, and every data block's CRC32C checksum!).
@@ -9435,6 +9658,7 @@ fn verify_indexed_segment_records(
                     return Ok(false);
                 }
                 refs.push(*loc);
+                verify_full_part(&mut refs)?;
             }
         }
         for sst in tbl.ssts() {
@@ -9448,16 +9672,31 @@ fn verify_indexed_segment_records(
                         return Ok(false);
                     }
                     refs.push(loc);
+                    verify_full_part(&mut refs)?;
                 }
             }
         }
     }
+    verify_segment_records(history_dir, info, &mut refs, context)?;
+    Ok(true)
+}
+
+/// Records whose locations [`verify_indexed_segment_records`] holds at once, 24 bytes each.
+const SCRUB_PART_RECORDS: usize = if cfg!(test) { 300 } else { 8 << 20 };
+
+/// Reads and checks these records, and empties the list.
+fn verify_segment_records(
+    history_dir: &HistoryDirHandle,
+    info: &RecoveryInfo,
+    refs: &mut Vec<ValueLoc>,
+    context: &str,
+) -> Result<(), StoreError> {
     refs.sort_unstable_by_key(|loc| (loc.seg_id, loc.offset));
     refs.dedup();
 
     let mut cur_seg: Option<(u32, File)> = None;
     let mut rec_buf: Vec<u8> = Vec::new();
-    for loc in refs {
+    for loc in refs.drain(..) {
         let seg_file = match cur_seg {
             Some((sid, ref mut f)) if sid == loc.seg_id => f,
             _ => {
@@ -9546,7 +9785,7 @@ fn verify_indexed_segment_records(
             )));
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Validates complete staged checkpoint integrity BEFORE atomic publication:
@@ -12379,6 +12618,22 @@ mod tests {
         drop(ckpt_db);
         drop(db);
 
+        // Full scans flush bounded batches. Damage in the first and last batch must both surface.
+        verify_pure_rust_history_readonly(dir.path()).expect("full scan ok");
+        let seg_path = hdir.join(segment_filename(0));
+        let segment = fs::read(&seg_path).expect("read segment");
+        for offset in [segment.len() / 20, segment.len() - 1] {
+            let mut bad = segment.clone();
+            bad[offset] ^= 0xFF;
+            fs::write(&seg_path, &bad).expect("write corrupt segment");
+            assert!(
+                verify_pure_rust_history_readonly(dir.path()).is_err(),
+                "corruption at {offset} must fail the full scan"
+            );
+        }
+        fs::write(&seg_path, &segment).expect("restore segment");
+        verify_pure_rust_history_readonly(dir.path()).expect("restored segment ok");
+
         // 3. Corrupt 1 byte inside an SST data block -> doctor fails closed!
         let sst_name = fs::read_dir(&hdir)
             .expect("readdir")
@@ -12422,6 +12677,147 @@ mod tests {
             !hdir.join("idx-000099.sst").exists(),
             "orphan pre-publish SST must be reclaimed on flush"
         );
+    }
+
+    /// Damage in any part of an index file or record, however much there is to read.
+    #[test]
+    fn a_scrub_has_no_size_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = EthrexDbChainHistory::open_with_sst_tuning_for_test(
+            dir.path(),
+            1024 * 1024,
+            DEFAULT_SEGMENT_ROTATE_BYTES,
+            100,
+            64 * 1024,
+        )
+        .expect("open");
+        for batch in 0..10u32 {
+            let mut tx = db.begin_write().expect("tx");
+            for i in 0..100u32 {
+                let key = [batch.to_be_bytes(), i.to_be_bytes()].concat();
+                tx.put(HEADERS, &key, &[7; 200]).expect("put");
+            }
+            tx.commit().expect("commit");
+        }
+        db.flush().expect("flush");
+        drop(db);
+        let limited = || inspect_history(dir.path(), Some(1_000));
+        let health = scrub_pure_rust_history(dir.path()).expect("clean");
+        let health = health.expect("a history");
+        assert!(health.full_segment_crc_verified && health.sst_count > 0);
+        let health = limited().expect("clean").expect("a history");
+        assert!(!health.full_segment_crc_verified);
+
+        let history = dir.path().join(CHAIN_HISTORY_SUBDIR);
+        for entry in fs::read_dir(history).expect("history") {
+            let path = entry.expect("entry").path();
+            let is_sst = path.extension().is_some_and(|ext| ext == "sst");
+            let is_segment = path.ends_with("seg-000000.dat");
+            if !is_sst && !is_segment {
+                continue;
+            }
+            let clean = fs::read(&path).expect("read");
+            // Not the last bytes of the index file, which every start reads.
+            for at in [20, clean.len() / 3, clean.len() / 2, clean.len() * 4 / 5] {
+                let mut damaged = clean.clone();
+                damaged[at] ^= 0x10;
+                fs::write(&path, &damaged).expect("write");
+                assert!(
+                    scrub_pure_rust_history(dir.path()).is_err(),
+                    "{} at {at} of {}",
+                    path.display(),
+                    clean.len()
+                );
+            }
+            fs::write(&path, &clean).expect("write");
+        }
+        scrub_pure_rust_history(dir.path()).expect("clean again");
+    }
+
+    /// A failed sync must also stop the next process, which could read what the disk lost from memory.
+    #[test]
+    fn a_history_with_a_failed_sync_is_not_opened_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let history = dir.path().join(CHAIN_HISTORY_SUBDIR);
+        let put = |db: &EthrexDbChainHistory, key: &[u8]| {
+            let mut tx = db.begin_write().expect("tx");
+            tx.put(HEADERS, key, &[7; 100]).expect("put");
+            tx.commit().expect("commit");
+        };
+        let db = EthrexDbChainHistory::open(dir.path(), 1024 * 1024).expect("open");
+        put(&db, b"synced");
+        db.flush().expect("flush");
+        put(&db, b"lost");
+        let tainted_path = db.inner.history_dir.path.clone();
+        FAIL_SYNC_IN.lock().expect("lock").push(tainted_path);
+        let inode = db.inner.history_dir.inode().expect("inode");
+        assert!(db.sync_wal().is_err());
+        assert!(db.sync_wal().is_err(), "the writer goes on");
+        drop(db);
+
+        let marker = history.join(TAINT_FILENAME);
+        assert_eq!(fs::read(&marker).expect("marker"), TAINT_TEXT);
+        let refused = || {
+            let open = EthrexDbChainHistory::open(dir.path(), 1024 * 1024).err();
+            let inspect = inspect_pure_rust_history_readonly(dir.path()).err();
+            for err in [open, inspect] {
+                let err = err.expect("it must be refused").to_string();
+                assert!(err.contains("may not have reached the disk"), "{err}");
+            }
+        };
+        refused();
+        // In another process, and in this one if the marker could not be written.
+        assert!(TAINTED_DIRS.lock().expect("lock").remove(&inode));
+        refused();
+        fs::remove_file(&marker).expect("remove");
+        TAINTED_DIRS.lock().expect("lock").insert(inode);
+        refused();
+
+        // The operator checked the disk.
+        TAINTED_DIRS.lock().expect("lock").remove(&inode);
+        let db = EthrexDbChainHistory::open(dir.path(), 1024 * 1024).expect("open");
+        let view = db.begin_read().expect("read");
+        assert!(view.get(HEADERS, b"synced").expect("get").is_some());
+        drop(view);
+        drop(db);
+
+        // Or gives the history up.
+        fs::write(&marker, TAINT_TEXT).expect("marker");
+        validate_pure_rust_history_dir_for_wipe(dir.path(), CHAIN_HISTORY_SUBDIR)
+            .expect("a tainted history can be wiped");
+    }
+
+    /// Also when nothing was lost yet, as the files of a compaction that failed are thrown away.
+    #[test]
+    fn no_write_or_copy_goes_on_after_a_failed_directory_sync() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = EthrexDbChainHistory::open(dir.path(), 1024 * 1024).expect("open");
+        let put = || {
+            let mut tx = db.begin_write()?;
+            tx.put(HEADERS, b"key", &[7; 100])?;
+            tx.commit()
+        };
+        put().expect("put");
+        // So that the next one is of a compaction.
+        db.sync_wal().expect("sync");
+        let path = db.inner.history_dir.path.clone();
+        let inode = db.inner.history_dir.inode().expect("inode");
+        FAIL_DIR_SYNC_IN.lock().expect("lock").push(path);
+        assert!(db.flush().is_err());
+        assert!(FAIL_DIR_SYNC_IN.lock().expect("lock").is_empty());
+        let copy = tempfile::tempdir().expect("tempdir");
+        for result in [
+            put(),
+            db.sync_wal(),
+            db.flush(),
+            db.create_checkpoint(&copy.path().join("copy")),
+        ] {
+            let err = result.expect_err("it must be refused").to_string();
+            assert!(err.contains("may not have reached the disk"), "{err}");
+        }
+        // Without the registry this handle still refuses. Another directory can get the inode.
+        assert!(TAINTED_DIRS.lock().expect("lock").remove(&inode));
+        put().expect_err("it must be refused");
     }
 
     #[test]
@@ -12489,6 +12885,10 @@ mod tests {
 
             let reopened = EthrexDbChainHistory::open(dir.path(), 1024 * 1024)
                 .expect("open v2 datadir cleanly");
+            // The version is new before anything is written, so that older binaries refuse it.
+            let manifest = dir.path().join(CHAIN_HISTORY_SUBDIR).join("manifest.bin");
+            let mraw = fs::read(manifest).expect("read manifest after open");
+            assert_eq!(mraw[4..8], MANIFEST_VERSION.to_le_bytes());
             let r = reopened.begin_read().expect("read");
             assert_eq!(
                 r.get(HEADERS, b"v2-inline").expect("get").as_deref(),

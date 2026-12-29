@@ -36,7 +36,8 @@ type PeekCodeRef<'db> = (Option<&'db Code>, Option<(Address, u64)>);
 
 /// Fast inline check for whether a bytecode slice could be an EIP-7702 delegation indicator
 /// (`0xef0100 || 20-byte address`, always exactly 23 bytes). 99.9%+ of contract code has
-/// `len != 23`, turning the hot-path check into a single integer comparison.
+/// `len != 23`, turning the hot-path check into a single integer comparison. It does not look at
+/// the fork: [`peek_delegation_cold`] does, and treats the bytes as ordinary code before Prague.
 #[inline(always)]
 fn code_might_be_delegation(bytes: &[u8]) -> bool {
     const DELEGATION_LEN: usize = 23;
@@ -52,16 +53,28 @@ fn peek_delegation_cold<'db>(
     substate: &Substate,
     fork: Fork,
 ) -> Result<PeekCodeRef<'db>, VMError> {
-    if !code_has_delegation(code.code())? {
+    if !code_has_delegation(code.code(), fork)? {
         return Ok(((!code.is_empty()).then_some(code), None));
     }
-    let auth_address = get_authorized_address_from_code(code.code())?;
+    let auth_address = get_authorized_address_from_code(code.code(), fork)?;
     let access_cost = if substate.is_address_accessed(&auth_address) {
         gas_cost::WARM_ADDRESS_ACCESS_COST
     } else {
         gas_cost::cold_account_access_cost(fork)
     };
     Ok((None, Some((auth_address, access_cost))))
+}
+
+/// Localize a ready target only on its first insertion in the VM. Direct
+/// targets and resolved EIP-7702 delegates share this path. Neither a cached
+/// handle nor a pending JUMPDEST scan is copied here.
+#[inline]
+fn insert_call_target<'db>(
+    entry: std::collections::hash_map::VacantEntry<'db, H256, Code>,
+    store: &dyn Database,
+) -> Result<&'db Code, InternalError> {
+    let code = store.get_account_code(*entry.key())?;
+    Ok(entry.insert(code.into_call_target()))
 }
 
 /// Cold path for uncached CALL target code loading from `store` into `db.codes`.
@@ -73,8 +86,7 @@ fn peek_code_vacant_cold<'db>(
     substate: &Substate,
     fork: Fork,
 ) -> Result<PeekCodeRef<'db>, VMError> {
-    let code = store.get_account_code(*entry.key())?;
-    let code_ref = entry.insert(code);
+    let code_ref = insert_call_target(entry, store)?;
     if !code_might_be_delegation(code_ref.code()) {
         return Ok(((!code_ref.is_empty()).then_some(code_ref), None));
     }
@@ -140,7 +152,14 @@ fn resolve_call_delegation_split(
     };
     match auth_code_hash {
         Some(ch) => {
-            let code = GeneralizedDatabase::get_code_split(&mut db.codes, db.store.as_ref(), ch)?;
+            // Resolve exactly one delegation. Do not interpret the delegate's
+            // own code as another indicator or charge another account access.
+            let code = match db.codes.entry(ch) {
+                std::collections::hash_map::Entry::Occupied(entry) => &*entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    insert_call_target(entry, db.store.as_ref())?
+                }
+            };
             Ok((!code.is_empty()).then_some(ch))
         }
         None => Ok(None),

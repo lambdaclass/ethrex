@@ -12,6 +12,7 @@ build = "build.rs"
 [dependencies]
 ethrex-blockchain.workspace = true
 ethrex-common.workspace = true
+ethrex-clone = { path = "../../tooling/clone", optional = true, features = ["datadir"] }
 ethrex-config.workspace = true
 ethrex-crypto = { workspace = true, default-features = true }
 ethrex-dev = { path = "../../crates/blockchain/dev", optional = true }
@@ -29,6 +30,7 @@ ethrex-rlp.workspace = true
 ethrex-rpc.workspace = true
 ethrex-sdk = { workspace = true, optional = true }
 ethrex-storage.workspace = true
+ethrex-quote-engine = { workspace = true, optional = true }
 ethrex-storage-rollup = { workspace = true, optional = true }
 ethrex-vm.workspace = true
 tikv-jemallocator = { version = "0.6.0", optional = true, features = [
@@ -78,6 +80,11 @@ tikv-jemallocator = { version = "0.6.0", optional = true, features = [
 name = "ethrex"
 path = "./ethrex.rs"
 
+# Needs a copy of a datadir, so nothing runs it by itself.
+[[example]]
+name = "quote_costs"
+required-features = ["quote"]
+
 [lib]
 name = "ethrex"
 path = "./lib.rs"
@@ -107,7 +114,7 @@ c-kzg = [
   "ethrex-rpc/c-kzg",
 ]
 metrics = ["ethrex-blockchain/metrics", "ethrex-l2?/metrics", "ethrex-p2p/metrics"]
-ethrexdb = ["ethrex-storage/ethrexdb", "ethrex-p2p/ethrexdb", "ethrex-blockchain/ethrexdb", "ethrex-fork?/ethrexdb"]
+ethrexdb = ["dep:ethrex-clone", "ethrex-storage/ethrexdb", "ethrex-p2p/ethrexdb", "ethrex-blockchain/ethrexdb", "ethrex-fork?/ethrexdb"]
 jemalloc = ["dep:tikv-jemallocator"]
 jemalloc_profiling = [
   "jemalloc",
@@ -120,6 +127,8 @@ sync-test = ["ethrex-p2p/sync-test"]
 # partial state kept current with block access lists, with EIP-8440 execution chain proofs.
 fork = ["dep:ethrex-fork"]
 partial = ["dep:ethrex-partial"]
+# Swap quotes and routes from the node's own pools (`--quote.pairs`, `quote_*`).
+quote = ["dep:ethrex-quote-engine", "ethrex-rpc/quote"]
 
 l2 = [
   "ethrexdb",
@@ -156,10 +165,13 @@ serde_json = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 
 [dev-dependencies]
+jsonwebtoken.workspace = true
 axum.workspace = true
 ethrex-blockchain = { workspace = true, features = ["testing"] }
 ethrex-storage = { workspace = true, features = ["testing"] }
 ethrex-trie.workspace = true
+ring = "0.17"
+sha2.workspace = true
 tempfile.workspace = true
 
 [lints]

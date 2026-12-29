@@ -1388,6 +1388,8 @@ pub struct PrewarmHeaderEnv {
     pub base_blob_fee_per_gas: Option<U256>,
     pub coinbase: Address,
     pub prev_randao: H256,
+    /// EIP-7843 slot number, `None` before Amsterdam.
+    pub slot_number: Option<u64>,
 }
 
 impl PrewarmHeaderEnv {
@@ -1407,6 +1409,7 @@ impl PrewarmHeaderEnv {
             base_blob_fee_per_gas,
             coinbase: header.coinbase,
             prev_randao: header.prev_randao,
+            slot_number: header.slot_number,
         }
     }
 }
@@ -2150,8 +2153,8 @@ pub struct WarmedTx {
     /// holds `coinbase`'s expected non-balance invariants and intermediate overflow bound so
     /// `holds()` can verify replay soundness without requiring an exact balance match.
     coinbase_touch: Option<CoinbaseTouchCheck>,
-    /// Block-header opcodes (`COINBASE`, `TIMESTAMP`, `PREVRANDAO`, `GASLIMIT`) observed during
-    /// execution, used to validate pre-slot mempool-warmed transactions.
+    /// Block-header opcodes (`COINBASE`, `TIMESTAMP`, `PREVRANDAO`, `GASLIMIT`, `SLOTNUM`)
+    /// observed during execution, used to validate pre-slot mempool-warmed transactions.
     env_reads: BlockEnvReads,
     /// Addresses whose cold-access gas check ran out of gas before `get_account` ran (EIP-3651
     /// soundness guard when `header.coinbase != prewarm_env.coinbase`).
@@ -2700,23 +2703,23 @@ impl WarmedTx {
 
     /// Static header-only compatibility check for pre-slot mempool-warmed transactions.
     /// Returns `true` for all in-block warmed transactions (`prewarm_env == None`).
-    /// For pre-slot transactions, verifies deterministic block fields (`number`,
+    /// For pre-slot transactions, verifies `fork`, deterministic block fields (`number`,
     /// `base_fee_per_gas`, `excess_blob_gas`, effective `base_blob_fee_per_gas`),
     /// `tx.gas_limit <= header.gas_limit`, every observed block-env opcode (`TIMESTAMP`,
-    /// `GASLIMIT`, `PREVRANDAO`, `COINBASE`), and EIP-3651 warm-coinbase isolation whenever
-    /// `header.coinbase != env.coinbase`.
+    /// `GASLIMIT`, `PREVRANDAO`, `COINBASE`, `SLOTNUM`), and EIP-3651 warm-coinbase isolation
+    /// whenever `header.coinbase != env.coinbase`.
     fn prewarm_env_compatible(
         &self,
         header: &BlockHeader,
         base_blob_fee_per_gas: Option<U256>,
         tx: &Transaction,
-        fork: Option<Fork>,
+        fork: Fork,
     ) -> bool {
         let Some(env) = self.prewarm_env else {
             return true;
         };
         if header.parent_hash != env.parent_hash
-            || fork.is_some_and(|f| f != env.fork)
+            || fork != env.fork
             || header.number != env.number
             || header.base_fee_per_gas != env.base_fee_per_gas
             || header.excess_blob_gas != env.excess_blob_gas
@@ -2729,6 +2732,9 @@ impl WarmedTx {
             return false;
         }
         if self.env_reads.used_gaslimit && header.gas_limit != env.gas_limit {
+            return false;
+        }
+        if self.env_reads.used_slot_number && header.slot_number != env.slot_number {
             return false;
         }
         if self.env_reads.used_prevrandao && header.prev_randao != env.prev_randao {
@@ -2759,6 +2765,7 @@ impl WarmedTx {
         db: &GeneralizedDatabase,
         tx: &Transaction,
         header: &BlockHeader,
+        fork: Fork,
         base_blob_fee_per_gas: Option<U256>,
         same_parent_store: bool,
     ) -> Result<bool, EvmError> {
@@ -2766,6 +2773,7 @@ impl WarmedTx {
             db,
             tx,
             header,
+            fork,
             base_blob_fee_per_gas,
             same_parent_store,
             false,
@@ -2793,11 +2801,16 @@ impl WarmedTx {
     /// Callers MUST have verified at block entry that every key in `db.initial_accounts_state`
     /// is resident in `db.current_accounts_state` with empty `initial.storage` before passing
     /// `skip_initial_on_miss = true`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the block fields a pre-slot capture is checked against"
+    )]
     fn holds_inner(
         &self,
         db: &GeneralizedDatabase,
         tx: &Transaction,
         header: &BlockHeader,
+        fork: Fork,
         base_blob_fee_per_gas: Option<U256>,
         same_parent_store: bool,
         skip_initial_on_miss: bool,
@@ -2812,7 +2825,7 @@ impl WarmedTx {
         if self.sender_nonce != Some(tx.nonce()) {
             return Ok(false);
         }
-        if !self.prewarm_env_compatible(header, base_blob_fee_per_gas, tx, None) {
+        if !self.prewarm_env_compatible(header, base_blob_fee_per_gas, tx, fork) {
             return Ok(false);
         }
         let check_initial = !skip_initial_on_miss || db.has_evicted_current_accounts();
@@ -8904,12 +8917,7 @@ impl WarmedTxs {
             if tx.cached_sender().is_none() {
                 tx.seed_sender_from_global_cache_verified(crypto);
             }
-            if !warmed.prewarm_env_compatible(
-                header,
-                base_blob_fee_per_gas,
-                tx,
-                Some(evm_config.fork),
-            ) {
+            if !warmed.prewarm_env_compatible(header, base_blob_fee_per_gas, tx, evm_config.fork) {
                 return None;
             }
             let entry = self.slots.get(pos)?;
@@ -15777,15 +15785,15 @@ impl LEVM {
             let accepted_warmed: Option<WarmedTx> = if let Some(warmed_ref) = reusable {
                 let (first_tx, has_in_flight_wave2) = warmed_ref.take_canonical_or_wait(tx_idx);
                 if let Some(w) = first_tx {
-                    let ok = w.prewarm_env.is_none_or(|env| env.fork == evm_config.fork)
-                        && w.holds_inner(
-                            db,
-                            tx,
-                            &block.header,
-                            base_blob_fee_per_gas,
-                            same_parent_store,
-                            true,
-                        )?;
+                    let ok = w.holds_inner(
+                        db,
+                        tx,
+                        &block.header,
+                        evm_config.fork,
+                        base_blob_fee_per_gas,
+                        same_parent_store,
+                        true,
+                    )?;
                     if ok {
                         if has_in_flight_wave2 {
                             warmed_ref.confirm_claimed_after_holds(tx_idx);
@@ -15806,16 +15814,15 @@ impl LEVM {
                         );
                         if has_in_flight_wave2 {
                             if let Some(w2) = warmed_ref.wait_in_flight_after_reject(tx_idx) {
-                                let ok2 =
-                                    w2.prewarm_env.is_none_or(|env| env.fork == evm_config.fork)
-                                        && w2.holds_inner(
-                                            db,
-                                            tx,
-                                            &block.header,
-                                            base_blob_fee_per_gas,
-                                            same_parent_store,
-                                            true,
-                                        )?;
+                                let ok2 = w2.holds_inner(
+                                    db,
+                                    tx,
+                                    &block.header,
+                                    evm_config.fork,
+                                    base_blob_fee_per_gas,
+                                    same_parent_store,
+                                    true,
+                                )?;
                                 warmed_ref.record_holds_outcome(
                                     ok2,
                                     w2.is_rewarm,
@@ -15845,15 +15852,15 @@ impl LEVM {
             let accepted_warmed: Option<WarmedTx> =
                 match reusable.and_then(|warmed| warmed.take_canonical(tx_idx)) {
                     Some(w)
-                        if w.prewarm_env.is_none_or(|env| env.fork == evm_config.fork)
-                            && w.holds_inner(
-                                db,
-                                tx,
-                                &block.header,
-                                base_blob_fee_per_gas,
-                                same_parent_store,
-                                true,
-                            )? =>
+                        if w.holds_inner(
+                            db,
+                            tx,
+                            &block.header,
+                            evm_config.fork,
+                            base_blob_fee_per_gas,
+                            same_parent_store,
+                            true,
+                        )? =>
                     {
                         Some(w)
                     }
@@ -23792,11 +23799,23 @@ impl LEVM {
         adjust_disabled_base_fee(&mut env);
 
         let converted_tx = generic_tx_to_transaction(tx)?;
-        let mut vm = vm_from_generic(&converted_tx, env, db, vm_type, crypto, stateless_validator)?;
-
-        vm.execute()
-            .map(|value| value.into())
-            .map_err(VMError::into)
+        // Reuse only cleared, bounded buffers. The database, environment,
+        // transaction and validator remain specific to this simulation.
+        let mut scratch = BlockExecScratchGuard::take_with_caps(4, 64 * 1024);
+        let vm_type = adjust_disabled_l2_fees(&env, vm_type);
+        let mut vm = VM::new_with_scratch(
+            env,
+            db,
+            &converted_tx,
+            LevmCallTracer::disabled(),
+            vm_type,
+            crypto,
+            stateless_validator,
+            scratch.get_mut(),
+        )?;
+        let result = vm.execute();
+        vm.reclaim_into_scratch(scratch.get_mut());
+        result.map(Into::into).map_err(VMError::into)
     }
 
     /// EIP-8141 mempool validation-prefix simulation (local peer policy, never
@@ -27135,8 +27154,16 @@ mod reuse_tests {
         header: &BlockHeader,
         same_parent_store: bool,
     ) -> bool {
-        w.holds_inner(db, tx, header, Some(U256::one()), same_parent_store, true)
-            .unwrap()
+        w.holds_inner(
+            db,
+            tx,
+            header,
+            Fork::Prague,
+            Some(U256::one()),
+            same_parent_store,
+            true,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -27887,18 +27914,21 @@ mod reuse_tests {
         ));
 
         // Exact parent_hash and fork pass.
-        assert!(w.prewarm_env_compatible(&hdr, Some(blob_fee), &tx(4), Some(Fork::Prague)));
-        assert!(w.holds(&db(), &tx(4), &hdr, Some(blob_fee), true).unwrap());
+        assert!(w.prewarm_env_compatible(&hdr, Some(blob_fee), &tx(4), Fork::Prague));
+        assert!(
+            w.holds(&db(), &tx(4), &hdr, Fork::Prague, Some(blob_fee), true)
+                .unwrap()
+        );
 
         // Fork mismatch fails.
-        assert!(!w.prewarm_env_compatible(&hdr, Some(blob_fee), &tx(4), Some(Fork::Osaka)));
+        assert!(!w.prewarm_env_compatible(&hdr, Some(blob_fee), &tx(4), Fork::Osaka));
 
         // Sibling parent_hash fails both `prewarm_env_compatible` and `holds`.
         let mut sibling = hdr;
         sibling.parent_hash = H256::repeat_byte(0x22);
-        assert!(!w.prewarm_env_compatible(&sibling, Some(blob_fee), &tx(4), Some(Fork::Prague)));
+        assert!(!w.prewarm_env_compatible(&sibling, Some(blob_fee), &tx(4), Fork::Prague));
         assert!(
-            !w.holds(&db(), &tx(4), &sibling, Some(blob_fee), true)
+            !w.holds(&db(), &tx(4), &sibling, Fork::Prague, Some(blob_fee), true)
                 .unwrap()
         );
     }
@@ -27952,7 +27982,10 @@ mod reuse_tests {
         real_header.prev_randao = H256::repeat_byte(0xbb);
         let w = make_prewarmed(BlockEnvReads::default());
         let mut d = db();
-        assert!(w.holds(&d, &tx(4), &real_header, blob_fee, false).unwrap());
+        assert!(
+            w.holds(&d, &tx(4), &real_header, evm_cfg.fork, blob_fee, false)
+                .unwrap()
+        );
         w.apply(&mut d, new_builder, false, None).unwrap();
         assert_eq!(
             d.current_accounts_state[&new_builder].info.balance,
@@ -27967,12 +28000,19 @@ mod reuse_tests {
         });
         assert!(
             !w_cb
-                .holds(&db(), &tx(4), &real_header, blob_fee, false)
+                .holds(&db(), &tx(4), &real_header, evm_cfg.fork, blob_fee, false)
                 .unwrap()
         );
         assert!(
-            w_cb.holds(&db(), &tx(4), &prewarm_header, blob_fee, false)
-                .unwrap()
+            w_cb.holds(
+                &db(),
+                &tx(4),
+                &prewarm_header,
+                evm_cfg.fork,
+                blob_fee,
+                false
+            )
+            .unwrap()
         );
 
         // 3. Rejects when tx touched prewarm coinbase (`coinbase_touch.is_some()`) and builder differs.
@@ -27984,7 +28024,7 @@ mod reuse_tests {
         });
         assert!(
             !w_touch
-                .holds(&db(), &tx(4), &real_header, blob_fee, false)
+                .holds(&db(), &tx(4), &real_header, evm_cfg.fork, blob_fee, false)
                 .unwrap()
         );
 
@@ -27994,14 +28034,14 @@ mod reuse_tests {
         pool_builder.coinbase = pool();
         assert!(
             !make_prewarmed(BlockEnvReads::default())
-                .holds(&db(), &tx(4), &pool_builder, blob_fee, false)
+                .holds(&db(), &tx(4), &pool_builder, evm_cfg.fork, blob_fee, false)
                 .unwrap()
         );
         let mut w_cold_oog = make_prewarmed(BlockEnvReads::default());
         w_cold_oog.cold_checked_addresses.push(new_builder);
         assert!(
             !w_cold_oog
-                .holds(&db(), &tx(4), &real_header, blob_fee, false)
+                .holds(&db(), &tx(4), &real_header, evm_cfg.fork, blob_fee, false)
                 .unwrap()
         );
 
@@ -28014,7 +28054,14 @@ mod reuse_tests {
             .balance = U256::MAX;
         assert!(
             !make_prewarmed(BlockEnvReads::default())
-                .holds(&overflow_db, &tx(4), &real_header, blob_fee, false)
+                .holds(
+                    &overflow_db,
+                    &tx(4),
+                    &real_header,
+                    evm_cfg.fork,
+                    blob_fee,
+                    false
+                )
                 .unwrap()
         );
         let mut w_zero_credit = make_prewarmed(BlockEnvReads::default());
@@ -28023,7 +28070,14 @@ mod reuse_tests {
         nonexist_db.get_account_mut(new_builder).unwrap().exists = false;
         assert!(
             !w_zero_credit
-                .holds(&nonexist_db, &tx(4), &real_header, blob_fee, false)
+                .holds(
+                    &nonexist_db,
+                    &tx(4),
+                    &real_header,
+                    evm_cfg.fork,
+                    blob_fee,
+                    false
+                )
                 .unwrap()
         );
 
@@ -28033,14 +28087,14 @@ mod reuse_tests {
             ..Default::default()
         });
         assert!(
-            w_ts.holds(&db(), &tx(4), &real_header, blob_fee, false)
+            w_ts.holds(&db(), &tx(4), &real_header, evm_cfg.fork, blob_fee, false)
                 .unwrap()
         );
         let mut missed_slot = real_header.clone();
         missed_slot.timestamp += 12;
         assert!(
             !w_ts
-                .holds(&db(), &tx(4), &missed_slot, blob_fee, false)
+                .holds(&db(), &tx(4), &missed_slot, evm_cfg.fork, blob_fee, false)
                 .unwrap()
         );
 
@@ -28050,12 +28104,19 @@ mod reuse_tests {
         });
         assert!(
             !w_rand
-                .holds(&db(), &tx(4), &real_header, blob_fee, false)
+                .holds(&db(), &tx(4), &real_header, evm_cfg.fork, blob_fee, false)
                 .unwrap()
         );
         assert!(
             w_rand
-                .holds(&db(), &tx(4), &prewarm_header, blob_fee, false)
+                .holds(
+                    &db(),
+                    &tx(4),
+                    &prewarm_header,
+                    evm_cfg.fork,
+                    blob_fee,
+                    false
+                )
                 .unwrap()
         );
 
@@ -28067,9 +28128,37 @@ mod reuse_tests {
         diff_gl.gas_limit += 100_000;
         assert!(
             !w_gl
-                .holds(&db(), &tx(4), &diff_gl, blob_fee, false)
+                .holds(&db(), &tx(4), &diff_gl, evm_cfg.fork, blob_fee, false)
                 .unwrap()
         );
+
+        // SLOTNUM, and a different fork even when the transaction read nothing from the header.
+        let w_slot = make_prewarmed(BlockEnvReads {
+            used_slot_number: true,
+            ..Default::default()
+        });
+        let w_none = make_prewarmed(BlockEnvReads::default());
+        let mut diff_slot = real_header.clone();
+        diff_slot.slot_number = Some(7);
+        let mut next_slot = real_header.clone();
+        next_slot.slot_number = Some(8);
+        let mut w_slot7 = make_prewarmed(w_slot.env_reads);
+        w_slot7.prewarm_env.as_mut().unwrap().slot_number = Some(7);
+        for (w, header, fork, expected) in [
+            (&w_slot, &real_header, evm_cfg.fork, true),
+            (&w_slot, &diff_slot, evm_cfg.fork, false),
+            (&w_slot7, &diff_slot, evm_cfg.fork, true),
+            (&w_slot7, &next_slot, evm_cfg.fork, false),
+            (&w_none, &diff_slot, evm_cfg.fork, true),
+            (&w_none, &real_header, Fork::Osaka, false),
+        ] {
+            assert_ne!(evm_cfg.fork, Fork::Osaka);
+            assert_eq!(
+                w.holds(&db(), &tx(4), header, fork, blob_fee, false)
+                    .unwrap(),
+                expected
+            );
+        }
 
         // 7. Rejects deterministic header mismatches (`base_fee_per_gas`, effective
         // `base_blob_fee_per_gas` across custom BPO schedules, `tx.gas_limit() > header.gas_limit`).
@@ -28077,13 +28166,13 @@ mod reuse_tests {
         diff_bf.base_fee_per_gas = Some(2_000_000_000);
         assert!(
             !make_prewarmed(BlockEnvReads::default())
-                .holds(&db(), &tx(4), &diff_bf, blob_fee, false)
+                .holds(&db(), &tx(4), &diff_bf, evm_cfg.fork, blob_fee, false)
                 .unwrap()
         );
         for other_fee in [blob_fee.map(|fee| fee + U256::one()), None] {
             assert!(
                 !make_prewarmed(BlockEnvReads::default())
-                    .holds(&db(), &tx(4), &real_header, other_fee, false)
+                    .holds(&db(), &tx(4), &real_header, evm_cfg.fork, other_fee, false)
                     .unwrap()
             );
         }
@@ -28096,7 +28185,7 @@ mod reuse_tests {
         });
         assert!(
             !make_prewarmed(BlockEnvReads::default())
-                .holds(&db(), &big_tx, &tiny_gl, blob_fee, false)
+                .holds(&db(), &big_tx, &tiny_gl, evm_cfg.fork, blob_fee, false)
                 .unwrap()
         );
 
@@ -30142,7 +30231,7 @@ mod reuse_tests {
                 let mut replay_db = GeneralizedDatabase::new(store.clone());
                 assert!(
                     warmed_tx
-                        .holds(&replay_db, &tx, &hdr, blob_fee, true)
+                        .holds(&replay_db, &tx, &hdr, Fork::Prague, blob_fee, true)
                         .unwrap(),
                     "holds() must succeed on unmodified parent state ({fork:?}, {target:?})"
                 );
@@ -30156,7 +30245,7 @@ mod reuse_tests {
                     funded.exists = true;
                     assert!(
                         !warmed_tx
-                            .holds(&conflicted_db, &tx, &hdr, blob_fee, true)
+                            .holds(&conflicted_db, &tx, &hdr, Fork::Prague, blob_fee, true)
                             .unwrap(),
                         "funding ephemeral CREATE2 address before replay must invalidate holds()"
                     );
@@ -30314,8 +30403,15 @@ mod reuse_tests {
                 );
                 let mut replay_predep_db = GeneralizedDatabase::new(store);
                 assert!(
-                    w.holds(&replay_predep_db, &tx_predep, &hdr, blob_fee, true)
-                        .unwrap()
+                    w.holds(
+                        &replay_predep_db,
+                        &tx_predep,
+                        &hdr,
+                        Fork::Prague,
+                        blob_fee,
+                        true
+                    )
+                    .unwrap()
                 );
                 let (rep_replay, _) = w
                     .apply(&mut replay_predep_db, coinbase_addr, true, None)
@@ -37531,7 +37627,14 @@ mod read_ahead_retry_tests {
             let sender = tx.sender(&NativeCrypto).unwrap();
             assert!(
                 warmed
-                    .holds(&db_warmed, tx, &block.header, base_blob_fee, true)
+                    .holds(
+                        &db_warmed,
+                        tx,
+                        &block.header,
+                        Fork::Prague,
+                        base_blob_fee,
+                        true
+                    )
                     .unwrap(),
                 "monster chain tx {} WarmedTx::holds must succeed against predecessor post-state",
                 offset + 1
@@ -38092,7 +38195,7 @@ mod read_ahead_retry_tests {
                 )
                 .unwrap();
                 if let Some(w) = warmed.take(i)
-                    && w.holds(&db_replay, tx, &block.header, blob_fee, true)
+                    && w.holds(&db_replay, tx, &block.header, Fork::Prague, blob_fee, true)
                         .unwrap()
                 {
                     let (rep, _) = w
@@ -38630,7 +38733,7 @@ mod read_ahead_retry_tests {
                 )
                 .unwrap();
                 if let Some(w) = results.take(i)
-                    && w.holds(&db_replay, tx, &block.header, blob_fee, true)
+                    && w.holds(&db_replay, tx, &block.header, Fork::Prague, blob_fee, true)
                         .unwrap()
                 {
                     let (rep, _) = w
@@ -38872,7 +38975,7 @@ mod read_ahead_retry_tests {
                 )
                 .unwrap();
                 if let Some(w) = results.take(i)
-                    && w.holds(&db_replay, tx, &block.header, blob_fee, true)
+                    && w.holds(&db_replay, tx, &block.header, Fork::Prague, blob_fee, true)
                         .unwrap()
                 {
                     let (rep, _) = w
@@ -40941,13 +41044,27 @@ mod cross_sender_speculative_forwarding_tests {
         let p_taken = warmed.take_now(0).unwrap();
         assert!(
             p_taken
-                .holds(&canon_db, &tx_p, &header, Some(U256::zero()), true)
+                .holds(
+                    &canon_db,
+                    &tx_p,
+                    &header,
+                    Fork::Prague,
+                    Some(U256::zero()),
+                    true
+                )
                 .unwrap()
         );
         let _ = p_taken.apply(&mut canon_db, coinbase, true, None).unwrap();
         assert!(
             cap_c
-                .holds(&canon_db, &tx_c, &header, Some(U256::zero()), true)
+                .holds(
+                    &canon_db,
+                    &tx_c,
+                    &header,
+                    Fork::Prague,
+                    Some(U256::zero()),
+                    true
+                )
                 .unwrap(),
             "forwarded capture must pass full canonical holds() once producer commits matching value"
         );
@@ -41036,7 +41153,14 @@ mod cross_sender_speculative_forwarding_tests {
         let canon_db = GeneralizedDatabase::new(parent_store.clone());
         assert!(
             !cap_c
-                .holds(&canon_db, &tx_c, &header, Some(U256::zero()), true)
+                .holds(
+                    &canon_db,
+                    &tx_c,
+                    &header,
+                    Fork::Prague,
+                    Some(U256::zero()),
+                    true
+                )
                 .unwrap(),
             "forwarded capture MUST fail holds() when producer reverted and left parent_store unchanged"
         );
@@ -41254,7 +41378,14 @@ mod cross_sender_speculative_forwarding_tests {
         }
         assert!(
             !cap_c
-                .holds(&canon_db, &tx_c, &header, Some(U256::zero()), true)
+                .holds(
+                    &canon_db,
+                    &tx_c,
+                    &header,
+                    Fork::Prague,
+                    Some(U256::zero()),
+                    true
+                )
                 .unwrap(),
             "destroyed account between producer and consumer MUST fail holds()"
         );
@@ -41689,8 +41820,15 @@ mod cross_sender_speculative_forwarding_tests {
                         "production warm_waves capture with used_spec_forward MUST set base_is_parent_store = false"
                     );
                 }
-                if w.holds(&db_replay, &tx, &header, Some(U256::zero()), true)
-                    .unwrap()
+                if w.holds(
+                    &db_replay,
+                    &tx,
+                    &header,
+                    Fork::Prague,
+                    Some(U256::zero()),
+                    true,
+                )
+                .unwrap()
                 {
                     if was_fwd {
                         applied_forwarded += 1;

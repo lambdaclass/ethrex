@@ -498,6 +498,10 @@ pub trait InlineMerkleV2ProofReader: Send + Sync {
 /// Implementations should focus on providing efficient access to the underlying storage
 /// without implementing business logic.
 pub trait StorageBackend: Debug + Send + Sync {
+    fn instant_boot_status(&self) -> Option<serde_json::Value> {
+        None
+    }
+
     /// Removes all data from the specified table.
     fn clear_table(&self, table: &'static str) -> Result<(), StoreError>;
 
@@ -563,6 +567,11 @@ pub trait StorageBackend: Debug + Send + Sync {
 
     /// Optional O(1) native raw-bytecode existence check (e.g. `ethrexdb::CodeSlab::contains`).
     fn contains_raw_code_typed(&self, _code_hash: &[u8; 32]) -> Option<bool> {
+        None
+    }
+
+    /// Shared pure storage-key digests, when the backend uses them.
+    fn slot_hashes(&self) -> Option<&Arc<crate::slot_hashes::SlotHashes>> {
         None
     }
 
@@ -648,6 +657,13 @@ pub trait StorageBackend: Debug + Send + Sync {
         &self,
     ) -> Option<(u64, ethrex_common::H256, ethrex_common::H256)> {
         None
+    }
+
+    /// The last block in the L2 journal at `path`, which is not attached and stays as it is.
+    fn last_block_in_l2_journal(&self, _path: &std::path::Path) -> Result<Option<u64>, StoreError> {
+        Err(StoreError::Custom(
+            "this backend has no L2 journal".to_string(),
+        ))
     }
 
     /// Optional sequencer WAL. Only a writable EthrexDB instance can attach one.
@@ -1233,6 +1249,13 @@ pub trait StorageBackend: Debug + Send + Sync {
         None
     }
 
+    /// Offline-only: reads every page of the state file and checks that each one is used exactly
+    /// once or free. `deep` also checks the anchors and recomputes the state root, which includes
+    /// [`Self::verify_inline_merkle_v2`]. No-op on backends without such a file.
+    fn audit_state_pages(&self, _deep: bool) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Offline-only scan for contracts referring to unavailable bytecode.
     fn verify_live_account_code(&self) -> Result<(), StoreError> {
         Ok(())
@@ -1682,6 +1705,12 @@ pub trait StorageWriteBatch: Send {
     /// Currently used for `TRANSACTION_LOCATIONS`. Calling on a table without
     /// a registered merge function is an error.
     fn merge(&mut self, table: &'static str, key: &[u8], operand: &[u8]) -> Result<(), StoreError>;
+
+    /// Lets the backend put off making the bytecodes of this batch durable, if it holds nothing else. They
+    /// can be read after `commit`, but a crash may lose them until
+    /// [`StorageBackend::flush_code_slab`], so nothing durable may rely on them before. For bulk loads
+    /// such as snap sync, as each flush also writes the index of all stored bytecodes.
+    fn defer_code_flush(&mut self) {}
 
     /// Commits all changes made in this transaction.
     fn commit(&mut self) -> Result<(), StoreError>;

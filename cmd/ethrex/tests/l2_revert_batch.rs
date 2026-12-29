@@ -366,6 +366,75 @@ async fn the_blocks_after_the_batch_are_deleted() {
     }
 }
 
+/// A sequencer writes a block to its journal before the block is in the chain. After a crash in
+/// between, the next start would bring back a block that was meant to be deleted.
+#[tokio::test]
+async fn nothing_is_deleted_if_only_the_journal_has_a_later_block() {
+    for journaled in [false, true] {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let store = open_blockchain(dir.path()).await;
+        let genesis = store.get_block_header(0).expect("genesis");
+        let mut parent_hash = genesis.expect("genesis").hash();
+        let state_root = store.inline_merkle_v2_head_root().expect("root");
+        let mut blocks = vec![parent_hash];
+        for number in 1..=4 {
+            let header = BlockHeader {
+                number,
+                parent_hash,
+                state_root,
+                ..Default::default()
+            };
+            let block = Block::new(header, Default::default());
+            if number == 4 {
+                let journal = dir.path().join("ethrexdb.journal");
+                store.attach_l2_journal(&journal, true).expect("journal");
+                if !journaled {
+                    break;
+                }
+            }
+            store
+                .commit_flat_v2_block(
+                    number - 1,
+                    parent_hash,
+                    state_root,
+                    number,
+                    block.hash(),
+                    None,
+                    &[],
+                )
+                .expect("state");
+            if number == 4 {
+                store
+                    .append_l2_journal(&block.header, &block.encode_to_vec())
+                    .expect("journal");
+                break;
+            }
+            parent_hash = block.hash();
+            blocks.push(parent_hash);
+            store.add_block(block).await.expect("block");
+            store
+                .forkchoice_update(vec![(number, parent_hash)], number, parent_hash, None, None)
+                .await
+                .expect("head");
+        }
+        store.shutdown().await.expect("shutdown");
+        drop(store);
+        create_batches_of(dir.path(), &blocks).await;
+
+        let output = revert_batch(dir.path(), &[&DELETE_BLOCKS[..], &["3"]].concat(), &[]);
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), !journaled, "{output:?}");
+        assert_eq!(
+            stderr.contains("journal is present"),
+            journaled,
+            "{output:?}"
+        );
+        assert_eq!(last_batch(dir.path()).await, Some(3));
+        assert_eq!(chain(dir.path()).await, (3, blocks));
+    }
+}
+
 /// With the blocks of another chain, the ones after the batch aren't the ones that go on from it.
 #[tokio::test]
 async fn nothing_is_deleted_if_the_last_block_of_the_batch_is_another_one() {

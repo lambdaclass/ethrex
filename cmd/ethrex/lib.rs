@@ -11,6 +11,7 @@ pub mod l2;
 pub mod labs_self_heal;
 #[cfg(feature = "partial")]
 pub mod partial;
+#[cfg(feature = "ethrexdb")]
 pub mod pgo_train;
 pub mod utils;
 

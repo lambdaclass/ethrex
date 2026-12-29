@@ -148,11 +148,17 @@ async fn server_shutdown(
     // closures, plus all admitted blocking snap serving jobs, to exit before flushing
     // storage. Enforce Auth-RPC, payload-builder, and snap-serving drain results at the
     // flush boundary so `store.shutdown()` does not overlap those drained subsystems.
-    let (payload_drained, snap_drained, warm_start_drained) = tokio::join!(
+    let (payload_drained, snap_drained, warm_start_drained, follower_drained) = tokio::join!(
         blockchain.cancel_and_drain_payload_builds(Duration::from_secs(5)),
         p2p_context.drain_snap_serving(Duration::from_secs(5)),
         blockchain.drain_warm_start_db_reads(Duration::from_secs(5)),
+        blockchain.drain_built_block_follower(Duration::from_secs(5)),
     );
+    if !follower_drained {
+        tracing::warn!(
+            "Read-only quoting did not finish within shutdown drain budget; proceeding with database durability flush"
+        );
+    }
     if !payload_drained {
         tracing::error!(
             "Active payload-building blocking work did not finish within shutdown drain budget; skipping database flush to avoid overlapping live storage access"
@@ -337,6 +343,12 @@ fn resolve_rayon_thread_count_override(
 fn main() -> eyre::Result<()> {
     let _ = ethrex_metrics::init_boot_instant();
     let (CLI { opts, command, .. }, runtime_config) = CLI::parse_with_config()?;
+
+    // Offline snapshots must never start networking, migrate a datadir or load node keys.
+    #[cfg(feature = "ethrexdb")]
+    if let Some(ethrex::cli::Subcommand::Clone(command)) = command {
+        return ethrex::cli::run_clone(command, &opts.self_heal_config);
+    }
 
     // Dispatch synchronous read-only `ethrex doctor` BEFORE Rayon/Tokio threadpool setup so
     // invalid runtime env vars (`TOKIO_WORKER_THREADS=0`, excessive `RAYON_NUM_THREADS`, etc.)

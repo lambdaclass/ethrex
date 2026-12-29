@@ -3271,6 +3271,10 @@ async fn classify_execution(
             warn!(%block_hash, %block_number, "Database error executing block: {error}");
             Err(RpcErr::Internal(error))
         }
+        Err(error) if error.is_invalid_block() && storage.follower_stop_signal().is_some() => {
+            storage.require_verified_invalidity()?;
+            Err(RpcErr::Internal(error.to_string()))
+        }
         // A block already on our canonical chain was validated when it joined it, so a
         // failed re-execution means the parent state we rebuilt for it is wrong, not that
         // the block is. Recording it as bad would make us reject our own canonical chain
@@ -3530,6 +3534,10 @@ fn validate_fork(timestamp: u64, fork: Fork, context: &RpcApiContext) -> Result<
 }
 
 async fn get_payload(payload_id: u64, context: &RpcApiContext) -> Result<PayloadBundle, RpcErr> {
+    context
+        .storage
+        .require_block_production()
+        .map_err(|e| RpcErr::Internal(e.to_string()))?;
     info!(
         id = %format!("{:#018x}", payload_id),
         "Requested payload with"

@@ -42,6 +42,7 @@
 //! blockchain.add_transaction_to_mempool(tx).await?;
 //! ```
 
+pub mod built_blocks;
 pub mod call_bundle;
 pub mod constants;
 pub mod error;
@@ -2580,6 +2581,8 @@ pub struct Blockchain {
     /// Maps payload IDs to either completed payloads or in-progress build tasks.
     /// Kept around in case consensus requests the same payload twice.
     pub payloads: Arc<TokioMutex<Vec<(u64, PayloadOrTask)>>>,
+    /// Where the builder leaves each block it keeps, for one follower inside the node.
+    built_blocks: built_blocks::BuiltBlocks,
     /// Persistent thread pool for merkleization workers.
     /// 17 threads: 16 shard workers + 1 watcher/coordination.
     ///
@@ -3470,6 +3473,7 @@ struct FcuMaintenanceState {
 struct ValidatedTxHeadContext {
     header_no: BlockNumber,
     header: BlockHeader,
+    fork: Fork,
     chain_id: u64,
     is_frame_tx: bool,
     tx_cost: U256,
@@ -3949,14 +3953,16 @@ struct V2Wave1BridgeEarly {
 
 #[cfg(feature = "rayon")]
 struct V2Wave1PrefetchBridge {
+    slot_hashes: Option<Arc<ethrex_storage::slot_hashes::SlotHashes>>,
     fast_handle: std::sync::OnceLock<Arc<dyn ethrex_storage::api::InlineMerkleV2PrefetchHandle>>,
     early: std::sync::Mutex<V2Wave1BridgeEarly>,
 }
 
 #[cfg(feature = "rayon")]
 impl V2Wave1PrefetchBridge {
-    fn new() -> Self {
+    fn new(store: &Store) -> Self {
         Self {
+            slot_hashes: store.slot_hashes().cloned(),
             fast_handle: std::sync::OnceLock::new(),
             early: std::sync::Mutex::new(V2Wave1BridgeEarly::default()),
         }
@@ -4146,7 +4152,12 @@ impl V2Wave1PrefetchSink {
                     h
                 }
             };
-            hashed_slots.push((acct_hash, keccak(slot).0));
+            let slot_hash = self
+                .bridge
+                .slot_hashes
+                .as_ref()
+                .map_or_else(|| keccak(slot).0, |table| table.digest(&slot));
+            hashed_slots.push((acct_hash, slot_hash));
         }
         if self.is_stopped() {
             return;
@@ -4899,6 +4910,7 @@ impl Blockchain {
             reorg_in_progress: AtomicBool::new(false),
             deep_reorg_gate: Arc::default(),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
+            built_blocks: Default::default(),
             options: blockchain_opts,
             merkle_pool: Arc::new(OnceLock::new()),
             merkle_coord: OnceLock::new(),
@@ -4943,6 +4955,7 @@ impl Blockchain {
             reorg_in_progress: AtomicBool::new(false),
             deep_reorg_gate: Arc::default(),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
+            built_blocks: Default::default(),
             options,
             merkle_pool: Arc::new(OnceLock::new()),
             merkle_coord: OnceLock::new(),
@@ -5008,6 +5021,7 @@ impl Blockchain {
             reorg_in_progress: AtomicBool::new(false),
             deep_reorg_gate: Arc::default(),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
+            built_blocks: Default::default(),
             options,
             merkle_pool: Arc::new(OnceLock::new()),
             merkle_coord: OnceLock::new(),
@@ -5023,6 +5037,19 @@ impl Blockchain {
             stream_hub: OnceLock::new(),
             witness_sync: OnceLock::new(),
         }
+    }
+
+    /// The blocks that the node builds from now on for `engine_getPayload`, each time it has a
+    /// better one. Only the first caller gets them: they are not public before they are proposed,
+    /// so the node has to pick who follows them when it starts.
+    pub fn follow_built_blocks(&self) -> Option<built_blocks::BuiltBlockFeed> {
+        self.built_blocks.follow()
+    }
+
+    /// Waits for the follower of [`Self::follow_built_blocks`] to finish what it is reading from
+    /// the store, and lets it start nothing more. Whether it was done in time.
+    pub async fn drain_built_block_follower(&self, timeout: Duration) -> bool {
+        self.built_blocks.drain(timeout).await
     }
 
     /// Attach a [`streams::StreamHub`] to this [`Blockchain`] once at startup (`--stream.enabled`).
@@ -5659,12 +5686,16 @@ impl Blockchain {
         // nothing an earlier transaction changed. Witness collection executes every
         // transaction itself: a result taken from the warmer was read beneath the witness
         // log, which would miss those reads. The warmer still runs, filling the cache.
-        let warmed_owned =
-            (cfg!(feature = "rayon") && bal.is_none() && !collect_witness).then(|| {
-                Arc::new(ethrex_vm::backends::levm::WarmedTxs::new_pooled(
-                    block.body.transactions.len(),
-                ))
-            });
+        // With neither transactions nor an access list there is no speculative
+        // work. System calls and withdrawals still execute and stream their
+        // changes to the merkleizer through the normal commit gate.
+        let run_warmer =
+            cfg!(feature = "rayon") && (bal.is_some() || !block.body.transactions.is_empty());
+        let warmed_owned = (run_warmer && bal.is_none() && !collect_witness).then(|| {
+            Arc::new(ethrex_vm::backends::levm::WarmedTxs::new_pooled(
+                block.body.transactions.len(),
+            ))
+        });
         let warmed = warmed_owned.as_deref();
         // Register parent store identity synchronously BEFORE spawning the warmer or starting
         // execution so `same_parent_store` is guaranteed true from TX 0 even without prewarm.
@@ -5728,7 +5759,7 @@ impl Blockchain {
 
         let signals = Arc::new(PipelineSignals {
             cancelled: AtomicBool::new(false),
-            warming_done: WarmingSignal::new(!cfg!(feature = "rayon")),
+            warming_done: WarmingSignal::new(!run_warmer),
             queue_length: AtomicUsize::new(0),
         });
         #[cfg(feature = "rayon")]
@@ -5962,67 +5993,69 @@ impl Blockchain {
             // `_warm_cancel_guard` drops FIRST (signaling cancellation + `warmed.finish()`), and
             // `warmer_handle` drops AFTER (joining the warmer and releasing `busy` + all `Arc`s).
             #[cfg(feature = "rayon")]
-            let v2_prefetch_bridge = (self.storage.is_inline_merkle_v2()
+            let v2_prefetch_bridge = (run_warmer
+                && self.storage.is_inline_merkle_v2()
                 && !collect_witness
                 && !merkleizes_synthesized_updates)
-                .then(|| Arc::new(V2Wave1PrefetchBridge::new()));
+                .then(|| Arc::new(V2Wave1PrefetchBridge::new(&self.storage)));
             // The warmer reads the shared cache directly, beneath any witness log.
             #[cfg(feature = "rayon")]
-            let mut warm_handle = Some(
-                (|| -> Result<CoordinatorJobHandle<Option<(Duration, Instant)>>, ChainError> {
-                    let job = WarmerCoordJob {
-                        storage: self.storage.clone(),
-                        parent_state_root: parent_trie_ctx.state_root(),
-                        block: Arc::clone(block),
-                        caching_store: Arc::clone(&caching_store),
-                        vm_type: vm.vm_type,
-                        signals: Arc::clone(&signals),
-                        trie_warm_done: Arc::clone(&trie_warm_done),
-                        v2_prefetch_bridge: v2_prefetch_bridge.clone(),
-                        bal_warmer,
-                        bal_prefetch_enabled: self.options.bal_prefetch_enabled,
-                        bal_parallel_exec_enabled,
-                        bal_cold_sampler: bal_cold_sampler.clone(),
-                        warmed: warmed_owned.clone(),
-                        head_spec_writes: std::mem::take(&mut head_spec_writes),
-                        prewarmed_txs,
-                        seeded_trie_hints,
-                        head_seed_end,
-                        block_fork,
-                        chain_config,
-                        discovery,
-                    };
-                    let pending_job = match PersistentCoordinator::get_or_spawn(
-                        &self.warmer_coord,
-                        "warmer-coord",
-                        run_warmer_coord_job,
-                    ) {
-                        Some(coord) => match coord.try_dispatch(job) {
-                            Ok(handle) => return Ok(handle),
-                            Err(job) => job,
-                        },
-                        None => job,
-                    };
-                    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-                    let fallback = std::thread::Builder::new()
-                        .name("block_executor_warmer".to_string())
-                        .spawn(move || {
-                            ethrex_common::utils::seed_inherited_baseline_affinity(
-                                inherited_baseline,
-                            );
-                            let _ = reply_tx.send(run_warmer_coord_job(pending_job));
+            let mut warm_handle = run_warmer
+                .then(
+                    || -> Result<CoordinatorJobHandle<Option<(Duration, Instant)>>, ChainError> {
+                        let job = WarmerCoordJob {
+                            storage: self.storage.clone(),
+                            parent_state_root: parent_trie_ctx.state_root(),
+                            block: Arc::clone(block),
+                            caching_store: Arc::clone(&caching_store),
+                            vm_type: vm.vm_type,
+                            signals: Arc::clone(&signals),
+                            trie_warm_done: Arc::clone(&trie_warm_done),
+                            v2_prefetch_bridge: v2_prefetch_bridge.clone(),
+                            bal_warmer,
+                            bal_prefetch_enabled: self.options.bal_prefetch_enabled,
+                            bal_parallel_exec_enabled,
+                            bal_cold_sampler: bal_cold_sampler.clone(),
+                            warmed: warmed_owned.clone(),
+                            head_spec_writes: std::mem::take(&mut head_spec_writes),
+                            prewarmed_txs,
+                            seeded_trie_hints,
+                            head_seed_end,
+                            block_fork,
+                            chain_config,
+                            discovery,
+                        };
+                        let pending_job = match PersistentCoordinator::get_or_spawn(
+                            &self.warmer_coord,
+                            "warmer-coord",
+                            run_warmer_coord_job,
+                        ) {
+                            Some(coord) => match coord.try_dispatch(job) {
+                                Ok(handle) => return Ok(handle),
+                                Err(job) => job,
+                            },
+                            None => job,
+                        };
+                        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                        let fallback = std::thread::Builder::new()
+                            .name("block_executor_warmer".to_string())
+                            .spawn(move || {
+                                ethrex_common::utils::seed_inherited_baseline_affinity(
+                                    inherited_baseline,
+                                );
+                                let _ = reply_tx.send(run_warmer_coord_job(pending_job));
+                            })
+                            .map_err(|e| {
+                                ChainError::Custom(format!("Failed to spawn warmer thread: {e}"))
+                            })?;
+                        Ok(CoordinatorJobHandle {
+                            reply_rx: Some(reply_rx),
+                            busy: None,
+                            fallback_handle: Some(fallback),
                         })
-                        .map_err(|e| {
-                            ChainError::Custom(format!("Failed to spawn warmer thread: {e}"))
-                        })?;
-                    Ok(CoordinatorJobHandle {
-                        reply_rx: Some(reply_rx),
-                        busy: None,
-                        fallback_handle: Some(fallback),
-                    })
-                })(),
-            )
-            .transpose()?;
+                    },
+                )
+                .transpose()?;
 
             // Guarantee the warmer (including Wave-2 conflict re-warming) is cancelled and woken
             // if dispatching the merkleizer fails, execution returns early, or anything panics.
@@ -10638,6 +10671,8 @@ impl Blockchain {
                 stream_account_updates,
             )
         });
+        #[cfg(feature = "bench-profile")]
+        let store_start = Instant::now();
         let result = self.store_block_arc_with_depth_and_parent_root(
             sized_block.into_block(),
             account_updates_list,
@@ -10645,6 +10680,8 @@ impl Blockchain {
             commit_depth,
             parent_state_root,
         );
+        #[cfg(feature = "bench-profile")]
+        ethrex_common::bench_profile::STORE.add(store_start.elapsed());
         if result.is_ok() {
             v2_rollback_guard.disarm();
             if let (Some(hub), Some(block_data)) = (self.stream_hub.get(), pending_stream_block) {
@@ -10721,6 +10758,13 @@ impl Blockchain {
                 instants[5],
                 stored,
             ];
+            #[cfg(feature = "bench-profile")]
+            {
+                use ethrex_common::bench_profile::{DRAIN, TRIE, VM};
+                VM.add(vm_exec_end_instant.saturating_duration_since(exec_start_instant));
+                TRIE.add(instants[7].saturating_duration_since(instants[5]));
+                DRAIN.add(instants[7].saturating_duration_since(instants[6]));
+            }
             let timings =
                 PipelineTimings::from_instants(gas_used, setup_start, warmer_timing, instants);
             let source = if payload_telemetry.is_payload {
@@ -12391,6 +12435,7 @@ impl Blockchain {
         Ok(Some(ValidatedTxHeadContext {
             header_no,
             header,
+            fork,
             chain_id: config.chain_id,
             is_frame_tx,
             tx_cost,
@@ -12424,7 +12469,9 @@ impl Blockchain {
 
             // EIP-3607: reject txs from senders with deployed code, unless
             // the code is an EIP-7702 delegation designation (the account is
-            // still an EOA in spirit, just pointing at delegate code).
+            // still an EOA in spirit, just pointing at delegate code). Before
+            // Prague there are no delegations and the same bytes are ordinary
+            // code, so execution rejects the sender too.
             //
             // Frame transactions are exempt: EIP-8141 ("Transaction
             // origination") explicitly does NOT apply the EIP-3607 restriction
@@ -12442,7 +12489,9 @@ impl Blockchain {
                     .storage
                     .get_code_metadata(sender_acc_info.code_hash)?
                     .map(|m| m.length);
-                let is_delegation = if metadata_len == Some(EIP7702_DELEGATED_CODE_LEN as u64) {
+                let is_delegation = if ctx.fork >= Fork::Prague
+                    && metadata_len == Some(EIP7702_DELEGATED_CODE_LEN as u64)
+                {
                     // Metadata says the code is delegation-shaped; if the
                     // bytecode is then missing from the store, the DB is
                     // inconsistent — surface that as `StoreError` instead of

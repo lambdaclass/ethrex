@@ -1481,6 +1481,8 @@ pub struct SnapFlatStaging {
     /// overlay flush is in flight outside the shard write lock, even when quiescent). Storage needs
     /// no counterpart: in-flight storage entries stay visible in `StorageShard::flushing_overlay`.
     acct_phys_epoch: [AtomicU64; SHARD_COUNT],
+    /// Raised with every change of an account, see [`Self::account_gen`].
+    account_gen: AtomicU64,
 }
 
 fn io_err(msg: impl Into<String>) -> SyncError {
@@ -1680,6 +1682,7 @@ impl SnapFlatStaging {
             retired_committed_files: Mutex::new(Vec::new()),
             byte_shard_gen: std::array::from_fn(|_| AtomicU64::new(0)),
             acct_phys_epoch: std::array::from_fn(|_| AtomicU64::new(0)),
+            account_gen: AtomicU64::new(0),
         })
     }
 
@@ -1852,6 +1855,7 @@ impl SnapFlatStaging {
             retired_committed_files: Mutex::new(Vec::new()),
             byte_shard_gen: std::array::from_fn(|_| AtomicU64::new(0)),
             acct_phys_epoch: std::array::from_fn(|_| AtomicU64::new(0)),
+            account_gen: AtomicU64::new(0),
         }))
     }
 
@@ -1977,6 +1981,17 @@ impl SnapFlatStaging {
             .filter(|r| r.max_account >= lo && r.min_account <= hi)
             .count();
         Ok((accounts, storage))
+    }
+
+    /// Differs from an earlier value if any account was written, replaced or deleted since. Changes of
+    /// storage slots do not count.
+    pub fn account_gen(&self) -> u64 {
+        self.account_gen.load(Ordering::SeqCst)
+    }
+
+    /// Call under the write lock of the shard, together with the change.
+    fn bump_account_gen(&self) {
+        self.account_gen.fetch_add(1, Ordering::SeqCst);
     }
 
     #[inline]
@@ -2538,6 +2553,16 @@ impl SnapFlatStaging {
         Ok(())
     }
 
+    /// Writes what is only in memory to runs, and syncs every run that is not synced yet.
+    fn sync_all_runs(&self) -> Result<(), SyncError> {
+        self.flush_all_overlays()?;
+        let _drain_guard = self
+            .fd_drain_lock
+            .lock()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+        self.drain_all_shards_unsynced_fds_to_cap(0)
+    }
+
     /// Drain excess retained unsynced writing FDs across ALL 16 account + 16 storage shards down
     /// to `fd_cap` per shard. Acquires only brief leaf shard read/write locks (never `io_locks`),
     /// so it is deadlock-free even when invoked while holding another shard's `io_lock`.
@@ -2988,6 +3013,7 @@ impl SnapFlatStaging {
             guard.runs.sort_by_key(|r| r.seq);
             guard.runs_epoch = guard.runs_epoch.wrapping_add(1);
             self.bump_byte_shard_mask(&touched_bytes);
+            self.bump_account_gen();
             guard.runs.len()
         };
         if let Some(cap) = self.headroom_run_cap_for_runs(runs_len) {
@@ -3175,6 +3201,7 @@ impl SnapFlatStaging {
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
             guard.overlay.insert(account_hash, Some(state));
             self.bump_byte_shard_gen(account_hash.0[0]);
+            self.bump_account_gen();
             guard.overlay.len() >= ACCOUNT_OVERLAY_FLUSH_LIMIT
         };
         if needs_flush {
@@ -3200,6 +3227,7 @@ impl SnapFlatStaging {
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
             guard.overlay.insert(account_hash, Some(state));
             self.bump_byte_shard_gen(account_hash.0[0]);
+            self.bump_account_gen();
             guard.overlay.len() >= ACCOUNT_OVERLAY_FLUSH_LIMIT
         };
         if needs_flush {
@@ -3245,6 +3273,7 @@ impl SnapFlatStaging {
                 }
             }
             self.bump_byte_shard_mask(&touched_bytes);
+            self.bump_account_gen();
             guard.overlay.len() >= ACCOUNT_OVERLAY_FLUSH_LIMIT
         };
         if needs_flush {
@@ -5025,12 +5054,23 @@ impl SnapFlatStaging {
         self.adaptive_shard_wave_width(max_acct_runs, MAX_PARALLEL_ACCOUNT_SCAN_SHARDS)
     }
 
-    /// Populates exact `SubtrieSummary` buckets at depth `max_cache_depth` (clamped to `<= 5`)
-    /// in a single O(1)-RAM pass per shard and propagates bottom-up `depth -> 0` so subsequent
-    /// healing waves update ONLY dirty leaf buckets in O(dirty) time without rescanning shards.
+    /// [`Self::build_account_hash_index_on`] without threads.
+    #[cfg(test)]
     pub fn build_account_hash_index(
         &self,
         max_cache_depth: usize,
+    ) -> Result<(H256, FlatAccountHashIndex), SyncError> {
+        self.build_account_hash_index_on(max_cache_depth, None)
+    }
+
+    /// Populates exact `SubtrieSummary` buckets at depth `max_cache_depth` (clamped to `<= 5`)
+    /// in a single O(1)-RAM pass per shard and propagates bottom-up `depth -> 0` so subsequent
+    /// healing waves update ONLY dirty leaf buckets in O(dirty) time without rescanning shards.
+    /// Scans on `threads`, or one shard after another without them.
+    pub(crate) fn build_account_hash_index_on(
+        &self,
+        max_cache_depth: usize,
+        threads: Option<&rayon::ThreadPool>,
     ) -> Result<(H256, FlatAccountHashIndex), SyncError> {
         let depth = max_cache_depth.min(MAX_FLAT_ACCOUNT_CACHE_DEPTH);
         let mut index = FlatAccountHashIndex::empty(depth);
@@ -5049,55 +5089,55 @@ impl SnapFlatStaging {
             Vec::with_capacity(SHARD_COUNT);
         for wave_start in (0..SHARD_COUNT).step_by(scan_wave_width) {
             let wave_end = wave_start.saturating_add(scan_wave_width).min(SHARD_COUNT);
-            let wave_res: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> = (wave_start
-                ..wave_end)
-                .into_par_iter()
-                .map(|shard| {
-                    let mut iter = self
-                        .open_account_shard_range(shard, H256::zero(), H256::repeat_byte(0xff))?
-                        .peekable();
-                    let mut out = Vec::new();
-                    let mut scratch = SubtrieHashScratch::new();
-                    let mut buf = Vec::with_capacity(512);
-                    while let Some(peek_res) = iter.peek() {
-                        let first_key = match peek_res {
-                            Ok((k, _)) => *k,
-                            Err(_) => {
-                                if let Some(Err(e)) = iter.next() {
-                                    return Err(e);
-                                }
-                                break;
+            let scan = |shard: usize| -> Result<Vec<(usize, SubtrieSummary)>, SyncError> {
+                let mut iter = self
+                    .open_account_shard_range(shard, H256::zero(), H256::repeat_byte(0xff))?
+                    .peekable();
+                let mut out = Vec::new();
+                let mut scratch = SubtrieHashScratch::new();
+                let mut buf = Vec::with_capacity(512);
+                while let Some(peek_res) = iter.peek() {
+                    let first_key = match peek_res {
+                        Ok((k, _)) => *k,
+                        Err(_) => {
+                            if let Some(Err(e)) = iter.next() {
+                                return Err(e);
                             }
-                        };
-                        let bucket_idx = key_prefix_index(first_key, depth);
-                        let mut bucket_iter = std::iter::from_fn(|| match iter.peek() {
-                            Some(Ok((k, _))) if key_prefix_index(*k, depth) == bucket_idx => {
-                                iter.next().map(|res| {
-                                    res.map(|(k, acct)| {
-                                        (
-                                            Nibbles::from_bytes(&k.0).slice(depth, 65),
-                                            acct.encode_to_vec(),
-                                        )
-                                    })
-                                })
-                            }
-                            Some(Err(_)) => iter.next().map(|res| match res {
-                                Err(e) => Err(e),
-                                Ok(_) => unreachable!(),
-                            }),
-                            _ => None,
-                        });
-                        if let Some(node) =
-                            hash_sorted_subtrie_stream_with_scratch(&mut bucket_iter, &mut scratch)?
-                        {
-                            let summary = SubtrieSummary::from_node(node, &mut buf);
-                            out.push((bucket_idx, summary));
+                            break;
                         }
+                    };
+                    let bucket_idx = key_prefix_index(first_key, depth);
+                    let mut bucket_iter = std::iter::from_fn(|| match iter.peek() {
+                        Some(Ok((k, _))) if key_prefix_index(*k, depth) == bucket_idx => {
+                            iter.next().map(|res| {
+                                res.map(|(k, acct)| {
+                                    (
+                                        Nibbles::from_bytes(&k.0).slice(depth, 65),
+                                        acct.encode_to_vec(),
+                                    )
+                                })
+                            })
+                        }
+                        Some(Err(_)) => iter.next().map(|res| match res {
+                            Err(e) => Err(e),
+                            Ok(_) => unreachable!(),
+                        }),
+                        _ => None,
+                    });
+                    if let Some(node) =
+                        hash_sorted_subtrie_stream_with_scratch(&mut bucket_iter, &mut scratch)?
+                    {
+                        let summary = SubtrieSummary::from_node(node, &mut buf);
+                        out.push((bucket_idx, summary));
                     }
-                    Ok(out)
-                })
-                .collect();
-            shard_buckets.extend(wave_res);
+                }
+                Ok(out)
+            };
+            let wave = wave_start..wave_end;
+            shard_buckets.extend(match threads {
+                Some(threads) => threads.install(|| wave.into_par_iter().map(scan).collect()),
+                None => wave.map(scan).collect::<Vec<_>>(),
+            });
         }
 
         let mut buf = Vec::with_capacity(512);
@@ -6361,6 +6401,18 @@ impl ShardedFlatStateSource for SnapStagingShardedSource<'_> {
     }
 }
 
+/// Threads for long parallel work of a sync. In the shared pool it would hold up everything else that
+/// uses it for as long as it takes, up to the peer table, whose requests then time out. `None` if the
+/// threads can not be started: do the work one by one then.
+pub(crate) fn own_threads(name: &'static str, threads: usize) -> Option<rayon::ThreadPool> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .thread_name(move |i| format!("{name}-{i}"))
+        .build()
+        .inspect_err(|err| tracing::warn!(%err, name, "No threads for parallel work"))
+        .ok()
+}
+
 #[derive(Default)]
 struct BgV6ShardQueue {
     /// Quiescent byte-shards grouped as `(weight_bytes, top_shard, byte_shards)` awaiting overlay
@@ -6541,6 +6593,53 @@ impl Drop for StreamingV6BulkCoordinator {
         log_unreported_error();
         drop(session);
         drop(guard);
+    }
+}
+
+/// The scrub of all stored bytecodes on a thread of its own, which is over when this is dropped.
+struct CodeScrub(Option<std::thread::JoinHandle<(Result<(), StoreError>, u64)>>);
+
+impl CodeScrub {
+    fn run(store: &Store) -> (Result<(), StoreError>, u64) {
+        let started = Instant::now();
+        let scrubbed = store.scrub_code_slab_on_disk();
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        (scrubbed, elapsed_ms)
+    }
+
+    fn start(store: Store) -> Self {
+        Self(
+            std::thread::Builder::new()
+                .name("v6-codeslab-scrub".to_string())
+                .spawn(move || Self::run(&store))
+                .ok(),
+        )
+    }
+
+    /// The result of the scrub in `early`, or of one that runs now if there is none.
+    fn finish(early: &Mutex<Option<Self>>, store: &Store) -> (Result<(), StoreError>, u64) {
+        let handle = early
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|scrub| scrub.0.take());
+        match handle {
+            Some(handle) => handle.join().unwrap_or_else(|_| {
+                (
+                    Err(StoreError::Custom("bytecode scrub panicked".to_string())),
+                    0,
+                )
+            }),
+            None => Self::run(store),
+        }
+    }
+}
+
+impl Drop for CodeScrub {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -7379,15 +7478,42 @@ impl StreamingV6BulkCoordinator {
         SyncError,
     > {
         let total_t0 = Instant::now();
+        // Every required bytecode is stored by now and none is written before the activation, so the scrub
+        // can go on beside all that follows.
+        let early_scrub = Mutex::new(
+            reconciled
+                .is_some()
+                .then(|| CodeScrub::start(self.store.clone())),
+        );
         // Step 1: Stop background workers immediately so remaining shards burst at full
         // `max_workers` (32 on UTILITY / 8 on SIGMA) rather than draining at 2–4 threads (or wait
         // for them if they already are that many, see `build_rest_in_background`),
         // and propagate any authoritative staging compaction/durability/reader error fail-closed.
         let drain_t0 = Instant::now();
-        if self.draining {
-            self.join_bg_workers();
-        } else {
-            self.stop_and_join_bg_workers();
+        // Nothing writes to the staging area any more except the workers, which merge runs, so most of
+        // it can be synced while they build. Step 3 syncs what they add.
+        let staging = Arc::clone(&self.staging);
+        let synced = std::thread::scope(|scope| {
+            let sync = std::thread::Builder::new()
+                .name("v6-staging-sync".into())
+                .spawn_scoped(scope, || staging.sync_all_runs())
+                .map_err(|err| io_err(format!("start the sync of the staging area: {err}")));
+            if self.draining {
+                self.join_bg_workers();
+            } else {
+                self.stop_and_join_bg_workers();
+            }
+            sync?.join().unwrap_or(Err(SyncError::FlatStatePoisoned))
+        });
+        // A worker that comes across a file whose sync has failed only knows that it did.
+        if let Err(sync_err) = synced {
+            return Err(match self.take_staging_error() {
+                Ok(()) => sync_err,
+                Err(worker_err) => {
+                    tracing::error!(%sync_err, %worker_err, "Syncing the staging area and building from it failed");
+                    SyncError::more_severe(sync_err, worker_err)
+                }
+            });
         }
         self.take_staging_error()?;
         let drain_ms = u64::try_from(drain_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -7409,15 +7535,7 @@ impl StreamingV6BulkCoordinator {
         // Step 3: Flush overlays, drain retained unsynced FDs, and size the per-shard run limit to
         // live FD headroom for actual `session.max_workers()` (P1-4).
         let compact_t0 = Instant::now();
-        self.staging.flush_all_overlays()?;
-        {
-            let _drain_guard = self
-                .staging
-                .fd_drain_lock
-                .lock()
-                .map_err(|_| SyncError::FlatStatePoisoned)?;
-            self.staging.drain_all_shards_unsynced_fds_to_cap(0)?;
-        }
+        self.staging.sync_all_runs()?;
         let (soft_limit, open_fds) = probe_fd_limits_atomic();
         let planned_workers = session.max_workers();
         let ingest_run_limit = compute_ingest_run_limit_for_workers(
@@ -7529,11 +7647,17 @@ impl StreamingV6BulkCoordinator {
             self.staging
                 .prepare_byte_shards_for_ingest(shard, bytes, ingest_run_limit)
         };
-        if ingest_run_limit >= MAX_INGEST_RUNS_PER_SHARD {
-            remaining_by_top
-                .par_iter()
-                .enumerate()
-                .try_for_each(prepare_shard)?;
+        let threads = (ingest_run_limit >= MAX_INGEST_RUNS_PER_SHARD
+            && !remaining_shards.is_empty())
+        .then(|| own_threads("v6-prepare", rayon::current_num_threads()))
+        .flatten();
+        if let Some(threads) = threads {
+            threads.install(|| {
+                remaining_by_top
+                    .par_iter()
+                    .enumerate()
+                    .try_for_each(prepare_shard)
+            })?;
         } else {
             remaining_by_top
                 .iter()
@@ -7702,12 +7826,13 @@ impl StreamingV6BulkCoordinator {
             let burst_staging_err_ref: &Arc<Mutex<Option<SyncError>>> = &burst_staging_err;
             let scrub_err_ref: &Mutex<Option<SyncError>> = &scrub_err;
             let scrub_ms_ref: &AtomicU64 = &scrub_ms_atomic;
+            let early_scrub_ref = &early_scrub;
 
             std::thread::scope(|scope| {
                 let abort_flag_scrub = &abort_flag;
                 let run_scrub = move || {
-                    let t0 = Instant::now();
-                    if let Err(err) = store_ref.scrub_code_slab_on_disk() {
+                    let (scrubbed, elapsed_ms) = CodeScrub::finish(early_scrub_ref, store_ref);
+                    if let Err(err) = scrubbed {
                         abort_flag_scrub.store(true, Ordering::Release);
                         if let Ok(mut slot) = scrub_err_ref.lock()
                             && slot.is_none()
@@ -7717,10 +7842,7 @@ impl StreamingV6BulkCoordinator {
                             )));
                         }
                     }
-                    scrub_ms_ref.store(
-                        u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
-                        Ordering::Release,
-                    );
+                    scrub_ms_ref.store(elapsed_ms, Ordering::Release);
                 };
                 let scrub_handle = std::thread::Builder::new()
                     .name("v6-codeslab-scrub".to_string())
@@ -7825,13 +7947,13 @@ impl StreamingV6BulkCoordinator {
         } else {
             // All 256 shards were pre-built cleanly: still run mandatory uncached on-disk
             // `CodeSlab::scrub_all()` right before stitching/publication.
-            let scrub_t0 = Instant::now();
-            self.store.scrub_code_slab_on_disk().map_err(|err| {
+            let (scrubbed, elapsed_ms) = CodeScrub::finish(&early_scrub, &self.store);
+            scrubbed.map_err(|err| {
                 SyncError::FileSystem(format!(
                     "ethrexdb CodeSlab integrity scrub failed before pivot activation: {err}"
                 ))
             })?;
-            u64::try_from(scrub_t0.elapsed().as_millis()).unwrap_or(u64::MAX)
+            elapsed_ms
         };
         let burst_ms = u64::try_from(burst_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -15988,5 +16110,62 @@ mod tests {
         st.acct_phys_epoch[2].fetch_add(1, Ordering::SeqCst);
         assert!(st.byte_shard_has_pending_overlay(0x26));
         assert!(!st.byte_shard_has_pending_overlay(0x36));
+    }
+
+    #[test]
+    fn only_changes_of_accounts_make_an_early_root_outdated() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = SnapFlatStaging::open_fresh(dir.path().join("staging")).unwrap();
+        let acct = H256::repeat_byte(0x25);
+        let shard = shard_for_account(acct);
+        let state = |nonce| AccountState {
+            nonce,
+            ..Default::default()
+        };
+        let root = |st: &SnapFlatStaging| st.build_account_hash_index(2).unwrap().0;
+        let mut last = (st.account_gen(), root(&st));
+        let mut changed = |what: &str| {
+            let now = (st.account_gen(), root(&st));
+            assert_ne!(now.0, last.0, "{what}: generation");
+            assert_ne!(now.1, last.1, "{what}: root");
+            last = now;
+        };
+
+        st.write_account_batch(shard, vec![(acct, state(1))])
+            .unwrap();
+        changed("batch");
+        st.upsert_account(acct, state(2)).unwrap();
+        changed("upsert");
+        st.upsert_account_releasing_caches(
+            &mut AccountShardReaderCache::new(),
+            &mut StorageShardReaderCache::new(),
+            acct,
+            state(3),
+        )
+        .unwrap();
+        changed("upsert with caches");
+        st.delete_account_range(acct, acct, None, |_| Ok(()))
+            .unwrap();
+        changed("delete");
+
+        st.upsert_account(acct, state(4)).unwrap();
+        let before = (st.account_gen(), root(&st));
+        let slot = H256::repeat_byte(0x77);
+        st.upsert_slot(acct, slot, U256::one()).unwrap();
+        st.write_storage_batch(shard, vec![(acct, slot, U256::from(2))])
+            .unwrap();
+        st.clear_accounts_storage_for_replacement_batch(shard, &[acct])
+            .unwrap();
+        st.sync_all_runs().unwrap();
+        assert_eq!((st.account_gen(), root(&st)), before);
+        st.write_storage_batch(shard, vec![(acct, slot, U256::from(3))])
+            .unwrap();
+        st.sync_all_runs().unwrap();
+        let accounts = st.account_shards[shard].read().unwrap();
+        let storage = st.storage_shards[shard].read().unwrap();
+        assert!(!accounts.runs.is_empty());
+        assert!(accounts.runs.iter().all(|r| r.pending_sync_file.is_none()));
+        assert!(!storage.runs.is_empty());
+        assert!(storage.runs.iter().all(|r| r.pending_sync_file.is_none()));
     }
 }

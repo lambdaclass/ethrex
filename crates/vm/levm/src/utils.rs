@@ -223,17 +223,22 @@ pub fn word_to_address(word: U256) -> Address {
 
 // ================== EIP-7702 related functions =====================
 
-pub fn code_has_delegation(code: &[u8]) -> Result<bool, VMError> {
+/// Whether `code` is an EIP-7702 delegation at `fork`.
+///
+/// Before Prague `0xef0100 || address` is ordinary code: it could be deployed before EIP-3541
+/// (London), or set in a genesis allocation or a state override. Calling it halts on `0xef`,
+/// and its account is a contract for EIP-3607.
+pub fn code_has_delegation(code: &[u8], fork: Fork) -> Result<bool, VMError> {
     // Delegate to the canonical predicate in `ethrex-common` so the
     // EIP-7702 designation check (`0xef0100 || address`, exactly 23 bytes)
-    // has a single source of truth. Signature kept as `&[u8]` for callers.
-    Ok(ethrex_common::types::is_eip7702_delegation(code))
+    // has a single source of truth.
+    Ok(ethrex_common::types::is_eip7702_delegation(code) && fork >= Fork::Prague)
 }
 
 /// Gets the address inside the bytecode if it has been
 /// delegated as the EIP7702 determines.
-pub fn get_authorized_address_from_code(code: &[u8]) -> Result<Address, VMError> {
-    if code_has_delegation(code)? {
+pub fn get_authorized_address_from_code(code: &[u8], fork: Fork) -> Result<Address, VMError> {
+    if code_has_delegation(code, fork)? {
         let address_bytes = &code
             .get(SET_CODE_DELEGATION_BYTES.len()..)
             .ok_or(InternalError::Slicing)?;
@@ -866,7 +871,7 @@ fn eip7702_peek_delegation_with_code_hash(
         return Ok((None, None));
     }
     let bytecode = db.get_code(code_hash)?;
-    if !code_has_delegation(bytecode.code())? {
+    if !code_has_delegation(bytecode.code(), fork)? {
         return Ok((
             if bytecode.is_empty() {
                 None
@@ -876,7 +881,7 @@ fn eip7702_peek_delegation_with_code_hash(
             None,
         ));
     }
-    let auth_address = get_authorized_address_from_code(bytecode.code())?;
+    let auth_address = get_authorized_address_from_code(bytecode.code(), fork)?;
     let access_cost = if substate.is_address_accessed(&auth_address) {
         WARM_ADDRESS_ACCESS_COST
     } else {
@@ -1131,7 +1136,7 @@ impl<'a> VM<'a> {
             // 5. Verify the code of authority is either empty or already delegated.
             // Check this BEFORE recording to BAL so we can release the borrow on authority_code.
             let authority_code_is_empty = authority_code.is_empty();
-            let delegated_now = code_has_delegation(authority_code.code())?;
+            let delegated_now = code_has_delegation(authority_code.code(), self.env.config.fork)?;
             let empty_or_delegated = authority_code_is_empty || delegated_now;
             // First sighting of an authority captures its pre-tx delegation state
             // (EELS `delegated_before_tx` from `get_pre_state_account`).

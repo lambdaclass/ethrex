@@ -33,7 +33,7 @@ use std::{
     io::Write as _,
     os::unix::process::ExitStatusExt as _,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::{Arc, OnceLock},
     time::Instant,
 };
@@ -570,6 +570,7 @@ async fn try_boot_with(
     dir: &Path,
     check: impl FnOnce(&Store),
 ) -> Result<(Store, Arc<Blockchain>), String> {
+    random_kill::wait_for_spawns();
     let store = init_store(dir, genesis()).await.unwrap();
     check(&store);
     assert!(store.is_inline_merkle_v2());
@@ -694,6 +695,9 @@ fn crash_matrix_child() {
         let (store, blockchain) = boot(&dir).await;
         run_steps(&store, &blockchain, &chains, case.shape.setup).await;
         store.wait_for_persistence_idle().await.unwrap();
+        // A checkpoint of the setup flushes block data too. Stalled there, the worker would never get to
+        // the block that the workload waits for.
+        store.wait_for_inline_merkle_v2_checkpoints_for_test().await;
         arm();
         run_steps(&store, &blockchain, &chains, case.shape.workload).await;
         store.wait_for_persistence_idle().await.unwrap();
@@ -739,21 +743,26 @@ fn hash_from_hex(hex: &str) -> H256 {
 /// point, and returns its report.
 fn crash(case: &Case, dir: &Path, phase: &str) -> Report {
     let report_path = dir.with_file_name(format!("report-{phase}"));
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "crash_matrix_child",
-            "--exact",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD_CASE, case.name)
-        .env(CHILD_DIR, dir)
-        .env(CHILD_CHAINS, fixture_dir())
-        .env(CHILD_PHASE, phase)
-        .env(failpoint::REPORT_ENV, &report_path)
-        .output()
-        .unwrap();
+    let output = random_kill::spawn(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "crash_matrix_child",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_CASE, case.name)
+            .env(CHILD_DIR, dir)
+            .env(CHILD_CHAINS, fixture_dir())
+            .env(CHILD_PHASE, phase)
+            .env(failpoint::REPORT_ENV, &report_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .wait_with_output()
+    .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.signal() == Some(6) && stderr.contains("failpoint: crashing at"),
@@ -788,6 +797,7 @@ struct Snapshot(HistorySnapshot);
 
 impl Snapshot {
     fn open(dir: &Path) -> Snapshot {
+        random_kill::wait_for_spawns();
         Snapshot(HistorySnapshot::open(dir).unwrap())
     }
 

@@ -166,3 +166,94 @@ Zero external packages required:
 ```sh
 python3 -m unittest discover -s examples/streams/duckdb -v
 ```
+
+## Compare two local fork branches
+
+Start a disposable `ethrex fork --port 8545` instance. From the repository root,
+run the counter upgrade demo with SQLite capture enabled.
+
+```sh
+FORK_ANALYTICS_DB=./experiment.sqlite bash examples/fork/branch_diff_demo.sh
+```
+
+The demo compares two counter implementations, saves their differences, then
+removes its temporary branches. Inspect the changed storage slots with
+
+```sql
+SELECT before_branch, after_branch, address, slot, before_value, after_value
+FROM fork_runs JOIN fork_storage USING (run_id);
+```
+
+For existing branches, pause the Streams indexer to release its writer lock.
+Use the matching database backend and the same chain ID as the indexed chain.
+
+```sh
+python3 examples/streams/duckdb/fork_diff.py main experiment \
+  --rpc http://127.0.0.1:8545 --db ./mainnet.duckdb --backend duckdb
+```
+
+The importer reads `eth_chainId` and `ethrex_branchDiff` once per capture.
+It prints a stable run ID. Repeating an identical comparison adds no rows.
+Truncated comparisons are rejected. The three `fork_*` tables stay separate
+from canonical data and Parquet exports, and survive chain reorganizations.
+
+To find simulated changes to slots also written in the indexed baseline block,
+join on the block hash, address and slot. This query requires Streams state diffs.
+
+```sql
+SELECT r.run_id, f.address, f.slot, s.value_hex AS indexed_write,
+       f.before_value, f.after_value
+FROM fork_storage f
+JOIN fork_runs r ON r.run_id = f.run_id
+JOIN storage_diffs s ON s.block_hash = r.before_hash
+    AND s.address = f.address AND s.slot = f.slot
+JOIN indexer_meta m ON m.key = 'chain_id' AND m.value = r.chain_id;
+```
+
+A fork can include unmined overrides. Matching head hashes alone cannot establish
+that the fork's entire state equals the canonical state. A standalone fork demo
+has no canonical rows until Streams data is indexed.
+
+### Watch a branch comparison live
+
+For a fresh local `ethrex fork --port 8545`, create a persistent experiment
+branch and start the watcher in a Python environment with WebSocket support.
+
+```sh
+python3 -m pip install 'websockets>=15,<17'
+curl -fsS http://127.0.0.1:8545 -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"ethrex_branchCreate","params":["experiment","main"]}'
+python3 examples/streams/duckdb/fork_diff.py main experiment \
+  --watch --db ./watch.sqlite
+```
+
+In another terminal, switch to the experiment on this disposable fork and
+change a balance without mining.
+
+```sh
+curl -fsS http://127.0.0.1:8545 -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"ethrex_branchCheckout","params":["experiment"]}'
+curl -fsS http://127.0.0.1:8545 -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"anvil_setBalance","params":["0x000000000000000000000000000000000000a11c","0x1234"]}'
+```
+
+The watcher subscribes to `newHeads` over WebSocket at the RPC address and
+refreshes after five idle seconds (adjust with `--refresh`). It emits one
+NDJSON line for the initial comparison and each observed change after SQL
+commit. An A → B → A sequence produces three events and two unique runs.
+Each restart begins a new session. A reconnect within a session resamples
+both branches and skips unchanged results. A chain ID change or incomplete
+diff stops capture.
+
+This is a sampled history. Rapid intermediate changes and changes during
+disconnects can be missed. The watcher holds the database writer lock.
+Use a separate file while the canonical indexer runs, or pause the indexer
+to use its database. Stop with Ctrl-C before querying the file.
+
+```sql
+SELECT e.session_id, e.seq, e.observed_ns, r.after_branch, a.address,
+       a.before_balance, a.after_balance
+FROM fork_events e JOIN fork_runs r USING (run_id)
+LEFT JOIN fork_accounts a USING (run_id)
+ORDER BY e.session_id, e.seq, a.address;
+```

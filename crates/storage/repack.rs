@@ -93,6 +93,11 @@ pub fn repack_datadir(src: &Path, dst: &Path, fill: PageFill) -> Result<RepackRe
     if mounted.pending_l2_rewind()?.is_some() {
         return refuse("an L2 rewind is unfinished; start the node once".into());
     }
+    if mounted.has_pending_canonical_staging()? {
+        return refuse(
+            "a sync is about to publish its chain; let it finish, then stop the node".into(),
+        );
+    }
     if let Some(path) = crate::configured_external_code_slab_paths(src)?.first() {
         return refuse(format!(
             "the bytecode is outside the datadir, in {}",

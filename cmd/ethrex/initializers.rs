@@ -187,6 +187,9 @@ pub(crate) fn spawn_history_metrics_collector(
 
     tracker.spawn(async move {
         loop {
+            if let Some(status) = store.instant_boot_status() {
+                METRICS_DB.set_instant_boot(&status);
+            }
             if let Some(stats) = store.storage_stats() {
                 METRICS_DB.set_history_cache(
                     stats.block_cache_usage_bytes,
@@ -322,6 +325,12 @@ pub fn open_store_with_backend(
                     .filter(|v| !v.is_empty())
             });
         crate::labs_self_heal::normalize_storage_backend_name(requested_raw)?;
+        #[cfg(not(feature = "ethrexdb"))]
+        return Err(StoreError::Custom(format!(
+            "this binary was built without the `ethrexdb` feature, so it can only use an in-memory database, not {}",
+            datadir.display()
+        )));
+        #[cfg(feature = "ethrexdb")]
         Store::new_with_config(datadir, EngineType::EthrexDbPureRust, config)
     }
 }
@@ -472,6 +481,42 @@ async fn init_rpc_api_with_prebound(
     )
     .await;
 
+    #[cfg(not(feature = "quote"))]
+    let quotes = Default::default();
+    #[cfg(feature = "quote")]
+    // Keep subscriptions, maker requests and quotes for blocks being built
+    // off for the entire lifetime of an Instant Boot follower.
+    let quotes = if !opts.quote_any && opts.quote_pairs.is_empty() {
+        None
+    } else if let Err(error) = store.require_block_production() {
+        warn!(%error, "Disabling quotes");
+        None
+    } else {
+        let new = if opts.quote_any {
+            ethrex_quote_engine::QuoteEngine::for_any_token
+        } else {
+            ethrex_quote_engine::QuoteEngine::new
+        };
+        let engine = Arc::new(new(store.clone(), &opts.quote_pairs));
+        tracker.spawn(Arc::clone(&engine).run(cancel_token.clone()));
+        // Never hand these to the RPC server: they tell what is in a block before it is proposed.
+        if let Some(blocks) = blockchain.follow_built_blocks() {
+            let building = ethrex_quote_engine::BuildingQuotes::new(Arc::clone(&engine));
+            tracker.spawn(Arc::new(building).run(blocks, cancel_token.clone()));
+        }
+        if let Some(url) = opts.quote_euclid.clone() {
+            match ethrex_rpc::Euclid::new(url, tokio::runtime::Handle::current()) {
+                Ok(euclid) => engine.ask_maker(Box::new(euclid)),
+                Err(error) => warn!(%error, "Euclid is off"),
+            }
+        }
+        if let Some(url) = opts.quote_makers.clone() {
+            let engine = Arc::clone(&engine);
+            tracker.spawn(ethrex_rpc::follow_makers(engine, url, cancel_token.clone()));
+        }
+        Some(engine)
+    };
+
     let (http_addr, authrpc_addr, ws_addr) = match prebound.as_ref() {
         Some(p) => (p.http_addr, p.authrpc_addr, p.ws_addr),
         None => (
@@ -518,6 +563,7 @@ async fn init_rpc_api_with_prebound(
                 get_log_query_limits(opts),
                 // Saturating: the budget is clamped to what the semaphore can count anyway.
                 usize::try_from(opts.authrpc_max_inflight_body_size).unwrap_or(usize::MAX),
+                quotes,
                 prebound,
             )
             .await?
@@ -548,6 +594,7 @@ async fn init_rpc_api_with_prebound(
                 get_log_query_limits(opts),
                 // Saturating: the budget is clamped to what the semaphore can count anyway.
                 usize::try_from(opts.authrpc_max_inflight_body_size).unwrap_or(usize::MAX),
+                quotes,
                 ipc,
             )
             .await?
@@ -1757,6 +1804,40 @@ pub async fn init_l1(
     // a transient read/decode failure on a custom `--network <path>` can never collapse
     // `datadir_suffix()` to `None`.
     let genesis = network.get_genesis()?;
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    if let Some(settings) = opts.instant_boot.clone() {
+        eyre::ensure!(
+            !opts.dev
+                && !opts.skip_genesis_validation
+                && opts.ethrexdb_config.code_slab != Some(false)
+                && std::env::var_os("ETHREXDB_CODE_SLAB").is_none_or(|v| v.to_str().is_some_and(
+                    |s| matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "" | "1" | "true" | "on"
+                    )
+                ))
+                && opts.ethrexdb_config.code_slab_path.is_none()
+                && std::env::var_os("ETHREXDB_CODE_SLAB_PATH").is_none(),
+            "Instant Boot requires validated L1 genesis and a managed slab"
+        );
+        let suffix = crate::cli::compute_effective_datadir_with_genesis(
+            Path::new(""),
+            &network,
+            &genesis,
+            false,
+        );
+        let epoch =
+            crate::labs_self_heal::requested_data_epoch_from_env_or_config(&opts.self_heal_config)?;
+        let initial = genesis.clone();
+        let (base, follower) = tokio::task::spawn_blocking(move || {
+            ethrex_clone::instant::prepare(&settings, initial, epoch, &suffix)
+        })
+        .await?
+        .map_err(|e| eyre::eyre!("{e:#}"))?;
+        opts.datadir = base;
+        opts.ethrexdb_config.follower = Some(follower);
+        opts.syncmode = SyncMode::Full;
+    }
     let datadir = crate::cli::compute_effective_datadir_with_genesis(
         &opts.datadir,
         &network,
@@ -1917,6 +1998,15 @@ pub async fn init_l1(
         opts.dev,
         &opts.self_heal_config,
     )?;
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    if opts.instant_boot.is_some() {
+        eyre::ensure!(
+            storage_policy.backend == "ethrexdb-pure"
+                && !storage_policy.auto_reset_on_corrupt
+                && !storage_policy.auto_reset_on_mismatch,
+            "Instant Boot requires ethrexdb-pure without automatic resets"
+        );
+    }
     let requested_backend = storage_policy.backend;
     let requested_epoch = storage_policy.data_epoch.clone();
     let auto_reset_on_mismatch = storage_policy.auto_reset_on_mismatch;
@@ -2406,6 +2496,12 @@ pub async fn init_l1(
             })?;
     }
 
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    eyre::ensure!(
+        opts.instant_boot.is_none() || store.follower_stop_signal().is_some(),
+        "Instant Boot requires the gated page reader"
+    );
+
     // Complete non-DB configuration/resource initialization (`set_sync_block`, `Blockchain::new`,
     // thread-pool & mempool allocation) BEFORE arming `record_in_flight_boot` so invalid test
     // env vars or resource/config panics can never increment the crash-loop counter.
@@ -2614,6 +2710,20 @@ pub async fn init_l1(
     let tracker = TaskTracker::new();
 
     let cancel_token = tokio_util::sync::CancellationToken::new();
+    if let Some(stop) = store.follower_stop_signal() {
+        let shutdown = cancel_token.clone();
+        spawn_fatal(
+            &tracker,
+            cancel_token.clone(),
+            "Instant Boot follower",
+            async move {
+                tokio::select! {
+                    _ = stop.notified() => Err("validation failed on unverified state"),
+                    _ = shutdown.cancelled() => Ok(()),
+                }
+            },
+        );
+    }
 
     let p2p_context = P2PContext::new(
         local_p2p_node.clone(),
