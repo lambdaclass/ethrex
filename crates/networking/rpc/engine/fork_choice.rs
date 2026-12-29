@@ -158,7 +158,9 @@ impl TypedRpcHandler for ForkChoiceUpdatedV1 {
             &self.fork_choice_state,
             context.clone(),
             1,
-            self.payload_attributes.is_some() || self.payload_attributes_error.is_some(),
+            self.payload_attributes.is_some()
+                || (self.payload_attributes_error.is_some()
+                    && context.storage.instant_boot_status().is_some()),
         )
         .await?;
         reject_undecoded_payload_attributes(&new_head, &self.payload_attributes_error)?;
@@ -233,7 +235,9 @@ impl TypedRpcHandler for ForkChoiceUpdatedV2 {
             &self.fork_choice_state,
             context.clone(),
             2,
-            self.payload_attributes.is_some() || self.payload_attributes_error.is_some(),
+            self.payload_attributes.is_some()
+                || (self.payload_attributes_error.is_some()
+                    && context.storage.instant_boot_status().is_some()),
         )
         .await?;
         reject_undecoded_payload_attributes(&new_head, &self.payload_attributes_error)?;
@@ -319,7 +323,9 @@ impl TypedRpcHandler for ForkChoiceUpdatedV3 {
             &self.fork_choice_state,
             context.clone(),
             3,
-            self.payload_attributes.is_some() || self.payload_attributes_error.is_some(),
+            self.payload_attributes.is_some()
+                || (self.payload_attributes_error.is_some()
+                    && context.storage.instant_boot_status().is_some()),
         )
         .await?;
         reject_undecoded_payload_attributes(&new_head, &self.payload_attributes_error)?;
@@ -410,7 +416,9 @@ impl TypedRpcHandler for ForkChoiceUpdatedV4 {
             &self.fork_choice_state,
             context.clone(),
             4,
-            self.payload_attributes.is_some() || self.payload_attributes_error.is_some(),
+            self.payload_attributes.is_some()
+                || (self.payload_attributes_error.is_some()
+                    && context.storage.instant_boot_status().is_some()),
         )
         .await?;
         reject_undecoded_payload_attributes(&new_head, &self.payload_attributes_error)?;
@@ -797,14 +805,28 @@ async fn handle_forkchoice(
     version: usize,
     has_payload_attributes: bool,
 ) -> Result<(Option<NewHead>, ForkChoiceResponse), RpcErr> {
-    handle_forkchoice_with_wait_timeout(
+    // Apply a valid head even when the CL asks for a payload every slot.
+    // Preserve SYNCING and INVALID answers and never start builder housekeeping.
+    let denied = has_payload_attributes && context.storage.instant_boot_status().is_some();
+    let result = handle_forkchoice_with_wait_timeout(
         fork_choice_state,
         context,
         version,
-        has_payload_attributes,
+        has_payload_attributes && !denied,
         FORKCHOICE_WAIT_TIMEOUT,
     )
-    .await
+    .await?;
+    if denied
+        && matches!(
+            result.1.payload_status.status,
+            crate::types::payload::PayloadValidationStatus::Valid
+        )
+    {
+        return Err(RpcErr::InvalidPayloadAttributes(
+            "Instant Boot follower cannot build payloads".into(),
+        ));
+    }
+    Ok(result)
 }
 
 /// [`handle_forkchoice`] waiting at most `wait_timeout`, instead of
@@ -816,12 +838,6 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
     has_payload_attributes: bool,
     wait_timeout: Duration,
 ) -> Result<(Option<NewHead>, ForkChoiceResponse), RpcErr> {
-    if has_payload_attributes {
-        context
-            .storage
-            .require_block_production()
-            .map_err(|e| RpcErr::InvalidPayloadAttributes(e.to_string()))?;
-    }
     let Some(syncer) = &context.syncer else {
         return Err(RpcErr::Internal(
             "Fork choice requested but syncer is not initialized".to_string(),
@@ -1239,9 +1255,13 @@ fn classify_forkchoice_error(
             error!("Fork choice update failed due to local storage error: {store_err}");
             Err(RpcErr::Internal(store_err.to_string()))
         }
-        InvalidForkChoice::InvalidAncestor(last_valid_hash) => Ok(ForkChoiceErrorAction::Respond(
-            invalid_ancestor_response(storage, last_valid_hash)?,
-        )),
+        InvalidForkChoice::InvalidAncestor(last_valid_hash) => {
+            storage.require_verified_invalidity()?;
+            Ok(ForkChoiceErrorAction::Respond(invalid_ancestor_response(
+                storage,
+                last_valid_hash,
+            )?))
+        }
         // Engine API (paris.md): validation failure on a PoW / pre-merge block MUST set
         // `latestValidHash` to `0x00..00`.
         InvalidForkChoice::PreMergeBlock => {

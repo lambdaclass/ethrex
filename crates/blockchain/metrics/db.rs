@@ -46,7 +46,7 @@ impl MetricsDB {
             .expect("register hydration failures"),
             instant_phase: register_int_gauge!(
                 "ethrex_instant_boot_phase",
-                "0 disabled, 1 hydrating, 2 verifying, 3 verified awaiting restart"
+                "0 disabled, 1 hydrating, 2 verifying, 3 verified awaiting restart, 4 failed"
             )
             .expect("register phase"),
             block_cache_usage_bytes: register_int_gauge!(
@@ -75,6 +75,7 @@ impl MetricsDB {
         self.instant_failures.set(value("failures"));
         self.instant_phase.set(match status["phase"].as_str() {
             Some("Verified") => 3,
+            Some("Failed") => 4,
             Some("Verifying") => 2,
             _ => 1,
         });

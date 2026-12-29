@@ -33,6 +33,7 @@ impl PartialEq for Follower {
 impl Eq for Follower {}
 
 struct Overlay {
+    failed: bool,
     length: u64,
     inherited: u64,
     dirty: HashSet<u64>,
@@ -61,6 +62,7 @@ impl Follower {
             lock,
             source: self.clone(),
             overlay: RwLock::new(Overlay {
+                failed: false,
                 length,
                 inherited: length,
                 dirty: HashSet::new(),
@@ -77,6 +79,9 @@ impl Pages {
             .overlay
             .read()
             .map_err(|_| io::Error::other("overlay poisoned"))?;
+        if overlay.failed {
+            return Err(io::Error::other("overlay write failed").into());
+        }
         if id >= overlay.length {
             return Err(IoError::UnexpectedEof {
                 page_id: id,
@@ -92,7 +97,7 @@ impl Pages {
                 .overlay
                 .read()
                 .map_err(|_| io::Error::other("overlay poisoned"))?;
-            if id < after.inherited && !after.dirty.contains(&id) {
+            if !after.failed && id < after.inherited && !after.dirty.contains(&id) {
                 return Ok(result?);
             }
             drop(after);
@@ -124,6 +129,12 @@ impl PageStore for Pages {
             .overlay
             .write()
             .map_err(|_| io::Error::other("overlay poisoned"))?;
+        // A short write may already have modified an older dirty page.
+        // Fail the entire overlay closed, including an in-flight cold read.
+        if overlay.failed {
+            return Err(io::Error::other("overlay write failed").into());
+        }
+        overlay.failed = true;
         for page in pages {
             overlay
                 .file
@@ -131,6 +142,7 @@ impl PageStore for Pages {
             overlay.dirty.insert(page.id);
             overlay.length = overlay.length.max(page.id + 1);
         }
+        overlay.failed = false;
         Ok(())
     }
     fn ensure_len(&self, n: u64) -> Result<(), IoError> {
@@ -180,5 +192,66 @@ impl PageStore for Pages {
     }
     fn backing_file_id(&self) -> Option<(u64, u64)> {
         self.lock.backing_file_id()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+    struct Slow(Barrier, Barrier);
+    impl Snapshot for Slow {
+        fn overlay(&self) -> io::Result<std::fs::File> {
+            tempfile::tempfile()
+        }
+        fn pages(&self) -> u64 {
+            3
+        }
+        fn code(&self, _: &[u8; 32]) -> io::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn matches(&self, _: u64, _: [u8; 32], _: [u8; 32]) -> bool {
+            false
+        }
+        fn status(&self) -> serde_json::Value {
+            serde_json::Value::Null
+        }
+        fn read(&self, _: u64) -> io::Result<Arc<AlignedPage>> {
+            self.0.wait();
+            self.1.wait();
+            Ok(Arc::new(AlignedPage([42; PAGE_SIZE])))
+        }
+    }
+
+    #[test]
+    fn late_read_cannot_resurrect_a_retired_page() -> anyhow::Result<()> {
+        let placeholder = tempfile::NamedTempFile::new()?;
+        let source = Arc::new(Slow(Barrier::new(2), Barrier::new(2)));
+        let pages = Follower(source.clone()).mount(
+            Arc::new(ethrexdb::PosixFileStore::open(placeholder.path())?),
+            source.overlay()?,
+        )?;
+        let reader = pages.clone();
+        let pending = std::thread::spawn(move || reader.read_pages(&[2]));
+        source.0.wait();
+        pages.write_pages(&[WritePage {
+            id: 2,
+            data: &AlignedPage([7; PAGE_SIZE]),
+        }])?;
+        source.1.wait();
+        let result = pending.join().expect("reader")?;
+        assert_eq!(result.outcomes[0].as_ref().expect("page").0, [7; PAGE_SIZE]);
+        pages.truncate_len(2)?;
+        assert!(pages.read_pages(&[2])?.outcomes[0].is_err());
+        pages.ensure_len(3)?;
+        assert_eq!(
+            pages.read_pages(&[2])?.outcomes[0]
+                .as_ref()
+                .expect("new page")
+                .0,
+            [0; PAGE_SIZE]
+        );
+        assert_eq!(placeholder.as_file().metadata()?.len(), 0);
+        Ok(())
     }
 }

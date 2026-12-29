@@ -1819,6 +1819,13 @@ async fn instant_boot_follows_but_never_builds() {
     };
     let status = rpc("eth_instantBootStatus", json!([])).await;
     assert_eq!(status["result"]["phase"], "Hydrating", "{status}");
+    let contract = ethrex_common::evm::calculate_create_address(sender(), 49);
+    let code = rpc("eth_getCode", json!([contract, "latest"])).await;
+    assert_eq!(
+        code["result"],
+        format!("0x{}", hex::encode(runtime(25))),
+        "{code}"
+    );
     let quote = rpc(
         "eth_callBundle",
         json!([{"txs":["0x01"],"blockNumber":"0x29","stateBlockNumber":"latest"}]),
@@ -1853,7 +1860,7 @@ async fn instant_boot_follows_but_never_builds() {
     let mut sibling = child.clone();
     sibling.header.extra_data = Bytes::from_static(b"alternate");
     sibling.header.hash = Default::default();
-    for block in [child, &sibling] {
+    for (version, block) in [(1, child), (2, &sibling), (3, child), (4, &sibling)] {
         let payload = ethrex_rpc::types::payload::ExecutionPayload::from_block(block.clone(), None);
         let res = rpc(
             "engine_newPayloadV3",
@@ -1861,19 +1868,24 @@ async fn instant_boot_follows_but_never_builds() {
         )
         .await;
         assert_eq!(res["result"]["status"], "VALID", "{res}");
+        let attrs = ethrex_rpc::types::fork_choice::PayloadAttributesV4::default();
         let res = rpc(
-            "engine_forkchoiceUpdatedV3",
-            json!([state(block.hash()), null]),
+            &format!("engine_forkchoiceUpdatedV{version}"),
+            json!([state(block.hash()), attrs]),
         )
         .await;
-        assert_eq!(res["result"]["payloadStatus"]["status"], "VALID", "{res}");
+        assert_eq!(res["error"]["code"], -38003, "{res}");
         assert_eq!(
             rpc("eth_getBlockByNumber", json!(["latest", false])).await["result"]["hash"],
             json!(block.hash())
         );
     }
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !work.join("0.bits").exists() {
+    while rpc("eth_instantBootStatus", json!([])).await["result"]["checkedChunks"]
+        .as_u64()
+        .unwrap()
+        < files[0]["bytes"].as_u64().unwrap().div_ceil(65536)
+    {
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -1883,10 +1895,28 @@ async fn instant_boot_follows_but_never_builds() {
         fs::read_to_string(work.join("phase")).unwrap(),
         "\"Hydrating\""
     );
+    // The scratch directory contains no legacy state, even after a hard kill.
+    let scratch = fs::read_dir(&work)
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".follower-")
+        })
+        .unwrap()
+        .path()
+        .join("chain-1729");
+    assert_eq!(fs::metadata(scratch.join("ethrexdb.dat")).unwrap().len(), 0);
+    assert!(Store::new(&scratch, EngineType::EthrexDbPureRust).is_err());
     let state = object(&files[0]);
     fs::rename(&state, chain.path("state-held")).unwrap();
+    fs::rename(&objects, chain.path("offline")).unwrap();
     let (node, _) = start(&chain, "second", &extra);
-    check(&node).await; // authenticated persisted pages suffice with state offline
+    check(&node).await;
+    assert!(!scratch.exists());
+    fs::rename(chain.path("offline"), &objects).unwrap();
     fs::rename(chain.path("held"), missing).unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     while fs::read_to_string(work.join("phase")).unwrap() != "\"Verified\"" {
@@ -1898,13 +1928,41 @@ async fn instant_boot_follows_but_never_builds() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     check(&node).await;
+    // A wrong execution root could be caused by a bad signed parent.
+    // Do not let the CL remember this block as INVALID.
+    let mut wrong = child.clone();
+    wrong.header.state_root = H256::zero();
+    wrong.header.hash = Default::default();
+    let payload = ethrex_rpc::types::payload::ExecutionPayload::from_block(wrong.clone(), None);
+    let response = http
+        .post(format!("http://127.0.0.1:{}", node.1))
+        .bearer_auth(&jwt)
+        .json(
+            &json!({"jsonrpc":"2.0","id":2,"method":"engine_newPayloadV3",
+            "params":[payload, [], wrong.header.parent_beacon_block_root]}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert!(response["error"].is_object(), "{response}");
+    assert!(response["result"].is_null(), "{response}");
     drop(node);
-    let store = Store::new(
+    let mut store = Store::new(
         work.join("verified/chain-1729"),
         EngineType::EthrexDbPureRust,
     )
     .unwrap();
+    store
+        .add_initial_state(chain.genesis.clone())
+        .await
+        .unwrap();
     store.require_block_production().unwrap();
+    let mut blocks = chain.blocks[..SNAPSHOT].to_vec();
+    extend(&store, &mut blocks, SNAPSHOT + 1).await;
+    assert_eq!(blocks[SNAPSHOT].hash(), child.hash());
     assert_eq!(
         store.inline_merkle_v2_durable_head_block(),
         Some((SNAPSHOT as u64, head.hash(), head.header.state_root))

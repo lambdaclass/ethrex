@@ -602,7 +602,7 @@ pub(super) fn restore_dir(
 
 // Reconcile only the validated private copy. Use a dedicated runtime because the
 // synchronous CLI is invoked both inside the node runtime and as a standalone tool.
-pub(crate) fn rewind_staging(dir: &Path) -> Result<()> {
+fn rewind_staging(dir: &Path) -> Result<()> {
     std::thread::scope(|scope| {
         scope
             .spawn(|| -> Result<()> {

@@ -3271,6 +3271,10 @@ async fn classify_execution(
             warn!(%block_hash, %block_number, "Database error executing block: {error}");
             Err(RpcErr::Internal(error))
         }
+        Err(error) if error.is_invalid_block() && storage.follower_stop_signal().is_some() => {
+            storage.require_verified_invalidity()?;
+            Err(RpcErr::Internal(error.to_string()))
+        }
         // A block already on our canonical chain was validated when it joined it, so a
         // failed re-execution means the parent state we rebuilt for it is wrong, not that
         // the block is. Recording it as bad would make us reject our own canonical chain

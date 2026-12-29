@@ -1765,6 +1765,13 @@ pub async fn init_l1(
         eyre::ensure!(
             !opts.dev
                 && !opts.skip_genesis_validation
+                && opts.ethrexdb_config.code_slab != Some(false)
+                && std::env::var_os("ETHREXDB_CODE_SLAB").is_none_or(|v| v.to_str().is_some_and(
+                    |s| matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "" | "1" | "true" | "on"
+                    )
+                ))
                 && opts.ethrexdb_config.code_slab_path.is_none()
                 && std::env::var_os("ETHREXDB_CODE_SLAB_PATH").is_none(),
             "Instant Boot requires validated L1 genesis and a managed slab"
@@ -2445,6 +2452,12 @@ pub async fn init_l1(
             })?;
     }
 
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    eyre::ensure!(
+        opts.instant_boot.is_none() || store.follower_stop_signal().is_some(),
+        "Instant Boot requires the gated page reader"
+    );
+
     // Complete non-DB configuration/resource initialization (`set_sync_block`, `Blockchain::new`,
     // thread-pool & mempool allocation) BEFORE arming `record_in_flight_boot` so invalid test
     // env vars or resource/config panics can never increment the crash-loop counter.
@@ -2653,6 +2666,18 @@ pub async fn init_l1(
     let tracker = TaskTracker::new();
 
     let cancel_token = tokio_util::sync::CancellationToken::new();
+    if let Some(stop) = store.follower_stop_signal() {
+        let shutdown = cancel_token.clone();
+        tracker.spawn(async move {
+            tokio::select! {
+                _ = stop.notified() => {
+                    tracing::error!("Stopping unverified Instant Boot follower after a validation failure");
+                    shutdown.cancel();
+                }
+                _ = shutdown.cancelled() => {}
+            }
+        });
+    }
 
     let p2p_context = P2PContext::new(
         local_p2p_node.clone(),

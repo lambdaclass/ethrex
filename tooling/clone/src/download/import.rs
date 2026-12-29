@@ -36,6 +36,15 @@ pub(super) struct Target<'a> {
 
 /// Build a datadir at `build` from `archive`. Return the first block with body and receipts.
 pub(super) fn import(archive: &Path, build: &Path, target: &Target<'_>) -> Result<u64> {
+    import_with_state(archive, build, target, None)
+}
+
+pub(super) fn import_with_state(
+    archive: &Path,
+    build: &Path,
+    target: &Target<'_>,
+    instant_state: Option<&Path>,
+) -> Result<u64> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -43,11 +52,43 @@ pub(super) fn import(archive: &Path, build: &Path, target: &Target<'_>) -> Resul
         let history = HistoryArchive::open(archive).map_err(bad)?;
         let mut store = Store::new(build, EngineType::EthrexDbPureRust)?;
         store.add_initial_state(target.genesis.clone()).await?;
-        let result = fill(&history, archive, &store, target).await;
+        let state = archive.join(ETHREXDB_STATE_FILENAME);
+        let metadata = ethrex_storage::STORE_METADATA_FILENAME;
+        let original = if instant_state.is_some() {
+            let original = fs::read(build.join(metadata))?;
+            // A killed import must never be mistaken for a usable native DB.
+            crate::instant::save(
+                build,
+                metadata,
+                br#"{"schema_version":18446744073709551615}"#,
+            )?;
+            Some(original)
+        } else {
+            None
+        };
+        let result = fill(
+            &history,
+            archive,
+            instant_state.unwrap_or(&state),
+            &store,
+            target,
+        )
+        .await;
         // Close it either way. The caller may delete the directory.
         let closed = store.shutdown().await;
         let first = result?;
         closed?;
+        if let Some(original) = original {
+            crate::verify(
+                &build.join(ETHREXDB_STATE_FILENAME),
+                &crate::Checkpoint {
+                    block_number: target.header.number,
+                    block_hash: format!("{:#x}", target.hash),
+                    state_root: format!("{:#x}", target.header.state_root),
+                },
+            )?;
+            crate::instant::save(build, metadata, &original)?;
+        }
         Ok(first)
     })
 }
@@ -55,6 +96,7 @@ pub(super) fn import(archive: &Path, build: &Path, target: &Target<'_>) -> Resul
 async fn fill(
     history: &HistoryArchive,
     archive: &Path,
+    state_path: &Path,
     store: &Store,
     target: &Target<'_>,
 ) -> Result<u64> {
@@ -65,7 +107,7 @@ async fn fill(
         "clone: imported bodies and receipts from block {first} in {:.2?}",
         start.elapsed()
     );
-    let hashes = timed("built state", || state(archive, store, target))?;
+    let hashes = timed("built state", || state(state_path, store, target))?;
     let start = std::time::Instant::now();
     codes(history, archive, store, hashes).await?;
     eprintln!("clone: imported bytecode in {:.2?}", start.elapsed());
@@ -162,13 +204,12 @@ async fn blocks(history: &HistoryArchive, store: &Store, target: &Target<'_>) ->
 }
 
 fn state(
-    archive: &Path,
+    path: &Path,
     store: &Store,
     target: &Target<'_>,
 ) -> Result<std::collections::HashSet<H256>> {
-    let path = archive.join(ETHREXDB_STATE_FILENAME);
     let header = target.header;
-    let db = open(&path).map_err(bad)?;
+    let db = open(path).map_err(bad)?;
     let head = db.durable_head().block;
     if (head.number, head.hash.0, head.state_root.0)
         != (header.number, target.hash.0, header.state_root.0)
@@ -177,7 +218,7 @@ fn state(
     }
     // Proves that every page has one owner, so that walking the tree ends.
     timed("audited state pages", || db.audit_allocator().map_err(bad))?;
-    let file = Arc::new(PosixFileStore::open_read_only(&path)?);
+    let file = Arc::new(PosixFileStore::open_read_only(path)?);
     let source = ArchiveState::new(&db, file)?;
     store
         .bulk_load_inline_merkle_v2_sharded_staged_pivot(

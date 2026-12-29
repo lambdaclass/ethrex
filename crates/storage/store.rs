@@ -4755,6 +4755,7 @@ impl Drop for BgFlushGuard {
 pub struct Store {
     /// Path to the database directory.
     db_path: Arc<PathBuf>,
+    follower_stop: Option<Arc<tokio::sync::Notify>>,
     /// Anchored directory file descriptor opened once when the Store initializes `db_path`,
     /// allowing subsystems (e.g. keys-only warm-start) to operate on the exact datadir opened
     /// by this Store without re-resolving `db_path` by pathname.
@@ -5648,6 +5649,22 @@ pub fn tx_locations_merge(
 }
 
 impl Store {
+    pub fn follower_stop_signal(&self) -> Option<Arc<tokio::sync::Notify>> {
+        self.follower_stop.clone()
+    }
+
+    /// An unaudited parent state can make a valid child appear invalid.
+    /// Never poison consensus or persist invalidity based on that execution.
+    pub fn require_verified_invalidity(&self) -> Result<(), StoreError> {
+        if let Some(stop) = &self.follower_stop {
+            stop.notify_one();
+            return Err(StoreError::Custom(
+                "unverified Instant Boot execution failed, stopping follower".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn instant_boot_status(&self) -> Option<serde_json::Value> {
         self.backend.instant_boot_status()
     }
@@ -5655,7 +5672,7 @@ impl Store {
     /// An overlay is disposable. Even once its base passes verification the
     /// node must reopen the published image before it can build.
     pub fn require_block_production(&self) -> Result<(), StoreError> {
-        if self.instant_boot_status().is_some() {
+        if self.follower_stop.is_some() {
             return Err(StoreError::Custom(
                 "Instant Boot follower cannot build or quote payloads".into(),
             ));
@@ -9155,6 +9172,7 @@ impl Store {
         bad_block: BlockHash,
         latest_valid: BlockHash,
     ) -> Result<(), StoreError> {
+        self.require_verified_invalidity()?;
         let value = latest_valid.encode_to_vec();
         // Set the conservative "may contain entries" flag BEFORE spawning the write so a
         // concurrent lookup or caller cancellation can never observe the fast-path `false`
@@ -9217,6 +9235,7 @@ impl Store {
     /// kept sorted by descending block number, with the oldest dropped once the
     /// bound is exceeded. Duplicate `(number, hash)` entries are ignored.
     pub async fn add_bad_block(&self, block: Block) -> Result<(), StoreError> {
+        self.require_verified_invalidity()?;
         let mut bad_blocks = self.get_bad_blocks().await?;
         let block_number = block.header.number;
         let block_hash = block.hash();
@@ -12381,6 +12400,9 @@ impl Store {
         });
         let mut store = Self {
             db_path: Arc::new(db_path),
+            follower_stop: backend
+                .instant_boot_status()
+                .map(|_| Arc::new(tokio::sync::Notify::new())),
             #[cfg(unix)]
             datadir_fd,
             bg_flush_guard: Arc::new(BgFlushGuard::new()),

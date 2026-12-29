@@ -59,7 +59,7 @@ fn hash(data: &[u8]) -> String {
     blake3::hash(data).to_hex().to_string()
 }
 
-fn save(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+pub(crate) fn save(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let mut tmp = NamedTempFile::new_in(dir)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
@@ -235,6 +235,7 @@ impl Source {
     }
 }
 
+#[derive(Clone)]
 struct Leaf {
     offset: u64,
     size: usize,
@@ -320,42 +321,40 @@ impl Cached {
         self.file.sync_all()?;
         save(dir, &format!("{}.bits", self.number), &bits)
     }
-    fn leaf(&self, boot: &Boot, i: usize) -> Result<&Leaf> {
+    fn leaf(&self, boot: &Boot, i: usize, strict: bool) -> Result<Leaf> {
         ensure!(i < self.count(), "out of range");
         let group = i / GROUP;
         let id = &self.layout.groups[group];
         let slot = &self.maps[group];
-        if slot.get().is_none() {
-            let path = boot.dir.join(id);
-            let len = (self.count() - group * GROUP).min(GROUP);
-            let local = match File::open(&path) {
-                Ok(f) => {
-                    let mut b = Vec::new();
-                    f.take((len * ENTRY + 1) as u64).read_to_end(&mut b)?;
-                    decode_map(&b, id, len).ok()
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e.into()),
-            };
-            let map = if let Some(local) = local {
-                local
-            } else {
-                let bytes = boot.remote.get(id, None, len * ENTRY)?;
-                let map = decode_map(&bytes, id, len)?;
-                save(&boot.dir, id, &bytes)?;
-                map
-            };
-            let _ = slot.set(map);
+        let idx = i % GROUP;
+        if let Some(map) = slot.get() {
+            return Ok(map[idx].clone());
         }
-        slot.get()
-            .and_then(|m| m.get(i % GROUP))
-            .context("missing leaf")
+        let len = (self.count() - group * GROUP).min(GROUP);
+        let map = if let Ok(local) = boot
+            .local
+            .get(id, None, len * ENTRY)
+            .and_then(|bytes| decode_map(&bytes, id, len))
+        {
+            local
+        } else {
+            let bytes = boot.fetch(id, None, len * ENTRY, strict)?;
+            let map = decode_map(&bytes, id, len)?;
+            if let Err(e) = save(&boot.dir, id, &bytes) {
+                if strict {
+                    return Err(e);
+                }
+                boot.cache_error(&e);
+                return Ok(map[idx].clone());
+            }
+            map
+        };
+        let leaf = map[idx].clone();
+        let _ = slot.set(map);
+        Ok(leaf)
     }
-    fn chunk(&self, boot: &Boot, i: usize) -> Result<Vec<u8>> {
-        let leaf = self.leaf(boot, i)?;
-        let _guard = self.locks[i % self.locks.len()]
-            .lock()
-            .map_err(|_| io::Error::other("chunk lock"))?;
+    fn chunk(&self, boot: &Boot, i: usize, strict: bool) -> Result<Vec<u8>> {
+        let leaf = self.leaf(boot, i, strict)?;
         let offset = i as u64 * SIZE as u64;
         let n = (self.layout.bytes - offset).min(SIZE as u64) as usize;
         let mut buf = vec![0; n];
@@ -365,23 +364,32 @@ impl Cached {
                 .lock()
                 .map_err(|_| io::Error::other("bitmap lock"))
         };
-        // Recover on-demand writes that raced a crash before bitmap sync.
-        if bit()?[i / 8] & mask != 0 || self.file.metadata()?.len() >= offset + n as u64 {
-            match self.file.read_exact_at(&mut buf, offset) {
-                Ok(()) if *blake3::hash(&buf).as_bytes() == leaf.raw => {
-                    bit()?[i / 8] |= mask;
-                    return Ok(buf);
-                }
-                Ok(()) => (),
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => (),
-                Err(e) => return Err(e.into()),
+        // Even racing writes are safe to read after hashing. Do not queue
+        // authenticated hits behind unrelated network requests.
+        let hit = |buf: &mut [u8]| -> Result<bool> {
+            if self.file.read_exact_at(buf, offset).is_ok()
+                && *blake3::hash(buf).as_bytes() == leaf.raw
+            {
+                bit()?[i / 8] |= mask;
+                return Ok(true);
             }
+            Ok(false)
+        };
+        if hit(&mut buf)? {
+            return Ok(buf);
+        }
+        let _guard = self.locks[i % self.locks.len()]
+            .lock()
+            .map_err(|_| io::Error::other("chunk lock"))?;
+        if hit(&mut buf)? {
+            return Ok(buf);
         }
         bit()?[i / 8] &= !mask;
-        let wire = boot.remote.get(
+        let wire = boot.fetch(
             &format!("{}.pack", self.layout.groups[i / GROUP]),
             Some(leaf.offset),
             leaf.size,
+            strict,
         )?;
         ensure!(
             *blake3::hash(&wire).as_bytes() == leaf.wire,
@@ -393,8 +401,11 @@ impl Cached {
                 && *blake3::hash(&buf).as_bytes() == leaf.raw,
             "invalid snapshot page"
         );
-        self.file.write_all_at(&buf, offset)?;
-        bit()?[i / 8] |= mask;
+        match self.file.write_all_at(&buf, offset) {
+            Ok(()) => bit()?[i / 8] |= mask,
+            Err(e) if strict => return Err(e.into()),
+            Err(e) => boot.cache_error(&e),
+        }
         boot.downloaded
             .fetch_add(wire.len() as u64, Ordering::Relaxed);
         Ok(buf)
@@ -459,6 +470,7 @@ enum Phase {
     Hydrating,
     Verifying,
     Verified,
+    Failed,
 }
 
 struct Boot {
@@ -466,12 +478,16 @@ struct Boot {
     _lock: File,
     scratch: tempfile::TempDir,
     suffix: PathBuf,
-    remote: Source,
+    remote: Arc<Source>,
+    local: Source,
     files: Vec<Cached>,
     prefixes: Vec<u64>,
     anchor: Anchor,
     statement: Statement,
     phase: Mutex<Phase>,
+    error: Mutex<Option<String>>,
+    genesis: Genesis,
+    published: std::sync::atomic::AtomicBool,
     downloaded: AtomicU64,
     checked: AtomicU64,
     failures: AtomicU64,
@@ -488,7 +504,7 @@ impl Cached {
         let mut out = Vec::with_capacity(len);
         let mut pos = offset as usize;
         while pos < end as usize {
-            let chunk = self.chunk(boot, pos / SIZE)?;
+            let chunk = self.chunk(boot, pos / SIZE, false)?;
             let start = pos % SIZE;
             let take = (chunk.len() - start).min(len - out.len());
             out.extend_from_slice(&chunk[start..start + take]);
@@ -499,6 +515,32 @@ impl Cached {
 }
 
 impl Boot {
+    fn cache_error(&self, error: &dyn std::fmt::Display) {
+        self.failures.fetch_add(1, Ordering::Relaxed);
+        eprintln!("Instant Boot cache write failed: {error}");
+    }
+
+    fn fetch(
+        &self,
+        name: &str,
+        offset: Option<u64>,
+        limit: usize,
+        strict: bool,
+    ) -> Result<Vec<u8>> {
+        if strict {
+            return self.remote.get(name, offset, limit);
+        }
+        // install() can yield to another Rayon job on the caller's pool
+        // while we hold a chunk lock. Block without re-entering that pool.
+        let source = self.remote.clone();
+        let name = name.to_owned();
+        let (send, recv) = std::sync::mpsc::sync_channel(1);
+        self.pool.spawn(move || {
+            let _ = send.send(source.get(&name, offset, limit));
+        });
+        recv.recv()?
+    }
+
     fn file(&self, name: &str) -> Result<&Cached> {
         self.files
             .iter()
@@ -536,6 +578,21 @@ impl Boot {
         eprintln!("Instant Boot {next:?}");
         Ok(())
     }
+    fn record_failure(&self, error: &anyhow::Error) -> bool {
+        self.failures.fetch_add(1, Ordering::Relaxed);
+        let message = format!("{error:#}");
+        eprintln!("Instant Boot: {message}");
+        *self.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
+        if error.is::<crate::download::BadSnapshot>() {
+            if let Err(e) = self.set_phase(Phase::Failed) {
+                eprintln!("Cannot persist audit failure: {e}");
+                return false;
+            }
+            return true;
+        }
+        false
+    }
+
     fn hydrate(self: &Arc<Self>) -> Result<()> {
         let mut completed = 0;
         for f in &self.files {
@@ -550,7 +607,7 @@ impl Boot {
                 }
                 let result = (start..end)
                     .into_par_iter()
-                    .try_for_each(|i| f.chunk(self, i).map(drop));
+                    .try_for_each(|i| f.chunk(self, i, true).map(drop));
                 f.persist(&self.dir)?;
                 result?;
                 self.checked.store(completed, Ordering::Relaxed);
@@ -564,38 +621,50 @@ impl Boot {
         // Recheck the signed bytes as we construct the private audit copy.
         self.set_phase(Phase::Verifying)?;
         self.publish()?;
-        self.set_phase(Phase::Verified)
+        self.set_phase(Phase::Verified)?;
+        *self.error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(())
     }
 
     fn publish(&self) -> Result<()> {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
         let ready = self.dir.join("verified");
+        if self.published.load(Ordering::Acquire) {
+            File::open(&self.dir)?.sync_all()?;
+            return Ok(());
+        }
+        let total = self.files.iter().map(|f| f.layout.bytes).sum::<u64>();
+        crate::download::require_space(
+            &self.dir,
+            total.saturating_add(total - self.files[0].layout.bytes),
+        )?;
         let stage = private_dir(&self.dir, ".audit-")?;
-        let root = &stage.path().join(&self.suffix);
-        fs::create_dir_all(root)?;
+        let root = &stage.path().join("archive");
+        fs::create_dir(root)?;
         fs::create_dir(root.join(CHAIN_HISTORY_SUBDIR))?;
         File::create_new(root.join(DATADIR_LOCK_FILENAME))?.sync_all()?;
         for f in &self.files {
             let name = &f.layout.name;
-            if matches!(name.as_str(), INDEX | BOOTSTRAP) {
-                continue;
-            }
-            // No native state filename until the local root and partition pass.
-            let dest = root.join(if name == ETHREXDB_STATE_FILENAME {
-                "state.pending"
+            let out = if name == ETHREXDB_CODE_FILENAME
+                || name.starts_with(&format!("{CHAIN_HISTORY_SUBDIR}/"))
+            {
+                Some(File::create_new(root.join(name))?)
             } else {
-                name
-            });
-            let out = File::create_new(&dest)?;
+                None
+            };
             for i in 0..f.count() {
-                let bytes = f.chunk(self, i)?;
-                out.write_all_at(&bytes, (i * SIZE) as u64)?;
+                let bytes = f.chunk(self, i, true)?;
+                if let Some(out) = &out {
+                    out.write_all_at(&bytes, (i * SIZE) as u64)?;
+                }
             }
-            out.sync_all()?;
+            f.persist(&self.dir)?;
+            if let Some(out) = out {
+                out.sync_all()?;
+            }
         }
-        File::open(root.join(CHAIN_HISTORY_SUBDIR))?.sync_all()?;
-        let pending = root.join("state.pending");
-        verify(&pending, &self.anchor.checkpoint)?;
+        let pending = self.dir.join("0.part");
+        verify(&pending, &self.anchor.checkpoint).map_err(audit_error)?;
         ethrex_storage::verify_pure_rust_history_readonly(root)?;
         let archive = HistoryArchive::open(root)?;
         let n = self.anchor.checkpoint.block_number;
@@ -605,46 +674,51 @@ impl Boot {
             format!("{:#x}", head.compute_block_hash(&NativeCrypto))
                 == self.anchor.checkpoint.block_hash
                 && format!("{:#x}", head.state_root) == self.anchor.checkpoint.state_root,
-            "wrong history head"
+            crate::download::bad("wrong history head")
         );
         drop(archive);
-        ensure!(
-            crate::download::check_history(
-                root,
-                head,
-                self.statement.history_from.saturating_sub(1)
-            )? <= self.statement.history_from,
-            "incomplete history"
-        );
-        fs::rename(pending, root.join(ETHREXDB_STATE_FILENAME))?;
-        File::open(root)?.sync_all()?;
-        let (guard, anchor, tip) = bundle::mount(root)?;
+        // Rebuild native indexes and Merkle nodes from canonical records.
+        // No publisher metadata or replay tail enters the published store.
+        let publish = stage.path().join("ready");
+        let build = publish.join(&self.suffix);
+        fs::create_dir_all(&build)?;
+        crate::download::rebuild_instant(
+            root,
+            &pending,
+            &build,
+            &self.genesis,
+            head,
+            &self.statement,
+        )?;
+        let (guard, anchor, tip) = bundle::mount(&build)?;
         ensure!(
             anchor == self.anchor
+                && tip.number == n
+                && tip.hash == self.anchor.checkpoint.block_hash
                 && guard.get_chain_config() == self.statement.chain_config
-                && bundle::check_node_record(root, &anchor)? == self.statement.data_epoch,
-            "wrong chain or epoch"
+                && bundle::check_node_record(&build, &anchor)? == self.statement.data_epoch,
+            crate::download::bad("wrong rebuilt chain or epoch")
         );
         drop(guard);
-        // Discard a publisher's unanchored replay tail, never the cache.
-        if tip.number > n {
-            bundle::rewind_staging(root)?;
-            let (guard, anchor, tip) = bundle::mount(root)?;
-            ensure!(
-                anchor == self.anchor
-                    && tip.number == n
-                    && tip.hash == self.anchor.checkpoint.block_hash,
-                "rewind failed"
-            );
-            drop(guard);
-            verify(&root.join(ETHREXDB_STATE_FILENAME), &anchor.checkpoint)?;
-            File::open(root.join(CHAIN_HISTORY_SUBDIR))?.sync_all()?;
-            File::open(root)?.sync_all()?;
-        }
-        File::open(stage.path())?.sync_all()?;
-        renameat_with(CWD, stage.path(), CWD, &ready, RenameFlags::NOREPLACE)?;
+        File::open(&publish)?.sync_all()?;
+        renameat_with(CWD, &publish, CWD, &ready, RenameFlags::NOREPLACE)?;
+        self.published.store(true, Ordering::Release);
         File::open(&self.dir)?.sync_all()?;
         Ok(())
+    }
+}
+
+fn audit_error(error: anyhow::Error) -> anyhow::Error {
+    if error.chain().any(|cause| {
+        cause.is::<io::Error>()
+            || matches!(
+                cause.downcast_ref::<ethrexdb::IoError>(),
+                Some(ethrexdb::IoError::FileLocked | ethrexdb::IoError::ShortWrite { .. })
+            )
+    }) {
+        error
+    } else {
+        crate::download::bad(error)
     }
 }
 
@@ -665,23 +739,20 @@ impl Snapshot for Boot {
         if id >= self.pages() {
             return Err(io::Error::other("out of range"));
         }
-        let bytes = self
-            .pool
-            .install(|| self.files[0].range(self, id * PAGE_SIZE as u64, PAGE_SIZE))
+        let bytes = self.files[0]
+            .range(self, id * PAGE_SIZE as u64, PAGE_SIZE)
             .map_err(io::Error::other)?;
         let mut page = AlignedPage([0; PAGE_SIZE]);
         page.0.copy_from_slice(&bytes);
         Ok(Arc::new(page))
     }
     fn code(&self, key: &[u8; 32]) -> io::Result<Option<Vec<u8>>> {
-        self.pool
-            .install(|| self.code_bytes(key))
-            .map_err(io::Error::other)
+        self.code_bytes(key).map_err(io::Error::other)
     }
     fn status(&self) -> serde_json::Value {
         serde_json::json!({"phase":*self.phase.lock().unwrap_or_else(|e|e.into_inner()),"checkpoint":self.anchor.checkpoint.block_number,
         "checkedChunks":self.checked.load(Ordering::Relaxed),"totalChunks":self.files.iter().map(Cached::count).sum::<usize>(),
-        "downloadedBytes":self.downloaded.load(Ordering::Relaxed),"failures":self.failures.load(Ordering::Relaxed),"productionAllowed":false})
+        "downloadedBytes":self.downloaded.load(Ordering::Relaxed),"failures":self.failures.load(Ordering::Relaxed),"productionAllowed":false, "error":*self.error.lock().unwrap_or_else(|e|e.into_inner())})
     }
 }
 
@@ -758,6 +829,11 @@ fn authenticate(
                 .any(|f| f.name == INDEX && f.bytes == p[4096]),
         "bad code index"
     );
+    let cache = s.work.join(&s.manifest);
+    if cache.is_dir() && Path::new(&remote.base) != cache.canonicalize()? {
+        save(&cache, &s.manifest, &bytes)?;
+        save(&cache, &crate::sign::object_name(&s.manifest), &sig)?;
+    }
     Ok((image, statement))
 }
 
@@ -769,7 +845,7 @@ impl Boot {
         suffix: &Path,
     ) -> Result<Arc<Self>> {
         let remote = Source::new(s.source.clone())?;
-        let (image, statement) = authenticate(&s, genesis, epoch, &remote)?;
+        object(Path::new("."), &s.manifest)?;
         let dir = s.work.join(&s.manifest);
         ethrex_storage::verify_dir_path_no_symlink(&s.work)?;
         fs::create_dir_all(&s.work)?;
@@ -785,6 +861,28 @@ impl Boot {
             !dir.join("verified").try_exists()?,
             "verified directory already exists. Start from it without --instant-boot"
         );
+        // Both scratch trees live under the manifest lock. Never follow
+        // symlinks or sweep anything outside our reserved private names.
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if [".audit-", ".follower-"].iter().any(|prefix| {
+                name.strip_prefix(prefix).is_some_and(|tail| {
+                    tail.len() == 6 && tail.bytes().all(|c| c.is_ascii_alphanumeric())
+                })
+            }) && entry.file_type()?.is_dir()
+            {
+                let meta = entry.metadata()?;
+                if meta.uid() == lock.metadata()?.uid() && meta.mode() & 0o077 == 0 {
+                    fs::remove_dir_all(entry.path())?;
+                }
+            }
+        }
+        File::open(&dir)?.sync_all()?;
+        let local = Source::new(dir.canonicalize()?.display().to_string())?;
+        let (image, statement) = authenticate(&s, genesis, epoch, &local)
+            .or_else(|_| authenticate(&s, genesis, epoch, &remote))?;
         let files = image
             .files
             .into_iter()
@@ -796,13 +894,17 @@ impl Boot {
             _lock: lock,
             suffix: suffix.to_owned(),
             scratch,
-            remote,
+            remote: Arc::new(remote),
+            local,
             files,
             dir,
             prefixes: image.prefixes,
             anchor: image.anchor,
             statement,
             phase: Mutex::new(Phase::Hydrating),
+            error: Mutex::new(None),
+            genesis: genesis.clone(),
+            published: std::sync::atomic::AtomicBool::new(false),
             checked: AtomicU64::new(0),
             failures: AtomicU64::new(0),
             downloaded: AtomicU64::new(0),
@@ -911,15 +1013,12 @@ pub fn prepare(
             file.persist(&boot.dir)?;
         }
     }
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build()?;
     let weak = Arc::downgrade(&boot);
     std::thread::Builder::new()
         .name("instant-boot".into())
         .spawn(move || {
-            let result = rayon::ThreadPoolBuilder::new().num_threads(8).build();
-            let Ok(pool) = result else {
-                eprintln!("Instant Boot worker initialization failed");
-                return;
-            };
+            let mut retry = 1;
             while let Some(boot) = weak.upgrade() {
                 match pool.install(|| boot.hydrate()) {
                     Ok(()) => {
@@ -930,18 +1029,14 @@ pub fn prepare(
                         break;
                     }
                     Err(e) => {
-                        boot.failures.fetch_add(1, Ordering::Relaxed);
-                        eprintln!("Instant Boot paused: {e:#}");
-                        if !matches!(
-                            *boot.phase.lock().unwrap_or_else(|e| e.into_inner()),
-                            Phase::Hydrating
-                        ) {
+                        if boot.record_failure(&e) {
                             break;
                         }
                     }
                 }
                 drop(boot);
-                std::thread::sleep(Duration::from_secs(5));
+                std::thread::sleep(Duration::from_secs(retry));
+                retry = (2 * retry).min(60);
             }
         })?;
     Ok((base, Follower(boot)))
@@ -1016,6 +1111,43 @@ mod tests {
     }
 
     #[test]
+    fn cache_errors_and_busy_pool_do_not_block_authenticated_hits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (s, g) = fixture(dir.path())?;
+        let mut boot = Boot::open(s, &g, Some("one"), Path::new("net"))?;
+        let path = boot.dir.join("0.part");
+        let map = boot.dir.join(&boot.files[0].layout.groups[0]);
+        fs::create_dir(&map)?;
+        Arc::get_mut(&mut boot).unwrap().files[0].file = File::open(&path)?;
+        assert_eq!(boot.read(0)?.0, [23; PAGE_SIZE]);
+        assert!(boot.files[0].chunk(&boot, 0, true).is_err());
+        fs::remove_dir(&map)?;
+        assert!(boot.files[0].chunk(&boot, 0, true).is_err());
+        assert_eq!(boot.files[0].bits.lock().unwrap()[0], 0);
+        Arc::get_mut(&mut boot).unwrap().files[0].file = cache_file(&path)?;
+        assert_eq!(boot.read(0)?.0, [23; PAGE_SIZE]);
+        let started = Arc::new(std::sync::Barrier::new(25));
+        let release = Arc::new(std::sync::Barrier::new(25));
+        for _ in 0..24 {
+            let (a, b) = (started.clone(), release.clone());
+            boot.pool.spawn(move || {
+                a.wait();
+                b.wait();
+            });
+        }
+        started.wait();
+        let (send, recv) = std::sync::mpsc::channel();
+        let reader = boot.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(reader.read(0));
+        });
+        let result = recv.recv_timeout(Duration::from_secs(2));
+        release.wait();
+        assert_eq!(result??.0, [23; PAGE_SIZE]);
+        Ok(())
+    }
+
+    #[test]
     fn hostile_map_pages_and_restart() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (s, g) = fixture(dir.path())?;
@@ -1048,20 +1180,30 @@ mod tests {
         assert!(boot.read(17).is_err());
         boot.files[0].persist(&root)?;
         drop(boot);
+        let stale = private_dir(&root, ".audit-")?.keep();
+        fs::write(stale.join("unfinished"), b"partial")?;
+        let link = root.join(".audit-abcdef");
+        std::os::unix::fs::symlink(dir.path(), &link)?;
         // A stale Verified marker and a forged all-present map grant no trust.
         fs::write(root.join("phase"), b"\"Verified\"")?;
         fs::write(root.join("0.bits"), [255])?;
         fs::remove_file(&wire)?;
         let boot = open()?;
         assert_eq!(boot.status()["phase"], "Hydrating");
+        assert!(!stale.exists());
+        assert!(link.is_symlink());
         assert_eq!(boot.read(16)?.0, [23; PAGE_SIZE]);
         assert!(boot.read(0).is_err());
         boot.files[0].file.write_all_at(&[0], SIZE as u64)?;
         assert!(boot.read(16).is_err());
         fs::write(&wire, &bytes)?;
         let hold = boot.clone();
-        assert!(boot.hydrate().is_err());
+        let error = boot.hydrate().unwrap_err();
         assert_eq!(hold.status()["phase"], "Verifying");
+        assert!(!boot.record_failure(&audit_error(io::Error::other("transient").into())));
+        assert!(boot.record_failure(&error), "{error:#}");
+        assert_eq!(hold.status()["phase"], "Failed");
+        assert!(hold.status()["error"].is_string());
         assert!(!root.join("verified").exists());
         Ok(())
     }

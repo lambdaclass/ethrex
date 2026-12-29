@@ -422,6 +422,10 @@ impl EthSimulateRequest {
         context: RpcApiContext,
         finish: fn(&StreamingSimulatedBlocks<'_>) -> Result<T, RpcErr>,
     ) -> Result<T, RpcErr> {
+        context
+            .storage
+            .require_block_production()
+            .map_err(|e| RpcErr::Internal(e.to_string()))?;
         let base_header = match self.block.resolve_block_header(&context.storage).await? {
             Some(header) => header,
             // The result schema is an array, so eth_call's `Null` convention
