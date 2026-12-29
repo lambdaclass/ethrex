@@ -805,6 +805,7 @@ async fn superseded_snap_pivot_does_not_leave_unexecuted_body_canonicalizable_by
 
 /// A sync that restarts takes the headers it had checked from the rows written with them, and only
 /// walks the ones stored without rows. It then writes the missing rows for the next restart.
+#[cfg(feature = "ethrexdb")]
 #[tokio::test]
 async fn a_restarted_download_does_not_check_its_headers_again() {
     use crate::sync::full::SyncTargetGuard;
