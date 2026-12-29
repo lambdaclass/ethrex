@@ -167,16 +167,18 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
                         err.to_string()
                     }
                 };
-                // A new snap sync may have replaced the state meanwhile.
-                if gate.record().is_some_and(|now| now.id == record.id) {
+                // Nothing else counts from here on: another check that passes would replace a note of which only
+                // the last step has failed. A new snap sync may have replaced the state meanwhile.
+                while gate.record().is_some_and(|now| now.id == record.id) {
                     let reason = format!("{check:?} check: {reason}");
-                    match gate.fail(&record.id, &reason) {
-                        Ok(()) => return Err(reason),
-                        // Without the note, the next start would not delete the data.
-                        Err(err) => {
-                            tries.give_up(true);
-                            warn!("{reason}. This could not be recorded: {err}");
-                        }
+                    let Err(err) = gate.fail(&record.id, &reason) else {
+                        return Err(reason);
+                    };
+                    // Without the note, the next start would not delete the data.
+                    warn!("{reason}. This could not be recorded, trying again: {err}");
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(reason),
+                        _ = tokio::time::sleep(PAUSE) => {}
                     }
                 }
             }
@@ -368,10 +370,14 @@ pub fn request_with_lock(datadir: &Path) -> Result<(), StoreError> {
 pub fn request_if_needed(datadir: &Path) -> Result<bool, StoreError> {
     let needed = Verification::read(datadir)?.is_none() && has_blocks(datadir);
     if needed && !Verification::is_requested(datadir)? {
-        // Before anything changes. If the history cannot be read now, opening the database finds out.
+        // Before anything changes. If a crash left the history so that it has to be repaired first, opening the
+        // database finds out.
         let history = ethrex_storage::offline_import::HistoryArchive::open(datadir);
-        if history.is_ok_and(|history| history.is_snap_recovery_in_progress().unwrap_or(false)) {
-            return Err(StoreError::Custom(ethrex_storage::REPLACEMENT_BEGUN.into()));
+        match history.and_then(|history| history.is_snap_recovery_in_progress()) {
+            Ok(false) => {}
+            Ok(true) => return Err(StoreError::Custom(ethrex_storage::REPLACEMENT_BEGUN.into())),
+            Err(err) if err.is_local_failure() => return Err(err),
+            Err(_) => {}
         }
     }
     if needed {
