@@ -1443,7 +1443,7 @@ pub enum Subcommand {
 
 /// Run `ethrex clone` with this binary's networks and the data epoch that a new node with these
 /// settings would get.
-#[cfg(feature = "ethrexdb")]
+#[cfg(all(feature = "ethrexdb", target_os = "linux"))]
 pub fn run_clone(
     command: ethrex_clone::CloneCommand,
     self_heal: &crate::config::SelfHealConfig,
@@ -1474,6 +1474,15 @@ pub fn run_clone(
         }),
     };
     command.run_with(host).map_err(|err| eyre::eyre!("{err:#}"))
+}
+
+/// Other systems have only the commands that need neither.
+#[cfg(all(feature = "ethrexdb", not(target_os = "linux")))]
+pub fn run_clone(
+    command: ethrex_clone::CloneCommand,
+    _self_heal: &crate::config::SelfHealConfig,
+) -> eyre::Result<()> {
+    command.run().map_err(|err| eyre::eyre!("{err:#}"))
 }
 
 impl Subcommand {
