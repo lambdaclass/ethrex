@@ -14,6 +14,7 @@ use crate::{
     CHUNK, MAX_MANIFEST, Manifest,
     bundle::{self, Bundle, Sidecar},
     object,
+    packing::{Packed, Packing, SLOTS_FILENAME, parse_slots},
     sign::{self, TrustedKey},
     timed,
 };
@@ -371,7 +372,7 @@ impl Staging {
 
     /// Forget the current archive, most telling file last.
     fn discard(&self) -> Result<()> {
-        for name in ["build", "archive", "publishing", "manifest"] {
+        for name in ["build", "archive", SLOTS_FILENAME, "publishing", "manifest"] {
             self.remove(name)?;
         }
         Ok(())
@@ -545,7 +546,7 @@ fn attempt(
             None => data_epoch.as_deref(),
         },
     };
-    let files = manifests(
+    let Contents { files, packed } = manifests(
         source,
         &chosen,
         &target,
@@ -566,12 +567,31 @@ fn attempt(
     };
     require_space(
         &staging.path,
-        fetch::missing_bytes(&archive, &files) + rebuilt,
+        fetch::missing_bytes(&archive, &files)
+            + packed.as_ref().map_or(0, |(slots, _)| slots.bytes)
+            + rebuilt,
     )?;
     timed("downloaded", || {
-        fetch::download(source, &archive, &files, args.jobs)
+        let smaller = match packed {
+            None => None,
+            Some((slots, objects)) => {
+                // Kept in a file until the end, so that a resumed download has it.
+                let table = std::slice::from_ref(&slots);
+                fetch::download(source, &staging.path, table, None, args.jobs)?;
+                let table = fs::read(staging.join(SLOTS_FILENAME))?;
+                Some(fetch::Smaller {
+                    objects,
+                    slots: parse_slots(table),
+                })
+            }
+        };
+        fetch::download(source, &archive, &files, smaller.as_ref(), args.jobs)
     })
-    .context("the download is incomplete. Run the same command again to resume it")?;
+    .map_err(|err| match err.downcast_ref::<BadSnapshot>() {
+        Some(_) => reject(err, staging, &chosen.manifest),
+        None => err.context("the download is incomplete. Run the same command again to resume it"),
+    })?;
+    staging.remove(SLOTS_FILENAME)?;
     require_space(&staging.path, rebuilt)?;
 
     let build = match args.trusted_key {
@@ -652,25 +672,28 @@ fn explain(
             .context("the snapshot could not be used, the download was kept for another try");
     }
     match fetch::is_intact(archive, files) {
-        Ok(true) => {
-            let mut rejected = staging.rejected().unwrap_or_default();
-            rejected.insert(manifest.to_owned());
-            let lines = rejected.into_iter().collect::<Vec<_>>().join("\n");
-            if let Err(err) = staging
-                .write("rejected", &lines)
-                .and_then(|()| staging.discard())
-            {
-                eprintln!("clone: could not remove the rejected snapshot: {err:#}");
-            }
-            err.context(format!(
-                "snapshot {manifest} is invalid. It was deleted and will be skipped from now on"
-            ))
-        }
+        Ok(true) => reject(err, staging, manifest),
         Ok(false) => err.context(
             "the downloaded files changed on disk. Run the same command again to repair them",
         ),
         Err(check) => err.context(format!("could not check the download again: {check:#}")),
     }
+}
+
+/// Delete a snapshot that is surely bad and remember it.
+fn reject(err: anyhow::Error, staging: &Staging, manifest: &str) -> anyhow::Error {
+    let mut rejected = staging.rejected().unwrap_or_default();
+    rejected.insert(manifest.to_owned());
+    let lines = rejected.into_iter().collect::<Vec<_>>().join("\n");
+    if let Err(err) = staging
+        .write("rejected", &lines)
+        .and_then(|()| staging.discard())
+    {
+        eprintln!("clone: could not remove the rejected snapshot: {err:#}");
+    }
+    err.context(format!(
+        "snapshot {manifest} is invalid. It was deleted and will be skipped from now on"
+    ))
 }
 
 fn require_space(dir: &Path, needed: u64) -> Result<()> {
@@ -844,13 +867,20 @@ fn parse_index(raw: &[u8]) -> Result<Vec<Candidate>> {
     Ok(candidates)
 }
 
-/// Read both manifests and return the archive's files, or fail on anything out of bounds.
+struct Contents {
+    files: Vec<Sidecar>,
+    /// The table of common slot hashes and the objects for each file, if chunks are stored in a
+    /// smaller form.
+    packed: Option<(Sidecar, Vec<Vec<Packed>>)>,
+}
+
+/// Read the manifests and return what the archive holds, or fail on anything out of bounds.
 fn manifests(
     source: &dyn Source,
     chosen: &Candidate,
     target: &Target<'_>,
     max_size: u64,
-) -> Result<Vec<Sidecar>> {
+) -> Result<Contents> {
     let fetch = |id: &str| -> Result<Vec<u8>, FetchError> {
         fetch::get_hashed(source, id, MAX_MANIFEST, None, &AtomicBool::new(false))
     };
@@ -862,7 +892,7 @@ fn manifests(
         target.hash,
     );
     ensure!(
-        bundle.version == bundle::BUNDLE_VERSION && bundle.anchor == anchor,
+        bundle.has_known_version() && bundle.anchor == anchor,
         "the manifest is for another block, chain or format"
     );
     object(Path::new(""), &bundle.state_manifest)?;
@@ -874,28 +904,40 @@ fn manifests(
             && state.bytes.is_multiple_of(PAGE_SIZE as u64),
         "invalid state manifest"
     );
+    ensure!(bundle.files.len() < MAX_FILES, "too many files");
+    let packing: Option<Packing> = match &bundle.packing {
+        None => None,
+        Some(id) => {
+            object(Path::new(""), id)?;
+            let packing = bundle::parse_packing(&fetch(id)?, state.bytes, &bundle.files);
+            Some(packing.map_err(|err| anyhow!("invalid packing: {}", printable(err)))?)
+        }
+    };
+    let mut packed = packing
+        .as_ref()
+        .map(|packing| (packing.slots_file(), vec![packing.state().to_vec()]));
     let mut files = vec![Sidecar {
         name: ETHREXDB_STATE_FILENAME.into(),
         bytes: state.bytes,
         chunks: state.chunks,
     }];
-    ensure!(bundle.files.len() < MAX_FILES, "too many files");
     let (mut names, mut total) = (BTreeSet::new(), 0u64);
-    for file in bundle.files {
+    for (index, file) in bundle.files.into_iter().enumerate() {
         ensure!(
             bundle::allowed(&file.name) && names.insert(file.name.clone()),
             "invalid or duplicate file name"
         );
         // The new datadir gets its own record.
-        if file.name != STORAGE_META_FILENAME {
-            files.push(file);
+        if file.name == STORAGE_META_FILENAME {
+            continue;
+        }
+        files.push(file);
+        if let (Some((_, objects)), Some(packing)) = (&mut packed, &packing) {
+            objects.push(packing.files()[index].clone());
         }
     }
     for file in &files {
-        ensure!(
-            file.bytes.div_ceil(CHUNK as u64) == file.chunks.len() as u64,
-            "invalid file length"
-        );
+        file.check_length()?;
         for id in &file.chunks {
             object(Path::new(""), id)?;
         }
@@ -905,7 +947,12 @@ fn manifests(
             .context("the snapshot is larger than --max-size-gb allows")?;
     }
     check_logs(&files)?;
-    Ok(files)
+    if let Some((slots, objects)) = &packed {
+        let objects = objects.iter().flatten().map(|Packed(_, bytes)| bytes);
+        let wire = objects.sum::<u64>() + slots.bytes;
+        eprintln!("clone: {:.1} GB to fetch", wire as f64 / 1e9);
+    }
+    Ok(Contents { files, packed })
 }
 
 /// Check bodies and receipts from `header` down. Return the first block with valid body and

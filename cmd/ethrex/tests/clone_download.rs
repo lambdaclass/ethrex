@@ -1509,6 +1509,132 @@ async fn signed_snapshots_are_used_as_they_are() {
     assert_eq!(record.data_epoch, None);
 }
 
+/// Every way to store chunks gives the same files, whether they are downloaded or restored.
+#[tokio::test(flavor = "multi_thread")]
+async fn packed_snapshots_hold_the_same_files() {
+    let chain = Fixture::new(TIP).await;
+    let head = format!("{:#x}", chain.head().hash());
+    fs::write(chain.path("key.pem"), SIGNING_KEY).unwrap();
+    fs::set_permissions(chain.path("key.pem"), fs::Permissions::from_mode(0o600)).unwrap();
+    let trusted = ["--block-hash", &head, "--trusted-key", TRUSTED_KEY];
+    let (mut states, mut sizes) = (Vec::new(), Vec::new());
+    for (format, version) in [("raw", 3), ("zstd", 4), ("columns", 4)] {
+        let objects = format!("{format}-objects");
+        let packed = chain.run(
+            &[
+                "pack-dir",
+                "source",
+                &objects,
+                "--index",
+                "--signing-key",
+                "key.pem",
+                "--format",
+                format,
+            ],
+            &[],
+        );
+        assert!(packed.status.success(), "{}", text(&packed));
+        let id = String::from_utf8(packed.stdout).unwrap();
+        let bundle = fs::read(chain.path(&objects).join(id.trim())).unwrap();
+        let bundle: serde_json::Value = serde_json::from_slice(&bundle).unwrap();
+        assert_eq!(bundle["version"], version);
+        assert_eq!(bundle["packing"].is_string(), version == 4);
+        let all = tree(&chain.path(&objects));
+        sizes.push(all.iter().map(|(_, data)| data.len()).sum::<usize>());
+
+        let server = serve(chain.path(&objects));
+        succeeded(chain.download(&server, format, &trusted));
+        states.push(fs::read(chain.path(format).join("ethrexdb.dat")).unwrap());
+        // Nor does an untrusted download see a difference.
+        let rebuilt = format!("{format}-rebuilt");
+        succeeded(chain.download(&server, &rebuilt, &trusted[..2]));
+    }
+    assert!(states[1] == states[0] && states[2] == states[0]);
+    assert!(
+        sizes[1] < sizes[0] / 10 && sizes[2] < sizes[0] / 10,
+        "{sizes:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn packed_downloads_resume_and_refuse_wrong_objects() {
+    let chain = Fixture::new(TAIL + 1).await;
+    let trusted = format!("{:#x}", chain.head().hash());
+    let anchor = ["--block-hash", trusted.as_str(), "--jobs", "1"];
+    let packed = chain.run(&["pack-dir", "source", "objects", "--index"], &[]);
+    assert!(packed.status.success(), "{}", text(&packed));
+    let id = String::from_utf8(packed.stdout).unwrap().trim().to_owned();
+    let objects = chain.path("objects");
+    let read = |id: &str| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(objects.join(id)).unwrap()).unwrap()
+    };
+    let bundle = read(&id);
+    let packing = read(bundle["packing"].as_str().unwrap());
+    let last = packing["files"].as_array().unwrap().iter().rev();
+    let last = last
+        .flat_map(|file| file.as_array().unwrap())
+        .next()
+        .unwrap();
+    let last = format!("/{}", last[0].as_str().unwrap());
+
+    // Everything but one object arrives. The next run fetches that one only.
+    let (dir, missing) = (objects.clone(), last.clone());
+    let broken = respond(move |path| match path == missing {
+        true => None,
+        false => fs::read(dir.join(&path[1..])).ok(),
+    });
+    failed(chain.download(&broken, "copy", &anchor), "404");
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (dir, seen) = (objects.clone(), requests.clone());
+    let server = respond(move |path| {
+        seen.lock().unwrap().push(path.to_owned());
+        fs::read(dir.join(&path[1..])).ok()
+    });
+    succeeded(chain.download(&server, "copy", &anchor));
+    let requests = requests.lock().unwrap().clone();
+    // The index, three manifests and the object.
+    assert_eq!(requests.len(), 5, "{requests:?}");
+    assert_eq!(requests.last(), Some(&last));
+
+    // A server that changes an object cannot get past its hash.
+    let (dir, changed) = (objects.clone(), last);
+    let lying = respond(move |path| {
+        let mut data = fs::read(dir.join(&path[1..])).ok()?;
+        if path == changed {
+            *data.last_mut()? ^= 1;
+        }
+        Some(data)
+    });
+    failed(chain.download(&lying, "other", &anchor), "corrupt data");
+    assert!(!chain.path("other").exists());
+
+    // An object that a manifest names, but that holds something else. No retry can help.
+    let put = |value: &serde_json::Value| {
+        let data = value.to_string();
+        let id = hex::encode(Sha256::digest(&data));
+        fs::write(objects.join(&id), data).unwrap();
+        id
+    };
+    let wrong = [1u8, 2, 3];
+    let object = hex::encode(Sha256::digest(wrong));
+    fs::write(objects.join(&object), wrong).unwrap();
+    let mut forged = packing.clone();
+    forged["state"][0] = serde_json::json!([object, 3]);
+    let mut other = bundle.clone();
+    other["packing"] = put(&forged).into();
+    let other = put(&other);
+    let index = fs::read_to_string(objects.join("index.json")).unwrap();
+    fs::write(objects.join("index.json"), index.replace(&id, &other)).unwrap();
+    let discard = [&anchor[..], &["--discard-partial"]].concat();
+    let server = serve(objects.clone());
+    failed(
+        chain.download(&server, "other", &discard),
+        "It was deleted and will be skipped",
+    );
+    assert!(!chain.path("other").exists());
+    failed(chain.download(&server, "other", &anchor), "rejected");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signature_does_not_replace_the_state_root() {
     let chain = Fixture::new(TAIL + 1).await;

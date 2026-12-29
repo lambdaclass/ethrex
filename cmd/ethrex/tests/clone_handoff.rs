@@ -149,7 +149,15 @@ async fn handoff(seal: bool) {
     assert_eq!(record.sync_mode.as_deref(), Some("full"));
     record.data_epoch = Some("e1".into());
     write_storage_meta(&source, &record).unwrap();
-    let pack = ["clone", "pack-dir", source.to_str().unwrap(), "objects"];
+    let format = if seal { "raw" } else { "columns" };
+    let pack = [
+        "clone",
+        "pack-dir",
+        source.to_str().unwrap(),
+        "objects",
+        "--format",
+        format,
+    ];
     // Never publish a mixed layout or archive foreign files from the history tree.
     for (name, reason) in [
         ("CURRENT", "storage layout: CURRENT"),
@@ -384,21 +392,22 @@ async fn handoff(seal: bool) {
     assert!(!destination.exists());
     let bundle: serde_json::Value =
         serde_json::from_slice(&fs::read(cwd.join("objects").join(&id)).unwrap()).unwrap();
-    assert_eq!(bundle["version"], 3);
+    assert_eq!(bundle["version"], if seal { 3 } else { 4 });
+    let packing: Option<serde_json::Value> = bundle["packing"].as_str().map(|id| {
+        serde_json::from_slice(&fs::read(cwd.join("objects").join(id)).unwrap()).unwrap()
+    });
     for name in [
         "ethrexdb.code",
         "chain_history/manifest.bin",
         "chain_history/seg-000000.dat",
     ] {
-        let sidecar = bundle["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|item| item["name"] == name)
-            .unwrap();
-        let chunk = cwd
-            .join("objects")
-            .join(sidecar["chunks"][0].as_str().unwrap());
+        let files = bundle["files"].as_array().unwrap();
+        let index = files.iter().position(|item| item["name"] == name).unwrap();
+        let object = match &packing {
+            None => &files[index]["chunks"][0],
+            Some(packing) => &packing["files"][index][0][0],
+        };
+        let chunk = cwd.join("objects").join(object.as_str().unwrap());
         let mut original = fs::read(&chunk).unwrap();
         original[0] ^= 1;
         fs::write(&chunk, &original).unwrap();

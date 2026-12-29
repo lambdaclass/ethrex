@@ -168,13 +168,13 @@ fn downloads_resume_and_repair() -> Result<()> {
     });
     let source = HttpSource::new(&address)?;
     let tmp = tempfile::tempdir()?;
-    let err = fetch::download(&source, tmp.path(), &files, 1).unwrap_err();
+    let err = fetch::download(&source, tmp.path(), &files, None, 1).unwrap_err();
     assert!(err.to_string().contains("404"), "{err:#}");
     assert_eq!(requests.load(Ordering::SeqCst), 3);
 
     // Only the missing chunk is fetched, and a damaged one once more.
     down.store(false, Ordering::SeqCst);
-    fetch::download(&source, tmp.path(), &files, 4)?;
+    fetch::download(&source, tmp.path(), &files, None, 4)?;
     assert_eq!(requests.load(Ordering::SeqCst), 4);
     assert_eq!(fs::read(tmp.path().join("big"))?, contents);
     assert_eq!(fs::read(tmp.path().join("empty"))?, b"");
@@ -184,14 +184,14 @@ fn downloads_resume_and_repair() -> Result<()> {
     damaged.extend_from_slice(b"trailing");
     fs::write(tmp.path().join("big"), damaged)?;
     assert!(!fetch::is_intact(tmp.path(), &files)?);
-    fetch::download(&source, tmp.path(), &files, 4)?;
+    fetch::download(&source, tmp.path(), &files, None, 4)?;
     assert_eq!(requests.load(Ordering::SeqCst), 5);
     assert_eq!(fs::read(tmp.path().join("big"))?, contents);
 
     // An archive entry that became a link is not followed.
     fs::remove_file(tmp.path().join("big"))?;
     std::os::unix::fs::symlink("/dev/null", tmp.path().join("big"))?;
-    assert!(fetch::download(&source, tmp.path(), &files, 1).is_err());
+    assert!(fetch::download(&source, tmp.path(), &files, None, 1).is_err());
     Ok(())
 }
 

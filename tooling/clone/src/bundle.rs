@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     download::state::ArchiveState,
+    packing::{Format, Packed, Packer, Packing, Unpacker},
     sign::{Signer, Statement},
 };
 use ethrex_storage::{
@@ -99,6 +100,19 @@ pub(crate) struct Bundle {
     pub(crate) anchor: Anchor,
     pub(crate) state_manifest: String,
     pub(crate) files: Vec<Sidecar>,
+    /// ID of the [`Packing`], if the chunks are not stored as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) packing: Option<String>,
+}
+
+impl Bundle {
+    pub(crate) fn has_known_version(&self) -> bool {
+        self.version
+            == match self.packing {
+                None => BUNDLE_VERSION,
+                Some(_) => PACKED_BUNDLE_VERSION,
+            }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -109,8 +123,20 @@ pub(crate) struct Sidecar {
     pub(crate) chunks: Vec<String>,
 }
 
+impl Sidecar {
+    pub(crate) fn check_length(&self) -> Result<()> {
+        ensure!(
+            self.bytes.div_ceil(CHUNK as u64) == self.chunks.len() as u64,
+            "invalid sidecar length"
+        );
+        Ok(())
+    }
+}
+
 // Version 2 contained flat RocksDB files. Never interpret them as native history.
 pub(crate) const BUNDLE_VERSION: u8 = 3;
+/// Version 3 with packed chunks.
+pub(crate) const PACKED_BUNDLE_VERSION: u8 = 4;
 
 pub(crate) fn allowed(name: &str) -> bool {
     matches!(
@@ -477,37 +503,30 @@ pub(super) fn pack_dir(
     objects: &Path,
     index: Option<usize>,
     signing_key: Option<&Path>,
+    format: Format,
 ) -> Result<String> {
     outside_source(source, objects)?;
     let signer = signing_key.map(Signer::read).transpose()?;
     let (guard, anchor, _) = mount(source)?;
     let data_epoch = check_node_record(source, &anchor)?;
-    let state_manifest = pack(&source.join(ETHREXDB_STATE_FILENAME), objects)?;
-    let state: Manifest =
-        serde_json::from_slice(&read_object(objects, &state_manifest, MAX_MANIFEST)?)?;
+    let state = capture(&source.join(ETHREXDB_STATE_FILENAME), objects)?;
     ensure!(
         state.checkpoint == anchor.checkpoint,
         "snapshot and history disagree"
     );
-    let mut files = Vec::new();
-    timed("packed sidecars", || {
-        for name in sidecars(source)? {
-            let mut file = File::open(source.join(&name))?;
-            let bytes = file.metadata()?.len();
-            let chunks = publish_chunks(objects, &mut file, bytes)?;
-            files.push(Sidecar {
-                name,
-                bytes,
-                chunks,
-            });
-        }
-        Ok(())
-    })?;
+    let (state_manifest, files, packing) = match format {
+        Format::Raw => pack_raw(source, objects, state)?,
+        _ => pack_smaller(source, objects, state, format)?,
+    };
     let data = serde_json::to_vec(&Bundle {
-        version: BUNDLE_VERSION,
+        version: match packing {
+            None => BUNDLE_VERSION,
+            Some(_) => PACKED_BUNDLE_VERSION,
+        },
         anchor,
         state_manifest,
         files,
+        packing,
     })?;
     ensure!(
         data.len() as u64 <= MAX_MANIFEST,
@@ -544,6 +563,80 @@ pub(super) fn pack_dir(
     Ok(id)
 }
 
+/// IDs of the state manifest and the packing, and the other files.
+type Stored = (String, Vec<Sidecar>, Option<String>);
+
+/// Store every chunk as it is.
+fn pack_raw(source: &Path, objects: &Path, state: Capture) -> Result<Stored> {
+    let mut file = File::open(&state.path)?;
+    let bytes = file.metadata()?.len();
+    let chunks = timed("packed state", || publish_chunks(objects, &mut file, bytes))?;
+    let id = publish_state_manifest(objects, state.checkpoint, bytes, chunks)?;
+    let files = timed("packed sidecars", || {
+        let pack = |name: String| {
+            let mut file = File::open(source.join(&name))?;
+            let bytes = file.metadata()?.len();
+            let chunks = publish_chunks(objects, &mut file, bytes)?;
+            Ok(Sidecar {
+                name,
+                bytes,
+                chunks,
+            })
+        };
+        sidecars(source)?.into_iter().map(pack).collect()
+    })?;
+    Ok((id, files, None))
+}
+
+/// Store every chunk in a smaller form.
+fn pack_smaller(source: &Path, objects: &Path, state: Capture, format: Format) -> Result<Stored> {
+    let file = File::open(&state.path)?;
+    let bytes = file.metadata()?.len();
+    let packer = timed("looked for common slots", || {
+        Packer::new(objects, format, &file)
+    })?;
+    let (chunks, packed) = timed("packed state", || {
+        packer.file(ETHREXDB_STATE_FILENAME, &file)
+    })?;
+    let state_manifest = publish_state_manifest(objects, state.checkpoint, bytes, chunks)?;
+    let done: Vec<(Sidecar, Vec<Packed>)> = timed("packed sidecars", || {
+        let pack = |name: String| {
+            let file = File::open(source.join(&name))?;
+            let bytes = file.metadata()?.len();
+            let (chunks, packed) = packer.file(&name, &file)?;
+            let file = Sidecar {
+                name,
+                bytes,
+                chunks,
+            };
+            // The source is stopped, but nothing else has compared the length yet.
+            file.check_length()?;
+            Ok((file, packed))
+        };
+        sidecars(source)?.into_par_iter().map(pack).collect()
+    })?;
+    let (files, packed_files): (Vec<_>, Vec<_>) = done.into_iter().unzip();
+    let packing = Packing::new(packer.finish()?, packed, packed_files);
+    packing.check(bytes, &files)?;
+    let raw: u64 = bytes + files.iter().map(|file| file.bytes).sum::<u64>();
+    let small: u64 = packing.objects().map(|(_, bytes)| bytes).sum();
+    eprintln!(
+        "clone: {:.1} GB of files take {:.1} GB",
+        raw as f64 / 1e9,
+        small as f64 / 1e9
+    );
+    let packing = serde_json::to_vec(&packing)?;
+    ensure!(packing.len() as u64 <= MAX_MANIFEST, "too many objects");
+    Ok((state_manifest, files, Some(publish(objects, &packing)?)))
+}
+
+/// The packing of a bundle, checked against the lengths of the files.
+pub(crate) fn parse_packing(raw: &[u8], state_bytes: u64, files: &[Sidecar]) -> Result<Packing> {
+    let packing: Packing = serde_json::from_slice(raw)?;
+    packing.check(state_bytes, files)?;
+    Ok(packing)
+}
+
 fn read_bundle_files(objects: &Path, id: &str) -> Result<Vec<Sidecar>> {
     let bundle: Bundle = serde_json::from_slice(&read_object(objects, id, MAX_MANIFEST)?)?;
     Ok(bundle.files)
@@ -552,7 +645,7 @@ fn read_bundle_files(objects: &Path, id: &str) -> Result<Vec<Sidecar>> {
 fn read_bundle(objects: &Path, id: &str, expected: &Trust) -> Result<Bundle> {
     let bundle: Bundle = serde_json::from_slice(&read_object(objects, id, MAX_MANIFEST)?)?;
     ensure!(
-        bundle.version == BUNDLE_VERSION && bundle.anchor == expected.anchor,
+        bundle.has_known_version() && bundle.anchor == expected.anchor,
         "wrong bundle version or trusted checkpoint"
     );
     let mut names = BTreeSet::new();
@@ -561,10 +654,7 @@ fn read_bundle(objects: &Path, id: &str, expected: &Trust) -> Result<Bundle> {
             allowed(&f.name) && names.insert(&f.name),
             "invalid or duplicate sidecar name"
         );
-        ensure!(
-            f.bytes.div_ceil(CHUNK as u64) == f.chunks.len() as u64,
-            "invalid sidecar length"
-        );
+        f.check_length()?;
     }
     Ok(bundle)
 }
@@ -576,6 +666,27 @@ pub(super) fn restore_dir(
     expected: &Trust,
 ) -> Result<()> {
     let bundle = read_bundle(objects, id, expected)?;
+    let packed = match &bundle.packing {
+        None => None,
+        Some(id) => {
+            let state = read_object(objects, &bundle.state_manifest, MAX_MANIFEST)?;
+            let state: Manifest = serde_json::from_slice(&state)?;
+            let raw = read_object(objects, id, MAX_MANIFEST)?;
+            let packing = parse_packing(&raw, state.bytes, &bundle.files)?;
+            Some((Unpacker::new(objects, &packing)?, packing))
+        }
+    };
+    // Reads chunks of the state file, or of another file.
+    let read = |file: Option<usize>| {
+        let packed = packed.as_ref().map(|(unpacker, packing)| {
+            let list = file.map_or(packing.state(), |file| packing.files()[file].as_slice());
+            (unpacker, list)
+        });
+        move |index: usize, id: &str, offset: u64, len: usize| match packed {
+            None => read_object(objects, id, len as u64),
+            Some((unpacker, list)) => unpacker.chunk(&list[index], id, offset, len),
+        }
+    };
     stage(destination, expected, |dir| {
         let mut state = fs::OpenOptions::new()
             .write(true)
@@ -587,12 +698,13 @@ pub(super) fn restore_dir(
             &bundle.state_manifest,
             &mut state,
             &expected.anchor.checkpoint,
+            read(None),
         )?;
         drop(state);
         timed("restored sidecars", || {
-            for f in bundle.files {
-                let mut file = File::create_new(dir.join(f.name))?;
-                assemble(objects, &mut file, f.bytes, f.chunks)?;
+            for (index, f) in bundle.files.iter().enumerate() {
+                let mut file = File::create_new(dir.join(&f.name))?;
+                assemble(&mut file, f.bytes, &f.chunks, read(Some(index)))?;
                 file.sync_all()?;
             }
             Ok(())
@@ -835,6 +947,7 @@ mod tests {
             anchor: anchor(),
             state_manifest: "missing".into(),
             files: vec![],
+            packing: None,
         };
         let id = publish(tmp.path(), &serde_json::to_vec(&legacy)?)?;
         let error = restore_dir(tmp.path(), &id, &target, &trust()).unwrap_err();
@@ -883,6 +996,7 @@ mod tests {
                         chunks: vec![],
                     })
                     .collect(),
+                packing: None,
             };
             let id = publish(tmp.path(), &serde_json::to_vec(&bundle)?)?;
             let err = restore_dir(tmp.path(), &id, &target, &trust()).unwrap_err();
