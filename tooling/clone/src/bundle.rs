@@ -568,10 +568,7 @@ type Stored = (String, Vec<Sidecar>, Option<String>);
 
 /// Store every chunk as it is.
 fn pack_raw(source: &Path, objects: &Path, state: Capture) -> Result<Stored> {
-    let mut file = File::open(&state.path)?;
-    let bytes = file.metadata()?.len();
-    let chunks = timed("packed state", || publish_chunks(objects, &mut file, bytes))?;
-    let id = publish_state_manifest(objects, state.checkpoint, bytes, chunks)?;
+    let id = store_state(objects, state)?;
     let files = timed("packed sidecars", || {
         let pack = |name: String| {
             let mut file = File::open(source.join(&name))?;
@@ -598,7 +595,15 @@ fn pack_smaller(source: &Path, objects: &Path, state: Capture, format: Format) -
     let (chunks, packed) = timed("packed state", || {
         packer.file(ETHREXDB_STATE_FILENAME, &file)
     })?;
-    let state_manifest = publish_state_manifest(objects, state.checkpoint, bytes, chunks)?;
+    // Free the space before the other files need some.
+    drop(file);
+    let Capture {
+        checkpoint,
+        _staging: staging,
+        ..
+    } = state;
+    staging.close()?;
+    let state_manifest = publish_state_manifest(objects, checkpoint, bytes, chunks)?;
     let done: Vec<(Sidecar, Vec<Packed>)> = timed("packed sidecars", || {
         let pack = |name: String| {
             let file = File::open(source.join(&name))?;

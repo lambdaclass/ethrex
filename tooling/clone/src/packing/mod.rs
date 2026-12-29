@@ -14,10 +14,10 @@ mod headers;
 mod pages;
 mod slots;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crate::{CHUNK, bundle::Sidecar, digest, object, publish, read_object};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 use ethrex_storage::{CHAIN_HISTORY_SUBDIR, ETHREXDB_STATE_FILENAME};
 use ethrexdb::PAGE_SIZE;
 use rayon::prelude::*;
@@ -141,8 +141,27 @@ pub(crate) fn chunk_len(bytes: u64, index: usize) -> usize {
         .min(CHUNK as u64) as usize
 }
 
-pub(crate) fn parse_slots(table: Vec<u8>) -> Vec<SlotHash> {
-    table.as_chunks().0.to_vec()
+/// An entry of the table of common slot hashes.
+pub(crate) fn slot_at(table: &[u8], place: usize) -> Option<SlotHash> {
+    table.as_chunks().0.get(place).copied()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DecodeError {
+    /// From a newer version of this program.
+    UnknownCoding(u8),
+    Invalid,
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownCoding(coding) => {
+                write!(f, "coding {coding} is not known here, update ethrex")
+            }
+            Self::Invalid => f.write_str("the contents are damaged"),
+        }
+    }
 }
 
 const STORED: u8 = 0;
@@ -185,21 +204,18 @@ pub(crate) fn decode(
     offset: u64,
     len: usize,
     slots: &dyn Fn(usize) -> Option<SlotHash>,
-) -> Option<Vec<u8>> {
-    let (coding, body) = object.split_first()?;
-    match *coding {
+) -> Result<Vec<u8>, DecodeError> {
+    let (coding, body) = object.split_first().ok_or(DecodeError::Invalid)?;
+    let columns = |count| columns::split(body, count, columns_limit(len));
+    let chunk = match *coding {
         STORED => (body.len() == len).then(|| body.to_vec()),
         ZSTD => unzip(body, len),
-        PAGES => {
-            let columns = columns::split(body, pages::COLUMNS, columns_limit(len))?;
-            pages::join(&columns, offset / PAGE_SIZE as u64, len, slots)
-        }
-        HEADERS => {
-            let columns = columns::split(body, headers::COLUMNS, columns_limit(len))?;
-            headers::join(&columns, len)
-        }
-        _ => None,
-    }
+        PAGES => columns(pages::COLUMNS)
+            .and_then(|columns| pages::join(&columns, offset / PAGE_SIZE as u64, len, slots)),
+        HEADERS => columns(headers::COLUMNS).and_then(|columns| headers::join(&columns, len)),
+        unknown => return Err(DecodeError::UnknownCoding(unknown)),
+    };
+    chunk.ok_or(DecodeError::Invalid)
 }
 
 /// Packs the files of one snapshot into `objects`.
@@ -287,7 +303,7 @@ impl<'a> Packer<'a> {
         let offset = index as u64 * CHUNK as u64;
         let decoded = decode(&object, offset, chunk.len(), &|place| self.slots.get(place));
         ensure!(
-            decoded.as_deref() == Some(chunk),
+            decoded.is_ok_and(|decoded| decoded == chunk),
             "an object does not give back its chunk"
         );
         let packed = Packed(publish(self.objects, &object)?, object.len() as u64);
@@ -318,7 +334,7 @@ fn read_chunk(file: &File, bytes: u64, index: usize) -> Result<Vec<u8>> {
 /// Reads the chunks of a packed snapshot from a local object directory.
 pub(crate) struct Unpacker<'a> {
     objects: &'a Path,
-    slots: Vec<SlotHash>,
+    slots: Vec<u8>,
 }
 
 impl<'a> Unpacker<'a> {
@@ -331,7 +347,7 @@ impl<'a> Unpacker<'a> {
         ensure!(table.len() as u64 == packing.slots_bytes, "short table");
         Ok(Self {
             objects,
-            slots: parse_slots(table),
+            slots: table,
         })
     }
 
@@ -343,11 +359,18 @@ impl<'a> Unpacker<'a> {
         offset: u64,
         len: usize,
     ) -> Result<Vec<u8>> {
-        let object = read_object(self.objects, &packed.0, packed.1)?;
-        decode(&object, offset, len, &|place| {
-            self.slots.get(place).copied()
-        })
-        .filter(|chunk| digest(chunk) == id)
-        .with_context(|| format!("object {} does not hold its chunk", packed.0))
+        let Packed(object, size) = packed;
+        let data = read_object(self.objects, object, *size)?;
+        ensure!(
+            data.len() as u64 == *size,
+            "object {object} has a wrong size"
+        );
+        let chunk = decode(&data, offset, len, &|place| slot_at(&self.slots, place))
+            .map_err(|err| anyhow!("object {object}: {err}"))?;
+        ensure!(
+            digest(&chunk) == id,
+            "object {object} does not hold its chunk"
+        );
+        Ok(chunk)
     }
 }

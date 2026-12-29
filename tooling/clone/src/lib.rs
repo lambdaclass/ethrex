@@ -289,7 +289,11 @@ fn capture(source: &Path, objects: &Path) -> Result<Capture> {
 }
 
 fn pack(source: &Path, objects: &Path) -> Result<String> {
-    let state = capture(source, objects)?;
+    store_state(objects, capture(source, objects)?)
+}
+
+/// Publish a captured state file as it is, and delete the capture.
+fn store_state(objects: &Path, state: Capture) -> Result<String> {
     let mut file = File::open(&state.path)?;
     let bytes = file.metadata()?.len();
     let chunks = timed("packed state", || publish_chunks(objects, &mut file, bytes))?;

@@ -7,7 +7,7 @@ use crate::{
     CHUNK,
     bundle::Sidecar,
     digest,
-    packing::{Packed, SlotHash, decode},
+    packing::{DecodeError, Packed, decode, slot_at},
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
@@ -16,7 +16,7 @@ use std::{
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::Path,
     sync::{
-        Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::RecvTimeoutError,
     },
@@ -28,33 +28,64 @@ const FIRST_DELAY: Duration = Duration::from_millis(500);
 const MAX_DELAY: Duration = Duration::from_secs(30);
 /// How often written data is sent to the disk, so that little is left to do at the end.
 const SYNC_EVERY: Duration = Duration::from_secs(2);
-/// Files that may be open at a time only because their data is not synced yet.
-const MAX_UNSYNCED: usize = 64;
+/// Files that may be open before the idle ones are synced and closed.
+const MAX_OPEN: usize = 64;
 
-/// Files with data that may not be on the disk yet. The system reports a failed write to handles that
-/// were open at the time, so each file keeps the handle it was written with until it is synced.
-#[derive(Default)]
-struct Unsynced(Mutex<HashMap<usize, File>>);
+/// A file that all workers write through one handle. The system may report a failed write only to
+/// the handle that was used for it, so the same one is also synced before it is closed.
+struct Shared {
+    file: File,
+    unsynced: AtomicBool,
+}
 
-impl Unsynced {
-    /// Take over a file after a write to it.
-    fn add(&self, index: usize, file: File) -> Result<()> {
-        let mut files = self.0.lock().map_err(|_| anyhow!("worker panicked"))?;
-        // An older handle also sees everything that happens to the file from then on.
-        if !files.contains_key(&index) && files.len() >= MAX_UNSYNCED {
-            drop(files);
-            return Ok(file.sync_data()?);
-        }
-        files.entry(index).or_insert(file);
-        Ok(())
+/// The files that are being written.
+struct OpenFiles<'a> {
+    dir: &'a Path,
+    files: &'a [Sidecar],
+    sync: fn(&File) -> std::io::Result<()>,
+    open: Mutex<HashMap<usize, Arc<Shared>>>,
+}
+
+type Handles<'a> = MutexGuard<'a, HashMap<usize, Arc<Shared>>>;
+
+impl OpenFiles<'_> {
+    fn lock(&self) -> Result<Handles<'_>> {
+        self.open.lock().map_err(|_| anyhow!("worker panicked"))
     }
 
+    fn get(&self, index: usize) -> Result<Arc<Shared>> {
+        if self.lock()?.len() >= MAX_OPEN {
+            self.sync()?;
+        }
+        let mut open_files = self.lock()?;
+        if let Some(file) = open_files.get(&index) {
+            return Ok(file.clone());
+        }
+        let file = Arc::new(Shared {
+            file: open(self.dir, &self.files[index].name)?,
+            unsynced: AtomicBool::new(false),
+        });
+        open_files.insert(index, file.clone());
+        Ok(file)
+    }
+
+    /// Sync everything written so far, and close files that nobody uses any more.
     fn sync(&self) -> Result<()> {
-        let files = self.0.lock().map_err(|_| anyhow!("worker panicked"))?;
-        let files = std::mem::take(&mut *{ files });
-        files
-            .into_values()
-            .try_for_each(|file| Ok(file.sync_data()?))
+        let all: Vec<_> = {
+            let open_files = self.lock()?;
+            let files = open_files.iter();
+            files.map(|(index, file)| (*index, file.clone())).collect()
+        };
+        for (index, file) in all {
+            if file.unsynced.swap(false, Ordering::AcqRel) {
+                (self.sync)(&file.file)
+                    .with_context(|| format!("write {}", self.files[index].name))?;
+            }
+        }
+        // Workers mark a file before they let go of it.
+        self.lock()?
+            .retain(|_, file| Arc::strong_count(file) > 1 || file.unsynced.load(Ordering::Acquire));
+        Ok(())
     }
 }
 
@@ -133,8 +164,8 @@ struct Chunk<'a> {
 pub(super) struct Smaller {
     /// Objects for the chunks of each file.
     pub(super) objects: Vec<Vec<Packed>>,
-    /// The table of common slot hashes.
-    pub(super) slots: Vec<SlotHash>,
+    /// The table of common slot hashes, one after the other.
+    pub(super) slots: Vec<u8>,
 }
 
 /// Time that all workers together spent on each step, in nanoseconds.
@@ -203,14 +234,25 @@ pub(super) fn missing_bytes(dir: &Path, files: &[Sidecar]) -> u64 {
         .sum()
 }
 
-/// Bring every file to its exact contents. Chunks that are already right are kept. A worker fetches,
-/// checks, decodes and writes one chunk at a time, so all of this overlaps.
 pub(super) fn download(
     source: &dyn Source,
     dir: &Path,
     files: &[Sidecar],
     smaller: Option<&Smaller>,
     jobs: usize,
+) -> Result<()> {
+    download_with(source, dir, files, smaller, jobs, File::sync_data)
+}
+
+/// Bring every file to its exact contents. Chunks that are already right are kept. A worker fetches,
+/// checks, decodes and writes one chunk at a time, so all of this overlaps.
+pub(super) fn download_with(
+    source: &dyn Source,
+    dir: &Path,
+    files: &[Sidecar],
+    smaller: Option<&Smaller>,
+    jobs: usize,
+    sync: fn(&File) -> std::io::Result<()>,
 ) -> Result<()> {
     for entry in files {
         let file = open(dir, &entry.name)?;
@@ -224,16 +266,20 @@ pub(super) fn download(
     let (done, fetched) = (AtomicU64::new(0), AtomicU64::new(0));
     let failure: Mutex<Option<anyhow::Error>> = Mutex::new(None);
     let spent = Spent::default();
-    let unsynced = Unsynced::default();
+    let open_files = OpenFiles {
+        dir,
+        files,
+        sync,
+        open: Mutex::default(),
+    };
     let work = |chunk: &Chunk<'_>| -> Result<()> {
-        let file = open(dir, &files[chunk.file].name)?;
-        if !is_present(&file, chunk)? {
+        let shared = open_files.get(chunk.file)?;
+        let file = &shared.file;
+        if !is_present(file, chunk)? {
             let (data, bytes) = get_chunk(source, chunk, smaller, &stop, &spent)?;
             count(&spent.writing, || file.write_all_at(&data, chunk.offset))
                 .with_context(|| format!("write {}", files[chunk.file].name))?;
-            unsynced
-                .add(chunk.file, file)
-                .with_context(|| format!("sync {}", files[chunk.file].name))?;
+            shared.unsynced.store(true, Ordering::Release);
             fetched.fetch_add(bytes, Ordering::Relaxed);
         }
         done.fetch_add(chunk.len, Ordering::Relaxed);
@@ -245,7 +291,7 @@ pub(super) fn download(
             slot.get_or_insert(err);
         }
     };
-    let sync = || unsynced.sync().context("write the downloaded files");
+    let sync = || open_files.sync();
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..jobs.min(chunks.len()))
             .map(|_| {
@@ -336,13 +382,16 @@ fn get_chunk(
         get_hashed(source, id, *bytes, Some(*bytes), stop)
     })?;
     let data = count(&spent.decoding, || {
-        let slot = |place: usize| smaller.slots.get(place).copied();
+        let slot = |place: usize| slot_at(&smaller.slots, place);
         decode(&object, chunk.offset, chunk.len as usize, &slot)
-            .filter(|data| digest(data) == chunk.id)
     });
-    // The object is what the manifest names, so fetching it again would not help.
-    let data = data.ok_or_else(|| bad(format!("object {id} does not hold its chunk")))?;
-    Ok((data, *bytes))
+    match data {
+        Ok(data) if digest(&data) == chunk.id => Ok((data, *bytes)),
+        // Not the snapshot's fault. Another version of this program can go on with it.
+        Err(err @ DecodeError::UnknownCoding(_)) => Err(anyhow!("object {id}: {err}")),
+        // The object is what the manifest names, so fetching it again would not help.
+        _ => Err(bad(format!("object {id} does not hold its chunk"))),
+    }
 }
 
 /// Read a small file that [`download`] completed, and check it again: what it is used for could not

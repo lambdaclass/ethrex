@@ -271,11 +271,12 @@ The first byte of an object names its coding:
 | Coding | Contents |
 |---|---|
 | 0 | the chunk itself |
-| 1 | one zstd frame |
+| 1 | one zstd frame, used where it is smaller than the chunk |
 | 2 | pages of the state file as columns |
 | 3 | records of a history segment as columns |
 
-Columns put values of one kind next to each other, each column in its own zstd frame. What
+Columns put values of one kind next to each other, each column in its own zstd frame, or plain if
+that is not longer. What
 follows from the rest is left out: checksums, page numbers, offsets, padding, and the parent hash in a
 header that follows its parent. `packing/pages.rs` and `packing/headers.rs` hold the exact order. Both
 keep whatever they do not recognize as it is, page by page and record by record. So another
@@ -287,9 +288,10 @@ contract. `slots` is a table of the hashes that occur at least four times. Pages
 A client fetches it first and holds it in memory, 0.9 GB for Mainnet.
 
 The publisher decodes every object again before it stores it. A new coding gets a new
-number, and any other change of the packing a new `version`. Old clients refuse both.
+number, and any other change of the packing a new `version`. Old clients stop at both, keep the download
+and ask for an update.
 
-`pack-dir --format` selects `columns`, `zstd` (coding 1 only, level 3, no table) or `raw` (version 3 of
+`pack-dir --format` selects `columns`, `zstd` (codings 0 and 1, level 3, no table) or `raw` (version 3 of
 the directory manifest). Clients read all three.
 
 The decoders see bytes that a stranger may have made when a snapshot is not signed. They are safe

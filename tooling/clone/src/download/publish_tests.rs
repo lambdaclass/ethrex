@@ -348,23 +348,32 @@ fn packed_snapshots_are_published_whole() -> Result<()> {
     use crate::packing::{Format, Packer, Packing};
     let server = FakeS3::start();
     let mut ids = Vec::new();
+    let database = tempfile::tempdir()?;
+    let database = {
+        let path = database.path().join("ethrexdb.dat");
+        crate::packing::tests::database(&path)?;
+        fs::File::open(path)?
+    };
     for round in 0..2u64 {
         let (dir, raw) = pack(100 + round, &["same", &format!("new {round}")]);
         let read = |id: &str| fs::read(dir.path().join(id));
+        let put = |data: &[u8]| -> Result<String> {
+            fs::write(dir.path().join(digest(data)), data)?;
+            Ok(digest(data))
+        };
         let mut bundle: Bundle = serde_json::from_slice(&read(&raw)?)?;
-        let state: Manifest = serde_json::from_slice(&read(&bundle.state_manifest)?)?;
+        let mut state: Manifest = serde_json::from_slice(&read(&bundle.state_manifest)?)?;
+        let packer = Packer::new(dir.path(), Format::Columns, &database)?;
+        let packed_state;
+        (state.chunks, packed_state) = packer.file("ethrexdb.dat", &database)?;
+        state.bytes = database.metadata()?.len();
+        bundle.state_manifest = put(&serde_json::to_vec(&state)?)?;
         let open = |id: &str| fs::File::open(dir.path().join(id));
-        let packer = Packer::new(dir.path(), Format::Zstd, &open(&state.chunks[0])?)?;
-        let packed_state = packer.file("state", &open(&state.chunks[0])?)?.1;
         let files = bundle.files.iter();
         let files = files
             .map(|file| Ok(packer.file(&file.name, &open(&file.chunks[0])?)?.1))
             .collect::<Result<_>>()?;
         let packing = Packing::new(packer.finish()?, packed_state, files);
-        let put = |data: &[u8]| -> Result<String> {
-            fs::write(dir.path().join(digest(data)), data)?;
-            Ok(digest(data))
-        };
         bundle.version = 4;
         bundle.packing = Some(put(&serde_json::to_vec(&packing)?)?);
         let id = put(&serde_json::to_vec(&bundle)?)?;
@@ -377,6 +386,7 @@ fn packed_snapshots_are_published_whole() -> Result<()> {
         at(&server, START + round * HOUR, &args)?;
         assert_eq!(server.listed(), [id.as_str()]);
         assert!(server.has(bundle.packing.as_ref().unwrap()));
+        assert!(packing.slots_file().bytes > 0);
         assert!(packing.objects().all(|(id, _)| server.has(id)));
         assert!(!server.has(&state.chunks[0]) && !server.has(&bundle.files[1].chunks[0]));
         ids.push((id, bundle.files[1].chunks[0].clone(), packing));

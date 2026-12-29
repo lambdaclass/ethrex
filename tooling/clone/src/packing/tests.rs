@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context;
 use ethrexdb::{
     AccountHash, AccountState, BlockId, Config, Database, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH,
     FlatBlockUpdate, H256, PosixFileStore, SlotHash as DbSlotHash, U256, keccak256,
@@ -10,7 +11,7 @@ fn hash(kind: &str, number: usize) -> H256 {
 }
 
 /// Contracts of all sizes, whose slots partly have the same hashes, and plain accounts.
-fn database(path: &Path) -> Result<()> {
+pub(crate) fn database(path: &Path) -> Result<()> {
     let genesis = BlockId {
         number: 0,
         hash: H256([1; 32]),
@@ -207,6 +208,15 @@ fn every_format_gives_back_every_file() -> Result<()> {
                 assert!(back == chunk, "{} {index}", file.name);
             }
         }
+        let Packed(id, size) = &packing.state()[0];
+        let longer = Packed(id.clone(), size + 1);
+        let chunk = unpacker.chunk(
+            &longer,
+            &chunks[0].chunks[0],
+            0,
+            contents[0].len().min(CHUNK),
+        );
+        assert!(chunk.is_err());
         assert_eq!(packing.slots_file().bytes > 0, format == Format::Columns);
         // Every object is listed, and nothing else was written.
         let mut listed: Vec<_> = packing.objects().map(|(id, _)| id.to_owned()).collect();
@@ -330,9 +340,9 @@ fn damaged_objects_do_no_harm() -> Result<()> {
             PAGES => chunk.len(),
             _ => records.len(),
         };
-        assert!(decode(&object, 0, len, &known).is_some());
-        assert!(decode(&object, 0, len - 1, &known).is_none());
-        assert!(decode(&object, 0, len + 1, &known).is_none());
+        assert!(decode(&object, 0, len, &known).is_ok());
+        assert!(decode(&object, 0, len - 1, &known).is_err());
+        assert!(decode(&object, 0, len + 1, &known).is_err());
         for _ in 0..200 {
             let mut damaged = object.clone();
             // Lengths matter most.
@@ -344,15 +354,18 @@ fn damaged_objects_do_no_harm() -> Result<()> {
             damaged[at] ^= 1 << (random(&mut seed) % 8);
             let _ = decode(&damaged, 0, len, &known);
             damaged.truncate(random(&mut seed) % object.len());
-            assert!(decode(&damaged, 0, len, &known).is_none());
+            assert!(decode(&damaged, 0, len, &known).is_err());
         }
     }
     // References without a table, unknown codings, and a frame that unpacks to too much.
     assert!(pages::join(&pages, 0, chunk.len(), &|_| None).is_none());
-    assert!(decode(&[], 0, 0, &known).is_none());
-    assert!(decode(&[99, 1], 0, 1, &known).is_none());
+    assert!(decode(&[], 0, 0, &known).is_err());
+    assert_eq!(
+        decode(&[99, 1], 0, 1, &known),
+        Err(DecodeError::UnknownCoding(99))
+    );
     let bomb = [&[ZSTD], zip(&vec![0; 1 << 26], 3)?.as_slice()].concat();
-    assert!(decode(&bomb, 0, 1_000, &known).is_none());
+    assert!(decode(&bomb, 0, 1_000, &known).is_err());
     Ok(())
 }
 

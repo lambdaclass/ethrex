@@ -76,7 +76,9 @@ impl SlotIndex {
             .collect();
         drop(heads);
         // Common hashes first, which makes the references compress better. The order depends on
-        // nothing but the state, so that packing it again gives the same objects.
+        // nothing but the state, so that packing it again gives the same objects. The exception are
+        // two hashes that start with the same eight bytes, where the first one packed gets the
+        // place. In a state like Mainnet's that is not to be expected even once.
         common.par_sort_unstable_by_key(|(head, uses)| (std::cmp::Reverse(uses.ilog2()), *head));
         common.truncate(u32::MAX as usize);
         let table = common.iter().map(|_| OnceLock::new()).collect();

@@ -14,7 +14,7 @@ use crate::{
     CHUNK, MAX_MANIFEST, Manifest,
     bundle::{self, Bundle, Sidecar},
     object,
-    packing::{Packed, Packing, SLOTS_FILENAME, parse_slots},
+    packing::{Packed, Packing, SLOTS_FILENAME},
     sign::{self, TrustedKey},
     timed,
 };
@@ -568,7 +568,9 @@ fn attempt(
     require_space(
         &staging.path,
         fetch::missing_bytes(&archive, &files)
-            + packed.as_ref().map_or(0, |(slots, _)| slots.bytes)
+            + packed.as_ref().map_or(0, |(slots, _)| {
+                fetch::missing_bytes(&staging.path, std::slice::from_ref(slots))
+            })
             + rebuilt,
     )?;
     timed("downloaded", || {
@@ -578,10 +580,9 @@ fn attempt(
                 // Kept in a file until the end, so that a resumed download has it.
                 let files = std::slice::from_ref(&slots);
                 fetch::download(source, &staging.path, files, None, args.jobs)?;
-                let table = fetch::read_back(&staging.path, &slots)?;
                 Some(fetch::Smaller {
                     objects,
-                    slots: parse_slots(table),
+                    slots: fetch::read_back(&staging.path, &slots)?,
                 })
             }
         };

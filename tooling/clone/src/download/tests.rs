@@ -218,6 +218,35 @@ fn many_small_files_are_downloaded() -> Result<()> {
     Ok(())
 }
 
+/// The disk refuses data some time after it was written, once, while several workers write one file.
+#[test]
+fn a_late_write_error_stops_the_download() -> Result<()> {
+    static SYNCS: AtomicUsize = AtomicUsize::new(0);
+    let contents: Vec<u8> = (0..CHUNK * 6).map(|n| (n / 1_000) as u8).collect();
+    let files = [Sidecar {
+        name: "big".into(),
+        bytes: contents.len() as u64,
+        chunks: contents.chunks(CHUNK).map(digest).collect(),
+    }];
+    let objects: HashMap<String, Vec<u8>> = contents
+        .chunks(CHUNK)
+        .map(|part| (format!("/{}", digest(part)), part.to_vec()))
+        .collect();
+    let address = serve(move |path, _, stream| reply(stream, "200 OK", &objects[path]));
+    let source = HttpSource::new(&address)?;
+    let tmp = tempfile::tempdir()?;
+    let get = |sync| fetch::download_with(&source, tmp.path(), &files, None, 4, sync);
+    let err = get(|_| match SYNCS.fetch_add(1, Ordering::SeqCst) {
+        0 => Err(std::io::Error::other("the disk is broken")),
+        _ => Ok(()),
+    });
+    let err = format!("{:#}", err.unwrap_err());
+    assert!(err.contains("write big: the disk is broken"), "{err}");
+    get(std::fs::File::sync_data)?;
+    assert_eq!(fs::read(tmp.path().join("big"))?, contents);
+    Ok(())
+}
+
 const GENESIS: u64 = 1_000;
 
 fn header() -> BlockHeader {
