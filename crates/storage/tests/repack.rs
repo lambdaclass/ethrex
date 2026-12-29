@@ -250,15 +250,93 @@ async fn the_new_datadir_cannot_overlap_the_old_one() {
     }
 }
 
-/// What a crash before the last step leaves must not start as an empty node.
+/// What a crash before the last step leaves must not start as an empty node, whatever was written.
 #[tokio::test]
 async fn an_unfinished_copy_does_not_open() {
     let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    stopped(&src).await;
+    let code = ["ethrexdb.code", "ethrexdb.code.cidx"];
+    for (step, missing) in [
+        ("state", &[][..]),
+        ("index", &code[1..]),
+        ("bytecode", &code[..]),
+    ] {
+        let dst = dir.path().join(step);
+        repack_datadir(&src, &dst, PageFill::default()).unwrap();
+        for name in ["ethrexdb.dat"].iter().chain(missing) {
+            std::fs::remove_file(dst.join(name)).unwrap();
+        }
+        assert!(
+            Store::new(&dst, EngineType::EthrexDbPureRust).is_err(),
+            "{step}"
+        );
+        assert!(repack_datadir(&dst, &dir.path().join("again"), PageFill::default()).is_err());
+    }
+}
+
+/// Another writer of the history alone must not change it while it is copied.
+#[tokio::test]
+async fn a_history_writer_keeps_the_repack_out() {
+    let dir = tempfile::tempdir().unwrap();
     let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
     stopped(&src).await;
+    let writer = ethrex_storage::acquire_history_lock_guard(&src).unwrap();
+    assert!(repack_datadir(&src, &dst, PageFill::default()).is_err());
+    assert!(!dst.exists());
+    drop(writer);
     repack_datadir(&src, &dst, PageFill::default()).unwrap();
-    std::fs::remove_file(dst.join("ethrexdb.dat")).unwrap();
-    assert!(Store::new(&dst, EngineType::EthrexDbPureRust).is_err());
+    drop(ethrex_storage::acquire_history_lock_guard(&src).unwrap());
+}
+
+/// The index says what is copied. One from another file of the same length can pass every check of
+/// its own and still leave out bytecode that the source has.
+#[tokio::test]
+async fn an_index_that_leaves_out_bytecode_is_refused() {
+    use ethrex_storage::ethrexdb::key::keccak256;
+    let dir = tempfile::tempdir().unwrap();
+    let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
+    let mut store = Store::new(&src, EngineType::EthrexDbPureRust).unwrap();
+    store.add_initial_state(genesis()).await.unwrap();
+    for code in [[1u8], [2]] {
+        let code = Code::from_bytecode(Bytes::from(code.to_vec()), &NativeCrypto);
+        store.add_account_code(code).await.unwrap();
+    }
+    store.shutdown().await.unwrap();
+    drop(store);
+    let code = src.join("ethrexdb.code");
+
+    // The other file has the first one-byte bytecode twice, and not the second.
+    let durable = std::fs::read(&code).unwrap();
+    let record = 40 + 4 + 1;
+    let mut twice = durable.clone();
+    let (first, second) = (durable.len() - 2 * record, durable.len() - record);
+    twice.copy_within(first..second, second);
+    let other = dir.path().join("other.code");
+    std::fs::write(&other, &twice).unwrap();
+    // Both get a third one, which in the source is not yet in the history.
+    for path in [&code, &other] {
+        let slab = CodeSlab::open_or_create(path, 0).unwrap();
+        slab.put(keccak256(&[3]), &[3]).unwrap();
+        slab.sync_and_save_index().unwrap();
+        slab.scrub_all().unwrap();
+    }
+    std::fs::copy(
+        CodeSlab::index_path_for(&other),
+        CodeSlab::index_path_for(&code),
+    )
+    .unwrap();
+    let slab = CodeSlab::open_read_only(&code, 0).unwrap();
+    assert!(!slab.stats().recovered_from_scan && !slab.contains(keccak256(&[2])));
+    drop(slab);
+
+    let error = repack_datadir(&src, &dst, PageFill::default()).unwrap_err();
+    assert!(error.to_string().contains("unindexed"), "{error}");
+    assert!(!dst.exists());
+    std::fs::remove_file(CodeSlab::index_path_for(&code)).unwrap();
+    repack_datadir(&src, &dst, PageFill::default()).unwrap();
+    let copy = CodeSlab::open_read_only(&dst.join("ethrexdb.code"), 0).unwrap();
+    assert!((1..=3u8).all(|i| copy.contains(keccak256(&[i]))));
 }
 
 /// The filter tells the node which slots are empty. The copy gets one if the source has one.
