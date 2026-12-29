@@ -2108,8 +2108,35 @@ async fn a_stopping_node_does_not_replace_the_datadir() {
     assert!(!staging(&chain, "node").exists());
     fs::remove_file(&other).unwrap();
 
+    // Someone puts a file next to the snapshot while it is downloaded. Nothing deletes it.
+    let archive = staging(&chain, "node").join("archive");
+    let notes = archive.join("chain_history/notes");
+    let outcome = std::thread::scope(|scope| {
+        let clone = scope.spawn(|| {
+            run(&settings, &fresh, &|_| {
+                fs::create_dir_all(&notes).unwrap();
+                fs::write(notes.join("mine"), "mine").unwrap();
+            })
+        });
+        clone.join().unwrap()
+    });
+    let Outcome::SnapSync(reason) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(reason.contains("did not make it"), "{reason}");
+    assert_eq!(fs::read(notes.join("mine")).unwrap(), b"mine");
+    assert!(archive.join("ethrexdb.dat").exists());
+    fs::remove_dir_all(&notes).unwrap();
+
+    // The next start continues, also after one that ended just before the exchange.
+    fs::write(datadir.join("node.key"), "secret").unwrap();
+    fs::copy(datadir.join("node.key"), archive.join("node.key")).unwrap();
+    let lock = archive.join(ethrex_storage::DATADIR_LOCK_FILENAME);
+    let _ = fs::remove_file(&lock);
+    fs::hard_link(datadir.join(ethrex_storage::DATADIR_LOCK_FILENAME), &lock).unwrap();
     let outcome = clone(&|| {});
     assert!(matches!(outcome, Outcome::Cloned(_)), "{outcome:?}");
+    assert_eq!(fs::read(datadir.join("node.key")).unwrap(), b"secret");
     assert!(!staging(&chain, "node").exists());
     assert!(datadir.join("ethrexdb.dat").exists());
 }
