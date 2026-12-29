@@ -15167,11 +15167,6 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         Some(Arc::clone(&self.instance_token))
     }
 
-    fn code_slab_extent(&self) -> Option<u64> {
-        let slab = self.state_store().code_slab()?;
-        Some(slab.stats().data_bytes)
-    }
-
     fn scrub_code_slab_on_disk(&self) -> Result<(), StoreError> {
         let existing_store = self.state_store();
         if !self.read_only {

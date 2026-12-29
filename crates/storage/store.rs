@@ -11119,11 +11119,6 @@ impl Store {
         self.backend.scrub_code_slab_on_disk()
     }
 
-    /// Length of the `CodeSlab` file, which only grows. `None` without one.
-    pub fn code_slab_extent(&self) -> Option<u64> {
-        self.backend.code_slab_extent()
-    }
-
     /// Atomically activate a staged inline-Merkle v2 pivot handle into the live database (keeping
     /// the durable pivot manifest and `.prev` backup until [`Self::complete_pivot_installation`]).
     pub fn activate_staged_inline_merkle_v2_pivot(

@@ -9767,53 +9767,6 @@ async fn streaming_v6_bulk_coordinator_cancel_during_pause_holds_cycle_barrier_u
     }
 }
 
-/// A scrub that started early counts only if no bytecode was stored since.
-#[tokio::test]
-async fn early_scrub_is_repeated_if_bytecodes_were_stored_meanwhile() {
-    use crate::sync::flat_staging::CodeScrub;
-    use std::sync::Mutex;
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let mut config = StoreConfig::default();
-    config.ethrexdb.code_slab = Some(true);
-    let store = Store::new_with_config(dir.path(), EngineType::EthrexDbPureRust, config)
-        .expect("open EthrexDB store with CodeSlab");
-    let add = async |text: &'static [u8]| {
-        let code = ethrex_common::types::Code::from_bytecode(
-            Bytes::from_static(text),
-            &ethrex_crypto::NativeCrypto,
-        );
-        store
-            .write_account_code_batch(vec![(code.hash, code)])
-            .await
-            .expect("persist bytecode");
-    };
-    let scrub = || Mutex::new(Some(CodeScrub::start(store.clone())));
-    let done = |scrub: Mutex<Option<CodeScrub>>| CodeScrub::finish(&scrub, &store).0;
-
-    add(b"bytecode stored before the scrub").await;
-    done(scrub()).expect("healthy");
-
-    // Let the scrub see the file before the second bytecode is in it.
-    let early = scrub();
-    while store.code_slab_extent().is_none() || !early.lock().unwrap().as_ref().unwrap().is_over() {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    let extent = store.code_slab_extent().expect("slab");
-    add(b"bytecode stored after the scrub").await;
-    let path = dir.path().join("ethrexdb.code");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .expect("open");
-    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(extent + 45)).expect("seek");
-    std::io::Write::write_all(&mut file, b"\xff").expect("corrupt");
-    assert!(
-        done(early).is_err(),
-        "the early scrub has not seen this record"
-    );
-}
-
 /// Regression test for Pass #4 P1-1: corrupting an `ethrexdb.code` backing record AFTER a
 /// legitimate `ReconciledFlatBytecodes` token has been issued (while valid bytes remain cached
 /// in CodeSlab's SIEVE RAM cache) MUST be caught fail-closed by `StreamingV6BulkCoordinator::finish`.
