@@ -163,22 +163,31 @@ pub fn run(
 /// not continue it.
 pub fn clean_up(datadir: &Path) -> Result<bool> {
     let path = Staging::path_for(datadir)?;
-    let is_marked = || fs::symlink_metadata(path.join(AUTO)).is_ok();
-    if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir())
-        || !is_marked() && !is_bare(&path)?
-    {
+    let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+    let Some(staging) = is_dir.then(|| open_own(path)).transpose()?.flatten() else {
         return Ok(false);
+    };
+    delete(&staging, datadir)?;
+    Ok(true)
+}
+
+/// Open the staging directory of automatic clones, and mark it if it is new. Nothing if it is someone
+/// else's, and then nothing in it changes.
+fn open_own(path: PathBuf) -> Result<Option<Staging>> {
+    let is_marked = || fs::symlink_metadata(path.join(AUTO)).is_ok();
+    let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+    if is_dir && !is_marked() && !is_bare(&path)? {
+        return Ok(None);
     }
     let staging = Staging::open(path.clone())?;
     // Someone else's download may have held the lock until now, and have got further.
     if !is_marked() {
         if !is_bare(&path)? {
-            return Ok(false);
+            return Ok(None);
         }
         staging.write(AUTO, AUTO_TEXT)?;
     }
-    delete(&staging, datadir)?;
-    Ok(true)
+    Ok(Some(staging))
 }
 
 /// Whether a staging directory holds nothing but its lock: it is new, or its deletion was interrupted at the
@@ -340,12 +349,7 @@ fn in_staging(
     starting: &(dyn Fn(&Estimate) + Sync),
 ) -> Result<Outcome> {
     let path = Staging::path_for(fresh.datadir)?;
-    let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
-    let was_bare = !is_dir || is_bare(&path)?;
-    let staging = Staging::open(path)?;
-    if was_bare && is_bare(&staging.path)? {
-        staging.write(AUTO, AUTO_TEXT)?;
-    }
+    let staging = open_own(path.clone())?.ok_or_else(|| foreign(&path))?;
     // A process that ended just before the exchange has put the files of the datadir there.
     let archive = staging.join("archive");
     remove_all(
@@ -605,7 +609,9 @@ mod tests {
         // Without a lock it is not from here, as that comes first.
         fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         fs::write(&temporary, &AUTO_TEXT[..4]).unwrap();
-        assert!(!is_bare(&path).unwrap() && !clean_up(&datadir).unwrap());
+        // Neither a clone nor the cleaning up of a later start changes that.
+        assert!(open_own(path.clone()).unwrap().is_none());
+        assert!(!clean_up(&datadir).unwrap());
         assert!(temporary.exists() && !path.join("lock").exists());
         fs::remove_dir_all(&path).unwrap();
         // Anything else there may be someone's, such as the first file of a download by hand.
