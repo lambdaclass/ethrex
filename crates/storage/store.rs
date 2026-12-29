@@ -5768,8 +5768,9 @@ impl Store {
                 "only an EthrexDB database can be verified".into(),
             ));
         };
-        // The genesis state is computed at every start.
-        if number == 0 {
+        // Blocks on top of the state on disk are executed again at every start. So a short chain can still
+        // have the genesis state there, with a history that came from before.
+        if number == 0 && self.get_latest_block_number()? == 0 {
             return Ok(None);
         }
         let header = self.get_block_header_by_hash(hash)?.ok_or_else(|| {

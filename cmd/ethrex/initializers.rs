@@ -2020,6 +2020,8 @@ pub async fn init_l1(
         opts.dev,
         &opts.self_heal_config,
     )?;
+    // A healthy start clears the count of failed ones, also if this one may not reset anything.
+    let counts_boot_failures = storage_policy.auto_reset_on_corrupt;
     // Not even the start that asks for the verification may delete the database, before that is on
     // record.
     #[cfg(feature = "ethrexdb")]
@@ -2922,7 +2924,7 @@ pub async fn init_l1(
     // Clear the boot-failure crash-loop counter once the node stays healthy for 60s OR completes
     // a real canonical FCU commit (strictly observing committed canonical epoch advancement
     // captured before RPC/P2P startup, never sync-request or diagnostic notifications).
-    if !is_memory_datadir(&datadir) && auto_reset_on_corrupt {
+    if !is_memory_datadir(&datadir) && counts_boot_failures {
         let health_datadir = datadir.clone();
         let health_cancel = cancel_token.clone();
         tracker.spawn(async move {

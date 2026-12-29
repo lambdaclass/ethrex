@@ -2378,6 +2378,17 @@ async fn an_older_database_is_verified_on_request() {
     .unwrap();
     drop(start(&chain, "crashed", &ask));
     assert!(record(&crashed).is_some_and(|r| r.method == Method::Existing && r.failed.is_none()));
+    // A chain whose state on disk is still the one of genesis has something to verify too.
+    let store = Store::new(chain.path("short"), EngineType::EthrexDbPureRust);
+    let mut store = store.unwrap();
+    store
+        .add_initial_state(chain.genesis.clone())
+        .await
+        .unwrap();
+    assert_eq!(store.verify_existing().await.unwrap(), None);
+    extend(&store, &mut Vec::new(), 3).await;
+    assert_eq!(store.verify_existing().await.unwrap(), Some(0));
+    store.shutdown().await.unwrap();
     // It answers VALID only after all checks have passed, see there.
     catch_up_with(&chain, &ask).await;
     assert!(record(&datadir).is_some_and(|r| r.method == Method::Existing && r.is_verified()));
