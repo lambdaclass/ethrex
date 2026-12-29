@@ -20,6 +20,8 @@ use std::{
 };
 
 pub const VERIFICATION_FILENAME: &str = "verification.json";
+/// An operator has asked for the verification of the database, and there is no record yet.
+pub const VERIFICATION_REQUEST_FILENAME: &str = "verification.request";
 /// The next record, until it is complete.
 pub const VERIFICATION_TEMPORARY_FILENAME: &str = "verification.json.tmp";
 const VERSION: u8 = 1;
@@ -186,7 +188,24 @@ impl Verification {
     /// Whether an operator asked to verify their own database, and that is not done. Nothing may delete
     /// it by itself then: a start that fails can have to do with the check.
     pub fn protects(datadir: &Path) -> Result<bool, StoreError> {
-        Ok(Self::read(datadir)?.is_some_and(|record| record.is_protected()))
+        Ok(Self::is_requested(datadir)?
+            || Self::read(datadir)?.is_some_and(|record| record.is_protected()))
+    }
+
+    /// Note that the verification of the database was asked for. Opening it can change what it holds, and
+    /// only then the block for the record is known.
+    pub fn request(datadir: &Path) -> std::io::Result<()> {
+        File::create(datadir.join(VERIFICATION_REQUEST_FILENAME))?.sync_all()?;
+        File::open(datadir)?.sync_all()
+    }
+
+    pub fn is_requested(datadir: &Path) -> std::io::Result<bool> {
+        datadir.join(VERIFICATION_REQUEST_FILENAME).try_exists()
+    }
+
+    /// The record is there, or there is nothing to verify.
+    pub fn clear_request(datadir: &Path) -> std::io::Result<()> {
+        remove(datadir, VERIFICATION_REQUEST_FILENAME)
     }
 
     fn is_protected(&self) -> bool {
@@ -198,7 +217,8 @@ impl Verification {
         if Self::read(datadir).is_ok_and(|r| r.is_some_and(|r| r.is_failed_download())) {
             return Ok(());
         }
-        remove(datadir)
+        Self::clear_request(datadir)?;
+        remove(datadir, VERIFICATION_FILENAME)
     }
 
     /// Replace the record. After a crash there is the old or the new one.
@@ -226,8 +246,8 @@ impl Verification {
     }
 }
 
-fn remove(datadir: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(datadir.join(VERIFICATION_FILENAME)) {
+fn remove(datadir: &Path, name: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(datadir.join(name)) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
         Ok(()) => File::open(datadir)?.sync_all(),
@@ -335,7 +355,7 @@ impl Gate {
     fn store(datadir: &Path, record: Option<&Verification>) -> Result<(), StoreError> {
         match record {
             Some(record) => record.write(datadir),
-            None => Ok(remove(datadir)?),
+            None => Ok(remove(datadir, VERIFICATION_FILENAME)?),
         }
     }
 

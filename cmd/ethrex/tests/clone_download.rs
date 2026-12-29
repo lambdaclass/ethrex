@@ -2453,7 +2453,13 @@ async fn an_older_database_is_verified_on_request() {
         tx.commit().unwrap();
         history.flush().unwrap();
     }
-    drop(start(&chain, "stuck", &ask));
+    // Nor if that start fails before it can write the record, and the next one is not asked again.
+    fs::create_dir(stuck.join("verification.json.tmp")).unwrap();
+    failed(run_node(&chain, "stuck", &ask), "verification.json");
+    assert!(Verification::protects(&stuck).unwrap());
+    fs::remove_dir(stuck.join("verification.json.tmp")).unwrap();
+    drop(start(&chain, "stuck", &[]));
+    assert!(!Verification::is_requested(&stuck).unwrap());
     assert!(record(&stuck).is_some_and(|r| r.method == Method::Existing && r.block_number == 0));
     assert_eq!(stored_head(&chain, "stuck"), 0);
     // It answers VALID only after all checks have passed, see there.

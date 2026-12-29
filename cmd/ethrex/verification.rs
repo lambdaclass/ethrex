@@ -86,7 +86,15 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
                     );
                     continue;
                 }
-                Err(err) => warn!("Could not look for a reorg: {err}"),
+                // The old record says nothing about the database then.
+                Err(err) => {
+                    warn!("Could not look for a reorg: {err}");
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Ok(()),
+                        _ = tokio::time::sleep(PAUSE) => {}
+                    }
+                    continue;
+                }
             }
             if tries.0 != record.id {
                 tries = (record.id.clone(), Default::default());
@@ -187,7 +195,10 @@ fn perform(store: &Store, record: &Verification, check: Check) -> Outcome {
         // Until snap sync has published the block there is nothing to check. After that, another block
         // took its place, and that may be final.
         return match check {
-            Check::Anchor if record.is_installed() => anchor(store, record).map(|_| None),
+            // An operator's own database follows a reorg, see `Store::verify_after_reorg`.
+            Check::Anchor if record.is_installed() && record.method.is_download() => {
+                anchor(store, record).map(|_| None)
+            }
             _ => Ok(None),
         };
     }
@@ -307,6 +318,10 @@ fn refuse_failed_record(record: Option<&Verification>, datadir: &Path) -> Result
 pub fn has_blocks(datadir: &Path) -> bool {
     let latest =
         || ethrex_storage::offline_import::HistoryArchive::open(datadir)?.latest_block_number();
+    // An earlier start has asked this already, and may have removed them.
+    if Verification::is_requested(datadir).unwrap_or(true) {
+        return true;
+    }
     datadir.join(ethrex_storage::CHAIN_HISTORY_SUBDIR).exists()
         && match latest() {
             Ok(latest) => latest.is_some_and(|latest| latest > 0),
@@ -318,8 +333,18 @@ pub fn has_blocks(datadir: &Path) -> bool {
 }
 
 /// What `--verify-database` does: mark a database from before the gate as not verified, once.
-pub async fn verify_existing(store: &Store, had_blocks: bool) -> Result<(), StoreError> {
-    match store.verify_existing(had_blocks).await? {
+pub async fn verify_existing(
+    store: &Store,
+    datadir: &Path,
+    had_blocks: bool,
+) -> Result<(), StoreError> {
+    // That goes on without the option, so nothing may ask for it again.
+    if store.is_snap_recovery_in_progress()? {
+        Verification::clear_request(datadir)?;
+    }
+    let started = store.verify_existing(had_blocks).await?;
+    Verification::clear_request(datadir)?;
+    match started {
         Some(block) => warn!(
             block,
             "--verify-database: the node answers SYNCING until its database is verified. This takes until the next blocks are final, and longer on a slow machine"

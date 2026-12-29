@@ -51,6 +51,13 @@ struct Counts {
 async fn main() {
     let args = Args::parse();
     let store = Store::open_read_only(&args.datadir).expect("open store");
+    // Blocks after the state on disk only count once a node has executed them.
+    let head = store.get_latest_block_number().expect("head");
+    if args.last > head {
+        eprintln!(
+            "this database can be checked up to block {head}. Later ones are reported as missing"
+        );
+    }
     let counts = Arc::new(Counts::default());
     let total = args.last - args.first + 1;
     let started = Instant::now();

@@ -2266,6 +2266,7 @@ pub fn wipe_db_state_for_explicit_removedb_with_guards(
             })?;
             if name == TRANSITION_MARKER_FILENAME
                 || name == ethrex_storage::verification::VERIFICATION_FILENAME
+                || name == ethrex_storage::verification::VERIFICATION_REQUEST_FILENAME
             {
                 if let Err(err) = fs::remove_file(&path)
                     && err.kind() != io::ErrorKind::NotFound
@@ -2439,6 +2440,7 @@ pub fn is_reserved_datadir_artifact_name(name: &str) -> bool {
             name,
             ethrex_storage::verification::VERIFICATION_FILENAME
                 | ethrex_storage::verification::VERIFICATION_TEMPORARY_FILENAME
+                | ethrex_storage::verification::VERIFICATION_REQUEST_FILENAME
         )
 }
 

@@ -2027,6 +2027,18 @@ pub async fn init_l1(
     )?;
     // A healthy start clears the count of failed ones, also if this one may not reset anything.
     let counts_boot_failures = storage_policy.auto_reset_on_corrupt;
+    // A start that was asked for it and failed before the record was there counts like the option.
+    #[cfg(feature = "ethrexdb")]
+    if !is_memory_datadir(&datadir)
+        && ethrex_storage::verification::Verification::is_requested(&datadir)?
+    {
+        eyre::ensure!(
+            !opts.dev,
+            "the database in {} waits for its verification, which --dev cannot do",
+            datadir.display()
+        );
+        opts.verify_database = true;
+    }
     // Not even the start that asks for the verification may delete the database, before that is on
     // record.
     #[cfg(feature = "ethrexdb")]
@@ -2408,6 +2420,11 @@ pub async fn init_l1(
         && !is_memory_datadir(&datadir)
         && ethrex_storage::verification::Verification::read(&datadir)?.is_none()
         && crate::verification::has_blocks(&datadir);
+    // Before anything can change.
+    #[cfg(feature = "ethrexdb")]
+    if had_blocks {
+        ethrex_storage::verification::Verification::request(&datadir)?;
+    }
     let mut store_result = open_l1_store(genesis.clone(), store_config.clone()).await;
     if let Err(ref err) = store_result {
         // Pre-bind RPC listeners and validate replacement post-wipe EthrexDB / CodeSlab
@@ -2651,7 +2668,7 @@ pub async fn init_l1(
         #[cfg(feature = "ethrexdb")]
         // An Instant Boot follower downloads its state, and has it verified like any other download.
         if !is_memory_datadir(&datadir) && store.follower_stop_signal().is_none() {
-            crate::verification::verify_existing(&store, had_blocks).await?;
+            crate::verification::verify_existing(&store, &datadir, had_blocks).await?;
         }
         #[cfg(not(feature = "ethrexdb"))]
         eyre::bail!("--verify-database needs a binary built with the `ethrexdb` feature");
