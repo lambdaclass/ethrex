@@ -2014,8 +2014,10 @@ fn ensure_identity_symlink_hops_outside_wipe_targets(
 }
 
 /// Validates ALL protected operator identity/secret filenames (`node.key`, `nodekey`, `jwt.hex`,
-/// `jwtsecret`, `node_config.json`) do not traverse wipeable or explicit-L2 datadir paths.
+/// `jwtsecret`, `node_config.json`) do not traverse wipeable or explicit-L2 datadir paths, and that
+/// [`remove_snapshot_restore`] will find nothing it does not delete.
 fn validate_identity_symlinks_for_wipe(datadir: &Path) -> io::Result<()> {
+    snapshot_restore_dir(datadir)?;
     for identity_name in [
         "node.key",
         "nodekey",
@@ -2028,17 +2030,33 @@ fn validate_identity_symlinks_for_wipe(datadir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The directory a snapshot restore keeps its journal in, if `datadir` has one. Anything else in its
+/// place, as a symlink, is an error: what it leads to is not for a wipe to delete, and would still be
+/// there after it.
+fn snapshot_restore_dir(datadir: &Path) -> io::Result<Option<PathBuf>> {
+    let dir = datadir.join(ethrex_storage::SNAPSHOT_SYNC_DIR);
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() => Ok(Some(dir)),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing datadir wipe: {} is not a directory: delete it, and what it leads to if \
+                 it is a symlink",
+                dir.display()
+            ),
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 /// Removes what a snapshot restore keeps in `datadir`, its journal last. While there is a journal,
 /// nothing but the restore opens the datadir ([`refuse_unfinished_snapshot_restore`]), so it has to
 /// outlive whatever else of the database is deleted.
 fn remove_snapshot_restore(datadir: &Path) -> io::Result<()> {
-    let dir = datadir.join(ethrex_storage::SNAPSHOT_SYNC_DIR);
-    match fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
-    }
+    let Some(dir) = snapshot_restore_dir(datadir)? else {
+        return Ok(());
+    };
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
         if entry.file_name() == ethrex_storage::SNAPSHOT_SYNC_JOURNAL_FILE {
@@ -6600,6 +6618,57 @@ mod tests {
         refuse_unfinished_snapshot_restore(&dir).unwrap();
         drop(lock);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What a snapshot restore keeps behind a symlink SHALL not be left there by a `removedb` that
+    /// says it is done: it SHALL fail, before anything is deleted, and so SHALL a reset, before its
+    /// marker is written.
+    #[cfg(unix)]
+    #[test]
+    fn a_wipe_refuses_a_restore_directory_that_is_a_symlink() {
+        let elsewhere = temp_datadir("restore_dir_elsewhere");
+        let dir = temp_datadir("restore_dir_symlink");
+        let journal = elsewhere.join(ethrex_storage::SNAPSHOT_SYNC_JOURNAL_FILE);
+        fs::write(&journal, b"x").unwrap();
+        fs::write(dir.join("ethrexdb.dat"), b"x").unwrap();
+        let link = dir.join(ethrex_storage::SNAPSHOT_SYNC_DIR);
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        let lock = DatadirLock::try_acquire(&dir).unwrap();
+
+        let error = wipe_db_state_for_explicit_removedb(&lock).unwrap_err();
+        assert!(error.to_string().contains("is not a directory"), "{error}");
+        assert!(journal.exists() && link.is_symlink());
+        assert!(
+            dir.join("ethrexdb.dat").exists(),
+            "deleted before it failed"
+        );
+
+        // Without the journal, which stops a reset before that.
+        fs::remove_file(&journal).unwrap();
+        let rocks_lock = ethrex_storage::acquire_rocksdb_native_lock_guard(&dir).unwrap();
+        let error = atomic_transition_wipe_and_write_meta(
+            &lock,
+            &rocks_lock,
+            TransitionKind::Mismatch,
+            Some("ethrexdb"),
+            "ethrexdb",
+            None,
+            None,
+            "test",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("is not a directory"), "{error}");
+        assert!(!dir.join(TRANSITION_MARKER_FILENAME).exists());
+        assert!(dir.join("ethrexdb.dat").exists());
+        drop(rocks_lock);
+
+        fs::remove_file(&link).unwrap();
+        wipe_db_state_for_explicit_removedb(&lock).unwrap();
+        assert!(!dir.join("ethrexdb.dat").exists());
+        drop(lock);
+        for dir in [dir, elsewhere] {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     /// An EthrexDB datadir written before the current schema version migrates in place, so it is
