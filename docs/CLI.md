@@ -90,6 +90,11 @@ Node options:
           
           [env: ETHREX_SKIP_GENESIS_VALIDATION=]
 
+      --verify-database
+          Verify a database that was synced before ethrex did this by itself: the state root from accounts and slots alone, all stored hashes, history and bytecode, 64 more blocks, and finality. Until that is done, once, the node answers SYNCING, so a validator on it does not attest. Nothing is deleted: if a check fails, the node stops and does not use the database again. Downloaded databases are always verified.
+          
+          [env: ETHREX_VERIFY_DATABASE=]
+
       --no-precompile-cache
           Disable the per-block precompile result cache (benchmarking only).
           

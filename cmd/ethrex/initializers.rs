@@ -331,7 +331,11 @@ pub fn open_store_with_backend(
             datadir.display()
         )));
         #[cfg(feature = "ethrexdb")]
-        Store::new_with_config(datadir, EngineType::EthrexDbPureRust, config)
+        {
+            // Whatever wants to use it: a node, an L2 or an import.
+            crate::verification::refuse_failed(datadir)?;
+            Store::new_with_config(datadir, EngineType::EthrexDbPureRust, config)
+        }
     }
 }
 
@@ -444,7 +448,8 @@ async fn init_rpc_api_with_prebound(
         init_datadir(datadir);
     }
 
-    let syncmode = if opts.dev {
+    // Snap sync may not replace a database under verification, which needs blocks to go on.
+    let syncmode = if opts.dev || store.verification_gate().protects_database() {
         &SyncMode::Full
     } else {
         &opts.syncmode
@@ -1799,6 +1804,10 @@ pub async fn init_l1(
     P2PContext,
     &'static str,
 )> {
+    eyre::ensure!(
+        !(opts.dev && opts.verify_database),
+        "--verify-database cannot be used with --dev: that chain only goes on when this node builds, which an unverified node does not"
+    );
     let network = get_network(&opts);
     // Validate genesis ONCE up front and derive `datadir` strictly from that validated genesis so
     // a transient read/decode failure on a custom `--network <path>` can never collapse
@@ -1854,6 +1863,11 @@ pub async fn init_l1(
         opts.dev,
     );
 
+    // First of all, so that no error loses it. An old datadir that is moved here is looked at below.
+    #[cfg(feature = "ethrexdb")]
+    if opts.verify_database && !is_memory_datadir(&datadir) {
+        crate::verification::request_with_lock(&datadir)?;
+    }
     #[cfg(feature = "ethrexdb")]
     if !opts.dev && !is_memory_datadir(&datadir) && crate::verification::needs_snap_sync(&datadir)?
     {
@@ -1920,6 +1934,19 @@ pub async fn init_l1(
     // `migrate_datadir_if_needed` skip migrating an existing unsuffixed database).
     if !is_memory_datadir(&datadir) && opts.datadir != datadir && opts.datadir.exists() {
         let _base_migration_lock = crate::labs_self_heal::DatadirLock::try_acquire(&opts.datadir)?;
+        // The migration moves everything, so the request goes along. A database that stays is not the one of
+        // this start.
+        #[cfg(feature = "ethrexdb")]
+        if opts.verify_database
+            && assess_legacy_datadir_migration_readonly(
+                &opts.datadir,
+                &datadir,
+                Some(genesis.config.chain_id),
+                opts.no_migrate,
+            )?
+        {
+            crate::verification::request_if_needed(&opts.datadir)?;
+        }
         migrate_datadir_if_needed_with_chain_id(
             &opts.datadir,
             &datadir,
@@ -1946,6 +1973,29 @@ pub async fn init_l1(
     } else {
         None
     };
+
+    // Again, as another process may have held the lock until now.
+    if !is_memory_datadir(&datadir) {
+        refuse_half_a_database(&datadir)?;
+    }
+
+    // A start that was asked for it and failed before the record was there counts like the option.
+    #[cfg(feature = "ethrexdb")]
+    if !is_memory_datadir(&datadir)
+        && ethrex_storage::verification::Verification::is_requested(&datadir)?
+    {
+        eyre::ensure!(
+            !opts.dev,
+            "the database in {} waits for its verification, which --dev cannot do",
+            datadir.display()
+        );
+        opts.verify_database = true;
+    }
+    // Before anything else can fail or change.
+    #[cfg(feature = "ethrexdb")]
+    let had_blocks = opts.verify_database
+        && !is_memory_datadir(&datadir)
+        && crate::verification::request_if_needed(&datadir)?;
 
     display_chain_initialization(&genesis);
     debug!("Preloading KZG trusted setup");
@@ -2006,7 +2056,8 @@ pub async fn init_l1(
     }
     ethrex_storage::validate_ethrexdb_io_config(&opts.ethrexdb_config)?;
 
-    let storage_policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
+    #[cfg_attr(not(feature = "ethrexdb"), allow(unused_mut))]
+    let mut storage_policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
         &datadir,
         is_memory_datadir(&datadir),
         opts.storage_backend
@@ -2015,6 +2066,18 @@ pub async fn init_l1(
         opts.dev,
         &opts.self_heal_config,
     )?;
+    // A healthy start clears the count of failed ones, also if this one may not reset anything.
+    let counts_boot_failures = storage_policy.auto_reset_on_corrupt;
+    // Not even the start that asks for the verification may delete the database, before that is on
+    // record.
+    #[cfg(feature = "ethrexdb")]
+    if opts.verify_database
+        && !is_memory_datadir(&datadir)
+        && ethrex_storage::verification::Verification::read(&datadir)?.is_none()
+    {
+        storage_policy.auto_reset_on_corrupt = false;
+        storage_policy.auto_reset_on_mismatch = false;
+    }
     #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
     if opts.instant_boot.is_some() {
         eyre::ensure!(
@@ -2598,7 +2661,20 @@ pub async fn init_l1(
 
     blockchain.warm_up_for_execution();
 
-    let effective_syncmode = if opts.dev {
+    // Before the recovery, which can go back to genesis and hide that there were blocks. And before the
+    // start counts as one that may fail: trouble with the record is no reason to reset the database.
+    if opts.verify_database {
+        #[cfg(feature = "ethrexdb")]
+        // An Instant Boot follower downloads its state, and has it verified like any other download.
+        if !is_memory_datadir(&datadir) && store.follower_stop_signal().is_none() {
+            crate::verification::verify_existing(&store, &datadir, had_blocks).await?;
+        }
+        #[cfg(not(feature = "ethrexdb"))]
+        eyre::bail!("--verify-database needs a binary built with the `ethrexdb` feature");
+    }
+
+    // As in `init_rpc_api`.
+    let effective_syncmode = if opts.dev || store.verification_gate().protects_database() {
         SyncMode::Full
     } else {
         opts.syncmode.clone()
@@ -2623,6 +2699,7 @@ pub async fn init_l1(
     // operational DB read error here (in either Full or Snap mode) can never increment the
     // crash-loop counter without protected restoration, and reuse the result during regeneration.
     let snap_recovery_in_progress = store.is_snap_recovery_in_progress()?;
+
     let should_generate_fkv = effective_syncmode == SyncMode::Full && !snap_recovery_in_progress;
 
     // Record this validated boot in flight strictly right before genuine DB recovery work
@@ -2796,7 +2873,7 @@ pub async fn init_l1(
         spawn_fatal(
             &tracker,
             cancel_token.clone(),
-            "Verification of the downloaded state",
+            "Verification of the database",
             check,
         );
     }
@@ -2905,7 +2982,7 @@ pub async fn init_l1(
     // Clear the boot-failure crash-loop counter once the node stays healthy for 60s OR completes
     // a real canonical FCU commit (strictly observing committed canonical epoch advancement
     // captured before RPC/P2P startup, never sync-request or diagnostic notifications).
-    if !is_memory_datadir(&datadir) && auto_reset_on_corrupt {
+    if !is_memory_datadir(&datadir) && counts_boot_failures {
         let health_datadir = datadir.clone();
         let health_cancel = cancel_token.clone();
         tracker.spawn(async move {
@@ -3208,21 +3285,10 @@ pub(crate) fn assess_legacy_datadir_migration_prelock(
 ) -> Result<bool, StoreError> {
     use ethrex_storage::MigratingDbState;
 
+    refuse_half_a_database(base_datadir)?;
+    refuse_half_a_database(network_datadir)?;
     if base_datadir == network_datadir {
         return Ok(false);
-    }
-    let migration_marker = base_datadir.join(MIGRATION_MARKER_FILENAME);
-    if migration_marker.try_exists().map_err(|e| {
-        StoreError::Custom(format!(
-            "failed to stat migration marker {}: {e}",
-            migration_marker.display()
-        ))
-    })? {
-        return Err(StoreError::Custom(format!(
-            "interrupted datadir migration marker {} exists; resolve or finish moving database files into {} before restarting",
-            migration_marker.display(),
-            network_datadir.display()
-        )));
     }
     let Some(network_dir_name) = network_datadir.file_name().and_then(|n| n.to_str()) else {
         return Err(StoreError::Custom(format!(
@@ -3375,7 +3441,54 @@ pub fn migrate_datadir_if_needed(
     }
 }
 
-const MIGRATION_MARKER_FILENAME: &str = ".ethrex_migration_in_progress";
+pub(crate) const MIGRATION_MARKER_FILENAME: &str = ".ethrex_migration_in_progress";
+
+/// Files that belong to a database, such as the request for its verification, can still be in the other
+/// directory if its migration was interrupted. So neither half is used.
+fn refuse_half_a_database(datadir: &Path) -> Result<(), StoreError> {
+    let marker = interrupted_migration(datadir).map_err(|err| {
+        StoreError::Custom(format!(
+            "failed to look for the marker of a migration of {}: {err}",
+            datadir.display()
+        ))
+    })?;
+    match marker {
+        Some(marker) => Err(StoreError::Custom(format!(
+            "interrupted datadir migration marker {} exists; resolve it or finish moving the database files next to it into the directory that it names before restarting",
+            marker.display()
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// An L2 does not do the checks that a downloaded state needs, or that `--verify-database` asks for. So it
+/// leaves such a database alone until an L1 node has done them.
+pub(crate) fn refuse_database_under_verification(datadir: &Path) -> Result<(), StoreError> {
+    if ethrex_storage::verification::Verification::is_unverified(datadir)? {
+        return Err(StoreError::Custom(format!(
+            "the database in {} is not verified yet, or failed that. An L2 neither uses nor deletes it. `ethrex removedb` deletes it",
+            datadir.display()
+        )));
+    }
+    refuse_half_a_database(datadir)
+}
+
+/// The marker of an interrupted migration out of this datadir, or into it from the directory above.
+pub(crate) fn interrupted_migration(datadir: &Path) -> std::io::Result<Option<PathBuf>> {
+    let own = datadir.join(MIGRATION_MARKER_FILENAME);
+    if own.try_exists()? {
+        return Ok(Some(own));
+    }
+    // A relative path need not name the directory above. One that does not exist yet has one too.
+    let datadir = datadir
+        .canonicalize()
+        .or_else(|_| std::path::absolute(datadir))?;
+    let Some(above) = datadir.parent() else {
+        return Ok(None);
+    };
+    let marker = above.join(MIGRATION_MARKER_FILENAME);
+    Ok(marker.try_exists()?.then_some(marker))
+}
 
 fn is_network_datadir_suffix_name(name: &str) -> bool {
     Network::all_datadir_suffixes().contains(&name)
@@ -4864,6 +4977,34 @@ async fn initialized_destination_takes_precedence_over_a_legacy_base() {
     drop(store);
     std::fs::write(base.path().join("CURRENT"), b"MANIFEST-000001\n").unwrap();
     assert!(!assess_legacy_datadir_migration_prelock(base.path(), &dest, false).unwrap());
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn half_a_migrated_database_is_not_used_from_either_side() {
+    let base = tempfile::tempdir().unwrap();
+    let half = base.path().join("mainnet");
+    std::fs::create_dir(&half).unwrap();
+    let assess = |base: &Path| {
+        assess_legacy_datadir_migration_prelock(base, &base.join("mainnet"), true)
+            .map_err(|err| err.to_string())
+    };
+    assert!(!assess(&half).unwrap());
+    std::fs::write(
+        base.path().join(MIGRATION_MARKER_FILENAME),
+        "target=mainnet\n",
+    )
+    .unwrap();
+    for base in [base.path(), &half, &half.join(".")] {
+        assert!(assess(base).unwrap_err().contains("interrupted"));
+    }
+    // Two levels below, it is another database.
+    assert!(!assess(&half.join("deeper")).unwrap());
+    // The other way round: the database that this would use was being moved further down.
+    let marker = base.path().join(MIGRATION_MARKER_FILENAME);
+    std::fs::rename(marker, half.join(MIGRATION_MARKER_FILENAME)).unwrap();
+    assert!(assess(base.path()).unwrap_err().contains("interrupted"));
 }
 
 #[cfg(test)]

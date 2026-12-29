@@ -3,7 +3,9 @@
 #![cfg(all(target_os = "linux", feature = "ethrexdb", not(feature = "l2")))]
 
 use bytes::Bytes;
-use ethrex::labs_self_heal::{COMPILED_DATA_EPOCH, read_storage_meta_checked};
+use ethrex::labs_self_heal::{
+    BOOT_FAILURES_FILENAME, COMPILED_DATA_EPOCH, read_storage_meta_checked,
+};
 use ethrex_blockchain::{
     Blockchain,
     fork_choice::apply_fork_choice_with_deep_reorg,
@@ -697,7 +699,13 @@ async fn catch_up_with(chain: &Fixture, extra: &[String]) {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     let log = fs::read_to_string(chain.path("node.log")).unwrap();
-    assert!(log.contains("switching to full sync"), "{log}");
+    // A database under verification uses full sync from the start.
+    let is_protected = extra.iter().any(|arg| arg == "--verify-database");
+    assert_ne!(
+        log.contains("switching to full sync"),
+        is_protected,
+        "{log}"
+    );
     println!(
         "caught up {} blocks in {:.1?}",
         TIP - SNAPSHOT,
@@ -2477,6 +2485,465 @@ async fn a_damaged_history_record_is_found() {
     assert!(found > 0);
 }
 
+/// A database without a record is left alone, unless its operator asks for the checks. It is never
+/// deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_database_is_verified_on_request() {
+    let chain = Fixture::recent(TIP).await;
+    let server = chain.forge("honest", async |_| {}).await;
+    sign(&chain, "honest", 0);
+    let ask = ["--verify-database".to_owned()];
+    drop(start(&chain, "node", &auto(&server)));
+    let datadir = chain.path("node/chain-1729");
+    let record = |datadir: &Path| Verification::read(datadir).unwrap();
+    fs::remove_file(datadir.join("verification.json")).unwrap();
+    // Another one is wrong.
+    copy_tree(&chain.path("node"), &chain.path("wrong"));
+    let wrong = chain.path("wrong/chain-1729");
+    for name in ["ethrexdb.dat", "ethrexdb.dat.lidx", "ethrexdb.dat.hotpages"] {
+        let _ = fs::remove_file(wrong.join(name));
+    }
+    forge_state(&wrong.join("ethrexdb.dat"), &chain.blocks[SNAPSHOT - 1]);
+
+    drop(start(&chain, "node", &[]));
+    assert_eq!(record(&datadir), None);
+    // Nor can it be asked for once a snap sync has begun to replace the database.
+    copy_tree(&chain.path("node"), &chain.path("replaced"));
+    let replaced = chain.path("replaced/chain-1729");
+    let store = Store::new(&replaced, EngineType::EthrexDbPureRust).unwrap();
+    store
+        .invalidate_flatkeyvalue_for_snap_recovery()
+        .await
+        .unwrap();
+    store.shutdown().await.unwrap();
+    drop(store);
+    failed(run_node(&chain, "replaced", &ask), "has begun to replace");
+    assert_eq!(record(&replaced), None);
+    assert!(!Verification::is_requested(&replaced).unwrap());
+    // A reorg can replace the block, as long as that is not final.
+    copy_tree(&chain.path("node"), &chain.path("reorged"));
+    let reorged = chain.path("reorged/chain-1729");
+    let mut header = chain.blocks[SNAPSHOT - 1].header.clone();
+    header.gas_limit += 1;
+    let old = H256(keccak(header.encode_to_vec()).0);
+    Verification::new(Method::Existing, &header, old)
+        .write(&reorged)
+        .unwrap();
+    // The checks notice it themselves, and go on with the other block.
+    copy_tree(&chain.path("reorged"), &chain.path("noticed"));
+    let noticed = chain.path("noticed/chain-1729");
+    let old_id = record(&noticed).unwrap().id;
+    let store = Store::new(&noticed, EngineType::EthrexDbPureRust).unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    // Trouble with the record is no fault of the database.
+    let in_the_way = noticed.join("verification.json.tmp");
+    fs::create_dir(&in_the_way).unwrap();
+    let checks = tokio::spawn(ethrex::verification::run(store.clone(), cancel.clone()));
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(!checks.is_finished() && record(&noticed).unwrap().id == old_id);
+    fs::remove_dir(&in_the_way).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while record(&noticed).is_some_and(|r| r.id == old_id || r.passed.is_empty()) {
+        assert!(Instant::now() < deadline && !checks.is_finished());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    cancel.cancel();
+    checks.await.unwrap().unwrap();
+    let now = record(&noticed).unwrap();
+    assert_eq!(
+        chain.blocks[now.block_number as usize - 1].hash(),
+        now.block_hash
+    );
+    assert_eq!(now.failed, None);
+    drop(store);
+    let store = Store::new(&reorged, EngineType::EthrexDbPureRust).unwrap();
+    // A check of the replaced block that ends only now says nothing.
+    let replaced_block = record(&reorged).unwrap();
+    assert_eq!(
+        store
+            .note_check(&replaced_block, Err("wrong root"))
+            .await
+            .unwrap(),
+        None
+    );
+    let last = (Check::Anchor, TIP as u64, chain.head().hash());
+    assert!(record(&reorged).unwrap().failed.is_none());
+    assert!(store.verify_after_reorg().await.unwrap());
+    assert_eq!(
+        store.note_check(&replaced_block, Ok(last)).await.unwrap(),
+        None
+    );
+    assert!(!store.verify_after_reorg().await.unwrap());
+    assert!(record(&reorged).is_some_and(|r| {
+        chain.blocks[r.block_number as usize - 1].hash() == r.block_hash && r.passed.is_empty()
+    }));
+    let block_now = record(&reorged).unwrap();
+    assert_eq!(
+        store
+            .note_check(&block_now, Err("wrong root"))
+            .await
+            .unwrap(),
+        Some(false)
+    );
+    assert!(record(&reorged).unwrap().failed.is_some());
+    drop(store);
+    // Nor does an L2 import into it.
+    fs::write(chain.path("none.rlp"), "").unwrap();
+    for command in ["import", "import-bench"] {
+        let args = [command, "--l2", "none.rlp"].map(String::from);
+        failed(run_node(&chain, "reorged", &args), "An L2 neither uses");
+    }
+    // If the database cannot tell its canonical block, that is an end too, and not a wait for ever.
+    copy_tree(&chain.path("node"), &chain.path("unreadable"));
+    let unreadable = chain.path("unreadable/chain-1729");
+    let header = &chain.blocks[1].header;
+    Verification::new(Method::Existing, header, chain.blocks[1].hash())
+        .write(&unreadable)
+        .unwrap();
+    let store = Store::new(&unreadable, EngineType::EthrexDbPureRust).unwrap();
+    store.shutdown().await.unwrap();
+    drop(store);
+    {
+        use ethrex_storage::{
+            api::{StorageBackend, tables::CANONICAL_BLOCK_HASHES},
+            backend::pure_rust_history::EthrexDbChainHistory,
+        };
+        let history = EthrexDbChainHistory::open(&unreadable, 1024 * 1024).unwrap();
+        let mut tx = history.begin_write().unwrap();
+        tx.put(
+            CANONICAL_BLOCK_HASHES,
+            &header.number.to_le_bytes(),
+            b"no hash",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        history.flush().unwrap();
+    }
+    let store = Store::new(&unreadable, EngineType::EthrexDbPureRust).unwrap();
+    // If it cannot tell which block is canonical, a check that passed does not count, and one that failed does.
+    copy_tree(&chain.path("unreadable"), &chain.path("unsure"));
+    let unsure = chain.path("unsure/chain-1729");
+    {
+        let store = Store::new(&unsure, EngineType::EthrexDbPureRust).unwrap();
+        let before = store.verification_gate().record().unwrap();
+        let passed = Ok((Check::State, header.number, before.block_hash));
+        assert_eq!(store.note_check(&before, passed).await.unwrap(), None);
+        let failed = store.note_check(&before, Err("wrong root")).await;
+        assert_eq!(failed.unwrap(), Some(false));
+        let now = record(&unsure).unwrap();
+        assert!(now.failed.is_some() && now.passed.is_empty());
+    }
+    // It does not end before that is recorded either.
+    let in_the_way = unreadable.join("verification.json.tmp");
+    fs::create_dir(&in_the_way).unwrap();
+    let checks = tokio::spawn(ethrex::verification::run(store.clone(), Default::default()));
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(!checks.is_finished() && record(&unreadable).unwrap().failed.is_none());
+    fs::remove_dir(&in_the_way).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(60), checks).await;
+    let reason = ended.unwrap().unwrap().unwrap_err();
+    assert!(reason.contains("cannot be read"), "{reason}");
+    assert!(record(&unreadable).unwrap().failed.is_some());
+    drop(store);
+    // While one waits for the checks, no snap sync begins.
+    copy_tree(&chain.path("node"), &chain.path("asked"));
+    let store = Store::new(chain.path("asked/chain-1729"), EngineType::EthrexDbPureRust).unwrap();
+    assert!(store.verify_existing(false).await.unwrap().is_some());
+    let refused = store.invalidate_flatkeyvalue_for_snap_recovery().await;
+    assert!(
+        refused
+            .unwrap_err()
+            .to_string()
+            .contains("asked for its verification")
+    );
+    assert!(!store.is_snap_recovery_in_progress().unwrap());
+    drop(store);
+    // Starts that failed before that was asked for do not make this one delete it. A new database
+    // would have no record.
+    copy_tree(&chain.path("node"), &chain.path("crashed"));
+    let crashed = chain.path("crashed/chain-1729");
+    fs::write(
+        crashed.join(BOOT_FAILURES_FILENAME),
+        r#"{"consecutive_failures": 9, "last_failure_unix": 1}"#,
+    )
+    .unwrap();
+    drop(start(&chain, "crashed", &ask));
+    assert!(record(&crashed).is_some_and(|r| r.method == Method::Existing && r.failed.is_none()));
+    // A chain whose state on disk is still the one of genesis has something to verify too.
+    let store = Store::new(chain.path("short"), EngineType::EthrexDbPureRust);
+    let mut store = store.unwrap();
+    store
+        .add_initial_state(chain.genesis.clone())
+        .await
+        .unwrap();
+    assert_eq!(store.verify_existing(false).await.unwrap(), None);
+    let mut short = Vec::new();
+    extend(&store, &mut short, 3).await;
+    assert_eq!(store.verify_existing(false).await.unwrap(), Some(0));
+    store.shutdown().await.unwrap();
+    drop(store);
+    // Nothing that passed before a reorg counts after it, also if the block is back before anyone looks.
+    let back = chain.path("back");
+    let mut store = Store::new(&back, EngineType::EthrexDbPureRust).unwrap();
+    store
+        .add_initial_state(chain.genesis.clone())
+        .await
+        .unwrap();
+    store.shutdown().await.unwrap();
+    drop(store);
+    let own = &short[2];
+    Verification::new(Method::Existing, &own.header, own.hash())
+        .write(&back)
+        .unwrap();
+    let mut store = Store::new(&back, EngineType::EthrexDbPureRust).unwrap();
+    // This also loads the settings of the chain.
+    store
+        .add_initial_state(chain.genesis.clone())
+        .await
+        .unwrap();
+    let blockchain = Blockchain::default_with_store(store.clone());
+    for block in &short {
+        blockchain.add_block(block.clone()).unwrap();
+        let (number, hash) = (block.header.number, block.hash());
+        store
+            .forkchoice_update(vec![(number, hash)], number, hash, None, None)
+            .await
+            .unwrap();
+    }
+    assert!(!store.verify_after_reorg().await.unwrap());
+    let before = store.verification_gate().record().unwrap();
+    assert_eq!(before.block_hash, own.hash());
+    for check in [Check::State, Check::Structure, Check::Execution] {
+        let result = Ok((check, 3, own.hash()));
+        assert_eq!(
+            store.note_check(&before, result).await.unwrap(),
+            Some(false)
+        );
+    }
+    for head in [&short[1], own] {
+        let (number, hash) = (head.header.number, head.hash());
+        store
+            .forkchoice_update(vec![(number, hash)], number, hash, None, None)
+            .await
+            .unwrap();
+        let canonical = store.get_canonical_block_hash_sync(3).unwrap();
+        assert_eq!(canonical.is_some(), number == 3);
+    }
+    let last = Ok((Check::Anchor, 3, own.hash()));
+    assert_eq!(store.note_check(&before, last).await.unwrap(), None);
+    assert!(store.verification_gate().is_closed());
+    let after = store.verification_gate().record().unwrap();
+    assert!(after.block_hash == own.hash() && after.id != before.id && after.passed.is_empty());
+    // A start knows nothing of a reorg before it, so it counts nothing either.
+    let result = Ok((Check::State, 3, own.hash()));
+    assert_eq!(store.note_check(&after, result).await.unwrap(), Some(false));
+    assert!(record(&back).unwrap().has_passed(Check::State));
+    store.shutdown().await.unwrap();
+    drop((blockchain, store));
+    let store = Store::new(&back, EngineType::EthrexDbPureRust).unwrap();
+    assert!(
+        !store
+            .verification_gate()
+            .record()
+            .unwrap()
+            .has_passed(Check::State)
+    );
+    drop(store);
+    // Also if the start has to go back to genesis, because it cannot execute the blocks again.
+    let stuck = chain.path("stuck/chain-1729");
+    fs::create_dir(chain.path("stuck")).unwrap();
+    copy_tree(&chain.path("short"), &stuck);
+    fs::remove_file(stuck.join("verification.json")).unwrap();
+    {
+        use ethrex_storage::{
+            api::{StorageBackend, tables::BODIES},
+            backend::pure_rust_history::EthrexDbChainHistory,
+        };
+        let history = EthrexDbChainHistory::open(&stuck, 1024 * 1024).unwrap();
+        let mut tx = history.begin_write().unwrap();
+        for block in &short {
+            tx.delete(BODIES, &block.hash().encode_to_vec()).unwrap();
+        }
+        tx.commit().unwrap();
+        history.flush().unwrap();
+    }
+    // Nor if that start fails before it can write the record, and the next one is not asked again.
+    // The request is there first, or the start would refuse the directory in the way before it notes one.
+    Verification::request(&stuck).unwrap();
+    fs::create_dir(stuck.join("verification.json.tmp")).unwrap();
+    failed(run_node(&chain, "stuck", &ask), "verification.json");
+    assert!(Verification::protects(&stuck).unwrap());
+    fs::remove_dir(stuck.join("verification.json.tmp")).unwrap();
+    drop(start(&chain, "stuck", &[]));
+    assert!(!Verification::is_requested(&stuck).unwrap());
+    // Nor if it fails because of a setting, which comes before anything is opened.
+    copy_tree(&chain.path("node"), &chain.path("setting"));
+    let args = [ask[0].clone(), "--nat.extip=nowhere".into()];
+    failed(run_node(&chain, "setting", &args), "nat.extip");
+    assert!(Verification::is_requested(&chain.path("setting/chain-1729")).unwrap());
+    // Someone's file by that name is neither taken for a request nor deleted.
+    copy_tree(&chain.path("node"), &chain.path("named"));
+    let mine = chain.path("named/chain-1729/verification.request");
+    fs::write(&mine, "mine").unwrap();
+    for args in [&[][..], &ask[..]] {
+        failed(run_node(&chain, "named", args), "is not a file of ethrex");
+        assert_eq!(fs::read(&mine).unwrap(), b"mine");
+    }
+    assert_eq!(record(&chain.path("named/chain-1729")), None);
+    fs::remove_file(&mine).unwrap();
+    let mine = chain.path("named/chain-1729/verification.json.tmp");
+    fs::write(&mine, "mine").unwrap();
+    failed(run_node(&chain, "named", &ask), "is in the way");
+    assert_eq!(fs::read(&mine).unwrap(), b"mine");
+    // Nothing prepares another way to sync than the one it uses until then.
+    copy_tree(&chain.path("node"), &chain.path("witness"));
+    let args = [ask[0].clone(), "--syncmode=witness".into()];
+    drop(start(&chain, "witness", &args));
+    let found = log(&chain, "witness");
+    assert!(
+        !found.contains("Instant Sync (--syncmode witness) enabled"),
+        "{found}"
+    );
+    assert!(record(&chain.path("witness/chain-1729")).is_some());
+    // An L2 could not use its database any more.
+    copy_tree(&chain.path("node"), &chain.path("rollup"));
+    let rollup = chain.path("rollup/chain-1729");
+    fs::create_dir(rollup.join("rollup_store")).unwrap();
+    failed(run_node(&chain, "rollup", &ask), "belongs to an L2");
+    assert!(!Verification::is_requested(&rollup).unwrap());
+    // Also not if it is about to be moved.
+    let old = chain.path("old-rollup");
+    copy_tree(&rollup, &old);
+    failed(run_node(&chain, "old-rollup", &ask), "belongs to an L2");
+    assert!(!Verification::is_requested(&old).unwrap() && !old.join("chain-1729").exists());
+    // Half of a database that was being moved does not start without the other half, which has the request.
+    copy_tree(&chain.path("node"), &chain.path("half"));
+    fs::write(chain.path("half/verification.request"), "").unwrap();
+    fs::write(
+        chain.path("half/.ethrex_migration_in_progress"),
+        "target=chain-1729\n",
+    )
+    .unwrap();
+    failed(
+        run_node(&chain, "half/chain-1729", &[]),
+        "interrupted datadir migration",
+    );
+    assert!(!chain.path("half/chain-1729/chain-1729").exists());
+    // Nor if it was being moved further down.
+    copy_tree(&chain.path("node"), &chain.path("down"));
+    fs::write(
+        chain.path("down/chain-1729/.ethrex_migration_in_progress"),
+        "target=chain-1729\n",
+    )
+    .unwrap();
+    failed(
+        run_node(&chain, "down", &[]),
+        "interrupted datadir migration",
+    );
+    // Nor does it matter if the head is behind the state, or missing. The start ends after the request here.
+    for (name, head) in [("behind", Some(0u64)), ("headless", None)] {
+        copy_tree(&chain.path("node"), &chain.path(name));
+        let datadir = chain.path(name).join("chain-1729");
+        {
+            use ethrex_storage::{
+                api::{StorageBackend, tables::CHAIN_DATA},
+                backend::pure_rust_history::EthrexDbChainHistory,
+            };
+            let history = EthrexDbChainHistory::open(&datadir, 1024 * 1024).unwrap();
+            let mut tx = history.begin_write().unwrap();
+            let latest = 4u8.encode_to_vec();
+            match head {
+                Some(head) => tx.put(CHAIN_DATA, &latest, &head.to_le_bytes()).unwrap(),
+                None => tx.delete(CHAIN_DATA, &latest).unwrap(),
+            }
+            tx.commit().unwrap();
+            history.flush().unwrap();
+        }
+        assert!(
+            ethrex::verification::request_if_needed(&datadir).unwrap(),
+            "{name}"
+        );
+        assert!(Verification::protects(&datadir).unwrap(), "{name}");
+        if head.is_some() {
+            drop(start(&chain, name, &[]));
+            assert!(record(&datadir).is_some_and(|r| r.method == Method::Existing));
+        }
+    }
+    // A database that is moved into the directory of its network first takes the request along.
+    copy_tree(&chain.path("short"), &chain.path("moved"));
+    fs::remove_file(chain.path("moved/verification.json")).unwrap();
+    drop(start(&chain, "moved", &ask));
+    assert!(record(&chain.path("moved/chain-1729")).is_some_and(|r| r.method == Method::Existing));
+    assert!(!Verification::is_requested(&chain.path("moved")).unwrap());
+    assert!(!Verification::is_requested(&chain.path("moved/chain-1729")).unwrap());
+    assert!(record(&stuck).is_some_and(|r| r.method == Method::Existing && r.block_number == 0));
+    assert_eq!(stored_head(&chain, "stuck"), 0);
+    // It answers VALID only after all checks have passed, see there.
+    catch_up_with(&chain, &ask).await;
+    assert!(record(&datadir).is_some_and(|r| r.method == Method::Existing && r.is_verified()));
+    // That was once.
+    drop(start(&chain, "node", &ask));
+    assert!(log(&chain, "node").contains("is verified already"));
+
+    // A record that cannot be written says nothing about the database, however often that happens.
+    copy_tree(&chain.path("wrong"), &chain.path("blocked"));
+    let blocked = chain.path("blocked/chain-1729");
+    // A killed node may have left the file.
+    let _ = fs::remove_file(blocked.join("verification.json.tmp"));
+    fs::create_dir(blocked.join("verification.json.tmp")).unwrap();
+    let before = fs::read(blocked.join("ethrexdb.dat")).unwrap();
+    for _ in 0..5 {
+        failed(run_node(&chain, "blocked", &ask), "verification.json");
+        assert!(blocked.join("ethrexdb.dat").exists());
+    }
+    assert_eq!(
+        fs::read(blocked.join("ethrexdb.dat")).unwrap().len(),
+        before.len()
+    );
+    let both = ["--dev".to_owned(), "--verify-database".to_owned()];
+    failed(
+        run_node(&chain, "blocked", &both),
+        "cannot be used with --dev",
+    );
+
+    let (mut node, _) = start(&chain, "wrong", &ask);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = node.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "{}", log(&chain, "wrong"));
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!status.success());
+    let found = log(&chain, "wrong");
+    assert!(!found.contains("Starting again"), "{found}");
+    // Neither used nor deleted, with or without the option.
+    for args in [&ask[..], &[]] {
+        failed(run_node(&chain, "wrong", args), "It was not changed");
+        let opened = ethrex::initializers::open_store(&wrong);
+        assert!(opened.unwrap_err().to_string().contains("was not changed"));
+        assert!(wrong.join("ethrexdb.dat").exists());
+        assert!(record(&wrong).is_some_and(|r| r.failed.is_some() && !r.discarded));
+    }
+}
+
+/// Run a node that is expected to end by itself.
+fn run_node(chain: &Fixture, datadir: &str, args: &[String]) -> Output {
+    let ports = ["authrpc", "http", "p2p", "discovery"];
+    Command::new(env!("CARGO_BIN_EXE_ethrex"))
+        .current_dir(chain.tmp.path())
+        .env_clear()
+        .env("HOME", chain.tmp.path())
+        .env("ETHREXDB_IO_BACKEND", "posix")
+        .args(["--network", "genesis.json", "--datadir", datadir])
+        .args(["--authrpc.jwtsecret", "jwt.hex", "--p2p.addr", "127.0.0.1"])
+        .args(ports.map(|name| format!("--{name}.port={}", free_port())))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
 fn ports_answer(node: &Node) -> bool {
     [node.1, node.2]
         .iter()
@@ -2491,10 +2958,18 @@ async fn a_wrong_state_is_replaced_by_snap_sync() {
     let server = chain.forge("honest", async |_| {}).await;
     sign(&chain, "honest", 0);
     let mut args = auto(&server);
-    drop(start(&chain, "good", &args));
-    let record = Verification::read(&chain.path("good/chain-1729")).unwrap();
-    let record = record.unwrap();
-    assert!(record.has_passed(Check::State));
+    let (node, _) = start(&chain, "good", &args);
+    // On a busy machine the check of the state ends after the start.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let record = loop {
+        let record = Verification::read(&chain.path("good/chain-1729")).unwrap();
+        if let Some(record) = record.filter(|record| record.has_passed(Check::State)) {
+            break record;
+        }
+        assert!(Instant::now() < deadline, "{}", log(&chain, "good"));
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    drop(node);
     assert!(!record.is_verified(), "nothing was executed on it");
     // The same database with other accounts, under a root that looks right.
     let head = chain.head();

@@ -485,7 +485,7 @@ async fn async_main(
     // The next start deletes the state that failed a check and uses snap sync. Do not wait for
     // somebody to start the node. Locks and ports end with this program.
     let failed = store.verification_gate().record();
-    if failed.is_some_and(|record| record.failed.is_some() && !record.discarded)
+    if failed.is_some_and(|record| record.is_failed_download() && !record.discarded)
         && ethrex::initializers::fatal_shutdown_cause().is_some()
     {
         return start_again();

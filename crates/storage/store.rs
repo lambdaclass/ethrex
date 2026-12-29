@@ -39,7 +39,7 @@ use crate::{
     rlp::{BlockBodyRLP, BlockHeaderRLP, BlockRLP},
     trie::{BackendTrieDB, classify_trie_key},
     utils::{ChainDataIndex, SnapStateIndex},
-    verification::{Gate, Method, Verification},
+    verification::{Check, Gate, Method, Verification},
     witness_cache::WitnessCache,
 };
 
@@ -3815,6 +3815,9 @@ impl std::fmt::Debug for OverlaySwapHook {
     }
 }
 
+/// Why a database cannot be verified: both would wait for the other for ever.
+pub const REPLACEMENT_BEGUN: &str = "a snap sync has begun to replace this database, so there is nothing to verify yet. Start without --verify-database and let it finish: the node verifies what it downloads. If there is a file verification.request in the datadir, delete it before";
+
 /// Key in `MISC_VALUES` persisted while a destructive Snap state recovery is actively
 /// overwriting on-disk state trie nodes, and atomically deleted when the recovered pivot
 /// is canonically published via [`Store::forkchoice_update_from_snap_locked`].
@@ -5944,6 +5947,114 @@ impl Store {
             })?;
         }
         Ok(())
+    }
+
+    /// Close the gate of a database that has no record, until the checks have passed for the state that
+    /// is on disk now. `had_blocks` tells whether the chain was longer than genesis before it was opened.
+    /// Returns the number of the state's block, or nothing if there is nothing to do.
+    pub async fn verify_existing(
+        &self,
+        had_blocks: bool,
+    ) -> Result<Option<BlockNumber>, StoreError> {
+        // Snap sync looks at the record and writes its mark under this lock.
+        let _fcu_guard = self.lock_fcu().await;
+        if self.gate.record().is_some() {
+            return Ok(None);
+        }
+        // Each would wait for the other for ever.
+        if self.is_snap_recovery_in_progress()? {
+            return Err(StoreError::Custom(REPLACEMENT_BEGUN.into()));
+        }
+        let Some((number, hash, _)) = self.inline_merkle_v2_durable_head_block() else {
+            return Err(StoreError::Custom(
+                "only an EthrexDB database can be verified".into(),
+            ));
+        };
+        // Blocks on top of the state on disk are executed again at every start. So a short chain can still
+        // have the genesis state there, with a history and bytecode that came from before. Opening goes back
+        // to genesis if that cannot work, so only the caller knows about those blocks.
+        if number == 0 && !had_blocks && self.get_latest_block_number()? == 0 {
+            return Ok(None);
+        }
+        let header = self.get_block_header_by_hash(hash)?.ok_or_else(|| {
+            StoreError::Custom(format!("the state on disk is of an unknown block {number}"))
+        })?;
+        let record = Verification::new(Method::Existing, &header, hash);
+        self.gate.close(record, |_| Ok(true))?;
+        Ok(Some(number))
+    }
+
+    /// The block of an operator's own database need not be final when its verification begins. If a reorg
+    /// has replaced it, begin again with the canonical block of the state that is on disk now. Returns
+    /// whether that happened.
+    pub async fn verify_after_reorg(&self) -> Result<bool, StoreError> {
+        let is_canonical = |number, hash| -> Result<bool, StoreError> {
+            Ok(self.get_canonical_block_hash_sync(number)? == Some(hash))
+        };
+        let _fcu_guard = self.lock_fcu().await;
+        let record = self.gate.record().filter(|record| {
+            record.method == Method::Existing && record.failed.is_none() && !record.is_verified()
+        });
+        let Some(record) = record else {
+            return Ok(false);
+        };
+        if is_canonical(record.block_number, record.block_hash)? {
+            return Ok(false);
+        }
+        let Some((number, hash, _)) = self.inline_merkle_v2_durable_head_block() else {
+            return Ok(false);
+        };
+        if !is_canonical(number, hash)? {
+            return Ok(false);
+        }
+        let Some(header) = self.get_block_header_by_hash(hash)? else {
+            return Ok(false);
+        };
+        let record = Verification::new(Method::Existing, &header, hash);
+        // That says nothing about the database, whose old block has no checks to do. So try again later.
+        if let Err(err) = self.gate.close(record, |_| Ok(true)) {
+            warn!("Could not record that a reorg replaced the block to verify: {err}");
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Note the result of a check, a reason if it failed. Returns whether the gate is open then, or nothing
+    /// if the result does not count any more: a reorg can replace the block of an operator's own database
+    /// while a check runs, and then [`Store::verify_after_reorg`] begins again.
+    pub async fn note_check(
+        &self,
+        record: &Verification,
+        result: Result<(Check, BlockNumber, BlockHash), &str>,
+    ) -> Result<Option<bool>, StoreError> {
+        let is_own = record.method == Method::Existing;
+        // No reorg between the look at the block and the note.
+        let _fcu_guard = if is_own {
+            Some(self.lock_fcu().await)
+        } else {
+            None
+        };
+        // The look at the block that comes with the lock can fail, and gives the record another id then. That
+        // is no reason to forget a failure.
+        let is_failure = is_own && result.is_err();
+        let now = self.gate.record();
+        let Some(now) =
+            now.filter(|now| now.id == record.id || is_failure && now.continues(record))
+        else {
+            return Ok(None);
+        };
+        if is_own {
+            match self.get_canonical_block_hash_sync(record.block_number) {
+                Ok(hash) if hash != Some(record.block_hash) => return Ok(None),
+                // Damage is no reason to doubt a failure.
+                Err(err) if result.is_ok() || err.is_local_failure() => return Err(err),
+                _ => {}
+            }
+        }
+        match result {
+            Ok((check, number, hash)) => self.gate.pass(&now.id, check, number, hash).map(Some),
+            Err(reason) => self.gate.fail(&now.id, reason).map(|()| Some(false)),
+        }
     }
 
     /// Whether the outcome of a write is not known, so that only a restart helps. Until then no check of
@@ -8760,6 +8871,8 @@ impl Store {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             let _fcu_guard = fcu_guard;
+            // The first step that takes the place of the state.
+            store.gate.check_replaceable()?;
             if store.fcu_state_indeterminate.load(Ordering::Acquire) {
                 return Err(StoreError::Custom(
                     "canonical forkchoice state is indeterminate after prior ambiguous commit; refusing destructive Snap invalidation until restart"
@@ -14823,7 +14936,17 @@ impl Store {
     /// DB completion, canonical snapshot publication, and epoch advancement even
     /// if the awaiting RPC future is cancelled.
     pub async fn lock_fcu(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        self.fcu_lock.clone().lock_owned().await
+        let guard = self.fcu_lock.clone().lock_owned().await;
+        // Whoever changes the canonical chain comes through here. So this sees every block that another one
+        // replaces, however soon it is back.
+        if self.gate.is_closed()
+            && let Some((number, hash)) = self.gate.own_block()
+        {
+            let canonical = self.get_canonical_block_hash_sync(number);
+            self.gate
+                .saw_own_block(canonical.ok().map(|canonical| canonical == Some(hash)));
+        }
+        guard
     }
 
     /// Updates the canonical chain while the caller already holds [`Self::lock_fcu`],
@@ -33914,8 +34037,11 @@ mod account_code_tests {
                 std::thread::spawn(move || {
                     for i in 0..64 {
                         let code = numbered_code(thread * 1000 + i, 32 * 1024);
-                        cache.shard(&code.hash).unwrap().insert(&code).unwrap();
-                        let cached = cache.shard(&code.hash).unwrap().get(&code.hash).unwrap();
+                        // Under one lock, as other threads may evict it right after.
+                        let mut shard = cache.shard(&code.hash).unwrap();
+                        shard.insert(&code).unwrap();
+                        let cached = shard.get(&code.hash).unwrap();
+                        drop(shard);
                         assert_eq!(cached.map(|cached| cached.hash), Some(code.hash));
                     }
                 })

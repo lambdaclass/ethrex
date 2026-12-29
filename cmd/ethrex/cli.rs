@@ -667,6 +667,15 @@ pub struct Options {
     )]
     pub skip_genesis_validation: bool,
     #[arg(
+        long = "verify-database",
+        action = ArgAction::SetTrue,
+        help = "Verify a database that was synced before ethrex did this by itself.",
+        long_help = "Verify a database that was synced before ethrex did this by itself: the state root from accounts and slots alone, all stored hashes, history and bytecode, 64 more blocks, and finality. Until that is done, once, the node answers SYNCING, so a validator on it does not attest. Nothing is deleted: if a check fails, the node stops and does not use the database again. Downloaded databases are always verified.",
+        help_heading = "Node options",
+        env = "ETHREX_VERIFY_DATABASE"
+    )]
+    pub verify_database: bool,
+    #[arg(
         long = "no-precompile-cache",
         action = ArgAction::SetTrue,
         help = "Disable the per-block precompile result cache (benchmarking only).",
@@ -1243,6 +1252,7 @@ impl Default for Options {
             precompute_witnesses: false,
             no_migrate: false,
             skip_genesis_validation: false,
+            verify_database: false,
             no_precompile_cache: false,
             no_bal_parallel_exec: false,
             no_bal_prefetch: false,
@@ -2115,7 +2125,11 @@ impl Subcommand {
             }
             Subcommand::Doctor { .. } => unreachable!("handled before tracing/datadir init"),
             #[cfg(feature = "l2")]
-            Subcommand::L2(command) => command.run(opts.storage_backend).await?,
+            Subcommand::L2(command) => {
+                // Options before the subcommand are not the ones of the L2 node.
+                eyre::ensure!(!opts.verify_database, "--verify-database is for L1 nodes");
+                command.run(opts.storage_backend).await?
+            }
             #[cfg(feature = "fork")]
             Subcommand::Fork(command) => command.run().await?,
             #[cfg(feature = "ethrexdb")]
@@ -2917,6 +2931,9 @@ async fn import_blocks_with_backend_and_lock(
     } else {
         None
     };
+    if !is_l1 && !is_memory_datadir(datadir) {
+        crate::initializers::refuse_database_under_verification(datadir)?;
+    }
     let (existing_backend, existing_epoch) = if !is_memory_datadir(datadir)
         && !datadir
             .join(crate::labs_self_heal::TRANSITION_MARKER_FILENAME)
@@ -3758,6 +3775,9 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
     } else {
         None
     };
+    if !is_l1 && !is_memory_datadir(datadir) {
+        crate::initializers::refuse_database_under_verification(datadir)?;
+    }
     let (existing_backend, existing_epoch) = if !is_memory_datadir(datadir)
         && !datadir
             .join(crate::labs_self_heal::TRANSITION_MARKER_FILENAME)
@@ -4712,18 +4732,6 @@ mod tests {
     #[cfg(feature = "l2")]
     #[test]
     fn l2_nested_and_root_cli_options_survive_from_matches_with_config() {
-        let required_l2_args = [
-            "--l1.bridge-address",
-            "0x0000000000000000000000000000000000000001",
-            "--l1.on-chain-proposer-address",
-            "0x0000000000000000000000000000000000000002",
-            "--block-producer.coinbase-address",
-            "0x0000000000000000000000000000000000000003",
-            "--committer.l1-private-key",
-            "0x0000000000000000000000000000000000000000000000000000000000000001",
-            "--proof-coordinator.l1-private-key",
-            "0x0000000000000000000000000000000000000000000000000000000000000002",
-        ];
         let mut nested_args = vec![
             "ethrex",
             "l2",
@@ -4734,7 +4742,7 @@ mod tests {
             "--storage-backend",
             "ethrexdb-pure",
         ];
-        nested_args.extend_from_slice(&required_l2_args);
+        nested_args.extend_from_slice(REQUIRED_L2_ARGS);
         let matches = CLI::command().try_get_matches_from(nested_args).unwrap();
         let (cli, _) = CLI::from_matches_with_config(&matches).unwrap();
         let Some(Subcommand::L2(l2_cmd)) = cli.command else {
@@ -4763,7 +4771,7 @@ mod tests {
             "--http.port",
             "18546",
         ];
-        root_args.extend_from_slice(&required_l2_args);
+        root_args.extend_from_slice(REQUIRED_L2_ARGS);
         let root_override_matches = CLI::command().try_get_matches_from(root_args).unwrap();
         let (root_cli, _) = CLI::from_matches_with_config(&root_override_matches).unwrap();
         let Some(Subcommand::L2(root_l2)) = root_cli.command else {
@@ -4779,5 +4787,37 @@ mod tests {
             root_l2_opts.node_opts.storage_backend,
             Some(StorageBackendArg::EthrexdbPure)
         );
+    }
+
+    /// What the CLI wants to be told for an L2.
+    #[cfg(feature = "l2")]
+    const REQUIRED_L2_ARGS: &[&str] = &[
+        "--l1.bridge-address",
+        "0x0000000000000000000000000000000000000001",
+        "--l1.on-chain-proposer-address",
+        "0x0000000000000000000000000000000000000002",
+        "--block-producer.coinbase-address",
+        "0x0000000000000000000000000000000000000003",
+        "--committer.l1-private-key",
+        "0x0000000000000000000000000000000000000000000000000000000000000001",
+        "--proof-coordinator.l1-private-key",
+        "0x0000000000000000000000000000000000000000000000000000000000000002",
+    ];
+
+    /// Dev mode of an L2 deletes databases, so this has to fail before, wherever the option stands.
+    #[cfg(feature = "l2")]
+    #[tokio::test]
+    async fn an_l2_refuses_to_verify_a_database() {
+        for args in [
+            ["ethrex", "--verify-database", "l2"],
+            ["ethrex", "l2", "--verify-database"],
+        ] {
+            let args = args.iter().chain(REQUIRED_L2_ARGS);
+            let matches = CLI::command().try_get_matches_from(args).unwrap();
+            let (cli, _) = CLI::from_matches_with_config(&matches).unwrap();
+            let result = cli.command.unwrap().run(&cli.opts).await;
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("--verify-database is for L1"), "{error}");
+        }
     }
 }

@@ -359,6 +359,10 @@ pub async fn init_l2(
         opts.node_opts.instant_boot.is_none(),
         "Instant Boot is only supported on L1"
     );
+    eyre::ensure!(
+        !opts.node_opts.verify_database,
+        "--verify-database is only supported on L1"
+    );
     let datadir = opts.node_opts.datadir.clone();
     validate_l2_storage_backend_and_datadir(opts.node_opts.storage_backend, Some(&datadir), "L2")?;
     check_rollup_store_outlives_a_restart(&datadir, ROLLUP_STORE_ENGINE)?;
@@ -374,6 +378,7 @@ pub async fn init_l2(
     } else {
         None
     };
+    crate::initializers::refuse_database_under_verification(&datadir)?;
 
     let rollup_store_dir = datadir.join("rollup_store");
 
@@ -747,6 +752,7 @@ pub async fn init_native_rollup_l2(
     } else {
         None
     };
+    crate::initializers::refuse_database_under_verification(&datadir)?;
 
     let network = get_network(&opts.node_opts);
     let genesis = network.get_genesis()?;
@@ -965,6 +971,43 @@ mod tests {
     use ethrex_storage::EngineType;
     use secp256k1::SecretKey;
     use serde_json::{Value, json};
+
+    /// Before anything is written next to it: an L1 node refuses a datadir with a rollup store.
+    #[test]
+    fn a_database_under_verification_is_left_alone() {
+        use crate::initializers::refuse_database_under_verification;
+        use ethrex_storage::verification::{Check, Method, Verification};
+        let dir = tempfile::tempdir().unwrap();
+        let refuses = || refuse_database_under_verification(dir.path()).is_err();
+        assert!(!refuses());
+        let header = Default::default();
+        Verification::request(dir.path()).unwrap();
+        assert!(refuses());
+        // A downloaded one too.
+        for method in [Method::SnapSync, Method::Clone, Method::Existing] {
+            let mut record = Verification::new(method, &header, Default::default());
+            record.write(dir.path()).unwrap();
+            Verification::clear_request(dir.path()).unwrap();
+            assert!(refuses());
+            for check in Check::ALL {
+                record.pass(check, 0, Default::default());
+            }
+            record.write(dir.path()).unwrap();
+            assert!(!refuses());
+            record.failed = Some("wrong root".into());
+            record.write(dir.path()).unwrap();
+            assert!(refuses());
+        }
+        Verification::forget(dir.path()).unwrap();
+        assert!(!refuses());
+        // Half of a database, whichever half is asked about.
+        let marker = dir
+            .path()
+            .join(crate::initializers::MIGRATION_MARKER_FILENAME);
+        std::fs::write(marker, "").unwrap();
+        assert!(refuses());
+        assert!(refuse_database_under_verification(&dir.path().join("mainnet")).is_err());
+    }
 
     #[test]
     fn journal_selection_is_independent_of_the_initial_role() {
