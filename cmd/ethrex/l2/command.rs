@@ -70,6 +70,11 @@ impl L2Command {
             return cmd.run(root_backend).await;
         }
         let mut l2_options = self.opts.unwrap_or_default();
+        // Dev mode deletes databases below, and that must not be the one to verify.
+        eyre::ensure!(
+            !l2_options.node_opts.verify_database,
+            "--verify-database is for L1 nodes"
+        );
         crate::config::validate_effective_options(&l2_options.node_opts)?;
         // `CLI::parse_with_config` already resolved nested-CLI > root-CLI > env precedence into
         // `l2_options.node_opts.storage_backend`; fall back to `root_backend` for direct callers.
@@ -85,11 +90,6 @@ impl L2Command {
             "L2",
         )?;
         let (log_filter_handler, _guard) = l2::init_tracing(&l2_options);
-
-        eyre::ensure!(
-            !l2_options.node_opts.verify_database,
-            "--verify-database is for L1 nodes"
-        );
 
         // The same goes for an L2 that would lose its rollup store in a restart. The node checks this
         // too, but dev mode removes databases and starts an L1 before that. Its L2 has the datadir of

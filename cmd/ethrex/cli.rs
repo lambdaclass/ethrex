@@ -2125,7 +2125,11 @@ impl Subcommand {
             }
             Subcommand::Doctor { .. } => unreachable!("handled before tracing/datadir init"),
             #[cfg(feature = "l2")]
-            Subcommand::L2(command) => command.run(opts.storage_backend).await?,
+            Subcommand::L2(command) => {
+                // Options before the subcommand are not the ones of the L2 node.
+                eyre::ensure!(!opts.verify_database, "--verify-database is for L1 nodes");
+                command.run(opts.storage_backend).await?
+            }
             #[cfg(feature = "fork")]
             Subcommand::Fork(command) => command.run().await?,
             #[cfg(feature = "ethrexdb")]
@@ -4789,5 +4793,21 @@ mod tests {
             root_l2_opts.node_opts.storage_backend,
             Some(StorageBackendArg::EthrexdbPure)
         );
+    }
+
+    /// Dev mode of an L2 deletes databases, so this has to fail before, wherever the option stands.
+    #[cfg(feature = "l2")]
+    #[tokio::test]
+    async fn an_l2_refuses_to_verify_a_database() {
+        for args in [
+            ["ethrex", "--verify-database", "l2"],
+            ["ethrex", "l2", "--verify-database"],
+        ] {
+            let matches = CLI::command().try_get_matches_from(args).unwrap();
+            let (cli, _) = CLI::from_matches_with_config(&matches).unwrap();
+            let result = cli.command.unwrap().run(&cli.opts).await;
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("--verify-database is for L1"), "{error}");
+        }
     }
 }
