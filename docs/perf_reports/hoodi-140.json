@@ -1,0 +1,649 @@
+{
+  "direct_kzg_ns_per_op": {
+    "job": 659,
+    "iterations": 1000,
+    "blood": [
+      [
+        256872,
+        2640309
+      ],
+      [
+        258379,
+        2643881
+      ],
+      [
+        261348,
+        2658429
+      ]
+    ],
+    "base": [
+      [
+        270226,
+        857183
+      ],
+      [
+        273732,
+        859982
+      ],
+      [
+        274839,
+        864078
+      ]
+    ],
+    "after": [
+      [
+        81869,
+        714654
+      ],
+      [
+        81006,
+        715974
+      ],
+      [
+        81096,
+        717154
+      ]
+    ],
+    "columns": [
+      "identity",
+      "pairing"
+    ]
+  },
+  "payload_sha256": "3004dc5b3ede5b99f76811d0044220a1101d3824c968c42c17dc576757b52bb4",
+  "job": 655,
+  "node": "lab1",
+  "cpus": "12-13,28-29",
+  "sha256": {
+    ".hoodi/base": "61a633d129b35e48a6c179d302d3b148ac71f549dc285f3d46b79f7c1e4f372b",
+    ".hoodi/after": "a253899237fe628a3b1a968243f7b39dd87547a772c42f72e7e7dafe19716e2a",
+    ".hoodi/pgo": "7798d53e9ebccc36c41fcbf37d81fdfa6c930039e2d0a1087a2338cd377643c6",
+    ".hoodi/nolto": "b4bbb05692e25ace5d59087d8ec9aa0924aeab450a0ddeba0636ccdc3312f616",
+    ".hoodi/blood/blood-eth": "93281f513c9169103e13209db2c16a52d6e269b826d31a41337a7042b7f0d742"
+  },
+  "runs": [
+    {
+      "binary": "base",
+      "p2p": true,
+      "ethrex_first": false,
+      "blood": {
+        "median_ms": 0.36629848182201385,
+        "p95_ms": 8.55133798904717,
+        "total_ms": 196.79094548337162,
+        "mgas_s": 3107.0933649824146,
+        "peak_rss_mib": 34.015625,
+        "matched": 140,
+        "empty_np_fcu_ms": [
+          0.227905,
+          0.123241
+        ],
+        "heavy_np_fcu_ms": [
+          7.3785325,
+          0.1494585
+        ],
+        "rpc_ms": {
+          "eth_blockNumber": 0.1012489665299654,
+          "eth_getBlockByNumber": 0.10434503201395273,
+          "eth_getBalance": 0.09528803639113903,
+          "eth_call": 0.0849930802360177,
+          "beacon": 0.10463,
+          "identity": 0.5365375,
+          "pairing": 2.9326665
+        },
+        "balance_1_rps": 13602.387627405797,
+        "balance_4_rps": 10914.08512547463,
+        "call_1_rps": 13182.627155940409,
+        "call_4_rps": 11056.46235505679,
+        "beacon_1_rps": 13231.73297647703,
+        "beacon_4_rps": 10834.60435612429,
+        "exit": -15,
+        "restart_ms": 41.150812,
+        "idle_mib": 31.5703125
+      },
+      "ethrex": {
+        "median_ms": 0.7667365134693682,
+        "p95_ms": 8.20736598689109,
+        "total_ms": 249.5335047133267,
+        "mgas_s": 2450.3636964601365,
+        "peak_rss_mib": 262.1953125,
+        "matched": 140,
+        "empty_np_fcu_ms": [
+          0.4823,
+          0.261579
+        ],
+        "heavy_np_fcu_ms": [
+          6.853603,
+          0.654131
+        ],
+        "rpc_ms": {
+          "eth_blockNumber": 0.1230345806106925,
+          "eth_getBlockByNumber": 0.13732095248997211,
+          "eth_getBalance": 0.12234848691150546,
+          "eth_call": 0.16892055282369256,
+          "beacon": 0.1427215,
+          "identity": 0.449409,
+          "pairing": 1.0588625
+        },
+        "balance_1_rps": 11744.662358894959,
+        "balance_4_rps": 9716.467893290368,
+        "call_1_rps": 8330.573678433559,
+        "call_4_rps": 9031.949164667518,
+        "beacon_1_rps": 7594.716876259266,
+        "beacon_4_rps": 9031.24240275998,
+        "exit": 0,
+        "restart_ms": 146.83579,
+        "idle_mib": 363.09375
+      }
+    },
+    {
+      "binary": "after",
+      "p2p": true,
+      "ethrex_first": false,
+      "blood": {
+        "median_ms": 0.3311585169285536,
+        "p95_ms": 6.501591065898538,
+        "total_ms": 163.04960497654974,
+        "mgas_s": 3750.0725076147237,
+        "peak_rss_mib": 34.015625,
+        "matched": 140,
+        "empty_np_fcu_ms": [
+          0.207828,
+          0.11261
+        ],
+        "heavy_np_fcu_ms": [
+          5.988357000000001,
+          0.132367
+        ],
+        "rpc_ms": {
+          "eth_blockNumber": 0.08597044507041574,
+          "eth_getBlockByNumber": 0.0957940355874598,
+          "eth_getBalance": 0.07510499563068151,
+          "eth_call": 0.07541099330410361,
+          "beacon": 0.095528,
+          "identity": 0.35640099999999997,
+          "pairing": 2.700924
+        },
+        "balance_1_rps": 14699.63325151508,
+        "balance_4_rps": 12051.608355187596,
+        "call_1_rps": 14669.786688572172,
+        "call_4_rps": 12063.693962785366,
+        "beacon_1_rps": 13687.840464949044,
+        "beacon_4_rps": 11766.437273048208,
+        "exit": -15,
+        "restart_ms": 42.534716,
+        "idle_mib": 31.5703125
+      },
+      "ethrex": {
+        "median_ms": 0.6192264845594764,
+        "p95_ms": 6.371648050844669,
+        "total_ms": 191.20811915490776,
+        "mgas_s": 3197.8131666293625,
+        "peak_rss_mib": 267.26953125,
+        "matched": 140,
+        "empty_np_fcu_ms": [
+          0.374529,
+          0.231222
+        ],
+        "heavy_np_fcu_ms": [
+          5.5741085,
+          0.394587
+        ],
+        "rpc_ms": {
+          "eth_blockNumber": 0.11261552572250366,
+          "eth_getBlockByNumber": 0.10670901974663138,
+          "eth_getBalance": 0.1044205273501575,
+          "eth_call": 0.15339202946051955,
+          "beacon": 0.127493,
+          "identity": 0.204292,
+          "pairing": 0.841256
+        },
+        "balance_1_rps": 13266.262838649662,
+        "balance_4_rps": 10014.436896547975,
+        "call_1_rps": 9160.40801772089,
+        "call_4_rps": 9425.743687476197,
+        "beacon_1_rps": 8461.558424941246,
+        "beacon_4_rps": 9308.021673288311,
+        "exit": 0,
+        "restart_ms": 144.991296,
+        "idle_mib": 249.984375
+      }
+    },
+    {
+      "binary": "pgo",
+      "p2p": true,
+      "ethrex_first": false,
+      "blood": {
+        "median_ms": 0.3450594958849251,
+        "p95_ms": 7.057389011606574,
+        "total_ms": 179.52117405366153,
+        "mgas_s": 3405.99288202755,
+        "peak_rss_mib": 34.015625,
+        "matched": 140,
+        "empty_np_fcu_ms": [
+          0.216604,
+          0.115075
+        ],
+        "heavy_np_fcu_ms": [
+          6.436609499999999,
+          0.1492435
+        ],
+        "rpc_ms": {
+          "eth_blockNumber": 0.09374506771564484,
+          "eth_getBlockByNumber": 0.09862898150458932,
+          "eth_getBalance": 0.10164553532376885,
+          "eth_call": 0.0927529763430357,
+          "beacon": 0.0999565,
+          "identity": 0.362833,
+          "pairing": 2.7358085
+        },
+        "balance_1_rps": 16139.91370894268,
+        "balance_4_rps": 11977.225680421552,
+        "call_1_rps": 14766.90174854406,
+        "call_4_rps": 12009.057300698716,
+        "beacon_1_rps": 13445.250295226684,
+        "beacon_4_rps": 11709.161356641636,
+        "exit": -15,
+        "restart_ms": 44.424855,
+        "idle_mib": 31.5703125
+      },
+      "ethrex": {
+        "median_ms": 0.6314535276032984,
+        "p95_ms": 7.447736919857562,
+        "total_ms": 214.96279048733413,
+        "mgas_s": 2844.4357258938135,
+        "peak_rss_mib": 242.796875,
+        "matched": 140,
+        "empty_np_fcu_ms": [
+          0.378566,
+          0.231573
+        ],
+        "heavy_np_fcu_ms": [
+          6.609242,
+          0.5251055
+        ],
+        "rpc_ms": {
+          "eth_blockNumber": 0.10709499474614859,
+          "eth_getBlockByNumber": 0.1240870333276689,
+          "eth_getBalance": 0.09700097143650055,
+          "eth_call": 0.14120351988822222,
+          "beacon": 0.132472,
+          "identity": 0.20379550000000002,
+          "pairing": 0.86222
+        },
+        "balance_1_rps": 12939.392430645801,
+        "balance_4_rps": 10202.081412127478,
+        "call_1_rps": 9010.365233292314,
+        "call_4_rps": 9012.426267941684,
+        "beacon_1_rps": 8662.907283706945,
+        "beacon_4_rps": 9038.217618348463,
+        "exit": 0,
+        "restart_ms": 147.750558,
+        "idle_mib": 255.17578125
+      }
+    },
+    {
+      "binary": "nolto",
+      "p2p": true,
+      "ethrex_first": false,
+      "blood": {
+        "median_ms": 0.39273849688470364,
+        "p95_ms": 8.183771977201104,
+        "total_ms": 190.34937606193125,
+        "mgas_s": 3212.2397963682424,
+        "peak_rss_mib": 34.078125,
+        "matched": 140,
+        "empty_np_fcu_ms": [
+          0.250718,
+          0.122719
+        ],
+        "heavy_np_fcu_ms": [
+          7.924157,
+          0.2090855
+        ],
+        "rpc_ms": {
+          "eth_blockNumber": 0.08135702228173614,
+          "eth_getBlockByNumber": 0.09027798660099506,
+          "eth_getBalance": 0.07985951378941536,
+          "eth_call": 0.08537899702787399,
+          "beacon": 0.1079865,
+          "identity": 0.382995,
+          "pairing": 2.9420985
+        },
+        "balance_1_rps": 14198.097270962153,
+        "balance_4_rps": 11323.427107974077,
+        "call_1_rps": 13366.745019796643,
+        "call_4_rps": 11395.356328776787,
+        "beacon_1_rps": 12702.395175062755,
+        "beacon_4_rps": 11303.132405306536,
+        "exit": -15,
+        "restart_ms": 53.044511,
+        "idle_mib": 31.5703125
+      },
+      "ethrex": {
+        "median_ms": 0.8217844879254699,
+        "p95_ms": 8.822023053653538,
+        "total_ms": 267.15074630919844,
+        "mgas_s": 2288.7745942970882,
+        "peak_rss_mib": 267.35546875,
+        "matched": 140,
+        "empty_np_fcu_ms": [
+          0.511675,
+          0.288289
+        ],
+        "heavy_np_fcu_ms": [
+          7.658817,
+          0.6277014999999999
+        ],
+        "rpc_ms": {
+          "eth_blockNumber": 0.12273446191102266,
+          "eth_getBlockByNumber": 0.1387389493174851,
+          "eth_getBalance": 0.1060179783962667,
+          "eth_call": 0.16978196799755096,
+          "beacon": 0.13312849999999998,
+          "identity": 0.2123215,
+          "pairing": 0.8977364999999999
+        },
+        "balance_1_rps": 12847.422116608626,
+        "balance_4_rps": 9419.114057508088,
+        "call_1_rps": 7696.92418952334,
+        "call_4_rps": 8766.139720161438,
+        "beacon_1_rps": 7435.016782981569,
+        "beacon_4_rps": 8639.798054444222,
+        "exit": 0,
+        "restart_ms": 208.868795,
+        "idle_mib": 255.82421875
+      }
+    },
+    {
+      "binary": "nolto",
+      "p2p": false,
+      "ethrex_first": true,
+      "ethrex": {
+        "median_ms": 0.8643994806334376,
+        "p95_ms": 9.00623807683587,
+        "total_ms": 277.9114758595824,
+        "mgas_s": 2200.1532650236445,
+        "peak_rss_mib": 268.14453125,
+        "matched": 140,
+        "empty_np_fcu_ms": [
+          0.54067,
+          0.298547
+        ],
+        "heavy_np_fcu_ms": [
+          7.736196,
+          0.756793
+        ],
+        "rpc_ms": {
+          "eth_blockNumber": 0.12033898383378983,
+          "eth_getBlockByNumber": 0.13653002679347992,
+          "eth_getBalance": 0.13011298142373562,
+          "eth_call": 0.167513033375144,
+          "beacon": 0.161066,
+          "identity": 0.255853,
+          "pairing": 0.914277
+        },
+        "balance_1_rps": 11976.666899029726,
+        "balance_4_rps": 9680.03490414449,
+        "call_1_rps": 7701.180377960416,
+        "call_4_rps": 8838.337981101544,
+        "beacon_1_rps": 7594.342580428985,
+        "beacon_4_rps": 8718.6855627597,
+        "exit": 0,
+        "restart_ms": 167.82835,
+        "idle_mib": 255.2265625
+      },
+      "blood": {
+        "median_ms": 0.4158365190960467,
+        "p95_ms": 8.51809699088335,
+        "total_ms": 197.44876341428608,
+        "mgas_s": 3096.741810011051,
+        "peak_rss_mib": 34.0078125,
+        "matched": 140,
+        "empty_np_fcu_ms": [
+          0.267369,
+          0.124723
+        ],
+        "heavy_np_fcu_ms": [
+          8.075154,
+          0.221043
+        ],
+        "rpc_ms": {
+          "eth_blockNumber": 0.096645497251302,
+          "eth_getBlockByNumber": 0.10584801202639937,
+          "eth_getBalance": 0.09381998097524047,
+          "eth_call": 0.09277299977838993,
+          "beacon": 0.082785,
+          "identity": 0.376894,
+          "pairing": 2.8980414999999997
+        },
+        "balance_1_rps": 15613.014926832853,
+        "balance_4_rps": 11634.180623770704,
+        "call_1_rps": 14451.023022604879,
+        "call_4_rps": 11735.965587664137,
+        "beacon_1_rps": 15061.631358070335,
+        "beacon_4_rps": 11562.803690130284,
+        "exit": -15,
+        "restart_ms": 45.609678,
+        "idle_mib": 31.5703125
+      }
+    },
+    {
+      "binary": "pgo",
+      "p2p": false,
+      "ethrex_first": true,
+      "ethrex": {
+        "median_ms": 0.5953164654783905,
+        "p95_ms": 6.715791067108512,
+        "total_ms": 195.5910442629829,
+        "mgas_s": 3126.154591096077,
+        "peak_rss_mib": 258.86328125,
+        "matched": 140,
+        "empty_np_fcu_ms": [
+          0.354672,
+          0.22528
+        ],
+        "heavy_np_fcu_ms": [
+          5.5688984999999995,
+          0.480072
+        ],
+        "rpc_ms": {
+          "eth_blockNumber": 0.08616596460342407,
+          "eth_getBlockByNumber": 0.1058074994944036,
+          "eth_getBalance": 0.10332249803468585,
+          "eth_call": 0.1415539882145822,
+          "beacon": 0.143548,
+          "identity": 0.21536699999999998,
+          "pairing": 0.8468665
+        },
+        "balance_1_rps": 13314.393136499826,
+        "balance_4_rps": 10504.026445929692,
+        "call_1_rps": 9704.900722336397,
+        "call_4_rps": 9850.738707764083,
+        "beacon_1_rps": 9781.890191866592,
+        "beacon_4_rps": 9782.222927239498,
+        "exit": 0,
+        "restart_ms": 146.041556,
+        "idle_mib": 252.359375
+      },
+      "blood": {
+        "median_ms": 0.33915351377800107,
+        "p95_ms": 6.894213962368667,
+        "total_ms": 161.5592313464731,
+        "mgas_s": 3784.666687901695,
+        "peak_rss_mib": 34.078125,
+        "matched": 140,
+        "empty_np_fcu_ms": [
+          0.215573,
+          0.113382
+        ],
+        "heavy_np_fcu_ms": [
+          6.4274525,
+          0.15312550000000003
+        ],
+        "rpc_ms": {
+          "eth_blockNumber": 0.0894370605237782,
+          "eth_getBlockByNumber": 0.09849399793893099,
+          "eth_getBalance": 0.0898679718375206,
+          "eth_call": 0.08908601012080908,
+          "beacon": 0.100247,
+          "identity": 0.3429755,
+          "pairing": 2.819315
+        },
+        "balance_1_rps": 15966.740653951192,
+        "balance_4_rps": 12299.860082256684,
+        "call_1_rps": 14989.391879754403,
+        "call_4_rps": 12115.681811597113,
+        "beacon_1_rps": 15874.345167187654,
+        "beacon_4_rps": 11963.3311812809,
+        "exit": -15,
+        "restart_ms": 42.122967,
+        "idle_mib": 31.5703125
+      }
+    },
+    {
+      "binary": "after",
+      "p2p": false,
+      "ethrex_first": true,
+      "ethrex": {
+        "median_ms": 0.651967478916049,
+        "p95_ms": 6.2904569786041975,
+        "total_ms": 202.65081990510225,
+        "mgas_s": 3017.2482957943625,
+        "peak_rss_mib": 248.6328125,
+        "matched": 140,
+        "empty_np_fcu_ms": [
+          0.393255,
+          0.239818
+        ],
+        "heavy_np_fcu_ms": [
+          5.6819500000000005,
+          0.477552
+        ],
+        "rpc_ms": {
+          "eth_blockNumber": 0.11507445015013218,
+          "eth_getBlockByNumber": 0.1288055209442973,
+          "eth_getBalance": 0.09252800373360515,
+          "eth_call": 0.1420350163243711,
+          "beacon": 0.15645199999999998,
+          "identity": 0.246115,
+          "pairing": 0.8620745
+        },
+        "balance_1_rps": 12012.366137992241,
+        "balance_4_rps": 10172.974572756748,
+        "call_1_rps": 8890.505309991568,
+        "call_4_rps": 9270.025660513,
+        "beacon_1_rps": 8740.30881013959,
+        "beacon_4_rps": 9158.516769047654,
+        "exit": 0,
+        "restart_ms": 177.886851,
+        "idle_mib": 250.6640625
+      },
+      "blood": {
+        "median_ms": 0.3517719451338053,
+        "p95_ms": 7.256970973685384,
+        "total_ms": 171.219039009884,
+        "mgas_s": 3571.143983378524,
+        "peak_rss_mib": 34.015625,
+        "matched": 140,
+        "empty_np_fcu_ms": [
+          0.220331,
+          0.116056
+        ],
+        "heavy_np_fcu_ms": [
+          6.6251964999999995,
+          0.141274
+        ],
+        "rpc_ms": {
+          "eth_blockNumber": 0.08569000056013465,
+          "eth_getBlockByNumber": 0.09530253009870648,
+          "eth_getBalance": 0.08700753096491098,
+          "eth_call": 0.0863960012793541,
+          "beacon": 0.081137,
+          "identity": 0.3432505,
+          "pairing": 2.866202
+        },
+        "balance_1_rps": 14151.064564803493,
+        "balance_4_rps": 11903.81235918671,
+        "call_1_rps": 15210.82363557212,
+        "call_4_rps": 11935.938179510074,
+        "beacon_1_rps": 13267.49140503724,
+        "beacon_4_rps": 11706.476172668534,
+        "exit": -15,
+        "restart_ms": 45.682073,
+        "idle_mib": 31.5703125
+      }
+    },
+    {
+      "binary": "base",
+      "p2p": false,
+      "ethrex_first": true,
+      "ethrex": {
+        "median_ms": 0.7709499332122505,
+        "p95_ms": 9.848871035501361,
+        "total_ms": 321.35058054700494,
+        "mgas_s": 1902.7438505298162,
+        "peak_rss_mib": 269.73828125,
+        "matched": 140,
+        "empty_np_fcu_ms": [
+          0.482361,
+          0.253503
+        ],
+        "heavy_np_fcu_ms": [
+          6.2868395,
+          0.6343395000000001
+        ],
+        "rpc_ms": {
+          "eth_blockNumber": 0.11637696297839284,
+          "eth_getBlockByNumber": 0.13256806414574385,
+          "eth_getBalance": 0.12017949484288692,
+          "eth_call": 0.15673309098929167,
+          "beacon": 0.161997,
+          "identity": 0.4470995,
+          "pairing": 1.032252
+        },
+        "balance_1_rps": 11249.156225656268,
+        "balance_4_rps": 9990.582511054463,
+        "call_1_rps": 8515.295871240178,
+        "call_4_rps": 9316.649332610617,
+        "beacon_1_rps": 8134.920789702925,
+        "beacon_4_rps": 9149.664604845739,
+        "exit": 0,
+        "restart_ms": 276.503018,
+        "idle_mib": 350.29296875
+      },
+      "blood": {
+        "median_ms": 0.36447547608986497,
+        "p95_ms": 7.871168083511293,
+        "total_ms": 203.2670568441972,
+        "mgas_s": 3008.1010198749054,
+        "peak_rss_mib": 34.015625,
+        "matched": 140,
+        "empty_np_fcu_ms": [
+          0.227125,
+          0.116888
+        ],
+        "heavy_np_fcu_ms": [
+          6.976132,
+          0.143919
+        ],
+        "rpc_ms": {
+          "eth_blockNumber": 0.07588148582726717,
+          "eth_getBlockByNumber": 0.0836770050227642,
+          "eth_getBalance": 0.07580698002129793,
+          "eth_call": 0.07496000034734607,
+          "beacon": 0.08226900000000001,
+          "identity": 0.36963,
+          "pairing": 2.7832470000000002
+        },
+        "balance_1_rps": 14471.238154265915,
+        "balance_4_rps": 11880.862887581992,
+        "call_1_rps": 15047.087958021182,
+        "call_4_rps": 11836.546668313671,
+        "beacon_1_rps": 14418.822531752268,
+        "beacon_4_rps": 11452.834320536598,
+        "exit": -15,
+        "restart_ms": 41.351306,
+        "idle_mib": 31.5703125
+      }
+    }
+  ]
+}
