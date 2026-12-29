@@ -140,6 +140,7 @@ fn bal_roundtrip(bal: &BlockAccessList, encoded: &[u8], data: &[u8]) {
     let decoded = BlockAccessList::decode(encoded)
         .unwrap_or_else(|err| panic!("BlockAccessList rejects its own encoding: {err}"));
     assert_eq!(decoded, sorted(bal), "the encoder changed more than order");
+    assert_eq!(decoded.encode_to_vec(), encoded);
 }
 
 /// `bal` in the order of EIP-7928, with equal keys in the order they had.
