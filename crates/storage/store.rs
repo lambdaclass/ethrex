@@ -33241,8 +33241,9 @@ mod account_code_tests {
                     for i in 0..64 {
                         let code = numbered_code(thread * 1000 + i, 32 * 1024);
                         cache.shard(&code.hash).unwrap().insert(&code).unwrap();
+                        // The other threads may have evicted it by now.
                         let cached = cache.shard(&code.hash).unwrap().get(&code.hash).unwrap();
-                        assert_eq!(cached.map(|cached| cached.hash), Some(code.hash));
+                        assert!(cached.is_none_or(|cached| cached.hash == code.hash));
                     }
                 })
             })
