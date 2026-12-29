@@ -338,13 +338,10 @@ fn has_blocks(datadir: &Path) -> bool {
 }
 
 /// Note durably that a database from before the gate is to be verified, if there is one with blocks in this
-/// datadir. Returns whether there is.
-pub fn request_if_needed(datadir: &Path) -> Result<bool, StoreError> {
+/// datadir. Returns whether there is, and whether it was noted just now.
+pub fn request_if_needed(datadir: &Path) -> Result<(bool, bool), StoreError> {
     let needed = Verification::read(datadir)?.is_none() && has_blocks(datadir);
-    if needed {
-        Verification::request(datadir)?;
-    }
-    Ok(needed)
+    Ok((needed, needed && Verification::request(datadir)?))
 }
 
 /// What `--verify-database` does: mark a database from before the gate as not verified, once.

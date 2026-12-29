@@ -193,14 +193,27 @@ impl Verification {
     }
 
     /// Note that the verification of the database was asked for. Opening it can change what it holds, and
-    /// only then the block for the record is known.
-    pub fn request(datadir: &Path) -> std::io::Result<()> {
-        File::create(datadir.join(VERIFICATION_REQUEST_FILENAME))?.sync_all()?;
-        File::open(datadir)?.sync_all()
+    /// only then the block for the record is known. Returns whether that was not noted before.
+    pub fn request(datadir: &Path) -> std::io::Result<bool> {
+        // An existing file may be a link to something else, so it is never opened.
+        if Self::is_requested(datadir)? {
+            return Ok(false);
+        }
+        File::create_new(datadir.join(VERIFICATION_REQUEST_FILENAME))?.sync_all()?;
+        File::open(datadir)?.sync_all()?;
+        Ok(true)
     }
 
     pub fn is_requested(datadir: &Path) -> std::io::Result<bool> {
-        datadir.join(VERIFICATION_REQUEST_FILENAME).try_exists()
+        match std::fs::symlink_metadata(datadir.join(VERIFICATION_REQUEST_FILENAME)) {
+            Ok(file) if file.is_file() => Ok(true),
+            Ok(_) => Err(std::io::Error::other(format!(
+                "{VERIFICATION_REQUEST_FILENAME} in {} is not a file of ethrex",
+                datadir.display()
+            ))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     /// The record is there, or there is nothing to verify.
@@ -493,6 +506,25 @@ mod tests {
 
     fn never(_: &Verification) -> Result<bool, StoreError> {
         Ok(false)
+    }
+
+    #[test]
+    fn a_request_overwrites_nothing() -> Result<(), StoreError> {
+        let tmp = tempfile::tempdir()?;
+        assert!(!Verification::is_requested(tmp.path())?);
+        assert!(Verification::request(tmp.path())?);
+        assert!(!Verification::request(tmp.path())?);
+        assert!(Verification::protects(tmp.path())?);
+        Verification::clear_request(tmp.path())?;
+        assert!(!Verification::protects(tmp.path())?);
+        // Someone else's.
+        let data = tmp.path().join("data");
+        std::fs::write(&data, "data")?;
+        std::os::unix::fs::symlink(&data, tmp.path().join(VERIFICATION_REQUEST_FILENAME))?;
+        assert!(Verification::request(tmp.path()).is_err());
+        assert!(Verification::protects(tmp.path()).is_err());
+        assert_eq!(std::fs::read(&data)?, b"data");
+        Ok(())
     }
 
     /// Snap sync writes the record before it replaces the database, and that can fail or be interrupted.

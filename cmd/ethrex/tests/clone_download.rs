@@ -2460,6 +2460,11 @@ async fn an_older_database_is_verified_on_request() {
     fs::remove_dir(stuck.join("verification.json.tmp")).unwrap();
     drop(start(&chain, "stuck", &[]));
     assert!(!Verification::is_requested(&stuck).unwrap());
+    // Nor if it fails because of a setting, which comes before anything is opened.
+    copy_tree(&chain.path("node"), &chain.path("setting"));
+    let args = [ask[0].clone(), "--nat.extip=nowhere".into()];
+    failed(run_node(&chain, "setting", &args), "nat.extip");
+    assert!(Verification::is_requested(&chain.path("setting/chain-1729")).unwrap());
     // A database that is moved into the directory of its network first takes the request along.
     copy_tree(&chain.path("short"), &chain.path("moved"));
     fs::remove_file(chain.path("moved/verification.json")).unwrap();
