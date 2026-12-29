@@ -15,6 +15,7 @@ use crate::{
     CHUNK, MAX_MANIFEST, Manifest,
     bundle::{self, Bundle, Sidecar},
     object,
+    packing::{Packed, Packing, SLOTS_FILENAME},
     sign::{self, Statement, TrustedKey},
     timed,
 };
@@ -46,7 +47,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const INDEX: &str = "index.json";
@@ -400,7 +401,7 @@ impl Staging {
 
     /// Forget the current archive, most telling file last.
     fn discard(&self) -> Result<()> {
-        for name in ["build", "archive", "publishing", "manifest"] {
+        for name in ["build", "archive", SLOTS_FILENAME, "publishing", "manifest"] {
             self.remove(name)?;
         }
         Ok(())
@@ -581,8 +582,9 @@ impl Node<'_> {
 /// A snapshot that fits, with everything known about it but its files.
 struct Ready {
     chosen: Candidate,
-    files: Vec<Sidecar>,
-    missing: u64,
+    contents: Contents,
+    /// Bytes still to fetch, which is less than what they take on the disk.
+    wire_bytes: u64,
 }
 
 /// Choose a snapshot, and check its manifests and the free space.
@@ -599,7 +601,7 @@ fn prepare(
         epoch_requested: node.epoch_requested,
     };
     let chosen = choose(args, trust, source, staging, &own)?;
-    let files = manifests(
+    let contents = manifests(
         source,
         &chosen,
         &node.target(&chosen),
@@ -611,12 +613,12 @@ fn prepare(
     for leftover in ["publishing", "build"] {
         staging.remove(leftover)?;
     }
-    let missing = fetch::missing_bytes(&archive, &files);
-    require_space(&staging.path, missing + rebuilt_bytes(args, &files))?;
+    let needed = contents.missing_bytes(staging) + rebuilt_bytes(args, &contents.files);
+    require_space(&staging.path, needed)?;
     Ok(Ready {
         chosen,
-        files,
-        missing,
+        wire_bytes: contents.wire_bytes(staging),
+        contents,
     })
 }
 
@@ -635,24 +637,59 @@ fn publish_new(build: &Path, destination: &Path) -> Result<()> {
         .context("publish the datadir")
 }
 
+/// Bring the archive to what the manifests say.
+fn fetch_all(
+    args: &Download,
+    source: &dyn Source,
+    staging: &Staging,
+    Contents { files, packed }: &Contents,
+    limit: Option<Duration>,
+) -> Result<()> {
+    let start = Instant::now();
+    let smaller = match packed {
+        None => None,
+        Some((slots, objects)) => {
+            // Kept in a file until the end, so that a resumed download has it.
+            let table = std::slice::from_ref(slots);
+            fetch::download(source, &staging.path, table, None, args.jobs, limit)?;
+            Some(fetch::Smaller {
+                objects,
+                slots: fetch::read_back(&staging.path, slots)?,
+            })
+        }
+    };
+    let limit = limit.map(|limit| limit.saturating_sub(start.elapsed()));
+    let archive = staging.join("archive");
+    fetch::download(source, &archive, files, smaller.as_ref(), args.jobs, limit)
+}
+
 /// Download, check and publish a snapshot. Gives up if fetching takes longer than `limit`.
 fn complete(
     args: &Download,
     source: &dyn Source,
     node: &Node<'_>,
     staging: &Staging,
-    Ready { chosen, files, .. }: &Ready,
+    Ready {
+        chosen, contents, ..
+    }: &Ready,
     limit: Option<Duration>,
     publish: &dyn Fn(&Path, &Path) -> Result<()>,
 ) -> Result<serde_json::Value> {
     let (target, genesis) = (node.target(chosen), node.genesis);
+    let files = &contents.files;
     let archive = staging.join("archive");
     staging.write("manifest", &chosen.manifest)?;
     fs::create_dir_all(archive.join(CHAIN_HISTORY_SUBDIR))?;
     timed("downloaded", || {
-        fetch::download(source, &archive, files, args.jobs, limit)
+        fetch_all(args, source, staging, contents, limit)
     })
-    .context("the download is incomplete. Run the same command again to resume it")?;
+    .map_err(|err| match err.downcast_ref::<BadSnapshot>() {
+        Some(_) => reject(err, staging, &chosen.manifest),
+        // The start of a node deletes it and uses snap sync.
+        None if staging.is_auto().unwrap_or_default() => err.context("the download failed"),
+        None => err.context("the download is incomplete. Run the same command again to resume it"),
+    })?;
+    staging.remove(SLOTS_FILENAME)?;
     require_space(&staging.path, rebuilt_bytes(args, files))?;
 
     let build = match args.trusted_key {
@@ -741,25 +778,28 @@ fn explain(
             .context("the snapshot could not be used, the download was kept for another try");
     }
     match fetch::is_intact(archive, files) {
-        Ok(true) => {
-            let mut rejected = staging.rejected().unwrap_or_default();
-            rejected.insert(manifest.to_owned());
-            let lines = rejected.into_iter().collect::<Vec<_>>().join("\n");
-            if let Err(err) = staging
-                .write("rejected", &lines)
-                .and_then(|()| staging.discard())
-            {
-                eprintln!("clone: could not remove the rejected snapshot: {err:#}");
-            }
-            err.context(format!(
-                "snapshot {manifest} is invalid. It was deleted and will be skipped from now on"
-            ))
-        }
+        Ok(true) => reject(err, staging, manifest),
         Ok(false) => err.context(
             "the downloaded files changed on disk. Run the same command again to repair them",
         ),
         Err(check) => err.context(format!("could not check the download again: {check:#}")),
     }
+}
+
+/// Delete a snapshot that is surely bad and remember it.
+fn reject(err: anyhow::Error, staging: &Staging, manifest: &str) -> anyhow::Error {
+    let mut rejected = staging.rejected().unwrap_or_default();
+    rejected.insert(manifest.to_owned());
+    let lines = rejected.into_iter().collect::<Vec<_>>().join("\n");
+    if let Err(err) = staging
+        .write("rejected", &lines)
+        .and_then(|()| staging.discard())
+    {
+        eprintln!("clone: could not remove the rejected snapshot: {err:#}");
+    }
+    err.context(format!(
+        "snapshot {manifest} is invalid. It was deleted and will be skipped from now on"
+    ))
 }
 
 pub(crate) fn rebuild_instant(
@@ -964,13 +1004,61 @@ fn parse_index(raw: &[u8]) -> Result<Vec<Candidate>> {
     Ok(candidates)
 }
 
-/// Read both manifests and return the archive's files, or fail on anything out of bounds.
+struct Contents {
+    files: Vec<Sidecar>,
+    /// The table of common slot hashes and the objects for each file, if chunks are stored in a
+    /// smaller form.
+    packed: Option<(Sidecar, Vec<Vec<Packed>>)>,
+}
+
+impl Contents {
+    /// Bytes that the download still adds to the disk.
+    fn missing_bytes(&self, staging: &Staging) -> u64 {
+        let archive = fetch::missing_bytes(&staging.join("archive"), &self.files);
+        let slots = self.packed.as_ref().map_or(0, |(slots, _)| {
+            fetch::missing_bytes(&staging.path, std::slice::from_ref(slots))
+        });
+        archive + slots
+    }
+
+    /// About how many bytes there are still to fetch. Exact if nothing or everything is.
+    fn wire_bytes(&self, staging: &Staging) -> u64 {
+        let Some((slots, objects)) = &self.packed else {
+            return self.missing_bytes(staging);
+        };
+        let archive = staging.join("archive");
+        let files = self.files.iter().zip(objects).map(|(file, objects)| {
+            let all: u64 = objects.iter().map(|Packed(_, bytes)| bytes).sum();
+            let missing = fetch::missing_bytes(&archive, std::slice::from_ref(file));
+            (u128::from(all) * u128::from(missing) / u128::from(file.bytes.max(1))) as u64
+        });
+        let slots = fetch::missing_bytes(&staging.path, std::slice::from_ref(slots));
+        files.sum::<u64>() + slots
+    }
+
+    /// Every object that a download fetches after the manifests.
+    fn objects(&self) -> Vec<&str> {
+        match &self.packed {
+            None => {
+                let chunks = self.files.iter().flat_map(|file| &file.chunks);
+                chunks.map(String::as_str).collect()
+            }
+            Some((slots, objects)) => {
+                let objects = objects.iter().flatten().map(|Packed(id, _)| id);
+                let all = slots.chunks.iter().chain(objects);
+                all.map(String::as_str).collect()
+            }
+        }
+    }
+}
+
+/// Read the manifests and return what the archive holds, or fail on anything out of bounds.
 fn manifests(
     source: &dyn Source,
     chosen: &Candidate,
     target: &Target<'_>,
     max_size: u64,
-) -> Result<Vec<Sidecar>> {
+) -> Result<Contents> {
     let fetch = |id: &str| -> Result<Vec<u8>, FetchError> {
         fetch::get_hashed(source, id, MAX_MANIFEST, None, &AtomicBool::new(false))
     };
@@ -982,7 +1070,7 @@ fn manifests(
         target.hash,
     );
     ensure!(
-        bundle.version == bundle::BUNDLE_VERSION && bundle.anchor == anchor,
+        bundle.has_known_version() && bundle.anchor == anchor,
         "the manifest is for another block, chain or format"
     );
     object(Path::new(""), &bundle.state_manifest)?;
@@ -994,28 +1082,40 @@ fn manifests(
             && state.bytes.is_multiple_of(PAGE_SIZE as u64),
         "invalid state manifest"
     );
+    ensure!(bundle.files.len() < MAX_FILES, "too many files");
+    let packing: Option<Packing> = match &bundle.packing {
+        None => None,
+        Some(id) => {
+            object(Path::new(""), id)?;
+            let packing = bundle::parse_packing(&fetch(id)?, state.bytes, &bundle.files);
+            Some(packing.map_err(|err| anyhow!("invalid packing: {}", printable(err)))?)
+        }
+    };
+    let mut packed = packing
+        .as_ref()
+        .map(|packing| (packing.slots_file(), vec![packing.state().to_vec()]));
     let mut files = vec![Sidecar {
         name: ETHREXDB_STATE_FILENAME.into(),
         bytes: state.bytes,
         chunks: state.chunks,
     }];
-    ensure!(bundle.files.len() < MAX_FILES, "too many files");
     let (mut names, mut total) = (BTreeSet::new(), 0u64);
-    for file in bundle.files {
+    for (index, file) in bundle.files.into_iter().enumerate() {
         ensure!(
             bundle::allowed(&file.name) && names.insert(file.name.clone()),
             "invalid or duplicate file name"
         );
         // The new datadir gets its own record.
-        if file.name != STORAGE_META_FILENAME {
-            files.push(file);
+        if file.name == STORAGE_META_FILENAME {
+            continue;
+        }
+        files.push(file);
+        if let (Some((_, objects)), Some(packing)) = (&mut packed, &packing) {
+            objects.push(packing.files()[index].clone());
         }
     }
     for file in &files {
-        ensure!(
-            file.bytes.div_ceil(CHUNK as u64) == file.chunks.len() as u64,
-            "invalid file length"
-        );
+        file.check_length()?;
         for id in &file.chunks {
             object(Path::new(""), id)?;
         }
@@ -1025,7 +1125,12 @@ fn manifests(
             .context("the snapshot is larger than --max-size-gb allows")?;
     }
     check_logs(&files)?;
-    Ok(files)
+    if let Some((slots, objects)) = &packed {
+        let objects = objects.iter().flatten().map(|Packed(_, bytes)| bytes);
+        let wire = objects.sum::<u64>() + slots.bytes;
+        eprintln!("clone: {:.1} GB to fetch", wire as f64 / 1e9);
+    }
+    Ok(Contents { files, packed })
 }
 
 /// Check bodies and receipts from `header` down. Return the first block with valid body and

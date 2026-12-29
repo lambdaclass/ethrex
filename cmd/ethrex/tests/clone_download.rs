@@ -71,6 +71,16 @@ fn genesis() -> Genesis {
     genesis
 }
 
+/// For a chain whose block `tip` is a minute old.
+fn recent_genesis(tip: usize) -> Genesis {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let mut genesis = genesis();
+    genesis.timestamp = now.as_secs() - 12 * tip as u64 - 60;
+    genesis
+}
+
 fn key() -> SecretKey {
     SecretKey::from_slice(&[7; 32]).unwrap()
 }
@@ -180,12 +190,7 @@ impl Fixture {
 
     /// The last block is a minute old, and `source` knows that its snapshot block is final.
     async fn recent(tip: usize) -> Self {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap();
-        let mut genesis = genesis();
-        genesis.timestamp = now.as_secs() - 12 * tip as u64 - 60;
-        Self::with_genesis(tip, genesis, true).await
+        Self::with_genesis(tip, recent_genesis(tip), true).await
     }
 
     async fn with_genesis(tip: usize, genesis: Genesis, finalize: bool) -> Self {
@@ -1572,6 +1577,132 @@ async fn signed_snapshots_are_used_as_they_are() {
     assert_eq!(record.data_epoch, None);
 }
 
+/// Every way to store chunks gives the same files, whether they are downloaded or restored.
+#[tokio::test(flavor = "multi_thread")]
+async fn packed_snapshots_hold_the_same_files() {
+    let chain = Fixture::new(TIP).await;
+    let head = format!("{:#x}", chain.head().hash());
+    fs::write(chain.path("key.pem"), SIGNING_KEY).unwrap();
+    fs::set_permissions(chain.path("key.pem"), fs::Permissions::from_mode(0o600)).unwrap();
+    let trusted = ["--block-hash", &head, "--trusted-key", TRUSTED_KEY];
+    let (mut states, mut sizes) = (Vec::new(), Vec::new());
+    for (format, version) in [("raw", 3), ("zstd", 4), ("columns", 4)] {
+        let objects = format!("{format}-objects");
+        let packed = chain.run(
+            &[
+                "pack-dir",
+                "source",
+                &objects,
+                "--index",
+                "--signing-key",
+                "key.pem",
+                "--format",
+                format,
+            ],
+            &[],
+        );
+        assert!(packed.status.success(), "{}", text(&packed));
+        let id = String::from_utf8(packed.stdout).unwrap();
+        let bundle = fs::read(chain.path(&objects).join(id.trim())).unwrap();
+        let bundle: serde_json::Value = serde_json::from_slice(&bundle).unwrap();
+        assert_eq!(bundle["version"], version);
+        assert_eq!(bundle["packing"].is_string(), version == 4);
+        let all = tree(&chain.path(&objects));
+        sizes.push(all.iter().map(|(_, data)| data.len()).sum::<usize>());
+
+        let server = serve(chain.path(&objects));
+        succeeded(chain.download(&server, format, &trusted));
+        states.push(fs::read(chain.path(format).join("ethrexdb.dat")).unwrap());
+        // Nor does an untrusted download see a difference.
+        let rebuilt = format!("{format}-rebuilt");
+        succeeded(chain.download(&server, &rebuilt, &trusted[..2]));
+    }
+    assert!(states[1] == states[0] && states[2] == states[0]);
+    assert!(
+        sizes[1] < sizes[0] / 10 && sizes[2] < sizes[0] / 10,
+        "{sizes:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn packed_downloads_resume_and_refuse_wrong_objects() {
+    let chain = Fixture::new(TAIL + 1).await;
+    let trusted = format!("{:#x}", chain.head().hash());
+    let anchor = ["--block-hash", trusted.as_str(), "--jobs", "1"];
+    let packed = chain.run(&["pack-dir", "source", "objects", "--index"], &[]);
+    assert!(packed.status.success(), "{}", text(&packed));
+    let id = String::from_utf8(packed.stdout).unwrap().trim().to_owned();
+    let objects = chain.path("objects");
+    let read = |id: &str| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(objects.join(id)).unwrap()).unwrap()
+    };
+    let bundle = read(&id);
+    let packing = read(bundle["packing"].as_str().unwrap());
+    let last = packing["files"].as_array().unwrap().iter().rev();
+    let last = last
+        .flat_map(|file| file.as_array().unwrap())
+        .next()
+        .unwrap();
+    let last = format!("/{}", last[0].as_str().unwrap());
+
+    // Everything but one object arrives. The next run fetches that one only.
+    let (dir, missing) = (objects.clone(), last.clone());
+    let broken = respond(move |path| match path == missing {
+        true => None,
+        false => fs::read(dir.join(&path[1..])).ok(),
+    });
+    failed(chain.download(&broken, "copy", &anchor), "404");
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (dir, seen) = (objects.clone(), requests.clone());
+    let server = respond(move |path| {
+        seen.lock().unwrap().push(path.to_owned());
+        fs::read(dir.join(&path[1..])).ok()
+    });
+    succeeded(chain.download(&server, "copy", &anchor));
+    let requests = requests.lock().unwrap().clone();
+    // The index, three manifests and the object.
+    assert_eq!(requests.len(), 5, "{requests:?}");
+    assert_eq!(requests.last(), Some(&last));
+
+    // A server that changes an object cannot get past its hash.
+    let (dir, changed) = (objects.clone(), last);
+    let lying = respond(move |path| {
+        let mut data = fs::read(dir.join(&path[1..])).ok()?;
+        if path == changed {
+            *data.last_mut()? ^= 1;
+        }
+        Some(data)
+    });
+    failed(chain.download(&lying, "other", &anchor), "corrupt data");
+    assert!(!chain.path("other").exists());
+
+    // An object that a manifest names, but that holds something else. No retry can help.
+    let put = |value: &serde_json::Value| {
+        let data = value.to_string();
+        let id = hex::encode(Sha256::digest(&data));
+        fs::write(objects.join(&id), data).unwrap();
+        id
+    };
+    let wrong = [1u8, 2, 3];
+    let object = hex::encode(Sha256::digest(wrong));
+    fs::write(objects.join(&object), wrong).unwrap();
+    let mut forged = packing.clone();
+    forged["state"][0] = serde_json::json!([object, 3]);
+    let mut other = bundle.clone();
+    other["packing"] = put(&forged).into();
+    let other = put(&other);
+    let index = fs::read_to_string(objects.join("index.json")).unwrap();
+    fs::write(objects.join("index.json"), index.replace(&id, &other)).unwrap();
+    let discard = [&anchor[..], &["--discard-partial"]].concat();
+    let server = serve(objects.clone());
+    failed(
+        chain.download(&server, "other", &discard),
+        "It was deleted and will be skipped",
+    );
+    assert!(!chain.path("other").exists());
+    failed(chain.download(&server, "other", &anchor), "rejected");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signature_does_not_replace_the_state_root() {
     let chain = Fixture::new(TAIL + 1).await;
@@ -2495,6 +2626,123 @@ async fn a_node_survives_interruptions_of_its_start() {
         );
         assert_eq!(stored_head(&chain, &name), 0, "{name}");
         assert!(!staging(&chain, &name).exists(), "{name}");
+    }
+}
+
+/// The table of common slot hashes lies next to the archive while a packed snapshot is fetched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_survives_interruptions_of_a_packed_download() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut genesis = recent_genesis(TAIL + 1);
+    // Contracts with slots of the same number, which go into the table.
+    for contract in 0x50..0x5a {
+        let storage = (1..9)
+            .map(|slot| (U256::from(slot), U256::from(contract)))
+            .collect();
+        let account = GenesisAccount {
+            code: Bytes::from_static(&[0]),
+            storage,
+            balance: U256::zero(),
+            nonce: 1,
+        };
+        genesis
+            .alloc
+            .insert(Address::repeat_byte(contract), account);
+    }
+    let chain = Fixture::with_genesis(TAIL + 1, genesis, true).await;
+    fs::write(chain.path("key.pem"), SIGNING_KEY).unwrap();
+    fs::set_permissions(chain.path("key.pem"), fs::Permissions::from_mode(0o600)).unwrap();
+    let packed = chain.run(
+        &[
+            "pack-dir",
+            "source",
+            "objects",
+            "--index",
+            "--signing-key",
+            "key.pem",
+        ],
+        &[],
+    );
+    assert!(packed.status.success(), "{}", text(&packed));
+    let objects = chain.path("objects");
+    let read = |id: &str| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(objects.join(id)).unwrap()).unwrap()
+    };
+    let bundle = read(String::from_utf8(packed.stdout).unwrap().trim());
+    let packing = read(bundle["packing"].as_str().unwrap());
+    let held = packing["state"][0][0].as_str().unwrap().to_owned();
+    let table_bytes = packing["slots_bytes"].as_u64().unwrap();
+    assert!(table_bytes >= 8 * 32);
+    let table = packing["slots"][0].as_str().unwrap().to_owned();
+    // The probe asks for each object once. After that the state is held back, and the test hears that
+    // the client waits for it, with the table complete.
+    let stall = Arc::new(AtomicBool::new(true));
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let count = |id: &str| {
+        let requests = requests.lock().unwrap();
+        requests.iter().filter(|request| *request == id).count()
+    };
+    let server = {
+        let (stall, objects) = (stall.clone(), objects.clone());
+        let (held, requests) = (held.clone(), requests.clone());
+        respond(move |path| {
+            let earlier = {
+                let mut requests = requests.lock().unwrap();
+                requests.push(path[1..].to_owned());
+                requests.iter().filter(|id| **id == path[1..]).count() - 1
+            };
+            while path[1..] == held && earlier > 0 && stall.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            fs::read(objects.join(&path[1..])).ok()
+        })
+    };
+    let slots = |datadir: &str| staging(&chain, datadir).join("slots");
+    for datadir in ["node", "changed-mind"] {
+        requests.lock().unwrap().clear();
+        let file = fs::File::create(chain.path(&format!("{datadir}.log"))).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ethrex"))
+            .current_dir(chain.tmp.path())
+            .env_clear()
+            .env("HOME", chain.tmp.path())
+            .env("ETHREXDB_IO_BACKEND", "posix")
+            .args(["--network", "genesis.json", "--datadir", datadir])
+            .args(["--authrpc.jwtsecret", "jwt.hex", "--p2p.addr", "127.0.0.1"])
+            .args(
+                ["authrpc", "http", "p2p", "discovery"]
+                    .map(|n| format!("--{n}.port={}", free_port())),
+            )
+            .args(auto(&server))
+            .stdout(file.try_clone().unwrap())
+            .stderr(file)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while count(&held) < 2 {
+            assert!(Instant::now() < deadline, "{}", log(&chain, datadir));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(fs::metadata(slots(datadir)).unwrap().len(), table_bytes);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            !chain
+                .path(&format!("{datadir}/chain-1729/ethrexdb.dat"))
+                .exists()
+        );
+    }
+    stall.store(false, Ordering::SeqCst);
+    // One start goes on with it, and one that may not clone removes it.
+    requests.lock().unwrap().clear();
+    drop(start(&chain, "node", &auto(&server)));
+    assert!(log(&chain, "node").contains("resuming snapshot"));
+    // By the probe, and the state once more by the download. The table was there.
+    assert_eq!((count(&held), count(&table)), (2, 1));
+    assert_eq!(stored_head(&chain, "node"), SNAPSHOT as u64);
+    drop(start(&chain, "changed-mind", &["--trustless".into()]));
+    assert_eq!(stored_head(&chain, "changed-mind"), 0);
+    for datadir in ["node", "changed-mind"] {
+        assert!(!staging(&chain, datadir).exists());
     }
 }
 

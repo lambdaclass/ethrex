@@ -5,10 +5,10 @@
 //! in the staging directory next to it. Whatever goes wrong, the datadir is as it was and the node
 //! can use snap sync.
 use super::{
-    Download, HttpSource, Node, Ready, Sidecar, Staging, TEMPORARY, Trust, complete, parent,
-    prepare, printable,
+    Download, HttpSource, Node, Ready, Staging, TEMPORARY, Trust, complete, parent, prepare,
+    printable,
 };
-use crate::bundle;
+use crate::{bundle, packing::SLOTS_FILENAME};
 use anyhow::{Context, Result, anyhow, ensure};
 use ethrex_common::types::Genesis;
 use ethrex_storage::{
@@ -205,7 +205,7 @@ fn contents(staging: &Staging, datadir: &Path) -> Result<Vec<PathBuf>> {
     for (path, name, kind) in entries(&staging.path)? {
         match name.as_str() {
             AUTO | "lock" => continue,
-            "manifest" | "rejected" | "publishing" if kind.is_file() => {}
+            "manifest" | "rejected" | "publishing" | SLOTS_FILENAME if kind.is_file() => {}
             name if name.starts_with(TEMPORARY) && kind.is_file() => {}
             "exchange-1" | "exchange-2" if kind.is_dir() => {
                 if let Some((path, ..)) = entries(&path)?.first() {
@@ -384,8 +384,8 @@ fn attempt(
         ready.chosen.header.number,
         now.saturating_sub(ready.chosen.header.timestamp),
         (
-            ready.files.iter().map(|file| file.bytes).sum(),
-            ready.missing,
+            ready.contents.files.iter().map(|file| file.bytes).sum(),
+            ready.wire_bytes,
         ),
         measure_speed(&source, &ready),
         settings.snap_sync_seconds,
@@ -408,11 +408,7 @@ fn attempt(
 
 /// Bytes per second that the source delivers to as many connections as the download uses.
 fn measure_speed(source: &HttpSource, ready: &Ready) -> f64 {
-    let ids: Vec<&String> = ready
-        .files
-        .iter()
-        .flat_map(|file: &Sidecar| &file.chunks)
-        .collect();
+    let ids = ready.contents.objects();
     // Spread over the snapshot, so that a cache in front of the source helps no more than usual.
     let ids: Vec<_> = ids.iter().step_by((ids.len() / 251).max(1)).collect();
     let next = AtomicUsize::new(0);

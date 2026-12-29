@@ -187,8 +187,13 @@ ID=$("$ETHREX" clone pack-dir "$SOURCE_DIR" ./objects)
 "$ETHREX" clone verify-dir ./restored --objects ./objects --manifest "$ID" "${anchor[@]}"
 ```
 
-Keep the manifest ID from your trusted local pack. The version 3 directory
-manifest references a version 1 state manifest and an ordered list of
+Chunks are stored compressed unless `--format raw` is given. `columns`, the default, makes a Mainnet
+snapshot a little over half its size and needs 14 GB of memory for that. `zstd` takes little memory
+and gives about two thirds. Every command that reads a snapshot recognizes the format. See
+[smaller objects](../../docs/l1/architecture/clone_download.md#smaller-objects).
+
+Keep the manifest ID from your trusted local pack. The directory
+manifest, version 3 for raw and 4 for compressed chunks, references a version 1 state manifest and an ordered list of
 database files with their sizes and SHA-256 chunk IDs. Native history includes
 the format identifier, manifest, durability marker, segments, WALs and SSTs.
 Temporary history files are excluded. Unknown history entries, links and

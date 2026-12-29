@@ -11,7 +11,7 @@ ethrex --network mainnet --datadir ./data --authrpc.jwtsecret jwt.hex
 
 It builds on the formats in [tooling/clone](../../../tooling/clone/README.md): 8 MiB
 chunks named by SHA-256, the version 1 state manifest and the version 3 directory
-manifest. Those formats do not change.
+manifest. Version 4 of the directory manifest adds [smaller objects](#smaller-objects).
 
 ## Decisions
 
@@ -243,6 +243,62 @@ The client orders entries by header number, newest first, and takes the first on
 anchor source confirms. An entry that is not yet finalized is skipped. An entry on a
 different chain is reported and skipped. `--manifest` selects one entry.
 
+### Smaller objects
+
+By default a snapshot does not hold its chunks as they are. The directory manifest then has version 4
+and one more field, `packing`, the ID of an object that says what is stored instead:
+
+```json
+{"version": 1,
+ "slots_bytes": 907000000, "slots": ["<sha256>", "..."],
+ "state": [["<sha256>", 4600000], "..."],
+ "files": [[["<sha256>", 4900000], "..."], "..."]}
+```
+
+`state` and `files` name one object and its size for each chunk, in the order of the manifests.
+The manifests still hold the SHA-256 of every plain chunk. The signature covers all of this
+through the ID of the directory manifest. A client
+
+1. checks the hash of an object before it looks inside,
+2. decodes it, which can only give a chunk of the expected length,
+3. checks the hash of the chunk before writing it.
+
+Resuming, repairing and every later check work on plain chunks and do not know about objects. Each
+object stands alone, except for the table below, so fetching, decoding and writing overlap in
+every worker.
+
+The first byte of an object names its coding:
+
+| Coding | Contents |
+|---|---|
+| 0 | the chunk itself |
+| 1 | one zstd frame, used where it is smaller than the chunk |
+| 2 | pages of the state file as columns |
+| 3 | records of a history segment as columns |
+
+Columns put values of one kind next to each other, each column in its own zstd frame, or plain if
+that is not longer. What
+follows from the rest is left out: checksums, page numbers, offsets, padding, and the parent hash in a
+header that follows its parent. `packing/pages.rs` and `packing/headers.rs` hold the exact order. Both
+keep whatever they do not recognize as it is, page by page and record by record. So another
+layout of pages or records makes objects larger but not wrong. Bytecode is not looked into at all, as the
+database may compress it itself.
+
+More than a third of all storage slots on Mainnet have the same hash as a slot of another
+contract. `slots` is a table of the hashes that occur at least four times. Pages refer to it by number.
+A client fetches it first and holds it in memory, 0.9 GB for Mainnet.
+
+The publisher decodes every object again before it stores it. A new coding gets a new
+number, and any other change of the packing a new `version`. Old clients stop at both, keep the download
+and ask for an update.
+
+`pack-dir --format` selects `columns`, `zstd` (codings 0 and 1, level 3, no table) or `raw` (version 3 of
+the directory manifest). Clients read all three.
+
+The decoders see bytes that a stranger may have made when a snapshot is not signed. They are safe
+Rust, check every length against what is there, and limit the columns of a chunk to about twice its
+size before unpacking them. The table is limited to 4 GiB.
+
 ### Publishing
 
 `pack-dir --index` writes `index.json` next to the objects and keeps the newest three
@@ -323,7 +379,7 @@ index -> pick entry -> confirm anchor -> manifests -> limits and disk space
 
 1. **Index and anchor.** As above. Nothing large is fetched before the anchor is confirmed.
 2. **Manifests.** Fetched by hash, at most 16 MiB each. The directory manifest must be
-   version 3 and its block number, hash, state root, chain ID and genesis hash must equal
+   version 3 or 4 and its block number, hash, state root, chain ID and genesis hash must equal
    the trusted ones. File names must pass the existing allowlist and be unique. At most
    65,536 files. Chunk counts must match file lengths. The sum of all lengths is computed
    with overflow checks and must not exceed `--max-size-gb`, 1024 by default.
@@ -332,8 +388,9 @@ index -> pick entry -> confirm anchor -> manifests -> limits and disk space
    plus 5 percent and 1 GiB. It checks before downloading and again before rebuilding.
    Running out later is an ordinary error that leaves the archive for a retry.
 4. **Download.** 16 workers by default (`--jobs`, at most 64), each holding one chunk in
-   memory. A worker fetches a chunk, checks length and SHA-256, and writes it at its offset
-   in the archive file. Nothing unverified reaches the disk.
+   memory. A worker fetches a chunk, or the object for it, checks length and SHA-256, decodes it,
+   and writes the chunk at its offset in the archive file. Nothing unverified reaches the disk.
+   Written data is synced all the time, so that little of it is left at the end.
 5. **Rebuild**, described below.
 6. **Publish.** Sync files and directories, reopen the result with the strict read-only
    mount and compare its head with the anchor, then rename it to the destination with
@@ -370,6 +427,7 @@ the new directory, so another directory at the destination is never mistaken for
 | Wrong length or hash | Same, since a cache or proxy may be at fault. Reported as corruption |
 | Slow transfer | Allowed. A request fails after 30 s without data, or when its average falls below 16 KiB/s after the first 30 s |
 | 401, 403, 404, other 4xx, redirects | Stop at once with the object name |
+| An object with the right hash that does not decode to its chunk | The snapshot is bad: delete it and record it as rejected |
 | One chunk out of attempts | Stop all workers, keep the archive, explain how to resume |
 | Snapshot removed during a long download | 404 on a chunk. Re-running explains that the snapshot is gone and offers `--discard-partial` |
 | Authenticated records missing, or any mismatch with the anchor | Hash the archive again. If a chunk no longer matches, the local disk is at fault: keep the archive so that a retry repairs it. If all match, the snapshot is bad: delete the archive, say which check failed, and record the manifest as rejected so that the next run skips it. The rebuild is tried twice before that, since a passing shortage of memory or file handles can look the same |

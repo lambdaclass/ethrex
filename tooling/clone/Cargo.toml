@@ -9,6 +9,7 @@ description = "Local content-addressed snapshots of EthrexDB v6 state"
 
 [features]
 datadir = [
+  "dep:crc32c",
   "dep:blake3",
   "dep:snap",
   "dep:ethrex-common",
@@ -24,6 +25,7 @@ datadir = [
   "dep:rustix",
   "dep:tokio",
   "dep:url",
+  "dep:zstd",
 ]
 
 [dependencies]
@@ -39,6 +41,8 @@ hmac = { version = "0.12", optional = true }
 rayon = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["blocking"], optional = true }
 url = { workspace = true, optional = true }
+crc32c = { version = "0.6", optional = true }
+zstd = { version = "0.13", optional = true }
 ethrex-common = { workspace = true, optional = true }
 ethrex-storage = { workspace = true, features = ["ethrexdb"], optional = true }
 rustix = { version = "1.1", features = ["fs", "process"], optional = true }
