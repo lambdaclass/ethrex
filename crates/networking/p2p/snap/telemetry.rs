@@ -55,12 +55,21 @@ impl WireBytes {
         }
     }
 
-    /// Bytes of contract storage, and of everything that was used.
+    /// Bytes of contract storage, and of it together with the headers, accounts and bytecodes, which are
+    /// complete before it. Other traffic goes on.
     #[allow(clippy::as_conversions)] // the discriminant of a `repr(usize)` enum
     pub fn storage_and_all(&self) -> (u64, u64) {
-        let get = |i: usize| self.0.get(i).map_or(0, |n| n.load(Ordering::Relaxed));
-        let all = (0..WireKind::Discarded as usize).map(get).sum();
-        (get(WireKind::Storage as usize), all)
+        let get = |kind: WireKind| {
+            self.0
+                .get(kind as usize)
+                .map_or(0, |n| n.load(Ordering::Relaxed))
+        };
+        let storage = get(WireKind::Storage);
+        let done_before = [WireKind::Headers, WireKind::Accounts, WireKind::Codes]
+            .into_iter()
+            .map(get)
+            .sum::<u64>();
+        (storage, storage.saturating_add(done_before))
     }
 
     /// Totals since the start of the process, in MB.
