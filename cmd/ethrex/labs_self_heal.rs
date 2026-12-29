@@ -1133,8 +1133,7 @@ pub fn resolve_l1_storage_policy_with_inputs(
 ) -> Result<L1StoragePolicy, StoreError> {
     let explicit_trimmed = explicit_backend.map(str::trim).filter(|s| !s.is_empty());
     let is_default_backend = explicit_trimmed.is_none();
-    let is_l1_snap_production =
-        !is_memory && matches!(syncmode, SyncMode::Snap | SyncMode::Witness) && !dev;
+    let is_l1_snap_production = !is_memory && *syncmode != SyncMode::Full && !dev;
     let mut auto_detected_existing_backend = false;
     let mut preserved_existing_epoch = None;
 
@@ -1639,11 +1638,15 @@ pub fn detect_existing_datadir_state(
             _ => "rocksdb".to_string(),
         })
     } else if layout.has_schema_metadata {
-        Some(
-            meta.as_ref()
-                .map(|m| m.backend.clone())
-                .unwrap_or_else(|| "rocksdb".to_string()),
-        )
+        // The schema file is the first one of a new database. A process that ended right after it
+        // has left nothing else, and only EthrexDB writes this version.
+        let version = ethrex_storage::store::read_store_schema_version(datadir)?;
+        let backend = if version == Some(ethrex_storage::ETHREXDB_STORE_SCHEMA_VERSION) {
+            "ethrexdb-pure"
+        } else {
+            "rocksdb"
+        };
+        Some(meta.as_ref().map_or(backend, |m| &m.backend).to_owned())
     } else {
         meta.as_ref().map(|m| m.backend.clone())
     };
@@ -1739,7 +1742,7 @@ fn is_warm_start_temp_filename(name: &str) -> bool {
         && seq.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn is_protected_operator_filename(name: &str) -> bool {
+pub(crate) fn is_protected_operator_filename(name: &str) -> bool {
     matches!(
         name,
         DATADIR_LOCK_FILENAME
@@ -2174,7 +2177,8 @@ fn wipe_db_state_preserving_identity_with_slabs(
         slab.unlink(native_rocks_lock, datadir)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     }
-    Ok(())
+    // Last, so that no part of the database is ever without it.
+    ethrex_storage::verification::Verification::forget(datadir)
 }
 
 /// Pre-acquired native lock + exclusive managed CodeSlab guards for explicit `removedb` / L2 dev
@@ -2259,12 +2263,14 @@ pub fn wipe_db_state_for_explicit_removedb_with_guards(
                     path.display()
                 ))
             })?;
-            if name == TRANSITION_MARKER_FILENAME {
+            if name == TRANSITION_MARKER_FILENAME
+                || name == ethrex_storage::verification::VERIFICATION_FILENAME
+            {
                 if let Err(err) = fs::remove_file(&path)
                     && err.kind() != io::ErrorKind::NotFound
                 {
                     return Err(StoreError::Custom(format!(
-                        "failed to remove transition marker {}: {err}",
+                        "failed to remove {}: {err}",
                         path.display()
                     )));
                 }
@@ -3369,6 +3375,36 @@ fn execute_crash_loop_reset_internal(
         requested_epoch,
         expected_identity,
         &reason,
+    )
+}
+
+/// Deletes a downloaded database that failed a check, in the same crash-safe way as other resets.
+/// Unlike them it does not ask for the sync mode: nothing in there may be used.
+pub fn discard_unverified_state(
+    lock: &DatadirLock,
+    requested_backend: &str,
+    requested_epoch: Option<&str>,
+    expected_identity: &ExpectedDbIdentity,
+    reason: &str,
+) -> Result<(), StoreError> {
+    let datadir = lock.datadir();
+    let native_lock = ethrex_storage::acquire_history_lock_guard(datadir)?;
+    if has_l2_datadir_artifacts(datadir)? {
+        return Err(StoreError::Custom(format!(
+            "refusing to delete the L2 database in {}",
+            datadir.display()
+        )));
+    }
+    let (existing_backend, _, _) = detect_existing_datadir_state(datadir)?;
+    atomic_transition_wipe_and_write_meta(
+        lock,
+        &native_lock,
+        TransitionKind::Corrupt,
+        existing_backend.as_deref().or(Some(requested_backend)),
+        requested_backend,
+        requested_epoch,
+        Some(expected_identity),
+        reason,
     )
 }
 

@@ -39,6 +39,7 @@ use crate::{
     rlp::{BlockBodyRLP, BlockHeaderRLP, BlockRLP},
     trie::{BackendTrieDB, classify_trie_key},
     utils::{ChainDataIndex, SnapStateIndex},
+    verification::{Gate, Method, Verification},
     witness_cache::WitnessCache,
 };
 
@@ -3902,6 +3903,19 @@ impl Drop for LockedFcuStreamArmGuard {
     }
 }
 
+/// Whether the database holds the state of a record: its block is canonical, and the state on disk is
+/// that of the block or of a later one.
+fn holds_state(backend: &dyn StorageBackend, record: &Verification) -> Result<bool, StoreError> {
+    let view = backend.begin_read()?;
+    let latest = chain_data_key(ChainDataIndex::LatestBlockNumber);
+    let latest = view.get(CHAIN_DATA, &latest)?.map(decode_block_number);
+    let hash = view.get(CANONICAL_BLOCK_HASHES, &record.block_number.to_le_bytes())?;
+    let state = backend.inline_merkle_v2_durable_head_block();
+    Ok(latest.transpose()?.unwrap_or(0) >= record.block_number
+        && hash == Some(record.block_hash.encode_to_vec())
+        && state.is_none_or(|(number, ..)| number >= record.block_number))
+}
+
 #[derive(Debug)]
 struct FcuCommitContext {
     backend: Arc<dyn StorageBackend>,
@@ -3938,9 +3952,19 @@ struct FcuCommitContext {
     early_rows: canonical_staging::EarlyRows,
     /// [`Store::read_only_head_ceiling`].
     canonical_ceiling: Arc<AtomicU64>,
+    gate: Arc<Gate>,
 }
 
 impl FcuCommitContext {
+    /// After a pivot that was not installed. If this fails, the gate stays closed, and the next start or
+    /// the next pivot finds out.
+    fn reconsider_verification(&self) {
+        let arrived = |record: &Verification| holds_state(self.backend.as_ref(), record);
+        if let Err(err) = self.gate.reconsider(arrived) {
+            warn!("Could not go back to the previous verification record: {err}");
+        }
+    }
+
     #[inline]
     fn bump_fcu_epoch(&self) -> u64 {
         let next = self.fcu_epoch.fetch_add(1, Ordering::SeqCst) + 1;
@@ -4767,6 +4791,7 @@ impl Drop for BgFlushGuard {
 pub struct Store {
     /// Path to the database directory.
     db_path: Arc<PathBuf>,
+    gate: Arc<Gate>,
     follower_stop: Option<Arc<tokio::sync::Notify>>,
     /// Anchored directory file descriptor opened once when the Store initializes `db_path`,
     /// allowing subsystems (e.g. keys-only warm-start) to operate on the exact datadir opened
@@ -5665,6 +5690,12 @@ impl Store {
         self.follower_stop.clone()
     }
 
+    /// Whether a block that fails is surely invalid. On a state that is not verified, the state may be
+    /// what is wrong. And the answer would call its parent valid.
+    pub fn can_prove_invalidity(&self) -> bool {
+        self.follower_stop.is_none() && !self.gate.is_closed()
+    }
+
     /// An unaudited parent state can make a valid child appear invalid.
     /// Never poison consensus or persist invalidity based on that execution.
     pub fn require_verified_invalidity(&self) -> Result<(), StoreError> {
@@ -5674,7 +5705,59 @@ impl Store {
                 "unverified Instant Boot execution failed, stopping follower".into(),
             ));
         }
+        if !self.can_prove_invalidity() {
+            return Err(StoreError::Custom(
+                "a block failed on a state that is not verified yet".into(),
+            ));
+        }
         Ok(())
+    }
+
+    /// Check the durable state while blocks go on. Returns the number and hash of its block, which
+    /// has the state root that its header names.
+    pub fn check_state(&self) -> Result<(BlockNumber, BlockHash), StoreError> {
+        let Some((number, hash, root)) = self.backend.audit_state()? else {
+            return Err(StoreError::Custom(
+                "this database has no state that can be checked".into(),
+            ));
+        };
+        let header = self.get_block_header_by_hash(hash)?;
+        if header.is_none_or(|header| (header.number, header.state_root) != (number, root)) {
+            return Err(StoreError::Custom(format!(
+                "the state is not the one of block {number} ({hash:#x})"
+            )));
+        }
+        Ok((number, hash))
+    }
+
+    /// Check pages, bytecode, every history record and all headers while blocks go on.
+    pub fn check_structure(&self) -> Result<(), StoreError> {
+        self.backend.audit_state_pages(false)?;
+        self.backend.scrub_code_slab_on_disk()?;
+        self.backend.verify_live_account_code()?;
+        let options = crate::integrity::IntegrityOptions {
+            trie: false,
+            flat: false,
+            ..Default::default()
+        };
+        let report = crate::integrity::check_live(self.backend.as_ref(), &options)?;
+        if !report.is_consistent() {
+            return Err(StoreError::Custom(format!(
+                "inconsistent database: {report}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether the outcome of a write is not known, so that only a restart helps. Until then no check of
+    /// the data says anything.
+    pub fn needs_restart(&self) -> bool {
+        self.is_fcu_state_indeterminate() || self.trie_commits.is_indeterminate()
+    }
+
+    /// Whether the state of this database has been checked.
+    pub fn verification_gate(&self) -> &Arc<Gate> {
+        &self.gate
     }
 
     pub fn instant_boot_status(&self) -> Option<serde_json::Value> {
@@ -5687,6 +5770,11 @@ impl Store {
         if self.follower_stop.is_some() {
             return Err(StoreError::Custom(
                 "Instant Boot follower cannot build or quote payloads".into(),
+            ));
+        }
+        if self.gate.is_closed() {
+            return Err(StoreError::Custom(
+                "the downloaded state is not verified yet, no payloads are built".into(),
             ));
         }
         Ok(())
@@ -8798,7 +8886,8 @@ impl Store {
     /// check change here; the forkchoice target and the synced latch, kept elsewhere, call
     /// [`Self::forget_synced`] when they change.
     pub fn is_known_synced(&self) -> bool {
-        !self.is_fcu_state_indeterminate()
+        !self.gate.is_closed()
+            && !self.is_fcu_state_indeterminate()
             && !self.trie_commits.is_indeterminate()
             && self.latest_block_header.is_known_synced()
     }
@@ -11212,7 +11301,12 @@ impl Store {
         state_root: H256,
     ) -> Result<(), StoreError> {
         self.backend
-            .complete_pivot_installation(block_number, block_hash, state_root)
+            .complete_pivot_installation(block_number, block_hash, state_root)?;
+        // Callers have synced the history before, so a loss of power cannot undo it any more.
+        if let Err(err) = self.gate.installed(block_hash) {
+            warn!("Could not note that a state is installed for its verification: {err}");
+        }
+        Ok(())
     }
 
     /// Visit every durable flat account in an inline-Merkle v2 backend.
@@ -12405,7 +12499,15 @@ impl Store {
         let canonical_ceiling = Arc::new(AtomicU64::new(
             early_rows_ceiling.unwrap_or(canonical_staging::NO_CEILING),
         ));
+        let on_disk = !db_path.as_os_str().is_empty();
+        let gate = Arc::new(if backend.instant_boot_status().is_some() {
+            Gate::of_follower()
+        } else {
+            let arrived = |record: &Verification| holds_state(backend.as_ref(), record);
+            Gate::open(on_disk.then_some(db_path.as_path()), read_only, arrived)?
+        });
         let fcu_commit_ctx = Arc::new(FcuCommitContext {
+            gate: gate.clone(),
             backend: backend.clone(),
             latest_block_header: latest_block_header.clone(),
             recent_headers: recent_headers.clone(),
@@ -12437,6 +12539,7 @@ impl Store {
         });
         let mut store = Self {
             db_path: Arc::new(db_path),
+            gate,
             follower_stop: backend
                 .instant_boot_status()
                 .map(|_| Arc::new(tokio::sync::Notify::new())),
@@ -15227,6 +15330,17 @@ impl Store {
                 .is_some()
                 .then(|| ctx.checkpoint_worker.pause_and_quiesce());
             if let Some(staged) = staged_pivot {
+                // From here on the state of other nodes can be used, also after a crash.
+                let record = Verification::new(Method::SnapSync, &new_head, head_hash);
+                let arrived = |record: &Verification| holds_state(ctx.backend.as_ref(), record);
+                if let Err(err) = ctx.gate.close(record, arrived) {
+                    drop(checkpoint_pause);
+                    drop(ctx);
+                    if let Some(cb) = on_commit_finished {
+                        cb(false);
+                    }
+                    return Err(err);
+                }
                 let _gen_guard = FkvTableGenGuard::enter(&ctx.fkv_table_gen);
                 let activated = ctx
                     .backend
@@ -15238,6 +15352,9 @@ impl Store {
                     let activation_indeterminate = err
                         .to_string()
                         .contains("ethrexdb pivot activation indeterminate");
+                    if !activation_indeterminate {
+                        ctx.reconsider_verification();
+                    }
                     let external_hook = if activation_indeterminate {
                         ctx.fcu_state_indeterminate.store(true, Ordering::SeqCst);
                         ctx.stream_external_commit_hook.callback.get().cloned()
@@ -15581,6 +15698,9 @@ impl Store {
                 } else if let Ok(mut guard) = ctx.v2_validated_blocks.write() {
                     guard.clear();
                 }
+            }
+            if commit_result.is_err() && activated_pivot && !commit_indeterminate {
+                ctx.reconsider_verification();
             }
             drop(checkpoint_pause);
             // Capture any registered external stream invalidation hook BEFORE dropping `ctx`,
@@ -28163,11 +28283,14 @@ pub fn inspect_migrating_db_state(path: &Path) -> Result<MigratingDbState, Store
             path.display()
         )));
     }
-    let expected_max_version = if layout.has_ethrexdb_files || layout.has_any_pure_rust() {
-        ETHREXDB_STORE_SCHEMA_VERSION
-    } else {
-        STORE_SCHEMA_VERSION
-    };
+    // The schema file is written before any other. If a process ended right after it, there is only
+    // that file, with the version of either backend.
+    let expected_max_version =
+        if layout.has_ethrexdb_files || layout.has_any_pure_rust() || !layout.has_rocksdb_files {
+            ETHREXDB_STORE_SCHEMA_VERSION
+        } else {
+            STORE_SCHEMA_VERSION
+        };
     match read_store_schema_version(path)? {
         Some(v) if (1..=expected_max_version).contains(&v) => {
             if layout.has_existing_db_artifacts() {
@@ -32203,6 +32326,56 @@ pub fn mentions_exact_lock_path(lower: &str) -> bool {
             .trim_end_matches(['\'', '"', ')', ',', ';']);
         basename == "lock"
     })
+}
+
+/// Whether an error is about this machine and not about the data: disk space, permissions, memory,
+/// file handles, locks or a failed read. Some paths keep only the text of such an error.
+pub fn mentions_local_failure(message: &str) -> bool {
+    // Paths can contain anything.
+    let is_path = |word: &str| {
+        word.contains('/') && word.trim_matches(|c: char| !c.is_alphanumeric()) != "input/output"
+    };
+    let lower = message.to_ascii_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().filter(|w| !is_path(w)).collect();
+    let text = words.join(" ");
+    // A file that is missing or is no file (ENOENT, ENOTDIR, EISDIR, EINVAL, ELOOP) is a fault of the data.
+    let system_error = text.split("(os error ").skip(1).any(|rest| {
+        let code = rest.split(')').next().and_then(|code| code.parse().ok());
+        code.is_some_and(|code: i32| ![2, 20, 21, 22, 40].contains(&code))
+    });
+    system_error
+        || mentions_lock_status_text(&lower)
+        || [
+            "no space left",
+            "enospc",
+            "disk full",
+            "disk quota exceeded",
+            "read-only file system",
+            "permission denied",
+            "input/output error",
+            "short write",
+            "too many open files",
+            "resource temporarily unavailable",
+            "out of memory",
+            "not enough memory",
+            "cannot allocate memory",
+            "enomem",
+            "poisoned lock",
+            "lock poisoned",
+            "mutex poisoned",
+            "durable writer tainted",
+            "task panicked:",
+        ]
+        .iter()
+        .any(|known| text.contains(known))
+}
+
+impl StoreError {
+    /// See [`mentions_local_failure`].
+    pub fn is_local_failure(&self) -> bool {
+        matches!(self, Self::ReadError | Self::LockError)
+            || mentions_local_failure(&self.to_string())
+    }
 }
 
 /// Matches RocksDB/EthrexDB lock-contention status text outside filesystem path segments (so a

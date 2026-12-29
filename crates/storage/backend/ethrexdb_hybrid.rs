@@ -3746,6 +3746,12 @@ fn configured_external_code_slab_paths_for_opts<H: ChainHistoryStore>(
     Ok(out)
 }
 
+/// Whether the settings turn the bytecode file off. The environment comes before the config file.
+pub(crate) fn is_code_slab_disabled(config: &crate::EthrexDbConfig) -> Result<bool, StoreError> {
+    let from_env = parse_code_slab_env(read_env_utf8_strict("ETHREXDB_CODE_SLAB")?.as_deref())?;
+    Ok(from_env.or(config.code_slab) == Some(false))
+}
+
 fn parse_code_slab_env(raw: Option<&str>) -> Result<Option<bool>, StoreError> {
     match raw.map(str::trim) {
         None | Some("") => Ok(None),
@@ -15309,6 +15315,42 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             )));
         }
         Ok(())
+    }
+
+    fn scrub_history_records(&self) -> Result<(), StoreError> {
+        self.history.scrub_history_records()
+    }
+
+    fn audit_state(
+        &self,
+    ) -> Result<Option<(u64, ethrex_common::H256, ethrex_common::H256)>, StoreError> {
+        let state = self.state_store();
+        let path = self.verified_op_dir()?.join(ETHREXDB_STATE_FILENAME);
+        // Reads past the caches, so it sees what is on disk.
+        let pages = PosixFileStore::open_read_only(&path)
+            .map_err(|err| StoreError::Custom(format!("cannot read the state file: {err}")))?;
+        let replaced = || !Arc::ptr_eq(&state, &self.state_store());
+        if replaced() {
+            return Err(StoreError::Custom("the state was replaced".into()));
+        }
+        let started = std::time::Instant::now();
+        let (block, audit) = crate::merkle_audit::audit_durable(state.database(), &pages)?;
+        if replaced() {
+            return Err(StoreError::Custom("the state was replaced".into()));
+        }
+        info!(
+            block = block.number,
+            accounts = audit.accounts,
+            slots = audit.slots,
+            anchors = audit.anchors,
+            seconds = started.elapsed().as_secs(),
+            "Recomputed the state root and every stored Merkle hash"
+        );
+        Ok(Some((
+            block.number,
+            ethrex_common::H256(block.hash.0),
+            ethrex_common::H256(block.state_root.0),
+        )))
     }
 
     fn verify_live_account_code(&self) -> Result<(), StoreError> {

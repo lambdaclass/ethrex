@@ -158,9 +158,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV1 {
             &self.fork_choice_state,
             context.clone(),
             1,
-            self.payload_attributes.is_some()
-                || (self.payload_attributes_error.is_some()
-                    && context.storage.instant_boot_status().is_some()),
+            self.payload_attributes.is_some(),
         )
         .await?;
         reject_undecoded_payload_attributes(&new_head, &self.payload_attributes_error)?;
@@ -235,9 +233,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV2 {
             &self.fork_choice_state,
             context.clone(),
             2,
-            self.payload_attributes.is_some()
-                || (self.payload_attributes_error.is_some()
-                    && context.storage.instant_boot_status().is_some()),
+            self.payload_attributes.is_some(),
         )
         .await?;
         reject_undecoded_payload_attributes(&new_head, &self.payload_attributes_error)?;
@@ -323,9 +319,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV3 {
             &self.fork_choice_state,
             context.clone(),
             3,
-            self.payload_attributes.is_some()
-                || (self.payload_attributes_error.is_some()
-                    && context.storage.instant_boot_status().is_some()),
+            self.payload_attributes.is_some(),
         )
         .await?;
         reject_undecoded_payload_attributes(&new_head, &self.payload_attributes_error)?;
@@ -416,9 +410,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV4 {
             &self.fork_choice_state,
             context.clone(),
             4,
-            self.payload_attributes.is_some()
-                || (self.payload_attributes_error.is_some()
-                    && context.storage.instant_boot_status().is_some()),
+            self.payload_attributes.is_some(),
         )
         .await?;
         reject_undecoded_payload_attributes(&new_head, &self.payload_attributes_error)?;
@@ -805,25 +797,32 @@ async fn handle_forkchoice(
     version: usize,
     has_payload_attributes: bool,
 ) -> Result<(Option<NewHead>, ForkChoiceResponse), RpcErr> {
-    // Apply a valid head even when the CL asks for a payload every slot.
-    // Preserve SYNCING and INVALID answers and never start builder housekeeping.
-    let denied = has_payload_attributes && context.storage.instant_boot_status().is_some();
+    // On a state that is not verified, the head is applied, but nothing is built on it, also when
+    // the consensus client asks for a payload in every slot.
+    let storage = context.storage.clone();
+    let gate = storage.verification_gate();
+    if gate.is_closed() {
+        // The only word on finality that counts for the gate.
+        gate.set_finalized(fork_choice_state.finalized_block_hash);
+    }
+    let unverified = gate.is_closed();
     let result = handle_forkchoice_with_wait_timeout(
         fork_choice_state,
         context,
         version,
-        has_payload_attributes && !denied,
+        has_payload_attributes && !unverified,
         FORKCHOICE_WAIT_TIMEOUT,
     )
     .await?;
-    if denied
-        && matches!(
-            result.1.payload_status.status,
-            crate::types::payload::PayloadValidationStatus::Valid
-        )
-    {
-        return Err(RpcErr::InvalidPayloadAttributes(
-            "Instant Boot follower cannot build payloads".into(),
+    // The update may have waited until a snap sync had replaced the state and closed the gate.
+    if unverified || gate.is_closed() {
+        let (_, response) = result;
+        return Ok((
+            None,
+            ForkChoiceResponse {
+                payload_status: response.payload_status.unless_unverified(&storage),
+                ..response
+            },
         ));
     }
     Ok(result)

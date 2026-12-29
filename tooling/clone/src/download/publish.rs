@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     Manifest,
-    bundle::{Anchor, Bundle},
+    bundle::{Anchor, Bundle, parse_packing},
     read_object, sign, timed,
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -143,7 +143,7 @@ impl Bucket {
                 "{query}list-type=2&prefix={}",
                 encode(&self.prefix)
             )));
-            let raw = with_retry("listing", &self.stop, || {
+            let raw = with_retry("listing", &self.stop, None, || {
                 let answer = self.source.send(Method::GET, &url, &[], Vec::new())?;
                 read_body(answer, MAX_LISTING)
             })?;
@@ -167,7 +167,7 @@ impl Bucket {
 
     fn put(&self, name: &str, data: &[u8], cache: &str) -> Result<()> {
         let url = self.source.url(name);
-        with_retry(name, &self.stop, || {
+        with_retry(name, &self.stop, None, || {
             let headers = [("cache-control", cache)];
             self.source
                 .send(Method::PUT, &url, &headers, data.to_vec())
@@ -178,7 +178,7 @@ impl Bucket {
 
     fn delete(&self, name: &str) -> Result<()> {
         let url = self.source.url(name);
-        let result = with_retry(name, &self.stop, || {
+        let result = with_retry(name, &self.stop, None, || {
             self.source
                 .send(Method::DELETE, &url, &[], Vec::new())
                 .map(drop)
@@ -191,7 +191,7 @@ impl Bucket {
 
     /// A small mutable object. Only a clear "not found" counts as absent.
     fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
-        match with_retry(name, &self.stop, || self.source.get(name, MAX_INDEX)) {
+        match with_retry(name, &self.stop, None, || self.source.get(name, MAX_INDEX)) {
             Ok(data) => Ok(Some(data)),
             Err(err) if err.missing => Ok(None),
             Err(err) => Err(err.into()),
@@ -243,8 +243,16 @@ fn objects_of(
     let state: Manifest = parse_json(&raw_state, "state manifest")?;
     let mut all = BTreeMap::from([
         (manifest.to_owned(), raw.len() as u64),
-        (bundle.state_manifest, raw_state.len() as u64),
+        (bundle.state_manifest.clone(), raw_state.len() as u64),
     ]);
+    ensure!(bundle.has_known_version(), "unsupported directory manifest");
+    if let Some(id) = &bundle.packing {
+        let raw = read(id)?;
+        let packing = parse_packing(&raw, state.bytes, &bundle.files)?;
+        all.insert(id.clone(), raw.len() as u64);
+        all.extend(packing.objects().map(|(id, bytes)| (id.to_owned(), bytes)));
+        return Ok(all);
+    }
     let files = bundle.files.iter().map(|file| (file.bytes, &file.chunks));
     for (mut left, chunks) in files.chain([(state.bytes, &state.chunks)]) {
         ensure!(

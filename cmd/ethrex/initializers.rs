@@ -488,8 +488,8 @@ async fn init_rpc_api_with_prebound(
     // off for the entire lifetime of an Instant Boot follower.
     let quotes = if !opts.quote_any && opts.quote_pairs.is_empty() {
         None
-    } else if let Err(error) = store.require_block_production() {
-        warn!(%error, "Disabling quotes");
+    } else if store.follower_stop_signal().is_some() {
+        warn!("An Instant Boot follower has no quotes");
         None
     } else {
         let new = if opts.quote_any {
@@ -1838,12 +1838,29 @@ pub async fn init_l1(
         opts.ethrexdb_config.follower = Some(follower);
         opts.syncmode = SyncMode::Full;
     }
+    // From here on it is a node with snap sync, that may find its datadir filled below.
+    #[cfg_attr(
+        not(all(feature = "ethrexdb", target_os = "linux")),
+        allow(unused_variables)
+    )]
+    let mut auto_sync = opts.syncmode == SyncMode::Auto;
+    if auto_sync {
+        opts.syncmode = SyncMode::Snap;
+    }
     let datadir = crate::cli::compute_effective_datadir_with_genesis(
         &opts.datadir,
         &network,
         &genesis,
         opts.dev,
     );
+
+    #[cfg(feature = "ethrexdb")]
+    if !opts.dev && !is_memory_datadir(&datadir) && crate::verification::needs_snap_sync(&datadir)?
+    {
+        // Whatever the settings say: no other state is here, and no snapshot is tried again.
+        opts.syncmode = SyncMode::Snap;
+        auto_sync = false;
+    }
 
     raise_fd_limit()?;
 
@@ -2047,22 +2064,25 @@ pub async fn init_l1(
     // history metadata lookups when a wipe is pending, while ALWAYS validating configured I/O
     // capabilities, external CodeSlab headers/locks, `.cidx`/`.cidx.tmp` index paths, and
     // identity collisions BEFORE any destructive deletion occurs.
-    let pending_pre_open_wipe = if !is_memory_datadir(&datadir) {
-        matches!(
-            crate::labs_self_heal::assess_datadir_transition_readonly(
-                &datadir,
-                &storage_policy,
-                Some(&expected_identity),
-                opts.skip_genesis_validation,
-            )?,
+    let assessment = if is_memory_datadir(&datadir) {
+        None
+    } else {
+        Some(crate::labs_self_heal::assess_datadir_transition_readonly(
+            &datadir,
+            &storage_policy,
+            Some(&expected_identity),
+            opts.skip_genesis_validation,
+        )?)
+    };
+    let pending_pre_open_wipe = matches!(
+        assessment,
+        Some(
             crate::labs_self_heal::DatadirTransitionAssessment::PendingReset {
                 pre_open_wipe: true,
                 ..
             }
         )
-    } else {
-        false
-    };
+    );
     if crate::labs_self_heal::is_ethrexdb_backend(requested_backend) && !is_memory_datadir(&datadir)
     {
         ethrex_storage::probe_ethrexdb_io_capabilities_with_config_opts(
@@ -2256,6 +2276,43 @@ pub async fn init_l1(
         drop((udp_probe, tcp_probe));
     }
 
+    // All settings are valid and the ports are free, so nothing silly can fail after a download.
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    let (storage_policy, requested_epoch) = if crate::auto_sync::bootstrap(
+        auto_sync,
+        &opts,
+        &datadir,
+        &genesis,
+        assessment.as_ref(),
+        datadir_lock.as_ref(),
+    )
+    .await?
+    {
+        // What the datadir holds now decides over the data epoch.
+        let policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
+            &datadir,
+            false,
+            opts.storage_backend
+                .map(crate::cli::StorageBackendArg::as_str),
+            &opts.syncmode,
+            opts.dev,
+            &opts.self_heal_config,
+        )?;
+        let epoch = policy.data_epoch.clone();
+        (policy, epoch)
+    } else {
+        (storage_policy, requested_epoch)
+    };
+
+    #[cfg(feature = "ethrexdb")]
+    if let Some(ref lock) = datadir_lock {
+        crate::verification::discard_failed(
+            lock,
+            requested_backend,
+            requested_epoch.as_deref(),
+            &expected_identity,
+        )?;
+    }
     let prepare_outcome = if let Some(ref lock) = datadir_lock {
         crate::labs_self_heal::prepare_datadir_for_l1_policy_checked(
             lock,
@@ -2722,6 +2779,17 @@ pub async fn init_l1(
                     _ = shutdown.cancelled() => Ok(()),
                 }
             },
+        );
+    }
+
+    #[cfg(feature = "ethrexdb")]
+    if !is_memory_datadir(&datadir) {
+        let check = crate::verification::run(store.clone(), cancel_token.clone());
+        spawn_fatal(
+            &tracker,
+            cancel_token.clone(),
+            "Verification of the downloaded state",
+            check,
         );
     }
 

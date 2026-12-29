@@ -94,6 +94,8 @@ pub mod instant;
 pub mod integrity;
 pub mod journal;
 mod layering;
+#[cfg(feature = "ethrexdb")]
+pub mod merkle_audit;
 pub mod migrations;
 pub mod offline_import;
 mod recent_headers;
@@ -105,6 +107,7 @@ pub mod store;
 pub mod trie;
 pub mod trie_handoff;
 pub mod utils;
+pub mod verification;
 pub mod witness_cache;
 
 pub use api::{SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe, StorageStats};
@@ -140,7 +143,7 @@ pub use store::{
     inspect_datadir_layout, inspect_db_identity_read_only, inspect_db_schema_version_read_only,
     inspect_history_identity_components_read_only, inspect_history_identity_ignoring_schema_file,
     inspect_migrating_db_state, is_rocksdb_artifact_filename, is_rocksdb_structural_remnant_error,
-    mentions_exact_lock_path, mentions_lock_status_text, read_chain_id_from_db,
+    mentions_exact_lock_path, mentions_local_failure, mentions_lock_status_text, read_chain_id_from_db,
     read_datadir_regular_file_safe, thread_trie_root_wait_us, try_read_chain_id_from_db,
     validate_history_genesis_header_read_only, validate_v2_reconcile_head_read_only,
     verify_datadir_child_no_symlink, verify_dir_path_no_symlink,
@@ -456,6 +459,12 @@ pub fn configured_external_code_slab_paths_with_config_opts(
         let _ = (datadir, cfg, skip_persisted);
         Ok(Vec::new())
     }
+}
+
+/// Whether the environment or the config file turns the bytecode file off.
+#[cfg(feature = "ethrexdb")]
+pub fn is_code_slab_disabled(config: &EthrexDbConfig) -> Result<bool, error::StoreError> {
+    backend::ethrexdb_hybrid::is_code_slab_disabled(config)
 }
 
 /// Returns configured external CodeSlab paths (`ETHREXDB_CODE_SLAB_PATH` / `[storage.ethrexdb]`)

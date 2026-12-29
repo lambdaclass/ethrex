@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+pub mod auto_sync;
 pub mod cli;
 pub mod config;
 pub mod doctor;
@@ -14,5 +15,7 @@ pub mod partial;
 #[cfg(feature = "ethrexdb")]
 pub mod pgo_train;
 pub mod utils;
+#[cfg(feature = "ethrexdb")]
+pub mod verification;
 
 pub mod decode;

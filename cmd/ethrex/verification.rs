@@ -1,0 +1,381 @@
+//! Runs the checks that a downloaded state still needs, while the node follows the chain, and gets
+//! rid of a state that fails one. See `docs/l1/architecture/verification_gate.md`.
+use crate::labs_self_heal::{DatadirLock, ExpectedDbIdentity, discard_unverified_state};
+use ethrex_common::H256;
+use ethrex_crypto::NativeCrypto;
+use ethrex_storage::{
+    Store,
+    error::StoreError,
+    verification::{Check, Verification},
+};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
+
+/// Blocks to execute on a downloaded state before it counts as good.
+pub const MIN_BLOCKS: u64 = 64;
+/// How often a check may fail without a clear reason before the data is given up.
+const ATTEMPTS: u32 = 3;
+const PAUSE: Duration = Duration::from_secs(2);
+/// Checks that failed for a local reason wait longer each time, up to this.
+const LONGEST_PAUSE: Duration = Duration::from_secs(300);
+
+/// The failures of one check.
+#[derive(Clone, Copy, Default)]
+struct Tries {
+    unclear: u32,
+    pause: Duration,
+    next: Option<Instant>,
+}
+
+impl Tries {
+    /// Whether to give the data up. A full disk or a failed read says nothing about the data, so the
+    /// check goes on for as long as that lasts, with a closed gate.
+    fn give_up(&mut self, local: bool) -> bool {
+        if local {
+            self.pause = (self.pause * 2).clamp(PAUSE, LONGEST_PAUSE);
+            self.next = Some(Instant::now() + self.pause);
+        } else {
+            self.unclear += 1;
+        }
+        self.unclear >= ATTEMPTS
+    }
+
+    fn is_waiting(&self) -> bool {
+        self.next.is_some_and(|next| Instant::now() < next)
+    }
+}
+
+/// The block that a check was about, if it passed. Nothing if it is too early for it.
+type Outcome = Result<Option<(u64, H256)>, Failure>;
+
+enum Failure {
+    /// The data is wrong.
+    Wrong(String),
+    /// The check could not be done, or the reason is not clear.
+    Unclear(StoreError),
+}
+
+impl From<StoreError> for Failure {
+    fn from(err: StoreError) -> Self {
+        Self::Unclear(err)
+    }
+}
+
+/// Work until the gate is open or the data turns out to be wrong. The error is the reason.
+pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> {
+    let gate = store.verification_gate().clone();
+    let mut threads = None;
+    let mut tries = (String::new(), [Tries::default(); Check::ALL.len()]);
+    loop {
+        let record = gate.record().filter(|_| gate.is_closed());
+        let record = record.filter(|_| !store.is_snap_sync_active() && !store.needs_restart());
+        if let Some(record) = record {
+            if let Some(reason) = record.failed.clone() {
+                return Err(reason);
+            }
+            if tries.0 != record.id {
+                tries = (record.id.clone(), Default::default());
+            }
+            let pool = match &threads {
+                Some(pool) => Arc::clone(pool),
+                None => threads.insert(Arc::new(pool()?)).clone(),
+            };
+            for (index, check) in Check::ALL.into_iter().enumerate() {
+                let tries = &mut tries.1[index];
+                if record.has_passed(check) || tries.is_waiting() || cancel.is_cancelled() {
+                    continue;
+                }
+                let (work, origin, pool) = (store.clone(), record.clone(), pool.clone());
+                let result = tokio::task::spawn_blocking(move || {
+                    pool.install(|| perform(&work, &origin, check))
+                })
+                .await
+                .unwrap_or_else(|err| Err(StoreError::Custom(err.to_string()).into()));
+                let reason = match result {
+                    Ok(None) => continue,
+                    Ok(Some((number, hash))) => {
+                        match gate.pass(&record.id, check, number, hash) {
+                            Ok(open) => {
+                                info!(
+                                    ?check,
+                                    block = number,
+                                    "The downloaded state passed a check"
+                                );
+                                if open {
+                                    info!(
+                                        block = record.block_number,
+                                        "The downloaded state is verified. The node vouches for blocks now"
+                                    );
+                                }
+                            }
+                            // The check has to be repeated.
+                            Err(err) => {
+                                tries.give_up(true);
+                                warn!(?check, "Could not record a check: {err}");
+                            }
+                        }
+                        continue;
+                    }
+                    Err(Failure::Wrong(reason)) => reason,
+                    Err(Failure::Unclear(err)) => {
+                        let local = err.is_local_failure() || store.needs_restart();
+                        let give_up = tries.give_up(local);
+                        warn!(?check, local, "Check of the downloaded state failed: {err}");
+                        if !give_up {
+                            continue;
+                        }
+                        err.to_string()
+                    }
+                };
+                // A new snap sync may have replaced the state meanwhile.
+                if gate.record().is_some_and(|now| now.id == record.id) {
+                    let reason = format!("{check:?} check: {reason}");
+                    match gate.fail(&record.id, &reason) {
+                        Ok(()) => return Err(reason),
+                        // Without the note, the next start would not delete the data.
+                        Err(err) => {
+                            tries.give_up(true);
+                            warn!("{reason}. This could not be recorded: {err}");
+                        }
+                    }
+                }
+            }
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            _ = tokio::time::sleep(PAUSE) => {}
+        }
+    }
+}
+
+/// For the checks that take minutes. Blocks are executed at the same time.
+fn pool() -> Result<rayon::ThreadPool, String> {
+    let threads = std::thread::available_parallelism().map_or(1, |all| (all.get() / 4).max(1));
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|index| format!("verify-{index}"))
+        .build()
+        .map_err(|err| err.to_string())
+}
+
+fn perform(store: &Store, record: &Verification, check: Check) -> Outcome {
+    let (number, hash) = (record.block_number, record.block_hash);
+    // Until snap sync has published the block there is nothing to check.
+    if store.get_canonical_block_hash_sync(number)? != Some(hash) {
+        return Ok(None);
+    }
+    match check {
+        Check::Anchor => anchor(store, record),
+        Check::Execution => execution(store, number),
+        Check::State => state(store, number),
+        Check::Structure => {
+            store.check_structure()?;
+            Ok(Some((number, hash)))
+        }
+    }
+}
+
+/// The newest state on disk, which has to be the one of block `first` or of a later one.
+fn state(store: &Store, first: u64) -> Outcome {
+    // This takes minutes, so look first whether the state on disk can count.
+    let on_disk = store.inline_merkle_v2_durable_head_block();
+    if !on_disk.is_some_and(|(on_disk, ..)| on_disk >= first) {
+        return Ok(None);
+    }
+    let checked = match store.check_state() {
+        Ok(checked) => checked,
+        Err(err) if ethrex_storage::merkle_audit::is_wrong_data(&err) => {
+            return Err(Failure::Wrong(err.to_string()));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    // After a reorg, look again.
+    let on_chain = store.get_canonical_block_hash_sync(checked.0)? == Some(checked.1);
+    Ok((on_chain && checked.0 >= first).then_some(checked))
+}
+
+/// The executed blocks of the canonical chain after the first one. Each had the state root,
+/// receipts and gas that its header names, or it would not be there.
+fn execution(store: &Store, first: u64) -> Outcome {
+    let Some((head, hash, _)) = store.inline_merkle_v2_head_block() else {
+        return Ok(None);
+    };
+    let last = first + MIN_BLOCKS;
+    if head < last || store.get_canonical_block_hash_sync(head)? != Some(hash) {
+        return Ok(None);
+    }
+    Ok(store
+        .get_canonical_block_hash_sync(last)?
+        .map(|hash| (last, hash)))
+}
+
+/// Follow the parents of the block that our consensus client calls final down to the first one.
+fn anchor(store: &Store, record: &Verification) -> Outcome {
+    let Some(finalized) = store.verification_gate().finalized() else {
+        return Ok(None);
+    };
+    let mut hash = finalized;
+    let mut above = None;
+    loop {
+        // It may not have been downloaded yet.
+        let Some(header) = store.get_block_header_by_hash(hash)? else {
+            return Ok(None);
+        };
+        // The database names a header by its hash. It came from elsewhere, so do not believe it.
+        if header.compute_block_hash(&NativeCrypto) != hash
+            || above.is_some_and(|above| header.number.checked_add(1) != Some(above))
+        {
+            return Err(Failure::Wrong(format!(
+                "the header of {hash:#x} is not its own"
+            )));
+        }
+        above = Some(header.number);
+        if header.number < record.block_number {
+            // Not final yet, or it was replaced by blocks without it.
+            return Ok(None);
+        }
+        if header.number == record.block_number {
+            if hash != record.block_hash {
+                return Err(Failure::Wrong(format!(
+                    "the consensus client's finalized chain has block {hash:#x} at height {}, and not {:#x}",
+                    record.block_number, record.block_hash
+                )));
+            }
+            let number = store
+                .get_block_header_by_hash(finalized)?
+                .map_or(header.number, |header| header.number);
+            return Ok(Some((number, finalized)));
+        }
+        hash = header.parent_hash;
+    }
+}
+
+/// Whether the node has to use snap sync, because the state that it had downloaded was wrong. This
+/// holds until a snap sync has replaced it.
+pub fn needs_snap_sync(datadir: &Path) -> Result<bool, StoreError> {
+    Ok(Verification::read(datadir)?.is_some_and(|record| record.failed.is_some()))
+}
+
+/// Delete a database that failed a check, once. The record stays, so that nothing uses a snapshot
+/// again or takes an unfinished snap sync for a good database.
+pub fn discard_failed(
+    lock: &DatadirLock,
+    backend: &str,
+    epoch: Option<&str>,
+    identity: &ExpectedDbIdentity,
+) -> Result<(), StoreError> {
+    let datadir = lock.datadir();
+    let Some(mut record) = Verification::read(datadir)? else {
+        return Ok(());
+    };
+    let Some(reason) = record.failed.clone().filter(|_| !record.discarded) else {
+        return Ok(());
+    };
+    error!(
+        block = record.block_number,
+        method = ?record.method,
+        %reason,
+        "Deleting the downloaded state, which failed a check. Snap sync starts over"
+    );
+    discard_unverified_state(lock, backend, epoch, identity, &reason)?;
+    record.discard();
+    record.write(datadir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethrex_common::types::BlockHeader;
+    use ethrex_storage::{EngineType, verification::Method};
+
+    fn header(number: u64, parent_hash: H256) -> (H256, BlockHeader) {
+        let header = BlockHeader {
+            number,
+            parent_hash,
+            ..Default::default()
+        };
+        (header.compute_block_hash(&NativeCrypto), header)
+    }
+
+    #[test]
+    fn local_trouble_never_costs_the_data() {
+        let error = |text: &str| StoreError::Custom(text.into()).is_local_failure();
+        for text in [
+            "cannot read the state: Input/output error (os error 5)",
+            "failed reading block: No space left on device",
+            "cannot write verification.json: Too many open files",
+            "failed to open /data/node/history: Permission denied (os error 13)",
+        ] {
+            assert!(error(text), "{text}");
+        }
+        assert!(StoreError::LockError.is_local_failure());
+        for text in [
+            "inconsistent database: 1 problem",
+            "segment record payload CRC32C mismatch in seg-000001.dat",
+            "failed to open format.id: No such file or directory (os error 2)",
+            "CRC32C mismatch in /srv/enospc/out/of/memory/format.id",
+        ] {
+            assert!(!error(text), "{text}");
+        }
+        let mut tries = Tries::default();
+        assert!((0..100).all(|_| !tries.give_up(true)));
+        assert!(tries.is_waiting() && tries.pause == LONGEST_PAUSE);
+        // It does not make other failures count less.
+        assert!(!tries.give_up(false) && !tries.give_up(false) && tries.give_up(false));
+    }
+
+    /// With a state on disk that is older than the record, nothing is computed.
+    #[tokio::test]
+    async fn an_older_state_on_disk_is_not_checked() -> Result<(), StoreError> {
+        let tmp = tempfile::tempdir()?;
+        let mut store = Store::new(tmp.path(), EngineType::EthrexDbPureRust)?;
+        store.add_initial_state(Default::default()).await?;
+        assert!(matches!(state(&store, 0), Ok(Some((0, _)))));
+        assert!(matches!(state(&store, 1), Ok(None)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finality_has_to_lead_to_the_block() -> Result<(), StoreError> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path(), EngineType::EthrexDbPureRust)?;
+        let (first, origin) = header(5, H256::zero());
+        let (next, child) = header(6, first);
+        let (last, grandchild) = header(7, next);
+        let (other, stranger) = header(5, H256::repeat_byte(1));
+        let (fork, fork_child) = header(6, other);
+        let record = Verification::new(Method::Clone, &origin, first);
+        let gate = store.verification_gate();
+        let anchor = |finalized| {
+            gate.set_finalized(finalized);
+            anchor(&store, &record)
+        };
+        // Nothing is known of it yet.
+        assert!(matches!(anchor(last), Ok(None)));
+        store.add_block_header(last, grandchild).await?;
+        assert!(matches!(anchor(last), Ok(None)));
+        store.add_block_header(next, child).await?;
+        store.add_block_header(first, origin.clone()).await?;
+        assert!(matches!(anchor(last), Ok(Some((7, hash))) if hash == last));
+        assert!(matches!(anchor(first), Ok(Some((5, hash))) if hash == first));
+        // Another chain.
+        store.add_block_header(other, stranger).await?;
+        store.add_block_header(fork, fork_child).await?;
+        assert!(matches!(anchor(fork), Err(Failure::Wrong(_))));
+        // A block that the database calls by that hash, with a parent that fits.
+        let (_, forged) = header(6, first);
+        let claimed = H256::repeat_byte(9);
+        store.add_block_header(claimed, forged).await?;
+        assert!(matches!(anchor(claimed), Err(Failure::Wrong(_))));
+        // One that leaves out heights.
+        let (jump, forged) = header(9, next);
+        store.add_block_header(jump, forged).await?;
+        assert!(matches!(anchor(jump), Err(Failure::Wrong(_))));
+        Ok(())
+    }
+}
