@@ -53,6 +53,8 @@ use crate::{
 
 /// Default HTTP Range chunk size (16 MiB) balancing parallelism and low per-request overhead.
 pub const DEFAULT_RANGE_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+/// Largest chunk requested at once, whatever is asked for.
+pub const MAX_RANGE_CHUNK_BYTES: u64 = 32 * 1024 * 1024;
 /// Default concurrent HTTP Range workers.
 pub const DEFAULT_DOWNLOAD_CONCURRENCY: usize = 8;
 /// Maximum HTTP Range retry attempts per chunk on transient errors (e.g., CDN cache-fill 200 OK).
@@ -1544,8 +1546,8 @@ async fn produce_local_file_chunks(
     tx: mpsc::Sender<Vec<u8>>,
 ) -> Result<(), StoreError> {
     let path = path.to_string();
-    let chunk_size =
-        usize::try_from(chunk_bytes.clamp(64 * 1024, 32 * 1024 * 1024)).unwrap_or(16 * 1024 * 1024);
+    let chunk_size = usize::try_from(chunk_bytes.clamp(64 * 1024, MAX_RANGE_CHUNK_BYTES))
+        .unwrap_or(16 * 1024 * 1024);
     tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
         let meta = fs::metadata(&path)
             .map_err(|e| StoreError::Custom(format!("failed to stat {path}: {e}")))?;
@@ -1584,6 +1586,12 @@ async fn produce_local_file_chunks(
     .map_err(|e| StoreError::Custom(format!("local reader join error: {e}")))?
 }
 
+/// The size of the requests of a download whose configuration asks for `chunk_bytes`. Several are
+/// held in memory at once.
+fn range_chunk_bytes(chunk_bytes: u64) -> u64 {
+    chunk_bytes.clamp(1024 * 1024, MAX_RANGE_CHUNK_BYTES)
+}
+
 async fn produce_http_range_chunks(
     client: &reqwest::Client,
     url: &str,
@@ -1617,7 +1625,7 @@ async fn produce_http_range_chunks(
         return Ok(());
     }
 
-    let chunk_size = cfg.chunk_bytes.max(1024 * 1024);
+    let chunk_size = range_chunk_bytes(cfg.chunk_bytes);
     let total_chunks = expected_size.div_ceil(chunk_size);
     let concurrency = cfg.concurrency.clamp(1, 32);
     // Hard cap on chunks simultaneously in-flight + buffered in `reorder` so a lagging
@@ -1862,7 +1870,12 @@ fn extract_tar_files<R: Read>(
         verify_tar_checksum(&header)?;
         let typeflag = header[156];
         let header_size = parse_tar_size(&header[124..136])?;
-        let size = pending_pax_size.take().unwrap_or(header_size);
+        // The size in a PAX header is the one of the file it comes before, not of another header
+        // in between.
+        let size = match typeflag {
+            b'0' | 0 => pending_pax_size.take().unwrap_or(header_size),
+            _ => header_size,
+        };
 
         // Handle GNU LongName ('L') and POSIX PAX extended headers ('x', 'g').
         if typeflag == b'L' {
@@ -1894,6 +1907,15 @@ fn extract_tar_files<R: Read>(
             skip_tar_padding(&mut reader, size)?;
             if typeflag == b'x' {
                 parse_pax_records(&data, &mut pending_pax_path, &mut pending_pax_size)?;
+            } else {
+                // A global header holds for every file after it.
+                let (mut path, mut size) = (None, None);
+                parse_pax_records(&data, &mut path, &mut size)?;
+                if path.is_some() || size.is_some() {
+                    return Err(StoreError::Custom(
+                        "refusing a global PAX path or size".into(),
+                    ));
+                }
             }
             continue;
         }
@@ -1911,6 +1933,7 @@ fn extract_tar_files<R: Read>(
             b'5' => {
                 // Directory. Made once a file goes in it.
                 sanitize_tar_entry_path(&raw_name, true)?;
+                pending_pax_size = None;
                 skip_tar_bytes(&mut reader, size)?;
                 skip_tar_padding(&mut reader, size)?;
             }
@@ -2837,16 +2860,111 @@ mod tests {
         }
     }
 
+    /// The size in a PAX header SHALL be the one of the next file, whatever other headers come
+    /// between them, and never the one of a header, a directory or a later file.
+    #[test]
+    fn a_pax_size_belongs_to_the_next_file() {
+        let long_name = format!("archive/{}.sst", "0".repeat(120));
+        let extract = |entries: &[(u8, &str, &[u8], usize)]| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let tar = tar_of_entries(entries);
+            extract_tar_files(&tar[..], dir.path(), TarContents::Archive, 10)?;
+            let read = |name: &str| fs::read(dir.path().join(name)).ok();
+            Ok::<_, StoreError>((read(&long_name), read("archive/000001.sst")))
+        };
+        let file = ("archive/000001.sst", &b"seven b"[..]);
+        let name = long_name.as_bytes();
+        // Files too large for the field of the header have zero there.
+        for between in [
+            &[][..],
+            &[(b'L', "././@LongLink", name, name.len())],
+            &[(b'g', "global", b"13 comment=x\n", 13)],
+        ] {
+            let mut entries = vec![(b'x', "pax", &b"10 size=7\n"[..], 10)];
+            entries.extend_from_slice(between);
+            entries.push((b'0', file.0, file.1, 0));
+            entries.push((b'0', "archive/CURRENT", b"MANIFEST", 8));
+            let (long, short) = extract(&entries).expect("extract");
+            let written = if between.first().is_some_and(|e| e.0 == b'L') {
+                long
+            } else {
+                short
+            };
+            assert_eq!(written.as_deref(), Some(file.1), "{}", between.len());
+        }
+        // One that comes before a directory says nothing of the file in it.
+        let entries = [
+            (b'x', "pax", &b"10 size=3\n"[..], 10),
+            (b'5', "archive/", b"", 0),
+            (b'0', file.0, file.1, 7),
+        ];
+        assert_eq!(
+            extract(&entries).expect("extract").1.as_deref(),
+            Some(file.1)
+        );
+    }
+
+    /// What a global PAX header says holds for every file, so one that says they are sparse, or
+    /// gives them all a name or a size, SHALL be refused.
+    #[test]
+    fn a_global_pax_header_cannot_change_the_files() {
+        let extract = |records: &str| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let tar = tar_of_entries(&[
+                (b'g', "global", records.as_bytes(), records.len()),
+                (b'0', "archive/000001.sst", b"table", 5),
+            ]);
+            extract_tar_files(&tar[..], dir.path(), TarContents::Archive, 10)
+        };
+        assert_eq!(
+            extract("13 comment=x\n").expect("extract").files_extracted,
+            1
+        );
+        for (records, reason) in [
+            ("22 GNU.sparse.major=1\n", "sparse"),
+            ("10 size=1\n", "global PAX"),
+            ("10 path=a\n", "global PAX"),
+            ("99 path=a\n", "PAX record length"),
+        ] {
+            let error = extract(records).expect_err(records).to_string();
+            assert!(error.contains(reason), "{records}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_size_of_a_range_request_is_bounded() {
+        const MIB: u64 = 1024 * 1024;
+        for (asked, given) in [
+            (0, MIB),
+            (MIB, MIB),
+            (16 * MIB, 16 * MIB),
+            (32 * MIB, 32 * MIB),
+            (33 * MIB, 32 * MIB),
+            (u64::MAX, 32 * MIB),
+        ] {
+            assert_eq!(range_chunk_bytes(asked), given);
+        }
+    }
+
     /// A tar of these files, whose name may be anything.
     fn tar_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let entries: Vec<_> = files
+            .iter()
+            .map(|(name, content)| (b'0', *name, *content, content.len()))
+            .collect();
+        tar_of_entries(&entries)
+    }
+
+    /// A tar of entries of any type, each with the size that its header gives.
+    fn tar_of_entries(entries: &[(u8, &str, &[u8], usize)]) -> Vec<u8> {
         let mut tar = Vec::new();
-        for (name, content) in files {
+        for (kind, name, content, size) in entries {
             let mut header = [0u8; 512];
             header[..name.len()].copy_from_slice(name.as_bytes());
             header[100..108].copy_from_slice(b"0000644\0");
-            header[124..136].copy_from_slice(format!("{:011o}\0", content.len()).as_bytes());
+            header[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
             header[148..156].fill(b' ');
-            header[156] = b'0';
+            header[156] = *kind;
             let sum: u64 = header.iter().map(|b| u64::from(*b)).sum();
             header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
             tar.extend_from_slice(&header);
