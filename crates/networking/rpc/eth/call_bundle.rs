@@ -443,6 +443,10 @@ impl CallBundleRequest {
         bundle: impl FnOnce() -> (Vec<Bytes>, Option<StateOverrideSet>),
         finish: fn(CallBundleResponse) -> Result<T, RpcErr>,
     ) -> Result<T, RpcErr> {
+        context
+            .storage
+            .require_block_production()
+            .map_err(|e| RpcErr::Internal(e.to_string()))?;
         // One deadline for the whole request: reading the chain, waiting for an execution
         // slot, decoding and running the bundle.
         let started = Instant::now();

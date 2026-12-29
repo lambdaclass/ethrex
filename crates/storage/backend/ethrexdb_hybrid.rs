@@ -6448,6 +6448,8 @@ pub struct EthrexDbHybridBackend<H: ChainHistoryStore = EthrexDbChainHistory> {
     ira_enabled_override: std::sync::atomic::AtomicU8,
     ira_recommended_override: std::sync::atomic::AtomicU8,
     auto_sflt: Arc<AutoSfltCoordinator>,
+    #[cfg(target_os = "linux")]
+    follower: Option<crate::instant::Follower>,
     lidx_enabled: bool,
     /// Immutable flag set strictly `true` by [`Self::open_read_only`] so every mutating,
     /// staging, bulk-load, pivot-activation, rollback, checkpoint, flush, and sidecar-save entry
@@ -6995,6 +6997,8 @@ impl EthrexDbHybridBackend<HistorySnapshot> {
             ira_recommended_override: std::sync::atomic::AtomicU8::new(0),
             auto_sflt,
             lidx_enabled,
+            #[cfg(target_os = "linux")]
+            follower: ethrexdb_cfg.follower.clone(),
             read_only: true,
             page_cache_capacity_frames: AtomicUsize::new(page_cache_capacity_frames),
             hot_pages_periodic: HotPagesPeriodicGate::new(),
@@ -7381,6 +7385,10 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 )));
             }
         };
+        #[cfg(target_os = "linux")]
+        if ethrexdb_cfg.follower.is_some() && !existed {
+            return Err(StoreError::Custom("missing follower placeholder".into()));
+        }
         if !existed {
             let has_legacy_state = history.has_legacy_state_trie()?;
             if has_legacy_state {
@@ -7694,13 +7702,34 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                     state_path.clone()
                 }
             };
-            let (db, effective_mode) = open_existing_database_with_effective_mode(
+            let (pages, effective_mode) = open_page_store_with_params(
                 &open_existing_path,
-                cfg,
+                PageStoreOpenMode::OpenExisting,
                 requested_io_mode,
                 queue_depth,
                 workers,
             )?;
+            #[cfg(target_os = "linux")]
+            let pages = if let Some(f) = &ethrexdb_cfg.follower {
+                f.mount(
+                    pages,
+                    f.0.overlay()
+                        .map_err(|e| StoreError::Custom(e.to_string()))?,
+                )
+                .map_err(|e| StoreError::Custom(e.to_string()))?
+            } else {
+                pages
+            };
+            let db = Arc::new(Database::open(pages, cfg).map_err(map_db_err)?);
+            #[cfg(target_os = "linux")]
+            if let Some(f) = &ethrexdb_cfg.follower {
+                let head = db.durable_head().block;
+                if !db.is_format_v6() || !f.0.matches(head.number, head.hash.0, head.state_root.0) {
+                    return Err(StoreError::Custom(
+                        "Instant Boot database opened a different checkpoint".into(),
+                    ));
+                }
+            }
             #[cfg(unix)]
             {
                 use rustix::fs::{FlockOperation, flock};
@@ -7767,6 +7796,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
 
         let lidx_enabled = auto_lidx_enabled_with_config(ethrexdb_cfg.lidx);
 
+        #[cfg(target_os = "linux")]
+        let lidx_enabled = lidx_enabled && ethrexdb_cfg.follower.is_none();
         // Automatically load or build the 1-hop `.lidx` leaf directory for non-empty Format v2–v6
         // databases (~0.75 s from L1 branches, zero L0 leaf reads) so full M58 speed is active out
         // of the box without any manual CLI step. When explicitly disabled (`ETHREXDB_LIDX=0` or
@@ -8408,6 +8439,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             ira_recommended_override: std::sync::atomic::AtomicU8::new(0),
             auto_sflt,
             lidx_enabled,
+            #[cfg(target_os = "linux")]
+            follower: ethrexdb_cfg.follower.clone(),
             read_only: false,
             page_cache_capacity_frames: AtomicUsize::new(page_cache_capacity_frames),
             hot_pages_periodic: HotPagesPeriodicGate::new(),
@@ -9420,6 +9453,12 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         slot_opener: &dyn FlatStateSlotOpener,
         keep_manifest: bool,
     ) -> Result<ethrex_common::H256, StoreError> {
+        #[cfg(target_os = "linux")]
+        if self.follower.is_some() {
+            return Err(StoreError::Custom(
+                "cannot replace Instant Boot checkpoint".into(),
+            ));
+        }
         let staged = self.stage_inline_merkle_v2_inner(
             block_number,
             block_hash,
@@ -9524,6 +9563,12 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         source: &dyn ShardedFlatStateSource,
         keep_manifest: bool,
     ) -> Result<ethrex_common::H256, StoreError> {
+        #[cfg(target_os = "linux")]
+        if self.follower.is_some() {
+            return Err(StoreError::Custom(
+                "cannot replace Instant Boot checkpoint".into(),
+            ));
+        }
         let staged = self.stage_inline_merkle_v2_sharded_inner(
             block_number,
             block_hash,
@@ -9550,6 +9595,12 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             Option<H256>,
         ) -> Result<(Database, ethrexdb::BulkLoadStats, H256), StoreError>,
     {
+        #[cfg(target_os = "linux")]
+        if self.follower.is_some() {
+            return Err(StoreError::Custom(
+                "cannot replace Instant Boot checkpoint".into(),
+            ));
+        }
         // Pause any background `.sflt` scan while staging a bulk-load pivot so it cannot overlap
         // peak snap-sync RSS/I/O on memory-constrained nodes.
         let _sflt_pause = self.auto_sflt.pause_and_join();
@@ -10035,6 +10086,12 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         &self,
         shard_ranges: &[(u8, u8)],
     ) -> Result<EthrexDbShardedBulkSession, StoreError> {
+        #[cfg(target_os = "linux")]
+        if self.follower.is_some() {
+            return Err(StoreError::Custom(
+                "cannot replace Instant Boot checkpoint".into(),
+            ));
+        }
         let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
         let staging_path = self.dir.join(format!(
             "{ETHREXDB_STATE_FILENAME}.staging.{}.{nonce}",
@@ -10309,6 +10366,12 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         mut staged: StagedEthrexDbPivot,
         keep_manifest: bool,
     ) -> Result<ethrex_common::H256, StoreError> {
+        #[cfg(target_os = "linux")]
+        if self.follower.is_some() {
+            return Err(StoreError::Custom(
+                "cannot replace Instant Boot checkpoint".into(),
+            ));
+        }
         if !Arc::ptr_eq(&staged.owner_token, &self.instance_token)
             || staged.origin_backend_id != self.backend_instance_id
         {
@@ -11278,6 +11341,8 @@ impl crate::api::InlineMerkleV2ProofReader for EthrexDbProofReader {
 }
 
 struct EthrexDbHybridReadView {
+    #[cfg(target_os = "linux")]
+    follower: Option<crate::instant::Follower>,
     history_view: Arc<dyn StorageReadView>,
     state_snap: ReadSnapshot,
     code_slab: Option<Arc<CodeSlab>>,
@@ -12857,7 +12922,17 @@ impl StorageReadView for EthrexDbHybridReadView {
                     Ok((raw, _)) => Some(Ok(Some(Bytes::copy_from_slice(raw)))),
                     Err(e) => Some(Err(StoreError::RLPDecode(e))),
                 },
-                Ok(None) => Some(Ok(None)),
+                Ok(None) => {
+                    #[cfg(target_os = "linux")]
+                    if let Some(f) = &self.follower {
+                        return Some(
+                            f.0.code(code_hash)
+                                .map(|v| v.map(Bytes::from))
+                                .map_err(|e| StoreError::Custom(e.to_string())),
+                        );
+                    }
+                    Some(Ok(None))
+                }
                 Err(e) => Some(Err(e)),
             },
             Err(e) => Some(Err(e)),
@@ -12868,6 +12943,13 @@ impl StorageReadView for EthrexDbHybridReadView {
         &self,
         code_hashes: &[[u8; 32]],
     ) -> Option<Vec<Result<Option<Bytes>, StoreError>>> {
+        #[cfg(target_os = "linux")]
+        if self.follower.is_some() {
+            return code_hashes
+                .iter()
+                .map(|hash| self.get_raw_code_typed(hash))
+                .collect();
+        }
         let mut results: Vec<Result<Option<Bytes>, StoreError>> =
             if let Some(arena) = self.active_arena() {
                 arena.get_codes_batch(code_hashes)?
@@ -14210,6 +14292,11 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
 }
 
 impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
+    #[cfg(target_os = "linux")]
+    fn instant_boot_status(&self) -> Option<serde_json::Value> {
+        self.follower.as_ref().map(|f| f.0.status())
+    }
+
     fn read_only_ethrexdb(&self) -> Option<crate::backend::read_only::ReadOnlyEthrexDb> {
         if !self.read_only {
             return None;
@@ -14236,6 +14323,8 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             .map_err(map_db_err)?;
         drop(_fence);
         Ok(Arc::new(EthrexDbHybridReadView {
+            #[cfg(target_os = "linux")]
+            follower: self.follower.clone(),
             history_view,
             state_snap,
             code_slab: store.code_slab(),
@@ -14376,7 +14465,17 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
                         Ok((raw, _)) => Some(Ok(Some(Bytes::copy_from_slice(raw)))),
                         Err(e) => Some(Err(StoreError::RLPDecode(e))),
                     },
-                    Ok(None) => Some(Ok(None)),
+                    Ok(None) => {
+                        #[cfg(target_os = "linux")]
+                        if let Some(f) = &self.follower {
+                            return Some(
+                                f.0.code(code_hash)
+                                    .map(|v| v.map(Bytes::from))
+                                    .map_err(|e| StoreError::Custom(e.to_string())),
+                            );
+                        }
+                        Some(Ok(None))
+                    }
                     Err(e) => Some(Err(e)),
                 }
             }
@@ -14386,6 +14485,10 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
 
     #[inline]
     fn contains_raw_code_typed(&self, code_hash: &[u8; 32]) -> Option<bool> {
+        #[cfg(target_os = "linux")]
+        if self.follower.is_some() {
+            return None;
+        }
         if self.code_slab_enabled && self.state_store().contains_code(H256(*code_hash)) {
             return Some(true);
         }
@@ -15706,6 +15809,8 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             .map_err(map_db_err)?;
         drop(_fence);
         Ok(Arc::new(EthrexDbHybridReadView {
+            #[cfg(target_os = "linux")]
+            follower: self.follower.clone(),
             history_view,
             state_snap,
             code_slab: store.code_slab(),
@@ -15777,6 +15882,8 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
                 ethrex_common::utils::effective_fast_cpus(),
             );
         Ok(Arc::new(EthrexDbHybridReadView {
+            #[cfg(target_os = "linux")]
+            follower: self.follower.clone(),
             history_view,
             state_snap,
             code_slab,
@@ -15849,6 +15956,12 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
 
     fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
         self.ensure_writable("create_checkpoint")?;
+        #[cfg(target_os = "linux")]
+        if self.follower.is_some() {
+            return Err(StoreError::Custom(
+                "cannot export an unverified overlay".into(),
+            ));
+        }
         // Pause and join any background `.sflt` build BEFORE taking `ckpt_lock` / `pub_fence` so
         // its sidecar save cannot deadlock against `pub_fence(exclusive)`.
         let _sflt_pause = self.auto_sflt.pause_and_join();

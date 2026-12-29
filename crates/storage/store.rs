@@ -2215,6 +2215,8 @@ impl EthrexDbIoBackend {
 /// `ETHREX_IRA_ARENA` environment variables always take precedence over values in this struct.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct EthrexDbConfig {
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    pub follower: Option<crate::instant::Follower>,
     /// EthrexDB page cache size in bytes (`ETHREXDB_CACHE_BYTES`).
     pub cache_bytes: Option<usize>,
     /// `io_uring` worker thread count (`ETHREXDB_WORKERS`).
@@ -5646,6 +5648,21 @@ pub fn tx_locations_merge(
 }
 
 impl Store {
+    pub fn instant_boot_status(&self) -> Option<serde_json::Value> {
+        self.backend.instant_boot_status()
+    }
+
+    /// An overlay is disposable. Even once its base passes verification the
+    /// node must reopen the published image before it can build.
+    pub fn require_block_production(&self) -> Result<(), StoreError> {
+        if self.instant_boot_status().is_some() {
+            return Err(StoreError::Custom(
+                "Instant Boot follower cannot build or quote payloads".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Block until the persist worker has fully processed all previously-sent
     /// `Block` messages (staged, trie-layer built, flushed, evicted).
     ///

@@ -158,7 +158,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV1 {
             &self.fork_choice_state,
             context.clone(),
             1,
-            self.payload_attributes.is_some(),
+            self.payload_attributes.is_some() || self.payload_attributes_error.is_some(),
         )
         .await?;
         reject_undecoded_payload_attributes(&new_head, &self.payload_attributes_error)?;
@@ -233,7 +233,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV2 {
             &self.fork_choice_state,
             context.clone(),
             2,
-            self.payload_attributes.is_some(),
+            self.payload_attributes.is_some() || self.payload_attributes_error.is_some(),
         )
         .await?;
         reject_undecoded_payload_attributes(&new_head, &self.payload_attributes_error)?;
@@ -319,7 +319,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV3 {
             &self.fork_choice_state,
             context.clone(),
             3,
-            self.payload_attributes.is_some(),
+            self.payload_attributes.is_some() || self.payload_attributes_error.is_some(),
         )
         .await?;
         reject_undecoded_payload_attributes(&new_head, &self.payload_attributes_error)?;
@@ -410,7 +410,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV4 {
             &self.fork_choice_state,
             context.clone(),
             4,
-            self.payload_attributes.is_some(),
+            self.payload_attributes.is_some() || self.payload_attributes_error.is_some(),
         )
         .await?;
         reject_undecoded_payload_attributes(&new_head, &self.payload_attributes_error)?;
@@ -816,6 +816,12 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
     has_payload_attributes: bool,
     wait_timeout: Duration,
 ) -> Result<(Option<NewHead>, ForkChoiceResponse), RpcErr> {
+    if has_payload_attributes {
+        context
+            .storage
+            .require_block_production()
+            .map_err(|e| RpcErr::InvalidPayloadAttributes(e.to_string()))?;
+    }
     let Some(syncer) = &context.syncer else {
         return Err(RpcErr::Internal(
             "Fork choice requested but syncer is not initialized".to_string(),

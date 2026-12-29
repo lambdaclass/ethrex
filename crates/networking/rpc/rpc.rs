@@ -4893,6 +4893,10 @@ async fn map_authrpc_requests_with_ingress(
 pub async fn map_eth_requests(req: &RpcRequest, context: RpcApiContext) -> Result<Value, RpcErr> {
     match req.method.as_str() {
         "eth_chainId" => ChainId::call(req, context).await,
+        "eth_instantBootStatus" => Ok(context
+            .storage
+            .instant_boot_status()
+            .unwrap_or(serde_json::Value::Null)),
         "eth_syncing" => Syncing::call(req, context).await,
         "eth_getBlockByNumber" => GetBlockByNumberRequest::call(req, context).await,
         "eth_getBlockByHash" => GetBlockByHashRequest::call(req, context).await,

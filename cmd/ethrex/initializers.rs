@@ -187,6 +187,9 @@ pub(crate) fn spawn_history_metrics_collector(
 
     tracker.spawn(async move {
         loop {
+            if let Some(status) = store.instant_boot_status() {
+                METRICS_DB.set_instant_boot(&status);
+            }
             if let Some(stats) = store.storage_stats() {
                 METRICS_DB.set_history_cache(
                     stats.block_cache_usage_bytes,
@@ -1757,6 +1760,33 @@ pub async fn init_l1(
     // a transient read/decode failure on a custom `--network <path>` can never collapse
     // `datadir_suffix()` to `None`.
     let genesis = network.get_genesis()?;
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    if let Some(settings) = opts.instant_boot.clone() {
+        eyre::ensure!(
+            !opts.dev
+                && !opts.skip_genesis_validation
+                && opts.ethrexdb_config.code_slab_path.is_none()
+                && std::env::var_os("ETHREXDB_CODE_SLAB_PATH").is_none(),
+            "Instant Boot requires validated L1 genesis and a managed slab"
+        );
+        let suffix = crate::cli::compute_effective_datadir_with_genesis(
+            Path::new(""),
+            &network,
+            &genesis,
+            false,
+        );
+        let epoch =
+            crate::labs_self_heal::requested_data_epoch_from_env_or_config(&opts.self_heal_config)?;
+        let initial = genesis.clone();
+        let (base, follower) = tokio::task::spawn_blocking(move || {
+            ethrex_clone::instant::prepare(&settings, initial, epoch, &suffix)
+        })
+        .await?
+        .map_err(|e| eyre::eyre!("{e:#}"))?;
+        opts.datadir = base;
+        opts.ethrexdb_config.follower = Some(follower);
+        opts.syncmode = SyncMode::Full;
+    }
     let datadir = crate::cli::compute_effective_datadir_with_genesis(
         &opts.datadir,
         &network,
@@ -1917,6 +1947,15 @@ pub async fn init_l1(
         opts.dev,
         &opts.self_heal_config,
     )?;
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    if opts.instant_boot.is_some() {
+        eyre::ensure!(
+            storage_policy.backend == "ethrexdb-pure"
+                && !storage_policy.auto_reset_on_corrupt
+                && !storage_policy.auto_reset_on_mismatch,
+            "Instant Boot requires ethrexdb-pure without automatic resets"
+        );
+    }
     let requested_backend = storage_policy.backend;
     let requested_epoch = storage_policy.data_epoch.clone();
     let auto_reset_on_mismatch = storage_policy.auto_reset_on_mismatch;

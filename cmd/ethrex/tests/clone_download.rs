@@ -535,7 +535,7 @@ fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     files
 }
 
-struct Node(Child, u16);
+struct Node(Child, u16, u16);
 
 impl Drop for Node {
     fn drop(&mut self) {
@@ -573,7 +573,7 @@ fn start(chain: &Fixture, datadir: &str, extra: &[String]) -> (Node, String) {
         .stdin(Stdio::null())
         .spawn()
         .unwrap();
-    let mut node = Node(child, auth);
+    let mut node = Node(child, auth, http);
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let text = fs::read_to_string(&log).unwrap();
@@ -1719,4 +1719,195 @@ async fn a_lack_of_file_handles_keeps_a_signed_download() {
         failed_checks += usize::from(text.contains("but checking them failed"));
     }
     panic!("the download never succeeded");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn instant_boot_follows_but_never_builds() {
+    use ethrex_rpc::types::fork_choice::PayloadAttributesV3;
+    let chain = Fixture::new(TAIL + 1).await;
+    let head = chain.head();
+    let secret = Bytes::from(vec![5; 32]);
+    fs::write(chain.path("jwt.hex"), hex::encode(&secret)).unwrap();
+    fs::write(chain.path("key.pem"), SIGNING_KEY).unwrap();
+    fs::set_permissions(chain.path("key.pem"), fs::Permissions::from_mode(0o600)).unwrap();
+    let packed = chain.run(
+        &[
+            "pack-instant",
+            "source",
+            "objects",
+            "--signing-key",
+            "key.pem",
+        ],
+        &[],
+    );
+    assert!(packed.status.success(), "{}", text(&packed));
+    let id = std::str::from_utf8(&packed.stdout).unwrap().trim();
+    let objects = chain.path("objects");
+    let settings = serde_json::json!({
+        "source":objects,"work":chain.path("work"),"manifest":id,"trusted_key":TRUSTED_KEY,
+        "history_from":SNAPSHOT,"max_bytes":1_000_000_000,
+        "anchor":{"chain_id":chain.genesis.config.chain_id,"genesis_hash":format!("{:#x}",chain.genesis.get_block().hash()),
+        "checkpoint":{"block_number":SNAPSHOT,"block_hash":format!("{:#x}",head.hash()),"state_root":format!("{:#x}",head.header.state_root)}}
+    });
+    fs::write(
+        chain.path("boot.json"),
+        serde_json::to_vec(&settings).unwrap(),
+    )
+    .unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(objects.join(id)).unwrap()).unwrap();
+    let files = manifest["files"].as_array().unwrap();
+    let object =
+        |f: &serde_json::Value| objects.join(format!("{}.pack", f["groups"][0].as_str().unwrap()));
+    let missing = object(
+        files
+            .iter()
+            .find(|f| f["name"].as_str().unwrap().ends_with("/manifest.bin"))
+            .unwrap(),
+    );
+    fs::rename(&missing, chain.path("held")).unwrap();
+    let work = chain.path("work").join(id);
+    let extra = ["--instant-boot=boot.json".into()];
+    let check = async |node: &Node| {
+        let client = EngineClient::new(&format!("http://127.0.0.1:{}", node.1), secret.clone());
+        let state = || ForkChoiceState {
+            head_block_hash: head.hash(),
+            safe_block_hash: head.hash(),
+            finalized_block_hash: head.hash(),
+        };
+        let err = client
+            .engine_forkchoice_updated_v3(
+                state(),
+                Some(PayloadAttributesV3 {
+                    timestamp: head.header.timestamp + 12,
+                    withdrawals: Some(vec![]),
+                    parent_beacon_block_root: Some(H256::zero()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("Instant Boot"), "{err:?}");
+        let err = client.engine_get_payload_v5(1).await.unwrap_err();
+        assert!(format!("{err:?}").contains("Instant Boot"), "{err:?}");
+        let response = client
+            .engine_forkchoice_updated_v3(state(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            response.payload_status.status,
+            PayloadValidationStatus::Valid
+        );
+    };
+    let (node, _) = start(&chain, "first", &extra);
+    check(&node).await;
+    use serde_json::json;
+    let jwt=jsonwebtoken::encode(&jsonwebtoken::Header::default(),&json!({"iat":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()}),&jsonwebtoken::EncodingKey::from_secret(&secret)).unwrap();
+    let http = reqwest::Client::new();
+    let rpc = async |method: &str, params: serde_json::Value| {
+        let auth = method.starts_with("engine_");
+        let port = if auth { node.1 } else { node.2 };
+        http.post(format!("http://127.0.0.1:{port}"))
+            .bearer_auth(&jwt)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+    let status = rpc("eth_instantBootStatus", json!([])).await;
+    assert_eq!(status["result"]["phase"], "Hydrating", "{status}");
+    let quote = rpc(
+        "eth_callBundle",
+        json!([{"txs":["0x01"],"blockNumber":"0x29","stateBlockNumber":"latest"}]),
+    )
+    .await;
+    assert!(quote.to_string().contains("Instant Boot"), "{quote}");
+    for version in 1..=6 {
+        let response = rpc(
+            &format!("engine_getPayloadV{version}"),
+            json!(["0x0000000000000001"]),
+        )
+        .await;
+        assert!(response.to_string().contains("Instant Boot"), "{response}");
+    }
+    let state = |hash| ForkChoiceState {
+        head_block_hash: hash,
+        safe_block_hash: head.hash(),
+        finalized_block_hash: head.hash(),
+    };
+    for version in 1..=4 {
+        let attrs = ethrex_rpc::types::fork_choice::PayloadAttributesV4::default();
+        let response = rpc(
+            &format!("engine_forkchoiceUpdatedV{version}"),
+            json!([state(head.hash()), attrs]),
+        )
+        .await;
+        assert!(response.to_string().contains("Instant Boot"), "{response}");
+    }
+    // Execute two siblings on top of the immutable checkpoint, changing
+    // canonical head twice without writing to the publisher's page cache.
+    let child = &chain.blocks[SNAPSHOT];
+    let mut sibling = child.clone();
+    sibling.header.extra_data = Bytes::from_static(b"alternate");
+    sibling.header.hash = Default::default();
+    for block in [child, &sibling] {
+        let payload = ethrex_rpc::types::payload::ExecutionPayload::from_block(block.clone(), None);
+        let res = rpc(
+            "engine_newPayloadV3",
+            json!([payload, [], block.header.parent_beacon_block_root]),
+        )
+        .await;
+        assert_eq!(res["result"]["status"], "VALID", "{res}");
+        let res = rpc(
+            "engine_forkchoiceUpdatedV3",
+            json!([state(block.hash()), null]),
+        )
+        .await;
+        assert_eq!(res["result"]["payloadStatus"]["status"], "VALID", "{res}");
+        assert_eq!(
+            rpc("eth_getBlockByNumber", json!(["latest", false])).await["result"]["hash"],
+            json!(block.hash())
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !work.join("0.bits").exists() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(node); // SIGKILL with history still incomplete
+    assert!(!work.join("verified").exists());
+    assert_eq!(
+        fs::read_to_string(work.join("phase")).unwrap(),
+        "\"Hydrating\""
+    );
+    let state = object(&files[0]);
+    fs::rename(&state, chain.path("state-held")).unwrap();
+    let (node, _) = start(&chain, "second", &extra);
+    check(&node).await; // authenticated persisted pages suffice with state offline
+    fs::rename(chain.path("held"), missing).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while fs::read_to_string(work.join("phase")).unwrap() != "\"Verified\"" {
+        assert!(
+            Instant::now() < deadline,
+            "{}",
+            fs::read_to_string(chain.path("second.log")).unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    check(&node).await;
+    drop(node);
+    let store = Store::new(
+        work.join("verified/chain-1729"),
+        EngineType::EthrexDbPureRust,
+    )
+    .unwrap();
+    store.require_block_production().unwrap();
+    assert_eq!(
+        store.inline_merkle_v2_durable_head_block(),
+        Some((SNAPSHOT as u64, head.hash(), head.header.state_root))
+    );
+    store.shutdown().await.unwrap();
 }

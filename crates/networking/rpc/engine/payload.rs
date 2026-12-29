@@ -3530,6 +3530,10 @@ fn validate_fork(timestamp: u64, fork: Fork, context: &RpcApiContext) -> Result<
 }
 
 async fn get_payload(payload_id: u64, context: &RpcApiContext) -> Result<PayloadBundle, RpcErr> {
+    context
+        .storage
+        .require_block_production()
+        .map_err(|e| RpcErr::Internal(e.to_string()))?;
     info!(
         id = %format!("{:#018x}", payload_id),
         "Requested payload with"

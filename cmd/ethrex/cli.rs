@@ -444,6 +444,10 @@ impl CLI {
 
 #[derive(ClapParser, Debug, Clone)]
 pub struct Options {
+    /// Follow from a signed snapshot without enabling payload production (Linux).
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    #[arg(long, value_name = "SETTINGS_JSON")]
+    pub instant_boot: Option<PathBuf>,
     #[arg(
         long = "network",
         value_name = "GENESIS_FILE_PATH",
@@ -1145,6 +1149,8 @@ impl Default for Options {
             network: Default::default(),
             bootnodes: Default::default(),
             datadir: Default::default(),
+            #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+            instant_boot: None,
             storage_backend: None,
             history_cache_size: None,
             code_cache_size: None,
