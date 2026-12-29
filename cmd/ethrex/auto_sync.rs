@@ -76,15 +76,22 @@ mod linux {
     use crate::{
         cli::Options,
         labs_self_heal::{
-            DatadirLock, TRANSITION_MARKER_FILENAME, detect_existing_datadir_state,
+            DatadirLock, DatadirTransitionAssessment, TRANSITION_MARKER_FILENAME,
+            detect_existing_datadir_state, is_protected_operator_filename,
             requested_data_epoch_from_env_or_config,
         },
     };
     use ethrex_clone::bootstrap::{self, Fresh, Outcome, Settings};
     use ethrex_common::types::Genesis;
     use ethrex_p2p::sync::SyncMode;
-    use ethrex_storage::configured_external_code_slab_paths_without_datadir;
-    use std::path::Path;
+    use ethrex_storage::{
+        DATADIR_LOCK_FILENAME, configured_external_code_slab_paths_without_datadir,
+        is_code_slab_disabled,
+    };
+    use std::{
+        os::unix::fs::{FileTypeExt, MetadataExt},
+        path::Path,
+    };
     use tokio::signal::unix::{SignalKind, signal};
     use tracing::{info, warn};
 
@@ -108,10 +115,8 @@ mod linux {
         if opts.skip_genesis_validation {
             return Err("--skip-genesis-validation is set".into());
         }
-        let no_slab = match std::env::var("ETHREXDB_CODE_SLAB") {
-            Ok(value) => matches!(value.trim(), "0" | "false" | "off" | "no"),
-            Err(_) => opts.ethrexdb_config.code_slab == Some(false),
-        };
+        let no_slab =
+            is_code_slab_disabled(&opts.ethrexdb_config).map_err(|err| err.to_string())?;
         let external = configured_external_code_slab_paths_without_datadir(&opts.ethrexdb_config);
         if no_slab || !external.map_err(|err| err.to_string())?.is_empty() {
             return Err("snapshots need the default storage of bytecode".into());
@@ -125,29 +130,45 @@ mod linux {
         })
     }
 
-    /// Whether there is nothing in the datadir that a node has ever synced or is about to reset.
+    /// Whether there is nothing in the datadir but what an operator puts there, such as the node's
+    /// key. Everything else can belong to a database, or to someone.
     fn is_fresh(datadir: &Path) -> eyre::Result<bool> {
-        Ok(!datadir.join(TRANSITION_MARKER_FILENAME).try_exists()?
-            && detect_existing_datadir_state(datadir)? == (None, None, false))
+        if detect_existing_datadir_state(datadir)? != (None, None, false) {
+            return Ok(false);
+        }
+        for entry in std::fs::read_dir(datadir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let expected = name.to_str().is_some_and(|name| {
+                name != TRANSITION_MARKER_FILENAME && is_protected_operator_filename(name)
+            });
+            let kind = entry.file_type()?;
+            if !(kind.is_socket() || (kind.is_file() && expected)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Fill a fresh datadir from a snapshot, if `auto` and everything speaks for it. Returns whether
-    /// it may have changed, and then holds the lock on the new one. `lock` is the lock on it.
+    /// it may have changed. `assessment` is what the startup would do with it, and `lock` the
+    /// lock on it, which stays valid.
     pub async fn bootstrap(
         auto: bool,
         opts: &Options,
         datadir: &Path,
         genesis: &Genesis,
-        lock: &mut Option<DatadirLock>,
+        assessment: Option<&DatadirTransitionAssessment>,
+        lock: Option<&DatadirLock>,
     ) -> eyre::Result<bool> {
         // Only a datadir on disk has one.
-        if lock.is_none() {
+        let Some(lock) = lock else {
             return Ok(false);
-        }
+        };
         let reason = if !auto || opts.dev {
             None
-        } else if !is_fresh(datadir)? {
-            Some("the datadir holds a database already".to_owned())
+        } else if assessment != Some(&DatadirTransitionAssessment::Ready) || !is_fresh(datadir)? {
+            Some("the datadir holds a database already, or something else".to_owned())
         } else {
             match settings(opts) {
                 Ok(settings) => return clone(settings, opts, datadir, genesis, lock).await,
@@ -170,7 +191,7 @@ mod linux {
         opts: &Options,
         datadir: &Path,
         genesis: &Genesis,
-        lock: &mut Option<DatadirLock>,
+        lock: &DatadirLock,
     ) -> eyre::Result<bool> {
         let policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
             datadir,
@@ -229,8 +250,14 @@ mod linux {
             }
         }
         // Another directory may be in its place now, also after a late error.
-        drop(lock.take());
-        *lock = Some(DatadirLock::try_acquire(datadir)?);
+        let (held, there) = (
+            lock.lock_file().metadata()?,
+            std::fs::metadata(datadir.join(DATADIR_LOCK_FILENAME))?,
+        );
+        eyre::ensure!(
+            (held.dev(), held.ino()) == (there.dev(), there.ino()),
+            "the lock of the datadir changed while starting from a snapshot"
+        );
         Ok(true)
     }
 
@@ -291,12 +318,22 @@ mod linux {
             assert!(is_fresh(tmp.path()).unwrap());
             std::fs::write(tmp.path().join("node.key"), "key").unwrap();
             assert!(is_fresh(tmp.path()).unwrap());
-            for name in [TRANSITION_MARKER_FILENAME, "metadata.json", "ethrexdb.dat"] {
+            for name in [
+                TRANSITION_MARKER_FILENAME,
+                "metadata.json",
+                "ethrexdb.dat",
+                "ethrexdb.dat.lidx",
+                "rollup_store.sqlite",
+                "LOCK",
+                "notes.txt",
+            ] {
                 let path = tmp.path().join(name);
                 std::fs::write(&path, "{}").unwrap();
                 assert!(!is_fresh(tmp.path()).unwrap_or(false), "{name}");
                 std::fs::remove_file(path).unwrap();
             }
+            std::os::unix::fs::symlink("elsewhere", tmp.path().join("nodekey")).unwrap();
+            assert!(!is_fresh(tmp.path()).unwrap());
         }
     }
 }

@@ -26,13 +26,13 @@ trustless = false       # true: never start from a snapshot
 Each step can only lead to snap sync or to the next step. The node logs its decision with the reason,
 or with the estimate.
 
-1. **A fresh datadir.** It holds no database, no trace of one and no directories. A node that has ever
+1. **A fresh datadir.** It holds nothing but what an operator puts there, such as the node key. A node that has ever
    synced here, also partly, never looks for a snapshot again.
 2. **Trust.** `--snapshot.url` and `--snapshot.key` are set, `--trustless` is not.
 3. **Preflight.** The newest snapshot with a valid signature by that key is taken if its chain
    configuration (genesis, chain ID, forks) and data epoch fit, its block is final, it is at most
    `--snapshot.max-age` hours old, there is room for it, and the file system can replace the datadir
-   in one step. Requests have short timeouts and one more try.
+   in one step. All of this has to be done within ten seconds.
 4. **Speed.** For at most four seconds the node downloads chunks as fast as a clone would. It
    compares
    - clone: missing bytes / measured speed + 2.05 s per GB for checks and opening + 64 ms for each
@@ -64,7 +64,8 @@ started again with an empty datadir and `--trustless`.
 
 Everything happens in `.ethrex-clone-download-<name>` next to the datadir, which only its owner can
 enter. The finished database replaces the datadir with one exchange of two directories. The node key
-and other files are copied before, and open sockets move after it. So at any moment the datadir is
+and other files are copied before, and open sockets move after it. The lock file stays the same file,
+so the datadir is locked all the time. So at any moment the datadir is
 either as it was or complete.
 
 | Event | Then |
@@ -73,7 +74,7 @@ either as it was or complete.
 | The process is stopped or killed during the download or the checks | The next start decides again, and what is there already counts. A snapshot that is too old by then is replaced by the newest |
 | Killed after the exchange, or after snap sync has begun | The datadir holds a database, so it is used. Leftovers are deleted |
 | Restarted with `--trustless`, another `--syncmode` or without a source | Leftovers are deleted |
-| The staging directory belongs to a manual `ethrex clone download` | It is left alone, and snap sync starts |
+| A directory of that name was not made by `auto`, or holds anything unknown | It is left alone, and snap sync starts |
 
 The node opens its RPC and P2P ports after a clone, not during it. A consensus client keeps trying to
 connect. Health checks need enough time for the download.

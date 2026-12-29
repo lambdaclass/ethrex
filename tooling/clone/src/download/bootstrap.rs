@@ -4,7 +4,6 @@
 //! The datadir changes in one step, when everything has been checked. Until then all work happens
 //! in the staging directory next to it. Whatever goes wrong, the datadir is as it was and the node
 //! can use snap sync.
-use super::source::Quick;
 use super::{
     Download, HttpSource, Node, Ready, Sidecar, Staging, Trust, complete, prepare, printable,
 };
@@ -24,10 +23,25 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// Marks a staging directory as made here, and not by `ethrex clone download`.
+/// Marks a staging directory as made here, and not by `ethrex clone download` or anyone else.
 const AUTO: &str = "auto";
+const AUTO_TEXT: &str = "Made by ethrex --syncmode auto, version 1. It deletes this directory.\n";
+/// Everything that a marked directory can hold, beside temporary files.
+const CONTENTS: [&str; 9] = [
+    AUTO,
+    "lock",
+    "manifest",
+    "rejected",
+    "publishing",
+    "archive",
+    "build",
+    "exchange-1",
+    "exchange-2",
+];
 const JOBS: usize = 16;
 
+/// Time to find a snapshot, with all requests to the source and to beacon nodes.
+const PREFLIGHT: Duration = Duration::from_secs(10);
 /// The probe measures for this long, without the part in which connections speed up.
 const PROBE: Duration = Duration::from_secs(4);
 const WARM_UP: Duration = Duration::from_secs(1);
@@ -106,8 +120,8 @@ impl Estimate {
             } else {
                 wire_bytes as f64 / bytes_per_second.max(0.0) + work_seconds
             },
-            snap_sync_seconds: snap_sync_seconds.map_or_else(
-                || SNAP_START_SECONDS + gigabytes * SNAP_SECONDS_PER_GB,
+            snap_sync_seconds: snap_sync_seconds.map_or(
+                SNAP_START_SECONDS + gigabytes * SNAP_SECONDS_PER_GB,
                 |seconds| seconds as f64,
             ),
         }
@@ -125,8 +139,8 @@ impl Estimate {
 
 #[derive(Debug)]
 pub enum Outcome {
-    /// The datadir now holds the snapshot. It is another directory than before, so locks on the
-    /// old one have to be taken again.
+    /// The datadir now holds the snapshot. It is another directory than before, with the same lock
+    /// file.
     Cloned(serde_json::Value),
     /// The datadir is unchanged, and nothing is left next to it.
     SnapSync(String),
@@ -155,8 +169,32 @@ pub fn clean_up(datadir: &Path) -> Result<bool> {
     if fs::symlink_metadata(path.join(AUTO)).is_err() {
         return Ok(false);
     }
-    Staging::open(path)?.delete()?;
+    let staging = Staging::open(path)?;
+    ensure!(is_ours(&staging)?, "{NOT_OURS}: {}", staging.path.display());
+    staging.delete()?;
     Ok(true)
+}
+
+const NOT_OURS: &str = "a directory that --syncmode auto did not make is in the way";
+
+/// Whether this code made the locked staging directory, and nobody put anything else in it.
+fn is_ours(staging: &Staging) -> Result<bool> {
+    if fs::symlink_metadata(staging.join(AUTO)).is_ok_and(|meta| meta.is_file())
+        && staging.read(AUTO)?.as_deref() == Some(AUTO_TEXT)
+    {
+        for entry in fs::read_dir(&staging.path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let known = name
+                .to_str()
+                .is_some_and(|name| CONTENTS.contains(&name) || name.starts_with(".tmp"));
+            if !known || entry.file_type()?.is_symlink() {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn in_staging(
@@ -165,14 +203,17 @@ fn in_staging(
     starting: &(dyn Fn(&Estimate) + Sync),
 ) -> Result<Outcome> {
     let path = Staging::path_for(fresh.datadir)?;
-    let exists = |name: &str| fs::symlink_metadata(path.join(name)).is_ok();
-    ensure!(
-        exists(AUTO) || !exists("manifest"),
-        "{} belongs to an unfinished `ethrex clone download`",
-        path.display()
-    );
+    let is_new = fs::symlink_metadata(&path).is_err();
     let staging = Staging::open(path.clone())?;
-    staging.write(AUTO, "")?;
+    // Another process can have made it in the meantime, but then it held the lock first and has
+    // left more than that.
+    let only_lock = || -> Result<bool> { Ok(fs::read_dir(&staging.path)?.count() == 1) };
+    if is_new && only_lock()? {
+        staging.write(AUTO, AUTO_TEXT)?;
+    }
+    ensure!(is_ours(&staging)?, "{NOT_OURS}: {}", path.display());
+    // A process that ended just before the exchange has linked the datadir's lock.
+    staging.remove(&format!("archive/{DATADIR_LOCK_FILENAME}"))?;
     let result = attempt(settings, fresh, starting, &staging);
     // Snap sync needs the space, and the old datadir is in there after a success.
     if let Err(err) = staging.delete() {
@@ -205,18 +246,24 @@ fn attempt(
         jobs: JOBS,
         discard_partial: false,
     };
-    let trust = if settings.beacon_urls.is_empty() {
+    let until = Instant::now() + PREFLIGHT;
+    let mut trust = if settings.beacon_urls.is_empty() {
         Trust::Publisher
     } else {
         Trust::new(&args)?
     };
+    if let Trust::Beacon(nodes) = &mut trust {
+        for node in nodes {
+            node.set_deadline(until);
+        }
+    }
     let source = HttpSource::new(&settings.url)?;
     let node = Node {
         genesis: fresh.genesis,
         data_epoch: fresh.data_epoch.clone(),
         epoch_requested: fresh.epoch_requested,
     };
-    let quick = source.quick()?;
+    let quick = source.until(until);
     let mut ready = prepare(&args, &trust, &quick, &node, staging);
     if ready.is_err() && staging.read("manifest")?.is_some() {
         // The unfinished snapshot may be too old by now. Start over with the newest.
@@ -233,7 +280,7 @@ fn attempt(
             ready.files.iter().map(|file| file.bytes).sum(),
             ready.missing,
         ),
-        measure_speed(&quick, &ready),
+        measure_speed(&source, &ready),
         settings.snap_sync_seconds,
     );
     if !estimate.clone_is_faster() {
@@ -242,12 +289,14 @@ fn attempt(
         )));
     }
     starting(&estimate);
-    let limit = Some(estimate.fetch_limit());
+    let limit = estimate.fetch_limit();
+    let source = source.until(Instant::now() + limit);
+    let limit = Some(limit);
     complete(&args, &source, &node, staging, &ready, limit, &replace).map(Outcome::Cloned)
 }
 
 /// Bytes per second that the source delivers to as many connections as the download uses.
-fn measure_speed(source: &Quick, ready: &Ready) -> f64 {
+fn measure_speed(source: &HttpSource, ready: &Ready) -> f64 {
     let ids: Vec<&String> = ready
         .files
         .iter()
@@ -261,6 +310,7 @@ fn measure_speed(source: &Quick, ready: &Ready) -> f64 {
     let read = || *arrivals.lock().unwrap_or_else(|err| err.into_inner());
     let start = Instant::now();
     let until = start + PROBE;
+    let source = source.until(until);
     let arrived = |bytes| {
         let mut arrivals = arrivals.lock().unwrap_or_else(|err| err.into_inner());
         *arrivals = (arrivals.0 + bytes, start.elapsed());
@@ -271,7 +321,7 @@ fn measure_speed(source: &Quick, ready: &Ready) -> f64 {
                 while Instant::now() < until {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some(id) = ids.get(index) else { break };
-                    if let Err(err) = source.probe(id, until, &arrived) {
+                    if let Err(err) = source.probe(id, &arrived) {
                         eprintln!("clone: probe: {}", printable(err));
                         break;
                     }
@@ -352,6 +402,12 @@ fn replace(build: &Path, datadir: &Path) -> Result<()> {
             copy.sync_all()?;
         }
     }
+    // The caller keeps its lock, and so does everyone who has the file open: it stays the same file.
+    fs::remove_file(build.join(DATADIR_LOCK_FILENAME))?;
+    fs::hard_link(
+        datadir.join(DATADIR_LOCK_FILENAME),
+        build.join(DATADIR_LOCK_FILENAME),
+    )?;
     File::open(build)?.sync_all()?;
     renameat_with(CWD, build, CWD, datadir, RenameFlags::EXCHANGE)
         .context("publish the datadir")?;
@@ -430,6 +486,35 @@ mod tests {
     }
 
     #[test]
+    fn only_its_own_leftovers_are_deleted() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let datadir = tmp.path().join("node");
+        let path = Staging::path_for(&datadir)?;
+        assert!(!clean_up(&datadir)?);
+        let make = |name: &str, text: &str| -> Result<()> {
+            let staging = Staging::open(path.clone())?;
+            staging.write(name, text)
+        };
+        // Whatever is not surely ours stays, with or without a file of that name.
+        make("precious", "mine")?;
+        assert!(!clean_up(&datadir)?);
+        make(AUTO, "mine too")?;
+        assert!(clean_up(&datadir).is_err());
+        make(AUTO, AUTO_TEXT)?;
+        assert!(clean_up(&datadir).is_err());
+        assert_eq!(fs::read(path.join("precious"))?, b"mine");
+        fs::remove_file(path.join("precious"))?;
+        std::os::unix::fs::symlink(tmp.path(), path.join("archive"))?;
+        assert!(clean_up(&datadir).is_err());
+        fs::remove_file(path.join("archive"))?;
+        fs::create_dir(path.join("archive"))?;
+        fs::write(path.join("archive/ethrexdb.dat"), "")?;
+        assert!(clean_up(&datadir)?);
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
     fn a_datadir_is_replaced_with_its_small_files() -> Result<()> {
         use std::os::unix::net::{UnixListener, UnixStream};
         let tmp = tempfile::tempdir()?;
@@ -438,13 +523,18 @@ mod tests {
         fs::create_dir(&build)?;
         fs::write(build.join("ethrexdb.dat"), "new")?;
         fs::write(build.join(DATADIR_LOCK_FILENAME), "new")?;
-        fs::write(datadir.join(DATADIR_LOCK_FILENAME), "")?;
+        fs::write(datadir.join(DATADIR_LOCK_FILENAME), "old")?;
+        let lock = File::open(datadir.join(DATADIR_LOCK_FILENAME))?;
+        lock.lock()?;
         fs::write(datadir.join("node.key"), "secret")?;
         fs::set_permissions(datadir.join("node.key"), fs::Permissions::from_mode(0o600))?;
         let _listener = UnixListener::bind(datadir.join("node.sock"))?;
         replace(&build, &datadir)?;
         assert_eq!(fs::read(datadir.join("ethrexdb.dat"))?, b"new");
-        assert_eq!(fs::read(datadir.join(DATADIR_LOCK_FILENAME))?, b"new");
+        // Still locked.
+        assert_eq!(fs::read(datadir.join(DATADIR_LOCK_FILENAME))?, b"old");
+        let again = File::open(datadir.join(DATADIR_LOCK_FILENAME))?;
+        assert!(again.try_lock().is_err());
         assert_eq!(fs::read(datadir.join("node.key"))?, b"secret");
         let mode = fs::metadata(datadir.join("node.key"))?.permissions().mode();
         assert_eq!(mode & 0o777, 0o600);

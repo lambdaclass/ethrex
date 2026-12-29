@@ -460,6 +460,12 @@ pub fn configured_external_code_slab_paths_with_config_opts(
     }
 }
 
+/// Whether the environment or the config file turns the bytecode file off.
+#[cfg(feature = "ethrexdb")]
+pub fn is_code_slab_disabled(config: &EthrexDbConfig) -> Result<bool, error::StoreError> {
+    backend::ethrexdb_hybrid::is_code_slab_disabled(config)
+}
+
 /// Returns configured external CodeSlab paths (`ETHREXDB_CODE_SLAB_PATH` / `[storage.ethrexdb]`)
 /// plus `.cidx` / `.cidx.tmp` sibling index paths WITHOUT touching any datadir on disk (safe for
 /// `--datadir memory` exports). Preserves exact filename whitespace, using `.trim().is_empty()`

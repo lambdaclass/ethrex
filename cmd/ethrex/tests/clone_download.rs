@@ -1899,7 +1899,10 @@ async fn a_node_that_cannot_clone_uses_snap_sync() {
         // Running and answering.
         drop(start(&chain, name, args));
         let found = log(&chain, name);
-        assert!(found.contains(reason), "{name}: {found}");
+        assert!(
+            reason.split('|').any(|reason| found.contains(reason)),
+            "{name}: {found}"
+        );
         assert!(
             !found.contains("started from a snapshot"),
             "{name}: {found}"
@@ -1980,15 +1983,52 @@ async fn a_node_that_cannot_clone_uses_snap_sync() {
 
     // A datadir with a directory in it is not one that this may replace.
     fs::create_dir_all(chain.path("full/chain-1729/mine")).unwrap();
-    check("full", &auto(&server), "is in the way");
+    check("full", &auto(&server), "or something else");
     assert!(chain.path("full/chain-1729/mine").exists());
     // An unfinished manual download is left alone.
     let manual = staging(&chain, "manual");
     fs::create_dir_all(&manual).unwrap();
-    fs::write(manual.join("manifest"), "mine").unwrap();
-    drop(start(&chain, "manual", &auto(&server)));
-    assert!(log(&chain, "manual").contains("unfinished `ethrex clone download`"));
-    assert!(manual.join("manifest").exists());
+    fs::set_permissions(&manual, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(manual.join("node.key"), "mine").unwrap();
+    for name in ["manifest", "auto"] {
+        fs::write(manual.join(name), "mine").unwrap();
+        fs::remove_dir_all(chain.path("manual/chain-1729")).ok();
+        drop(start(&chain, "manual", &auto(&server)));
+        assert!(log(&chain, "manual").contains("did not make is in the way"));
+        assert_eq!(fs::read(manual.join("node.key")).unwrap(), b"mine");
+    }
+    // What the startup refuses is refused before a download.
+    let refused = chain.path("rollup/chain-1729");
+    fs::create_dir_all(&refused).unwrap();
+    fs::write(refused.join("rollup_store.sqlite"), "").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ethrex"))
+        .current_dir(chain.tmp.path())
+        .env_clear()
+        .env("HOME", chain.tmp.path())
+        .args(["--network", "genesis.json", "--datadir", "rollup"])
+        .args(["--authrpc.jwtsecret", "jwt.hex", "--p2p.addr", "127.0.0.1"])
+        .args(
+            ["authrpc", "http", "p2p", "discovery"].map(|n| format!("--{n}.port={}", free_port())),
+        )
+        .args(auto(&server))
+        .output()
+        .unwrap();
+    failed(output.clone(), "L2");
+    assert!(!text(&output).contains("looking for a snapshot"));
+    assert_eq!(fs::read_dir(refused).unwrap().count(), 2);
+
+    // Servers that accept requests and never answer do not hold the node.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", silent.local_addr().unwrap());
+    let started = Instant::now();
+    check("silent", &auto(&address), "out of time|timed out");
+    let beacon = with(&format!("--snapshot.beacon-url={address}"));
+    check("silent-beacon", &beacon, "snap sync");
+    assert!(
+        started.elapsed() < Duration::from_secs(40),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 /// Old snapshots are not used, however fast they are.
