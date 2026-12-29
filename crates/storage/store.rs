@@ -2230,6 +2230,10 @@ pub fn code_cache_size_for(memory_limit: Option<usize>) -> u64 {
 /// kind, on a host with this memory limit, with `archive` attached to it.
 fn default_cache_budgets(
     engine_type: EngineType,
+    #[cfg_attr(
+        not(any(feature = "rocksdb", feature = "ethrexdb")),
+        allow(unused_variables)
+    )]
     memory_limit: Option<usize>,
     #[cfg_attr(not(feature = "ethrexdb"), allow(unused_variables))] archive: Option<
         &dyn crate::archive::ArchiveBackend,
