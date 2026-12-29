@@ -2087,7 +2087,7 @@ async fn what_a_start_needs_is_checked_before_it() {
     use ethrex_storage::{
         api::{
             StorageBackend,
-            tables::{BODIES, CANONICAL_BLOCK_HASHES, CHAIN_DATA},
+            tables::{BODIES, CANONICAL_BLOCK_HASHES, CHAIN_DATA, MISC_VALUES},
         },
         backend::pure_rust_history::EthrexDbChainHistory,
         offline_import::HistoryArchive,
@@ -2133,6 +2133,26 @@ async fn what_a_start_needs_is_checked_before_it() {
     drop(history);
     let found = HistoryArchive::open(&dir).unwrap().verify_pointers();
     assert!(found.is_err());
+
+    // Nor does one get past the mark of a reorg, or a damaged list of free pages.
+    let dir = damaged("mark", BODIES, vec![1]);
+    let history = EthrexDbChainHistory::open(&dir, 1024 * 1024).unwrap();
+    let mut tx = history.begin_write().unwrap();
+    tx.put(MISC_VALUES, b"deep_reorg_marker", &[1]).unwrap();
+    tx.commit().unwrap();
+    history.flush().unwrap();
+    drop(history);
+    let start = |dir: &Path| HistoryArchive::open(dir).unwrap().verify_start(dir);
+    let found = start(&dir).unwrap_err().to_string();
+    assert!(found.contains("deep_reorg_marker"), "{found}");
+    let dir = damaged("free", BODIES, vec![1]);
+    start(&dir).unwrap();
+    forge_roots(&dir.join("ethrexdb.dat"), |root| {
+        // Any page that is no list.
+        root.free_list_head = root.physical_root;
+    });
+    let found = start(&dir).unwrap_err().to_string();
+    assert!(found.contains("free-list"), "{found}");
 
     // Claimed history has to be there, also below the earliest block that the database names.
     let dir = damaged("gap", BODIES, chain.blocks[9].hash().encode_to_vec());

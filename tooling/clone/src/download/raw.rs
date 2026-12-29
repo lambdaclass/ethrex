@@ -78,7 +78,10 @@ pub(super) fn adopt_unchecked(
     prepare(dir, files)?;
     let (store, anchor) = bundle::mount_unchecked(dir).context(UNSURE)?;
     HistoryArchive::open(dir)
-        .and_then(|history| history.verify_replay_tail((target.header.number, target.hash)))
+        .and_then(|history| {
+            history.verify_start(dir)?;
+            history.verify_replay_tail((target.header.number, target.hash))
+        })
         .context(UNSURE)?;
     // The newest blocks, which clients need. The others can be many.
     let recent = target.header.number.saturating_sub(RECENT);

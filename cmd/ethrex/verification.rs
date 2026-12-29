@@ -304,13 +304,13 @@ pub fn blame_snapshot(datadir: &Path, error: &str) {
     }
 }
 
-/// History and bytecode, which a start reads before anything else. Their own files, whatever the settings
+/// What a start reads before the checks can run. Their own files, whatever the settings
 /// say.
 fn check_files(datadir: &Path) -> Result<(), StoreError> {
     use ethrex_storage::{ETHREXDB_CODE_FILENAME, offline_import::HistoryArchive};
     ethrex_storage::verify_pure_rust_history_readonly(datadir)?;
     let history = HistoryArchive::open(datadir)?;
-    history.verify_pointers()?;
+    history.verify_start(datadir)?;
     history.verify_code(&datadir.join(ETHREXDB_CODE_FILENAME))
 }
 

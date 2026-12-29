@@ -284,7 +284,21 @@ pub struct HistoryArchive {
 }
 
 impl HistoryArchive {
-    /// Whether the numbers that every start reads are numbers.
+    /// Everything that a start reads before the checks of a node can run, apart from the bytecode: the rows
+    /// of [`Self::verify_pointers`], and the roots and the free list of the state file. Quick.
+    #[cfg(feature = "ethrexdb")]
+    pub fn verify_start(&self, datadir: &Path) -> Result<(), StoreError> {
+        use crate::EthrexDbStateIntegrity::{CorruptResettable, HardError, Ok as Intact};
+        self.verify_pointers()?;
+        match crate::validate_ethrexdb_state_file_readonly(datadir) {
+            Intact { head: Some(_) } => Ok(()),
+            Intact { head: None } => Err(StoreError::Custom("there is no state".into())),
+            CorruptResettable { reason } | HardError { reason } => Err(StoreError::Custom(reason)),
+        }
+    }
+
+    /// Whether the numbers that every start reads are numbers, and no mark of something unfinished is there
+    /// that a snapshot cannot have.
     pub fn verify_pointers(&self) -> Result<(), StoreError> {
         for index in [
             ChainDataIndex::EarliestBlockNumber,
@@ -300,6 +314,15 @@ impl HistoryArchive {
         }
         if let Some(raw) = self.small.get(MISC_VALUES, FLUSHED_UPTO_KEY)? {
             crate::store::decode_flushed_upto(&raw)?;
+        }
+        for mark in [
+            crate::reorg_marker::DEEP_REORG_MARKER_KEY,
+            crate::store::SNAP_RECOVERY_IN_PROGRESS_KEY,
+        ] {
+            if self.small.get(MISC_VALUES, mark)?.is_some() {
+                let mark = String::from_utf8_lossy(mark);
+                return Err(invalid(format!("it has the mark {mark}")));
+            }
         }
         Ok(())
     }
@@ -331,7 +354,6 @@ impl HistoryArchive {
     pub fn verify_replay_tail(&self, durable: (BlockNumber, H256)) -> Result<(), StoreError> {
         use crate::store::{decode_block_number, decode_flushed_upto};
         const PART: u64 = 256;
-        self.verify_pointers()?;
         let view = self.view.as_ref();
         let tip = view
             .get(
