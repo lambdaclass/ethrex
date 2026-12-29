@@ -40,7 +40,6 @@ import contextlib
 import dataclasses
 import fcntl
 import functools
-import http.server
 import io
 import json
 import os
@@ -66,12 +65,15 @@ from typing import Any, Iterator, Optional
 
 from publish_archive_snapshot import (
     MAX_MANIFEST_BYTES,
+    MAX_RPC_BYTES,
     NEEDS_MAKE,
     RPC_VARIABLE,
     RedactingParser,
     make_with_reference_rpc,
+    read_answer,
     redact,
     scrubbed_environ,
+    serve_http,
     url_secrets,
 )
 
@@ -483,19 +485,18 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
-        return None
-
-
 def http_get_json(url: str, timeout: int = 30) -> dict[str, Any]:
     """The JSON at ``url``, up to the size a client takes. Redirects count as failures."""
     req = urllib.request.Request(url, headers={"User-Agent": "ethrex-archive-multisync/1.0"})
-    with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as resp:
-        body = resp.read(MAX_MANIFEST_BYTES + 1)
-    if len(body) > MAX_MANIFEST_BYTES:
-        raise RuntimeError(f"the answer is over {MAX_MANIFEST_BYTES} bytes")
-    return json.loads(body.decode("utf-8"))
+    return json.loads(read_answer(req, MAX_MANIFEST_BYTES, timeout).decode("utf-8"))
+
+
+class RpcError(RuntimeError):
+    """The error that an RPC server answered with."""
+
+    def __init__(self, call: str, error: Any) -> None:
+        super().__init__(f"RPC {call} error: {error}")
+        self.code = error.get("code") if isinstance(error, dict) else None
 
 
 def rpc_call(url: str, method: str, params: Optional[list[Any]] = None, timeout: int = 120) -> Any:
@@ -510,10 +511,9 @@ def rpc_call(url: str, method: str, params: Optional[list[Any]] = None, timeout:
             "User-Agent": "ethrex-archive-multisync/1.0",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
+    body = json.loads(read_answer(req, MAX_RPC_BYTES, timeout).decode("utf-8"))
     if "error" in body and body["error"] is not None:
-        raise RuntimeError(f"RPC {method}({params}) error: {body['error']}")
+        raise RpcError(f"{method}({params})", body["error"])
     return body.get("result")
 
 
@@ -745,13 +745,21 @@ class ValidationReport:
     proof_checks: int = 0
     history_checks: int = 0
     reference_matches: int = 0
-    # None when no two blocks after Cancun could be compared.
+    # None when it was not checked, and then the next field says why.
     temporal_isolation_passed: Optional[bool] = None
+    temporal_isolation_skipped: str = ""
     restart_recovery_sec: Optional[float] = None
     post_restart_checks: int = 0
     archive_stats_summary: str = ""
     failures: list[str] = field(default_factory=list)
     timings_sec: dict[str, float] = field(default_factory=dict)
+
+
+def isolation_outcome(validation: dict[str, Any]) -> str:
+    """What a :class:`ValidationReport`, as a dictionary, says of temporal isolation."""
+    if validation.get("temporal_isolation_passed") is None:
+        return f"skipped ({validation.get('temporal_isolation_skipped') or 'not reached'})"
+    return "passed" if validation["temporal_isolation_passed"] else "FAILED"
 
 
 def history_requested(history_profile: Optional[str]) -> bool:
@@ -805,21 +813,51 @@ def check_history_capability(caps: Any, name: str, expected_oldest: Optional[int
         raise ValueError(f"oldestBlock={oldest} != expected {expected_oldest}")
 
 
-def check_block_transactions(raw_block: bytes, block: dict[str, Any]) -> None:
-    """Raise unless the RLP-encoded `raw_block` is `block` and holds the transactions that its
-    header commits to."""
+# Where the header of a block, as a list, has what `eth_getBlockByNumber` calls by these names.
+HEADER_FIELDS = {
+    "parentHash": 0,
+    "stateRoot": 3,
+    "transactionsRoot": 4,
+    "receiptsRoot": 5,
+    "logsBloom": 6,
+}
+
+
+def manifest_block_hashes(segments: list[dict[str, Any]]) -> dict[int, bytes]:
+    """The block hashes that the manifest gives for its chain-history `segments`: of the first and
+    the last block of each, and of the one before it."""
+    hashes: dict[int, bytes] = {}
+    for segment in segments:
+        first, last = int(segment["from_block"]), int(segment["to_block"])
+        for block, name in ((first - 1, "parent_hash"), (first, "first_hash"), (last, "block_hash")):
+            found = parse_data(segment[name])
+            if block >= 0 and hashes.setdefault(block, found) != found:
+                raise ValueError(f"the manifest has two hashes for block {block}")
+    return hashes
+
+
+def check_block_transactions(raw_block: bytes, block: dict[str, Any]) -> list[Any]:
+    """The header of the RLP-encoded `raw_block`. Raise unless its hash is the one of `block`, it
+    has the fields that `block` shows, and it commits to the transactions of both."""
     header, txs = rlp_decode(raw_block)[:2]
     if keccak256(rlp_encode(header)) != parse_data(block["hash"]):
         raise ValueError(f"the raw block is not block {block['hash']}")
+    for name, index in HEADER_FIELDS.items():
+        if header[index] != parse_data(block[name]):
+            raise ValueError(f"{name} {block[name]} != raw header 0x{header[index].hex()}")
     # A legacy transaction is a list, any other one a string that holds its envelope.
     payloads = [tx if isinstance(tx, bytes) else rlp_encode(tx) for tx in txs]
     root = compute_ordered_trie_root(payloads)
-    if not root == header[4] == parse_data(block["transactionsRoot"]):
+    if root != header[4]:
         raise ValueError(
             f"reconstructed transactionsRoot 0x{root.hex()} != header {block['transactionsRoot']}"
         )
     if len(payloads) != len(block["transactions"]):
         raise ValueError(f"{len(payloads)} raw transactions != {len(block['transactions'])}")
+    for index, (payload, tx) in enumerate(zip(payloads, block["transactions"])):
+        if keccak256(payload) != parse_data(tx["hash"]):
+            raise ValueError(f"transaction {index} is 0x{keccak256(payload).hex()}, not {tx['hash']}")
+    return header
 
 
 def verify_chain_history_heights(
@@ -828,11 +866,14 @@ def verify_chain_history_heights(
     timeout: int,
     expected_oldest: Optional[int] = None,
     oldest_state: int = 0,
+    expected_hashes: Optional[dict[int, bytes]] = None,
 ) -> tuple[int, list[str]]:
     """Independently verify transactionsRoot, receiptsRoot, and logs blooms, tx lookups,
     eth_getLogs parity, debug_traceBlockByNumber of one block, eth_capabilities, and EIP-4444
     boundary refusal (`4444`) below `expected_oldest`. Ommers and withdrawals are not checked.
-    The block traced is one after `oldest_state`, since it runs on the state before it."""
+    The block traced is one after `oldest_state`, since it runs on the state before it.
+    Everything is checked against the raw header of the block, whose hash has to be the one in
+    `expected_hashes`, if it is there: a block of another chain would agree with itself."""
     checks = 0
     failures: list[str] = []
     traceable: list[tuple[int, int]] = []
@@ -864,13 +905,27 @@ def verify_chain_history_heights(
                 failures.append(
                     f"EIP-4444 boundary violation: {method}({pruned_blk}) succeeded below oldestBlock={expected_oldest}"
                 )
-            except RuntimeError as exc:
-                if "'code': 4444" not in str(exc) and '"code": 4444' not in str(exc):
+            except Exception as exc:
+                code = exc.code if isinstance(exc, RpcError) else None
+                if type(code) is int and code == 4444:
+                    checks += 1
+                else:
                     failures.append(
                         f"EIP-4444 boundary error mismatch for {method}({pruned_blk}): {exc}"
                     )
-                else:
-                    checks += 1
+
+    # Where every segment starts and ends, wherever the blocks below are sampled from.
+    expected_hashes = expected_hashes or {}
+    for blk, expected in sorted(expected_hashes.items()):
+        if blk < (expected_oldest or 0):
+            continue
+        try:
+            raw_header = parse_data(rpc_call(rpc_url, "debug_getRawHeader", [hex(blk)], timeout=timeout))
+            if keccak256(raw_header) != expected:
+                raise ValueError(f"0x{keccak256(raw_header).hex()} != manifest 0x{expected.hex()}")
+            checks += 1
+        except Exception as exc:
+            failures.append(f"history header {blk}: {exc}")
 
     for blk in heights:
         bhex = hex(blk)
@@ -882,10 +937,15 @@ def verify_chain_history_heights(
             txs = block["transactions"]
             raw_block = rpc_call(rpc_url, "debug_getRawBlock", [bhex], timeout=timeout)
             try:
-                check_block_transactions(parse_data(raw_block), block)
+                header = check_block_transactions(parse_data(raw_block), block)
+                expected = expected_hashes.get(blk)
+                if expected is not None and parse_data(block["hash"]) != expected:
+                    raise ValueError(f"{block['hash']} != manifest 0x{expected.hex()}")
                 checks += 1
             except ValueError as exc:
+                # Nothing else in the answers can be told right from wrong without its header.
                 failures.append(f"history block {blk}: {exc}")
+                continue
             receipts = rpc_call(rpc_url, "eth_getBlockReceipts", [bhex], timeout=timeout)
             if receipts is None or len(receipts) != len(txs):
                 failures.append(
@@ -896,15 +956,13 @@ def verify_chain_history_heights(
             # Reconstruct consensus receiptsRoot and aggregate 2048-bit logsBloom independently.
             encoded_rcpts = [encode_rpc_receipt_consensus(r) for r in receipts]
             got_rcpt_root = compute_ordered_trie_root(encoded_rcpts)
-            exp_rcpt_root = hex_to_bytes(block["receiptsRoot"])
-            if got_rcpt_root != exp_rcpt_root:
+            if got_rcpt_root != header[5]:
                 failures.append(
-                    f"history block {blk}: reconstructed receiptsRoot 0x{got_rcpt_root.hex()} != header {block['receiptsRoot']}"
+                    f"history block {blk}: reconstructed receiptsRoot 0x{got_rcpt_root.hex()} != header 0x{header[5].hex()}"
                 )
             all_logs = [log for r in receipts for log in r.get("logs", [])]
             got_bloom = compute_logs_bloom(all_logs)
-            exp_bloom = hex_to_bytes(block["logsBloom"])
-            if got_bloom != exp_bloom:
+            if got_bloom != header[6]:
                 failures.append(f"history block {blk}: reconstructed logsBloom != header logsBloom")
             checks += 2
 
@@ -1249,7 +1307,11 @@ def run_live_validation_gate(
     # 4. Negative temporal isolation check across durable cut or tip
     t3 = time.monotonic()
     iso_base = durable_block if durable_block + 1 <= live_tip else max(from_block, live_tip - 1)
-    if first_beacon_root <= iso_base + 1 <= live_tip:
+    if iso_base + 1 > live_tip:
+        rep.temporal_isolation_skipped = f"no block after {iso_base}"
+    elif iso_base + 1 < first_beacon_root:
+        rep.temporal_isolation_skipped = f"block {iso_base + 1} is before Cancun"
+    else:
         rep.temporal_isolation_passed = False
         try:
             hdr_next = fetch_header_via_rpc(rpc_url, iso_base + 1, timeout=rpc_timeout)
@@ -1286,12 +1348,18 @@ def run_live_validation_gate(
                 hist_heights_set.add(tb)
         hist_heights = sorted(b for b in hist_heights_set if expected_oldest <= b <= live_tip)
         t4 = time.monotonic()
+        try:
+            expected_hashes = manifest_block_hashes(selected_history_segs)
+        except (KeyError, ValueError) as exc:
+            expected_hashes = {}
+            rep.failures.append(f"history segments of the manifest: {type(exc).__name__}: {exc}")
         hc, hfail = verify_chain_history_heights(
             rpc_url,
             hist_heights,
             timeout=rpc_timeout,
             expected_oldest=expected_oldest,
             oldest_state=from_block,
+            expected_hashes=expected_hashes,
         )
         rep.history_checks += hc
         rep.failures.extend(hfail)
@@ -1906,7 +1974,7 @@ def run_single_cycle(
         summary["finished_at"] = utc_now_iso()
         print(
             f"[{utc_now_iso()}] Stage 4 PASS: anchors={val.anchor_checks} flat={val.flat_state_checks} "
-            f"proofs={val.proof_checks} iso={val.temporal_isolation_passed} "
+            f"proofs={val.proof_checks} isolation={isolation_outcome(summary['validation'])} "
             f"restart={val.restart_recovery_sec}s post_restart={val.post_restart_checks}",
             flush=True,
         )
@@ -1936,6 +2004,7 @@ def append_run_history(logs_dir: Path, summary: dict[str, Any]) -> None:
         f"disk={summary.get('telemetry', {}).get('el_disk_gib', 0)}GiB "
         f"peak_rss={summary.get('telemetry', {}).get('max_rss_mib', 0)}MiB "
         f"checks=(flat={v.get('flat_state_checks', 0)},proofs={v.get('proof_checks', 0)},"
+        f"isolation={isolation_outcome(v)},"
         f"restart={v.get('restart_recovery_sec', '-')}) "
         f"err={summary.get('error') or 'none'}\n"
     )
@@ -2021,18 +2090,7 @@ class HttpTest(unittest.TestCase):
     """The snapshot server decides what the loop is told, not where it goes or how much it reads."""
 
     def serve(self, answer: Any) -> str:
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
-                answer(self)
-
-            def log_message(self, *_args: Any) -> None:
-                pass
-
-        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        return f"http://127.0.0.1:{server.server_port}"
+        return serve_http(self, answer)
 
     @staticmethod
     def send(body: bytes) -> Any:
@@ -2053,10 +2111,11 @@ class HttpTest(unittest.TestCase):
             request.send_header("Location", elsewhere)
             request.end_headers()
 
-        with self.assertRaises(urllib.error.HTTPError) as caught:
-            http_get_json(self.serve(redirect))
-        self.assertEqual(caught.exception.code, 302)
-        caught.exception.close()
+        for ask in (http_get_json, lambda url: rpc_call(url, "eth_blockNumber")):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                ask(self.serve(redirect))
+            self.assertEqual(caught.exception.code, 302)
+            caught.exception.close()
 
     def test_an_endless_answer_is_not_read_to_the_end(self) -> None:
         url = self.serve(self.send(b'"' + b"x" * 100 + b'"'))
@@ -2065,6 +2124,14 @@ class HttpTest(unittest.TestCase):
                 http_get_json(url)
         with unittest.mock.patch.object(sys.modules[__name__], "MAX_MANIFEST_BYTES", 102):
             self.assertEqual(http_get_json(url), "x" * 100)
+
+        body = b'{"result": "0x1"}'
+        url = self.serve(self.send(body))
+        with unittest.mock.patch.object(sys.modules[__name__], "MAX_RPC_BYTES", len(body) - 1):
+            with self.assertRaisesRegex(RuntimeError, f"over {len(body) - 1} bytes"):
+                rpc_call(url, "eth_blockNumber")
+        with unittest.mock.patch.object(sys.modules[__name__], "MAX_RPC_BYTES", len(body)):
+            self.assertEqual(rpc_call(url, "eth_blockNumber"), "0x1")
 
 
 class DatadirTest(unittest.TestCase):
@@ -2228,8 +2295,8 @@ class StubNode:
             "archive_segments": segments,
             "state_snapshots": [self.boundary(0, self.DURABLE)],
             "chain_history_segments": [
-                {"from_block": 0, "to_block": self.SEAM},
-                {"from_block": self.SEAM + 1, "to_block": self.DURABLE},
+                self.history(0, self.SEAM),
+                self.history(self.SEAM + 1, self.DURABLE),
             ],
         }
 
@@ -2264,6 +2331,15 @@ class StubNode:
             "to_block": last,
             "block_hash": block["hash"],
             "state_root": block["stateRoot"],
+        }
+
+    def history(self, first: int, last: int) -> dict[str, Any]:
+        return {
+            "from_block": first,
+            "to_block": last,
+            "parent_hash": self.blocks[first]["parentHash"],
+            "first_hash": self.blocks[first]["hash"],
+            "block_hash": self.blocks[last]["hash"],
         }
 
     def add_block(self, number: int) -> None:
@@ -2309,7 +2385,8 @@ class StubNode:
             compute_ordered_trie_root(payloads),
             compute_ordered_trie_root([encode_rpc_receipt_consensus(r) for r in receipts]),
         ]
-        header = [bytes(32), keccak256(b"\xc0"), bytes(20), *roots, bloom, b""]
+        parent = parse_data(self.blocks[-1]["hash"]) if number else bytes(32)
+        header = [parent, keccak256(b"\xc0"), bytes(20), *roots, bloom, b""]
         header += [_rlp_encode_int(n) for n in (number, 30_000_000, 0, timestamp)]
         header += [b"", bytes(32), bytes(8), beacon_root]
         block_hash = "0x" + keccak256(rlp_encode(header)).hex()
@@ -2321,6 +2398,7 @@ class StubNode:
         self.blocks.append(
             {
                 "hash": block_hash,
+                "parentHash": "0x" + parent.hex(),
                 "number": hex(number),
                 "timestamp": hex(timestamp),
                 "logsBloom": "0x" + bloom.hex(),
@@ -2360,6 +2438,8 @@ class StubNode:
             return self.receipts[hex_to_int(params[0])]
         if method == "debug_getRawBlock":
             return "0x" + self.raw_blocks[hex_to_int(params[0])].hex()
+        if method == "debug_getRawHeader":
+            return "0x" + rlp_encode(rlp_decode(self.raw_blocks[hex_to_int(params[0])])[0]).hex()
         if method == "debug_traceBlockByNumber":
             return [{} for _ in self.receipts[hex_to_int(params[0])]]
 
@@ -2512,6 +2592,15 @@ class GateTest(unittest.TestCase):
         report = self.gate(from_block=tip, live_tip=tip, history_profile="none")
         self.assertEqual((report.failures, report.passed), ([], True))
         self.assertIsNone(report.temporal_isolation_passed)
+        # What is printed, logged and posted says so.
+        said = isolation_outcome(dataclasses.asdict(report))
+        self.assertEqual(said, "skipped (no block after 10)")
+        self.assertEqual(isolation_outcome(dataclasses.asdict(self.gate())), "passed")
+        forks = {**self.stub.manifest, "forks": {"cancun": 1_000}}
+        with unittest.mock.patch.dict(NETWORK_CANCUN_BLOCK, {"hoodi": 1_000}):
+            report = self.gate(manifest=forks, history_profile="none")
+        self.assertIsNone(report.temporal_isolation_passed)
+        self.assertEqual(report.temporal_isolation_skipped, "block 11 is before Cancun")
 
     def test_history_without_a_trace_fails(self) -> None:
         self.assert_fails(self.gate(("debug_traceBlockByNumber", None, None)), "debug_traceBlockByNumber: ")
@@ -2571,6 +2660,88 @@ class GateTest(unittest.TestCase):
             with self.subTest(reason=reason):
                 report = self.gate(("debug_getRawBlock", tip, answer))
                 self.assert_fails(report, f"^history block {tip}: {reason}")
+
+    def test_history_of_another_chain_fails_though_it_agrees_with_itself(self) -> None:
+        # Block 4 of the same chain, served as the last one of a segment: every root is right.
+        seam, other = StubNode.SEAM, StubNode.SEAM - 1
+
+        def at_seam(method: str) -> tuple[str, int, Any]:
+            return method, seam, self.stub.answer(method, [hex(other)])
+
+        methods = ("eth_getBlockByNumber", "debug_getRawBlock", "eth_getBlockReceipts", "debug_getRawHeader")
+        manifest = self.stub.manifest
+        hashes = manifest_block_hashes(manifest["chain_history_segments"])
+        self.assertEqual(sorted(hashes), [0, seam, seam + 1, StubNode.DURABLE])
+        with self.with_answers(*map(at_seam, methods[:3])):
+            _, failures = verify_chain_history_heights(self.NODE, [seam], timeout=1, expected_hashes=hashes)
+        self.assertRegex(failures[0], rf"^history block {seam}: 0x[0-9a-f]{{64}} != manifest 0x")
+        # Also of a segment whose blocks are not among the ones that are read whole.
+        with self.with_answers(at_seam("debug_getRawHeader")):
+            _, failures = verify_chain_history_heights(self.NODE, [2], timeout=1, expected_hashes=hashes)
+        self.assertEqual(len(failures), 1)
+        self.assertRegex(failures[0], rf"^history header {seam}: 0x[0-9a-f]{{64}} != manifest 0x")
+
+        # A manifest that contradicts itself, or that lacks a hash, is not taken either.
+        for change in ({"parent_hash": word32_hex(7)}, {"block_hash": None}):
+            first, second = manifest["chain_history_segments"]
+            changed = {**manifest, "chain_history_segments": [first, {**second, **change}]}
+            report = self.gate(manifest=changed)
+            self.assert_fails(report, "^history segments of the manifest: ValueError: ")
+
+    def test_history_is_checked_against_the_raw_header(self) -> None:
+        tip, wrong = StubNode.TIP, word32_hex(7)
+
+        def with_root(block: dict[str, Any]) -> dict[str, Any]:
+            return {**block, "receiptsRoot": wrong}
+
+        report = self.gate(("eth_getBlockByNumber", tip, with_root))
+        self.assert_fails(report, f"^history block {tip}: receiptsRoot {wrong} != raw header 0x")
+
+        def with_hash(block: dict[str, Any]) -> dict[str, Any]:
+            block["transactions"][1]["hash"] = wrong
+            return block
+
+        report = self.gate(("eth_getBlockByNumber", tip, with_hash))
+        self.assert_fails(report, f"^history block {tip}: transaction 1 is 0x[0-9a-f]{{64}}, not {wrong}$")
+
+        # Receipts that agree with what the block shows, but not with its header.
+        def paid_more(receipts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            receipts[0]["cumulativeGasUsed"] = "0x1"
+            return receipts
+
+        report = self.gate(("eth_getBlockReceipts", tip, paid_more))
+        self.assert_fails(report, f"^history block {tip}: reconstructed receiptsRoot 0x")
+
+    def test_pruned_history_is_refused_with_its_own_error_code(self) -> None:
+        def checked(error: Any) -> list[str]:
+            answers = self.with_answers()
+            with answers:
+                served = rpc_call
+
+                def rpc(url: str, method: str, params: Any = None, timeout: int = 0) -> Any:
+                    first = params[0].get("fromBlock") if method == "eth_getLogs" else (params or [""])[0]
+                    if first == hex(StubNode.SEAM):
+                        raise RpcError(method, error)
+                    answer = served(url, method, params, timeout=timeout)
+                    if method == "eth_capabilities":
+                        answer = {name: {**entry, "oldestBlock": "0x6"} for name, entry in answer.items()}
+                    return answer
+
+                with unittest.mock.patch.object(sys.modules[__name__], "rpc_call", rpc):
+                    return verify_chain_history_heights(self.NODE, [7], timeout=1, expected_oldest=6)[1]
+
+        self.assertEqual(checked({"code": 4444, "message": "pruned"}), [])
+        for error in (
+            {"code": 44440, "message": "pruned"},
+            {"code": "4444", "message": "pruned"},
+            {"code": -32000, "message": "{'code': 4444}"},
+            "{'code': 4444}",
+        ):
+            with self.subTest(error=error):
+                failures = checked(error)
+                self.assertEqual(len(failures), 3)
+                for failure in failures:
+                    self.assertRegex(failure, "^EIP-4444 boundary error mismatch")
 
     def test_archive_stats_must_show_the_blocks_expected(self) -> None:
         def stats(archived: str, edge: str = "disk edge block  10") -> str:
@@ -2785,18 +2956,18 @@ class LoopTest(unittest.TestCase):
         answers = {"eth_blockNumber": "0x6", "eth_syncing": False, "eth_getHeaderByNumber": header}
 
         def rpc(answer: Any) -> Any:
-            def urlopen(request: Any, timeout: int) -> Any:
+            def read(request: Any, _limit: int, _timeout: float) -> bytes:
                 url = request.full_url
                 if url.startswith("file:"):
-                    return (self.root / "manifest.json").open("rb")
+                    return (self.root / "manifest.json").read_bytes()
                 if url == self.URL:
                     if isinstance(answer, Exception):
                         raise answer
-                    return io.BytesIO(json.dumps(answer).encode())
+                    return json.dumps(answer).encode()
                 method = json.loads(request.data)["method"]
-                return io.BytesIO(json.dumps({"result": answers.get(method)}).encode())
+                return json.dumps({"result": answers.get(method)}).encode()
 
-            return unittest.mock.patch.object(urllib.request, "urlopen", urlopen)
+            return unittest.mock.patch.object(sys.modules[__name__], "read_answer", read)
 
         flags = ("--validate-only",)
         for answer in (
@@ -3015,7 +3186,7 @@ def run_loop(args: argparse.Namespace, disposable: DisposableDatadir) -> int:
                     ("Catch-up / Total to Tip", f"`{fmt_duration(t.get('catchup', 0))}` / `{fmt_duration(t.get('total_to_tip', 0))}`"),
                     ("Tip Soak", f"`{fmt_duration(t.get('tip_soak', 0))}` (+{summary.get('blocks', {}).get('soak_blocks_advanced', 0)} blocks to `#{summary.get('blocks', {}).get('post_soak_block', '-')}`)"),
                     ("EL Disk / Peak RSS", f"`{summary.get('telemetry', {}).get('el_disk_gib', 0)} GiB` / `{summary.get('telemetry', {}).get('max_rss_mib', 0)} MiB`"),
-                    ("End-to-End Validation", f"`anchors={v.get('anchor_checks', 0)} flat={v.get('flat_state_checks', 0)} proofs={v.get('proof_checks', 0)} iso={v.get('temporal_isolation_passed')} restart={v.get('restart_recovery_sec')}s post_restart={v.get('post_restart_checks', 0)}`"),
+                    ("End-to-End Validation", f"`anchors={v.get('anchor_checks', 0)} flat={v.get('flat_state_checks', 0)} proofs={v.get('proof_checks', 0)} isolation={isolation_outcome(v)} restart={v.get('restart_recovery_sec')}s post_restart={v.get('post_restart_checks', 0)}`"),
                     ("Logs", f"`{logs_dir / ('run_' + run_id)}`"),
                     ("Result", f"`{summary['status'].upper()}`" + (f" — {summary['error']}" if summary.get("error") else "")),
                 ],
