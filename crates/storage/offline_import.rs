@@ -327,10 +327,16 @@ impl HistoryArchive {
         Ok(())
     }
 
-    /// Check the bytecode file that belongs to this history.
+    /// Check the bytecode file up to where this history says that it is complete. What a crash left after
+    /// that is removed by the next start, and does not matter.
     #[cfg(feature = "ethrexdb")]
     pub fn verify_code(&self, code_slab: &Path) -> Result<(), StoreError> {
-        crate::store::verify_code_slab(self.view.as_ref(), code_slab, &Default::default())
+        crate::backend::ethrexdb_hybrid::verify_snapshot_code_floor(
+            self.view.as_ref(),
+            code_slab,
+            &Default::default(),
+        )
+        .map(drop)
     }
 
     /// The history in a view of an open database.

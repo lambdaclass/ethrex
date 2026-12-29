@@ -2446,7 +2446,7 @@ pub async fn init_l1(
         Err(error) => {
             #[cfg(feature = "ethrexdb")]
             if !matches!(error, StoreError::IncompatibleChainConfig) {
-                crate::verification::blame_snapshot(&datadir, &error.to_string());
+                crate::verification::blame_snapshot(&datadir, None, &error.to_string());
             }
             return Err(eyre::eyre!("Failed to create Store: {error}"));
         }
@@ -2665,7 +2665,7 @@ pub async fn init_l1(
             crate::labs_self_heal::restore_boot_failure_state(lock, &prior_boot_state);
         }
         #[cfg(feature = "ethrexdb")]
-        crate::verification::blame_snapshot(&datadir, &format!("{err:#}"));
+        crate::verification::blame_snapshot(&datadir, Some(&store), &format!("{err:#}"));
         return Err(err);
     }
     let reconcile_duration_ms = reconcile_started.elapsed().as_millis() as u64;

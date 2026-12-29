@@ -271,27 +271,32 @@ pub fn start_failed_on_a_snapshot() -> bool {
 
 /// A start failed. If its database is a snapshot whose files were not all checked yet, look whether they
 /// are the reason, as no start would get to the checks then. A setting or this machine can be the reason as
-/// well, so the data is only given up for what is wrong in it. This takes minutes on Mainnet.
-pub fn blame_snapshot(datadir: &Path, error: &str) {
+/// well, so the data is only given up for what is wrong in it. This takes minutes on Mainnet. If the start
+/// got as far as opening the `store`, its state is checked too.
+pub fn blame_snapshot(datadir: &Path, store: Option<&Store>, error: &str) {
     let Ok(Some(mut record)) = Verification::read(datadir) else {
         return;
     };
     if record.method != Method::Clone
         || record.failed.is_some()
-        || record.has_passed(Check::Structure)
+        || (record.has_passed(Check::Structure) && record.has_passed(Check::State))
         || ethrex_storage::mentions_local_failure(error)
     {
         return;
     }
     warn!("The start failed. Checking the files of the snapshot that it used");
-    let wrong = match check_files(datadir) {
+    let checked = check_files(datadir).and_then(|()| match store.map(Store::check_state) {
+        Some(Err(err)) => Err(err),
+        _ => Ok(()),
+    });
+    let wrong = match checked {
         Ok(()) => {
             warn!(
                 "The files of the snapshot are fine, so it is kept. The reason is something else, such as a setting. If you want to give it up anyway, delete it with `ethrex removedb`"
             );
             return;
         }
-        Err(err) if err.is_local_failure() => {
+        Err(err) if err.is_local_failure() || store.is_some_and(Store::needs_restart) => {
             warn!("Could not check the files of the snapshot: {err}");
             return;
         }

@@ -2517,10 +2517,25 @@ async fn a_wrong_state_is_replaced_by_snap_sync() {
     // Nor do files that may not be written.
     let state = datadir.join("ethrexdb.dat");
     fs::set_permissions(&state, fs::Permissions::from_mode(0o400)).unwrap();
-    ethrex::verification::blame_snapshot(&datadir, "a setting");
+    ethrex::verification::blame_snapshot(&datadir, None, "a setting");
     fs::set_permissions(&state, fs::Permissions::from_mode(0o600)).unwrap();
+    // Nor does half a record of bytecode, which a crash can leave.
+    let code = datadir.join("ethrexdb.code");
+    let whole = fs::read(&code).unwrap();
+    fs::write(&code, [&whole[..], &[7; 20]].concat()).unwrap();
+    ethrex::verification::blame_snapshot(&datadir, None, "a setting");
+    fs::write(&code, whole).unwrap();
     assert_eq!(Verification::read(&datadir).unwrap(), Some(fresh));
     assert!(datadir.join("ethrexdb.dat").exists());
+
+    // A wrong state can end the start already, if it checks the root by itself.
+    spoil("final");
+    {
+        let datadir = chain.path("final/chain-1729");
+        let store = Store::new(&datadir, EngineType::EthrexDbPureRust).unwrap();
+        ethrex::verification::blame_snapshot(&datadir, Some(&store), "another root");
+        assert!(ethrex::verification::needs_snap_sync(&datadir).unwrap());
+    }
 
     // Files that no start gets past, so that the checks would never run.
     copy_tree(&chain.path("good"), &chain.path("unstartable"));
