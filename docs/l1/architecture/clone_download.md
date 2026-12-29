@@ -320,9 +320,9 @@ every client can read, the directory manifest names it in one more field:
 ```
 
 A client that does not know a name stops before it downloads any chunk and asks for an update. A
-node that starts with `--syncmode auto` uses snap sync. A publisher that is too old neither
+node that starts with `--syncmode auto` uses snap sync. A `clone publish` that is too old neither
 publishes nor replaces such a snapshot, and deletes nothing while one is listed or left the index
-recently. Clients from before this field refuse every manifest that has it.
+recently. An old `pack-dir --index` can still replace its entry in a local `index.json`. Clients from before this field refuse every manifest that has it.
 
 The manifest of Instant Boot has the same field with the same meaning. When it stops, its cache
 directory may be there already, without any pages.
