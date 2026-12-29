@@ -6108,7 +6108,11 @@ async fn snap1_ethrexdb_direct_sync(
                 blockchain.options.max_reorg_depth,
             )
         );
-        let authorized = body.and(authorized);
+        let authorized = match (body, authorized) {
+            (Err(body), Err(authorized)) => Err(SyncError::more_severe(body, authorized)),
+            (Err(err), Ok(_)) | (Ok(_), Err(err)) => Err(err),
+            (Ok(_), Ok(authorized)) => Ok(authorized),
+        };
         (build.await?, authorized)
     };
     let rebuild_ms = u64::try_from(rebuild_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
