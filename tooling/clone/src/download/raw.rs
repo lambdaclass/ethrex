@@ -5,7 +5,7 @@
 use super::{
     BadSnapshot, Sidecar, Target,
     arrivals::{Arrivals, ArrivingPages},
-    bad, check_history, check_logs,
+    bad, check_history_unless, check_logs,
 };
 use crate::{bundle, timed};
 use anyhow::{Context, Result, anyhow, ensure};
@@ -24,7 +24,11 @@ use std::{
     fs::{self, File, Permissions},
     os::unix::fs::PermissionsExt,
     path::Path,
-    sync::{Arc, atomic::Ordering, mpsc::Receiver},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Receiver,
+    },
 };
 
 /// The storage engine reports damage and a lack of memory or file handles alike. The files are what
@@ -32,6 +36,9 @@ use std::{
 const UNSURE: &str = "the files are the ones that were signed, but checking them failed. If this happens again and is no local problem, start over with --discard-partial and name another snapshot with --manifest";
 
 const WRONG_ROOT: &str = "the accounts and slots do not have the trusted state root";
+
+/// Blocks whose bodies and receipts are checked before a node starts, if the publisher claims them.
+const RECENT: u64 = 63;
 
 /// Turn the downloaded files at `dir` into a checked datadir. `history_from` is the first block
 /// whose body and receipts the publisher claims to have checked.
@@ -73,7 +80,9 @@ pub(super) fn adopt_unchecked(
     HistoryArchive::open(dir)
         .and_then(|history| history.verify_replay_tail((target.header.number, target.hash)))
         .context(UNSURE)?;
-    check_mounted(&store, anchor, dir, target, history_from)?;
+    // The newest blocks, which clients need. The others can be many.
+    let recent = target.header.number.saturating_sub(RECENT);
+    check_mounted(&store, anchor, dir, target, history_from.max(recent))?;
     Ok(store)
 }
 
@@ -109,6 +118,7 @@ pub(super) fn check_early(
     dir: &Path,
     files: &[Sidecar],
     target: &Target<'_>,
+    history_from: u64,
     arrivals: &Arc<Arrivals>,
     mounted: Receiver<Store>,
 ) -> Result<Checked> {
@@ -139,7 +149,8 @@ pub(super) fn check_early(
                     tip.context(UNSURE)
                 });
                 files.join().map_err(|_| anyhow!("a check crashed"))??;
-                blocks.map(drop)
+                blocks?;
+                check_claim(dir, target, history_from, arrivals.stopped())
             })
         });
         let state = state.join().map_err(|_| anyhow!("a check crashed"))?;
@@ -280,8 +291,18 @@ fn check_mounted(
     if anchor != expected || store.get_chain_config() != target.genesis.config {
         return Err(bad("the database is of another chain or block"));
     }
+    check_claim(dir, target, history_from, &Default::default())
+}
+
+/// Bodies and receipts from the first block on that the publisher claims to have checked.
+fn check_claim(
+    dir: &Path,
+    target: &Target<'_>,
+    history_from: u64,
+    stop: &AtomicBool,
+) -> Result<()> {
     let first = timed("checked recent history", || {
-        check_history(dir, target.header, history_from).context(UNSURE)
+        check_history_unless(dir, target.header, history_from, stop).context(UNSURE)
     })?;
     if first > history_from {
         return Err(bad(format!(

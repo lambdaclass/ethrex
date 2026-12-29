@@ -3977,29 +3977,36 @@ fn verify_canonical_history_to(
             "invalid canonical snapshot history".into(),
         ));
     }
-    crate::offline_import::visit_canonical_chain(view, genesis, tip, head, &|header, _| {
-        if stop.load(Ordering::Relaxed) {
-            return Err(StoreError::Custom("the check was stopped".into()));
-        }
-        // Storage checksums cannot catch a validly encoded body filed under
-        // the wrong hash. Check the persisted bytes, including the replay tail
-        // above the read-only head. Historical bodies can be pruned.
-        let number = header.number;
-        let hash = header.compute_block_hash(&NativeCrypto);
-        if let Some(bytes) = view.get(BODIES, &encode_h256_rlp_stack(hash))? {
-            let mut body = BlockBodyRLP::from_bytes(bytes).to()?;
-            ethrex_common::types::normalize_legacy_withdrawals(header, &mut body);
-            ethrex_common::types::validate_historical_block_body(header, &body, &NativeCrypto)
-                .map_err(|err| {
-                    StoreError::Custom(format!("invalid snapshot body #{number}: {err}"))
-                })?;
-        } else if number > durable_number || number >= earliest {
-            return Err(StoreError::Custom(format!(
-                "missing snapshot body #{number} (recorded earliest block {earliest}); if the source was snap-synced, run it with a consensus client until it reaches the head and corrects its earliest block, then stop it cleanly"
-            )));
-        }
-        Ok(())
-    })?;
+    crate::offline_import::visit_canonical_chain(
+        view,
+        genesis,
+        tip,
+        head,
+        &|header, _| {
+            if stop.load(Ordering::Relaxed) {
+                return Err(StoreError::Custom("the check was stopped".into()));
+            }
+            // Storage checksums cannot catch a validly encoded body filed under
+            // the wrong hash. Check the persisted bytes, including the replay tail
+            // above the read-only head. Historical bodies can be pruned.
+            let number = header.number;
+            let hash = header.compute_block_hash(&NativeCrypto);
+            if let Some(bytes) = view.get(BODIES, &encode_h256_rlp_stack(hash))? {
+                let mut body = BlockBodyRLP::from_bytes(bytes).to()?;
+                ethrex_common::types::normalize_legacy_withdrawals(header, &mut body);
+                ethrex_common::types::validate_historical_block_body(header, &body, &NativeCrypto)
+                    .map_err(|err| {
+                        StoreError::Custom(format!("invalid snapshot body #{number}: {err}"))
+                    })?;
+            } else if number > durable_number || number >= earliest {
+                return Err(StoreError::Custom(format!(
+                    "missing snapshot body #{number} (recorded earliest block {earliest}); if the source was snap-synced, run it with a consensus client until it reaches the head and corrects its earliest block, then stop it cleanly"
+                )));
+            }
+            Ok(())
+        },
+        stop,
+    )?;
     Ok(head)
 }
 
@@ -5870,7 +5877,15 @@ impl Store {
     /// Check history that came from elsewhere, while blocks go on: all headers from genesis to this block
     /// lead to it, and the bodies are the ones of their headers. [`Store::check_structure`] finds
     /// damage, but not a well-formed record of something else.
-    pub fn check_history_to(&self, number: BlockNumber, hash: BlockHash) -> Result<(), StoreError> {
+    ///
+    /// With `complete_from`, the blocks from there on also have to have bodies and receipts that match their
+    /// headers, except those that were pruned since.
+    pub fn check_history_to(
+        &self,
+        number: BlockNumber,
+        hash: BlockHash,
+        complete_from: Option<BlockNumber>,
+    ) -> Result<(), StoreError> {
         let view = self.backend.begin_snapshot_read()?;
         let earliest = view
             .get(
@@ -5881,7 +5896,22 @@ impl Store {
             .transpose()?
             .ok_or(StoreError::MissingEarliestBlockNumber)?;
         let stop = Default::default();
-        verify_canonical_history_to(view.as_ref(), number, hash, number, earliest, &stop).map(drop)
+        verify_canonical_history_to(view.as_ref(), number, hash, number, earliest, &stop)?;
+        let Some(from) = complete_from else {
+            return Ok(());
+        };
+        let history = crate::offline_import::HistoryArchive::over(view);
+        let from = from.max(earliest).max(1);
+        // In parts, so that few blocks are in memory at once.
+        for low in (from..=number).step_by(64) {
+            let headers = history.canonical_headers(low..=number.min(low + 63))?;
+            headers.par_iter().try_for_each(|header| {
+                history.block_data(header)?.map(drop).map_err(|why| {
+                    StoreError::Custom(format!("the history of block {}: {why}", header.number))
+                })
+            })?;
+        }
+        Ok(())
     }
 
     /// Whether the outcome of a write is not known, so that only a restart helps. Until then no check of

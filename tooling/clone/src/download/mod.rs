@@ -720,9 +720,12 @@ fn complete(
     let optimistic = early && starts_node;
     let claimed = chosen.signed.as_ref().map_or(u64::MAX, |s| s.history_from);
     let (fetched, early) = std::thread::scope(|scope| {
+        // The scope waits for the checks, also after a panic here.
+        let _ended = arrivals.guard();
         let (mounted, store) = std::sync::mpsc::channel();
-        let checks = early
-            .then(|| scope.spawn(|| raw::check_early(&archive, files, &target, &arrivals, store)));
+        let checks = early.then(|| {
+            scope.spawn(|| raw::check_early(&archive, files, &target, claimed, &arrivals, store))
+        });
         let fetched = timed("downloaded", || {
             fetch_all(args, source, staging, contents, limit, &arrivals)
         });
@@ -816,6 +819,7 @@ fn complete(
     }
     // The node has to find the rest out by itself, see `ethrex_storage::verification`.
     let mut record = Verification::new(Method::Clone, &chosen.header, chosen.hash);
+    record.history_from = chosen.signed.as_ref().map(|signed| signed.history_from);
     for (done, check) in [
         (checked.state, Check::State),
         (checked.structure, Check::Structure),
@@ -1229,9 +1233,23 @@ fn manifests(
 /// Check bodies and receipts from `header` down. Return the first block with valid body and
 /// receipts, or some block below `enough` if they are good that far.
 pub(crate) fn check_history(datadir: &Path, header: &BlockHeader, enough: u64) -> Result<u64> {
+    check_history_unless(datadir, header, enough, &AtomicBool::new(false))
+}
+
+/// [`check_history`], which ends with an error soon after `stop` is set.
+fn check_history_unless(
+    datadir: &Path,
+    header: &BlockHeader,
+    enough: u64,
+    stop: &AtomicBool,
+) -> Result<u64> {
     let history = HistoryArchive::open(datadir)?;
     let mut first = header.number + 1;
     'range: while first > enough.max(1) {
+        ensure!(
+            !stop.load(std::sync::atomic::Ordering::Relaxed),
+            "the check was stopped"
+        );
         let low = first.saturating_sub(64).max(1);
         let checked = history
             .canonical_headers(low..=first - 1)?

@@ -122,6 +122,11 @@ impl Arrivals {
         self.changed.notify_all();
     }
 
+    /// Ends everything that waits here if this goes away in a panic.
+    pub(super) fn guard(&self) -> Guard<'_> {
+        Guard(self)
+    }
+
     fn wait(&self, chunks: &[usize]) -> io::Result<()> {
         let stopped = || io::Error::other("the check was stopped");
         if self.stopped.load(Ordering::Acquire) {
@@ -161,6 +166,17 @@ impl Arrivals {
             .collect();
         // They are first in line anyway.
         self.wait(&chunks)
+    }
+}
+
+pub(super) struct Guard<'a>(&'a Arrivals);
+
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        self.0.end();
+        if std::thread::panicking() {
+            self.0.stop();
+        }
     }
 }
 

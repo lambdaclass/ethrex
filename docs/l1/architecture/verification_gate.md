@@ -76,6 +76,9 @@ failure is final the third time. Then:
 3. That start deletes the database, with the same crash-safe steps as other resets, and notes that.
 4. Snap sync starts, whatever `--syncmode` says. No snapshot is tried until a snap sync has succeeded.
 
+The same happens if a start fails on a snapshot whose structure was not checked yet, and the error is not
+about this machine: the checks would never get to run.
+
 From then on the database is a new one. The gate is open again until snap sync writes a new record: on a
 chain that is too short for snap sync, everything in it was executed from genesis.
 

@@ -2432,6 +2432,25 @@ async fn a_wrong_state_is_replaced_by_snap_sync() {
     assert!(!log(&chain, "spoiled").contains("Deleting the downloaded state"));
     assert!(!log(&chain, "spoiled").contains("looking for a snapshot"));
 
+    // Files that no start gets past, so that the checks would never run.
+    copy_tree(&chain.path("good"), &chain.path("unstartable"));
+    let datadir = chain.path("unstartable/chain-1729");
+    let mut code = fs::read(datadir.join("ethrexdb.code")).unwrap();
+    code[110] ^= 1;
+    fs::write(datadir.join("ethrexdb.code"), code).unwrap();
+    Verification::new(Method::Clone, &head.header, head.hash())
+        .write(&datadir)
+        .unwrap();
+    let (node, _) = start(&chain, "unstartable", &args);
+    let found = log(&chain, "unstartable");
+    assert!(
+        found.contains("could not start from the snapshot"),
+        "{found}"
+    );
+    assert!(discarded("unstartable"), "{found}");
+    drop(node);
+    assert_eq!(stored_head(&chain, "unstartable"), 0);
+
     for (index, step) in ["shutting down the node", "Starting again", "Deleting the"]
         .into_iter()
         .flat_map(|step| [0, 3, 10, 30, 100].map(|pause| (step, pause)))

@@ -72,6 +72,9 @@ pub struct Verification {
     pub block_hash: H256,
     pub state_root: H256,
     pub passed: Vec<Passed>,
+    /// The first block whose body and receipts the publisher of a snapshot vouched for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_from: Option<u64>,
     /// Why the data must not be used.
     pub failed: Option<String>,
     /// After a failure: the data is gone.
@@ -106,6 +109,7 @@ impl Verification {
             block_hash: hash,
             state_root: header.state_root,
             passed: Vec::new(),
+            history_from: None,
             failed: None,
             discarded: false,
             installed: method != Method::SnapSync,

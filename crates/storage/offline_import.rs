@@ -227,6 +227,7 @@ pub(crate) fn visit_canonical_chain(
     end: BlockNumber,
     head: H256,
     visit: &(dyn Fn(&BlockHeader, HeaderRecord) -> Result<(), StoreError> + Sync),
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Result<(), StoreError> {
     let len = usize::try_from(end)
         .ok()
@@ -239,6 +240,9 @@ pub(crate) fn visit_canonical_chain(
     hashes.resize(len, H256::zero());
     let shared = Mutex::new(hashes);
     for_each_byte(&|low| {
+        if stop.load(Ordering::Relaxed) {
+            return Err(invalid("the check was stopped".into()));
+        }
         let rows = read_canonical_hashes(view, low, end)?;
         let mut hashes = shared.lock().map_err(|_| StoreError::LockError)?;
         for (number, hash) in rows {
@@ -280,6 +284,14 @@ pub struct HistoryArchive {
 }
 
 impl HistoryArchive {
+    /// The history in a view of an open database.
+    pub(crate) fn over(view: Arc<dyn StorageReadView>) -> Self {
+        Self {
+            small: view.clone(),
+            view,
+        }
+    }
+
     pub fn open(datadir: &Path) -> Result<Self, StoreError> {
         let [small, view] =
             open_untrusted_history_views(datadir, [MAX_HEADER_BYTES, MAX_VALUE_BYTES])?
@@ -367,7 +379,14 @@ impl HistoryArchive {
         head: H256,
         visit: &(dyn Fn(&BlockHeader, HeaderRecord) -> Result<(), StoreError> + Sync),
     ) -> Result<(), StoreError> {
-        visit_canonical_chain(self.small.as_ref(), genesis, end, head, visit)
+        visit_canonical_chain(
+            self.small.as_ref(),
+            genesis,
+            end,
+            head,
+            visit,
+            &Default::default(),
+        )
     }
 
     /// Read headers by canonical number. Each one has the number asked for and is the child of
@@ -387,13 +406,14 @@ impl HistoryArchive {
                 .get(HEADERS, &key)?
                 .ok_or_else(|| invalid(format!("missing header #{number}")))?;
             let header = BlockHeader::decode(&raw)?;
-            if header.number != number
+            if key != header.compute_block_hash(&NativeCrypto).encode_to_vec()
+                || header.number != number
                 || headers.last().is_some_and(|parent| {
                     parent.compute_block_hash(&NativeCrypto) != header.parent_hash
                 })
             {
                 return Err(invalid(format!(
-                    "header #{number} does not extend its parent"
+                    "header #{number} is not the one that its key names, or does not extend its parent"
                 )));
             }
             headers.push(header);

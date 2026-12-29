@@ -10,7 +10,10 @@ use ethrex_storage::{
 };
 use std::{
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -176,7 +179,7 @@ fn perform(store: &Store, record: &Verification, check: Check) -> Outcome {
         Check::Structure => {
             // The other methods made the history themselves.
             if record.method == Method::Clone {
-                store.check_history_to(number, hash)?;
+                store.check_history_to(number, hash, record.history_from)?;
             }
             store.check_structure()?;
             Ok(Some((number, hash)))
@@ -256,6 +259,35 @@ fn anchor(store: &Store, record: &Verification) -> Outcome {
             return Ok(Some((number, finalized)));
         }
         hash = header.parent_hash;
+    }
+}
+
+/// The start of this process failed because of a snapshot, which is noted. Another start will do without.
+static FAILED_START: AtomicBool = AtomicBool::new(false);
+
+pub fn start_failed_on_a_snapshot() -> bool {
+    FAILED_START.load(Ordering::Relaxed)
+}
+
+/// A start failed. If its database is a snapshot whose files were not all checked yet, they are what is
+/// wrong, unless the error is about this machine. Then no start could get to the checks.
+pub fn blame_snapshot(datadir: &Path, error: &str) {
+    if ethrex_storage::mentions_local_failure(error) {
+        return;
+    }
+    let Ok(Some(mut record)) = Verification::read(datadir) else {
+        return;
+    };
+    if record.method != Method::Clone
+        || record.failed.is_some()
+        || record.has_passed(Check::Structure)
+    {
+        return;
+    }
+    record.failed = Some(format!("the node could not start with it: {error}"));
+    match record.write(datadir) {
+        Ok(()) => FAILED_START.store(true, Ordering::Relaxed),
+        Err(err) => warn!("Could not note that the snapshot is wrong: {err}"),
     }
 }
 

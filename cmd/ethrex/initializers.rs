@@ -2443,7 +2443,13 @@ pub async fn init_l1(
                 "{err}. The database may be in an inconsistent state. Please erase your DB by running `ethrex removedb` and restart node to resync."
             ));
         }
-        Err(error) => return Err(eyre::eyre!("Failed to create Store: {error}")),
+        Err(error) => {
+            #[cfg(feature = "ethrexdb")]
+            if !matches!(error, StoreError::IncompatibleChainConfig) {
+                crate::verification::blame_snapshot(&datadir, &error.to_string());
+            }
+            return Err(eyre::eyre!("Failed to create Store: {error}"));
+        }
     };
 
     // Validate cross-DB genesis compatibility BEFORE stamping validated metadata or evaluating
@@ -2658,6 +2664,8 @@ pub async fn init_l1(
         {
             crate::labs_self_heal::restore_boot_failure_state(lock, &prior_boot_state);
         }
+        #[cfg(feature = "ethrexdb")]
+        crate::verification::blame_snapshot(&datadir, &format!("{err:#}"));
         return Err(err);
     }
     let reconcile_duration_ms = reconcile_started.elapsed().as_millis() as u64;
