@@ -103,6 +103,9 @@ pub(crate) struct Bundle {
     /// ID of the [`Packing`], if the chunks are not stored as they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) packing: Option<String>,
+    /// What the files need, see [`requires`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) requires: Vec<String>,
 }
 
 impl Bundle {
@@ -533,6 +536,7 @@ pub(super) fn pack_dir(
         state_manifest,
         files,
         packing,
+        requires: requires::of_files(source)?,
     })?;
     ensure!(
         data.len() as u64 <= MAX_MANIFEST,
@@ -660,6 +664,7 @@ fn read_bundle(objects: &Path, id: &str, expected: &Trust) -> Result<Bundle> {
         bundle.has_known_version() && bundle.anchor == expected.anchor,
         "wrong bundle version or trusted checkpoint"
     );
+    requires::check(&bundle.requires)?;
     let mut names = BTreeSet::new();
     for f in &bundle.files {
         ensure!(
@@ -960,6 +965,7 @@ mod tests {
             state_manifest: "missing".into(),
             files: vec![],
             packing: None,
+            requires: vec![],
         };
         let id = publish(tmp.path(), &serde_json::to_vec(&legacy)?)?;
         let error = restore_dir(tmp.path(), &id, &target, &trust()).unwrap_err();
@@ -1009,6 +1015,7 @@ mod tests {
                     })
                     .collect(),
                 packing: None,
+                requires: vec![],
             };
             let id = publish(tmp.path(), &serde_json::to_vec(&bundle)?)?;
             let err = restore_dir(tmp.path(), &id, &target, &trust()).unwrap_err();

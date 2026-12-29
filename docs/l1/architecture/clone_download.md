@@ -295,6 +295,27 @@ and ask for an update.
 `pack-dir --format` selects `columns`, `zstd` (codings 0 and 1, level 3, no table) or `raw` (version 3 of
 the directory manifest). Clients read all three.
 
+### What the files need
+
+Clone passes database files on and does not look at their own formats. If a file has a format that not
+every client can read, the directory manifest names it in one more field:
+
+```json
+"requires": ["code-slab-2"]
+```
+
+A client that does not know a name stops before it downloads anything, asks for an update, and leaves
+nothing behind. A node that starts with `--syncmode auto` uses snap sync. Clients from before this field
+refuse every manifest that has it. The manifest of Instant Boot has the same field with the same
+meaning. So far there is one name:
+
+| Name | Meaning |
+|---|---|
+| `code-slab-2` | `ethrexdb.code` has version 2 and holds compressed bytecode |
+
+The publisher reads the version from the file. A snapshot without such files has no field, and the
+same ID as before.
+
 The decoders see bytes that a stranger may have made when a snapshot is not signed. They are safe
 Rust, check every length against what is there, and limit the columns of a chunk to about twice its
 size before unpacking them. The table is limited to 4 GiB.

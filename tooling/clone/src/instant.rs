@@ -50,6 +50,9 @@ struct Image {
     anchor: Anchor,
     files: Vec<Layout>,
     prefixes: Vec<u64>,
+    /// What the files need, see [`requires`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    requires: Vec<String>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,6 +140,7 @@ pub(super) fn pack(source: &Path, objects: &Path, key: &Path) -> Result<String> 
         anchor,
         files,
         prefixes,
+        requires: requires::of_files(source)?,
     })?;
     ensure!(bytes.len() as u64 <= MAX_MANIFEST, "oversized manifest");
     let id = hash(&bytes);
@@ -1039,6 +1043,7 @@ fn authenticate(
         .context(Unavailable)?;
     ensure!(hash(&bytes) == s.manifest, "bad manifest hash");
     let image: Image = serde_json::from_slice(&bytes)?;
+    requires::check(&image.requires)?;
     ensure!(
         image.format == FORMAT
             && image.anchor == s.anchor
@@ -1525,6 +1530,7 @@ mod tests {
             anchor,
             files,
             prefixes: vec![0; 4097],
+            requires: vec![],
         })?;
         let manifest = hash(&data);
         save(dir, &manifest, &data)?;

@@ -1611,6 +1611,8 @@ async fn packed_snapshots_hold_the_same_files() {
         let bundle: serde_json::Value = serde_json::from_slice(&bundle).unwrap();
         assert_eq!(bundle["version"], version);
         assert_eq!(bundle["packing"].is_string(), version == 4);
+        // New databases compress their bytecode, which older clients cannot read.
+        assert_eq!(bundle["requires"], serde_json::json!(["code-slab-2"]));
         let all = tree(&chain.path(&objects));
         sizes.push(all.iter().map(|(_, data)| data.len()).sum::<usize>());
 
@@ -1692,12 +1694,32 @@ async fn packed_downloads_resume_and_refuse_wrong_objects() {
     fs::write(objects.join(&object), wrong).unwrap();
     let mut forged = packing.clone();
     forged["state"][0] = serde_json::json!([object, 3]);
-    let mut other = bundle;
+    let mut other = bundle.clone();
     other["packing"] = put(&forged).into();
     let other = put(&other);
     let index = fs::read_to_string(objects.join("index.json")).unwrap();
     fs::write(objects.join("index.json"), index.replace(&id, &other)).unwrap();
     let discard = [&anchor[..], &["--discard-partial"]].concat();
+
+    // Files that this version cannot read are refused before any of them is fetched.
+    let mut newer = bundle.clone();
+    newer["requires"] = serde_json::json!(["code-slab-2", "state-7"]);
+    let newer = put(&newer);
+    let listed = index.replace(&id, &newer);
+    let (dir, fetched) = (objects.clone(), Arc::new(std::sync::Mutex::new(Vec::new())));
+    let seen = fetched.clone();
+    let server = respond(move |path| {
+        seen.lock().unwrap().push(path[1..].to_owned());
+        match path {
+            "/index.json" => Some(listed.clone().into_bytes()),
+            _ => fs::read(dir.join(&path[1..])).ok(),
+        }
+    });
+    failed(chain.download(&server, "newer", &anchor), "state-7");
+    assert_eq!(*fetched.lock().unwrap(), ["index.json", newer.as_str()]);
+    assert!(!chain.path("newer").exists());
+    assert!(!chain.path(".ethrex-clone-download-newer").exists());
+
     let server = serve(objects.clone());
     failed(
         chain.download(&server, "other", &discard),
