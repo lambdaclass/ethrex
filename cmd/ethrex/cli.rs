@@ -3328,7 +3328,7 @@ async fn import_chain_v2_bounded(
         };
 
     // A file that is known to fail must not seal canonical blocks to make room for its own.
-    let _no_checkpoints = match rejected {
+    let no_checkpoints = match rejected {
         Some(_) => Some(store.pause_inline_merkle_v2_checkpoints().await?),
         None => None,
     };
@@ -3403,6 +3403,11 @@ async fn import_chain_v2_bounded(
                 // Pre-FCU failure (execution, ancestry, rewind guard, or reconciliation): FCU was
                 // never attempted, so always restore EthrexDB back to `orig_canon_hdr`.
                 restore_canonical_on_err(&orig_canon_hdr)?;
+                if no_checkpoints.is_some() {
+                    // The blocks that ran out of room are gone. The checkpoint worker, which goes
+                    // on when the pause ends, must not seal canonical blocks for them either.
+                    store.forget_inline_merkle_v2_overlay_pressure();
+                }
                 return Err(err);
             }
         };
@@ -4658,6 +4663,11 @@ mod tests {
             let store = open(dir.path(), budget).await;
             let blockchain = Blockchain::default_with_store(store.clone());
             let (canonical, file) = blocks[..fits + 3].split_at(fits - 1);
+            // Checkpoints asked for from here on wait until the file has failed.
+            let worker = store
+                .pause_inline_merkle_v2_checkpoint_thread_for_test()
+                .await
+                .unwrap();
             for block in canonical {
                 import_chain(&store, &blockchain, vec![block.clone()])
                     .await
@@ -4671,6 +4681,11 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(matches!(err, ChainError::InvalidBlock(_)), "{err:?}");
+            drop(worker);
+            assert_eq!(
+                store.wait_for_inline_merkle_v2_checkpoints_for_test().await,
+                None
+            );
             assert_eq!(durable(&store), 0, "the failing file sealed blocks");
             let head = canonical.last().unwrap();
             assert_eq!(store.get_latest_block_number().unwrap(), head.header.number);
