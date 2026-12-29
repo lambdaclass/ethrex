@@ -909,6 +909,24 @@ fn open_single_bucket(
         fences.push(fence);
     }
 
+    // An older manifest has no checksum of the table, and a fence that starts too late would hide
+    // the transactions before it: compare each with the entry its page starts with.
+    if manifest.fence_crc32c.is_none() {
+        for (page_idx, fence) in (0u64..).zip(&fences) {
+            let offset = (page_idx * u64::from(page_entries))
+                .checked_mul(TX_LOCATOR_V2_ENTRY_BYTES as u64)
+                .and_then(|n| n.checked_add(TX_LOCATOR_V2_HEADER_BYTES as u64))
+                .ok_or_else(|| StoreError::Custom("page offset overflow".into()))?;
+            let mut first_prefix = [0u8; 8];
+            read_exact_at(&file, offset, &mut first_prefix)?;
+            if first_prefix != fence.first_prefix {
+                return Err(StoreError::Custom(format!(
+                    "bucket {bucket_id:02x} page {page_idx} fence prefix mismatch"
+                )));
+            }
+        }
+    }
+
     let opened = OpenBucketV2 {
         bucket_id,
         file: Arc::new(file),
@@ -1099,10 +1117,10 @@ mod tests {
         let mut damaged = intact.clone();
         damaged[fence..fence + 8].copy_from_slice(&(PAGE * 10 + 1).to_be_bytes());
         fs::write(&bucket_path, &damaged).expect("write");
-        assert_eq!(
-            candidates(&open(false).expect("nothing to check it against")),
-            [],
-            "the damage hides a transaction that is there"
+        let error = open(false).expect_err("a damaged table of an older manifest");
+        assert!(
+            error.contains("bucket 42 page 1 fence prefix mismatch"),
+            "{error}"
         );
         fs::write(&manifest_path, &written).expect("write");
         let error = open(false).expect_err("a damaged table");
