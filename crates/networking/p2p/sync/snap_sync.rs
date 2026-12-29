@@ -6053,7 +6053,7 @@ async fn snap1_ethrexdb_direct_sync(
     .await;
     let reconciled_codes = match reconciled {
         Ok(reconciled_codes) => reconciled_codes,
-        Err(err) => return Err(validation.fail_with(store, err).await),
+        Err(err) => return Err(validation.fail_with(store, datadir, err).await),
     };
     info!(
         speculative = spec_codes,
@@ -6066,7 +6066,7 @@ async fn snap1_ethrexdb_direct_sync(
     );
     // The build reads `ethrexdb.code` back from disk, so that file has to be complete by now.
     if let Err(err) = flush_blocking(store, Store::flush_code_slab).await {
-        return Err(validation.fail_with(store, err).await);
+        return Err(validation.fail_with(store, datadir, err).await);
     }
 
     {
@@ -6094,7 +6094,7 @@ async fn snap1_ethrexdb_direct_sync(
         .await;
     let staging_mib = match summary {
         Ok(staging_mib) => staging_mib,
-        Err(err) => return Err(validation.fail_with(store, err).await),
+        Err(err) => return Err(validation.fail_with(store, datadir, err).await),
     };
 
     let rebuild_t0 = Instant::now();
@@ -6138,6 +6138,7 @@ async fn snap1_ethrexdb_direct_sync(
                 block_sync_state,
                 pivot_header,
                 blockchain.options.max_reorg_depth,
+                datadir,
                 Some(validation),
             )
         );
@@ -7368,6 +7369,7 @@ async fn snap2_sync(
             block_sync_state,
             &pivot_header,
             blockchain.options.max_reorg_depth,
+            datadir,
             None,
         )
         .await?
@@ -8538,6 +8540,7 @@ impl ChainValidation {
     async fn finish(
         self,
         store: &Store,
+        datadir: &Path,
     ) -> Result<Option<(ValidatedCanonicalChain, u64)>, SyncError> {
         let (validated, elapsed) = self.task.await??;
         if let Some(validated) = validated {
@@ -8545,17 +8548,22 @@ impl ChainValidation {
         }
         // Otherwise the next cycle would take the same rows for a checked chain, and end here again.
         // Without them it walks the chain and downloads the headers that are missing.
+        // The guard keeps the next cycle, which stages new rows, waiting if this one is cancelled.
+        let guard = super::snap_cycle_read(datadir).await;
         let store = store.clone();
-        tokio::task::spawn_blocking(move || store.discard_staged_canonical_hashes())
-            .await
-            .map_err(|e| StoreError::Custom(format!("canonical row deletion join: {e}")))??;
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            store.discard_staged_canonical_hashes()
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("canonical row deletion join: {e}")))??;
         Ok(None)
     }
 
     /// Ends a cycle that fails with `error` before it needs the result, and returns the error to
     /// report.
-    async fn fail_with(self, store: &Store, error: SyncError) -> SyncError {
-        match self.finish(store).await {
+    async fn fail_with(self, store: &Store, datadir: &Path, error: SyncError) -> SyncError {
+        match self.finish(store, datadir).await {
             Ok(_) => error,
             Err(validation) => {
                 error!(%validation, cycle_error = %error, "Validation of the header chain failed");
@@ -8615,12 +8623,13 @@ async fn preauthorize_ethrexdb_snap_pivot(
     block_sync_state: &mut SnapBlockSyncState,
     pivot_header: &BlockHeader,
     max_reorg_depth: Option<u64>,
+    datadir: &Path,
     validation: Option<ChainValidation>,
 ) -> Result<Option<(ValidatedCanonicalChain, u64)>, SyncError> {
     let validation = validation
         .filter(|started| started.pivot_hash == pivot_header.hash())
         .unwrap_or_else(|| ChainValidation::start(store, block_sync_state, pivot_header));
-    let Some((validated, validate_ms)) = validation.finish(store).await? else {
+    let Some((validated, validate_ms)) = validation.finish(store, datadir).await? else {
         warn!(
             pivot_number = pivot_header.number,
             pivot_hash = %format!("{:#x}", pivot_header.hash()),
@@ -10740,6 +10749,7 @@ mod block_sync_state_tests {
 
     #[tokio::test]
     async fn a_validation_that_is_not_needed_any_more_still_reports_its_failure() {
+        let dir = tempfile::tempdir().unwrap();
         let store = Store::new("", EngineType::InMemory).unwrap();
         let validation = |result| ChainValidation {
             pivot_hash: H256::zero(),
@@ -10747,13 +10757,22 @@ mod block_sync_state_tests {
         };
         let full_disk = || StoreError::Custom("No space left on device".into());
         let reported = validation(Err(full_disk()))
-            .fail_with(&store, SyncError::NoBlockHeaders)
+            .fail_with(&store, dir.path(), SyncError::NoBlockHeaders)
             .await;
         assert!(matches!(reported, SyncError::Store(_)), "{reported}");
         let reported = validation(Ok((None, 1)))
-            .fail_with(&store, SyncError::NoBlockHeaders)
+            .fail_with(&store, dir.path(), SyncError::NoBlockHeaders)
             .await;
         assert!(matches!(reported, SyncError::NoBlockHeaders), "{reported}");
+        // A cancelled cycle does not delete rows once another one has the datadir.
+        let next_cycle = snap_cycle_barrier(dir.path()).write_owned().await;
+        let deletion = validation(Ok((None, 1)));
+        let waiting = tokio::time::timeout(
+            Duration::from_millis(50),
+            deletion.finish(&store, dir.path()),
+        );
+        assert!(waiting.await.is_err());
+        drop(next_cycle);
         // A pivot that is not stored has no chain.
         let mut state = SnapBlockSyncState::new(store.clone());
         let pivot = BlockHeader {
@@ -10761,7 +10780,7 @@ mod block_sync_state_tests {
             ..Default::default()
         };
         let started = ChainValidation::start(&store, &mut state, &pivot);
-        assert!(started.finish(&store).await.unwrap().is_none());
+        assert!(started.finish(&store, dir.path()).await.unwrap().is_none());
     }
 
     #[test]
