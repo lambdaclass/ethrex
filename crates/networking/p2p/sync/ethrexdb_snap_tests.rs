@@ -5218,6 +5218,12 @@ async fn real_subprocess_sigkill_and_sigterm_crash_recovery_on_ethrexdb() {
         }
 
         if mode == "sigkill_worker" {
+            // A background worker writes the blocks. After a kill the head is the last block that
+            // it has written, so all four have to be there before the parent kills this process.
+            store
+                .wait_for_persistence_idle()
+                .await
+                .expect("blocks 1..=4 written");
             // Print exact block 2 & 4 hashes so parent can assert bit-exact recovery.
             println!("READY_FOR_SIGKILL:{:?}:{:?}", hashes[1], hashes[3]);
             let _ = std::io::stdout().flush();
