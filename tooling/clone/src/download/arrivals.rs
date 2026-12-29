@@ -311,7 +311,10 @@ mod tests {
 
     /// Until someone who waits has asked for this chunk.
     fn until_wanted(arrivals: &Arrivals, chunk: usize) {
+        let started = std::time::Instant::now();
         while !arrivals.lock().wanted.contains(&chunk) {
+            let waited = started.elapsed();
+            assert!(waited.as_secs() < 60, "nobody asks for chunk {chunk}");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
