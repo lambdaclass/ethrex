@@ -535,6 +535,7 @@ impl Command {
                     None
                 };
 
+                crate::l2::initializers::refuse_database_under_verification(&store_path)?;
                 // Init stores
                 let store = Store::new_from_genesis(
                     &store_path,
@@ -701,6 +702,7 @@ impl Command {
                     } else {
                         None
                     };
+                crate::l2::initializers::refuse_database_under_verification(&datadir)?;
                 if Store::has_pending_l2_rewind_on_disk(&datadir)? {
                     return Err(eyre::eyre!(
                         "unfinished L2 rewind: restart the node to complete recovery before revert-batch"

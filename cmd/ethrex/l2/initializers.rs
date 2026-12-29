@@ -983,6 +983,27 @@ mod tests {
     use secp256k1::SecretKey;
     use serde_json::{Value, json};
 
+    /// Before anything is written next to it: an L1 node refuses a datadir with a rollup store.
+    #[test]
+    fn a_database_under_verification_is_left_alone() {
+        use ethrex_storage::verification::{Check, Method, Verification};
+        let dir = tempfile::tempdir().unwrap();
+        let refuses = || refuse_database_under_verification(dir.path()).is_err();
+        assert!(!refuses());
+        let header = Default::default();
+        let mut record = Verification::new(Method::Existing, &header, Default::default());
+        record.write(dir.path()).unwrap();
+        assert!(refuses());
+        for check in Check::ALL {
+            record.pass(check, 0, Default::default());
+        }
+        record.write(dir.path()).unwrap();
+        assert!(!refuses());
+        record.failed = Some("wrong root".into());
+        record.write(dir.path()).unwrap();
+        assert!(refuses());
+    }
+
     #[test]
     fn journal_selection_is_independent_of_the_initial_role() {
         let dir = tempfile::tempdir().unwrap();
