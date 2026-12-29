@@ -22,14 +22,17 @@ use ethrex_rpc::{
     EngineClient,
     types::{fork_choice::ForkChoiceState, payload::PayloadValidationStatus},
 };
-use ethrex_storage::{EngineType, Store, ethrexdb};
+use ethrex_storage::{
+    EngineType, Store, ethrexdb,
+    verification::{Check, Method, Verification},
+};
 use secp256k1::{Message, SECP256K1, SecretKey};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
@@ -661,7 +664,23 @@ async fn catch_up_with(chain: &Fixture, extra: &[String]) {
     let args = [extra, &[format!("--bootnodes={enode}")]].concat();
     let (node, _) = start(chain, "node", &args);
     let started = Instant::now();
-    while update(&node, hash(TIP)).await != PayloadValidationStatus::Valid {
+    let mut answers = Vec::new();
+    loop {
+        let status = update(&node, hash(TIP)).await;
+        let record = Verification::read(&chain.path("node/chain-1729")).unwrap();
+        let record = record.expect("a record of the clone");
+        if status == PayloadValidationStatus::Valid {
+            // Nothing was answered before all of this node's own checks had passed.
+            assert!(record.is_verified(), "{record:?}");
+            assert_eq!(record.block_hash, hash(SNAPSHOT));
+            assert!(
+                answers
+                    .iter()
+                    .all(|s| *s == PayloadValidationStatus::Syncing)
+            );
+            break;
+        }
+        answers.push(status);
         if started.elapsed() > Duration::from_secs(120) {
             let log = fs::read_to_string(chain.path("node.log")).unwrap();
             panic!("the downloaded node did not catch up:\n{log}");
@@ -2056,6 +2075,178 @@ async fn a_node_does_not_start_from_an_old_snapshot() {
     assert!(log(&chain, "older").contains("not clearly faster"));
 }
 
+/// An answer that calls a block invalid names its last valid ancestor. That is not known yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_called_invalid_on_an_unverified_state() {
+    use serde_json::json;
+    let chain = Fixture::recent(TAIL + 1).await;
+    let server = chain.forge("honest", async |_| {}).await;
+    sign(&chain, "honest", 0);
+    let secret = [5; 32];
+    fs::write(chain.path("jwt.hex"), hex::encode(secret)).unwrap();
+    let (node, _) = start(&chain, "node", &auto(&server));
+    let new_payload = async |block: &Block| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &json!({"iat": now.unwrap().as_secs()}),
+            &jsonwebtoken::EncodingKey::from_secret(&secret),
+        );
+        let payload = ethrex_rpc::types::payload::ExecutionPayload::from_block(block.clone(), None);
+        let params = json!([payload, [], block.header.parent_beacon_block_root]);
+        let request =
+            json!({"jsonrpc": "2.0", "id": 1, "method": "engine_newPayloadV3", "params": params});
+        let client = reqwest::Client::new().post(format!("http://127.0.0.1:{}", node.1));
+        let response = client
+            .bearer_auth(token.unwrap())
+            .json(&request)
+            .send()
+            .await;
+        let answer: serde_json::Value = response.unwrap().json().await.unwrap();
+        answer
+    };
+    let child = &chain.blocks[SNAPSHOT];
+    let mut wrong = child.clone();
+    wrong.header.state_root = H256::repeat_byte(1);
+    wrong.header.hash = Default::default();
+    for _ in 0..2 {
+        let answer = new_payload(&wrong).await;
+        assert!(answer["error"].is_object(), "{answer}");
+        assert!(answer["result"].is_null(), "{answer}");
+    }
+    let answer = new_payload(child).await;
+    assert_eq!(answer["result"]["status"], "SYNCING", "{answer}");
+    assert!(answer["result"]["latestValidHash"].is_null(), "{answer}");
+}
+
+/// Every record of the history is read, also those that nothing else looks at.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_history_record_is_found() {
+    let chain = Fixture::new(TAIL + 1).await;
+    copy_tree(&chain.path("source"), &chain.path("damaged"));
+    let check = |dir: &str| {
+        let store = Store::new(chain.path(dir), EngineType::EthrexDbPureRust)?;
+        store.check_structure()
+    };
+    check("source").unwrap();
+    let history = chain.path("damaged/chain_history");
+    let file = fs::read_dir(&history).unwrap().map(|e| e.unwrap().path());
+    let file = file.max_by_key(|path| fs::metadata(path).unwrap().len());
+    let file = file.unwrap();
+    // The node has read them before, so its caches still have the right ones.
+    let store = Store::new(chain.path("damaged"), EngineType::EthrexDbPureRust).unwrap();
+    for block in &chain.blocks[..SNAPSHOT] {
+        store.get_receipts_for_block(&block.hash()).await.unwrap();
+        store.get_block_body_by_hash(block.hash()).await.unwrap();
+    }
+    store.check_structure().unwrap();
+    let disk = fs::File::options().read(true).write(true).open(&file);
+    let (disk, length) = (disk.unwrap(), fs::metadata(&file).unwrap().len());
+    let mut found = 0;
+    for at in (length / 8..length).step_by(length as usize / 16) {
+        let mut old = [0];
+        disk.read_exact_at(&mut old, at).unwrap();
+        disk.write_all_at(&[old[0] ^ 1], at).unwrap();
+        found += usize::from(store.check_structure().is_err());
+        disk.write_all_at(&old, at).unwrap();
+    }
+    store.check_structure().unwrap();
+    println!("{}: {found} damaged bytes found", file.display());
+    assert!(found > 0);
+}
+
+fn ports_answer(node: &Node) -> bool {
+    [node.1, node.2]
+        .iter()
+        .all(|port| std::net::TcpStream::connect(("127.0.0.1", *port)).is_ok())
+}
+
+/// A downloaded state that turns out to be wrong is deleted, and snap sync takes its place, also if
+/// the process is killed at any moment of that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_state_is_replaced_by_snap_sync() {
+    let chain = Fixture::recent(TAIL + 1).await;
+    let server = chain.forge("honest", async |_| {}).await;
+    sign(&chain, "honest", 0);
+    let mut args = auto(&server);
+    drop(start(&chain, "good", &args));
+    let record = Verification::read(&chain.path("good/chain-1729")).unwrap();
+    let record = record.unwrap();
+    assert!(record.has_passed(Check::State));
+    assert!(!record.is_verified(), "nothing was executed on it");
+    // The same database with other accounts, under a root that looks right.
+    let head = chain.head();
+    let spoil = |name: &str| {
+        copy_tree(&chain.path("good"), &chain.path(name));
+        let datadir = chain.path(name).join("chain-1729");
+        let path = datadir.join("ethrexdb.dat");
+        for name in ["ethrexdb.dat", "ethrexdb.dat.lidx", "ethrexdb.dat.hotpages"] {
+            let _ = fs::remove_file(datadir.join(name));
+        }
+        forge_state(&path, head);
+        Verification::new(Method::Clone, &head.header, head.hash())
+            .write(&datadir)
+            .unwrap();
+    };
+    let discarded = |name: &str| {
+        let record = Verification::read(&chain.path(name).join("chain-1729")).unwrap();
+        record.is_some_and(|record| record.discarded && record.failed.is_some())
+    };
+    let wait = |name: &str, done: &dyn Fn(&str) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !done(&log(&chain, name)) {
+            assert!(Instant::now() < deadline, "{}", log(&chain, name));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // Also with a setting that has no use for snap sync.
+    args.push("--syncmode=full".into());
+
+    spoil("spoiled");
+    let (node, _) = start(&chain, "spoiled", &args);
+    let twice = |text: &str| text.matches("Auth-RPC server listening on").count() == 2;
+    wait("spoiled", &twice);
+    // It stays up from here on.
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(ports_answer(&node), "{}", log(&chain, "spoiled"));
+    let found = log(&chain, "spoiled");
+    assert!(found.contains("Starting again without"), "{found}");
+    assert!(!found.contains("looking for a snapshot"), "{found}");
+    assert!(discarded("spoiled"));
+    drop(node);
+    assert_eq!(stored_head(&chain, "spoiled"), 0);
+    // It is deleted once, and the unfinished snap sync goes on.
+    drop(start(&chain, "spoiled", &args));
+    assert!(!log(&chain, "spoiled").contains("Deleting the downloaded state"));
+    assert!(!log(&chain, "spoiled").contains("looking for a snapshot"));
+
+    for (index, step) in ["shutting down the node", "Starting again", "Deleting the"]
+        .into_iter()
+        .flat_map(|step| [0, 3, 10, 30, 100].map(|pause| (step, pause)))
+        .enumerate()
+    {
+        let name = format!("killed-{index}");
+        spoil(&name);
+        let (node, _) = start(&chain, &name, &args);
+        wait(&name, &|text| text.contains(step.0));
+        std::thread::sleep(Duration::from_millis(step.1));
+        drop(node);
+        // This start may still have to restart itself.
+        let (node, _) = start(&chain, &name, &args);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !discarded(&name) {
+            assert!(
+                Instant::now() < deadline,
+                "{step:?}: {}",
+                log(&chain, &name)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(node);
+        assert_eq!(stored_head(&chain, &name), 0, "{step:?}");
+    }
+}
+
 /// A process that stops gives up its lock on the datadir before its threads end. It must not
 /// replace the datadir any more, which another process may already use.
 #[tokio::test(flavor = "multi_thread")]
@@ -2433,7 +2624,7 @@ async fn exercise_instant_boot(epoch: Option<&str>) {
             safe_block_hash: head.hash(),
             finalized_block_hash: head.hash(),
         };
-        let err = client
+        let response = client
             .engine_forkchoice_updated_v3(
                 state(),
                 Some(PayloadAttributesV3 {
@@ -2444,8 +2635,12 @@ async fn exercise_instant_boot(epoch: Option<&str>) {
                 }),
             )
             .await
-            .unwrap_err();
-        assert!(format!("{err:?}").contains("Instant Boot"), "{err:?}");
+            .unwrap();
+        assert_eq!(
+            response.payload_status.status,
+            PayloadValidationStatus::Syncing
+        );
+        assert!(response.payload_id.is_none());
         let err = client.engine_get_payload_v5(1).await.unwrap_err();
         assert!(format!("{err:?}").contains("Instant Boot"), "{err:?}");
         let response = client
@@ -2454,7 +2649,7 @@ async fn exercise_instant_boot(epoch: Option<&str>) {
             .unwrap();
         assert_eq!(
             response.payload_status.status,
-            PayloadValidationStatus::Valid
+            PayloadValidationStatus::Syncing
         );
     };
     let (node, _) = start_with_epoch(&chain, "first", &extra, epoch);
@@ -2515,7 +2710,9 @@ async fn exercise_instant_boot(epoch: Option<&str>) {
             json!([state(head.hash()), attrs]),
         )
         .await;
-        assert!(response.to_string().contains("Instant Boot"), "{response}");
+        let status = &response["result"]["payloadStatus"]["status"];
+        assert_eq!(status, "SYNCING", "{response}");
+        assert!(response["result"]["payloadId"].is_null(), "{response}");
     }
     // Execute two siblings on top of the immutable checkpoint, changing
     // canonical head twice without writing to the publisher's page cache.
@@ -2530,14 +2727,19 @@ async fn exercise_instant_boot(epoch: Option<&str>) {
             json!([payload, [], block.header.parent_beacon_block_root]),
         )
         .await;
-        assert_eq!(res["result"]["status"], "VALID", "{res}");
+        assert_eq!(res["result"]["status"], "SYNCING", "{res}");
+        assert!(res["result"]["latestValidHash"].is_null(), "{res}");
         let attrs = ethrex_rpc::types::fork_choice::PayloadAttributesV4::default();
         let res = rpc(
             &format!("engine_forkchoiceUpdatedV{version}"),
             json!([state(block.hash()), attrs]),
         )
         .await;
-        assert_eq!(res["error"]["code"], -38003, "{res}");
+        let status = &res["result"]["payloadStatus"];
+        assert_eq!(status["status"], "SYNCING", "{res}");
+        assert!(status["latestValidHash"].is_null(), "{res}");
+        assert!(res["result"]["payloadId"].is_null(), "{res}");
+        assert!(rpc("eth_syncing", json!([])).await["result"].is_object());
         assert_eq!(
             rpc("eth_getBlockByNumber", json!(["latest", false])).await["result"]["hash"],
             json!(block.hash())

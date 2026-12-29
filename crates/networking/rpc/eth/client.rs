@@ -229,7 +229,8 @@ async fn sync_status_settled(
     // A node following the chain is polled at its head over and over: the forkchoice
     // target is the canonical head and its state is on disk, so every input is in memory
     // and the answer is the one the general path below would reach.
-    if blockchain.is_synced() && at_forkchoice_head && head_state_on_disk {
+    let verified = !storage.verification_gate().is_closed();
+    if verified && blockchain.is_synced() && at_forkchoice_head && head_state_on_disk {
         return Ok((SyncStatus::Synced, true));
     }
 
@@ -277,7 +278,8 @@ async fn sync_status_settled(
     // it alone makes `eth_syncing` report `false` for a wedged/lagging node. Treat
     // the node as synced only if the latch is set AND the executed head has reached
     // (within a small following tolerance) the forkchoice target.
-    let synced = blockchain.is_synced() && current_block + head_tolerance >= highest_block;
+    let synced =
+        verified && blockchain.is_synced() && current_block + head_tolerance >= highest_block;
 
     if synced {
         return Ok((SyncStatus::Synced, head_state_on_disk && target_settled));

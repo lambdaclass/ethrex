@@ -14,6 +14,7 @@ use ethrex_common::types::Genesis;
 use ethrex_storage::{
     CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, HISTORY_TAINT_FILENAME,
     is_ethrexdb_artifact_filename, is_pure_rust_history_snapshot_file,
+    verification::VERIFICATION_FILENAME,
 };
 use rustix::fs::{AtFlags, CWD, RenameFlags, StatxAttributes, StatxFlags, renameat_with, statx};
 use std::{
@@ -270,7 +271,9 @@ fn entries(dir: &Path) -> Result<Vec<(PathBuf, String, FileType)>> {
 
 /// Files directly in the datadir that hold a snapshot, or that opening the database makes.
 fn is_database(name: &str) -> bool {
-    name == DATADIR_LOCK_FILENAME || bundle::allowed(name) || is_ethrexdb_artifact_filename(name)
+    matches!(name, DATADIR_LOCK_FILENAME | VERIFICATION_FILENAME)
+        || bundle::allowed(name)
+        || is_ethrexdb_artifact_filename(name)
 }
 
 fn is_history(name: &str) -> bool {

@@ -31,6 +31,7 @@ use ethrex_storage::{
     CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_STATE_FILENAME, EthrexDbConfig,
     STORAGE_META_FILENAME, configured_external_code_slab_paths_without_datadir,
     offline_import::HistoryArchive,
+    verification::{Check, Method, Verification},
 };
 use ethrexdb::PAGE_SIZE;
 use import::Target;
@@ -690,6 +691,12 @@ fn complete(
         );
     }
     import::seal(&build, &target)?;
+    // The node has to find the rest out by itself, see `ethrex_storage::verification`.
+    let mut record = Verification::new(Method::Clone, &chosen.header, chosen.hash);
+    if args.trusted_key.is_some() {
+        record.pass(Check::State, chosen.header.number, chosen.hash);
+    }
+    record.write(&build)?;
     let result = serde_json::json!({
         "destination": args.destination,
         "manifest": chosen.manifest,

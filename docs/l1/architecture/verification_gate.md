@@ -1,0 +1,85 @@
+# The verification gate
+
+Status: built for snap sync and Clone (`ethrex_storage::verification`, `cmd/ethrex/verification.rs`). Not
+measured on Mainnet yet. The gate of an Instant Boot follower is closed for as long as it runs. The
+verified database that it leaves needs a record of its own, which it does not write yet.
+
+A node that got its state from somewhere else, by snap sync, a clone or Instant Boot, must not act on
+it before it has been checked. The gate is one place that decides this for all three.
+
+## While the gate is closed
+
+| Interface | Behaviour |
+|---|---|
+| `engine_newPayload` | Executes the block if it can, and answers `SYNCING`. `INVALID` only for faults found before execution, and then without `latestValidHash`, which would call the parent valid |
+| `engine_forkchoiceUpdated` | Follows the head, answers `SYNCING`, starts no payload |
+| `engine_getPayload`, building, bundles, quotes | Refused. Quote subscriptions pause |
+| `eth_syncing` | An object that says what is still missing |
+
+A consensus client whose execution client answers `SYNCING` is optimistic, so its validators neither
+attest nor propose. No new agreement with consensus clients is needed.
+
+## What opens it
+
+All checks refer to one block `B`, the snapshot block or the pivot.
+
+1. **Anchor.** The block that the node's own consensus client last named as finalized in a forkchoice
+   update is `B` or has it as an ancestor: the headers from there down to `B` link by their hashes,
+   which are recomputed. The
+   word of a publisher or a peer does not count.
+2. **State.** The state root is recomputed from accounts and slots alone and equals the one in the
+   header. Every stored Merkle hash equals the recomputed one. A clone does this for `B` before it
+   is used. After a snap sync it happens in the background, for the newest state on disk, which was
+   executed on that of `B`.
+3. **Structure.** Page allocation, the bytecode of all accounts, all headers, and every record of the
+   history with its checksum, read from disk past all caches. This runs in the background for every method. Of `check-db --deep` only the
+   page of the previous state root is left out: that command reports it, but does not fail on it.
+4. **Execution.** 64 canonical blocks after `B` were executed on this state, with matching state
+   roots, receipts and gas. They count when they are executed, so nothing runs twice.
+
+Block `B` has to be canonical for all of them. The order does not matter.
+
+## The record
+
+The file `verification.json` lies next to the database. It has an ID of its own for each arrival of a
+state, so a check that began before another snap sync does not count for it. It names `B`, its state root, the method, and
+each check that passed with its block, time and ethrex version. It is replaced as a whole, so a crash
+leaves the old or the new one. It is no part of a snapshot, so nobody inherits the word of a publisher.
+
+- It is written before the first byte of foreign state can be used: before snap sync activates its
+  pivot, and into a clone before that replaces the datadir.
+- If that pivot is not installed after all, because of an error or a crash, what the file said before
+  holds again. It keeps that until the pivot is there for good, after the history is synced to disk.
+  Until then, the content of the database decides which of the two applies.
+- Other resets of the database delete the file with it.
+- The gate is closed as long as one of the four checks is missing. A restart goes on with those.
+- Without the file, the database was made before the gate existed, or by executing from genesis. It is
+  used as before. A file that cannot be read stops the start.
+
+While the state is not verified, a block that fails is not called invalid: the state may be what is
+wrong. The node answers with an error, and the check of the state finds out.
+
+A wrong state root, a wrong stored hash or a different finalized block is final at once. Other failures
+can have a passing reason, such as a lack of memory, so those checks run up to three times. Then:
+
+1. The failure is written to the file.
+2. The node shuts down and starts itself again.
+3. That start deletes the database, with the same crash-safe steps as other resets, and notes that.
+4. Snap sync starts, whatever `--syncmode` says. No snapshot is tried until a snap sync has succeeded.
+
+From then on the database is a new one. The gate is open again until snap sync writes a new record: on a
+chain that is too short for snap sync, everything in it was executed from genesis.
+
+A crash between any of these steps leads to the same end.
+
+## Order of the methods
+
+`auto` goes from the fastest to the most independent: Instant Boot, Clone, snap sync. Each falls back
+to the next. Instant Boot becomes part of `auto` only after measurements on a real network and after this
+gate exists for it. `--syncmode clone` skips Instant Boot.
+
+## Open points
+
+- Instant Boot: the record in the database that it rebuilds, and the change to it without a restart.
+- The page check locks out checkpoints for its duration, about two minutes on Mainnet.
+- Durations on Mainnet: the state check, and all of it after a snap sync.
