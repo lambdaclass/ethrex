@@ -493,6 +493,28 @@ async fn a_long_import_that_failed_goes_on_with_the_corrected_file() {
     assert_canonical_chain(&datadir, &blocks).await;
 }
 
+/// The corrected file of a directory finds blocks that are known to be valid from the one before, but
+/// whose state was rolled back with it.
+#[tokio::test]
+async fn directory_import_runs_rolled_back_blocks_of_a_long_file_again() {
+    let genesis = genesis_fixture("perf-ci.json");
+    let blocks = built_chain(&genesis, 600).await;
+    let dir = tempfile::tempdir().unwrap();
+    let chains = dir.path().join("chains");
+    std::fs::create_dir(&chains).unwrap();
+    write_chain_file(
+        &chains,
+        "1.rlp",
+        &with_bad_state_root_at(&blocks[..200], 199),
+    );
+    write_chain_file(&chains, "2.rlp", &blocks);
+    let datadir = dir.path().join("db");
+    import(&chains, &datadir, genesis)
+        .await
+        .expect_err("one of the files fails");
+    assert_canonical_chain(&datadir, &blocks).await;
+}
+
 /// A long file that fails at once takes nothing away: neither blocks nor the chance to go back.
 #[tokio::test]
 async fn a_long_import_that_fails_at_once_seals_nothing() {
