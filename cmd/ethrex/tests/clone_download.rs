@@ -2015,7 +2015,9 @@ fn auto(server: &str) -> Vec<String> {
 
 /// The node's log without the picture that it starts with.
 fn log(chain: &Fixture, datadir: &str) -> String {
-    let text = fs::read_to_string(chain.path(&format!("{datadir}.log"))).unwrap();
+    // The end can be half a character while the node writes.
+    let text = fs::read(chain.path(&format!("{datadir}.log"))).unwrap();
+    let text = String::from_utf8_lossy(&text);
     let lines = text.lines().filter(|line| !line.contains(['░', '▒']));
     lines.collect::<Vec<_>>().join("\n")
 }
@@ -2168,10 +2170,9 @@ async fn what_a_start_needs_is_checked_before_it() {
         .unwrap();
     tx.commit().unwrap();
     history.flush().unwrap();
-    drop(history);
-    // Of a copy, as processes that other tests start can keep its lock for a moment.
-    copy_tree(&dir, &chain.path("mounted"));
-    let mounted = Store::open_read_only(chain.path("mounted")).unwrap();
+    // Both hold the lock.
+    drop((tx, history));
+    let mounted = Store::open_read_only(&dir).unwrap();
     assert!(mounted.codes_in_history().unwrap().contains(&code.hash));
     drop(mounted);
     let store = Store::new(&dir, EngineType::EthrexDbPureRust).unwrap();
