@@ -1368,7 +1368,7 @@ pub const DEPRECATED_ENV_VARS: &[DeprecatedEnvVarSpec] = &[
         toml_section: Some("storage.ethrexdb"),
         toml_key: Some("lidx"),
         cli_flag: None,
-        value_kind: DeprecatedTomlValueKind::BoolStrictCase,
+        value_kind: DeprecatedTomlValueKind::BoolStrictWithYesNo,
         note: "set `lidx` under `[storage.ethrexdb]` in ethrex.toml",
     },
     DeprecatedEnvVarSpec {
@@ -1395,7 +1395,7 @@ pub const DEPRECATED_ENV_VARS: &[DeprecatedEnvVarSpec] = &[
         toml_section: Some("storage.ethrexdb"),
         toml_key: Some("pin_base_snapshot"),
         cli_flag: None,
-        value_kind: DeprecatedTomlValueKind::BoolStrictCase,
+        value_kind: DeprecatedTomlValueKind::BoolStrictWithYesNo,
         note: "set `pin_base_snapshot` under `[storage.ethrexdb]` in ethrex.toml",
     },
     DeprecatedEnvVarSpec {

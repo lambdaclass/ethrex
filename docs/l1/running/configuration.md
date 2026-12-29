@@ -195,6 +195,8 @@ Exit code is `0` when healthy (including warnings-only), and non-zero only on ha
 
 Starting in `v35.0.0`, `ethrex` emits a **once-per-process deprecation warning** at startup whenever a legacy env-only storage or self-healing tuning variable is set, while **preserving 100% existing precedence (`CLI > env > ethrex.toml > default`)** so existing scripts, systemd units, and CI jobs continue to work unchanged.
 
+A malformed `ETHREXDB_*` variable of the table below, such as `ETHREXDB_CACHE_BYTES=4G`, stops the command instead of leaving the default in its place, and `ethrex doctor` reports it. `ETHREXDB_TIGHT_STREAM` is the exception.
+
 To generate a copy-pasteable `ethrex.toml` snippet from your current environment without touching the datadir, run:
 
 ```sh

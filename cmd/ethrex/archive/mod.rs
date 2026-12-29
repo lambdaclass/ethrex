@@ -1126,6 +1126,9 @@ impl ImportParallelCommand {
         let network = get_network(&self.opts);
         let (backend_override, requested_backend) = resolve_archive_backend(&self.opts)?;
         check_backend_archive_mode(requested_backend, self.opts.archive_mode)?;
+        // The workers get some of these settings replaced: a malformed one would only show in the
+        // merge, once they are done.
+        ethrex_storage::validate_ethrexdb_io_config(&self.opts.ethrexdb_config)?;
         let final_effective_out =
             compute_effective_datadir(&self.out_datadir, &network, self.opts.dev);
         let resuming_post_publish =

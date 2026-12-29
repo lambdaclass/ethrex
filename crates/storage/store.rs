@@ -14529,26 +14529,23 @@ impl Store {
         let memory_limit = (engine_type != EngineType::InMemory)
             .then(detected_memory_limit_bytes)
             .flatten();
-        let is_ethrexdb = engine_type.is_ethrexdb();
         let (default_code_cache_size, default_flat_state_cache) =
             default_cache_budgets(engine_type, memory_limit, config.archive.as_deref());
         let code_cache_size = config.code_cache_size.unwrap_or(default_code_cache_size);
-        let flat_cache_mib_config = config.ethrexdb.flat_cache_mib;
+        let flat_cache_mib: Option<usize> = match engine_type {
+            #[cfg(feature = "ethrexdb")]
+            EngineType::EthrexDbHybrid => {
+                crate::backend::ethrexdb_hybrid::flat_cache_mib(config.ethrexdb.flat_cache_mib)?
+            }
+            _ => None,
+        };
         let mut store = Self::open_with_config(path, engine_type, config)?;
         // Nothing has read through the store yet, so the cache is still empty.
         store.account_code_cache = Arc::new(ShardedCodeCache::new(code_cache_size));
         info!(cache_bytes = code_cache_size, "sized bytecode cache");
         // In-memory stores serve tests and tools, which opt in to the flat state cache.
         if engine_type != EngineType::InMemory {
-            let flat_cache_mib_override = if is_ethrexdb {
-                std::env::var("ETHREXDB_FLAT_CACHE_MIB")
-                    .ok()
-                    .and_then(|s| s.trim().parse::<usize>().ok())
-                    .or(flat_cache_mib_config)
-            } else {
-                None
-            };
-            store.flat_state_cache_budget = if let Some(mib) = flat_cache_mib_override {
+            store.flat_state_cache_budget = if let Some(mib) = flat_cache_mib {
                 let total = mib.saturating_mul(1024 * 1024);
                 let slot_bytes = (total / 4).saturating_mul(3);
                 FlatStateCacheBudget {
