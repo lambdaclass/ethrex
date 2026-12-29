@@ -284,16 +284,24 @@ pub struct HistoryArchive {
 }
 
 impl HistoryArchive {
-    /// The earliest block that the database claims to be complete from.
-    pub fn earliest_block_number(&self) -> Result<BlockNumber, StoreError> {
-        self.small
-            .get(
-                CHAIN_DATA,
-                &chain_data_key(ChainDataIndex::EarliestBlockNumber),
-            )?
-            .map(crate::store::decode_block_number)
-            .transpose()?
-            .ok_or(StoreError::MissingEarliestBlockNumber)
+    /// Whether the numbers that every start reads are numbers.
+    pub fn verify_pointers(&self) -> Result<(), StoreError> {
+        for index in [
+            ChainDataIndex::EarliestBlockNumber,
+            ChainDataIndex::FinalizedBlockNumber,
+            ChainDataIndex::SafeBlockNumber,
+            ChainDataIndex::LatestBlockNumber,
+            ChainDataIndex::PendingBlockNumber,
+            ChainDataIndex::TxIndexFloor,
+        ] {
+            if let Some(raw) = self.small.get(CHAIN_DATA, &chain_data_key(index))? {
+                crate::store::decode_block_number(raw)?;
+            }
+        }
+        if let Some(raw) = self.small.get(MISC_VALUES, FLUSHED_UPTO_KEY)? {
+            crate::store::decode_flushed_upto(&raw)?;
+        }
+        Ok(())
     }
 
     /// Check the bytecode file that belongs to this history.
@@ -323,6 +331,7 @@ impl HistoryArchive {
     pub fn verify_replay_tail(&self, durable: (BlockNumber, H256)) -> Result<(), StoreError> {
         use crate::store::{decode_block_number, decode_flushed_upto};
         const PART: u64 = 256;
+        self.verify_pointers()?;
         let view = self.view.as_ref();
         let tip = view
             .get(

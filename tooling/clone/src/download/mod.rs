@@ -830,10 +830,7 @@ fn complete(
     }
     // The node has to find the rest out by itself, see `ethrex_storage::verification`.
     let mut record = Verification::new(Method::Clone, &chosen.header, chosen.hash);
-    if let Some(signed) = &chosen.signed {
-        record.history_from = Some(signed.history_from);
-        record.history_earliest = Some(HistoryArchive::open(&build)?.earliest_block_number()?);
-    }
+    record.history_from = chosen.signed.as_ref().map(|signed| signed.history_from);
     for (done, check) in [
         (checked.state, Check::State),
         (checked.structure, Check::Structure),

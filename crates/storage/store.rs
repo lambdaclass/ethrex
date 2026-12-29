@@ -5878,14 +5878,14 @@ impl Store {
     /// lead to it, and the bodies are the ones of their headers. [`Store::check_structure`] finds
     /// damage, but not a well-formed record of something else.
     ///
-    /// With `complete_from`, the blocks from there on also have to have bodies and receipts that match their
-    /// headers. Its second part is the earliest block that the database named when it came here. Only if it
-    /// names a later one now, the blocks before that were pruned and are left out.
+    /// With `complete_from`, all blocks from there on also have to have bodies and receipts that match their
+    /// headers. The earliest block that the database names does not matter for that: backfill moves it
+    /// up over blocks that are missing, and nothing ever prunes those that were there.
     pub fn check_history_to(
         &self,
         number: BlockNumber,
         hash: BlockHash,
-        complete_from: Option<(BlockNumber, BlockNumber)>,
+        complete_from: Option<BlockNumber>,
     ) -> Result<(), StoreError> {
         let view = self.backend.begin_snapshot_read()?;
         let earliest = view
@@ -5898,16 +5898,11 @@ impl Store {
             .ok_or(StoreError::MissingEarliestBlockNumber)?;
         let stop = Default::default();
         verify_canonical_history_to(view.as_ref(), number, hash, number, earliest, &stop)?;
-        let Some((from, first_earliest)) = complete_from else {
+        let Some(from) = complete_from else {
             return Ok(());
         };
         let history = crate::offline_import::HistoryArchive::over(view);
-        let pruned = if earliest > first_earliest {
-            earliest
-        } else {
-            0
-        };
-        let from = from.max(pruned).max(1);
+        let from = from.max(1);
         // In parts, so that few blocks are in memory at once.
         for low in (from..=number).step_by(64) {
             let headers = history.canonical_headers(low..=number.min(low + 63))?;

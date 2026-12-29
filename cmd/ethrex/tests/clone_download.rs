@@ -2087,7 +2087,7 @@ async fn what_a_start_needs_is_checked_before_it() {
     use ethrex_storage::{
         api::{
             StorageBackend,
-            tables::{BODIES, CANONICAL_BLOCK_HASHES},
+            tables::{BODIES, CANONICAL_BLOCK_HASHES, CHAIN_DATA},
         },
         backend::pure_rust_history::EthrexDbChainHistory,
         offline_import::HistoryArchive,
@@ -2124,6 +2124,26 @@ async fn what_a_start_needs_is_checked_before_it() {
     let body = chain.blocks[SNAPSHOT].hash().encode_to_vec();
     let dir = damaged("no-body", BODIES, body);
     assert!(tail(&dir).unwrap_err().contains("missing body"));
+    // Every start reads the number of the safe block.
+    let history = EthrexDbChainHistory::open(&dir, 1024 * 1024).unwrap();
+    let mut tx = history.begin_write().unwrap();
+    tx.put(CHAIN_DATA, &3u8.encode_to_vec(), &[1, 2]).unwrap();
+    tx.commit().unwrap();
+    history.flush().unwrap();
+    drop(history);
+    let found = HistoryArchive::open(&dir).unwrap().verify_pointers();
+    assert!(found.is_err());
+
+    // Claimed history has to be there, also below the earliest block that the database names.
+    let dir = damaged("gap", BODIES, chain.blocks[9].hash().encode_to_vec());
+    let store = Store::new(&dir, EngineType::EthrexDbPureRust).unwrap();
+    store.update_earliest_block_number(20).await.unwrap();
+    store
+        .check_history_to(durable.0, durable.1, Some(11))
+        .unwrap();
+    let missing = store.check_history_to(durable.0, durable.1, Some(1));
+    assert!(missing.unwrap_err().to_string().contains("block 10"));
+    store.shutdown().await.unwrap();
 }
 
 /// Every reason not to clone ends in a node with snap sync, an empty chain and no leftovers.

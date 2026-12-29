@@ -75,9 +75,6 @@ pub struct Verification {
     /// The first block whose body and receipts the publisher of a snapshot vouched for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_from: Option<u64>,
-    /// What the snapshot itself called its earliest block. If that is another one now, the node has pruned.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub history_earliest: Option<u64>,
     /// Why the data must not be used.
     pub failed: Option<String>,
     /// After a failure: the data is gone.
@@ -113,7 +110,6 @@ impl Verification {
             state_root: header.state_root,
             passed: Vec::new(),
             history_from: None,
-            history_earliest: None,
             failed: None,
             discarded: false,
             installed: method != Method::SnapSync,

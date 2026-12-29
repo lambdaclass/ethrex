@@ -179,8 +179,7 @@ fn perform(store: &Store, record: &Verification, check: Check) -> Outcome {
         Check::Structure => {
             // The other methods made the history themselves.
             if record.method == Method::Clone {
-                let from = record.history_from.zip(record.history_earliest);
-                store.check_history_to(number, hash, from)?;
+                store.check_history_to(number, hash, record.history_from)?;
             }
             store.check_structure()?;
             Ok(Some((number, hash)))
@@ -288,7 +287,7 @@ pub fn blame_snapshot(datadir: &Path, error: &str) {
     let wrong = match check_files(datadir) {
         Ok(()) => {
             warn!(
-                "The files of the snapshot are fine, so it is kept. The reason is something else"
+                "The files of the snapshot are fine, so it is kept. The reason is something else, such as a setting. If you want to give it up anyway, delete it with `ethrex removedb`"
             );
             return;
         }
@@ -310,7 +309,9 @@ pub fn blame_snapshot(datadir: &Path, error: &str) {
 fn check_files(datadir: &Path) -> Result<(), StoreError> {
     use ethrex_storage::{ETHREXDB_CODE_FILENAME, offline_import::HistoryArchive};
     ethrex_storage::verify_pure_rust_history_readonly(datadir)?;
-    HistoryArchive::open(datadir)?.verify_code(&datadir.join(ETHREXDB_CODE_FILENAME))
+    let history = HistoryArchive::open(datadir)?;
+    history.verify_pointers()?;
+    history.verify_code(&datadir.join(ETHREXDB_CODE_FILENAME))
 }
 
 /// Whether the node has to use snap sync, because the state that it had downloaded was wrong. This
