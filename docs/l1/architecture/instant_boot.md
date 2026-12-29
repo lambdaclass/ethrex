@@ -7,8 +7,9 @@ full sync and creates its own disposable data directory. Keep the work path
 on a private local filesystem separate from live databases and published files.
 
 **Keep validators and production traffic off this follower.** The publisher
-authenticates the pages. Before the local audit, an execution result, including
-a VALID response, depends on that publisher's honesty. Ordinary reads and
+authenticates the pages. Before the local audit, an execution result depends on
+that publisher's honesty. So the follower executes blocks and follows the head,
+but answers SYNCING to the consensus client. Ordinary reads and
 state queries are provisional. A bad signature or checkpoint prevents startup.
 Execution failures that could be caused by a bad parent state trigger shutdown
 without recording the block as invalid. Use a trusted consensus source.

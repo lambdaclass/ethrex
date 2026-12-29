@@ -162,16 +162,28 @@ pub struct Gate {
     datadir: Option<PathBuf>,
     record: Mutex<Option<Verification>>,
     closed: AtomicBool,
+    /// Whether this process reads a state that is still being downloaded. No check opens that.
+    follower: bool,
     finalized: Mutex<Option<H256>>,
 }
 
 impl Gate {
+    /// The gate of an Instant Boot follower, which stays closed for as long as it runs.
+    pub(crate) fn of_follower() -> Self {
+        Self {
+            closed: AtomicBool::new(true),
+            follower: true,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn open(datadir: Option<&Path>) -> Result<Self, StoreError> {
         let record = datadir.map(Verification::read).transpose()?.flatten();
         Ok(Self {
             datadir: datadir.map(Path::to_owned),
             closed: AtomicBool::new(record.as_ref().is_some_and(|r| !r.is_verified())),
             record: Mutex::new(record),
+            follower: false,
             finalized: Mutex::new(None),
         })
     }
@@ -202,6 +214,11 @@ impl Gate {
     /// Close the gate for a state that is about to become usable. What was checked before does not
     /// count for it.
     pub(crate) fn close(&self, record: Verification) -> Result<(), StoreError> {
+        if self.follower {
+            return Err(StoreError::Custom(
+                "an Instant Boot follower cannot replace its state".into(),
+            ));
+        }
         let Some(datadir) = &self.datadir else {
             return Ok(());
         };

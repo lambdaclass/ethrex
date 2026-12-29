@@ -12453,7 +12453,11 @@ impl Store {
             early_rows_ceiling.unwrap_or(canonical_staging::NO_CEILING),
         ));
         let on_disk = !db_path.as_os_str().is_empty();
-        let gate = Arc::new(Gate::open(on_disk.then_some(db_path.as_path()))?);
+        let gate = Arc::new(if backend.instant_boot_status().is_some() {
+            Gate::of_follower()
+        } else {
+            Gate::open(on_disk.then_some(db_path.as_path()))?
+        });
         let fcu_commit_ctx = Arc::new(FcuCommitContext {
             gate: gate.clone(),
             backend: backend.clone(),

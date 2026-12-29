@@ -2428,7 +2428,7 @@ async fn exercise_instant_boot(epoch: Option<&str>) {
             safe_block_hash: head.hash(),
             finalized_block_hash: head.hash(),
         };
-        let err = client
+        let response = client
             .engine_forkchoice_updated_v3(
                 state(),
                 Some(PayloadAttributesV3 {
@@ -2439,8 +2439,12 @@ async fn exercise_instant_boot(epoch: Option<&str>) {
                 }),
             )
             .await
-            .unwrap_err();
-        assert!(format!("{err:?}").contains("Instant Boot"), "{err:?}");
+            .unwrap();
+        assert_eq!(
+            response.payload_status.status,
+            PayloadValidationStatus::Syncing
+        );
+        assert!(response.payload_id.is_none());
         let err = client.engine_get_payload_v5(1).await.unwrap_err();
         assert!(format!("{err:?}").contains("Instant Boot"), "{err:?}");
         let response = client
@@ -2449,7 +2453,7 @@ async fn exercise_instant_boot(epoch: Option<&str>) {
             .unwrap();
         assert_eq!(
             response.payload_status.status,
-            PayloadValidationStatus::Valid
+            PayloadValidationStatus::Syncing
         );
     };
     let (node, _) = start_with_epoch(&chain, "first", &extra, epoch);
@@ -2510,7 +2514,9 @@ async fn exercise_instant_boot(epoch: Option<&str>) {
             json!([state(head.hash()), attrs]),
         )
         .await;
-        assert!(response.to_string().contains("Instant Boot"), "{response}");
+        let status = &response["result"]["payloadStatus"]["status"];
+        assert_eq!(status, "SYNCING", "{response}");
+        assert!(response["result"]["payloadId"].is_null(), "{response}");
     }
     // Execute two siblings on top of the immutable checkpoint, changing
     // canonical head twice without writing to the publisher's page cache.
@@ -2525,14 +2531,19 @@ async fn exercise_instant_boot(epoch: Option<&str>) {
             json!([payload, [], block.header.parent_beacon_block_root]),
         )
         .await;
-        assert_eq!(res["result"]["status"], "VALID", "{res}");
+        assert_eq!(res["result"]["status"], "SYNCING", "{res}");
+        assert!(res["result"]["latestValidHash"].is_null(), "{res}");
         let attrs = ethrex_rpc::types::fork_choice::PayloadAttributesV4::default();
         let res = rpc(
             &format!("engine_forkchoiceUpdatedV{version}"),
             json!([state(block.hash()), attrs]),
         )
         .await;
-        assert_eq!(res["error"]["code"], -38003, "{res}");
+        let status = &res["result"]["payloadStatus"];
+        assert_eq!(status["status"], "SYNCING", "{res}");
+        assert!(status["latestValidHash"].is_null(), "{res}");
+        assert!(res["result"]["payloadId"].is_null(), "{res}");
+        assert!(rpc("eth_syncing", json!([])).await["result"].is_object());
         assert_eq!(
             rpc("eth_getBlockByNumber", json!(["latest", false])).await["result"]["hash"],
             json!(block.hash())
