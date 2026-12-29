@@ -20,8 +20,8 @@
 //! with one path of anchors in memory.
 use crate::error::StoreError;
 use ethrexdb::{
-    AccountHash, AccountState, At, BlockId, Database, DbKey, H256, PageRef, PageStore, S3FifoPageCache,
-    SlotHash, U256,
+    AccountHash, AccountState, At, BlockId, Database, DbKey, H256, PageRef, PageStore,
+    S3FifoPageCache, SlotHash, U256,
     codec::{FlatAccountRow, FlatStorageRow},
     key::{KeyTag, NibblePath},
     merkle_v2::{
