@@ -1700,6 +1700,12 @@ pub trait StorageWriteBatch: Send {
     /// a registered merge function is an error.
     fn merge(&mut self, table: &'static str, key: &[u8], operand: &[u8]) -> Result<(), StoreError>;
 
+    /// Lets the backend put off saving the index of the bytecodes in this batch, which holds every
+    /// stored bytecode and not only these. The bytecodes themselves are durable after `commit` all the
+    /// same. Until [`StorageBackend::flush_code_slab`], opening the database after a crash rebuilds the
+    /// index from the bytecodes, which takes longer. For bulk loads such as snap sync.
+    fn defer_code_index(&mut self) {}
+
     /// Commits all changes made in this transaction.
     fn commit(&mut self) -> Result<(), StoreError>;
 
