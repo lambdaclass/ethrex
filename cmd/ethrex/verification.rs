@@ -307,10 +307,23 @@ pub fn blame_snapshot(datadir: &Path, error: &str) {
 /// What a start reads before the checks can run. Their own files, whatever the settings
 /// say.
 fn check_files(datadir: &Path) -> Result<(), StoreError> {
-    use ethrex_storage::{ETHREXDB_CODE_FILENAME, offline_import::HistoryArchive};
+    use ethrex_storage::{
+        ETHREXDB_CODE_FILENAME, EthrexDbStateIntegrity, offline_import::HistoryArchive,
+    };
     ethrex_storage::verify_pure_rust_history_readonly(datadir)?;
     let history = HistoryArchive::open(datadir)?;
-    history.verify_start(datadir)?;
+    history.verify_pointers()?;
+    match ethrex_storage::validate_ethrexdb_state_file_readonly(datadir) {
+        EthrexDbStateIntegrity::Ok { .. } => {}
+        EthrexDbStateIntegrity::CorruptResettable { reason } => {
+            return Err(StoreError::Custom(reason));
+        }
+        // Such as missing permissions. What it says about the data was looked at before the first start.
+        EthrexDbStateIntegrity::HardError { reason } => {
+            warn!("Could not check the state file: {reason}");
+            return Err(StoreError::ReadError);
+        }
+    }
     history.verify_code(&datadir.join(ETHREXDB_CODE_FILENAME))
 }
 

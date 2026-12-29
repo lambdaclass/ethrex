@@ -2513,6 +2513,12 @@ async fn a_wrong_state_is_replaced_by_snap_sync() {
         .output()
         .unwrap();
     assert!(!output.status.success(), "{}", text(&output));
+    assert_eq!(Verification::read(&datadir).unwrap().as_ref(), Some(&fresh));
+    // Nor do files that may not be written.
+    let state = datadir.join("ethrexdb.dat");
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o400)).unwrap();
+    ethrex::verification::blame_snapshot(&datadir, "a setting");
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(Verification::read(&datadir).unwrap(), Some(fresh));
     assert!(datadir.join("ethrexdb.dat").exists());
 

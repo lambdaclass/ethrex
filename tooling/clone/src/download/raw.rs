@@ -275,6 +275,9 @@ fn check_root(db: &Database, pages: &dyn PageStore, target: &Target<'_>) -> Resu
 /// account.
 fn check_rest(dir: &Path, target: &Target<'_>, history_from: u64) -> Result<()> {
     let (store, anchor, _) = bundle::mount(dir).context(UNSURE)?;
+    HistoryArchive::open(dir)
+        .and_then(|history| history.verify_start(dir))
+        .context(UNSURE)?;
     check_mounted(&store, anchor, dir, target, history_from)
 }
 
