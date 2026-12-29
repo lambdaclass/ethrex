@@ -217,12 +217,15 @@ fn downloads_resume_and_repair() -> Result<()> {
     Ok(())
 }
 
-/// More files than may wait for a sync at a time.
+/// Every file is synced once it is complete, and only a few are open at a time.
 #[test]
 fn many_small_files_are_downloaded() -> Result<()> {
+    const JOBS: usize = 8;
+    static MOST_OPEN: AtomicUsize = AtomicUsize::new(0);
+    static SYNCS: AtomicUsize = AtomicUsize::new(0);
     let files: Vec<_> = (0..300)
         .map(|index| Sidecar {
-            name: format!("file {index}"),
+            name: format!("one of many {index}"),
             bytes: 8,
             chunks: vec![digest(&u64::to_le_bytes(index))],
         })
@@ -233,8 +236,21 @@ fn many_small_files_are_downloaded() -> Result<()> {
     let address = serve(move |path, _, stream| reply(stream, "200 OK", &objects[path]));
     let source = HttpSource::new(&address)?;
     let tmp = tempfile::tempdir()?;
-    fetch::download(&source, tmp.path(), &files, None, 8, None)?;
+    let sync = |_: &std::fs::File| {
+        let handles = fs::read_dir("/proc/self/fd")?.flatten();
+        let open = handles
+            .filter_map(|handle| fs::read_link(handle.path()).ok())
+            .filter(|path| path.to_string_lossy().contains("one of many"))
+            .count();
+        MOST_OPEN.fetch_max(open, Ordering::SeqCst);
+        SYNCS.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    fetch::download_with(&source, tmp.path(), &files, None, JOBS, None, sync)?;
     assert!(fetch::is_intact(tmp.path(), &files)?);
+    assert!(SYNCS.load(Ordering::SeqCst) >= files.len());
+    let most = MOST_OPEN.load(Ordering::SeqCst);
+    assert!((1..=JOBS + 1).contains(&most), "{most} files were open");
     Ok(())
 }
 

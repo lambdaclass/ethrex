@@ -28,64 +28,67 @@ const FIRST_DELAY: Duration = Duration::from_millis(500);
 const MAX_DELAY: Duration = Duration::from_secs(30);
 /// How often written data is sent to the disk, so that little is left to do at the end.
 const SYNC_EVERY: Duration = Duration::from_secs(2);
-/// Files that may be open before the idle ones are synced and closed.
-const MAX_OPEN: usize = 64;
-
-/// A file that all workers write through one handle. The system may report a failed write only to
-/// the handle that was used for it, so the same one is also synced before it is closed.
-struct Shared {
-    file: File,
-    unsynced: AtomicBool,
-}
-
-/// The files that are being written.
+/// The files that are being written. All workers write a file through one handle, because the system
+/// may report a failed write only to the handle that was used for it. The handle stays open until the
+/// last chunk of the file is done and everything is synced. Chunks are handed out in order, so no
+/// more than one file per worker and the next one are open.
 struct OpenFiles<'a> {
     dir: &'a Path,
     files: &'a [Sidecar],
     sync: fn(&File) -> std::io::Result<()>,
-    open: Mutex<HashMap<usize, Arc<Shared>>>,
+    /// Handles, and how many chunks of the file are not done.
+    open: Mutex<HashMap<usize, (Arc<File>, usize)>>,
 }
 
-type Handles<'a> = MutexGuard<'a, HashMap<usize, Arc<Shared>>>;
+type Handles<'a> = MutexGuard<'a, HashMap<usize, (Arc<File>, usize)>>;
 
 impl OpenFiles<'_> {
     fn lock(&self) -> Result<Handles<'_>> {
         self.open.lock().map_err(|_| anyhow!("worker panicked"))
     }
 
-    fn get(&self, index: usize) -> Result<Arc<Shared>> {
-        if self.lock()?.len() >= MAX_OPEN {
-            self.sync()?;
-        }
+    /// The handle for one chunk of a file. [`Self::finish`] has to follow.
+    fn get(&self, index: usize) -> Result<Arc<File>> {
         let mut open_files = self.lock()?;
-        if let Some(file) = open_files.get(&index) {
+        if let Some((file, _)) = open_files.get(&index) {
             return Ok(file.clone());
         }
-        let file = Arc::new(Shared {
-            file: open(self.dir, &self.files[index].name)?,
-            unsynced: AtomicBool::new(false),
-        });
-        open_files.insert(index, file.clone());
+        let entry = &self.files[index];
+        let file = Arc::new(open(self.dir, &entry.name)?);
+        open_files.insert(index, (file.clone(), entry.chunks.len()));
         Ok(file)
     }
 
-    /// Sync everything written so far, and close files that nobody uses any more.
+    /// A chunk is written, or was there already. The last one of a file completes it.
+    fn finish(&self, index: usize) -> Result<()> {
+        let mut open_files = self.lock()?;
+        let Some((_, left)) = open_files.get_mut(&index) else {
+            return Err(anyhow!("a file was closed too early"));
+        };
+        *left -= 1;
+        if *left > 0 {
+            return Ok(());
+        }
+        let file = open_files.remove(&index);
+        drop(open_files);
+        file.map_or(Ok(()), |(file, _)| self.sync_one(index, &file))
+    }
+
+    /// Sync what is written of the files that are not complete.
     fn sync(&self) -> Result<()> {
         let all: Vec<_> = {
             let open_files = self.lock()?;
             let files = open_files.iter();
-            files.map(|(index, file)| (*index, file.clone())).collect()
+            files
+                .map(|(index, (file, _))| (*index, file.clone()))
+                .collect()
         };
-        for (index, file) in all {
-            if file.unsynced.swap(false, Ordering::AcqRel) {
-                (self.sync)(&file.file)
-                    .with_context(|| format!("write {}", self.files[index].name))?;
-            }
-        }
-        // Workers mark a file before they let go of it.
-        self.lock()?
-            .retain(|_, file| Arc::strong_count(file) > 1 || file.unsynced.load(Ordering::Acquire));
-        Ok(())
+        all.into_iter()
+            .try_for_each(|(index, file)| self.sync_one(index, &file))
+    }
+
+    fn sync_one(&self, index: usize, file: &File) -> Result<()> {
+        (self.sync)(file).with_context(|| format!("write {}", self.files[index].name))
     }
 }
 
@@ -289,15 +292,15 @@ pub(super) fn download_with(
         open: Mutex::default(),
     };
     let work = |chunk: &Chunk<'_>| -> Result<()> {
-        let shared = open_files.get(chunk.file)?;
-        let file = &shared.file;
-        if !is_present(file, chunk)? {
+        let file = open_files.get(chunk.file)?;
+        if !is_present(&file, chunk)? {
             let (data, bytes) = get_chunk(source, chunk, smaller, &stop, &spent)?;
             count(&spent.writing, || file.write_all_at(&data, chunk.offset))
                 .with_context(|| format!("write {}", files[chunk.file].name))?;
-            shared.unsynced.store(true, Ordering::Release);
             fetched.fetch_add(bytes, Ordering::Relaxed);
         }
+        drop(file);
+        open_files.finish(chunk.file)?;
         done.fetch_add(chunk.len, Ordering::Relaxed);
         Ok(())
     };
@@ -325,14 +328,11 @@ pub(super) fn download_with(
             .collect();
         let (finished, wake) = std::sync::mpsc::channel::<()>();
         scope.spawn(move || {
-            // A failed write shows up only here, and only once.
+            // Completed files are synced by the workers.
             while let Err(RecvTimeoutError::Timeout) = wake.recv_timeout(SYNC_EVERY) {
                 if let Err(err) = sync() {
                     fail(err);
                 }
-            }
-            if let Err(err) = sync() {
-                fail(err);
             }
         });
         let (start, mut reported) = (Instant::now(), Instant::now());

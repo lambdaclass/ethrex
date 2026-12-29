@@ -684,6 +684,8 @@ fn complete(
     })
     .map_err(|err| match err.downcast_ref::<BadSnapshot>() {
         Some(_) => reject(err, staging, &chosen.manifest),
+        // The start of a node deletes it and uses snap sync.
+        None if staging.is_auto().unwrap_or_default() => err.context("the download failed"),
         None => err.context("the download is incomplete. Run the same command again to resume it"),
     })?;
     staging.remove(SLOTS_FILENAME)?;

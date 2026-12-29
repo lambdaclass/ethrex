@@ -68,6 +68,16 @@ fn genesis() -> Genesis {
     genesis
 }
 
+/// For a chain whose block `tip` is a minute old.
+fn recent_genesis(tip: usize) -> Genesis {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let mut genesis = genesis();
+    genesis.timestamp = now.as_secs() - 12 * tip as u64 - 60;
+    genesis
+}
+
 fn key() -> SecretKey {
     SecretKey::from_slice(&[7; 32]).unwrap()
 }
@@ -177,12 +187,7 @@ impl Fixture {
 
     /// The last block is a minute old, and `source` knows that its snapshot block is final.
     async fn recent(tip: usize) -> Self {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap();
-        let mut genesis = genesis();
-        genesis.timestamp = now.as_secs() - 12 * tip as u64 - 60;
-        Self::with_genesis(tip, genesis, true).await
+        Self::with_genesis(tip, recent_genesis(tip), true).await
     }
 
     async fn with_genesis(tip: usize, genesis: Genesis, finalize: bool) -> Self {
@@ -2399,7 +2404,23 @@ async fn a_node_survives_interruptions_of_its_start() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_survives_interruptions_of_a_packed_download() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let chain = Fixture::recent(TAIL + 1).await;
+    let mut genesis = recent_genesis(TAIL + 1);
+    // Contracts with slots of the same number, which go into the table.
+    for contract in 0x50..0x5a {
+        let storage = (1..9)
+            .map(|slot| (U256::from(slot), U256::from(contract)))
+            .collect();
+        let account = GenesisAccount {
+            code: Bytes::from_static(&[0]),
+            storage,
+            balance: U256::zero(),
+            nonce: 1,
+        };
+        genesis
+            .alloc
+            .insert(Address::repeat_byte(contract), account);
+    }
+    let chain = Fixture::with_genesis(TAIL + 1, genesis, true).await;
     fs::write(chain.path("key.pem"), SIGNING_KEY).unwrap();
     fs::set_permissions(chain.path("key.pem"), fs::Permissions::from_mode(0o600)).unwrap();
     let packed = chain.run(
@@ -2421,12 +2442,27 @@ async fn a_node_survives_interruptions_of_a_packed_download() {
     let bundle = read(String::from_utf8(packed.stdout).unwrap().trim());
     let packing = read(bundle["packing"].as_str().unwrap());
     let held = packing["state"][0][0].as_str().unwrap().to_owned();
-    // Hold back the state from the start of the download on. The probe has to get it.
-    let stall = Arc::new(AtomicBool::new(false));
+    let table_bytes = packing["slots_bytes"].as_u64().unwrap();
+    assert!(table_bytes >= 8 * 32);
+    let table = packing["slots"][0].as_str().unwrap().to_owned();
+    // The probe asks for each object once. After that the state is held back, and the test hears that
+    // the client waits for it, with the table complete.
+    let stall = Arc::new(AtomicBool::new(true));
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let count = |id: &str| {
+        let requests = requests.lock().unwrap();
+        requests.iter().filter(|request| *request == id).count()
+    };
     let server = {
         let (stall, objects) = (stall.clone(), objects.clone());
+        let (held, requests) = (held.clone(), requests.clone());
         respond(move |path| {
-            while path[1..] == held && stall.load(Ordering::SeqCst) {
+            let earlier = {
+                let mut requests = requests.lock().unwrap();
+                requests.push(path[1..].to_owned());
+                requests.iter().filter(|id| **id == path[1..]).count() - 1
+            };
+            while path[1..] == held && earlier > 0 && stall.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(20));
             }
             fs::read(objects.join(&path[1..])).ok()
@@ -2434,7 +2470,7 @@ async fn a_node_survives_interruptions_of_a_packed_download() {
     };
     let slots = |datadir: &str| staging(&chain, datadir).join("slots");
     for datadir in ["node", "changed-mind"] {
-        stall.store(false, Ordering::SeqCst);
+        requests.lock().unwrap().clear();
         let file = fs::File::create(chain.path(&format!("{datadir}.log"))).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_ethrex"))
             .current_dir(chain.tmp.path())
@@ -2453,13 +2489,11 @@ async fn a_node_survives_interruptions_of_a_packed_download() {
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(60);
-        while !slots(datadir).exists() {
-            if log(&chain, datadir).contains("starting from a snapshot") {
-                stall.store(true, Ordering::SeqCst);
-            }
+        while count(&held) < 2 {
             assert!(Instant::now() < deadline, "{}", log(&chain, datadir));
             std::thread::sleep(Duration::from_millis(1));
         }
+        assert_eq!(fs::metadata(slots(datadir)).unwrap().len(), table_bytes);
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(
@@ -2470,8 +2504,11 @@ async fn a_node_survives_interruptions_of_a_packed_download() {
     }
     stall.store(false, Ordering::SeqCst);
     // One start goes on with it, and one that may not clone removes it.
+    requests.lock().unwrap().clear();
     drop(start(&chain, "node", &auto(&server)));
     assert!(log(&chain, "node").contains("resuming snapshot"));
+    // By the probe, and the state once more by the download. The table was there.
+    assert_eq!((count(&held), count(&table)), (2, 1));
     assert_eq!(stored_head(&chain, "node"), SNAPSHOT as u64);
     drop(start(&chain, "changed-mind", &["--trustless".into()]));
     assert_eq!(stored_head(&chain, "changed-mind"), 0);
