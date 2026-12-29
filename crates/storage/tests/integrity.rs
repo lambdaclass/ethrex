@@ -811,7 +811,7 @@ async fn missing_header_is_caught() {
 /// accept such a chain, and notice a header of the batch that got lost.
 #[tokio::test]
 async fn headers_written_as_a_batch_are_checked() {
-    let mut store = build_store(0).await;
+    let store = build_store(0).await;
     let genesis_header = store.get_block_header(0).unwrap().unwrap();
     let mut parent = genesis_header.clone();
     let mut headers = Vec::new();
