@@ -21,9 +21,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 #[cfg(feature = "rayon")]
 use std::sync::LazyLock;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ethrex_common::constants::EMPTY_TRIE_HASH;
@@ -1322,15 +1325,25 @@ pub(crate) struct WitnessWorker {
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
+#[derive(Default)]
 struct WorkerShared {
-    queue: Mutex<WorkerQueue>,
+    jobs: Mutex<VecDeque<WitnessJob>>,
+    /// Whether the worker is shut down. Set with `jobs` locked, so that the thread cannot miss it
+    /// between looking for a job and waiting for one, and read by a build that is running.
+    closed: AtomicBool,
     wake: Condvar,
 }
 
-#[derive(Default)]
-struct WorkerQueue {
-    jobs: VecDeque<WitnessJob>,
-    closed: bool,
+impl WorkerShared {
+    fn jobs(&self) -> MutexGuard<'_, VecDeque<WitnessJob>> {
+        self.jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
 }
 
 impl std::fmt::Debug for WitnessWorker {
@@ -1345,15 +1358,19 @@ impl WitnessWorker {
         // CPU affinity narrowed for block execution.
         #[cfg(feature = "rayon")]
         let _ = witness_pool();
-        let shared = Arc::new(WorkerShared {
-            queue: Mutex::new(WorkerQueue::default()),
-            wake: Condvar::new(),
-        });
+        Self::spawn_with(move |job, stopped| build_and_publish(&store, job, stopped))
+    }
+
+    /// A worker that calls `build` with each job, and with whether to give up on it.
+    fn spawn_with(
+        build: impl Fn(WitnessJob, &(dyn Fn() -> bool + Sync)) + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let shared = Arc::new(WorkerShared::default());
         let thread = std::thread::Builder::new()
             .name("witness-builder".to_string())
             .spawn({
                 let shared = shared.clone();
-                move || run_worker(&shared, &store)
+                move || run_worker(&shared, &build)
             })?;
         Ok(Self {
             shared,
@@ -1366,18 +1383,14 @@ impl WitnessWorker {
     /// Once the worker is shut down, nothing builds `job`, so it is dropped at once.
     pub(crate) fn submit(&self, job: WitnessJob) {
         let dropped: Vec<WitnessJob> = {
-            let mut queue = self
-                .shared
-                .queue
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if queue.closed {
-                drop(queue);
+            let mut jobs = self.shared.jobs();
+            if self.shared.is_closed() {
+                drop(jobs);
                 return;
             }
-            queue.jobs.push_back(job);
-            let excess = queue.jobs.len().saturating_sub(WITNESS_QUEUE_DEPTH);
-            queue.jobs.drain(..excess).collect()
+            jobs.push_back(job);
+            let excess = jobs.len().saturating_sub(WITNESS_QUEUE_DEPTH);
+            jobs.drain(..excess).collect()
         };
         self.shared.wake.notify_one();
         for job in dropped {
@@ -1391,78 +1404,84 @@ impl WitnessWorker {
     /// Jobs waiting to be built.
     #[cfg(test)]
     pub(crate) fn queued(&self) -> usize {
-        self.shared
-            .queue
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .jobs
-            .len()
+        self.shared.jobs().len()
     }
 }
 
 impl WitnessWorker {
     /// Stops the worker: the jobs waiting are dropped, releasing their parent states and
     /// waking the requests waiting for their witnesses with nothing, a build already running
-    /// finishes, and the worker's thread is joined. Jobs submitted afterwards are dropped.
-    /// Calling it again, as dropping the worker does, does nothing more.
-    pub(crate) fn shutdown(&self) {
+    /// gives up, and the worker's thread is joined. Jobs submitted afterwards are dropped.
+    ///
+    /// Returns whether the thread ended within `timeout`. If not, it may still use the store.
+    /// Calling it again waits again for a thread that did not.
+    pub(crate) fn shutdown(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
         let dropped = {
-            let mut queue = self
-                .shared
-                .queue
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            queue.closed = true;
-            std::mem::take(&mut queue.jobs)
+            let mut jobs = self.shared.jobs();
+            self.shared.closed.store(true, Ordering::Release);
+            std::mem::take(&mut *jobs)
         };
         self.shared.wake.notify_all();
         drop(dropped);
-        let thread = self
+        let mut thread = self
             .thread
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(thread) = thread {
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while thread.as_ref().is_some_and(|thread| !thread.is_finished()) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if let Some(thread) = thread.take() {
             let _ = thread.join();
+        }
+        true
+    }
+}
+
+/// How long dropping a worker that was not shut down waits for its thread.
+const WITNESS_WORKER_DROP_TIMEOUT: Duration = Duration::from_secs(5);
+
+impl Drop for WitnessWorker {
+    fn drop(&mut self) {
+        // Whoever shut it down has waited as long as they wanted.
+        if !self.shared.is_closed() && !self.shutdown(WITNESS_WORKER_DROP_TIMEOUT) {
+            warn!("An execution witness build is still running");
         }
     }
 }
 
-impl Drop for WitnessWorker {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
-fn run_worker(shared: &WorkerShared, store: &Store) {
+fn run_worker(shared: &WorkerShared, build: &impl Fn(WitnessJob, &(dyn Fn() -> bool + Sync))) {
     loop {
         let job = {
-            let mut queue = shared
-                .queue
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut jobs = shared.jobs();
             loop {
-                if queue.closed {
+                if shared.is_closed() {
                     return;
                 }
-                if let Some(job) = queue.jobs.pop_front() {
+                if let Some(job) = jobs.pop_front() {
                     break job;
                 }
-                queue = shared
+                jobs = shared
                     .wake
-                    .wait(queue)
+                    .wait(jobs)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
         };
         let block_number = job.block_number;
         // A panicking build drops its job, waking its waiters, and the thread goes on.
-        if std::panic::catch_unwind(AssertUnwindSafe(|| build_and_publish(store, job))).is_err() {
+        let build = AssertUnwindSafe(|| build(job, &|| shared.is_closed()));
+        if std::panic::catch_unwind(build).is_err() {
             warn!(block = block_number, "Execution witness build panicked");
         }
     }
 }
 
-fn build_and_publish(store: &Store, job: WitnessJob) {
+/// Builds the witness of `job`, unless `stopped` says to give up on it, which leaves nothing of it
+/// in memory or in the database.
+fn build_and_publish(store: &Store, job: WitnessJob, stopped: &(dyn Fn() -> bool + Sync)) {
     let WitnessJob {
         publisher,
         block_number,
@@ -1482,11 +1501,12 @@ fn build_and_publish(store: &Store, job: WitnessJob) {
             reader,
             std::slice::from_ref(&inputs),
             PostState::Skip,
-            &|| false,
+            stopped,
         ),
     };
     let parts = match parts {
         Ok(parts) => parts,
+        Err(_) if stopped() => return,
         Err(error) => {
             warn!(block = block_number, %error, "Failed to build execution witness");
             return;
@@ -1504,6 +1524,9 @@ fn build_and_publish(store: &Store, job: WitnessJob) {
         }
     };
     let serialized = Instant::now();
+    if stopped() {
+        return;
+    }
     publisher.publish(json.clone());
     let published = Instant::now();
     // The nodes are freed once the witness is out.
@@ -2421,7 +2444,7 @@ mod tests {
         worker.submit(first);
         worker.submit(second);
         assert_eq!(worker.queued(), 2);
-        worker.shutdown();
+        assert!(worker.shutdown(Duration::ZERO));
         assert_eq!(worker.queued(), 0);
         // A job's waiter wakes with nothing once the job, and the parent state it pins, is
         // dropped.
@@ -2432,26 +2455,140 @@ mod tests {
         worker.submit(late);
         assert_eq!(worker.queued(), 0, "nothing is queued once shut down");
         assert_eq!(late_waiter.await.expect("waiter"), None);
-        worker.shutdown();
+        assert!(worker.shutdown(Duration::ZERO));
         drop(worker);
 
         let worker = WitnessWorker::spawn(store.clone()).expect("worker");
-        worker.shutdown();
+        assert!(worker.shutdown(Duration::from_secs(20)));
         assert!(
             worker.thread.lock().expect("thread lock").is_none(),
             "the thread is joined"
         );
-        worker.shutdown();
+        assert!(worker.shutdown(Duration::ZERO));
+    }
+
+    /// Shutting the worker down SHALL not wait for a build longer than it is told to, and SHALL
+    /// say whether the build may still be running. Dropping the worker then SHALL not wait again.
+    #[tokio::test]
+    async fn shutdown_does_not_wait_for_a_build_that_does_not_end() {
+        let (store, parent) = parent_state().await;
+        let header = child_of(&parent);
+        let job = |n: u64| WitnessJob {
+            publisher: store
+                .witness_cache()
+                .begin(H256::from_low_u64_be(n))
+                .expect("nothing in flight"),
+            block_number: n,
+            parent: pinned_parent(&store, &parent),
+            inputs: inputs(&header, Case::Empty),
+            queued_at: Instant::now(),
+        };
+        let blocked_build = || {
+            let (building, is_building) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let worker = WitnessWorker::spawn_with(move |_job, _stopped| {
+                building.send(()).expect("the test waits");
+                let _ = released.recv();
+            });
+            (worker.expect("worker"), is_building, release)
+        };
+
+        let (worker, is_building, release) = blocked_build();
+        worker.submit(job(1));
+        is_building.recv().expect("a build");
+        let started = Instant::now();
+        assert!(!worker.shutdown(Duration::from_millis(50)));
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        drop(release);
+        assert!(worker.shutdown(Duration::from_secs(20)), "it ended since");
+
+        let (worker, is_building, release) = blocked_build();
+        worker.submit(job(2));
+        is_building.recv().expect("a build");
+        assert!(!worker.shutdown(Duration::from_millis(50)));
+        let started = Instant::now();
+        drop(worker);
+        assert!(started.elapsed() < WITNESS_WORKER_DROP_TIMEOUT / 2);
+        drop(release);
+
+        // A build that looks whether to go on ends at once.
+        let (building, is_building) = std::sync::mpsc::channel();
+        let worker = WitnessWorker::spawn_with(move |_job, stopped| {
+            building.send(()).expect("the test waits");
+            while !stopped() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+        .expect("worker");
+        worker.submit(job(3));
+        is_building.recv().expect("a build");
+        assert!(worker.shutdown(Duration::from_secs(20)));
+    }
+
+    /// A build that is stopped SHALL leave no witness, and one that is not SHALL.
+    async fn assert_a_stopped_build_leaves_no_witness(store: Store, parent: BlockHeader) {
+        let header = child_of(&parent);
+        for (n, stopped) in [(1, true), (2, false)] {
+            let hash = H256::from_low_u64_be(n);
+            let cache = store.witness_cache();
+            let job = WitnessJob {
+                publisher: cache.begin(hash).expect("nothing in flight"),
+                block_number: n,
+                parent: pinned_parent(&store, &parent),
+                inputs: inputs(&header, Case::Empty),
+                queued_at: Instant::now(),
+            };
+            build_and_publish(&store, job, &|| stopped);
+            assert_eq!(cache.get(&hash).is_none(), stopped);
+            assert!(!cache.is_in_flight(&hash));
+            let persisted = store.read_persisted_witness_json(n, hash).expect("read");
+            assert_eq!(persisted.is_none(), stopped);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_build_leaves_no_witness() {
+        let (store, parent) = parent_state().await;
+        assert_a_stopped_build_leaves_no_witness(store, parent).await;
+    }
+
+    /// The same on EthrexDB, whose witnesses are proofs.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn on_ethrexdb_a_stopped_build_leaves_no_witness() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().to_str().expect("utf-8");
+        let (store, parent) = parent_state_on(path, EngineType::EthrexDbHybrid).await;
+        assert_a_stopped_build_leaves_no_witness(store, parent).await;
+    }
+
+    /// The proofs of a large block take long, so a build SHALL stop between them, and not only
+    /// once it has them all.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn on_ethrexdb_a_build_stops_between_its_proofs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().to_str().expect("utf-8");
+        let (store, parent) = parent_state_on(path, EngineType::EthrexDbHybrid).await;
+        let (cache, hash) = (store.witness_cache(), H256::from_low_u64_be(1));
+        let job = WitnessJob {
+            publisher: cache.begin(hash).expect("nothing in flight"),
+            block_number: 1,
+            parent: pinned_parent(&store, &parent),
+            inputs: inputs(&child_of(&parent), Case::Empty),
+            queued_at: Instant::now(),
+        };
+        // Says no the first time only, so a build that asks just once goes on.
+        let asked = AtomicBool::new(false);
+        build_and_publish(&store, job, &|| asked.swap(true, Ordering::SeqCst));
+        assert!(cache.get(&hash).is_none());
     }
 
     impl WitnessWorker {
         /// A worker whose thread never runs, so the jobs it takes stay queued.
         fn without_thread() -> Self {
             Self {
-                shared: Arc::new(WorkerShared {
-                    queue: Mutex::new(WorkerQueue::default()),
-                    wake: Condvar::new(),
-                }),
+                shared: Arc::new(WorkerShared::default()),
                 thread: Mutex::new(None),
             }
         }
