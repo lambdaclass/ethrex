@@ -15,11 +15,12 @@ use rustc_hash::FxHashSet;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
-use tracing::error;
+use tracing::{error, info};
 
 /// Bounded channel capacity for speculative background bytecode hints.
 const BG_CODE_CHANNEL_CAPACITY: usize = 64;
@@ -193,21 +194,7 @@ impl CodeHashCollector {
         peers: PeerHandler,
         store: Store,
         delete_spilled_after_read: bool,
-    ) -> Result<BackgroundCodeDownloader, SyncError> {
-        self.spawn_background_download_gated(peers, store, delete_spilled_after_read, None)
-            .await
-    }
-
-    /// Same as [`Self::spawn_background_download`], optionally waiting on `start_gate` before
-    /// reading from or writing to `store` (used during overlapped cold sync so zero bytecodes are
-    /// persisted to `store` before `anchored_history` reaches the consensus anchor hash, while
-    /// still starting immediately once headers finish during Bulk Storage).
-    pub async fn spawn_background_download_gated(
-        &mut self,
-        peers: PeerHandler,
-        store: Store,
-        delete_spilled_after_read: bool,
-        start_gate: Option<tokio::sync::oneshot::Receiver<()>>,
+        stats: Arc<SpeculativeCodeStats>,
     ) -> Result<BackgroundCodeDownloader, SyncError> {
         while !self.disk_tasks.is_empty() {
             self.check_previous_task().await?;
@@ -218,13 +205,13 @@ impl CodeHashCollector {
             self.buffer.iter().copied().collect()
         };
         let spill_files = async_fs::read_dir_paths(&self.snapshots_dir).await?;
-        Ok(BackgroundCodeDownloader::spawn_gated(
+        Ok(BackgroundCodeDownloader::spawn(
             peers,
             store,
             initial_buf,
             spill_files,
             delete_spilled_after_read,
-            start_gate,
+            stats,
         ))
     }
 
@@ -232,10 +219,9 @@ impl CodeHashCollector {
     async fn flush_buffer(&mut self, buffer: HashSet<H256>) {
         let file_name = get_code_hashes_snapshot_file(&self.snapshots_dir, self.file_index);
         let encoded = buffer.into_iter().collect::<Vec<_>>().encode_to_vec();
-        let write_guard = crate::sync::snap_cycle_barrier(
+        let write_guard = crate::sync::snap_cycle_read(
             self.snapshots_dir.parent().unwrap_or(&self.snapshots_dir),
         )
-        .read_owned()
         .await;
         self.disk_tasks.spawn_blocking(move || {
             let _guard = write_guard;
@@ -343,6 +329,62 @@ async fn flush_bg_candidate_batch(
     Ok(true)
 }
 
+/// What the background bytecode download of one sync cycle costs, in bytes of bytecode.
+///
+/// Stored bytecodes are never deleted, so those a failed cycle persisted stay behind unless a later
+/// one needs them.
+#[derive(Debug, Default)]
+pub struct SpeculativeCodeStats {
+    persisted: AtomicU64,
+    /// [`Self::persisted`] when the header chain reached the consensus anchor, plus one.
+    persisted_at_anchor: AtomicU64,
+    buffered: AtomicU64,
+    peak_buffered: AtomicU64,
+}
+
+impl SpeculativeCodeStats {
+    /// The header chain reached the consensus anchor. Only the first call counts.
+    pub(crate) fn mark_anchored(&self) {
+        let persisted = self.persisted_bytes().saturating_add(1);
+        let _ = self.persisted_at_anchor.compare_exchange(
+            0,
+            persisted,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Verified bytecodes wait in memory to be written.
+    pub(crate) fn record_buffered(&self, bytes: u64) {
+        let buffered = self
+            .buffered
+            .fetch_add(bytes, Ordering::Relaxed)
+            .saturating_add(bytes);
+        self.peak_buffered.fetch_max(buffered, Ordering::Relaxed);
+    }
+
+    /// Buffered bytecodes were written.
+    pub(crate) fn record_persisted(&self, bytes: u64) {
+        self.buffered.fetch_sub(bytes, Ordering::Relaxed);
+        self.persisted.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn persisted_bytes(&self) -> u64 {
+        self.persisted.load(Ordering::Relaxed)
+    }
+
+    pub fn persisted_before_anchor_bytes(&self) -> u64 {
+        self.persisted_at_anchor
+            .load(Ordering::Relaxed)
+            .checked_sub(1)
+            .unwrap_or_else(|| self.persisted_bytes())
+    }
+
+    pub fn peak_buffered_bytes(&self) -> u64 {
+        self.peak_buffered.load(Ordering::Relaxed)
+    }
+}
+
 /// Bounded, cancellable, speculative background bytecode downloader that runs concurrently
 /// across pivot refreshes, storage range downloads, and healing without ever stalling
 /// pivot rotation or blocking final activation on obsolete/abandoned-fork code hashes.
@@ -350,6 +392,7 @@ pub struct BackgroundCodeDownloader {
     tx: Option<mpsc::Sender<Vec<H256>>>,
     cancel: CancellationToken,
     verified_codes: Arc<VerifiedCodeSet>,
+    stats: Arc<SpeculativeCodeStats>,
     handle: Option<JoinHandle<Result<u64, SyncError>>>,
 }
 
@@ -363,32 +406,22 @@ impl Drop for BackgroundCodeDownloader {
 }
 
 impl BackgroundCodeDownloader {
-    pub fn spawn_gated(
+    fn spawn(
         mut peers: PeerHandler,
         store: Store,
         initial_buf: Vec<H256>,
         spill_files: Vec<PathBuf>,
         delete_spilled_after_read: bool,
-        start_gate: Option<tokio::sync::oneshot::Receiver<()>>,
+        stats: Arc<SpeculativeCodeStats>,
     ) -> Self {
         let (tx, mut rx) = mpsc::channel::<Vec<H256>>(BG_CODE_CHANNEL_CAPACITY);
         let cancel = CancellationToken::new();
         let worker_cancel = cancel.clone();
         let verified_codes = Arc::new(VerifiedCodeSet::new());
         let worker_verified = Arc::clone(&verified_codes);
+        let worker_stats = Arc::clone(&stats);
 
         let handle = tokio::spawn(async move {
-            if let Some(gate) = start_gate {
-                tokio::select! {
-                    biased;
-                    _ = worker_cancel.cancelled() => return Ok(0),
-                    res = gate => {
-                        if res.is_err() {
-                            return Ok(0);
-                        }
-                    }
-                }
-            }
             if worker_cancel.is_cancelled() {
                 return Ok(0);
             }
@@ -545,6 +578,7 @@ impl BackgroundCodeDownloader {
                 BG_BYTECODE_STORAGE_RESERVE,
                 &worker_cancel,
                 &worker_verified,
+                &worker_stats,
             )
             .await;
 
@@ -566,6 +600,7 @@ impl BackgroundCodeDownloader {
             tx: Some(tx),
             cancel,
             verified_codes,
+            stats,
             handle: Some(handle),
         }
     }
@@ -603,13 +638,25 @@ impl BackgroundCodeDownloader {
         }
     }
 
-    /// Cancel and abort immediately on unrecoverable sync failure.
-    pub fn abort(mut self) {
-        self.cancel.cancel();
-        let _ = self.tx.take();
-        if let Some(handle) = self.handle.take() {
-            handle.abort();
-        }
+    /// Stops the download of a sync cycle that fails with `error`, and returns the error to report.
+    ///
+    /// Bytecodes are persisted from before the header chain is anchored, so a full or broken disk
+    /// may show here first while the cycle fails with an error of its peers or its target. The local
+    /// failure is the one to report then, since no other peer or target can fix it.
+    pub async fn fail_with(self, error: SyncError) -> SyncError {
+        let stats = Arc::clone(&self.stats);
+        let result = self.cancel_and_drain().await;
+        info!(
+            abandoned_bytes = stats.persisted_bytes(),
+            persisted_before_anchor_bytes = stats.persisted_before_anchor_bytes(),
+            peak_buffered_bytes = stats.peak_buffered_bytes(),
+            "Stopped the background bytecode download of a failed sync cycle"
+        );
+        let Err(persist_error) = result else {
+            return error;
+        };
+        error!(%persist_error, cycle_error = %error, "Background bytecode download failed");
+        SyncError::more_severe(error, persist_error)
     }
 }
 
@@ -624,7 +671,7 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn streaming_background_code_downloader_respects_gate_dedup_and_clean_cancel() {
+    async fn streaming_background_code_downloader_dedups_and_clean_cancel() {
         let store = Store::new("", EngineType::InMemory).expect("in-memory store");
         let existing_code = Code::from_bytecode(
             bytes::Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xf3]),
@@ -664,36 +711,20 @@ pub(crate) mod tests {
         let initiator = crate::rlpx::initiator::RLPxInitiator::spawn(ctx);
         let peers = PeerHandler::new(table, initiator);
 
-        // 1. Gated downloader stays dormant until gate fires and exits cleanly on cancel.
-        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
-        let gated = BackgroundCodeDownloader::spawn_gated(
-            peers.clone(),
-            store.clone(),
-            vec![existing_hash, H256::from_low_u64_be(99)],
-            Vec::new(),
-            true,
-            Some(gate_rx),
-        );
-        assert_eq!(
-            gated.cancel_and_drain().await.expect("cancel while gated"),
-            0
-        );
-        drop(gate_tx);
-
-        // 2. Ungated downloader with already-stored hashes filters them out off-runtime without
-        //    requiring any peers and exits cleanly on `cancel_and_drain()`.
+        // Downloader with already-stored hashes filters them out off-runtime without
+        // requiring any peers and exits cleanly on `cancel_and_drain()`.
         let tmp = tempfile::tempdir().expect("tempdir");
         let spill_path = tmp.path().join("spill_0");
         let spill_bytes = vec![existing_hash, existing_hash].encode_to_vec();
         std::fs::write(&spill_path, spill_bytes).expect("write spill");
 
-        let bg = BackgroundCodeDownloader::spawn_gated(
+        let bg = BackgroundCodeDownloader::spawn(
             peers,
             store,
             vec![existing_hash, existing_hash],
             vec![spill_path.clone()],
             true,
-            None,
+            Default::default(),
         );
         bg.try_push(vec![existing_hash]);
         // Poll deterministically until the producer removes the processed spill file.
@@ -761,6 +792,56 @@ pub(crate) mod tests {
     /// A required code hash that no peer can serve SHALL end the download with a
     /// recoverable error once it stops making progress, instead of being re-requested
     /// forever. The spill files stay, since their hashes were not all stored.
+    fn finished_download(result: Result<u64, SyncError>) -> BackgroundCodeDownloader {
+        BackgroundCodeDownloader {
+            tx: None,
+            cancel: CancellationToken::new(),
+            verified_codes: Arc::new(VerifiedCodeSet::new()),
+            stats: Default::default(),
+            handle: Some(tokio::spawn(async { result })),
+        }
+    }
+
+    #[tokio::test]
+    async fn full_disk_is_reported_instead_of_the_peer_error_it_coincides_with() {
+        let full_disk = || {
+            SyncError::Store(ethrex_storage::error::StoreError::Custom(
+                "No space left on device".into(),
+            ))
+        };
+        for remote in [SyncError::NoBlockHeaders, SyncError::TargetSuperseded] {
+            let reported = finished_download(Err(full_disk())).fail_with(remote).await;
+            assert!(matches!(reported, SyncError::Store(_)), "{reported}");
+        }
+        let reported = finished_download(Err(full_disk()))
+            .fail_with(SyncError::NoLatestCanonical)
+            .await;
+        // It ends the sync, and a database error must not turn that into a retry.
+        assert!(
+            matches!(reported, SyncError::NoLatestCanonical),
+            "{reported}"
+        );
+        let reported = finished_download(Ok(3))
+            .fail_with(SyncError::NoBlockHeaders)
+            .await;
+        assert!(matches!(reported, SyncError::NoBlockHeaders), "{reported}");
+    }
+
+    #[test]
+    fn speculative_code_stats_split_at_the_anchor_and_keep_the_peak() {
+        let stats = SpeculativeCodeStats::default();
+        stats.record_buffered(70);
+        stats.record_buffered(30);
+        stats.record_persisted(70);
+        assert_eq!(stats.persisted_before_anchor_bytes(), 70);
+        stats.mark_anchored();
+        stats.record_persisted(30);
+        stats.mark_anchored();
+        assert_eq!(stats.persisted_before_anchor_bytes(), 70);
+        assert_eq!(stats.persisted_bytes(), 100);
+        assert_eq!(stats.peak_buffered_bytes(), 100);
+    }
+
     #[tokio::test]
     async fn unavailable_code_ends_the_download_instead_of_retrying_forever() {
         let store = Store::new("", EngineType::InMemory).expect("store");
