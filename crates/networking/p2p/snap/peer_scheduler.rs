@@ -50,6 +50,10 @@ pub const MAX_PIPELINED_PER_PEER: usize = 48;
 const NEARBY_FAST_REQUESTS: usize = 48;
 /// The most of them for one peer.
 const MAX_NEARBY_FAST_CONCURRENCY: usize = 32;
+/// Concurrent requests that the peers of the next tier share: good, but further away or busier.
+const GOOD_REQUESTS: usize = 48;
+/// The most of them for one peer.
+const MAX_GOOD_CONCURRENCY: usize = 16;
 /// Reference throughput per concurrent request slot (256 KiB/s -> 1 slot).
 const THROUGHPUT_PER_SLOT_BPS: f64 = 256.0 * 1024.0;
 /// EWMA smoothing factor for throughput and RTT observations.
@@ -327,30 +331,42 @@ impl PeerSnapStats {
         base.min(pool_cap)
     }
 
-    /// Whether the peer is both close and fast, as shown within the last minute.
-    fn is_nearby_and_fast(&self, now: Instant) -> bool {
-        self.success_count > 0
+    /// The tier with a budget of requests that the peer belongs to, as shown within the last minute.
+    fn deep_tier(&self, now: Instant) -> Option<DeepTier> {
+        let recent = self.success_count > 0
             && self.timeout_or_empty_streak == 0
-            && self.verified_bytes_per_sec >= 4.0 * 1024.0 * 1024.0
-            && self.ewma_rtt_ms <= 300.0
+            && !self.is_banned(now)
             && self
                 .last_success
-                .is_some_and(|ts| now.saturating_duration_since(ts) <= Duration::from_secs(60))
+                .is_some_and(|ts| now.saturating_duration_since(ts) <= Duration::from_secs(60));
+        if !recent {
+            None
+        } else if self.verified_bytes_per_sec >= 4.0 * 1024.0 * 1024.0 && self.ewma_rtt_ms <= 300.0
+        {
+            Some(DeepTier::NearbyFast)
+        } else if self.verified_bytes_per_sec >= 1.5 * 1024.0 * 1024.0 && self.ewma_rtt_ms <= 700.0
+        {
+            Some(DeepTier::Good)
+        } else {
+            None
+        }
     }
 
-    /// [`Self::max_concurrency_for_pool`], or this peer's part of [`NEARBY_FAST_REQUESTS`] if that is
-    /// more and it is one of the `nearby_fast` peers that are close and fast. On Mainnet a single such
-    /// peer can deliver most of the state. If it gets too much, its answers take longer and it is no
-    /// longer one of them.
-    fn concurrency_cap(&self, proven_pool_size: usize, nearby_fast: usize, now: Instant) -> usize {
+    /// [`Self::max_concurrency_for_pool`], or this peer's part of the requests of its [`DeepTier`] if
+    /// that is more. On Mainnet a few such peers deliver most of the state. If one gets too much, its
+    /// answers take longer and it drops to a lower tier.
+    fn concurrency_cap(&self, proven_pool_size: usize, deep: DeepPeers, now: Instant) -> usize {
         let cap = self.max_concurrency_for_pool(proven_pool_size, now);
-        if !self.is_nearby_and_fast(now) {
-            return cap;
-        }
-        let part = NEARBY_FAST_REQUESTS
-            .checked_div(nearby_fast)
-            .unwrap_or(NEARBY_FAST_REQUESTS)
-            .min(MAX_NEARBY_FAST_CONCURRENCY);
+        let (requests, peers, most) = match self.deep_tier(now) {
+            Some(DeepTier::NearbyFast) => (
+                NEARBY_FAST_REQUESTS,
+                deep.nearby_fast,
+                MAX_NEARBY_FAST_CONCURRENCY,
+            ),
+            Some(DeepTier::Good) => (GOOD_REQUESTS, deep.good, MAX_GOOD_CONCURRENCY),
+            None => return cap,
+        };
+        let part = requests.checked_div(peers).unwrap_or(requests).min(most);
         cap.max(part.min(self.max_concurrency(now)))
     }
 
@@ -388,6 +404,22 @@ impl PeerSnapStats {
     pub fn rank_score(&self) -> f64 {
         self.rank_score_for_bytes(DEFAULT_ADAPTIVE_RESPONSE_BYTES)
     }
+}
+
+/// Snap peers that get more requests at once than the size of the pool allows by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeepTier {
+    /// At least 4 MiB/s and at most 300 ms.
+    NearbyFast,
+    /// At least 1.5 MiB/s and at most 700 ms.
+    Good,
+}
+
+/// How many peers share the requests of each [`DeepTier`].
+#[derive(Debug, Clone, Copy, Default)]
+struct DeepPeers {
+    nearby_fast: usize,
+    good: usize,
 }
 
 /// RAII guard that decrements a peer's `in_flight_requests` when dropped.
@@ -714,15 +746,14 @@ impl SnapPeerScheduler {
             })
             .count();
 
-        let nearby_fast = candidates
-            .iter()
-            .filter(|(id, _)| {
-                inner
-                    .peers
-                    .get(id)
-                    .is_some_and(|s| s.is_nearby_and_fast(now) && !s.is_banned(now))
-            })
-            .count();
+        let mut deep = DeepPeers::default();
+        for (id, _) in candidates {
+            match inner.peers.get(id).and_then(|s| s.deep_tier(now)) {
+                Some(DeepTier::NearbyFast) => deep.nearby_fast += 1,
+                Some(DeepTier::Good) => deep.good += 1,
+                None => {}
+            }
+        }
 
         let primary_waiting = inner
             .primary_priority_until
@@ -741,7 +772,7 @@ impl SnapPeerScheduler {
                 if s.is_banned(now) || s.is_in_cooldown(now) {
                     continue;
                 }
-                let cap = s.concurrency_cap(proven_count, nearby_fast, now);
+                let cap = s.concurrency_cap(proven_count, deep, now);
                 let sched_free = cap.saturating_sub(s.in_flight_requests);
                 let actual_free = sched_free.min(conn_rem);
                 // Include `in_flight_requests` even when `conn_rem == 0` so consuming a peer's
@@ -780,7 +811,7 @@ impl SnapPeerScheduler {
                         && s.probe_preemptions == 0
                         && !s.is_banned(now)
                         && !s.is_in_cooldown(now)
-                        && s.in_flight_requests < s.concurrency_cap(proven_count, nearby_fast, now)
+                        && s.in_flight_requests < s.concurrency_cap(proven_count, deep, now)
                     {
                         Some((id, s.first_seen))
                     } else {
@@ -803,8 +834,7 @@ impl SnapPeerScheduler {
                 if stats.is_banned(now) || stats.is_in_cooldown(now) {
                     continue;
                 }
-                if stats.in_flight_requests >= stats.concurrency_cap(proven_count, nearby_fast, now)
-                {
+                if stats.in_flight_requests >= stats.concurrency_cap(proven_count, deep, now) {
                     continue;
                 }
                 // For hedging, prefer proven peers and require beating the primary peer.
@@ -1661,17 +1691,35 @@ mod tests {
         assert_eq!([1, 2, 6, 10].map(in_flight_of_fast), [32, 24, 8, 8]);
 
         // Not once its answers take longer, or stopped coming.
+        let one = DeepPeers {
+            nearby_fast: 1,
+            good: 1,
+        };
         let sched = SnapPeerScheduler::new();
         sched.record_success(peer(1), 1024 * 1024, Duration::from_millis(100), now);
         let stats = sched.stats_for(peer(1)).unwrap();
-        assert_eq!(stats.concurrency_cap(60, 1, now), 32);
+        assert_eq!(stats.concurrency_cap(60, one, now), 32);
         assert_eq!(
-            stats.concurrency_cap(60, 1, now + Duration::from_secs(61)),
+            stats.concurrency_cap(60, one, now + Duration::from_secs(61)),
             3
         );
         sched.record_success(peer(1), 1024 * 1024, Duration::from_millis(1_500), now);
         let stats = sched.stats_for(peer(1)).unwrap();
-        assert_eq!(stats.concurrency_cap(60, 1, now), 6, "the next tier");
+        assert_eq!(stats.deep_tier(now), Some(DeepTier::Good));
+        assert_eq!(stats.concurrency_cap(60, one, now), 16);
+        let four = DeepPeers { good: 4, ..one };
+        assert_eq!(stats.concurrency_cap(60, four, now), 12);
+        let many = DeepPeers { good: 40, ..one };
+        assert_eq!(
+            stats.concurrency_cap(60, many, now),
+            6,
+            "the cap of the pool"
+        );
+        // Further away still: no longer one of them.
+        sched.record_success(peer(1), 1024 * 1024, Duration::from_millis(3_000), now);
+        let stats = sched.stats_for(peer(1)).unwrap();
+        assert_eq!(stats.deep_tier(now), None);
+        assert_eq!(stats.concurrency_cap(60, one, now), 2);
     }
 
     #[test]
