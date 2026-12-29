@@ -59,6 +59,7 @@ COPY --link tooling/gigagas-bench ./tooling/gigagas-bench
 COPY --link tooling/rpc-replica ./tooling/rpc-replica
 COPY --link tooling/verified-rpc ./tooling/verified-rpc
 COPY --link tooling/archive-lite ./tooling/archive-lite
+COPY --link tooling/clone ./tooling/clone
 COPY --link Cargo.toml Cargo.lock ./
 COPY --link .cargo ./.cargo
 
@@ -191,6 +192,7 @@ COPY --link tooling/gigagas-bench ./tooling/gigagas-bench
 COPY --link tooling/rpc-replica ./tooling/rpc-replica
 COPY --link tooling/verified-rpc ./tooling/verified-rpc
 COPY --link tooling/archive-lite ./tooling/archive-lite
+COPY --link tooling/clone ./tooling/clone
 COPY --link Cargo.toml Cargo.lock ./
 COPY --link .cargo ./.cargo
 # Only these fixture subdirs are needed at build time: genesis/ and keys/ are
