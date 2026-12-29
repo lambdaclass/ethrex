@@ -48,8 +48,8 @@ use crate::sync::flat_healing::{
     partition_healed_storage_for_bulk_redownload,
 };
 use crate::sync::flat_staging::{
-    ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, ReconciledFlatBytecodes, SHARD_COUNT,
-    SnapFlatStaging, StreamingV6BulkCoordinator, VerifiedCodeSet, log_staging_summary,
+    ACCOUNT_HASH_CACHE_DEPTH, CodeScrub, FLAT_STAGING_DIR_NAME, ReconciledFlatBytecodes,
+    SHARD_COUNT, SnapFlatStaging, StreamingV6BulkCoordinator, VerifiedCodeSet, log_staging_summary,
 };
 use crate::sync::healing::{heal_state_trie_wrap_with_barrier, heal_storage_trie_with_barrier};
 use crate::sync::snap2::{
@@ -6013,14 +6013,24 @@ async fn snap1_ethrexdb_direct_sync(
         warn!(error = %err, "Failed to clean up speculative code hash spill files (ignored; final reconciliation reads healed state)");
     }
 
-    let reconciled_codes = Box::pin(reconcile_required_flat_bytecodes(
+    // Mostly all of them are there by now. If the reconciliation adds any, the scrub is repeated.
+    let code_scrub = CodeScrub::start(store.clone());
+    let reconciled_codes = match Box::pin(reconcile_required_flat_bytecodes(
         peers,
         store,
         &staging,
         diagnostics,
         bg_verified_codes,
     ))
-    .await?;
+    .await
+    {
+        Ok(reconciled) => reconciled.with_scrub(code_scrub),
+        Err(err) => {
+            // Waits for the scrub, so not on a runtime thread.
+            let _ = tokio::task::spawn_blocking(move || drop(code_scrub)).await;
+            return Err(err);
+        }
+    };
     info!(
         speculative = spec_codes,
         reconciled = reconciled_codes.reconciled(),

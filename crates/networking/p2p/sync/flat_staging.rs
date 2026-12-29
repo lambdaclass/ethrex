@@ -6066,9 +6066,16 @@ pub struct ReconciledFlatBytecodes {
     store_instance_token: Option<Arc<()>>,
     code_commitments: Box<[[u8; 32]]>,
     verified_gens: Option<Box<[u64]>>,
+    scrub: Option<CodeScrub>,
 }
 
 impl ReconciledFlatBytecodes {
+    /// Hands over a scrub of the bytecodes that has been started already.
+    pub(crate) fn with_scrub(mut self, scrub: CodeScrub) -> Self {
+        self.scrub = Some(scrub);
+        self
+    }
+
     pub(crate) fn from_verified_reconciliation(
         reconciled: u64,
         verified_codes: Arc<VerifiedCodeSet>,
@@ -6084,6 +6091,7 @@ impl ReconciledFlatBytecodes {
             store_instance_token,
             code_commitments,
             verified_gens,
+            scrub: None,
         }
     }
 
@@ -6545,47 +6553,78 @@ impl Drop for StreamingV6BulkCoordinator {
 }
 
 /// The scrub of all stored bytecodes on a thread of its own, which is over when this is dropped.
-struct CodeScrub(Option<std::thread::JoinHandle<(Result<(), StoreError>, u64)>>);
+pub(crate) struct CodeScrub {
+    handle: Option<std::thread::JoinHandle<ScrubResult>>,
+    store: Option<Arc<()>>,
+}
+
+struct ScrubResult {
+    scrubbed: Result<(), StoreError>,
+    /// Length of the bytecode file before the scrub.
+    extent: Option<u64>,
+    elapsed_ms: u64,
+}
 
 impl CodeScrub {
-    fn run(store: &Store) -> (Result<(), StoreError>, u64) {
+    fn run(store: &Store) -> ScrubResult {
         let started = Instant::now();
-        let scrubbed = store.scrub_code_slab_on_disk();
-        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        (scrubbed, elapsed_ms)
+        let extent = store.code_slab_extent();
+        ScrubResult {
+            scrubbed: store.scrub_code_slab_on_disk(),
+            extent,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }
     }
 
-    fn start(store: Store) -> Self {
-        Self(
-            std::thread::Builder::new()
+    pub(crate) fn start(store: Store) -> Self {
+        let token = store.backend_instance_token();
+        Self {
+            handle: std::thread::Builder::new()
                 .name("v6-codeslab-scrub".to_string())
                 .spawn(move || Self::run(&store))
                 .ok(),
-        )
+            store: token,
+        }
     }
 
-    /// The result of the scrub in `early`, or of one that runs now if there is none.
-    fn finish(early: &Mutex<Option<Self>>, store: &Store) -> (Result<(), StoreError>, u64) {
-        let handle = early
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-            .and_then(|scrub| scrub.0.take());
-        match handle {
-            Some(handle) => handle.join().unwrap_or_else(|_| {
-                (
-                    Err(StoreError::Custom("bytecode scrub panicked".to_string())),
-                    0,
-                )
-            }),
-            None => Self::run(store),
+    #[cfg(test)]
+    pub(crate) fn is_over(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_none_or(|handle| handle.is_finished())
+    }
+
+    /// The result of the scrub in `early` if it covers all bytecodes that `store` has now, or of one that
+    /// runs now. The file only grows, so with the same length it still has the same bytecodes.
+    pub(crate) fn finish(
+        early: &Mutex<Option<Self>>,
+        store: &Store,
+    ) -> (Result<(), StoreError>, u64) {
+        let mut early = early.lock().unwrap_or_else(|e| e.into_inner());
+        let same_store = |scrub: &Self| match (&scrub.store, store.backend_instance_token()) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, &b),
+            _ => false,
+        };
+        if let Some(scrub) = early.as_mut().filter(|scrub| same_store(scrub))
+            && let Some(handle) = scrub.handle.take()
+        {
+            let Ok(result) = handle.join() else {
+                let err = StoreError::Custom("bytecode scrub panicked".to_string());
+                return (Err(err), 0);
+            };
+            if result.scrubbed.is_err() || result.extent == store.code_slab_extent() {
+                return (result.scrubbed, result.elapsed_ms);
+            }
+            info!("Bytecodes were stored during their scrub; checking all of them again");
         }
+        let result = Self::run(store);
+        (result.scrubbed, result.elapsed_ms)
     }
 }
 
 impl Drop for CodeScrub {
     fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
+        if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
     }
@@ -7417,7 +7456,7 @@ impl StreamingV6BulkCoordinator {
         pivot_number: u64,
         pivot_hash: H256,
         pivot_state_root: H256,
-        reconciled: Option<ReconciledFlatBytecodes>,
+        mut reconciled: Option<ReconciledFlatBytecodes>,
     ) -> Result<
         (
             Box<dyn StagedInlineMerkleV2Pivot>,
@@ -7428,11 +7467,12 @@ impl StreamingV6BulkCoordinator {
         let total_t0 = Instant::now();
         // Every required bytecode is stored by now and none is written before the activation, so the scrub
         // can go on beside all that follows.
-        let early_scrub = Mutex::new(
+        let early_scrub = Mutex::new(reconciled.as_mut().map(|reconciled| {
             reconciled
-                .is_some()
-                .then(|| CodeScrub::start(self.store.clone())),
-        );
+                .scrub
+                .take()
+                .unwrap_or_else(|| CodeScrub::start(self.store.clone()))
+        }));
         // Step 1: Stop background workers immediately so remaining shards burst at full
         // `max_workers` (32 on UTILITY / 8 on SIGMA) rather than draining at 2–4 threads (or wait
         // for them if they already are that many, see `build_rest_in_background`),

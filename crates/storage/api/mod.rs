@@ -1263,6 +1263,11 @@ pub trait StorageBackend: Debug + Send + Sync {
     fn scrub_code_slab_on_disk(&self) -> Result<(), StoreError> {
         Ok(())
     }
+
+    /// Length of the `CodeSlab` file, which only grows. `None` without one.
+    fn code_slab_extent(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Outcome of a cooperative periodic hot-page cache hint checkpoint.

@@ -1192,10 +1192,10 @@ async fn download_account_ranges_inner(
     // reallocations!). Peak memory INCLUDING the live `1.5 MiB` decompressed buffer during decode
     // is `1.5 + 4.25 + 1.125 = 6.875 MiB <= 8.0 MiB` per message. Reserving `128 × 64 KiB = 8 MiB`
     // per primary worker and acquiring another `128 × 64 KiB = 8 MiB` on demand ONLY when a hedge
-    // fires against `8,192 × 64 KiB = 512 MiB` unlocks 48 concurrent account workers (`384 MiB`
-    // primaries + up to 16 simultaneous hedges = `512 MiB` exact ceiling) with ZERO extra RAM!
-    const MAX_INFLIGHT_ACCOUNT_WORKERS: usize = 48;
-    const ACCOUNT_RESPONSE_BUDGET_PERMITS: usize = 8_192; // 512 MiB in 64 KiB units
+    // fires against `12,288 × 64 KiB = 768 MiB` unlocks 80 concurrent account workers (`640 MiB`
+    // primaries + up to 16 simultaneous hedges = `768 MiB` exact ceiling).
+    const MAX_INFLIGHT_ACCOUNT_WORKERS: usize = 80;
+    const ACCOUNT_RESPONSE_BUDGET_PERMITS: usize = 12_288; // 768 MiB in 64 KiB units
     const ACCOUNT_WORKER_PRIMARY_PERMITS: u32 = 128; // 8 MiB exact single-response peak
     const MAX_ABNORMAL_ACCOUNT_WORKER_FAILURES: usize = 16;
     let response_budget =
