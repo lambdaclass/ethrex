@@ -27,7 +27,7 @@ use ethrex_common::H256;
 use ethrex_crypto::keccak::keccak_hash;
 use rayon::prelude::*;
 
-use super::pure_rust_history::{HistoryDirHandle, crc32c, pread_exact_at};
+use super::pure_rust_history::{crc32c, pread_exact_at};
 use super::pure_rust_index::{SstEntry, SstFileIdentity, SstKeyEntry, SstMeta, sst_filename};
 use crate::error::StoreError;
 use row::{Counter, Dictionary, Place};
@@ -41,6 +41,13 @@ const HASH_ENTRY: usize = 7;
 /// Blocks per bucket of hashes, at most twice that on average.
 const BUCKET: usize = 256;
 const MAX_BUCKET_BITS: u32 = 24;
+/// Bounds what reading a bucket or a block of headers costs in a file that a stranger made. Hashes
+/// do not come near it by chance.
+const MAX_BUCKET: usize = 8 * BUCKET;
+/// As many entries of a bucket can look the same. It is 40 bits that they have in common.
+const MAX_SAME: usize = 16;
+/// Longest header in an archive, RLP. One of Mainnet has about 600 bytes.
+pub(super) const MAX_HEADER: usize = 4096;
 /// One of so many headers counts for the dictionary.
 const SAMPLE: usize = 16;
 /// Chunks encoded at once.
@@ -223,7 +230,12 @@ impl Tables {
         for _ in 0..chunks {
             tables.chunks.push(input.u64()?);
         }
-        let valid = tables.buckets.is_sorted_by_key(|(end, _)| *end)
+        let starts = std::iter::once(0).chain(tables.buckets.iter().map(|(end, _)| *end));
+        let bounded = starts.zip(&tables.buckets).all(|(start, (end, _))| {
+            end.checked_sub(start)
+                .is_some_and(|len| len as usize <= MAX_BUCKET)
+        });
+        let valid = bounded
             && tables.buckets.last()?.0 == footer.count
             && *tables.chunks.first()? >= chunks_at(footer.count)
             && tables.chunks.is_sorted()
@@ -399,10 +411,11 @@ impl HeaderArchive {
         let (bucket, rest) = bucket(hash, self.tables.bucket_bits);
         let entries = self.bucket(bucket)?;
         let from = entries.partition_point(|(other, _)| *other < rest);
-        for (_, at) in entries[from..]
-            .iter()
-            .take_while(|(other, _)| *other == rest)
-        {
+        let same = entries[from..].partition_point(|(other, _)| *other == rest);
+        if same > MAX_SAME {
+            return Err(self.damaged("bucket", bucket as u64));
+        }
+        for (_, at) in &entries[from..from + same] {
             if self.hash(*at)? == *hash {
                 return Ok(Some(*at));
             }
@@ -429,7 +442,9 @@ impl HeaderArchive {
             .collect();
         let rows_at = start + head.len() as u64;
         let len: u64 = lengths.iter().map(|len| u64::from(*len)).sum();
-        if rows_at + len != self.tables.chunks[chunk] {
+        // A row can be a byte longer than its header.
+        let too_long = lengths.iter().any(|len| usize::from(*len) > MAX_HEADER + 1);
+        if too_long || rows_at + len != self.tables.chunks[chunk] {
             return Err(damaged());
         }
         Ok((rows_at, lengths, timestamp))
@@ -449,7 +464,7 @@ impl HeaderArchive {
             base_timestamp,
         };
         row::decode(row, place, &self.tables.dictionary)
-            .filter(|rlp| keccak_hash(rlp) == hash.0)
+            .filter(|rlp| rlp.len() <= MAX_HEADER && keccak_hash(rlp) == hash.0)
             .ok_or_else(|| self.damaged("header of block", self.number(at)))
     }
 
@@ -547,6 +562,19 @@ impl HeaderArchive {
 
     /// Read everything: each header has its hash, and each hash leads to its block.
     pub(super) fn verify(&self) -> Result<(), StoreError> {
+        // There are as many entries as blocks. If their hashes ascend, no two are of one block.
+        let buckets = (0..self.tables.buckets.len()).into_par_iter();
+        buckets.try_for_each(|at| {
+            let mut last = None;
+            for (rest, position) in self.bucket(at)? {
+                let hash = self.hash(position)?;
+                if bucket(&hash, self.tables.bucket_bits) != (at, rest) || last >= Some(hash) {
+                    return Err(self.damaged("bucket", at as u64));
+                }
+                last = Some(hash);
+            }
+            Ok(())
+        })?;
         (0..self.tables.chunks.len())
             .into_par_iter()
             .try_for_each(|chunk| {
@@ -563,9 +591,6 @@ impl HeaderArchive {
                     let hash = H256(*hash);
                     let row = input.take(len.into()).unwrap_or_default();
                     self.decode(row, at, parent, timestamp, &hash)?;
-                    if self.find(&hash)? != Some(at) {
-                        return Err(self.damaged("entry for the hash of block", self.number(at)));
-                    }
                     parent = hash;
                 }
                 Ok(())
@@ -573,12 +598,13 @@ impl HeaderArchive {
     }
 }
 
-/// Write the headers of the blocks from `first` on, whose hashes are `hashes`, to the new file `id`.
+/// Write the headers of the blocks from `first` on, whose hashes are `hashes`, to `file`, which is
+/// new and gets the number `id`. No header is longer than [`MAX_HEADER`].
 /// `read` gives the RLP of the header at a position. Returns the file's entry for each table.
 ///
 /// Takes 5 bytes of memory per block besides the hashes. The caller removes the file on an error.
 pub(super) fn write(
-    dir: &HistoryDirHandle,
+    file: File,
     id: u64,
     first: u64,
     hashes: &[H256],
@@ -590,15 +616,15 @@ pub(super) fn write(
         .ok_or_else(|| broken("wrong number of blocks"))?;
     let read = |at: usize| {
         let rlp = read(at)?;
-        if keccak_hash(&rlp) != hashes[at].0 {
+        if rlp.len() > MAX_HEADER || keccak_hash(&rlp) != hashes[at].0 {
             let number = first + at as u64;
             return Err(broken(format!(
-                "the header of block {number} has another hash"
+                "the header of block {number} is not what its hash says"
             )));
         }
         Ok(rlp)
     };
-    let mut out = BufWriter::with_capacity(1 << 20, dir.create_new_rw(&sst_filename(id))?);
+    let mut out = BufWriter::with_capacity(1 << 20, file);
 
     let mut by_hash: Vec<u32> = (0..count).collect();
     by_hash.par_sort_unstable_by_key(|at| hashes[*at as usize]);
@@ -620,6 +646,9 @@ pub(super) fn write(
             let [d, e, f, g] = at.to_le_bytes();
             [a, b, c, d, e, f, g]
         };
+        if here.len() > MAX_BUCKET {
+            return Err(broken("too many hashes with the same start"));
+        }
         let bytes: Vec<u8> = here.iter().flat_map(entry).collect();
         out.write_all(&bytes)?;
         end += here.len() as u32;
