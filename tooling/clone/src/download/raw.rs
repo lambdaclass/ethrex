@@ -3,17 +3,18 @@
 //! damage before signing or a stolen key does not go unnoticed. That includes the hashes that the
 //! database keeps next to the accounts and slots.
 use super::{
-    Sidecar, Target,
+    BadSnapshot, Sidecar, Target,
     arrivals::{Arrivals, ArrivingPages},
     bad, check_history, check_logs,
 };
 use crate::{bundle, timed};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use ethrex_common::H256;
 use ethrex_storage::{
     CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME,
     Store,
-    merkle_audit::{audit_merkle_and_codes, is_wrong_data},
+    integrity::IntegrityOptions,
+    merkle_audit::{audit_merkle_and_codes, check_page_count, is_wrong_data},
     offline_import::HistoryArchive,
     verify_pure_rust_history_readonly,
 };
@@ -23,7 +24,7 @@ use std::{
     fs::{self, File, Permissions},
     os::unix::fs::PermissionsExt,
     path::Path,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering, mpsc::Receiver},
 };
 
 /// The storage engine reports damage and a lack of memory or file handles alike. The files are what
@@ -34,80 +35,142 @@ const WRONG_ROOT: &str = "the accounts and slots do not have the trusted state r
 
 /// Turn the downloaded files at `dir` into a checked datadir. `history_from` is the first block
 /// whose body and receipts the publisher claims to have checked.
-///
-/// `early` is what [`check_early`] found for these files.
 pub(super) fn adopt(
     dir: &Path,
     files: &[Sidecar],
     target: &Target<'_>,
     history_from: u64,
     deep: bool,
-    early: Option<Early>,
 ) -> Result<()> {
-    fs::set_permissions(dir, Permissions::from_mode(0o700))?;
-    keep_only(dir, files)?;
-    File::create_new(dir.join(DATADIR_LOCK_FILENAME))?;
-    check_logs(files).map_err(bad)?;
-    if let Some(Early { codes }) = early {
-        let (store, anchor) = bundle::mount_checked(dir, &codes).context(UNSURE)?;
-        return check_mounted(&store, anchor, dir, target, history_from);
-    }
+    prepare(dir, files)?;
     // Different files, and both take minutes on Mainnet.
     let (state, history) = std::thread::scope(|scope| {
         let state = scope.spawn(|| {
             if deep {
                 return check_state_deeply(dir, target);
             }
-            let pages =
-                PosixFileStore::open_read_only_shared_lock(dir.join(ETHREXDB_STATE_FILENAME))?;
-            check_state(Arc::new(pages), target).map(drop)
+            let path = dir.join(ETHREXDB_STATE_FILENAME);
+            let pages = PosixFileStore::open_read_only_shared_lock(path)?;
+            let state = check_state(Arc::new(pages), target)?;
+            state.pages.and(state.codes.map(drop))
         });
         let history = check_rest(dir, target, history_from);
         (state.join(), history)
     });
-    state.map_err(|_| anyhow!("the state check crashed"))??;
+    state.map_err(|_| anyhow!("the check of the state crashed"))??;
     history
 }
 
-/// All checks of [`adopt`] that need no opened store have passed.
-pub(super) struct Early {
-    codes: HashSet<H256>,
+/// [`adopt`] without the checks that take long, for files that [`check_early`] is looking at.
+pub(super) fn adopt_unchecked(
+    dir: &Path,
+    files: &[Sidecar],
+    target: &Target<'_>,
+    history_from: u64,
+) -> Result<Store> {
+    prepare(dir, files)?;
+    let (store, anchor) = bundle::mount_unchecked(dir).context(UNSURE)?;
+    check_mounted(&store, anchor, dir, target, history_from)?;
+    Ok(store)
 }
 
-/// Do the long checks of [`adopt`] while the files are still being downloaded. Everything is read back
-/// from disk after its hash was found right, so this sees the same bytes as a check afterwards.
+fn prepare(dir: &Path, files: &[Sidecar]) -> Result<()> {
+    fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+    keep_only(dir, files)?;
+    File::create_new(dir.join(DATADIR_LOCK_FILENAME))?;
+    check_logs(files).map_err(bad)
+}
+
+/// What was checked completely. The same checks as those of a node, see `ethrex_storage::verification`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Checked {
+    pub state: bool,
+    pub structure: bool,
+}
+
+/// An error after the stop says nothing, unless it is about the data.
+fn finished<T>(result: Result<T>, stopped: impl Fn() -> bool) -> Result<Option<T>> {
+    match result {
+        Ok(done) => Ok(Some(done)),
+        Err(err) if err.downcast_ref::<BadSnapshot>().is_none() && stopped() => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Do the long checks while the files are still being downloaded. Everything is read back from disk
+/// after its hash was found right, so this sees the same bytes as a check afterwards.
+///
+/// The last ones need `mounted`, the store on the complete files, which [`adopt_unchecked`] returns.
+/// [`Arrivals::stop`] ends this soon. What was not done then is left out of the result.
 pub(super) fn check_early(
     dir: &Path,
     files: &[Sidecar],
     target: &Target<'_>,
     arrivals: &Arc<Arrivals>,
-) -> Result<Early> {
+    mounted: Receiver<Store>,
+) -> Result<Checked> {
     let state = files
         .iter()
         .find(|file| file.name == ETHREXDB_STATE_FILENAME);
     let bytes = state.context("the snapshot has no state")?.bytes;
-    let crashed = |_| anyhow!("a check crashed");
+    let stopped = || arrivals.stopped().load(Ordering::Acquire);
     std::thread::scope(|scope| {
         let state = scope.spawn(|| {
             let path = dir.join(ETHREXDB_STATE_FILENAME);
             let pages = ArrivingPages::open(&path, bytes, arrivals.clone())?;
             check_state(Arc::new(pages), target)
         });
-        arrivals.wait_for_others(ETHREXDB_STATE_FILENAME)?;
-        let files = scope.spawn(|| {
-            timed("checked history files", || {
-                verify_pure_rust_history_readonly(dir).context(UNSURE)
+        let history = scope.spawn(|| {
+            arrivals.wait_for_others(ETHREXDB_STATE_FILENAME)?;
+            std::thread::scope(|scope| {
+                let files = scope.spawn(|| {
+                    timed("checked history files", || {
+                        verify_pure_rust_history_readonly(dir).context(UNSURE)
+                    })
+                });
+                let blocks = timed("checked canonical headers, bodies and code slab", || {
+                    let durable = (target.header.number, target.hash);
+                    let slab = dir.join(ETHREXDB_CODE_FILENAME);
+                    let history = HistoryArchive::open(dir).context(UNSURE)?;
+                    let tip = history.verify_snapshot(durable, &slab, arrivals.stopped());
+                    tip.context(UNSURE)
+                });
+                files.join().map_err(|_| anyhow!("a check crashed"))??;
+                blocks.map(drop)
             })
         });
-        timed("checked canonical headers, bodies and code slab", || {
-            let durable = (target.header.number, target.hash);
-            let slab = dir.join(ETHREXDB_CODE_FILENAME);
-            let history = HistoryArchive::open(dir).context(UNSURE)?;
-            history.verify_snapshot(durable, &slab).context(UNSURE)
-        })?;
-        files.join().map_err(crashed)??;
-        let codes = state.join().map_err(crashed)??;
-        Ok(Early { codes })
+        let state = state.join().map_err(|_| anyhow!("a check crashed"))?;
+        let history = history.join().map_err(|_| anyhow!("a check crashed"))?;
+        let (pages, codes) = match finished(state, stopped)? {
+            Some(state) => (
+                finished(state.pages, stopped)?,
+                finished(state.codes, stopped)?,
+            ),
+            None => (None, None),
+        };
+        let mut checked = Checked {
+            state: codes.is_some(),
+            structure: false,
+        };
+        let history = finished(history, stopped)?;
+        if let (Some(()), Some(codes), Some(())) = (pages, codes, history)
+            && let Ok(store) = mounted.recv()
+            && !arrivals.stopped().load(Ordering::Acquire)
+        {
+            bundle::check_codes(&store, &codes).context(UNSURE)?;
+            timed("checked pointers and links", || {
+                let options = IntegrityOptions {
+                    trie: false,
+                    flat: false,
+                    ..Default::default()
+                };
+                let report = store.check_integrity(&options).context(UNSURE)?;
+                ensure!(report.is_consistent(), "{UNSURE}: {report}");
+                Ok(())
+            })?;
+            checked.structure = true;
+        }
+        Ok(checked)
     })
 }
 
@@ -144,8 +207,15 @@ fn check_block(db: &Database, target: &Target<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Returns the hashes of all bytecode that accounts have.
-fn check_state(pages: Arc<dyn PageStore>, target: &Target<'_>) -> Result<HashSet<H256>> {
+/// The two checks of the state file.
+struct State {
+    /// Every page is used once or free.
+    pages: Result<()>,
+    /// The state root and all stored hashes are right. The hashes of all bytecode that accounts have.
+    codes: Result<HashSet<H256>>,
+}
+
+fn check_state(pages: Arc<dyn PageStore>, target: &Target<'_>) -> Result<State> {
     let db = crate::open_pages(pages.clone()).context(UNSURE)?;
     check_block(&db, target)?;
     // Threads of their own, as they may wait for pages to arrive. The other checks go on meanwhile.
@@ -156,14 +226,15 @@ fn check_state(pages: Arc<dyn PageStore>, target: &Target<'_>) -> Result<HashSet
     std::thread::scope(|scope| {
         let audit = scope.spawn(|| {
             timed("audited state pages", || {
-                threads.install(|| db.audit_allocator()).context(UNSURE)
+                let audit = threads.install(|| db.audit_allocator()).context(UNSURE)?;
+                check_page_count(&audit).context(UNSURE)
             })
         });
         let codes = threads.install(|| check_root(&db, pages.as_ref(), target));
-        audit
+        let pages = audit
             .join()
-            .map_err(|_| anyhow!("the page audit crashed"))??;
-        codes
+            .map_err(|_| anyhow!("the page audit crashed"))?;
+        Ok(State { pages, codes })
     })
 }
 

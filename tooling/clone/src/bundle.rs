@@ -326,12 +326,10 @@ pub(crate) fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
     Ok((store, anchor, tip))
 }
 
-/// [`mount`] for files whose history and state were checked while they arrived. `codes` is all bytecode
-/// that the accounts have. The caller has to compare the anchor with the block that was checked.
-pub(crate) fn mount_checked(dir: &Path, codes: &HashSet<H256>) -> Result<(Store, Anchor)> {
+/// [`mount`] without the long checks.
+pub(crate) fn mount_unchecked(dir: &Path) -> Result<(Store, Anchor)> {
     let store = attach(dir)?;
     let anchor = anchor(dir, &store)?;
-    check_codes(&store, codes)?;
     Ok((store, anchor))
 }
 
@@ -353,7 +351,7 @@ fn anchor(dir: &Path, store: &Store) -> Result<Anchor> {
     Ok(anchor)
 }
 
-fn check_codes(store: &Store, codes: &HashSet<H256>) -> Result<()> {
+pub(crate) fn check_codes(store: &Store, codes: &HashSet<H256>) -> Result<()> {
     timed("checked account bytecode", || {
         codes.par_iter().try_for_each(|hash| {
             ensure!(

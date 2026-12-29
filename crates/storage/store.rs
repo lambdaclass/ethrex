@@ -3906,9 +3906,7 @@ impl Drop for LockedFcuStreamArmGuard {
 /// See [`Store::verify_snapshot_code_slab`].
 #[cfg(feature = "ethrexdb")]
 pub(crate) fn verify_code_slab(view: &dyn StorageReadView, path: &Path) -> Result<(), StoreError> {
-    let covered = crate::backend::ethrexdb_hybrid::verify_snapshot_code_floor(
-        view, path,
-    )?;
+    let covered = crate::backend::ethrexdb_hybrid::verify_snapshot_code_floor(view, path)?;
     if !covered
         && path
             .try_exists()
@@ -3928,6 +3926,7 @@ pub(crate) fn verify_canonical_history(
     (durable_number, durable_hash): (BlockNumber, BlockHash),
     flushed: Option<BlockNumber>,
     earliest: BlockNumber,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Result<(BlockNumber, BlockHash), StoreError> {
     let tip = view
         .get(
@@ -3942,6 +3941,21 @@ pub(crate) fn verify_canonical_history(
             "incomplete snapshot history; start the node on this datadir, let it reconcile, then stop it cleanly".into(),
         ));
     }
+    let head =
+        verify_canonical_history_to(view, durable_number, durable_hash, tip, earliest, stop)?;
+    Ok((tip, head))
+}
+
+/// All headers from genesis to `tip`, and every body that has to be there. Returns the hash of `tip`.
+/// `stop` ends it early, with an error.
+fn verify_canonical_history_to(
+    view: &dyn StorageReadView,
+    durable_number: BlockNumber,
+    durable_hash: BlockHash,
+    tip: BlockNumber,
+    earliest: BlockNumber,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<BlockHash, StoreError> {
     let canonical = |number| {
         read_canonical_hash_bounded(view, tip, number)?
             .ok_or_else(|| StoreError::Custom(format!("missing canonical hash #{number}")))
@@ -3959,37 +3973,30 @@ pub(crate) fn verify_canonical_history(
             "invalid canonical snapshot history".into(),
         ));
     }
-    crate::offline_import::visit_canonical_chain(
-        view,
-        genesis,
-        tip,
-        head,
-        &|header, _| {
-            // Storage checksums cannot catch a validly encoded body filed under
-            // the wrong hash. Check the persisted bytes, including the replay tail
-            // above the read-only head. Historical bodies can be pruned.
-            let number = header.number;
-            let hash = header.compute_block_hash(&NativeCrypto);
-            if let Some(bytes) = view.get(BODIES, &encode_h256_rlp_stack(hash))? {
-                let mut body = BlockBodyRLP::from_bytes(bytes).to()?;
-                ethrex_common::types::normalize_legacy_withdrawals(header, &mut body);
-                ethrex_common::types::validate_historical_block_body(
-                    header,
-                    &body,
-                    &NativeCrypto,
-                )
+    crate::offline_import::visit_canonical_chain(view, genesis, tip, head, &|header, _| {
+        if stop.load(Ordering::Relaxed) {
+            return Err(StoreError::Custom("the check was stopped".into()));
+        }
+        // Storage checksums cannot catch a validly encoded body filed under
+        // the wrong hash. Check the persisted bytes, including the replay tail
+        // above the read-only head. Historical bodies can be pruned.
+        let number = header.number;
+        let hash = header.compute_block_hash(&NativeCrypto);
+        if let Some(bytes) = view.get(BODIES, &encode_h256_rlp_stack(hash))? {
+            let mut body = BlockBodyRLP::from_bytes(bytes).to()?;
+            ethrex_common::types::normalize_legacy_withdrawals(header, &mut body);
+            ethrex_common::types::validate_historical_block_body(header, &body, &NativeCrypto)
                 .map_err(|err| {
                     StoreError::Custom(format!("invalid snapshot body #{number}: {err}"))
                 })?;
-            } else if number > durable_number || number >= earliest {
-                return Err(StoreError::Custom(format!(
-                    "missing snapshot body #{number} (recorded earliest block {earliest}); if the source was snap-synced, run it with a consensus client until it reaches the head and corrects its earliest block, then stop it cleanly"
-                )));
-            }
-            Ok(())
-        },
-    )?;
-    Ok((tip, head))
+        } else if number > durable_number || number >= earliest {
+            return Err(StoreError::Custom(format!(
+                "missing snapshot body #{number} (recorded earliest block {earliest}); if the source was snap-synced, run it with a consensus client until it reaches the head and corrects its earliest block, then stop it cleanly"
+            )));
+        }
+        Ok(())
+    })?;
+    Ok(head)
 }
 
 /// Whether the database holds the state of a record: its block is canonical, and the state on disk is
@@ -5821,9 +5828,12 @@ impl Store {
 
     /// Check pages, bytecode, every history record and all headers while blocks go on.
     pub fn check_structure(&self) -> Result<(), StoreError> {
+        let started = Instant::now();
         self.backend.audit_state_pages(false)?;
+        let pages = started.elapsed();
         self.backend.scrub_code_slab_on_disk()?;
         self.backend.verify_live_account_code()?;
+        let codes = started.elapsed() - pages;
         let options = crate::integrity::IntegrityOptions {
             trie: false,
             flat: false,
@@ -5835,7 +5845,31 @@ impl Store {
                 "inconsistent database: {report}"
             )));
         }
+        let history = started.elapsed() - pages - codes;
+        info!(
+            ?pages,
+            ?codes,
+            ?history,
+            "Checked the structure of the database"
+        );
         Ok(())
+    }
+
+    /// Check history that came from elsewhere, while blocks go on: all headers from genesis to this block
+    /// lead to it, and the bodies are the ones of their headers. [`Store::check_structure`] finds
+    /// damage, but not a well-formed record of something else.
+    pub fn check_history_to(&self, number: BlockNumber, hash: BlockHash) -> Result<(), StoreError> {
+        let view = self.backend.begin_snapshot_read()?;
+        let earliest = view
+            .get(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::EarliestBlockNumber),
+            )?
+            .map(decode_block_number)
+            .transpose()?
+            .ok_or(StoreError::MissingEarliestBlockNumber)?;
+        let stop = Default::default();
+        verify_canonical_history_to(view.as_ref(), number, hash, number, earliest, &stop).map(drop)
     }
 
     /// Whether the outcome of a write is not known, so that only a restart helps. Until then no check of
@@ -8450,6 +8484,7 @@ impl Store {
             (durable.number, durable.hash()),
             self.read_flushed_upto_opt()?,
             self.get_earliest_block_number_sync()?,
+            &Default::default(),
         )
     }
 

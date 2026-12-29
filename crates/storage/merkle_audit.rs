@@ -20,8 +20,8 @@
 //! with one path of anchors in memory.
 use crate::error::StoreError;
 use ethrexdb::{
-    AccountHash, AccountState, At, BlockId, Database, EMPTY_KECCAK_HASH, DbKey, H256, PageRef, PageStore,
-    S3FifoPageCache, SlotHash, U256,
+    AccountHash, AccountState, At, BlockId, Database, DbKey, EMPTY_KECCAK_HASH, H256, PageRef,
+    PageStore, S3FifoPageCache, SlotHash, U256,
     codec::{FlatAccountRow, FlatStorageRow},
     key::{KeyTag, NibblePath},
     merkle_v2::{
@@ -67,6 +67,20 @@ fn unread(what: impl std::fmt::Display) -> StoreError {
 /// Whether an audit found data that is surely wrong.
 pub fn is_wrong_data(err: &StoreError) -> bool {
     matches!(err, StoreError::Custom(text) if text.starts_with(WRONG))
+}
+
+/// Whether a page audit accounts for every page of the file.
+pub fn check_page_count(audit: &ethrexdb::AuditReport) -> Result<(), StoreError> {
+    let known =
+        audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages;
+    // The first two pages are the roots.
+    let pages = audit.next_id.saturating_sub(2);
+    if known != pages {
+        return Err(StoreError::Custom(format!(
+            "state file: {known} of {pages} pages are in use or free"
+        )));
+    }
+    Ok(())
 }
 
 /// Check the durable state of `db`, whose pages `store` reads. Its root has to be `state_root`.
@@ -144,7 +158,10 @@ fn audit(
                 checker.entry(key, &value)?;
             }
             let seen = std::mem::take(&mut checker.codes);
-            codes.lock().map_err(|_| StoreError::LockError)?.extend(seen);
+            codes
+                .lock()
+                .map_err(|_| StoreError::LockError)?
+                .extend(seen);
             let found = checker.finish()?;
             accounts.fetch_add(found.1.accounts, Ordering::Relaxed);
             slots.fetch_add(found.1.slots, Ordering::Relaxed);

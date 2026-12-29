@@ -702,20 +702,39 @@ fn complete(
         }
         raw::keep_only(&archive, files)?;
     }
+    // A node checks the rest while it runs, and vouches for nothing until then. Everyone else gets a
+    // checked database.
+    let optimistic = early && staging.is_auto()?;
+    let claimed = chosen.signed.as_ref().map_or(u64::MAX, |s| s.history_from);
     let (fetched, early) = std::thread::scope(|scope| {
-        let early =
-            early.then(|| scope.spawn(|| raw::check_early(&archive, files, &target, &arrivals)));
+        let (mounted, store) = std::sync::mpsc::channel();
+        let checks = early
+            .then(|| scope.spawn(|| raw::check_early(&archive, files, &target, &arrivals, store)));
         let fetched = timed("downloaded", || {
             fetch_all(args, source, staging, contents, limit, &arrivals)
         });
         // Also after a failure, so that no check waits for more.
         arrivals.end();
-        let early = early.map(|early| {
-            early
-                .join()
-                .unwrap_or_else(|_| Err(anyhow!("the checks crashed")))
+        let Some(checks) = checks else {
+            return (fetched, None);
+        };
+        let ready = fetched.is_ok().then(|| {
+            let store = timed("opened", || {
+                raw::adopt_unchecked(&archive, files, &target, claimed)
+            })?;
+            let _ = mounted.send(store);
+            timed("sealed and synced", || import::seal(&archive, &target))
         });
-        (fetched, early)
+        if optimistic || !matches!(ready, Some(Ok(()))) {
+            arrivals.stop();
+        }
+        drop(mounted);
+        let checked = checks
+            .join()
+            .unwrap_or_else(|_| Err(anyhow!("the checks crashed")));
+        // A wrong state root says more than what follows from it.
+        let checked = checked.and_then(|checked| ready.transpose().map(|_| checked));
+        (fetched, Some(checked))
     });
     fetched.map_err(|err| match err.downcast_ref::<BadSnapshot>() {
         Some(_) => reject(err, staging, &chosen.manifest),
@@ -730,32 +749,48 @@ fn complete(
         Some(_) => archive.clone(),
         None => staging.join("build"),
     };
-    let attempt = |early| match args.trusted_key {
+    let attempt = || match args.trusted_key {
         // The files may hold older history, but the publisher did not vouch for it.
         Some(_) => {
-            let first = chosen.signed.as_ref().map_or(u64::MAX, |s| s.history_from);
             if staging.is_auto()? {
                 bootstrap::check_contents(&archive)?;
             }
-            raw::adopt(&archive, files, &target, first, args.deep_verify, early).map(|()| first)
+            raw::adopt(&archive, files, &target, claimed, args.deep_verify).map(|()| claimed)
         }
         None => rebuild(&archive, &build, &target),
     };
-    let early_failed = matches!(early, Some(Err(_)));
-    let mut result = match early {
-        Some(Ok(early)) => attempt(Some(early)),
-        Some(Err(err)) => Err(err),
-        None => attempt(None),
+    let again = early.is_some();
+    let mut checked = raw::Checked {
+        state: args.trusted_key.is_some(),
+        structure: false,
     };
-    if let Err(err) = &result
-        && (early_failed || err.downcast_ref::<BadSnapshot>().is_some())
-    {
-        // A passing shortage of memory or file handles looks the same. The snapshot's own faults
-        // come back.
-        eprintln!("clone: the snapshot could not be used, trying once more: {err:#}");
-        staging.remove("build")?;
-        result = attempt(None);
-    }
+    let result = match early {
+        Some(Ok(done)) => {
+            checked = done;
+            Ok(claimed)
+        }
+        // Nothing speaks for another look before snap sync.
+        Some(Err(err)) if optimistic && err.downcast_ref::<BadSnapshot>().is_some() => Err(err),
+        early => {
+            let mut result = match early {
+                Some(Err(err)) => Err(err),
+                _ => attempt(),
+            };
+            if let Err(err) = &result
+                && (again || err.downcast_ref::<BadSnapshot>().is_some())
+            {
+                // A passing shortage of memory or file handles looks the same. The snapshot's own
+                // faults come back.
+                eprintln!("clone: the snapshot could not be used, trying once more: {err:#}");
+                staging.remove("build")?;
+                result = attempt();
+            }
+            result.and_then(|first| {
+                timed("sealed and synced", || import::seal(&build, &target))?;
+                Ok(first)
+            })
+        }
+    };
     let first = match result {
         Ok(first) => first,
         Err(err) => return Err(explain(err, staging, &archive, files, &chosen.manifest)),
@@ -766,11 +801,17 @@ fn complete(
             "the snapshot has bodies and receipts from block {first} on, not from {wanted}"
         );
     }
-    timed("sealed and synced", || import::seal(&build, &target))?;
     // The node has to find the rest out by itself, see `ethrex_storage::verification`.
     let mut record = Verification::new(Method::Clone, &chosen.header, chosen.hash);
-    if args.trusted_key.is_some() {
-        record.pass(Check::State, chosen.header.number, chosen.hash);
+    for (done, check) in [
+        (checked.state, Check::State),
+        (checked.structure, Check::Structure),
+    ] {
+        if done {
+            record.pass(check, chosen.header.number, chosen.hash);
+        } else if args.trusted_key.is_some() {
+            eprintln!("clone: the node has to do this check: {check:?}");
+        }
     }
     record.write(&build)?;
     let result = serde_json::json!({

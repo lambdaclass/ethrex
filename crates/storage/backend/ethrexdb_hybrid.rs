@@ -15305,16 +15305,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             return Ok(());
         }
         let audit = database.audit_allocator().map_err(map_db_err)?;
-        let known =
-            audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages;
-        // The first two pages are the roots.
-        if known != audit.next_id.saturating_sub(2) {
-            return Err(StoreError::Custom(format!(
-                "state file: {known} of {} pages are in use or free",
-                audit.next_id.saturating_sub(2)
-            )));
-        }
-        Ok(())
+        crate::merkle_audit::check_page_count(&audit)
     }
 
     fn scrub_history_records(&self) -> Result<(), StoreError> {

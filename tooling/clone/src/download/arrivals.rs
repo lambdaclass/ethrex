@@ -12,7 +12,10 @@ use std::{
     collections::{HashMap, VecDeque},
     io,
     path::Path,
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::CHUNK;
@@ -22,6 +25,10 @@ pub(super) struct Arrivals {
     files: HashMap<String, (usize, usize)>,
     state: Mutex<State>,
     changed: Condvar,
+    /// Everything is there.
+    complete: AtomicBool,
+    /// Whoever checks has to give up.
+    stopped: AtomicBool,
 }
 
 struct State {
@@ -30,6 +37,7 @@ struct State {
     wanted: VecDeque<usize>,
     taken: Vec<bool>,
     present: Vec<bool>,
+    missing: usize,
     /// No more will arrive.
     ended: bool,
 }
@@ -58,9 +66,12 @@ impl Arrivals {
                 wanted: VecDeque::new(),
                 taken: vec![false; count],
                 present: vec![false; count],
+                missing: count,
                 ended: false,
             }),
             changed: Condvar::new(),
+            complete: AtomicBool::new(count == 0),
+            stopped: AtomicBool::new(false),
         }
     }
 
@@ -83,8 +94,26 @@ impl Arrivals {
     }
 
     pub(super) fn arrived(&self, chunk: usize) {
-        self.lock().present[chunk] = true;
+        let mut state = self.lock();
+        if !std::mem::replace(&mut state.present[chunk], true) {
+            state.missing -= 1;
+        }
+        if state.missing == 0 {
+            self.complete.store(true, Ordering::Release);
+        }
+        drop(state);
         self.changed.notify_all();
+    }
+
+    /// Let every check that is still reading fail soon.
+    pub(super) fn stop(&self) {
+        let _state = self.lock();
+        self.stopped.store(true, Ordering::Release);
+        self.changed.notify_all();
+    }
+
+    pub(super) fn stopped(&self) -> &AtomicBool {
+        &self.stopped
     }
 
     /// Everything has arrived, or the download has failed.
@@ -94,6 +123,13 @@ impl Arrivals {
     }
 
     fn wait(&self, chunks: &[usize]) -> io::Result<()> {
+        let stopped = || io::Error::other("the check was stopped");
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(stopped());
+        }
+        if self.complete.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let mut state = self.lock();
         for &chunk in chunks {
             if !state.present[chunk] && !state.taken[chunk] {
@@ -101,6 +137,9 @@ impl Arrivals {
             }
         }
         loop {
+            if self.stopped.load(Ordering::Acquire) {
+                return Err(stopped());
+            }
             if chunks.iter().all(|&chunk| state.present[chunk]) {
                 return Ok(());
             }
@@ -283,5 +322,17 @@ mod tests {
         arrivals.end();
         assert!(state.join().unwrap().is_err());
         assert!(arrivals.wait(&[3]).is_ok() && arrivals.wait(&[0]).is_err());
+
+        // Nor does one that nobody wants to wait for any more.
+        let all = Arc::new(Arrivals::new(&files(), "state"));
+        let waiting = {
+            let all = all.clone();
+            std::thread::spawn(move || all.wait(&[0]))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        all.stop();
+        assert!(waiting.join().unwrap().is_err());
+        (0..7).for_each(|chunk| all.arrived(chunk));
+        assert!(all.wait(&[0]).is_err());
     }
 }

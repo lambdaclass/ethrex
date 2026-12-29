@@ -6,7 +6,7 @@ use ethrex_crypto::NativeCrypto;
 use ethrex_storage::{
     Store,
     error::StoreError,
-    verification::{Check, Verification},
+    verification::{Check, Method, Verification},
 };
 use std::{
     path::Path,
@@ -155,7 +155,7 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
 
 /// For the checks that take minutes. Blocks are executed at the same time.
 fn pool() -> Result<rayon::ThreadPool, String> {
-    let threads = std::thread::available_parallelism().map_or(1, |all| (all.get() / 4).max(1));
+    let threads = std::thread::available_parallelism().map_or(1, |all| (all.get() / 2).max(1));
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|index| format!("verify-{index}"))
@@ -174,6 +174,10 @@ fn perform(store: &Store, record: &Verification, check: Check) -> Outcome {
         Check::Execution => execution(store, number),
         Check::State => state(store, number),
         Check::Structure => {
+            // The other methods made the history themselves.
+            if record.method == Method::Clone {
+                store.check_history_to(number, hash)?;
+            }
             store.check_structure()?;
             Ok(Some((number, hash)))
         }
@@ -291,7 +295,7 @@ pub fn discard_failed(
 mod tests {
     use super::*;
     use ethrex_common::types::BlockHeader;
-    use ethrex_storage::{EngineType, verification::Method};
+    use ethrex_storage::EngineType;
 
     fn header(number: u64, parent_hash: H256) -> (H256, BlockHeader) {
         let header = BlockHeader {
