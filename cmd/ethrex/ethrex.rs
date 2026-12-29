@@ -452,7 +452,15 @@ async fn async_main(
         blockchain,
         p2p_context,
         resolved_backend,
-    ) = init_l1(opts, Some(log_filter_handler)).await?;
+    ) = match init_l1(opts, Some(log_filter_handler)).await {
+        Ok(node) => node,
+        #[cfg(feature = "ethrexdb")]
+        Err(err) if ethrex::verification::start_failed_on_a_snapshot() => {
+            error!("The node could not start from the snapshot: {err:#}");
+            return start_again();
+        }
+        Err(err) => return Err(err),
+    };
 
     log_global_allocator();
 
@@ -480,13 +488,7 @@ async fn async_main(
     if failed.is_some_and(|record| record.is_failed_download() && !record.discarded)
         && ethrex::initializers::fatal_shutdown_cause().is_some()
     {
-        use std::os::unix::process::CommandExt;
-        error!("Starting again without the downloaded state");
-        let program = std::env::current_exe()?;
-        return Err(std::process::Command::new(program)
-            .args(std::env::args_os().skip(1))
-            .exec()
-            .into());
+        return start_again();
     }
 
     // A shutdown initiated by a failing subsystem exits non-zero so orchestrators
@@ -505,6 +507,17 @@ async fn async_main(
     }
 
     Ok(())
+}
+
+/// Replace this program by a new start of it. Returns only if that fails.
+fn start_again() -> eyre::Result<()> {
+    use std::os::unix::process::CommandExt;
+    error!("Starting again without the downloaded state");
+    let program = std::env::current_exe()?;
+    Err(std::process::Command::new(program)
+        .args(std::env::args_os().skip(1))
+        .exec()
+        .into())
 }
 
 #[cfg(test)]

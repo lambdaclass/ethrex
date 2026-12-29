@@ -36,13 +36,13 @@ use crate::{
         StorageReadView,
         tables::{
             ACCOUNT_CODES, BLOCK_NUMBERS, BODIES, CANONICAL_BLOCK_HASHES, CHAIN_DATA, HEADERS,
-            RECEIPTS_V2,
+            MISC_VALUES, RECEIPTS_V2,
         },
     },
     backend::pure_rust_history::open_untrusted_history_views,
     error::StoreError,
     rlp::BlockBodyRLP,
-    store::{chain_data_key, receipt_key, write_flushed_upto},
+    store::{FLUSHED_UPTO_KEY, chain_data_key, receipt_key, write_flushed_upto},
     utils::ChainDataIndex,
 };
 
@@ -227,6 +227,7 @@ pub(crate) fn visit_canonical_chain(
     end: BlockNumber,
     head: H256,
     visit: &(dyn Fn(&BlockHeader, HeaderRecord) -> Result<(), StoreError> + Sync),
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Result<(), StoreError> {
     let len = usize::try_from(end)
         .ok()
@@ -239,6 +240,9 @@ pub(crate) fn visit_canonical_chain(
     hashes.resize(len, H256::zero());
     let shared = Mutex::new(hashes);
     for_each_byte(&|low| {
+        if stop.load(Ordering::Relaxed) {
+            return Err(invalid("the check was stopped".into()));
+        }
         let rows = read_canonical_hashes(view, low, end)?;
         let mut hashes = shared.lock().map_err(|_| StoreError::LockError)?;
         for (number, hash) in rows {
@@ -280,6 +284,69 @@ pub struct HistoryArchive {
 }
 
 impl HistoryArchive {
+    /// Everything that a start reads before the checks of a node can run, apart from the bytecode: the rows
+    /// of [`Self::verify_pointers`], and the roots and the free list of the state file. Quick.
+    #[cfg(feature = "ethrexdb")]
+    pub fn verify_start(&self, datadir: &Path) -> Result<(), StoreError> {
+        use crate::EthrexDbStateIntegrity::{CorruptResettable, HardError, Ok as Intact};
+        self.verify_pointers()?;
+        match crate::validate_ethrexdb_state_file_readonly(datadir) {
+            Intact { head: Some(_) } => Ok(()),
+            Intact { head: None } => Err(StoreError::Custom("there is no state".into())),
+            CorruptResettable { reason } | HardError { reason } => Err(StoreError::Custom(reason)),
+        }
+    }
+
+    /// Whether the numbers that every start reads are numbers, and no mark of something unfinished is there
+    /// that a snapshot cannot have.
+    pub fn verify_pointers(&self) -> Result<(), StoreError> {
+        for index in [
+            ChainDataIndex::EarliestBlockNumber,
+            ChainDataIndex::FinalizedBlockNumber,
+            ChainDataIndex::SafeBlockNumber,
+            ChainDataIndex::LatestBlockNumber,
+            ChainDataIndex::PendingBlockNumber,
+            ChainDataIndex::TxIndexFloor,
+        ] {
+            if let Some(raw) = self.small.get(CHAIN_DATA, &chain_data_key(index))? {
+                crate::store::decode_block_number(raw)?;
+            }
+        }
+        if let Some(raw) = self.small.get(MISC_VALUES, FLUSHED_UPTO_KEY)? {
+            crate::store::decode_flushed_upto(&raw)?;
+        }
+        for mark in [
+            crate::reorg_marker::DEEP_REORG_MARKER_KEY,
+            crate::store::SNAP_RECOVERY_IN_PROGRESS_KEY,
+        ] {
+            if self.small.get(MISC_VALUES, mark)?.is_some() {
+                let mark = String::from_utf8_lossy(mark);
+                return Err(invalid(format!("it has the mark {mark}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the bytecode file up to where this history says that it is complete. What a crash left after
+    /// that is removed by the next start, and does not matter.
+    #[cfg(feature = "ethrexdb")]
+    pub fn verify_code(&self, code_slab: &Path) -> Result<(), StoreError> {
+        crate::backend::ethrexdb_hybrid::verify_snapshot_code_floor(
+            self.view.as_ref(),
+            code_slab,
+            &Default::default(),
+        )
+        .map(drop)
+    }
+
+    /// The history in a view of an open database.
+    pub(crate) fn over(view: Arc<dyn StorageReadView>) -> Self {
+        Self {
+            small: view.clone(),
+            view,
+        }
+    }
+
     pub fn open(datadir: &Path) -> Result<Self, StoreError> {
         let [small, view] =
             open_untrusted_history_views(datadir, [MAX_HEADER_BYTES, MAX_VALUE_BYTES])?
@@ -303,6 +370,78 @@ impl HistoryArchive {
         latest.map(crate::store::decode_block_number).transpose()
     }
 
+    /// Check the blocks after the one of the state, which a node executes when it starts: without a good
+    /// one it may not start at all. Quick, as there are few of them.
+    #[cfg(feature = "ethrexdb")]
+    pub fn verify_replay_tail(&self, durable: (BlockNumber, H256)) -> Result<(), StoreError> {
+        use crate::store::{decode_block_number, decode_flushed_upto};
+        const PART: u64 = 256;
+        let view = self.view.as_ref();
+        let tip = view
+            .get(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::LatestBlockNumber),
+            )?
+            .map(decode_block_number)
+            .transpose()?
+            .ok_or(StoreError::MissingLatestBlockNumber)?;
+        let flushed = view.get(MISC_VALUES, FLUSHED_UPTO_KEY)?;
+        let flushed = flushed.map(|raw| decode_flushed_upto(&raw)).transpose()?;
+        if tip < durable.0 || flushed.is_some_and(|flushed| flushed < tip) {
+            return Err(invalid("it is incomplete".into()));
+        }
+        let mut parent = durable;
+        loop {
+            let last = tip.min(parent.0.saturating_add(PART));
+            let headers = self.canonical_headers(parent.0..=last)?;
+            let hash = |header: &BlockHeader| header.compute_block_hash(&NativeCrypto);
+            if headers.first().map(hash) != Some(parent.1) {
+                return Err(invalid(format!("block #{} is another one", parent.0)));
+            }
+            for header in &headers[1..] {
+                let number = header.number;
+                let raw = view
+                    .get(BODIES, &hash(header).encode_to_vec())?
+                    .ok_or_else(|| invalid(format!("missing body #{number}")))?;
+                let mut body = BlockBodyRLP::from_bytes(raw).to()?;
+                normalize_legacy_withdrawals(header, &mut body);
+                validate_historical_block_body(header, &body, &NativeCrypto)
+                    .map_err(|err| invalid(format!("body #{number}: {err}")))?;
+            }
+            if last == tip {
+                return Ok(());
+            }
+            parent = (last, headers.last().map(hash).unwrap_or_default());
+        }
+    }
+
+    /// What [`Store::verify_snapshot_history`] and [`Store::verify_snapshot_code_slab`] check, before the
+    /// state of block `durable` is there. The caller has to make sure that it is of that block. `stop`
+    /// ends it with an error.
+    #[cfg(feature = "ethrexdb")]
+    pub fn verify_snapshot(
+        &self,
+        durable: (BlockNumber, H256),
+        code_slab: &Path,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<(BlockNumber, H256), StoreError> {
+        use crate::store::{decode_block_number, decode_flushed_upto};
+        let view = self.view.as_ref();
+        let flushed = view.get(MISC_VALUES, FLUSHED_UPTO_KEY)?;
+        let flushed = flushed.map(|raw| decode_flushed_upto(&raw)).transpose()?;
+        let earliest = view
+            .get(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::EarliestBlockNumber),
+            )?
+            .map(decode_block_number)
+            .transpose()?
+            .ok_or(StoreError::MissingEarliestBlockNumber)?;
+        let tip = crate::store::verify_canonical_history(view, durable, flushed, earliest, stop)?;
+        crate::store::verify_code_slab(view, code_slab, stop)?;
+        Ok(tip)
+    }
+
     /// [`visit_canonical_chain`] over this archive.
     pub fn visit_canonical_chain(
         &self,
@@ -311,7 +450,14 @@ impl HistoryArchive {
         head: H256,
         visit: &(dyn Fn(&BlockHeader, HeaderRecord) -> Result<(), StoreError> + Sync),
     ) -> Result<(), StoreError> {
-        visit_canonical_chain(self.small.as_ref(), genesis, end, head, visit)
+        visit_canonical_chain(
+            self.small.as_ref(),
+            genesis,
+            end,
+            head,
+            visit,
+            &Default::default(),
+        )
     }
 
     /// Read headers by canonical number. Each one has the number asked for and is the child of
@@ -331,13 +477,14 @@ impl HistoryArchive {
                 .get(HEADERS, &key)?
                 .ok_or_else(|| invalid(format!("missing header #{number}")))?;
             let header = BlockHeader::decode(&raw)?;
-            if header.number != number
+            if key != header.compute_block_hash(&NativeCrypto).encode_to_vec()
+                || header.number != number
                 || headers.last().is_some_and(|parent| {
                     parent.compute_block_hash(&NativeCrypto) != header.parent_hash
                 })
             {
                 return Err(invalid(format!(
-                    "header #{number} does not extend its parent"
+                    "header #{number} is not the one that its key names, or does not extend its parent"
                 )));
             }
             headers.push(header);
