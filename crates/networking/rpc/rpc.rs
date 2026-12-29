@@ -1849,7 +1849,7 @@ async fn bind_api_inner(
                         idx.sync_to_head(&idx_store, &idx_bc).await;
                     }
                     _ = idx_cancel.cancelled() => {
-                        idx.mark_clean();
+                        idx.mark_clean_async().await;
                         break;
                     }
                 }
@@ -3721,6 +3721,8 @@ fn runs_evm(method: &str) -> bool {
             | "debug_traceBlockByHash"
             | "debug_executionWitness"
             | "debug_executionWitnessByBlockHash"
+            | "eth_queryTraces"
+            | "eth_queryTransfers"
     )
 }
 

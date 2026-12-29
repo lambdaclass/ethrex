@@ -413,24 +413,38 @@ impl Engine {
             has_traces: ev.traced,
             postings,
         };
-        let mut s = self.store.write().unwrap();
-        s.append_block(tb).map_err(io::Error::other)?;
-        let threshold = self.cfg.seal_blocks.saturating_add(self.cfg.unfinalized_window);
-        if self.cfg.seal_blocks > 0 && s.live.len() >= threshold {
-            let n = s.live.len() - self.cfg.unfinalized_window;
-            self.seal_prefix_locked(&mut s, n)?;
-            self.compact_locked(&mut s)?;
+        let seal_plan = {
+            let mut s = self.store.write().unwrap();
+            s.append_block(tb).map_err(io::Error::other)?;
+            let threshold = self.cfg.seal_blocks.saturating_add(self.cfg.unfinalized_window);
+            if self.cfg.seal_blocks > 0 && s.live.len() >= threshold {
+                let n = s.live.len() - self.cfg.unfinalized_window;
+                Some(self.prepare_seal_prefix_locked(&mut s, n))
+            } else {
+                None
+            }
+        };
+        if let Some((dir, chunks, total_n)) = seal_plan {
+            self.finish_seal_prefix(dir, chunks, total_n)?;
+            self.compact_out_of_lock()?;
         }
         Ok(())
     }
 
     pub fn flush_sealed(&self) -> io::Result<()> {
-        let mut s = self.store.write().unwrap();
-        let n = s.live.len();
-        if n > 0 {
-            self.seal_prefix_locked(&mut s, n)?;
+        let seal_plan = {
+            let mut s = self.store.write().unwrap();
+            let n = s.live.len();
+            if n > 0 {
+                Some(self.prepare_seal_prefix_locked(&mut s, n))
+            } else {
+                None
+            }
+        };
+        if let Some((dir, chunks, total_n)) = seal_plan {
+            self.finish_seal_prefix(dir, chunks, total_n)?;
         }
-        self.compact_locked(&mut s)
+        self.compact_out_of_lock()
     }
 
     pub fn rollback_to(&self, keep_block: u64) -> io::Result<()> {
@@ -632,6 +646,32 @@ impl Engine {
         query_candidates_batch_plan_locked(&s, &mut plan, lo, hi, desc, max_blocks)
     }
 
+    /// Returns the highest block `cov_hi <= hi` for which `[lo, cov_hi]` is verified to be
+    /// covered by the index (with traces when `need_traces` is set). Allows queries ending at
+    /// `latest` to use the index for `[lo, cov_hi]` and scan only the uncovered tail
+    /// `(cov_hi + 1)..=hi`.
+    pub fn covered_prefix_hi<F>(
+        &self,
+        lo: u64,
+        hi: u64,
+        need_traces: bool,
+        get_hash: F,
+    ) -> Option<u64>
+    where
+        F: FnMut(u64) -> Option<[u8; 32]>,
+    {
+        if lo > hi {
+            return None;
+        }
+        let s = self.store.read().unwrap();
+        let idx_hi = s.synced_hi()?;
+        let cov_hi = hi.min(idx_hi);
+        if lo > cov_hi {
+            return None;
+        }
+        covers_range_locked(&s, lo, cov_hi, need_traces, get_hash).then_some(cov_hi)
+    }
+
     pub fn query_candidates(&self, clauses: &[Vec<u64>], lo: u64, hi: u64, desc: bool) -> Vec<BlockTx> {
         let s = self.store.read().unwrap();
         query_candidates_batch_plan_locked(&s, &mut |_, _| Some(clauses.to_vec()), lo, hi, desc, 0)
@@ -639,8 +679,12 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    fn seal_prefix_locked(&self, s: &mut TieredStore, total_n: usize) -> io::Result<()> {
-        let mut built = Vec::new();
+    fn prepare_seal_prefix_locked(
+        &self,
+        s: &mut TieredStore,
+        total_n: usize,
+    ) -> (std::path::PathBuf, Vec<(u64, Vec<Arc<TipBlock>>)>, usize) {
+        let mut chunks = Vec::new();
         let mut pos = 0usize;
         while pos < total_n {
             let mut end = pos;
@@ -655,27 +699,54 @@ impl Engine {
             }
             let slice: Vec<Arc<TipBlock>> = s.live.blocks.range(pos..end).cloned().collect();
             let seg_id = s.alloc_gen();
-            match HistorySegment::build_from_blocks(&s.dir, seg_id, &slice, self.cfg.write_blk) {
+            chunks.push((seg_id, slice));
+            pos = end;
+        }
+        (s.dir.clone(), chunks, total_n)
+    }
+
+    fn finish_seal_prefix(
+        &self,
+        dir: std::path::PathBuf,
+        chunks: Vec<(u64, Vec<Arc<TipBlock>>)>,
+        total_n: usize,
+    ) -> io::Result<()> {
+        let mut built = Vec::with_capacity(chunks.len());
+        for (seg_id, slice) in chunks {
+            match HistorySegment::build_from_blocks(&dir, seg_id, &slice, self.cfg.write_blk) {
                 Ok(seg) => built.push(seg),
                 Err(e) => {
                     for seg in &built {
-                        HistorySegment::remove_files(&s.dir, seg.id);
+                        HistorySegment::remove_files(&dir, seg.id);
                     }
                     return Err(e);
                 }
             }
-            pos = end;
         }
+        let mut s = self.store.write().unwrap();
         s.commit_seal_prefix_batch(built, total_n)?;
         Ok(())
     }
 
-    fn compact_locked(&self, s: &mut TieredStore) -> io::Result<()> {
-        while let Some((idx, group)) = pick_compact_group(&s.segs, s.cfg) {
-            let old_gens: Vec<u64> = group.iter().map(|g| g.id).collect();
-            let merged_id = s.alloc_gen();
-            let merged = HistorySegment::merge_many(&s.dir, merged_id, &group)?;
-            if !s.commit_compact(idx, &old_gens, merged)? {
+    fn compact_out_of_lock(&self) -> io::Result<()> {
+        loop {
+            let plan = {
+                let mut s = self.store.write().unwrap();
+                pick_compact_group(&s.segs, s.cfg).map(|(idx, group)| {
+                    let old_gens: Vec<u64> = group.iter().map(|g| g.id).collect();
+                    let merged_id = s.alloc_gen();
+                    (s.dir.clone(), idx, old_gens, merged_id, group)
+                })
+            };
+            let Some((dir, idx, old_gens, merged_id, group)) = plan else {
+                break;
+            };
+            let merged = HistorySegment::merge_many(&dir, merged_id, &group)?;
+            let committed = {
+                let mut s = self.store.write().unwrap();
+                s.commit_compact(idx, &old_gens, merged)?
+            };
+            if !committed {
                 break;
             }
         }

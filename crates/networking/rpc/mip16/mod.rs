@@ -7,7 +7,7 @@ pub mod index;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static CONFIGURED_MIP16_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -36,6 +36,7 @@ use ethrex_storage::Store;
 use serde_json::{Map, Value, json, value::RawValue};
 use tracing::{info, warn};
 
+use crate::eth::{RpcEvmClass, acquire_rpc_evm_permit, spawn_rpc_evm_blocking_with_timeout};
 use crate::rpc::RpcApiContext;
 use crate::types::block::RpcBlock;
 use crate::types::receipt::{RpcReceipt, RpcReceiptBlockInfo, RpcReceiptTxInfo};
@@ -51,13 +52,17 @@ use self::index::{
 };
 
 const DEFAULT_MAX_OBJECTS: usize = 10_000;
+const PAGE_SCAN_BUDGET: Duration = Duration::from_secs(10);
+const MAX_SCAN_BLOCKS_PER_PAGE: usize = 50_000;
+const YIELD_EVERY_BLOCKS: usize = 256;
 const TRACE_REEXEC: u32 = 1024;
 const TRACE_TIMEOUT: Duration = Duration::from_secs(30);
+const TRACE_TIMEOUT_MSG: &str = "trace query budget exceeded";
 
 // --- Standalone Indexer ---
 
 pub struct Mip16Indexer {
-    engine: Engine,
+    engine: Arc<Engine>,
 }
 
 impl Mip16Indexer {
@@ -66,7 +71,9 @@ impl Mip16Indexer {
         if recovered {
             info!(dir = %dir.display(), "MIP-16 index recovered from live.wal");
         }
-        Ok(Self { engine })
+        Ok(Self {
+            engine: Arc::new(engine),
+        })
     }
 
     pub fn engine(&self) -> &Engine {
@@ -79,22 +86,39 @@ impl Mip16Indexer {
         }
     }
 
+    pub async fn mark_clean_async(&self) {
+        let eng = Arc::clone(&self.engine);
+        if let Err(e) = tokio::task::spawn_blocking(move || eng.mark_clean()).await {
+            warn!("MIP-16 mark_clean task join failed: {e}");
+        }
+    }
+
     /// Synchronize the index up to the current canonical head, rolling back live reorgs if needed.
     pub async fn sync_to_head(&self, storage: &Store, blockchain: &Arc<Blockchain>) {
         let Ok(head_num) = storage.get_latest_block_number() else {
             return;
         };
         let prev_range = self.engine.indexed_range();
-        let mut next_num = match self.engine.reconcile(head_num, |n| {
-            storage
-                .get_canonical_block_hash_sync(n)
-                .ok()
-                .flatten()
-                .map(|h| h.0)
-        }) {
-            Ok(n) => n,
-            Err(e) => {
+        let eng = Arc::clone(&self.engine);
+        let st_reconcile = storage.clone();
+        let mut next_num = match tokio::task::spawn_blocking(move || {
+            eng.reconcile(head_num, |n| {
+                st_reconcile
+                    .get_canonical_block_hash_sync(n)
+                    .ok()
+                    .flatten()
+                    .map(|h| h.0)
+            })
+        })
+        .await
+        {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
                 warn!("MIP-16 reconcile failed: {e}");
+                return;
+            }
+            Err(e) => {
+                warn!("MIP-16 reconcile task failed: {e}");
                 return;
             }
         };
@@ -194,15 +218,23 @@ impl Mip16Indexer {
                     break;
                 }
                 let ev = extract_block_postings(&block, bhash, traced_ok, &receipts, &traces_by_tx);
-                if let Err(e) = self.engine.push_block(ev) {
-                    warn!(block = n, "MIP-16 push_block failed: {e}");
-                    break;
+                let eng = Arc::clone(&self.engine);
+                match tokio::task::spawn_blocking(move || eng.push_block(ev)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        warn!(block = n, "MIP-16 push_block failed: {e}");
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(block = n, "MIP-16 push_block task failed: {e}");
+                        break;
+                    }
                 }
                 dirty = true;
             }
         }
         if dirty {
-            let _ = self.engine.mark_clean();
+            self.mark_clean_async().await;
         }
     }
 }
@@ -378,7 +410,6 @@ fn is_allowed_field(typ: &str, name: &str) -> bool {
                 | "receiptsRoot"
                 | "miner"
                 | "difficulty"
-                | "totalDifficulty"
                 | "extraData"
                 | "size"
                 | "gasLimit"
@@ -419,7 +450,6 @@ fn is_allowed_field(typ: &str, name: &str) -> bool {
                 | "s"
                 | "yParity"
                 | "status"
-                | "root"
                 | "cumulativeGasUsed"
                 | "gasUsed"
                 | "effectiveGasPrice"
@@ -984,6 +1014,9 @@ fn marshal_merged_tx(
         .as_object()
         .cloned()
         .unwrap_or_default();
+    if let Some(eff) = tx.effective_gas_price(block.header.base_fee_per_gas) {
+        obj.insert("gasPrice".into(), Value::String(hex_u256(eff)));
+    }
     obj.entry("blockTimestamp")
         .or_insert_with(|| Value::String(hex_u64(block.header.timestamp)));
     if let Some(r) = rc {
@@ -1039,6 +1072,17 @@ fn marshal_log(
     project_obj(obj, sel)
 }
 
+fn covered_prefix_hi(ctx: &RpcApiContext, lo: u64, hi: u64, need_traces: bool) -> Option<u64> {
+    let idx = ctx.mip16.as_ref()?;
+    idx.engine().covered_prefix_hi(lo, hi, need_traces, |n| {
+        ctx.storage
+            .get_canonical_block_hash_sync(n)
+            .ok()
+            .flatten()
+            .map(|h| h.0)
+    })
+}
+
 fn query_candidates_batch_plan_checked<P>(
     ctx: &RpcApiContext,
     plan: P,
@@ -1084,7 +1128,6 @@ fn needs_receipt_fields(req: &QueryRequest) -> bool {
     };
     const RECEIPT_FIELDS: &[&str] = &[
         "status",
-        "root",
         "cumulativeGasUsed",
         "gasUsed",
         "effectiveGasPrice",
@@ -1239,23 +1282,32 @@ pub async fn query_blocks(
     if sel.is_none_or(|s| s.contains("size")) {
         check_history_range(&ctx.storage, lo, hi, true, false, false).await?;
     }
+    let deadline = Instant::now() + PAGE_SCAN_BUDGET;
+    let mut scanned = 0usize;
     let mut items = Vec::new();
     let mut cursor;
     let mut cur = from;
     loop {
+        if scanned > 0 && scanned % YIELD_EVERY_BLOCKS == 0 {
+            tokio::task::yield_now().await;
+        }
         let hdr = ctx
             .storage
             .get_block_header(cur)
             .map_err(|e| RpcErr::Internal(e.to_string()))?
             .ok_or_else(|| unavail(format!("header {cur} unavailable")))?;
-        record_block_hash(&mut touched, cur, hdr.hash())?;
         if miners.as_ref().is_none_or(|ms| ms.contains(&hdr.coinbase)) {
             let (bm, bh) = marshal_block(&ctx.storage, cur, sel).await?;
             record_block_hash(&mut touched, cur, bh)?;
             items.push(bm);
         }
+        scanned += 1;
         cursor = cur;
-        if items.len() >= limit || cur == to {
+        if items.len() >= limit
+            || cur == to
+            || scanned >= MAX_SCAN_BLOCKS_PER_PAGE
+            || Instant::now() >= deadline
+        {
             break;
         }
         cur = if req.desc { cur - 1 } else { cur + 1 };
@@ -1336,78 +1388,25 @@ pub async fn query_transactions(
         true
     };
 
+    let deadline = Instant::now() + PAGE_SCAN_BUDGET;
+    let mut scanned = 0usize;
     let mut items = Vec::new();
     let mut ref_blocks = Vec::new();
     let mut cursor = to;
 
-    if let Some((mut cands, mut last_blk, mut has_more)) =
-        query_candidates_batch_plan_checked(&ctx, plan, lo, hi, req.desc, false, 64)
-    {
-        let (mut cur_lo, mut cur_hi) = (lo, hi);
+    let scan_raw_range = async |range_from: u64,
+                                    range_to: u64,
+                                    items: &mut Vec<Value>,
+                                    ref_blocks: &mut Vec<u64>,
+                                    touched: &mut HashMap<u64, BlockHash>,
+                                    scanned: &mut usize,
+                                    cursor: &mut u64|
+           -> Result<bool, RpcErr> {
+        let mut cur = range_from;
         loop {
-            let mut i = 0usize;
-            while i < cands.len() {
-                let bn = cands[i].block_num;
-                let mut j = i;
-                while j < cands.len() && cands[j].block_num == bn {
-                    j += 1;
-                }
-                let blk = ctx
-                    .storage
-                    .get_block_by_number(bn)
-                    .await
-                    .map_err(|e| RpcErr::Internal(e.to_string()))?
-                    .ok_or_else(|| unavail(format!("block {bn} unavailable")))?;
-                let bh = blk.hash();
-                record_block_hash(&mut touched, bn, bh)?;
-                let rcs = if need_rc {
-                    require_receipts(&ctx.storage, &blk, bh).await?
-                } else {
-                    Vec::new()
-                };
-                for cand in &cands[i..j] {
-                    let ti = cand.tx_index as usize;
-                    let Some(tx) = blk.body.transactions.get(ti) else {
-                        return Err(unavail("query range changed during execution"));
-                    };
-                    if match_tx(tx) {
-                        let prev_gas = if ti > 0 {
-                            rcs.get(ti - 1).map_or(0, |r| r.cumulative_gas_used)
-                        } else {
-                            0
-                        };
-                        items.push(marshal_merged_tx(&ctx.storage, &blk, bh, tx, rcs.get(ti), ti, prev_gas, sel)?);
-                        ref_blocks.push(bn);
-                    }
-                }
-                cursor = bn;
-                if items.len() >= limit {
-                    break;
-                }
-                i = j;
+            if *scanned > 0 && *scanned % YIELD_EVERY_BLOCKS == 0 {
+                tokio::task::yield_now().await;
             }
-            if items.len() >= limit {
-                break;
-            }
-            if !has_more {
-                cursor = to;
-                break;
-            }
-            if req.desc {
-                cur_hi = last_blk - 1;
-            } else {
-                cur_lo = last_blk + 1;
-            }
-            let Some(next_batch) =
-                query_candidates_batch_plan_checked(&ctx, plan, cur_lo, cur_hi, req.desc, false, 64)
-            else {
-                return Err(unavail("query range changed during execution"));
-            };
-            (cands, last_blk, has_more) = next_batch;
-        }
-    } else {
-        let mut cur = from;
-        loop {
             let blk = ctx
                 .storage
                 .get_block_by_number(cur)
@@ -1415,7 +1414,6 @@ pub async fn query_transactions(
                 .map_err(|e| RpcErr::Internal(e.to_string()))?
                 .ok_or_else(|| unavail(format!("block {cur} unavailable")))?;
             let bh = blk.hash();
-            record_block_hash(&mut touched, cur, bh)?;
             if !blk.body.transactions.is_empty() {
                 let rcs = if need_rc {
                     require_receipts(&ctx.storage, &blk, bh).await?
@@ -1427,6 +1425,7 @@ pub async fn query_transactions(
                 } else {
                     (0..blk.body.transactions.len()).collect()
                 };
+                let mut block_matched = false;
                 for ti in indices {
                     let tx = &blk.body.transactions[ti];
                     if match_tx(tx) {
@@ -1435,17 +1434,173 @@ pub async fn query_transactions(
                         } else {
                             0
                         };
-                        items.push(marshal_merged_tx(&ctx.storage, &blk, bh, tx, rcs.get(ti), ti, prev_gas, sel)?);
+                        items.push(marshal_merged_tx(
+                            &ctx.storage,
+                            &blk,
+                            bh,
+                            tx,
+                            rcs.get(ti),
+                            ti,
+                            prev_gas,
+                            sel,
+                        )?);
                         ref_blocks.push(cur);
+                        block_matched = true;
                     }
                 }
+                if block_matched {
+                    record_block_hash(touched, cur, bh)?;
+                }
             }
-            cursor = cur;
-            if items.len() >= limit || cur == to {
-                break;
+            *scanned += 1;
+            *cursor = cur;
+            if items.len() >= limit
+                || *scanned >= MAX_SCAN_BLOCKS_PER_PAGE
+                || Instant::now() >= deadline
+            {
+                return Ok(true);
+            }
+            if cur == range_to {
+                return Ok(false);
             }
             cur = if req.desc { cur - 1 } else { cur + 1 };
         }
+    };
+
+    let idx_setup = covered_prefix_hi(&ctx, lo, hi, false).and_then(|cov_hi| {
+        query_candidates_batch_plan_checked(&ctx, plan, lo, cov_hi, req.desc, false, 64)
+            .map(|first_batch| (cov_hi, first_batch))
+    });
+
+    if let Some((cov_hi, first_batch)) = idx_setup {
+        let mut stopped = false;
+        if req.desc && cov_hi < hi {
+            stopped = scan_raw_range(
+                hi,
+                cov_hi + 1,
+                &mut items,
+                &mut ref_blocks,
+                &mut touched,
+                &mut scanned,
+                &mut cursor,
+            )
+            .await?;
+        }
+        if !stopped {
+            let (mut cands, mut last_blk, mut has_more) = first_batch;
+            let (mut cur_lo, mut cur_hi) = (lo, cov_hi);
+            let idx_end = if req.desc { lo } else { cov_hi };
+            loop {
+                let mut i = 0usize;
+                while i < cands.len() {
+                    let bn = cands[i].block_num;
+                    let mut j = i;
+                    while j < cands.len() && cands[j].block_num == bn {
+                        j += 1;
+                    }
+                    let blk = ctx
+                        .storage
+                        .get_block_by_number(bn)
+                        .await
+                        .map_err(|e| RpcErr::Internal(e.to_string()))?
+                        .ok_or_else(|| unavail(format!("block {bn} unavailable")))?;
+                    let bh = blk.hash();
+                    let rcs = if need_rc {
+                        require_receipts(&ctx.storage, &blk, bh).await?
+                    } else {
+                        Vec::new()
+                    };
+                    let mut block_matched = false;
+                    for cand in &cands[i..j] {
+                        let ti = cand.tx_index as usize;
+                        let Some(tx) = blk.body.transactions.get(ti) else {
+                            return Err(unavail("query range changed during execution"));
+                        };
+                        if match_tx(tx) {
+                            let prev_gas = if ti > 0 {
+                                rcs.get(ti - 1).map_or(0, |r| r.cumulative_gas_used)
+                            } else {
+                                0
+                            };
+                            items.push(marshal_merged_tx(
+                                &ctx.storage,
+                                &blk,
+                                bh,
+                                tx,
+                                rcs.get(ti),
+                                ti,
+                                prev_gas,
+                                sel,
+                            )?);
+                            ref_blocks.push(bn);
+                            block_matched = true;
+                        }
+                    }
+                    if block_matched {
+                        record_block_hash(&mut touched, bn, bh)?;
+                    }
+                    scanned += 1;
+                    cursor = bn;
+                    if items.len() >= limit
+                        || scanned >= MAX_SCAN_BLOCKS_PER_PAGE
+                        || Instant::now() >= deadline
+                    {
+                        stopped = true;
+                        break;
+                    }
+                    i = j;
+                }
+                if stopped {
+                    break;
+                }
+                if !has_more {
+                    cursor = idx_end;
+                    if Instant::now() >= deadline {
+                        stopped = true;
+                    }
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    cursor = last_blk;
+                    stopped = true;
+                    break;
+                }
+                if req.desc {
+                    cur_hi = last_blk - 1;
+                } else {
+                    cur_lo = last_blk + 1;
+                }
+                let Some(next_batch) = query_candidates_batch_plan_checked(
+                    &ctx, plan, cur_lo, cur_hi, req.desc, false, 64,
+                ) else {
+                    return Err(unavail("query range changed during execution"));
+                };
+                (cands, last_blk, has_more) = next_batch;
+            }
+        }
+        if !stopped && !req.desc && cov_hi < hi {
+            let _ = scan_raw_range(
+                cov_hi + 1,
+                hi,
+                &mut items,
+                &mut ref_blocks,
+                &mut touched,
+                &mut scanned,
+                &mut cursor,
+            )
+            .await?;
+        }
+    } else {
+        let _ = scan_raw_range(
+            from,
+            to,
+            &mut items,
+            &mut ref_blocks,
+            &mut touched,
+            &mut scanned,
+            &mut cursor,
+        )
+        .await?;
     }
 
     finish_response(
@@ -1560,58 +1715,27 @@ pub async fn query_logs(
         Ok((bh, out))
     };
 
-    if let Some((mut cands, mut last_blk, mut has_more)) =
-        query_candidates_batch_plan_checked(&ctx, plan, lo, hi, req.desc, false, 64)
-    {
-        let (mut cur_lo, mut cur_hi) = (lo, hi);
+    let deadline = Instant::now() + PAGE_SCAN_BUDGET;
+    let mut scanned = 0usize;
+
+    let scan_raw_range = async |range_from: u64,
+                                    range_to: u64,
+                                    items: &mut Vec<Value>,
+                                    ref_blocks: &mut Vec<u64>,
+                                    ref_txs: &mut Vec<BlockTx>,
+                                    touched: &mut HashMap<u64, BlockHash>,
+                                    scanned: &mut usize,
+                                    cursor: &mut u64|
+           -> Result<bool, RpcErr> {
+        let mut cur = range_from;
         loop {
-            let mut i = 0usize;
-            while i < cands.len() {
-                let bn = cands[i].block_num;
-                let mut sub = HashSet::new();
-                while i < cands.len() && cands[i].block_num == bn {
-                    sub.insert(cands[i].tx_index);
-                    i += 1;
-                }
-                let (bh, matched) = scan_block(bn, Some(&sub)).await?;
-                record_block_hash(&mut touched, bn, bh)?;
-                for (v, ti) in matched {
-                    items.push(v);
-                    ref_blocks.push(bn);
-                    ref_txs.push(BlockTx {
-                        block_num: bn,
-                        tx_index: ti,
-                    });
-                }
-                cursor = bn;
-                if items.len() >= limit {
-                    break;
-                }
+            if *scanned > 0 && *scanned % YIELD_EVERY_BLOCKS == 0 {
+                tokio::task::yield_now().await;
             }
-            if items.len() >= limit {
-                break;
-            }
-            if !has_more {
-                cursor = to;
-                break;
-            }
-            if req.desc {
-                cur_hi = last_blk - 1;
-            } else {
-                cur_lo = last_blk + 1;
-            }
-            let Some(next_batch) =
-                query_candidates_batch_plan_checked(&ctx, plan, cur_lo, cur_hi, req.desc, false, 64)
-            else {
-                return Err(unavail("query range changed during execution"));
-            };
-            (cands, last_blk, has_more) = next_batch;
-        }
-    } else {
-        let mut cur = from;
-        loop {
             let (bh, matched) = scan_block(cur, None).await?;
-            record_block_hash(&mut touched, cur, bh)?;
+            if !matched.is_empty() {
+                record_block_hash(touched, cur, bh)?;
+            }
             for (v, ti) in matched {
                 items.push(v);
                 ref_blocks.push(cur);
@@ -1620,12 +1744,129 @@ pub async fn query_logs(
                     tx_index: ti,
                 });
             }
-            cursor = cur;
-            if items.len() >= limit || cur == to {
-                break;
+            *scanned += 1;
+            *cursor = cur;
+            if items.len() >= limit
+                || *scanned >= MAX_SCAN_BLOCKS_PER_PAGE
+                || Instant::now() >= deadline
+            {
+                return Ok(true);
+            }
+            if cur == range_to {
+                return Ok(false);
             }
             cur = if req.desc { cur - 1 } else { cur + 1 };
         }
+    };
+
+    let idx_setup = covered_prefix_hi(&ctx, lo, hi, false).and_then(|cov_hi| {
+        query_candidates_batch_plan_checked(&ctx, plan, lo, cov_hi, req.desc, false, 64)
+            .map(|first_batch| (cov_hi, first_batch))
+    });
+
+    if let Some((cov_hi, first_batch)) = idx_setup {
+        let mut stopped = false;
+        if req.desc && cov_hi < hi {
+            stopped = scan_raw_range(
+                hi,
+                cov_hi + 1,
+                &mut items,
+                &mut ref_blocks,
+                &mut ref_txs,
+                &mut touched,
+                &mut scanned,
+                &mut cursor,
+            )
+            .await?;
+        }
+        if !stopped {
+            let (mut cands, mut last_blk, mut has_more) = first_batch;
+            let (mut cur_lo, mut cur_hi) = (lo, cov_hi);
+            let idx_end = if req.desc { lo } else { cov_hi };
+            loop {
+                let mut i = 0usize;
+                while i < cands.len() {
+                    let bn = cands[i].block_num;
+                    let mut sub = HashSet::new();
+                    while i < cands.len() && cands[i].block_num == bn {
+                        sub.insert(cands[i].tx_index);
+                        i += 1;
+                    }
+                    let (bh, matched) = scan_block(bn, Some(&sub)).await?;
+                    if !matched.is_empty() {
+                        record_block_hash(&mut touched, bn, bh)?;
+                    }
+                    for (v, ti) in matched {
+                        items.push(v);
+                        ref_blocks.push(bn);
+                        ref_txs.push(BlockTx {
+                            block_num: bn,
+                            tx_index: ti,
+                        });
+                    }
+                    scanned += 1;
+                    cursor = bn;
+                    if items.len() >= limit
+                        || scanned >= MAX_SCAN_BLOCKS_PER_PAGE
+                        || Instant::now() >= deadline
+                    {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if stopped {
+                    break;
+                }
+                if !has_more {
+                    cursor = idx_end;
+                    if Instant::now() >= deadline {
+                        stopped = true;
+                    }
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    cursor = last_blk;
+                    stopped = true;
+                    break;
+                }
+                if req.desc {
+                    cur_hi = last_blk - 1;
+                } else {
+                    cur_lo = last_blk + 1;
+                }
+                let Some(next_batch) = query_candidates_batch_plan_checked(
+                    &ctx, plan, cur_lo, cur_hi, req.desc, false, 64,
+                ) else {
+                    return Err(unavail("query range changed during execution"));
+                };
+                (cands, last_blk, has_more) = next_batch;
+            }
+        }
+        if !stopped && !req.desc && cov_hi < hi {
+            let _ = scan_raw_range(
+                cov_hi + 1,
+                hi,
+                &mut items,
+                &mut ref_blocks,
+                &mut ref_txs,
+                &mut touched,
+                &mut scanned,
+                &mut cursor,
+            )
+            .await?;
+        }
+    } else {
+        let _ = scan_raw_range(
+            from,
+            to,
+            &mut items,
+            &mut ref_blocks,
+            &mut ref_txs,
+            &mut touched,
+            &mut scanned,
+            &mut cursor,
+        )
+        .await?;
     }
 
     finish_response(
@@ -1835,6 +2076,8 @@ async fn query_frames(
         true
     };
 
+    let deadline = Instant::now() + TRACE_TIMEOUT;
+    let mut scanned = 0usize;
     let mut items = Vec::new();
     let mut ref_blocks = Vec::new();
     let mut ref_txs = Vec::new();
@@ -1854,21 +2097,89 @@ async fn query_frames(
         if blk.body.transactions.is_empty() {
             return Ok((Some(bh), Vec::new()));
         }
-        let traced = ctx
-            .blockchain
-            .trace_block_calls(blk, TRACE_REEXEC, TRACE_TIMEOUT, false, false)
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let rem = remaining();
+        if rem.is_zero() {
+            return Err(RpcErr::LimitExceeded(format!(
+                "{TRACE_TIMEOUT_MSG} at block {bn}"
+            )));
+        }
+        let permit = acquire_rpc_evm_permit(RpcEvmClass::Heavy, Some(rem), TRACE_TIMEOUT_MSG)
             .await
-            .map_err(|e| {
-                let msg = e.to_string();
-                let lower = msg.to_ascii_lowercase();
-                if lower.contains("timeout") || lower.contains("timed out") {
-                    RpcErr::LimitExceeded(format!("trace query budget exceeded at block {bn}: {msg}"))
-                } else if msg.contains("Parent Block not Found") || msg.contains("Exceeded max amount") {
-                    unavail(format!("historical state unavailable for block {bn}: {msg}"))
-                } else {
-                    RpcErr::Internal(msg)
+            .map_err(|e| match e {
+                RpcErr::Internal(ref m) if m == TRACE_TIMEOUT_MSG => {
+                    RpcErr::LimitExceeded(format!("{TRACE_TIMEOUT_MSG} at block {bn}"))
                 }
+                RpcErr::LimitExceeded(_) => e,
+                other => other,
             })?;
+        let rem = remaining();
+        if rem.is_zero() {
+            return Err(RpcErr::LimitExceeded(format!(
+                "{TRACE_TIMEOUT_MSG} at block {bn}"
+            )));
+        }
+        let parents = tokio::time::timeout(
+            rem,
+            ctx.blockchain
+                .trace_parents(blk.header.parent_hash, TRACE_REEXEC),
+        )
+        .await
+        .map_err(|_| RpcErr::LimitExceeded(format!("{TRACE_TIMEOUT_MSG} at block {bn}")))?
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("Parent Block not Found") || msg.contains("Exceeded max amount") {
+                unavail(format!("historical state unavailable for block {bn}: {msg}"))
+            } else {
+                RpcErr::Internal(msg)
+            }
+        })?;
+        let rem = remaining();
+        if rem.is_zero() {
+            return Err(RpcErr::LimitExceeded(format!(
+                "{TRACE_TIMEOUT_MSG} at block {bn}"
+            )));
+        }
+        let blockchain = ctx.blockchain.clone();
+        let traced = spawn_rpc_evm_blocking_with_timeout(
+            permit,
+            rem,
+            TRACE_TIMEOUT_MSG,
+            move |cancelled| {
+                for b in parents.blocks_to_replay().iter().chain(std::iter::once(&blk)) {
+                    for tx in &b.body.transactions {
+                        let _ = tx.sender(&NativeCrypto);
+                    }
+                }
+                blockchain
+                    .trace_block_calls_with_cancel(&blk, parents, false, false, &cancelled)
+                    .map_err(|e| {
+                        let msg = e.to_string();
+                        let lower = msg.to_ascii_lowercase();
+                        if lower.contains("timeout")
+                            || lower.contains("timed out")
+                            || lower.contains("cancel")
+                        {
+                            RpcErr::LimitExceeded(format!(
+                                "{TRACE_TIMEOUT_MSG} at block {bn}: {msg}"
+                            ))
+                        } else if msg.contains("Parent Block not Found")
+                            || msg.contains("Exceeded max amount")
+                        {
+                            unavail(format!("historical state unavailable for block {bn}: {msg}"))
+                        } else {
+                            RpcErr::Internal(msg)
+                        }
+                    })
+            },
+        )
+        .await
+        .map_err(|e| match e {
+            RpcErr::Internal(ref m) if m == TRACE_TIMEOUT_MSG => {
+                RpcErr::LimitExceeded(format!("{TRACE_TIMEOUT_MSG} at block {bn}"))
+            }
+            other => other,
+        })?;
 
         let mut flat = Vec::new();
         let mut path = Vec::new();
@@ -1910,83 +2221,34 @@ async fn query_frames(
     let mut completed_any = false;
     let mut last_done_blk = from;
 
-    if let Some((mut cands, mut last_blk, mut has_more)) =
-        query_candidates_batch_plan_checked(&ctx, plan, lo, hi, req.desc, true, 64)
-    {
-        let (mut cur_lo, mut cur_hi) = (lo, hi);
-        'idx_loop: loop {
-            let mut i = 0usize;
-            while i < cands.len() {
-                let bn = cands[i].block_num;
-                if bn != from && (!completed_any || (req.desc && bn + 1 < last_done_blk) || (!req.desc && bn > last_done_blk + 1)) {
-                    completed_any = true;
-                    last_done_blk = if req.desc { bn + 1 } else { bn - 1 };
-                }
-                let mut sub = HashSet::new();
-                while i < cands.len() && cands[i].block_num == bn {
-                    sub.insert(cands[i].tx_index);
-                    i += 1;
-                }
-                let (bh, matched) = match scan_block(bn, Some(&sub)).await {
-                    Ok(v) => v,
-                    Err(RpcErr::LimitExceeded(_)) if completed_any => {
-                        cursor = last_done_blk;
-                        break 'idx_loop;
-                    }
-                    Err(e) => return Err(e),
-                };
-                if let Some(h) = bh {
-                    record_block_hash(&mut touched, bn, h)?;
-                }
-                for (v, ti) in matched {
-                    items.push(v);
-                    ref_blocks.push(bn);
-                    ref_txs.push(BlockTx {
-                        block_num: bn,
-                        tx_index: ti,
-                    });
-                }
-                completed_any = true;
-                last_done_blk = bn;
-                cursor = bn;
-                if items.len() >= limit {
-                    break;
-                }
-            }
-            if items.len() >= limit {
-                break;
-            }
-            if !has_more {
-                cursor = to;
-                break;
-            }
-            completed_any = true;
-            last_done_blk = last_blk;
-            if req.desc {
-                cur_hi = last_blk - 1;
-            } else {
-                cur_lo = last_blk + 1;
-            }
-            let Some(next_batch) =
-                query_candidates_batch_plan_checked(&ctx, plan, cur_lo, cur_hi, req.desc, true, 64)
-            else {
-                return Err(unavail("query range changed during execution"));
-            };
-            (cands, last_blk, has_more) = next_batch;
-        }
-    } else {
-        let mut cur = from;
+    let scan_raw_range = async |range_from: u64,
+                                    range_to: u64,
+                                    items: &mut Vec<Value>,
+                                    ref_blocks: &mut Vec<u64>,
+                                    ref_txs: &mut Vec<BlockTx>,
+                                    touched: &mut HashMap<u64, BlockHash>,
+                                    scanned: &mut usize,
+                                    completed_any: &mut bool,
+                                    last_done_blk: &mut u64,
+                                    cursor: &mut u64|
+           -> Result<bool, RpcErr> {
+        let mut cur = range_from;
         loop {
+            if *scanned > 0 && *scanned % YIELD_EVERY_BLOCKS == 0 {
+                tokio::task::yield_now().await;
+            }
             let (bh, matched) = match scan_block(cur, None).await {
                 Ok(v) => v,
-                Err(RpcErr::LimitExceeded(_)) if completed_any => {
-                    cursor = last_done_blk;
-                    break;
+                Err(RpcErr::LimitExceeded(_)) if *completed_any => {
+                    *cursor = *last_done_blk;
+                    return Ok(true);
                 }
                 Err(e) => return Err(e),
             };
-            if let Some(h) = bh {
-                record_block_hash(&mut touched, cur, h)?;
+            if let Some(h) = bh
+                && !matched.is_empty()
+            {
+                record_block_hash(touched, cur, h)?;
             }
             for (v, ti) in matched {
                 items.push(v);
@@ -1996,14 +2258,159 @@ async fn query_frames(
                     tx_index: ti,
                 });
             }
-            completed_any = true;
-            last_done_blk = cur;
-            cursor = cur;
-            if items.len() >= limit || cur == to {
-                break;
+            *scanned += 1;
+            *completed_any = true;
+            *last_done_blk = cur;
+            *cursor = cur;
+            if items.len() >= limit
+                || *scanned >= MAX_SCAN_BLOCKS_PER_PAGE
+                || Instant::now() >= deadline
+            {
+                return Ok(true);
+            }
+            if cur == range_to {
+                return Ok(false);
             }
             cur = if req.desc { cur - 1 } else { cur + 1 };
         }
+    };
+
+    let idx_setup = covered_prefix_hi(&ctx, lo, hi, true).and_then(|cov_hi| {
+        query_candidates_batch_plan_checked(&ctx, plan, lo, cov_hi, req.desc, true, 64)
+            .map(|first_batch| (cov_hi, first_batch))
+    });
+
+    if let Some((cov_hi, first_batch)) = idx_setup {
+        let mut stopped = false;
+        if req.desc && cov_hi < hi {
+            stopped = scan_raw_range(
+                hi,
+                cov_hi + 1,
+                &mut items,
+                &mut ref_blocks,
+                &mut ref_txs,
+                &mut touched,
+                &mut scanned,
+                &mut completed_any,
+                &mut last_done_blk,
+                &mut cursor,
+            )
+            .await?;
+        }
+        if !stopped {
+            let (mut cands, mut last_blk, mut has_more) = first_batch;
+            let (mut cur_lo, mut cur_hi) = (lo, cov_hi);
+            let idx_start = if req.desc { cov_hi } else { lo };
+            let idx_end = if req.desc { lo } else { cov_hi };
+            'idx_loop: loop {
+                let mut i = 0usize;
+                while i < cands.len() {
+                    let bn = cands[i].block_num;
+                    if bn != idx_start
+                        && (!completed_any
+                            || (req.desc && bn + 1 < last_done_blk)
+                            || (!req.desc && bn > last_done_blk + 1))
+                    {
+                        completed_any = true;
+                        last_done_blk = if req.desc { bn + 1 } else { bn - 1 };
+                    }
+                    let mut sub = HashSet::new();
+                    while i < cands.len() && cands[i].block_num == bn {
+                        sub.insert(cands[i].tx_index);
+                        i += 1;
+                    }
+                    let (bh, matched) = match scan_block(bn, Some(&sub)).await {
+                        Ok(v) => v,
+                        Err(RpcErr::LimitExceeded(_)) if completed_any => {
+                            cursor = last_done_blk;
+                            stopped = true;
+                            break 'idx_loop;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if let Some(h) = bh
+                        && !matched.is_empty()
+                    {
+                        record_block_hash(&mut touched, bn, h)?;
+                    }
+                    for (v, ti) in matched {
+                        items.push(v);
+                        ref_blocks.push(bn);
+                        ref_txs.push(BlockTx {
+                            block_num: bn,
+                            tx_index: ti,
+                        });
+                    }
+                    scanned += 1;
+                    completed_any = true;
+                    last_done_blk = bn;
+                    cursor = bn;
+                    if items.len() >= limit
+                        || scanned >= MAX_SCAN_BLOCKS_PER_PAGE
+                        || Instant::now() >= deadline
+                    {
+                        stopped = true;
+                        break 'idx_loop;
+                    }
+                }
+                if !has_more {
+                    completed_any = true;
+                    last_done_blk = idx_end;
+                    cursor = idx_end;
+                    if Instant::now() >= deadline {
+                        stopped = true;
+                    }
+                    break;
+                }
+                completed_any = true;
+                last_done_blk = last_blk;
+                if Instant::now() >= deadline {
+                    cursor = last_blk;
+                    stopped = true;
+                    break;
+                }
+                if req.desc {
+                    cur_hi = last_blk - 1;
+                } else {
+                    cur_lo = last_blk + 1;
+                }
+                let Some(next_batch) = query_candidates_batch_plan_checked(
+                    &ctx, plan, cur_lo, cur_hi, req.desc, true, 64,
+                ) else {
+                    return Err(unavail("query range changed during execution"));
+                };
+                (cands, last_blk, has_more) = next_batch;
+            }
+        }
+        if !stopped && !req.desc && cov_hi < hi {
+            let _ = scan_raw_range(
+                cov_hi + 1,
+                hi,
+                &mut items,
+                &mut ref_blocks,
+                &mut ref_txs,
+                &mut touched,
+                &mut scanned,
+                &mut completed_any,
+                &mut last_done_blk,
+                &mut cursor,
+            )
+            .await?;
+        }
+    } else {
+        let _ = scan_raw_range(
+            from,
+            to,
+            &mut items,
+            &mut ref_blocks,
+            &mut ref_txs,
+            &mut touched,
+            &mut scanned,
+            &mut completed_any,
+            &mut last_done_blk,
+            &mut cursor,
+        )
+        .await?;
     }
 
     finish_response(
@@ -2296,6 +2703,108 @@ mod tests {
         .unwrap();
         assert!(ok_hash_only["data"]["transactions"].as_array().unwrap().is_empty());
 
+        // 6. Partial index coverage (index lags head by 1 block): covered prefix 3..=4 uses index
+        //    and uncovered tail 5..=5 is scanned directly in both ASC and DESC order.
+        idx.engine().rollback_to(4).unwrap();
+        assert_eq!(idx.engine().indexed_range(), Some((3, 4)));
+        assert_eq!(covered_prefix_hi(&ctx_idx, 3, 5, false), Some(4));
+        for desc in [false, true] {
+            let (fb, tb, ord) = if desc { ("0x5", "0x3", "desc") } else { ("0x3", "0x5", "asc") };
+            let tx_p = mk_params(json!({
+                "fromBlock": fb, "toBlock": tb, "order": ord,
+                "filter": { "to": format!("{to_addr:#x}") }
+            }));
+            let want_tx = query_transactions(&tx_p, ctx_raw.clone()).await.unwrap();
+            let got_tx = query_transactions(&tx_p, ctx_idx.clone()).await.unwrap();
+            assert_eq!(got_tx["data"]["transactions"].as_array().unwrap().len(), 3);
+            assert_eq!(got_tx, want_tx);
+
+            let lg_p = mk_params(json!({
+                "fromBlock": fb, "toBlock": tb, "order": ord,
+                "filter": { "address": format!("{log_addr:#x}"), "topics": [format!("{topic0:#x}")] }
+            }));
+            let want_lg = query_logs(&lg_p, ctx_raw.clone()).await.unwrap();
+            let got_lg = query_logs(&lg_p, ctx_idx.clone()).await.unwrap();
+            assert_eq!(got_lg["data"]["logs"].as_array().unwrap().len(), 3);
+            assert_eq!(got_lg, want_lg);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_unsupported_total_difficulty_and_root_fields() {
+        let mk = |v: Value| Some(vec![RawValue::from_string(v.to_string()).unwrap()]);
+        assert!(matches!(
+            parse_request(
+                &mk(json!({"fields": {"blocks": ["totalDifficulty"]}})),
+                KIND_BLOCKS
+            ),
+            Err(RpcErr::InvalidParams(_))
+        ));
+        assert!(matches!(
+            parse_request(
+                &mk(json!({"fields": {"transactions": ["root"]}})),
+                KIND_TRANSACTIONS
+            ),
+            Err(RpcErr::InvalidParams(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn normalizes_dynamic_fee_gas_price_with_base_fee() {
+        let storage = crate::test_utils::setup_store().await;
+        let header = BlockHeader {
+            number: 10,
+            timestamp: 1_750_000_000,
+            base_fee_per_gas: Some(10),
+            ..Default::default()
+        };
+        let bhash = header.hash();
+        let tx = Transaction::EIP1559Transaction(ethrex_common::types::EIP1559Transaction {
+            chain_id: 1,
+            nonce: 0,
+            max_priority_fee_per_gas: U256::from(2u64),
+            max_fee_per_gas: U256::from(100u64),
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::from_low_u64_be(0x1234)),
+            value: U256::zero(),
+            data: Default::default(),
+            access_list: Vec::new(),
+            signature_y_parity: U256::zero(),
+            signature_r: U256::one(),
+            signature_s: U256::one(),
+            ..Default::default()
+        });
+        let rc = Receipt {
+            tx_type: TxType::EIP1559,
+            succeeded: true,
+            cumulative_gas_used: 21_000,
+            logs: Vec::new(),
+            payer: None,
+            frame_receipts: None,
+        };
+        let blk = Block {
+            header,
+            body: BlockBody {
+                transactions: vec![tx.clone()],
+                ..Default::default()
+            },
+        };
+
+        // Without receipt (e.g. selecting only `gasPrice`): must still return effective gas price 12 (0xc).
+        let only_gp: HashSet<String> = ["gasPrice".to_string()].into_iter().collect();
+        let tx_no_rc =
+            marshal_merged_tx(&storage, &blk, bhash, &tx, None, 0, 0, Some(&only_gp)).unwrap();
+        assert_eq!(tx_no_rc.get("gasPrice").and_then(Value::as_str), Some("0xc"));
+
+        // With receipt: `gasPrice` and `effectiveGasPrice` must agree (0xc), not maxFeePerGas (0x64).
+        let tx_with_rc =
+            marshal_merged_tx(&storage, &blk, bhash, &tx, Some(&rc), 0, 0, None).unwrap();
+        assert_eq!(tx_with_rc.get("gasPrice").and_then(Value::as_str), Some("0xc"));
+        assert_eq!(
+            tx_with_rc.get("effectiveGasPrice").and_then(Value::as_str),
+            Some("0xc")
+        );
     }
 }

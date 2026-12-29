@@ -758,6 +758,7 @@ fn open_read_only_snapshot(
         log_query_limits: LogQueryLimits::default(),
         result_cache: Arc::new(RpcResultCache::default()),
         quotes: Default::default(),
+        mip16: None,
     };
 
     Ok(OpenedSnapshot {
