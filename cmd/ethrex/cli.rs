@@ -451,7 +451,7 @@ pub struct Options {
         help = "RocksDB shared block cache size in bytes, the effective ceiling on RocksDB's \
                 resident memory. Defaults to 40% of the memory available to the process \
                 (physical or cgroup limit, whichever is lower), clamped to 512 MiB..=12 GiB \
-                (..=8.5 GiB when that memory is 8 to 32 GiB; separately, the flat state cache \
+                (..=8.5 GiB when that memory is 32 GiB or less; separately, the flat state cache \
                 defaults to 2 GiB on 8..<28 GiB hosts, 3 GiB on 28..=32 GiB hosts, and 4 GiB \
                 on >32 GiB hosts); where no \
                 limit can be detected (no readable /proc, e.g. outside Linux) it defaults to \
@@ -465,7 +465,7 @@ pub struct Options {
         value_name = "BYTES",
         help = "Byte budget of the in-memory bytecode cache. Defaults to 2 GiB, which holds \
                 ~29k max-size contracts, or 1.25 GiB when the memory available to the process \
-                is 8 to 32 GiB; the cache only grows with code that blocks actually load. Lower it on memory-constrained hosts, or raise it for workloads that \
+                is 32 GiB or less; the cache only grows with code that blocks actually load. Lower it on memory-constrained hosts, or raise it for workloads that \
                 keep reusing more distinct contracts than that.",
         help_heading = "Storage options",
         env = "ETHREX_CODE_CACHE_SIZE"

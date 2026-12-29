@@ -5256,7 +5256,8 @@ impl EthrexDbMemoryBudget {
 
         let mut page_cache_bytes = default_ethrexdb_cache_bytes_for(memory_limit);
         let mut flat_state = store::ethrexdb_flat_state_cache_budget_for(memory_limit);
-        // EthrexDB maps bytecode from its CodeSlab, so a constrained host caches less of it.
+        // EthrexDB reads bytecode from its CodeSlab through a cache of its own
+        // (`code_slab_cache_bytes`), so a constrained host caches less of it here.
         let mut code_cache_bytes =
             if memory_limit.is_none_or(|limit| limit <= store::CONSTRAINED_MEMORY_MAX_BYTES) {
                 512 * MIB as u64
