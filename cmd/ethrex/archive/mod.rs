@@ -2228,7 +2228,7 @@ pub struct SnapshotSyncCommand {
         default_value_t = ethrex_archive::snapshot_sync::DEFAULT_DOWNLOAD_CONCURRENCY
     )]
     pub concurrency: usize,
-    /// HTTP Range chunk size in MiB (default 16).
+    /// HTTP Range chunk size in MiB, from 1 to 32 (default 16).
     #[arg(long = "chunk-mib", value_name = "MIB", default_value_t = 16)]
     pub chunk_mib: u64,
     /// Network, destination datadir, archive mode/stride and logging options.
@@ -2316,7 +2316,7 @@ impl SnapshotSyncCommand {
             },
             download: DownloadConfig {
                 concurrency: self.concurrency,
-                chunk_bytes: self.chunk_mib.max(1) * 1024 * 1024,
+                chunk_bytes: self.chunk_mib.saturating_mul(1024 * 1024),
                 ..Default::default()
             },
             datadir: &datadir,
