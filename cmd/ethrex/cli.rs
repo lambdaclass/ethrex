@@ -3493,13 +3493,17 @@ async fn extend_head_in_chunks(
         "Importing a long chain in chunks. Each one becomes canonical"
     );
     let mut limit = CHUNK;
+    // Held from before a chunk runs until it is canonical, also between its attempts: neither the pipeline
+    // nor the checkpoint worker may seal canonical blocks for one that may fail.
+    let mut no_checkpoints = None;
     while !blocks.is_empty() {
         let head = store.get_latest_block_number()?;
         let head_header = store
             .get_block_header(head)?
             .ok_or(ChainError::ParentNotFound)?;
         let room = || window.saturating_sub(store.inline_merkle_v2_unsealed_depth());
-        if room() < limit.min(blocks.len())
+        if no_checkpoints.is_none()
+            && room() < limit.min(blocks.len())
             && let Some(hash) = store
                 .get_canonical_block_hash(head.saturating_sub(lag))
                 .await?
@@ -3513,8 +3517,9 @@ async fn extend_head_in_chunks(
             entries.push((block.header.number, block.hash()));
         }
         let last_header = chunk.last().map(|block| block.header.clone());
-        // Neither the pipeline nor the checkpoint worker may seal canonical blocks for these.
-        let no_checkpoints = store.pause_inline_merkle_v2_checkpoints().await?;
+        if no_checkpoints.is_none() {
+            no_checkpoints = Some(store.pause_inline_merkle_v2_checkpoints().await?);
+        }
         let added = match add_chain_blocks(store, blockchain, chunk).await {
             Ok(()) => last_header
                 .as_ref()
@@ -3523,8 +3528,9 @@ async fn extend_head_in_chunks(
         };
         if let Err(err) = added {
             // The blocks before the failed one are in the store, but not canonical.
-            materialize(store, blockchain, &head_header)?;
-            drop(no_checkpoints);
+            let restored = materialize(store, blockchain, &head_header);
+            store.forget_inline_merkle_v2_overlay_pressure();
+            restored?;
             let out_of_room =
                 matches!(&err, ChainError::StoreError(e) if e.is_unsealed_capacity_exhausted());
             if out_of_room && take > 1 {
@@ -3535,6 +3541,7 @@ async fn extend_head_in_chunks(
             // Blocks so big that the usual number of reversible ones does not fit into memory.
             let unsealed = store.inline_merkle_v2_unsealed_depth();
             if out_of_room && unsealed > 0 {
+                no_checkpoints = None;
                 store.checkpoint_inline_merkle_v2_through(head_header.hash())?;
                 if store.inline_merkle_v2_unsealed_depth() < unsealed {
                     continue;
@@ -3558,7 +3565,7 @@ async fn extend_head_in_chunks(
         store
             .forkchoice_update(entries, number, hash, last, last)
             .await?;
-        drop(no_checkpoints);
+        no_checkpoints = None;
     }
     Ok(())
 }
@@ -4499,6 +4506,9 @@ mod tests {
                     .unwrap_err();
                 let head = store.get_latest_block_number().unwrap() as usize;
                 assert!((canonical..=canonical + good).contains(&head), "{head}");
+                // A checkpoint that was asked for before or during the import may still come.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                drop(store.pause_inline_merkle_v2_checkpoints().await.unwrap());
                 let sealed = durable(&store);
                 assert!(
                     sealed == 0 || head > canonical,

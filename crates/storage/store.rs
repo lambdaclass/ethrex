@@ -10337,6 +10337,13 @@ impl Store {
             .map_err(|e| StoreError::Custom(format!("pause checkpoints join: {e}")))
     }
 
+    /// To be called once blocks that found no room in the overlay memory are rolled back. Otherwise the
+    /// next checkpoint still seals more canonical blocks than usual, to make room for them.
+    pub fn forget_inline_merkle_v2_overlay_pressure(&self) {
+        self.backend
+            .forget_inline_merkle_v2_overlay_budget_exhausted();
+    }
+
     /// Stops only the durable checkpoints that follow forkchoice updates until the guard drops,
     /// so that tests can leave sealing to [`InlineMerkleV2CapacityRelief::relieve`].
     #[cfg(any(test, feature = "testing"))]
