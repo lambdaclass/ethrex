@@ -258,12 +258,34 @@ impl HeaderPeerLoad {
     }
 }
 
-/// The load of all peers, shared by downloads of headers that run at the same time or one after another.
+/// The load and the failures of all peers, shared by downloads of headers that run at the same time or one
+/// after another.
 #[derive(Clone, Default)]
-pub(crate) struct HeaderLoads(Arc<std::sync::Mutex<HashMap<H256, HeaderPeerLoad>>>);
+pub(crate) struct HeaderLoads(Arc<std::sync::Mutex<SharedHeaderLoads>>);
+
+#[derive(Default)]
+struct SharedHeaderLoads {
+    peers: HashMap<H256, HeaderPeerLoad>,
+    /// Exponential cooldown of peers that answer without headers, like those without old history.
+    /// The generations only go up, so answers that arrive in any order count as one failure.
+    backoffs: HashMap<H256, HeaderPeerBackoff>,
+    /// Requests to all peers.
+    inflight: usize,
+}
+
+/// Which peers can not get a request now.
+struct UnavailableHeaderPeers {
+    peers: Vec<H256>,
+    /// Some peer, or all together, have as many requests as they may.
+    at_limit: bool,
+    next_cooldown_ready: Option<Instant>,
+}
 
 impl HeaderLoads {
-    fn with<T>(&self, f: impl FnOnce(&mut HashMap<H256, HeaderPeerLoad>) -> T) -> T {
+    /// Chunks requested at once from all peers. See also [`HeaderPeerLoad`].
+    const MAX_INFLIGHT_CHUNKS: usize = 1_024;
+
+    fn with<T>(&self, f: impl FnOnce(&mut SharedHeaderLoads) -> T) -> T {
         f(&mut self
             .0
             .lock()
@@ -271,25 +293,69 @@ impl HeaderLoads {
     }
 
     /// Counts a request to `peer_id` until the result is dropped, also if nobody waits for the answer
-    /// any more.
-    fn start(&self, peer_id: H256) -> HeaderRequestGuard {
-        self.with(|loads| loads.entry(peer_id).or_default().started());
-        HeaderRequestGuard {
+    /// any more. `None` if the peer, or all together, have no room for it. Also returns the generation
+    /// for [`Self::answered`] and [`Self::failed`].
+    fn try_start(&self, peer_id: H256) -> Option<(HeaderRequestGuard, u64)> {
+        let generation = self.with(|loads| {
+            if loads.inflight >= Self::MAX_INFLIGHT_CHUNKS {
+                return None;
+            }
+            let load = loads.peers.entry(peer_id).or_default();
+            if load.is_full() {
+                return None;
+            }
+            load.started();
+            loads.inflight = loads.inflight.saturating_add(1);
+            Some(loads.backoffs.get(&peer_id).map_or(0, |b| b.generation))
+        })?;
+        let guard = HeaderRequestGuard {
             loads: self.clone(),
             peer_id,
-        }
+        };
+        Some((guard, generation))
     }
 
-    fn answered(&self, peer_id: H256, took: Duration) {
-        self.with(|loads| loads.entry(peer_id).or_default().answered(took));
+    fn answered(&self, peer_id: H256, took: Duration, generation: u64) {
+        self.with(|loads| {
+            loads.peers.entry(peer_id).or_default().answered(took);
+            if let Some(backoff) = loads.backoffs.get_mut(&peer_id) {
+                backoff.record_success_chunk(generation, Instant::now());
+            }
+        });
     }
 
-    fn full_peers(&self) -> Vec<H256> {
+    /// Whether this is a new failure, see [`HeaderPeerBackoff::record_empty_chunk`].
+    fn failed(&self, peer_id: H256, generation: u64) -> bool {
+        let now = Instant::now();
         self.with(|loads| {
             loads
+                .backoffs
+                .entry(peer_id)
+                .or_insert_with(|| HeaderPeerBackoff::new(now))
+                .record_empty_chunk(generation, now)
+        })
+    }
+
+    fn unavailable(&self, now: Instant) -> UnavailableHeaderPeers {
+        self.with(|loads| {
+            let mut peers: Vec<H256> = loads
+                .peers
                 .iter()
                 .filter_map(|(&id, load)| load.is_full().then_some(id))
-                .collect()
+                .collect();
+            let at_limit = !peers.is_empty() || loads.inflight >= Self::MAX_INFLIGHT_CHUNKS;
+            let cooling = || {
+                loads
+                    .backoffs
+                    .iter()
+                    .filter(|(_, b)| b.is_cooling_down(now))
+            };
+            peers.extend(cooling().map(|(&id, _)| id));
+            UnavailableHeaderPeers {
+                peers,
+                at_limit,
+                next_cooldown_ready: cooling().map(|(_, b)| b.cooldown_until).min(),
+            }
         })
     }
 }
@@ -302,7 +368,8 @@ struct HeaderRequestGuard {
 impl Drop for HeaderRequestGuard {
     fn drop(&mut self) {
         self.loads.with(|loads| {
-            if let Some(load) = loads.get_mut(&self.peer_id) {
+            loads.inflight = loads.inflight.saturating_sub(1);
+            if let Some(load) = loads.peers.get_mut(&self.peer_id) {
                 load.finished();
             }
         });
@@ -566,10 +633,8 @@ impl PeerHandler {
 
         const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 512;
         const MAX_NO_FREE_PEERS_WAIT: Duration = Duration::from_secs(30);
-        /// Chunks requested at once from all peers. See also [`HeaderPeerLoad`].
-        const MAX_INFLIGHT_CHUNKS: usize = 1_024;
         /// Chunks at the end of a batch that get less time, see [`LAST_HEADER_CHUNKS_TIMEOUT`].
-        const LAST_CHUNKS: usize = 384;
+        const LAST_CHUNKS: usize = 192;
         const MAX_HEADER_BATCH_STALL_DURATION: Duration = Duration::from_secs(90);
         let mut consecutive_empty_chunks = 0usize;
         let mut no_free_peers_since: Option<Instant> = None;
@@ -578,12 +643,6 @@ impl PeerHandler {
             .unwrap_or_else(tokio::time::Instant::now);
         let mut peers_busy = false;
         let mut inflight_tasks = 0usize;
-        // Per-batch monotonically-generationed backoff for peers returning empty/failed header
-        // chunks (e.g. EIP-4444 history-pruned peers returning empty pre-Merge headers):
-        // - `generation` is NEVER removed or reset within a batch so mixed-order completions
-        //   (fail -> succeed -> delayed fail, or delayed old-gen success after new-gen failure)
-        //   cannot double-penalize or erase an active cooldown (P1-3).
-        let mut peer_cooldowns: HashMap<H256, HeaderPeerBackoff> = HashMap::new();
         while downloaded_count < block_count || !tasks_queue_not_started.is_empty() {
             if tokio::time::Instant::now() >= stall_deadline {
                 warn!(
@@ -607,7 +666,7 @@ impl PeerHandler {
                 }
                 msg = next_response(
                     &mut task_receiver,
-                    tasks_queue_not_started.is_empty() || inflight_tasks >= MAX_INFLIGHT_CHUNKS,
+                    tasks_queue_not_started.is_empty() || inflight_tasks >= HeaderLoads::MAX_INFLIGHT_CHUNKS,
                     peers_busy,
                 ) => msg,
             };
@@ -623,18 +682,11 @@ impl PeerHandler {
                 recv_opt
             {
                 inflight_tasks = inflight_tasks.saturating_sub(1);
-                if !headers.is_empty() {
-                    peer_loads.answered(peer_id, took);
-                }
                 trace!("We received a download chunk from peer");
                 if headers.is_empty() {
-                    let now = Instant::now();
-                    let entry = peer_cooldowns
-                        .entry(peer_id)
-                        .or_insert_with(|| HeaderPeerBackoff::new(now));
                     // Only penalize once per dispatch generation so N concurrent in-flight chunks
                     // (or delayed siblings after a mixed success) count as ONE failure (P1-3).
-                    if entry.record_empty_chunk(dispatch_gen, now) {
+                    if peer_loads.failed(peer_id, dispatch_gen) {
                         self.peer_table.record_failure(peer_id)?;
                         consecutive_empty_chunks = consecutive_empty_chunks.saturating_add(1);
                         if consecutive_empty_chunks >= MAX_CONSECUTIVE_EMPTY_CHUNKS {
@@ -655,10 +707,7 @@ impl PeerHandler {
 
                     continue; // Retry with the next peer
                 }
-                let now = Instant::now();
-                if let Some(entry) = peer_cooldowns.get_mut(&peer_id) {
-                    entry.record_success_chunk(dispatch_gen, now);
-                }
+                peer_loads.answered(peer_id, took, dispatch_gen);
                 consecutive_empty_chunks = 0;
                 no_free_peers_since = None;
                 stall_deadline = tokio::time::Instant::now()
@@ -701,17 +750,15 @@ impl PeerHandler {
             let Some(&(startblock, chunk_limit)) = tasks_queue_not_started.front() else {
                 continue;
             };
-            if inflight_tasks >= MAX_INFLIGHT_CHUNKS {
+            if inflight_tasks >= HeaderLoads::MAX_INFLIGHT_CHUNKS {
                 continue;
             }
             let now = Instant::now();
-            // Exclude only peers whose cooldown has not elapsed while keeping all entries to
-            // preserve monotonic dispatch generations and escalating failure counts.
-            let excluded: Vec<H256> = peer_cooldowns
-                .iter()
-                .filter_map(|(&id, st)| st.is_cooling_down(now).then_some(id))
-                .chain(peer_loads.full_peers())
-                .collect();
+            let UnavailableHeaderPeers {
+                peers: excluded,
+                at_limit,
+                next_cooldown_ready,
+            } = peer_loads.unavailable(now);
             let selected = tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(stall_deadline) => {
@@ -726,14 +773,13 @@ impl PeerHandler {
                 return Ok(None);
             }
             let Some((peer_id, mut connection, permit)) = selected else {
-                if inflight_tasks == 0 {
+                if at_limit {
+                    // Not for a lack of peers: other batches have the room, and it gets free soon.
+                    no_free_peers_since = None;
+                } else if inflight_tasks == 0 {
                     let wait_start = *no_free_peers_since.get_or_insert(now);
                     let remaining_stall =
                         stall_deadline.saturating_duration_since(tokio::time::Instant::now());
-                    let next_cooldown_ready = peer_cooldowns
-                        .values()
-                        .filter_map(|st| st.is_cooling_down(now).then_some(st.cooldown_until))
-                        .min();
                     // If peers are cooling down and one will wake well within the remaining stall
                     // window, sleep up to that wakeup (capped at 250ms so newly connected peers are
                     // picked up promptly) instead of discarding the accumulated 500k batch at 30s.
@@ -765,10 +811,13 @@ impl PeerHandler {
                 continue;
             };
             no_free_peers_since = None;
+            // Another batch may have taken the room since the peer was selected.
+            let Some((load_guard, dispatch_gen)) = peer_loads.try_start(peer_id) else {
+                peers_busy = true;
+                continue;
+            };
             peers_busy = false;
             inflight_tasks = inflight_tasks.saturating_add(1);
-            let load_guard = peer_loads.start(peer_id);
-            let dispatch_gen = peer_cooldowns.get(&peer_id).map_or(0, |st| st.generation);
             tasks_queue_not_started.pop_front();
             let timeout = if tasks_queue_not_started.len() < LAST_CHUNKS {
                 LAST_HEADER_CHUNKS_TIMEOUT
@@ -783,15 +832,19 @@ impl PeerHandler {
                     "Sync Log 5: Requesting block headers from peer {peer_id}, chunk_limit: {chunk_limit}"
                 );
                 let requested = Instant::now();
-                let headers = Self::download_chunk_from_peer(
+                let download = Self::download_chunk_from_peer(
                     peer_id,
                     &mut connection,
                     permit,
                     startblock,
                     chunk_limit,
                     timeout,
-                )
-                .await
+                );
+                let headers = tokio::select! {
+                    // The batch was given up. This also frees the peer.
+                    _ = tx.closed() => return Ok(()),
+                    headers = download => headers,
+                }
                 .inspect_err(|err| trace!("Sync Log 6: {peer_id} failed to download chunk: {err}"))
                 .unwrap_or_default();
                 drop(load_guard);
@@ -2022,23 +2075,55 @@ mod tests {
     #[test]
     fn header_downloads_share_the_load_of_a_peer() {
         let peer = H256::repeat_byte(1);
-        let (one, other) = {
-            let loads = HeaderLoads::default();
-            (loads.clone(), loads)
+        let loads = HeaderLoads::default();
+        let inflight =
+            |loads: &HeaderLoads| loads.with(|all| (all.inflight, all.peers[&peer].inflight));
+        // However many batches ask at once, the peer gets no more than it may.
+        let ask = |threads: usize| -> Vec<_> {
+            let together = std::sync::Barrier::new(threads);
+            std::thread::scope(|scope| {
+                let asking: Vec<_> = (0..threads)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            together.wait();
+                            loads.clone().try_start(peer)
+                        })
+                    })
+                    .collect();
+                asking
+                    .into_iter()
+                    .filter_map(|t| t.join().unwrap())
+                    .collect()
+            })
         };
-        let mut requests: Vec<_> = (0..2)
-            .flat_map(|_| [one.start(peer), other.start(peer)])
-            .collect();
-        assert_eq!(one.full_peers(), [peer]);
-        assert_eq!(other.full_peers(), [peer]);
+        let mut requests = ask(32);
+        assert_eq!((requests.len(), inflight(&loads)), (4, (4, 4)));
+        let now = Instant::now();
+        assert_eq!(loads.unavailable(now).peers, [peer]);
         // A request that ends without an answer, or that nobody waits for, does not count any more.
         requests.pop();
-        assert!(one.full_peers().is_empty());
-        other.answered(peer, Duration::from_millis(100));
-        let more: Vec<_> = (0..61).map(|_| one.start(peer)).collect();
-        assert_eq!(other.full_peers(), [peer]);
-        drop((requests, more));
-        assert_eq!(one.with(|loads| loads[&peer].inflight), 0);
+        assert!(loads.unavailable(now).peers.is_empty());
+        loads.answered(peer, Duration::from_millis(100), 0);
+        requests.extend(ask(100));
+        assert_eq!(inflight(&loads), (64, 64));
+        // Failures of requests that were on their way together count once, for all batches.
+        assert!(loads.failed(peer, 0));
+        assert!(!loads.clone().failed(peer, 0));
+        drop(requests);
+        assert_eq!(inflight(&loads), (0, 0));
+        let unavailable = loads.unavailable(Instant::now());
+        assert_eq!(
+            (unavailable.peers, unavailable.at_limit),
+            (vec![peer], false)
+        );
+        assert!(unavailable.next_cooldown_ready.is_some());
+
+        // All peers together.
+        let requests: Vec<_> = (0..2_000)
+            .filter_map(|i| loads.try_start(H256::from_low_u64_be(i)))
+            .collect();
+        assert_eq!(requests.len(), HeaderLoads::MAX_INFLIGHT_CHUNKS);
+        assert!(loads.unavailable(Instant::now()).at_limit);
     }
     use crate::{
         network::P2PContext,
