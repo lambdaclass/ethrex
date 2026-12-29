@@ -3033,7 +3033,21 @@ impl ExportHistoryCommand {
 
         let json = serde_json::to_string_pretty(&segments)?;
         if let Some(ref out_file) = self.manifest_out {
-            std::fs::write(out_file, &json)?;
+            let (Some(dir), Some(name)) = (
+                out_file.parent(),
+                out_file.file_name().and_then(|name| name.to_str()),
+            ) else {
+                return Err(eyre::eyre!(
+                    "--manifest-out {} is no file",
+                    out_file.display()
+                ));
+            };
+            let dir = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            };
+            ethrex_archive::era_parallel::write_durably(dir, name, json.as_bytes())?;
         }
         println!(
             "exported {} verified HistoryFileV1 segment(s) into {}",

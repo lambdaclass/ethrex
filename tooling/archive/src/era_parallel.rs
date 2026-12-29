@@ -1501,7 +1501,7 @@ impl EraStartRecord {
 
 /// Writes `bytes` as `dir/name` whole or not at all, and durably: into a temporary file,
 /// synced, then renamed over the name, the directory synced after.
-pub(crate) fn write_durably(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
+pub fn write_durably(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
     std::fs::create_dir_all(dir).map_err(|error| io_error(dir, error))?;
     let path = dir.join(name);
     let temp = dir.join(format!("{name}.tmp"));

@@ -28,6 +28,8 @@ use ethrex_storage::error::StoreError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::{era_parallel::write_durably, snapshot_sync::sync_dir};
+
 pub const TX_LOCATOR_MAGIC: &[u8; 8] = b"ETHXTXL1";
 pub const TX_LOCATOR_VERSION: u32 = 1;
 pub const TX_LOCATOR_HEADER_BYTES: usize = 24;
@@ -218,31 +220,9 @@ impl CompactTxLocatorBuilder {
         let json = serde_json::to_vec_pretty(&manifest).map_err(|e| {
             StoreError::Custom(format!("failed to serialize tx locator manifest: {e}"))
         })?;
-        let manifest_path = dir.join(TX_LOCATOR_MANIFEST_FILE);
-        let tmp_manifest = dir.join(format!(
-            ".{TX_LOCATOR_MANIFEST_FILE}.tmp.{}",
-            std::process::id()
-        ));
-        let mut mf = File::create(&tmp_manifest).map_err(|e| {
-            StoreError::Custom(format!("failed to create {}: {e}", tmp_manifest.display()))
-        })?;
-        mf.write_all(&json).map_err(|e| {
-            StoreError::Custom(format!("failed to write {}: {e}", tmp_manifest.display()))
-        })?;
-        mf.sync_data().map_err(|e| {
-            StoreError::Custom(format!("failed to fsync {}: {e}", tmp_manifest.display()))
-        })?;
-        drop(mf);
-        fs::rename(&tmp_manifest, &manifest_path).map_err(|e| {
-            let _ = fs::remove_file(&tmp_manifest);
-            StoreError::Custom(format!(
-                "failed to publish {}: {e}",
-                manifest_path.display()
-            ))
-        })?;
-        if let Ok(d) = File::open(dir) {
-            let _ = d.sync_all();
-        }
+        // The names of the buckets are durable before the manifest that lists them.
+        sync_dir(dir)?;
+        write_durably(dir, TX_LOCATOR_MANIFEST_FILE, &json)?;
         Ok(manifest)
     }
 }
