@@ -3516,9 +3516,9 @@ fn decode_code_slab_floor(raw: &[u8]) -> Result<(u64, u64, Option<[u8; 32]>), St
     Ok((data_bytes, num_codes, digest))
 }
 
-/// Record the bytecode file `code_path`, written and synced by an offline tool, as durable in the
-/// history of `datadir`. A node only opens a file that matches this record.
-pub(crate) fn record_code_slab_floor(datadir: &Path, code_path: &Path) -> Result<(), StoreError> {
+/// Bind the history of `datadir` to its own bytecode file `code_path`, which an offline tool wrote
+/// and synced, and record the file as durable. A node only opens a file that matches the record.
+pub(crate) fn bind_repacked_code_slab(datadir: &Path, code_path: &Path) -> Result<(), StoreError> {
     let stats = CodeSlab::open_read_only(code_path, 0)
         .map_err(map_db_err)?
         .stats();
@@ -3528,11 +3528,35 @@ pub(crate) fn record_code_slab_floor(datadir: &Path, code_path: &Path) -> Result
     let mut tx = history.begin_write()?;
     tx.put(
         MISC_VALUES,
+        CODE_SLAB_PATH_META_KEY,
+        MANAGED_CODE_SLAB_SENTINEL.as_bytes(),
+    )?;
+    tx.put(
+        MISC_VALUES,
         CODE_SLAB_FLOOR_META_KEY,
         &encode_code_slab_floor(stats.data_bytes, stats.num_codes, digest),
     )?;
     tx.commit()?;
     history.flush()
+}
+
+/// Check every record of `code_path` that the history of `datadir` says is durable, and return how
+/// many bytecodes there are at least. Without such a record nothing tells a file that lost some.
+pub(crate) fn verify_code_slab_floor_readonly(
+    datadir: &Path,
+    code_path: &Path,
+) -> Result<u64, StoreError> {
+    let floor =
+        read_history_metadata_value_readonly(datadir, MISC_VALUES, CODE_SLAB_FLOOR_META_KEY)?
+            .ok_or_else(|| {
+                StoreError::Custom(format!(
+                    "the history of {} has no record of its bytecode file; start the node once",
+                    datadir.display()
+                ))
+            })?;
+    let (bytes, codes, digest) = decode_code_slab_floor(&floor)?;
+    verify_code_slab_durable_prefix_readonly(code_path, bytes, codes, digest)?;
+    Ok(codes)
 }
 
 /// Incrementally advances `digest` over newly appended CodeSlab records in `from_offset..target_bytes`
@@ -14098,6 +14122,7 @@ impl EthrexDbHybridWriteBatch {
         if caller_pre_hook.is_none() && self.append_unconfirmed_codes()? {
             return Ok(());
         }
+        let mut encoded_codes = Vec::new();
         let mut expected_post_slab_floor: Option<(u64, u64, [u8; 32])> = None;
         if let Some(ref slab) = self.code_slab {
             if !self.staged_codes.is_empty() {
@@ -14141,18 +14166,14 @@ impl EthrexDbHybridWriteBatch {
                 let mut next_digest = pre_digest;
                 let mut added_bytes = 0u64;
                 let mut added_codes = 0u64;
-                // Encoding the same bytecode again below gives the same payload.
-                let encoding = slab.encoding();
-                let payload_lens: Vec<usize> = self
+                let items: Vec<(H256, &[u8])> = self
                     .staged_codes
-                    .par_iter()
-                    .map(|(hash, code)| match slab.contains(*hash) {
-                        true => 0,
-                        false => encoding.encode(code).len(),
-                    })
+                    .iter()
+                    .map(|(hash, code)| (*hash, code.as_slice()))
                     .collect();
-                for ((expected_hash, raw_code), payload_len) in
-                    self.staged_codes.iter().zip(payload_lens)
+                encoded_codes = slab.encode_missing(&items).map_err(map_db_err)?;
+                for ((expected_hash, raw_code), encoded) in
+                    self.staged_codes.iter().zip(&encoded_codes)
                 {
                     let actual_hash = keccak256(raw_code);
                     if actual_hash != *expected_hash {
@@ -14165,7 +14186,11 @@ impl EthrexDbHybridWriteBatch {
                         && !slab.contains(*expected_hash)
                         && seen_new.insert(*expected_hash)
                     {
-                        let rec_len = u32::try_from(payload_len).map_err(|_| {
+                        let payload_len = encoded.as_ref().map(|code| code.payload_len());
+                        let rec_len = u32::try_from(payload_len.ok_or_else(|| {
+                            StoreError::Custom("CodeSlab changed under its write lock".to_string())
+                        })?)
+                        .map_err(|_| {
                             StoreError::Custom("CodeSlab bytecode length overflow".to_string())
                         })?;
                         next_digest = code_slab_digest_step(
@@ -14279,7 +14304,9 @@ impl EthrexDbHybridWriteBatch {
                     .iter()
                     .map(|(h, b)| (*h, b.as_slice()))
                     .collect();
-                slab.put_batch(&items).map_err(map_db_err)?;
+                // Exactly what the floor in this transaction was computed from.
+                slab.put_encoded(&items, std::mem::take(&mut encoded_codes))
+                    .map_err(map_db_err)?;
                 unconfirmed.store(0, Ordering::Release);
                 state_store.flush_code_slab().map_err(map_db_err)?;
                 let post_stats = slab.stats();

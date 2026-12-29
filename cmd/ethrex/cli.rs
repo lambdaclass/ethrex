@@ -1436,13 +1436,14 @@ If a block of a file fails, the head usually stays where it was. A file that ext
         name = "repack-db",
         about = "Write a smaller copy of the database to a new directory",
         long_about = "Write a smaller copy of the database to a new directory: denser state pages and \
-                      compressed bytecode. The database is only read and must not be in use. Check \
-                      the copy with `check-db`, then use it as the datadir."
+                      compressed bytecode. The database is only read. Its node must have stopped \
+                      cleanly. Check the copy with `check-db`, then use it as the datadir. L2 nodes \
+                      are not supported."
     )]
     RepackDb {
         #[arg(
             value_name = "NEW_DATADIR",
-            help = "Missing or empty directory to write to"
+            help = "Base directory for the copy. The network's folder in it must not exist"
         )]
         output: PathBuf,
         #[arg(
