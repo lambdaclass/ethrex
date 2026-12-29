@@ -14856,6 +14856,11 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         self.overlay_budget_exhausted.load(Ordering::Acquire)
     }
 
+    fn forget_inline_merkle_v2_overlay_budget_exhausted(&self) {
+        self.overlay_budget_exhausted
+            .store(false, Ordering::Release);
+    }
+
     fn flush_code_slab(&self) -> Result<(), StoreError> {
         self.ensure_writable("flush_code_slab")?;
         let _fence = self.pub_fence.acquire_shared_short_read()?;

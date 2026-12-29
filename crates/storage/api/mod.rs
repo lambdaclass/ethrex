@@ -787,6 +787,9 @@ pub trait StorageBackend: Debug + Send + Sync {
         false
     }
 
+    /// Makes [`Self::inline_merkle_v2_overlay_budget_exhausted`] `false` until the next block is refused.
+    fn forget_inline_merkle_v2_overlay_budget_exhausted(&self) {}
+
     /// Flush any attached bytecode slab (`CodeSlab`) durably to disk before publishing dependent state.
     fn flush_code_slab(&self) -> Result<(), StoreError> {
         Ok(())
