@@ -90,8 +90,8 @@ A database without a record is used as before. With `--verify-database` its oper
 checks: the start writes a record for the state on disk, and the gate closes until they have passed. Before
 it changes the database, moves it or opens it for writing, it notes the request in `verification.request`, so
 that a start that fails or is killed after that does not lose it. One that ends before has done nothing to the
-database, and has to be asked again. That happens once, and goes on after a restart, also without the
-option. A validator on that node does not attest meanwhile. If a reorg replaces that block before it is final, the verification begins again with the
+database, and has to be asked again. Otherwise once is enough: until the checks have passed,
+each restart begins them again, also without the option. A validator on that node does not attest meanwhile. If a reorg replaces that block before it is final, the verification begins again with the
 state that is on disk then. The checks need 64 blocks after the state on disk, some of which the start may execute
 again, and finality for its block. On Mainnet expect up to about 13 minutes, and longer on a slow machine.
 

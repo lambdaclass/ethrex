@@ -14931,9 +14931,11 @@ impl Store {
         // replaces, however soon it is back.
         if self.gate.is_closed()
             && let Some((number, hash)) = self.gate.own_block()
-            && let Ok(canonical) = self.get_canonical_block_hash_sync(number)
         {
-            self.gate.saw_own_block(canonical == Some(hash));
+            // If it cannot tell, it may have been replaced.
+            let canonical = self.get_canonical_block_hash_sync(number);
+            self.gate
+                .saw_own_block(canonical.is_ok_and(|canonical| canonical == Some(hash)));
         }
         guard
     }

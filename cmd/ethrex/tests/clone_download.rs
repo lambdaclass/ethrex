@@ -2688,7 +2688,7 @@ async fn an_older_database_is_verified_on_request() {
             .unwrap();
     }
     assert!(!store.verify_after_reorg().await.unwrap());
-    let before = record(&back).unwrap();
+    let before = store.verification_gate().record().unwrap();
     assert_eq!(before.block_hash, own.hash());
     for check in [Check::State, Check::Structure, Check::Execution] {
         let result = Ok((check, 3, own.hash()));
@@ -2709,8 +2709,22 @@ async fn an_older_database_is_verified_on_request() {
     let last = Ok((Check::Anchor, 3, own.hash()));
     assert_eq!(store.note_check(&before, last).await.unwrap(), None);
     assert!(store.verification_gate().is_closed());
-    let after = record(&back).unwrap();
+    let after = store.verification_gate().record().unwrap();
     assert!(after.block_hash == own.hash() && after.id != before.id && after.passed.is_empty());
+    // A start knows nothing of a reorg before it, so it counts nothing either.
+    let result = Ok((Check::State, 3, own.hash()));
+    assert_eq!(store.note_check(&after, result).await.unwrap(), Some(false));
+    assert!(record(&back).unwrap().has_passed(Check::State));
+    store.shutdown().await.unwrap();
+    drop((blockchain, store));
+    let store = Store::new(&back, EngineType::EthrexDbPureRust).unwrap();
+    assert!(
+        !store
+            .verification_gate()
+            .record()
+            .unwrap()
+            .has_passed(Check::State)
+    );
     drop(store);
     // Also if the start has to go back to genesis, because it cannot execute the blocks again.
     let stuck = chain.path("stuck/chain-1729");

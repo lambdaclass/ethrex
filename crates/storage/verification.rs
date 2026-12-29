@@ -314,12 +314,17 @@ impl Gate {
         arrived: impl Fn(&Verification) -> Result<bool, StoreError>,
     ) -> Result<Self, StoreError> {
         let written = datadir.map(Verification::read).transpose()?.flatten();
-        let record = Self::in_use(written.clone(), &arrived)?;
+        let mut record = Self::in_use(written.clone(), &arrived)?;
         if let Some(datadir) = datadir
             && record != written
             && !read_only
         {
             Self::store(datadir, record.as_ref())?;
+        }
+        // A crash can have hidden a reorg, and blocks that were not final are executed again. So the
+        // verification of an operator's own database begins again.
+        if let Some(record) = record.as_mut().filter(|record| record.is_protected()) {
+            record.passed.clear();
         }
         Ok(Self {
             datadir: datadir.map(Path::to_owned),
@@ -367,19 +372,15 @@ impl Gate {
     }
 
     /// Tell whether [`Gate::own_block`] is canonical, before that can change. Once it is not, nothing
-    /// counts that was checked until then, also if it becomes canonical again.
+    /// counts that was checked until then, also if it becomes canonical again. This is not written, as a start
+    /// does not count it either.
     pub(crate) fn saw_own_block(&self, is_canonical: bool) {
         let was_replaced = self.replaced.swap(!is_canonical, Ordering::AcqRel);
         if is_canonical || was_replaced {
             return;
         }
-        let mut current = self.lock();
-        if let (Some(datadir), Some(record)) = (&self.datadir, current.as_mut()) {
+        if let Some(record) = self.lock().as_mut() {
             (record.id, record.passed) = (Verification::new_id(), Vec::new());
-            // The next check that passes writes it again.
-            if let Err(err) = record.write(datadir) {
-                tracing::warn!("Could not record that a reorg replaced the verified block: {err}");
-            }
         }
     }
 
