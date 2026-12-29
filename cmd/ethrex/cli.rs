@@ -1203,7 +1203,13 @@ pub enum Subcommand {
         #[arg(long = "force", help = "Force remove the database without confirmation", action = clap::ArgAction::SetTrue)]
         force: bool,
     },
-    #[command(name = "import", about = "Import blocks to the database")]
+    #[command(
+        name = "import",
+        about = "Import blocks to the database",
+        long_about = "Import blocks to the database.
+
+If a block of a file fails, the head usually stays where it was. A file that extends the chain of an L1, but has too many blocks or needs too much memory to be taken back as a whole, is imported in chunks instead. If a block of it fails, the head is the last block of the chunk before, and the corrected file goes on from there. Set ETHREX_IMPORT_ALLOW_PARTIAL=0 to refuse such files and keep the head."
+    )]
     Import {
         #[arg(
             required = true,
@@ -4625,6 +4631,38 @@ mod tests {
                 .await
                 .unwrap();
             at_head(330);
+        }
+
+        /// A short file that does not fit into the memory ends at its last good chunk if a block fails, and
+        /// the corrected file goes on from there. Without partial imports the head stays.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_short_chain_that_does_not_fit_ends_at_its_last_good_chunk() {
+            let blocks = chain(100).await;
+            let (budget, _) = budget(&blocks).await;
+            let bad = 90;
+            for (partial, keeps_chunks) in [(Ok(Some(false)), false), (Ok(None), true)] {
+                let dir = tempfile::tempdir().unwrap();
+                let (store, blockchain) = open(dir.path(), budget).await;
+                let broken = broken_at(&blocks, bad);
+                import_chain_v2_bounded(&store, &blockchain, broken, &partial)
+                    .await
+                    .unwrap_err();
+                let head = store.get_latest_block_number().unwrap() as usize;
+                if keeps_chunks {
+                    assert!((1..=bad).contains(&head), "{head}");
+                    let block = &blocks[head - 1];
+                    let engine = store.inline_merkle_v2_head_block().unwrap();
+                    assert_eq!(engine, (head as u64, block.hash(), block.header.state_root));
+                } else {
+                    assert_eq!(head, 0);
+                    assert_eq!(store.inline_merkle_v2_head_block().unwrap().0, 0);
+                }
+
+                import_chain_v2_bounded(&store, &blockchain, blocks.clone(), &Ok(None))
+                    .await
+                    .unwrap();
+                assert_eq!(store.get_latest_block_number().unwrap(), 100);
+            }
         }
 
         /// A short file that fits into the memory is imported as a whole or not at all.
