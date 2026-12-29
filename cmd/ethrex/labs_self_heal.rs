@@ -2177,7 +2177,8 @@ fn wipe_db_state_preserving_identity_with_slabs(
         slab.unlink(native_rocks_lock, datadir)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     }
-    Ok(())
+    // Last, so that no part of the database is ever without it.
+    ethrex_storage::verification::Verification::forget(datadir)
 }
 
 /// Pre-acquired native lock + exclusive managed CodeSlab guards for explicit `removedb` / L2 dev

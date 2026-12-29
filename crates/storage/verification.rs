@@ -75,6 +75,10 @@ pub struct Verification {
     /// After a failure: the data is gone.
     #[serde(default)]
     pub discarded: bool,
+    /// Whether the state is in the database. Snap sync writes its record just before.
+    installed: bool,
+    /// Until then: what is known of the state that it replaces.
+    previous: Option<Box<Verification>>,
 }
 
 fn unix_time() -> Duration {
@@ -102,6 +106,8 @@ impl Verification {
             passed: Vec::new(),
             failed: None,
             discarded: false,
+            installed: method != Method::SnapSync,
+            previous: None,
         }
     }
 
@@ -150,6 +156,14 @@ impl Verification {
         Ok(Some(record))
     }
 
+    /// Delete the record of a database that is deleted, unless the reason was a failed check.
+    pub fn forget(datadir: &Path) -> std::io::Result<()> {
+        if Self::read(datadir).is_ok_and(|record| record.is_some_and(|r| r.failed.is_some())) {
+            return Ok(());
+        }
+        remove(datadir)
+    }
+
     /// Replace the record. After a crash there is the old or the new one.
     pub fn write(&self, datadir: &Path) -> Result<(), StoreError> {
         let io = |err: std::io::Error| {
@@ -175,6 +189,14 @@ impl Verification {
     }
 }
 
+fn remove(datadir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(datadir.join(VERIFICATION_FILENAME)) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+        Ok(()) => File::open(datadir)?.sync_all(),
+    }
+}
+
 /// The record of an open database. It is closed while a check is missing.
 #[derive(Debug, Default)]
 pub struct Gate {
@@ -197,8 +219,19 @@ impl Gate {
         }
     }
 
-    pub(crate) fn open(datadir: Option<&Path>) -> Result<Self, StoreError> {
-        let record = datadir.map(Verification::read).transpose()?.flatten();
+    /// `arrived` tells whether the database holds the state of a record. After a crash it may not.
+    pub(crate) fn open(
+        datadir: Option<&Path>,
+        read_only: bool,
+        arrived: impl FnOnce(&Verification) -> Result<bool, StoreError>,
+    ) -> Result<Self, StoreError> {
+        let mut record = datadir.map(Verification::read).transpose()?.flatten();
+        if let (Some(datadir), Some(waiting)) = (datadir, record.take_if(|r| !r.installed)) {
+            record = Self::settled(&waiting, arrived(&waiting)?);
+            if !read_only {
+                Self::store(datadir, record.as_ref())?;
+            }
+        }
         Ok(Self {
             datadir: datadir.map(Path::to_owned),
             closed: AtomicBool::new(record.as_ref().is_some_and(|r| !r.is_good())),
@@ -231,9 +264,45 @@ impl Gate {
         self.record.lock().unwrap_or_else(|err| err.into_inner())
     }
 
+    /// The record that holds once it is clear whether the state has arrived.
+    fn settled(waiting: &Verification, arrived: bool) -> Option<Verification> {
+        if arrived {
+            let mut record = waiting.clone();
+            (record.installed, record.previous) = (true, None);
+            Some(record)
+        } else {
+            waiting.previous.as_deref().cloned()
+        }
+    }
+
+    fn store(datadir: &Path, record: Option<&Verification>) -> Result<(), StoreError> {
+        match record {
+            Some(record) => record.write(datadir),
+            None => Ok(remove(datadir)?),
+        }
+    }
+
+    /// Say whether the state that the gate was closed for is in the database. If it is not, what was
+    /// known before holds again.
+    pub(crate) fn settle(&self, id: &str, arrived: bool) -> Result<(), StoreError> {
+        let mut current = self.lock();
+        let (Some(datadir), Some(waiting)) = (&self.datadir, current.as_ref()) else {
+            return Ok(());
+        };
+        if waiting.id != id || waiting.installed {
+            return Ok(());
+        }
+        let record = Self::settled(waiting, arrived);
+        Self::store(datadir, record.as_ref())?;
+        let closed = record.as_ref().is_some_and(|r| !r.is_good());
+        *current = record;
+        self.closed.store(closed, Ordering::Release);
+        Ok(())
+    }
+
     /// Close the gate for a state that is about to become usable. What was checked before does not
     /// count for it.
-    pub(crate) fn close(&self, record: Verification) -> Result<(), StoreError> {
+    pub(crate) fn close(&self, mut record: Verification) -> Result<(), StoreError> {
         if self.follower {
             return Err(StoreError::Custom(
                 "an Instant Boot follower cannot replace its state".into(),
@@ -243,6 +312,12 @@ impl Gate {
             return Ok(());
         };
         let mut current = self.lock();
+        if !record.installed {
+            record.previous = match current.as_ref() {
+                Some(waiting) if !waiting.installed => waiting.previous.clone(),
+                now => now.cloned().map(Box::new),
+            };
+        }
         self.closed.store(true, Ordering::Release);
         // If this fails, the state does not become usable, and the old record stays true.
         if let Err(err) = record.write(datadir) {
@@ -310,17 +385,88 @@ mod tests {
         (record, id, hash)
     }
 
+    fn open(datadir: &Path) -> Result<Gate, StoreError> {
+        Gate::open(Some(datadir), false, |_| panic!("nothing is waiting"))
+    }
+
+    /// Snap sync writes the record before it replaces the database, and that can fail or be interrupted.
+    #[test]
+    fn a_state_that_never_arrived_changes_nothing() -> Result<(), StoreError> {
+        let pivot = |number| {
+            let (mut record, id, hash) = block(number);
+            (record.method, record.installed) = (Method::SnapSync, false);
+            (record, id, hash)
+        };
+        // Before that: nothing, something verified, and something with a check missing.
+        for passed in [None, Some(4), Some(1)] {
+            let tmp = tempfile::tempdir()?;
+            let gate = open(tmp.path())?;
+            if let Some(passed) = passed {
+                let (record, id, hash) = block(7);
+                gate.close(record)?;
+                for check in &Check::ALL[..passed] {
+                    gate.pass(&id, *check, 7, hash)?;
+                }
+            }
+            let (before, closed) = (gate.record(), gate.is_closed());
+            // Twice, as the first may not have been cleaned up.
+            gate.close(pivot(8).0)?;
+            let (record, id, _) = pivot(9);
+            gate.close(record)?;
+            assert!(gate.is_closed());
+            // A crash.
+            let look = || Gate::open(Some(tmp.path()), true, |_| Ok(false));
+            assert_eq!(
+                (look()?.record(), look()?.is_closed()),
+                (before.clone(), closed)
+            );
+            // A failure.
+            gate.settle("another", false)?;
+            assert!(gate.is_closed());
+            gate.settle(&id, false)?;
+            assert_eq!((gate.record(), gate.is_closed()), (before.clone(), closed));
+            assert_eq!(open(tmp.path())?.record(), before);
+            // It arrives, with and without a crash before that is noted.
+            let (record, id, _) = pivot(9);
+            gate.close(record)?;
+            let again = Gate::open(Some(tmp.path()), true, |_| Ok(true))?;
+            gate.settle(&id, true)?;
+            assert!(gate.is_closed() && again.is_closed());
+            assert_eq!(gate.record(), again.record());
+            gate.settle(&id, false)?;
+            assert!(gate.record().is_some_and(|record| record.id == id));
+            assert_eq!(open(tmp.path())?.record(), gate.record());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_deleted_database_takes_its_record_along() -> Result<(), StoreError> {
+        let tmp = tempfile::tempdir()?;
+        let (mut record, ..) = block(7);
+        record.write(tmp.path())?;
+        Verification::forget(tmp.path())?;
+        Verification::forget(tmp.path())?;
+        assert_eq!(Verification::read(tmp.path())?, None);
+        // But not the reason to use no snapshot again.
+        record.failed = Some("wrong root".into());
+        record.write(tmp.path())?;
+        Verification::forget(tmp.path())?;
+        assert_eq!(Verification::read(tmp.path())?, Some(record));
+        Ok(())
+    }
+
     #[test]
     fn only_all_checks_open_it() -> Result<(), StoreError> {
         let tmp = tempfile::tempdir()?;
-        let gate = Gate::open(Some(tmp.path()))?;
+        let gate = open(tmp.path())?;
         assert!(!gate.is_closed(), "a database without a record is used");
         let (record, id, hash) = block(7);
         gate.close(record)?;
         for (index, check) in Check::ALL.into_iter().enumerate() {
             assert!(gate.is_closed());
             // A restart at any point changes nothing.
-            let again = Gate::open(Some(tmp.path()))?;
+            let again = open(tmp.path())?;
             assert!(again.is_closed());
             assert_eq!(again.record(), gate.record());
             // Twice is not two checks.
@@ -330,14 +476,14 @@ mod tests {
             }
         }
         assert!(!gate.is_closed());
-        assert!(!Gate::open(Some(tmp.path()))?.is_closed());
+        assert!(!open(tmp.path())?.is_closed());
         Ok(())
     }
 
     #[test]
     fn a_failure_is_for_good() -> Result<(), StoreError> {
         let tmp = tempfile::tempdir()?;
-        let gate = Gate::open(Some(tmp.path()))?;
+        let gate = open(tmp.path())?;
         let (record, id, hash) = block(7);
         gate.close(record)?;
         gate.fail(&id, "wrong root")?;
@@ -345,7 +491,7 @@ mod tests {
         for check in Check::ALL {
             assert!(!gate.pass(&id, check, 7, hash)?);
         }
-        let again = Gate::open(Some(tmp.path()))?;
+        let again = open(tmp.path())?;
         assert!(gate.is_closed() && again.is_closed());
         let failed = again.record().and_then(|record| record.failed);
         assert_eq!(failed.as_deref(), Some("wrong root"));
@@ -353,7 +499,7 @@ mod tests {
         let mut record = again.record().expect("a record");
         record.discarded = true;
         record.write(tmp.path())?;
-        let empty = Gate::open(Some(tmp.path()))?;
+        let empty = open(tmp.path())?;
         assert!(!empty.is_closed());
         empty.close(block(8).0)?;
         assert!(empty.is_closed());
@@ -364,7 +510,7 @@ mod tests {
     #[test]
     fn checks_of_a_replaced_state_do_not_count() -> Result<(), StoreError> {
         let tmp = tempfile::tempdir()?;
-        let gate = Gate::open(Some(tmp.path()))?;
+        let gate = open(tmp.path())?;
         // Even the same block.
         let ((old, old_id, hash), (new, new_id, _)) = (block(7), block(7));
         gate.close(old)?;
@@ -392,7 +538,7 @@ mod tests {
         let text = std::fs::read_to_string(&path)?;
         for bad in ["", "{}", &text.replace("\"version\": 1", "\"version\": 2")] {
             std::fs::write(&path, bad)?;
-            assert!(Gate::open(Some(tmp.path())).is_err(), "{bad}");
+            assert!(open(tmp.path()).is_err(), "{bad}");
         }
         // What a crash during a change leaves does not matter.
         std::fs::write(&path, &text)?;
@@ -404,7 +550,7 @@ mod tests {
     #[test]
     fn a_record_that_cannot_be_written_changes_nothing() -> Result<(), StoreError> {
         let tmp = tempfile::tempdir()?;
-        let gate = Gate::open(Some(tmp.path()))?;
+        let gate = open(tmp.path())?;
         // Something that cannot be replaced by a file.
         std::fs::create_dir(tmp.path().join("verification.json.tmp"))?;
         assert!(gate.close(block(7).0).is_err());

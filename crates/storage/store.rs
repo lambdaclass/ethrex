@@ -3931,6 +3931,17 @@ struct FcuCommitContext {
 }
 
 impl FcuCommitContext {
+    /// Note whether the pivot that the gate was closed for is the state in use now. If that cannot be
+    /// written, the gate stays closed, and the next start finds out.
+    fn settle_verification(&self, id: Option<&str>, pivot: BlockHash) {
+        let Some(id) = id else { return };
+        let head = self.backend.inline_merkle_v2_durable_head_block();
+        let arrived = head.is_none_or(|(_, hash, _)| hash == pivot);
+        if let Err(err) = self.gate.settle(id, arrived) {
+            warn!("Could not note the outcome of a snap sync for its verification: {err}");
+        }
+    }
+
     #[inline]
     fn bump_fcu_epoch(&self) -> u64 {
         let next = self.fcu_epoch.fetch_add(1, Ordering::SeqCst) + 1;
@@ -12457,7 +12468,17 @@ impl Store {
         let gate = Arc::new(if backend.instant_boot_status().is_some() {
             Gate::of_follower()
         } else {
-            Gate::open(on_disk.then_some(db_path.as_path()))?
+            // A pivot has arrived once its block is canonical, up to the head.
+            let arrived = |record: &Verification| {
+                let view = backend.begin_read()?;
+                let number = record.block_number.to_le_bytes();
+                let latest = chain_data_key(ChainDataIndex::LatestBlockNumber);
+                let latest = view.get(CHAIN_DATA, &latest)?.map(decode_block_number);
+                Ok(latest.transpose()?.unwrap_or(0) >= record.block_number
+                    && view.get(CANONICAL_BLOCK_HASHES, &number)?
+                        == Some(record.block_hash.encode_to_vec()))
+            };
+            Gate::open(on_disk.then_some(db_path.as_path()), read_only, arrived)?
         });
         let fcu_commit_ctx = Arc::new(FcuCommitContext {
             gate: gate.clone(),
@@ -15276,6 +15297,7 @@ impl Store {
             let _guard = guard;
             let mut commit_indeterminate = false;
             let mut activated_pivot = false;
+            let mut verification = None;
             // Keep checkpoints off the database while it is replaced and until the pivot is
             // published or rolled back. Taken before every lock below: the checkpoint in progress
             // may need them, or need the persist worker, which does.
@@ -15285,6 +15307,7 @@ impl Store {
             if let Some(staged) = staged_pivot {
                 // From here on the state of other nodes can be used, also after a crash.
                 let record = Verification::new(Method::SnapSync, &new_head, head_hash);
+                verification = Some(record.id.clone());
                 if let Err(err) = ctx.gate.close(record) {
                     drop(checkpoint_pause);
                     drop(ctx);
@@ -15304,6 +15327,9 @@ impl Store {
                     let activation_indeterminate = err
                         .to_string()
                         .contains("ethrexdb pivot activation indeterminate");
+                    if !activation_indeterminate {
+                        ctx.settle_verification(verification.as_deref(), head_hash);
+                    }
                     let external_hook = if activation_indeterminate {
                         ctx.fcu_state_indeterminate.store(true, Ordering::SeqCst);
                         ctx.stream_external_commit_hook.callback.get().cloned()
@@ -15647,6 +15673,9 @@ impl Store {
                 } else if let Ok(mut guard) = ctx.v2_validated_blocks.write() {
                     guard.clear();
                 }
+            }
+            if !commit_indeterminate {
+                ctx.settle_verification(verification.as_deref(), head_hash);
             }
             drop(checkpoint_pause);
             // Capture any registered external stream invalidation hook BEFORE dropping `ctx`,
