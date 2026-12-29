@@ -387,12 +387,20 @@ pub(crate) struct ChangeSet {
 /// `(low, end of high's chunk]`. The extra blocks they may also cover only add accounts and
 /// slots, which a rebuild sets to the value they already have. Records an archive wrote with
 /// smaller chunks, each a divisor of `chunk_size`, are covered alike.
+///
+/// Only archives without native Merkle data rebuild tries from these records, and none of those is
+/// published as segments. Fails if any are mounted, since it reads the writable database alone.
 pub(crate) fn read_change_set(
     archive: &ArchiveSnapshot,
     low: BlockNumber,
     high: BlockNumber,
     chunk_size: u64,
 ) -> Result<ChangeSet, StoreError> {
+    if archive.has_segments() {
+        return Err(StoreError::Custom(
+            "cannot rebuild a trie from change records over mounted segments".to_string(),
+        ));
+    }
     let mut accounts: SeededHashSet<H256> = SeededHashSet::default();
     let mut storage: SeededHashMap<H256, SeededHashSet<H256>> = SeededHashMap::default();
     let chunk_size = chunk_size.max(1);

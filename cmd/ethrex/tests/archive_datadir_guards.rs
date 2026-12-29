@@ -691,3 +691,111 @@ fn a_failed_bytecode_write_is_acknowledged_with_doctor() {
     assert!(!marker.exists());
     assert_succeeds(&import());
 }
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("create");
+    for entry in fs::read_dir(from).expect("read dir") {
+        let path = entry.expect("entry").path();
+        let target = to.join(path.file_name().expect("a name"));
+        if path.is_dir() {
+            copy_dir(&path, &target);
+        } else {
+            fs::copy(&path, &target).expect("copy");
+        }
+    }
+}
+
+/// Mounts the archive in `segment`, of blocks `0..=end`, under the archive in `archive`.
+fn mount_segment(archive: &Path, segment: &Path, end: &BlockHeader) {
+    use ethrex_archive::segments::{
+        SEGMENTS_MANIFEST_VERSION, SegmentDescriptor, SegmentsManifest,
+    };
+
+    let id = format!("seg-00000000-{:08}", end.number);
+    let path = format!("segments/{id}");
+    copy_dir(segment, &archive.join(&path));
+    let source = RocksDbArchiveStore::open_existing(segment).expect("open the segment");
+    let manifest = SegmentsManifest {
+        version: SEGMENTS_MANIFEST_VERSION,
+        mode: source.mode().to_string(),
+        schema_version: source.schema().version(),
+        trie_stride: source.trie_stride().unwrap_or_default(),
+        segments: vec![SegmentDescriptor {
+            id,
+            path,
+            start_block: 0,
+            end_block: end.number,
+            start_hash: None,
+            start_state_root: None,
+            end_hash: end.hash(),
+            end_state_root: end.state_root,
+        }],
+    };
+    manifest.write_atomic(archive).expect("write the manifest");
+}
+
+/// Joining history to an archive that has its earlier blocks in mounted segments SHALL be refused
+/// with nothing changed, the fence that keeps a node off the database included, and the archive
+/// SHALL open as before. Joining it to one without segments SHALL work.
+#[test]
+fn history_is_not_joined_to_an_archive_with_segments() {
+    let chain = fixture("blockchain/l2-loadtest.rlp");
+    let ethrexdb = ["--storage-backend", "ethrexdb"];
+    let dir = tempfile::tempdir().expect("temp dir");
+    // A node that has all blocks in its archive, and one that anchored its own at the last block.
+    let whole = dir.path().join("whole");
+    let options = [&ethrexdb[..], &["--archive"]].concat();
+    assert_succeeds(&ethrex(&whole, &options, &["import", &chain]));
+    let whole = whole.join(NETWORK_DIR);
+    let node = dir.path().join("node");
+    assert_succeeds(&ethrex(&node, &ethrexdb, &["import", &chain]));
+    assert_succeeds(&ethrex(&node, &ethrexdb, &["archive", "anchor-pivot"]));
+    let (pivot, hash) = durable_block(&node.join(NETWORK_DIR));
+    assert!(pivot > 0);
+
+    for segmented in [true, false] {
+        let base = dir.path().join(format!("segmented-{segmented}"));
+        copy_dir(&node, &base);
+        let datadir = base.join(NETWORK_DIR);
+        let archive = datadir.join("archive");
+        let last = {
+            let store = Store::open_read_only(&datadir).expect("open read only");
+            let header = store.get_block_header_by_hash(hash).expect("read");
+            header.expect("the header of the pivot")
+        };
+        if segmented {
+            mount_segment(&archive, &whole.join("archive"), &last);
+        }
+        let state = || {
+            let store = Store::open_read_only(&datadir).expect("open read only");
+            let fence = store.pending_backfill_join().expect("read");
+            let archive = RocksDbArchiveStore::open_existing(&archive).expect("open the archive");
+            (
+                fence,
+                archive.pivot_base().expect("read"),
+                archive.oldest_archived_block().expect("bounds"),
+                archive.highest_archived_block().expect("bounds"),
+                archive.mounted_segments().len(),
+            )
+        };
+        let before = state();
+        assert_eq!(before.0, None);
+        assert_eq!(before.2, Some(if segmented { 0 } else { pivot }));
+
+        let source = whole.to_str().expect("a UTF-8 path");
+        let join = ["archive", "backfill-join", "--backfill-datadir", source];
+        let joined = ethrex(&base, &ethrexdb, &join);
+        if segmented {
+            assert_refused(&joined, "1 mounted read-only segments with blocks 0..=");
+            assert!(state() == before, "the refused join changed something");
+        } else {
+            assert_succeeds(&joined);
+            let after = state();
+            assert_eq!((after.0, after.1, after.2), (None, None, Some(0)));
+        }
+        // It opens again, and so does the node's database with it.
+        let stats = ethrex(&base, &ethrexdb, &["archive", "stats"]);
+        assert_succeeds(&stats);
+        assert!(stats.text.contains("archived blocks"), "{}", stats.text);
+    }
+}

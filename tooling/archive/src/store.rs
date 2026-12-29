@@ -1442,6 +1442,22 @@ impl RocksDbArchiveStore {
         &self.segments
     }
 
+    /// Fails if segments are mounted. They are read-only and meet the blocks of the writable
+    /// database at its lowest one, so blocks put below that one would leave an archive that does
+    /// not open again, and copying that database alone would lose theirs.
+    pub fn require_no_segments(&self) -> Result<(), StoreError> {
+        let (Some(first), Some(last)) = (self.segments.first(), self.segments.last()) else {
+            return Ok(());
+        };
+        Err(StoreError::Custom(format!(
+            "the archive at {} has {} mounted read-only segments with blocks {}..={}; only archives without segments can be joined or merged",
+            self.db.path().display(),
+            self.segments.len(),
+            first.start_block,
+            last.end_block
+        )))
+    }
+
     /// Pins a consistent snapshot across mounted historical segments and the writable tip DB.
     pub(crate) fn pinned_snapshot(&self) -> ArchiveSnapshot {
         let tip_lowest = self.bounds().ok().and_then(|b| b.lowest);
@@ -4778,6 +4794,8 @@ impl RocksDbArchiveStore {
         expected_pivot_state_root: H256,
         new_pivot: Option<ArchivePivotBase>,
     ) -> Result<u64, StoreError> {
+        self.require_no_segments()?;
+        backfill.require_no_segments()?;
         let _writer = self.writer.lock().map_err(lock_error)?;
         if self.read_pending()?.is_some() {
             return Err(StoreError::Custom(
@@ -5277,6 +5295,9 @@ impl RocksDbArchiveStore {
     ) -> Result<u64, StoreError> {
         use rayon::prelude::*;
 
+        for archive in eras.iter().copied().chain([self]) {
+            archive.require_no_segments()?;
+        }
         let _writer = self.writer.lock().map_err(lock_error)?;
         let any_legacy_trie = eras.iter().try_fold(false, |acc, era| {
             Ok::<bool, StoreError>(acc || era.has_legacy_trie_history()?)
@@ -8037,6 +8058,86 @@ mod tests {
         let merged = open_in(dir, ArchiveMode::Full, schema);
         let result = merged.merge_eras_from(&[&eras[0], &eras[1]], &era_disks);
         (merged, result)
+    }
+
+    /// Mounts `source` under `target` as blocks `start..=end`.
+    fn mount_segment(
+        target: &mut RocksDbArchiveStore,
+        source: &RocksDbArchiveStore,
+        start: u64,
+        end: u64,
+    ) {
+        target.segments.push(crate::segments::MountedSegment {
+            id: format!("seg-{start:08}-{end:08}"),
+            path: source.db.path().to_path_buf(),
+            start_block: start,
+            end_block: end,
+            start_hash: None,
+            start_state_root: None,
+            end_hash: H256::zero(),
+            end_state_root: H256::zero(),
+            db: source.db.clone(),
+        });
+    }
+
+    /// Neither joining nor merging archives SHALL touch one with mounted segments, or take one as
+    /// a source, whose segments it would leave out. Without them the merge SHALL go ahead.
+    #[test]
+    fn archives_with_segments_are_neither_joined_nor_merged() {
+        let schema = HistorySchema::CURRENT;
+        for segmented in ["target", "source", "none"] {
+            let dirs = [0; 2].map(|_| tempfile::tempdir().expect("tempdir"));
+            let [older, mut newer] = eras_meeting_at_block_3(&dirs, schema);
+            let (other_dir, out_dir) = (
+                tempfile::tempdir().expect("tempdir"),
+                tempfile::tempdir().expect("tempdir"),
+            );
+            let other = open_in(&other_dir, ArchiveMode::Full, schema);
+            let mut merged = open_in(&out_dir, ArchiveMode::Full, schema);
+            match segmented {
+                "target" => mount_segment(&mut merged, &other, 0, 1),
+                "source" => mount_segment(&mut newer, &other, 0, 1),
+                _ => {}
+            }
+            let zero = H256::zero();
+            let joined = if segmented == "target" {
+                merged.prepend_verified_era(&older, zero, zero, zero, None)
+            } else {
+                older.prepend_verified_era(&newer, zero, zero, zero, None)
+            };
+            use ethrex_storage::api::StorageBackend;
+            let disk = ethrex_storage::backend::in_memory::InMemoryBackend::open().expect("disk");
+            let result = merged.merge_eras_from(&[&older, &newer], &[disk.begin_read().unwrap()]);
+            let refused = |result: Result<u64, StoreError>| {
+                result.is_err_and(|error| error.to_string().contains("mounted read-only segments"))
+            };
+            if segmented == "none" {
+                assert!(result.expect("merge") > 0);
+                assert!(!refused(joined), "refused for another reason");
+            } else {
+                assert!(refused(result), "{segmented}");
+                assert!(refused(joined), "{segmented}");
+                assert_eq!(merged.bounds().expect("bounds").lowest, None);
+            }
+        }
+    }
+
+    /// The change records of a rebuild are read from the writable database alone, so a rebuild
+    /// SHALL be refused over mounted segments, whose changes it would miss.
+    #[test]
+    fn change_sets_are_not_read_over_segments() {
+        let schema = HistorySchema::CURRENT;
+        let dirs = [0; 2].map(|_| tempfile::tempdir().expect("tempdir"));
+        let other = open_in(&dirs[0], ArchiveMode::Full, schema);
+        let mut store = open_in(&dirs[1], ArchiveMode::Full, schema);
+        let read = |snapshot: &ArchiveSnapshot| crate::sparse::read_change_set(snapshot, 0, 5, 64);
+        assert!(read(&store.pinned_snapshot()).is_ok());
+        mount_segment(&mut store, &other, 0, 5);
+        let error = match read(&store.pinned_snapshot()) {
+            Ok(_) => panic!("read the changes of the tip alone"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("mounted segments"), "{error}");
     }
 
     /// An era holding a history value that does not read SHALL make the merge fail, before the
