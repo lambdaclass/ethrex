@@ -6399,6 +6399,9 @@ pub struct EthrexDbHybridBackend<H: ChainHistoryStore = EthrexDbChainHistory> {
     /// verification succeeds, so a failed slab flush after `put_batch()` can NEVER contaminate a
     /// subsequent history-only commit's persisted floor!
     confirmed_flushed_code_slab: Arc<Mutex<(u64, u64, [u8; 32])>>,
+    /// Length of `ethrexdb.code` when a batch last saved its index. See
+    /// [`StorageWriteBatch::defer_code_index`].
+    code_index_saved_bytes: Arc<AtomicU64>,
     commit_seq: Arc<AtomicU64>,
     /// Serializes explicit synchronous `checkpoint_through` calls so `in_flight_ckpt_floor`
     /// and `in_flight_ckpt_target` always reflect the single active checkpoint target and reset
@@ -6971,6 +6974,7 @@ impl EthrexDbHybridBackend<HistorySnapshot> {
                 floor_digest.unwrap_or_default(),
             )),
             confirmed_flushed_code_slab: Arc::new(Mutex::new((0, 0, [0u8; 32]))),
+            code_index_saved_bytes: Arc::new(AtomicU64::new(0)),
             code_slab_path,
             commit_seq: Arc::new(AtomicU64::new(head.number)),
             ckpt_lock: Mutex::new(()),
@@ -8385,6 +8389,9 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 code_slab_stats_opt
                     .map(|st| (st.data_bytes, st.num_codes, code_slab_initial_digest))
                     .unwrap_or((0, 0, [0u8; 32])),
+            )),
+            code_index_saved_bytes: Arc::new(AtomicU64::new(
+                code_slab_stats_opt.map_or(0, |st| st.data_bytes),
             )),
             commit_seq: Arc::new(AtomicU64::new(head.number)),
             ckpt_lock: Mutex::new(()),
@@ -13600,6 +13607,10 @@ impl StorageLockedView for EthrexDbHistoryLockedView {
     }
 }
 
+/// Bytecode a batch with a deferred index may append before the index is saved again. Mainnet has 18 GB, and
+/// an index of 130 MB at the end.
+const DEFERRED_CODE_INDEX_BYTES: u64 = 1 << 30;
+
 struct EthrexDbHybridWriteBatch {
     history_tx: Box<dyn StorageWriteBatch + 'static>,
     history_tx_dirty: bool,
@@ -13610,6 +13621,8 @@ struct EthrexDbHybridWriteBatch {
     code_slab_ro_file: Option<Arc<std::fs::File>>,
     code_slab_write_lock: Arc<std::sync::RwLock<()>>,
     confirmed_flushed_code_slab: Arc<Mutex<(u64, u64, [u8; 32])>>,
+    code_index_saved_bytes: Arc<AtomicU64>,
+    defer_code_index: bool,
     staged_codes: Vec<(H256, Vec<u8>)>,
     /// Deferred `ACCOUNT_CODE_METADATA` writes while `CodeSlab` is active. Flushed to
     /// `self.history_tx` on `commit()` only for hashes absent from `CodeSlab` (preserving
@@ -13753,6 +13766,10 @@ impl EthrexDbHybridWriteBatch {
 }
 
 impl StorageWriteBatch for EthrexDbHybridWriteBatch {
+    fn defer_code_index(&mut self) {
+        self.defer_code_index = true;
+    }
+
     fn put(&mut self, table: &'static str, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
         if is_ethrexdb_state_table(table) {
             return self.stage_state_kv(key, Some(value));
@@ -14081,6 +14098,8 @@ impl EthrexDbHybridWriteBatch {
         let slab_op_path = self.code_slab_op_path.as_deref();
         let slab_ro_file = self.code_slab_ro_file.as_deref();
         let confirmed_flushed = &self.confirmed_flushed_code_slab;
+        let index_saved_bytes = &self.code_index_saved_bytes;
+        let defer_index = self.defer_code_index;
         let staged_codes = &mut self.staged_codes;
         let mut publish_codes = || -> Result<(), StoreError> {
             if let Some(ref mut hook) = caller_pre_hook {
@@ -14097,8 +14116,25 @@ impl EthrexDbHybridWriteBatch {
                     .map(|(h, b)| (*h, b.as_slice()))
                     .collect();
                 slab.put_batch(&items).map_err(map_db_err)?;
-                state_store.flush_code_slab().map_err(map_db_err)?;
                 let post_stats = slab.stats();
+                let unindexed = post_stats
+                    .data_bytes
+                    .saturating_sub(index_saved_bytes.load(Ordering::Acquire));
+                match slab_ro_file {
+                    Some(pinned_fd) if defer_index && unindexed < DEFERRED_CODE_INDEX_BYTES => {
+                        // The bytecodes are as durable as after `flush_code_slab`; only the index
+                        // is left behind. The slab has to see a failure itself, on its own
+                        // descriptor, to refuse later writes and opens.
+                        if let Err(e) = pinned_fd.sync_data() {
+                            let _ = state_store.flush_code_slab();
+                            return Err(StoreError::Custom(format!("sync CodeSlab: {e}")));
+                        }
+                    }
+                    _ => {
+                        state_store.flush_code_slab().map_err(map_db_err)?;
+                        index_saved_bytes.store(post_stats.data_bytes, Ordering::Release);
+                    }
+                }
                 if let Some((exp_bytes, exp_codes, _)) = expected_post_slab_floor
                     && (post_stats.data_bytes < exp_bytes || post_stats.num_codes < exp_codes)
                 {
@@ -15814,6 +15850,8 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             code_slab_ro_file: self.code_slab_ro_file.clone(),
             code_slab_write_lock: Arc::clone(&self.code_slab_write_lock),
             confirmed_flushed_code_slab: Arc::clone(&self.confirmed_flushed_code_slab),
+            code_index_saved_bytes: Arc::clone(&self.code_index_saved_bytes),
+            defer_code_index: false,
             state_store: store,
             staged_codes: Vec::new(),
             staged_code_metadata: Vec::new(),
@@ -22685,6 +22723,105 @@ mod tests {
         // The counter does count the views that pin the state.
         let _view = backend.begin_read().expect("begin_read");
         assert_eq!(backend.state_snapshots_opened(), opened_before + 1);
+    }
+
+    /// Batches of snap sync leave the index behind, but not the bytecodes or their floor in the history.
+    #[tokio::test]
+    async fn deferred_code_index_survives_a_kill() {
+        use crate::Store;
+        use ethrex_common::Bytes;
+        use ethrex_common::types::Code;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open = |path: &Path| {
+            Arc::new(
+                EthrexDbHybridBackend::open_with_code_slab_env(
+                    path,
+                    16 * 1024 * 1024,
+                    Some("1".to_string()),
+                    None,
+                )
+                .expect("open"),
+            )
+        };
+        let codes: Vec<Code> = (0u32..60)
+            .map(|i| {
+                let raw = Bytes::from(i.to_be_bytes().repeat(50));
+                Code::from_bytecode(raw, &ethrex_crypto::NativeCrypto)
+            })
+            .collect();
+        let backend = open(dir.path());
+        let store = Store::from_backend_for_test(backend.clone(), dir.path()).expect("store");
+        let slab = backend.state_store().code_slab().expect("slab");
+        let saves = slab.index_saves();
+        for batch in codes.chunks(10) {
+            store
+                .write_account_code_batch(batch.iter().map(|c| (c.hash, c.clone())).collect())
+                .await
+                .expect("write codes");
+        }
+        assert_eq!(slab.index_saves(), saves, "no batch rewrites the index");
+
+        // A history commit next to it carries the floor of all of them.
+        let mut tx = backend.begin_write().expect("begin_write");
+        tx.put(MISC_VALUES, b"unrelated", b"value").expect("put");
+        tx.commit()
+            .expect("history commits between deferred batches");
+        backend.history.sync_wal().expect("sync history");
+
+        // What a kill leaves: the files as they are, without the flush of a shutdown.
+        let copy_to = |to: &Path| {
+            let mut dirs = vec![(dir.path().to_path_buf(), to.to_path_buf())];
+            while let Some((from, to)) = dirs.pop() {
+                std::fs::create_dir_all(&to).expect("mkdir");
+                for entry in std::fs::read_dir(from).expect("read_dir") {
+                    let entry = entry.expect("entry");
+                    let to = to.join(entry.file_name());
+                    if entry.file_type().expect("type").is_dir() {
+                        dirs.push((entry.path(), to));
+                    } else {
+                        std::fs::copy(entry.path(), to).expect("copy");
+                    }
+                }
+            }
+        };
+        let killed = tempfile::tempdir().expect("tempdir");
+        copy_to(killed.path());
+        let torn = tempfile::tempdir().expect("tempdir");
+        copy_to(torn.path());
+
+        let reopened = open(killed.path());
+        let store = Store::from_backend_for_test(reopened.clone(), killed.path()).expect("store");
+        for code in &codes {
+            assert!(
+                store
+                    .verify_account_code_integrity(code.hash)
+                    .expect("verify")
+            );
+        }
+
+        // Bytecodes below the floor that went missing are noticed, although the index never knew them.
+        let path = torn.path().join(ETHREXDB_CODE_FILENAME);
+        let len = std::fs::metadata(&path).expect("stat").len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_len(len - 1))
+            .expect("cut");
+        assert!(
+            EthrexDbHybridBackend::open_with_code_slab_env(
+                torn.path(),
+                16 * 1024 * 1024,
+                Some("1".to_string()),
+                None,
+            )
+            .is_err()
+        );
+
+        // The flush before a snap sync publishes its state saves the index.
+        backend.flush_code_slab().expect("flush");
+        assert_eq!(slab.index_saves(), saves + 1);
+        backend.flush_for_shutdown().expect("shutdown");
     }
 
     #[tokio::test]
