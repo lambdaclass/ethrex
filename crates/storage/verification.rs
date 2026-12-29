@@ -197,6 +197,8 @@ impl Verification {
     pub fn request(datadir: &Path) -> std::io::Result<bool> {
         // An existing file may be a link to something else, so it is never opened.
         if Self::is_requested(datadir)? {
+            // The start that made it may not have come as far as this.
+            File::open(datadir)?.sync_all()?;
             return Ok(false);
         }
         File::create_new(datadir.join(VERIFICATION_REQUEST_FILENAME))?.sync_all()?;

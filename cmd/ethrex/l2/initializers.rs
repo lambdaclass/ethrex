@@ -249,6 +249,16 @@ pub(crate) fn refuse_database_under_verification(datadir: &Path) -> eyre::Result
         "the database in {} waits for the verification that --verify-database asked for, or failed it. An L2 neither uses nor deletes it. `ethrex removedb` deletes it",
         datadir.display()
     );
+    // The request may be in the other half of a database that is being moved.
+    for dir in [Some(datadir), datadir.parent()].into_iter().flatten() {
+        let marker = dir.join(crate::initializers::MIGRATION_MARKER_FILENAME);
+        eyre::ensure!(
+            !marker.try_exists()?,
+            "the migration of a database in {} was interrupted ({}). An L2 neither uses nor deletes it",
+            dir.display(),
+            marker.display()
+        );
+    }
     Ok(())
 }
 
@@ -1002,6 +1012,15 @@ mod tests {
         record.failed = Some("wrong root".into());
         record.write(dir.path()).unwrap();
         assert!(refuses());
+        Verification::forget(dir.path()).unwrap();
+        assert!(!refuses());
+        // Half of a database, whichever half is asked about.
+        let marker = dir
+            .path()
+            .join(crate::initializers::MIGRATION_MARKER_FILENAME);
+        std::fs::write(marker, "").unwrap();
+        assert!(refuses());
+        assert!(refuse_database_under_verification(&dir.path().join("mainnet")).is_err());
     }
 
     #[test]

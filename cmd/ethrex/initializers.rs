@@ -3438,7 +3438,7 @@ pub fn migrate_datadir_if_needed(
     }
 }
 
-const MIGRATION_MARKER_FILENAME: &str = ".ethrex_migration_in_progress";
+pub(crate) const MIGRATION_MARKER_FILENAME: &str = ".ethrex_migration_in_progress";
 
 fn is_network_datadir_suffix_name(name: &str) -> bool {
     Network::all_datadir_suffixes().contains(&name)
