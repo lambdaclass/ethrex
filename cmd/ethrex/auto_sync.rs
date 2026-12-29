@@ -237,11 +237,12 @@ mod linux {
                 let _ = send.send(outcome);
             })?;
         let mut terminate = signal(SignalKind::terminate())?;
+        let stopped = || eyre::eyre!("stopped while starting from a snapshot");
         let outcome = tokio::select! {
             outcome = done => outcome?,
             // Stopping is safe at any point, and the next start continues.
-            _ = terminate.recv() => eyre::bail!("stopped while starting from a snapshot"),
-            _ = tokio::signal::ctrl_c() => eyre::bail!("stopped while starting from a snapshot"),
+            _ = terminate.recv() => return Err(stopped()),
+            _ = tokio::signal::ctrl_c() => return Err(stopped()),
         };
         match outcome {
             Outcome::Cloned(result) => info!(%result, "--syncmode auto: started from a snapshot"),

@@ -32,7 +32,10 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
@@ -564,9 +567,15 @@ impl Drop for Node {
     }
 }
 
+/// A port nobody uses. They come from below the range the kernel takes ports for outgoing
+/// connections from: one of those could otherwise get it before the node binds it.
 fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    (0..12_000)
+        .map(|_| std::process::id().wrapping_add(NEXT.fetch_add(1, Relaxed)) % 12_000)
+        .map(|offset| 20_000 + offset as u16)
+        .find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .expect("a free port")
 }
 
 /// Start `ethrex` as an operator would and wait for its enode.
@@ -2070,8 +2079,7 @@ async fn a_node_survives_interruptions_of_its_start() {
     );
     let seen = Arc::new(AtomicUsize::new(0));
     let server = {
-        let (stall, refuse, seen, objects) =
-            (stall.clone(), refuse.clone(), seen.clone(), objects.clone());
+        let (stall, refuse, seen, objects) = (stall.clone(), refuse.clone(), seen.clone(), objects);
         respond(move |path| {
             if path[1..] == held && seen.fetch_add(1, Ordering::SeqCst) > 0 {
                 while stall.load(Ordering::SeqCst) {
