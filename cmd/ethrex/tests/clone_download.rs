@@ -1707,7 +1707,7 @@ async fn packed_downloads_resume_and_refuse_wrong_objects() {
     let discard = [&anchor[..], &["--discard-partial"]].concat();
 
     // Files that this version cannot read are refused before any of them is fetched.
-    let mut newer = bundle.clone();
+    let mut newer = bundle;
     newer["requires"] = serde_json::json!(["code-slab-2", "state-7"]);
     let newer = put(&newer);
     let listed = index.replace(&id, &newer);
@@ -2453,6 +2453,28 @@ async fn a_wrong_state_is_replaced_by_snap_sync() {
     drop(start(&chain, "spoiled", &args));
     assert!(!log(&chain, "spoiled").contains("Deleting the downloaded state"));
     assert!(!log(&chain, "spoiled").contains("looking for a snapshot"));
+
+    // A setting that the database refuses says nothing about its files.
+    copy_tree(&chain.path("good"), &chain.path("setting"));
+    let datadir = chain.path("setting/chain-1729");
+    let fresh = Verification::new(Method::Clone, &head.header, head.hash());
+    fresh.write(&datadir).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ethrex"))
+        .current_dir(chain.tmp.path())
+        .env_clear()
+        .env("HOME", chain.tmp.path())
+        .env("ETHREXDB_IO_BACKEND", "posix")
+        .env("ETHREXDB_CODE_SLAB_PATH", chain.path("elsewhere.code"))
+        .args(["--network", "genesis.json", "--datadir", "setting"])
+        .args(["--authrpc.jwtsecret", "jwt.hex", "--p2p.addr", "127.0.0.1"])
+        .args(
+            ["authrpc", "http", "p2p", "discovery"].map(|n| format!("--{n}.port={}", free_port())),
+        )
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{}", text(&output));
+    assert_eq!(Verification::read(&datadir).unwrap(), Some(fresh));
+    assert!(datadir.join("ethrexdb.dat").exists());
 
     // Files that no start gets past, so that the checks would never run.
     copy_tree(&chain.path("good"), &chain.path("unstartable"));

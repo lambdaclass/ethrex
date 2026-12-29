@@ -788,6 +788,16 @@ fn complete(
         }
         // Nothing speaks for another look before snap sync.
         Some(Err(err)) if optimistic && err.downcast_ref::<BadSnapshot>().is_some() => Err(err),
+        // The node does the checks again, and tells wrong data from local trouble. So only what it needs
+        // to start is tried once more.
+        Some(Err(err)) if optimistic => {
+            eprintln!("clone: the snapshot could not be used, trying once more: {err:#}");
+            checked = raw::Checked::default();
+            raw::adopt_unchecked(&archive, files, &target, claimed)
+                .map(drop)
+                .and_then(|()| timed("sealed and synced", || import::seal(&build, &target)))
+                .map(|()| claimed)
+        }
         early => {
             let mut result = match early {
                 Some(Err(err)) => Err(err),
@@ -820,7 +830,10 @@ fn complete(
     }
     // The node has to find the rest out by itself, see `ethrex_storage::verification`.
     let mut record = Verification::new(Method::Clone, &chosen.header, chosen.hash);
-    record.history_from = chosen.signed.as_ref().map(|signed| signed.history_from);
+    if let Some(signed) = &chosen.signed {
+        record.history_from = Some(signed.history_from);
+        record.history_earliest = Some(HistoryArchive::open(&build)?.earliest_block_number()?);
+    }
     for (done, check) in [
         (checked.state, Check::State),
         (checked.structure, Check::Structure),

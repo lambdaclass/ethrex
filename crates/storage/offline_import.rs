@@ -284,6 +284,24 @@ pub struct HistoryArchive {
 }
 
 impl HistoryArchive {
+    /// The earliest block that the database claims to be complete from.
+    pub fn earliest_block_number(&self) -> Result<BlockNumber, StoreError> {
+        self.small
+            .get(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::EarliestBlockNumber),
+            )?
+            .map(crate::store::decode_block_number)
+            .transpose()?
+            .ok_or(StoreError::MissingEarliestBlockNumber)
+    }
+
+    /// Check the bytecode file that belongs to this history.
+    #[cfg(feature = "ethrexdb")]
+    pub fn verify_code(&self, code_slab: &Path) -> Result<(), StoreError> {
+        crate::store::verify_code_slab(self.view.as_ref(), code_slab, &Default::default())
+    }
+
     /// The history in a view of an open database.
     pub(crate) fn over(view: Arc<dyn StorageReadView>) -> Self {
         Self {

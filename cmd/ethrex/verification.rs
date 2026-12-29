@@ -179,7 +179,8 @@ fn perform(store: &Store, record: &Verification, check: Check) -> Outcome {
         Check::Structure => {
             // The other methods made the history themselves.
             if record.method == Method::Clone {
-                store.check_history_to(number, hash, record.history_from)?;
+                let from = record.history_from.zip(record.history_earliest);
+                store.check_history_to(number, hash, from)?;
             }
             store.check_structure()?;
             Ok(Some((number, hash)))
@@ -269,26 +270,47 @@ pub fn start_failed_on_a_snapshot() -> bool {
     FAILED_START.load(Ordering::Relaxed)
 }
 
-/// A start failed. If its database is a snapshot whose files were not all checked yet, they are what is
-/// wrong, unless the error is about this machine. Then no start could get to the checks.
+/// A start failed. If its database is a snapshot whose files were not all checked yet, look whether they
+/// are the reason, as no start would get to the checks then. A setting or this machine can be the reason as
+/// well, so the data is only given up for what is wrong in it. This takes minutes on Mainnet.
 pub fn blame_snapshot(datadir: &Path, error: &str) {
-    if ethrex_storage::mentions_local_failure(error) {
-        return;
-    }
     let Ok(Some(mut record)) = Verification::read(datadir) else {
         return;
     };
     if record.method != Method::Clone
         || record.failed.is_some()
         || record.has_passed(Check::Structure)
+        || ethrex_storage::mentions_local_failure(error)
     {
         return;
     }
-    record.failed = Some(format!("the node could not start with it: {error}"));
+    warn!("The start failed. Checking the files of the snapshot that it used");
+    let wrong = match check_files(datadir) {
+        Ok(()) => {
+            warn!(
+                "The files of the snapshot are fine, so it is kept. The reason is something else"
+            );
+            return;
+        }
+        Err(err) if err.is_local_failure() => {
+            warn!("Could not check the files of the snapshot: {err}");
+            return;
+        }
+        Err(err) => err,
+    };
+    record.failed = Some(format!("the node could not start with it: {wrong}"));
     match record.write(datadir) {
         Ok(()) => FAILED_START.store(true, Ordering::Relaxed),
         Err(err) => warn!("Could not note that the snapshot is wrong: {err}"),
     }
+}
+
+/// History and bytecode, which a start reads before anything else. Their own files, whatever the settings
+/// say.
+fn check_files(datadir: &Path) -> Result<(), StoreError> {
+    use ethrex_storage::{ETHREXDB_CODE_FILENAME, offline_import::HistoryArchive};
+    ethrex_storage::verify_pure_rust_history_readonly(datadir)?;
+    HistoryArchive::open(datadir)?.verify_code(&datadir.join(ETHREXDB_CODE_FILENAME))
 }
 
 /// Whether the node has to use snap sync, because the state that it had downloaded was wrong. This
