@@ -79,8 +79,8 @@ A crash between any of these steps leads to the same end.
 
 A database without a record is used as before. With `--verify-database` its operator asks for the same
 checks: the start writes a record for the state on disk, and the gate closes until they have passed. Before
-it opens the database, it notes the request in `verification.request`, so that a start that fails in between
-does not lose it. That happens once, and goes on after a restart, also without the option. A validator on that node does not
+it changes anything, it notes the request in `verification.request`, so that a start that fails or is killed
+after that does not lose it. One that ends before has changed nothing, and has to be asked again. That happens once, and goes on after a restart, also without the option. A validator on that node does not
 attest meanwhile. If a reorg replaces that block before it is final, the verification begins again with the
 state that is on disk then. The checks need 64 blocks after the state on disk, some of which the start may execute
 again, and finality for its block. On Mainnet expect up to about 13 minutes, and longer on a slow machine.
