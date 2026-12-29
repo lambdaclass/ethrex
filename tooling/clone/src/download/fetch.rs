@@ -17,10 +17,11 @@ const ATTEMPTS: u32 = 8;
 const FIRST_DELAY: Duration = Duration::from_millis(500);
 const MAX_DELAY: Duration = Duration::from_secs(30);
 
-/// Run `work` until it succeeds, retrying what may pass.
+/// Run `work` until it succeeds, retrying what may pass, but never waiting beyond `until`.
 pub(super) fn with_retry<T>(
     name: &str,
     stop: &AtomicBool,
+    until: Option<Instant>,
     work: impl Fn() -> Result<T, FetchError>,
 ) -> Result<T, FetchError> {
     let mut delay = FIRST_DELAY;
@@ -29,19 +30,25 @@ pub(super) fn with_retry<T>(
             Ok(result) => return Ok(result),
             Err(err) => err,
         };
-        if !err.retry || attempt == ATTEMPTS || stop.load(Ordering::Relaxed) {
-            return Err(FetchError {
-                message: format!("{name}: {} (attempt {attempt})", err.message),
-                ..err
-            });
-        }
         // Spread workers out so that they do not return together.
         let nanos = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |now| now.subsec_nanos());
         let wait = delay.mul_f64(0.5 + f64::from(nanos % 1_000) / 2_000.0);
-        // Workers whose download was given up must not hold it.
         let end = Instant::now() + err.after.unwrap_or(wait);
+        let late = until.is_some_and(|until| end >= until);
+        if !err.retry || attempt == ATTEMPTS || stop.load(Ordering::Relaxed) || late {
+            let late = if err.retry && late {
+                ", out of time"
+            } else {
+                ""
+            };
+            return Err(FetchError {
+                message: format!("{name}: {} (attempt {attempt}{late})", err.message),
+                ..err
+            });
+        }
+        // Workers whose download was given up must not hold it.
         while Instant::now() < end && !stop.load(Ordering::Relaxed) {
             std::thread::sleep(
                 end.saturating_duration_since(Instant::now())
@@ -61,7 +68,7 @@ pub(super) fn get_with_retry(
     stop: &AtomicBool,
     check: impl Fn(&[u8]) -> Result<(), FetchError>,
 ) -> Result<Vec<u8>, FetchError> {
-    with_retry(name, stop, || {
+    with_retry(name, stop, source.deadline(), || {
         let data = source.get(name, limit)?;
         check(&data).map(|()| data)
     })

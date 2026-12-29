@@ -32,7 +32,10 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
@@ -564,9 +567,15 @@ impl Drop for Node {
     }
 }
 
+/// A port nobody uses. They come from below the range the kernel takes ports for outgoing
+/// connections from: one of those could otherwise get it before the node binds it.
 fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    (0..12_000)
+        .map(|_| std::process::id().wrapping_add(NEXT.fetch_add(1, Relaxed)) % 12_000)
+        .map(|offset| 20_000 + offset as u16)
+        .find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .expect("a free port")
 }
 
 /// Start `ethrex` as an operator would and wait for its enode.
@@ -1994,7 +2003,7 @@ async fn a_node_that_cannot_clone_uses_snap_sync() {
         fs::write(manual.join(name), "mine").unwrap();
         fs::remove_dir_all(chain.path("manual/chain-1729")).ok();
         drop(start(&chain, "manual", &auto(&server)));
-        assert!(log(&chain, "manual").contains("did not make is in the way"));
+        assert!(log(&chain, "manual").contains("--syncmode auto did not make it"));
         assert_eq!(fs::read(manual.join("node.key")).unwrap(), b"mine");
     }
     // What the startup refuses is refused before a download.
@@ -2047,6 +2056,64 @@ async fn a_node_does_not_start_from_an_old_snapshot() {
     assert!(log(&chain, "older").contains("not clearly faster"));
 }
 
+/// A process that stops gives up its lock on the datadir before its threads end. It must not
+/// replace the datadir any more, which another process may already use.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_node_does_not_replace_the_datadir() {
+    use ethrex_clone::bootstrap::{Fresh, Outcome, Settings, run};
+    let chain = Fixture::recent(TAIL + 1).await;
+    let server = chain.forge("honest", async |_| {}).await;
+    sign(&chain, "honest", 0);
+    let datadir = chain.path("node/chain-1729");
+    fs::create_dir_all(&datadir).unwrap();
+    fs::write(datadir.join(ethrex_storage::DATADIR_LOCK_FILENAME), "").unwrap();
+    let settings = Settings {
+        url: server,
+        key: TRUSTED_KEY.into(),
+        beacon_urls: Vec::new(),
+        max_age_hours: 24,
+        snap_sync_seconds: None,
+    };
+    let exchange = std::sync::Mutex::new(());
+    let fresh = Fresh {
+        datadir: &datadir,
+        genesis: &chain.genesis,
+        data_epoch: Some(COMPILED_DATA_EPOCH.into()),
+        epoch_requested: false,
+        exchange: &exchange,
+    };
+    let marker = staging(&chain, "node").join("publishing");
+    let clone = |meanwhile: &dyn Fn()| {
+        let turn = exchange.lock().unwrap();
+        std::thread::scope(|scope| {
+            let clone = scope.spawn(|| run(&settings, &fresh, &|_| {}));
+            // Everything is checked, and only the exchange is missing.
+            while !marker.exists() {
+                assert!(!clone.is_finished(), "{:?}", clone.join());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!clone.is_finished());
+            assert!(!datadir.join("ethrexdb.dat").exists());
+            meanwhile();
+            drop(turn);
+            clone.join().unwrap()
+        })
+    };
+    // Another process made a database. It stays, and all of the snapshot goes.
+    let other = datadir.join("ethrexdb.dat");
+    let outcome = clone(&|| fs::write(&other, "other").unwrap());
+    assert!(matches!(outcome, Outcome::SnapSync(_)), "{outcome:?}");
+    assert_eq!(fs::read(&other).unwrap(), b"other");
+    assert!(!staging(&chain, "node").exists());
+    fs::remove_file(&other).unwrap();
+
+    let outcome = clone(&|| {});
+    assert!(matches!(outcome, Outcome::Cloned(_)), "{outcome:?}");
+    assert!(!staging(&chain, "node").exists());
+    assert!(datadir.join("ethrexdb.dat").exists());
+}
+
 /// A process that is killed or stopped at any point leaves nothing half done.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_survives_interruptions_of_its_start() {
@@ -2070,8 +2137,7 @@ async fn a_node_survives_interruptions_of_its_start() {
     );
     let seen = Arc::new(AtomicUsize::new(0));
     let server = {
-        let (stall, refuse, seen, objects) =
-            (stall.clone(), refuse.clone(), seen.clone(), objects.clone());
+        let (stall, refuse, seen, objects) = (stall.clone(), refuse.clone(), seen.clone(), objects);
         respond(move |path| {
             if path[1..] == held && seen.fetch_add(1, Ordering::SeqCst) > 0 {
                 while stall.load(Ordering::SeqCst) {

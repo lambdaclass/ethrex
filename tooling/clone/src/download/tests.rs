@@ -11,6 +11,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Instant,
 };
 
 type Handler = dyn Fn(&str, usize, &mut TcpStream) -> std::io::Result<()> + Send + Sync;
@@ -106,6 +107,25 @@ fn hopeless_answers_stop_at_once() {
         let err = hashed(&format!("{address}{base}"), &id, 1).unwrap_err();
         assert!(!err.retry, "{err}");
         assert_eq!(requests.load(Ordering::SeqCst), index + 1);
+    }
+}
+
+/// Neither the server nor the growing pauses between attempts hold a request beyond its deadline.
+#[test]
+fn no_pause_outlasts_the_deadline() {
+    for header in ["Retry-After: 50\r\n", ""] {
+        let address = serve(move |_, _, stream| {
+            write!(
+                stream,
+                "HTTP/1.1 503 Service Unavailable\r\n{header}Content-Length: 0\r\n\r\n"
+            )
+        });
+        let start = Instant::now();
+        let source = HttpSource::new(&address).unwrap();
+        let source = source.until(start + Duration::from_secs(2));
+        let stop = AtomicBool::new(false);
+        fetch::get_hashed(&source, &digest(b"x"), 1, None, &stop).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(4));
     }
 }
 

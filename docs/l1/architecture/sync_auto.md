@@ -65,8 +65,8 @@ started again with an empty datadir and `--trustless`.
 Everything happens in `.ethrex-clone-download-<name>` next to the datadir, which only its owner can
 enter. The finished database replaces the datadir with one exchange of two directories. The node key
 and other files are copied before, and open sockets move after it. The lock file stays the same file,
-so the datadir is locked all the time. So at any moment the datadir is
-either as it was or complete.
+so the datadir is locked all the time. A node that is told to stop allows no exchange any more, since
+its lock ends before its threads do. So at any moment the datadir is either as it was or complete.
 
 | Event | Then |
 |---|---|

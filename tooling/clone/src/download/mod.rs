@@ -294,6 +294,9 @@ impl Trust {
     }
 }
 
+/// How the names of unfinished files in a staging directory start.
+const TEMPORARY: &str = ".ethrex-clone-tmp-";
+
 /// Private working directory next to the destination, held by one process at a time.
 struct Staging {
     path: PathBuf,
@@ -329,8 +332,15 @@ impl Staging {
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-            .open(&lock_path)?;
+            // Neither follow a link nor wait for the other end of a pipe.
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+            .open(&lock_path)
+            .with_context(|| format!("open {}", lock_path.display()))?;
+        ensure!(
+            lock.metadata()?.is_file(),
+            "{} is not a file",
+            lock_path.display()
+        );
         lock.try_lock()
             .map_err(|_| anyhow!("another download into this destination is running"))?;
         // The previous holder may have deleted the directory just before the lock was taken.
@@ -356,7 +366,9 @@ impl Staging {
 
     /// Replace a small file so that a crash leaves the old or the new contents.
     fn write(&self, name: &str, text: &str) -> Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(&self.path)?;
+        let mut file = tempfile::Builder::new()
+            .prefix(TEMPORARY)
+            .tempfile_in(&self.path)?;
         file.write_all(text.as_bytes())?;
         file.as_file().sync_all()?;
         file.persist(self.join(name))?;
