@@ -694,6 +694,9 @@ fn crash_matrix_child() {
         let (store, blockchain) = boot(&dir).await;
         run_steps(&store, &blockchain, &chains, case.shape.setup).await;
         store.wait_for_persistence_idle().await.unwrap();
+        // A checkpoint of the setup flushes block data too. Stalled there, the worker would never get to
+        // the block that the workload waits for.
+        store.wait_for_inline_merkle_v2_checkpoints_for_test().await;
         arm();
         run_steps(&store, &blockchain, &chains, case.shape.workload).await;
         store.wait_for_persistence_idle().await.unwrap();
