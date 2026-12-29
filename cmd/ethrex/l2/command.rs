@@ -1,6 +1,6 @@
 use crate::{
     cli::remove_db,
-    initializers::{init_l1, init_store, init_tracing},
+    initializers::{init_l1, init_store, init_tracing, with_shutdown},
     l2::{
         self,
         deployer::{DeployerOptions, deploy_l1_contracts},
@@ -476,150 +476,158 @@ impl Command {
                 )
                 .await?;
 
-                let chain_id = store.get_chain_config().chain_id;
+                let reconstructed = async {
+                    let chain_id = store.get_chain_config().chain_id;
 
-                let rollup_store =
-                    StoreRollup::new(&store_path.join("rollup_store"), rollup_store_type)?;
-                rollup_store
-                    .init()
-                    .await
-                    .wrap_err("Failed to init rollup store")?;
+                    let rollup_store =
+                        StoreRollup::new(&store_path.join("rollup_store"), rollup_store_type)?;
+                    rollup_store
+                        .init()
+                        .await
+                        .wrap_err("Failed to init rollup store")?;
 
-                // Iterate over each blob
-                let files: Vec<std::fs::DirEntry> = read_dir(blobs_dir)?.try_collect()?;
-                for (file_number, file) in files
-                    .into_iter()
-                    .sorted_by_key(|f| f.file_name())
-                    .enumerate()
-                {
-                    let batch_number = file_number as u64 + 1;
-                    let blob = std::fs::read(file.path())?;
+                    // Iterate over each blob
+                    let files: Vec<std::fs::DirEntry> = read_dir(blobs_dir)?.try_collect()?;
+                    for (file_number, file) in files
+                        .into_iter()
+                        .sorted_by_key(|f| f.file_name())
+                        .enumerate()
+                    {
+                        let batch_number = file_number as u64 + 1;
+                        let blob = std::fs::read(file.path())?;
 
-                    if blob.len() != BYTES_PER_BLOB {
-                        eyre::bail!(
-                            "{} has {} bytes, and a blob has {BYTES_PER_BLOB}",
-                            file.path().display(),
-                            blob.len()
-                        );
-                    }
-
-                    let blob = bytes_from_blob(blob.into());
-
-                    // Decode blocks
-                    let blocks_count = u64::from_be_bytes(
-                        blob[0..8].try_into().expect("Failed to get blob length"),
-                    );
-
-                    let mut buf = &blob[8..];
-                    let mut blocks = Vec::new();
-                    for _ in 0..blocks_count {
-                        let (mut item, rest) = Block::decode_unfinished(buf)?;
-                        // Batch blobs published by older ethrex versions carry the
-                        // legacy omitted-withdrawals body shape, which block
-                        // validation now rejects. The published history is
-                        // immutable, so normalize on read.
-                        normalize_legacy_withdrawals(&item.header, &mut item.body);
-                        blocks.push(item);
-                        buf = rest;
-                    }
-
-                    // Decode fee configs
-                    let mut fee_configs = Vec::new();
-
-                    for _ in 0..blocks_count {
-                        let (consumed, fee_config) = FeeConfig::decode(buf)?;
-                        fee_configs.push(fee_config);
-                        buf = &buf[consumed..];
-                    }
-
-                    // Create blockchain to execute blocks
-                    let blockchain_type =
-                        ethrex_blockchain::BlockchainType::L2(L2Config::default());
-                    let opts = BlockchainOptions {
-                        r#type: blockchain_type,
-                        ..Default::default()
-                    };
-                    let blockchain = Blockchain::new(store.clone(), opts);
-
-                    for (i, block) in blocks.iter().enumerate() {
-                        // Update blockchain with the block's fee config
-                        let fee_config = fee_configs
-                            .get(i)
-                            .cloned()
-                            .ok_or_eyre("Fee config not found for block")?;
-
-                        let BlockchainType::L2(l2_config) = &blockchain.options.r#type else {
-                            panic!("Invalid blockchain type. Expected L2.");
-                        };
-
-                        {
-                            let Ok(mut fee_config_guard) = l2_config.fee_config.write() else {
-                                panic!("Fee config lock was poisoned.");
-                            };
-
-                            *fee_config_guard = fee_config;
+                        if blob.len() != BYTES_PER_BLOB {
+                            eyre::bail!(
+                                "{} has {} bytes, and a blob has {BYTES_PER_BLOB}",
+                                file.path().display(),
+                                blob.len()
+                            );
                         }
 
-                        // Execute block
-                        blockchain.add_block_pipeline(block.clone(), None)?;
+                        let blob = bytes_from_blob(blob.into());
 
-                        // Add fee config to rollup store
-                        rollup_store
-                            .store_fee_config_by_block(block.hash(), fee_config)
-                            .await?;
-
-                        info!(
-                            "Added block {} with hash {:#x}",
-                            block.header.number,
-                            block.hash(),
+                        // Decode blocks
+                        let blocks_count = u64::from_be_bytes(
+                            blob[0..8].try_into().expect("Failed to get blob length"),
                         );
+
+                        let mut buf = &blob[8..];
+                        let mut blocks = Vec::new();
+                        for _ in 0..blocks_count {
+                            let (mut item, rest) = Block::decode_unfinished(buf)?;
+                            // Batch blobs published by older ethrex versions carry the
+                            // legacy omitted-withdrawals body shape, which block
+                            // validation now rejects. The published history is
+                            // immutable, so normalize on read.
+                            normalize_legacy_withdrawals(&item.header, &mut item.body);
+                            blocks.push(item);
+                            buf = rest;
+                        }
+
+                        // Decode fee configs
+                        let mut fee_configs = Vec::new();
+
+                        for _ in 0..blocks_count {
+                            let (consumed, fee_config) = FeeConfig::decode(buf)?;
+                            fee_configs.push(fee_config);
+                            buf = &buf[consumed..];
+                        }
+
+                        // Create blockchain to execute blocks
+                        let blockchain_type =
+                            ethrex_blockchain::BlockchainType::L2(L2Config::default());
+                        let opts = BlockchainOptions {
+                            r#type: blockchain_type,
+                            ..Default::default()
+                        };
+                        let blockchain = Blockchain::new(store.clone(), opts);
+
+                        for (i, block) in blocks.iter().enumerate() {
+                            // Update blockchain with the block's fee config
+                            let fee_config = fee_configs
+                                .get(i)
+                                .cloned()
+                                .ok_or_eyre("Fee config not found for block")?;
+
+                            let BlockchainType::L2(l2_config) = &blockchain.options.r#type else {
+                                panic!("Invalid blockchain type. Expected L2.");
+                            };
+
+                            {
+                                let Ok(mut fee_config_guard) = l2_config.fee_config.write() else {
+                                    panic!("Fee config lock was poisoned.");
+                                };
+
+                                *fee_config_guard = fee_config;
+                            }
+
+                            // Execute block
+                            blockchain.add_block_pipeline(block.clone(), None)?;
+
+                            // Add fee config to rollup store
+                            rollup_store
+                                .store_fee_config_by_block(block.hash(), fee_config)
+                                .await?;
+
+                            info!(
+                                "Added block {} with hash {:#x}",
+                                block.header.number,
+                                block.hash(),
+                            );
+                        }
+                        // Apply fork choice
+                        let latest_hash_on_batch =
+                            blocks.last().ok_or_eyre("Batch is empty")?.hash();
+                        apply_fork_choice(
+                            &store,
+                            latest_hash_on_batch,
+                            latest_hash_on_batch,
+                            latest_hash_on_batch,
+                            None,
+                        )
+                        .await?;
+
+                        // Prepare batch sealing
+                        let blob = blobs_bundle::blob_from_bytes(Bytes::copy_from_slice(&blob))
+                            .expect(
+                                "Failed to create blob from bytes; blob was just read from file",
+                            );
+
+                        let wrapper_version = if let Some(activated) = osaka_activated
+                            && !activated
+                        {
+                            None
+                        } else {
+                            Some(1)
+                        };
+
+                        let blobs_bundle =
+                            BlobsBundle::create_from_blobs(&vec![blob], wrapper_version)?;
+
+                        let batch = get_batch(
+                            &store,
+                            &blocks,
+                            U256::from(batch_number),
+                            None,
+                            blobs_bundle,
+                            chain_id,
+                        )
+                        .await?;
+
+                        // Seal batch
+                        rollup_store.seal_batch(batch).await?;
+
+                        // Create checkpoint
+                        let checkpoint_path =
+                            store_path.join(format!("checkpoint_batch_{batch_number}"));
+                        store.create_checkpoint(&checkpoint_path)?;
+
+                        info!("Sealed batch {batch_number}.");
                     }
-                    // Apply fork choice
-                    let latest_hash_on_batch = blocks.last().ok_or_eyre("Batch is empty")?.hash();
-                    apply_fork_choice(
-                        &store,
-                        latest_hash_on_batch,
-                        latest_hash_on_batch,
-                        latest_hash_on_batch,
-                        None,
-                    )
-                    .await?;
-
-                    // Prepare batch sealing
-                    let blob = blobs_bundle::blob_from_bytes(Bytes::copy_from_slice(&blob))
-                        .expect("Failed to create blob from bytes; blob was just read from file");
-
-                    let wrapper_version = if let Some(activated) = osaka_activated
-                        && !activated
-                    {
-                        None
-                    } else {
-                        Some(1)
-                    };
-
-                    let blobs_bundle =
-                        BlobsBundle::create_from_blobs(&vec![blob], wrapper_version)?;
-
-                    let batch = get_batch(
-                        &store,
-                        &blocks,
-                        U256::from(batch_number),
-                        None,
-                        blobs_bundle,
-                        chain_id,
-                    )
-                    .await?;
-
-                    // Seal batch
-                    rollup_store.seal_batch(batch).await?;
-
-                    // Create checkpoint
-                    let checkpoint_path =
-                        store_path.join(format!("checkpoint_batch_{batch_number}"));
-                    store.create_checkpoint(&checkpoint_path)?;
-
-                    info!("Sealed batch {batch_number}.");
+                    Ok(())
                 }
+                .await;
+                with_shutdown(&store, reconstructed).await?;
             }
             Command::RevertBatch {
                 batch,
@@ -661,64 +669,72 @@ impl Command {
                 } else {
                     None
                 };
-                // Without a contract there is nothing to call, whatever signers there are: they can
-                // come from the environment without the user knowing.
-                let contract_address = contract_address.filter(|_| !local_only);
-                let owner_contract_options =
-                    contract_address
-                        .filter(|_| pause_contracts)
+                let reverted = async {
+                    // Without a contract there is nothing to call, whatever signers there are: they can
+                    // come from the environment without the user knowing.
+                    let contract_address = contract_address.filter(|_| !local_only);
+                    let owner_contract_options =
+                        contract_address
+                            .filter(|_| pause_contracts)
+                            .map(|contract_address| ContractCallOptions {
+                                contract_address,
+                                private_key: owner_private_key,
+                                remote_signer_public_key: owner_remote_signer_public_key,
+                                remote_signer_url: owner_remote_signer_url,
+                                rpc_url: rpc_url.clone(),
+                            });
+                    let sequencer_contract_options = contract_address
+                        .filter(|_| {
+                            sequencer_private_key.is_some()
+                                || sequencer_remote_signer_public_key.is_some()
+                        })
                         .map(|contract_address| ContractCallOptions {
                             contract_address,
-                            private_key: owner_private_key,
-                            remote_signer_public_key: owner_remote_signer_public_key,
-                            remote_signer_url: owner_remote_signer_url,
-                            rpc_url: rpc_url.clone(),
+                            private_key: sequencer_private_key,
+                            remote_signer_public_key: sequencer_remote_signer_public_key,
+                            remote_signer_url: sequencer_remote_signer_url,
+                            rpc_url,
                         });
-                let sequencer_contract_options = contract_address
-                    .filter(|_| {
-                        sequencer_private_key.is_some()
-                            || sequencer_remote_signer_public_key.is_some()
-                    })
-                    .map(|contract_address| ContractCallOptions {
-                        contract_address,
-                        private_key: sequencer_private_key,
-                        remote_signer_public_key: sequencer_remote_signer_public_key,
-                        remote_signer_url: sequencer_remote_signer_url,
-                        rpc_url,
-                    });
-                if let Some(contract_opts) = owner_contract_options.as_ref() {
-                    info!("Pausing OnChainProposer contract");
-                    contract_opts
-                        .call_contract(PAUSE_CONTRACT_SELECTOR, vec![])
-                        .await?;
-                    info!("Paused OnChainProposer contract");
-                }
-                if let Some(contract_opts) = sequencer_contract_options.as_ref() {
-                    info!("Doing revert on OnChainProposer...");
-                    contract_opts
-                        .call_contract(REVERT_BATCH_SELECTOR, vec![Value::Uint(batch.into())])
-                        .await?;
-                    info!("Reverted batch {batch} on OnChainProposer")
-                } else if local_only {
-                    info!("Only reverting this node's databases, not updating contract.");
-                } else {
-                    info!("Private key not given, not updating contract.");
-                }
+                    if let Some(contract_opts) = owner_contract_options.as_ref() {
+                        info!("Pausing OnChainProposer contract");
+                        contract_opts
+                            .call_contract(PAUSE_CONTRACT_SELECTOR, vec![])
+                            .await?;
+                        info!("Paused OnChainProposer contract");
+                    }
+                    if let Some(contract_opts) = sequencer_contract_options.as_ref() {
+                        info!("Doing revert on OnChainProposer...");
+                        contract_opts
+                            .call_contract(REVERT_BATCH_SELECTOR, vec![Value::Uint(batch.into())])
+                            .await?;
+                        info!("Reverted batch {batch} on OnChainProposer")
+                    } else if local_only {
+                        info!("Only reverting this node's databases, not updating contract.");
+                    } else {
+                        info!("Private key not given, not updating contract.");
+                    }
 
-                info!("Deleting the batches after {batch} from rollup store...");
-                rollup_store.revert_to_batch(batch).await?;
-                info!("Succesfully deleted the batches after {batch} from rollup store");
+                    info!("Deleting the batches after {batch} from rollup store...");
+                    rollup_store.revert_to_batch(batch).await?;
+                    info!("Succesfully deleted the batches after {batch} from rollup store");
 
-                if let Some((store, last_kept_header)) = store {
-                    delete_blocks_after(&store, &last_kept_header).await?;
+                    if let Some((store, last_kept_header)) = &store {
+                        delete_blocks_after(store, last_kept_header).await?;
+                    }
+
+                    if let Some(contract_opts) = owner_contract_options {
+                        info!("Unpausing OnChainProposer contract");
+                        contract_opts
+                            .call_contract(UNPAUSE_CONTRACT_SELECTOR, vec![])
+                            .await?;
+                        info!("Unpaused OnChainProposer contract");
+                    }
+                    Ok(())
                 }
-
-                if let Some(contract_opts) = owner_contract_options {
-                    info!("Unpausing OnChainProposer contract");
-                    contract_opts
-                        .call_contract(UNPAUSE_CONTRACT_SELECTOR, vec![])
-                        .await?;
-                    info!("Unpaused OnChainProposer contract");
+                .await;
+                match &store {
+                    Some((store, _)) => with_shutdown(store, reverted).await?,
+                    None => reverted?,
                 }
             }
             Command::Pause {
@@ -829,20 +845,26 @@ async fn open_store_with_block(
         return Err(eyre::eyre!("Network not provided"));
     };
     let store = init_store(datadir, network.get_genesis()?).await?;
-    let Some(header) = store.get_block_header(block_number)? else {
-        return Err(eyre::eyre!(
-            "Block {block_number}, the last one of the batch, isn't in the blockchain store. Nothing was changed"
-        ));
+    let found = || {
+        let Some(header) = store.get_block_header(block_number)? else {
+            return Err(eyre::eyre!(
+                "Block {block_number}, the last one of the batch, isn't in the blockchain store. Nothing was changed"
+            ));
+        };
+        let hash = header.hash();
+        if let Some(sealed_hash) = sealed_hash
+            && sealed_hash != hash
+        {
+            return Err(eyre::eyre!(
+                "Block {block_number} is {hash:#x} in the blockchain store, and the batch was sealed with {sealed_hash:#x}. Nothing was changed"
+            ));
+        }
+        Ok(header)
     };
-    let hash = header.hash();
-    if let Some(sealed_hash) = sealed_hash
-        && sealed_hash != hash
-    {
-        return Err(eyre::eyre!(
-            "Block {block_number} is {hash:#x} in the blockchain store, and the batch was sealed with {sealed_hash:#x}. Nothing was changed"
-        ));
+    match found() {
+        Ok(header) => Ok((store, header)),
+        Err(error) => with_shutdown(&store, Err(error)).await,
     }
-    Ok((store, header))
 }
 
 /// Makes `last_kept` the head and then deletes the blocks after it.

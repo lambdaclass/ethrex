@@ -1575,8 +1575,10 @@ impl L1Committer {
                 self.create_checkpoint(checkpointee, &path, head).await?;
             // The latest states of a store are kept in memory only. A checkpoint is never
             // reorged, so write its head's state too and don't re-execute blocks to open it.
-            new_store.commit_state_root_to_disk(head.state_root).await?;
-            new_store.shutdown().await?;
+            let committed = new_store.commit_state_root_to_disk(head.state_root).await;
+            let closed = new_store.shutdown().await;
+            committed?;
+            closed?;
         }
         {
             let _lock = lock_closed_store(&path).await?;
