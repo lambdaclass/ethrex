@@ -244,13 +244,41 @@ fn many_small_files_are_downloaded() -> Result<()> {
             .count();
         MOST_OPEN.fetch_max(open, Ordering::SeqCst);
         SYNCS.fetch_add(1, Ordering::SeqCst);
+        // So slow that the regular syncs overlap with files being completed.
+        std::thread::sleep(std::time::Duration::from_millis(100));
         Ok(())
     };
     fetch::download_with(&source, tmp.path(), &files, None, JOBS, None, sync)?;
     assert!(fetch::is_intact(tmp.path(), &files)?);
     assert!(SYNCS.load(Ordering::SeqCst) >= files.len());
     let most = MOST_OPEN.load(Ordering::SeqCst);
-    assert!((1..=JOBS + 1).contains(&most), "{most} files were open");
+    assert!((1..=JOBS + 2).contains(&most), "{most} files were open");
+    Ok(())
+}
+
+/// What a failed download has written is synced as well.
+#[test]
+fn a_failed_download_syncs_what_it_has() -> Result<()> {
+    static SYNCS: AtomicUsize = AtomicUsize::new(0);
+    let contents = vec![7; CHUNK + 5];
+    let files = [Sidecar {
+        name: "big".into(),
+        bytes: contents.len() as u64,
+        chunks: contents.chunks(CHUNK).map(digest).collect(),
+    }];
+    let first = format!("/{}", files[0].chunks[0]);
+    let address = serve(move |path, _, stream| match path == first {
+        true => reply(stream, "200 OK", &contents[..CHUNK]),
+        false => reply(stream, "404 Not Found", b""),
+    });
+    let source = HttpSource::new(&address)?;
+    let tmp = tempfile::tempdir()?;
+    let result = fetch::download_with(&source, tmp.path(), &files, None, 1, None, |_| {
+        SYNCS.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    assert!(format!("{:#}", result.unwrap_err()).contains("404"));
+    assert!(SYNCS.load(Ordering::SeqCst) > 0);
     Ok(())
 }
 
@@ -272,9 +300,13 @@ fn a_late_write_error_stops_the_download() -> Result<()> {
     let source = HttpSource::new(&address)?;
     let tmp = tempfile::tempdir()?;
     let get = |sync| fetch::download_with(&source, tmp.path(), &files, None, 4, None, sync);
-    let err = get(|_| match SYNCS.fetch_add(1, Ordering::SeqCst) {
-        0 => Err(std::io::Error::other("the disk is broken")),
-        _ => Ok(()),
+    let err = get(|file| {
+        // Only after something was written.
+        let is_first = file.metadata()?.len() > 0 && SYNCS.fetch_add(1, Ordering::SeqCst) == 0;
+        match is_first {
+            true => Err(std::io::Error::other("the disk is broken")),
+            false => Ok(()),
+        }
     });
     let err = format!("{:#}", err.unwrap_err());
     assert!(err.contains("write big: the disk is broken"), "{err}");

@@ -31,7 +31,7 @@ const SYNC_EVERY: Duration = Duration::from_secs(2);
 /// The files that are being written. All workers write a file through one handle, because the system
 /// may report a failed write only to the handle that was used for it. The handle stays open until the
 /// last chunk of the file is done and everything is synced. Chunks are handed out in order, so no
-/// more than one file per worker and the next one are open.
+/// more than one file per worker, the next one and the one that is being synced are open.
 struct OpenFiles<'a> {
     dir: &'a Path,
     files: &'a [Sidecar],
@@ -76,15 +76,15 @@ impl OpenFiles<'_> {
 
     /// Sync what is written of the files that are not complete.
     fn sync(&self) -> Result<()> {
-        let all: Vec<_> = {
-            let open_files = self.lock()?;
-            let files = open_files.iter();
-            files
-                .map(|(index, (file, _))| (*index, file.clone()))
-                .collect()
-        };
-        all.into_iter()
-            .try_for_each(|(index, file)| self.sync_one(index, &file))
+        let all: Vec<_> = self.lock()?.keys().copied().collect();
+        for index in all {
+            // One at a time: workers may complete these files and open others meanwhile.
+            let file = self.lock()?.get(&index).map(|(file, _)| file.clone());
+            if let Some(file) = file {
+                self.sync_one(index, &file)?;
+            }
+        }
+        Ok(())
     }
 
     fn sync_one(&self, index: usize, file: &File) -> Result<()> {
@@ -277,6 +277,7 @@ pub(super) fn download_with(
         let file = open(dir, &entry.name)?;
         if file.metadata()?.len() > entry.bytes {
             file.set_len(entry.bytes)?;
+            sync(&file)?;
         }
     }
     let chunks = chunks(files);
@@ -328,10 +329,17 @@ pub(super) fn download_with(
             .collect();
         let (finished, wake) = std::sync::mpsc::channel::<()>();
         scope.spawn(move || {
-            // Completed files are synced by the workers.
-            while let Err(RecvTimeoutError::Timeout) = wake.recv_timeout(SYNC_EVERY) {
+            // Completed files are synced by the workers. After a failure some are not complete.
+            loop {
+                let ended = !matches!(
+                    wake.recv_timeout(SYNC_EVERY),
+                    Err(RecvTimeoutError::Timeout)
+                );
                 if let Err(err) = sync() {
                     fail(err);
+                }
+                if ended {
+                    break;
                 }
             }
         });
