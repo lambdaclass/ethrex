@@ -172,23 +172,31 @@ fn perform(store: &Store, record: &Verification, check: Check) -> Outcome {
     match check {
         Check::Anchor => anchor(store, record),
         Check::Execution => execution(store, number),
-        Check::State => {
-            let checked = match store.check_state() {
-                Ok(checked) => checked,
-                Err(err) if ethrex_storage::merkle_audit::is_wrong_data(&err) => {
-                    return Err(Failure::Wrong(err.to_string()));
-                }
-                Err(err) => return Err(err.into()),
-            };
-            // After a reorg, look again.
-            let on_chain = store.get_canonical_block_hash_sync(checked.0)? == Some(checked.1);
-            Ok((on_chain && checked.0 >= number).then_some(checked))
-        }
+        Check::State => state(store, number),
         Check::Structure => {
             store.check_structure()?;
             Ok(Some((number, hash)))
         }
     }
+}
+
+/// The newest state on disk, which has to be the one of block `first` or of a later one.
+fn state(store: &Store, first: u64) -> Outcome {
+    // This takes minutes, so look first whether the state on disk can count.
+    let on_disk = store.inline_merkle_v2_durable_head_block();
+    if !on_disk.is_some_and(|(on_disk, ..)| on_disk >= first) {
+        return Ok(None);
+    }
+    let checked = match store.check_state() {
+        Ok(checked) => checked,
+        Err(err) if ethrex_storage::merkle_audit::is_wrong_data(&err) => {
+            return Err(Failure::Wrong(err.to_string()));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    // After a reorg, look again.
+    let on_chain = store.get_canonical_block_hash_sync(checked.0)? == Some(checked.1);
+    Ok((on_chain && checked.0 >= first).then_some(checked))
 }
 
 /// The executed blocks of the canonical chain after the first one. Each had the state root,
@@ -319,6 +327,17 @@ mod tests {
         assert!(tries.is_waiting() && tries.pause == LONGEST_PAUSE);
         // It does not make other failures count less.
         assert!(!tries.give_up(false) && !tries.give_up(false) && tries.give_up(false));
+    }
+
+    /// With a state on disk that is older than the record, nothing is computed.
+    #[tokio::test]
+    async fn an_older_state_on_disk_is_not_checked() -> Result<(), StoreError> {
+        let tmp = tempfile::tempdir()?;
+        let mut store = Store::new(tmp.path(), EngineType::EthrexDbPureRust)?;
+        store.add_initial_state(Default::default()).await?;
+        assert!(matches!(state(&store, 0), Ok(Some((0, _)))));
+        assert!(matches!(state(&store, 1), Ok(None)));
+        Ok(())
     }
 
     #[tokio::test]
