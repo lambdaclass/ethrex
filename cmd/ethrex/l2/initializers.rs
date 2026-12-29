@@ -250,12 +250,10 @@ pub(crate) fn refuse_database_under_verification(datadir: &Path) -> eyre::Result
         datadir.display()
     );
     // The request may be in the other half of a database that is being moved.
-    for dir in [Some(datadir), datadir.parent()].into_iter().flatten() {
-        let marker = dir.join(crate::initializers::MIGRATION_MARKER_FILENAME);
-        eyre::ensure!(
-            !marker.try_exists()?,
-            "the migration of a database in {} was interrupted ({}). An L2 neither uses nor deletes it",
-            dir.display(),
+    if let Some(marker) = crate::initializers::interrupted_migration(datadir)? {
+        eyre::bail!(
+            "the migration of the database in {} was interrupted ({}). An L2 neither uses nor deletes it",
+            datadir.display(),
             marker.display()
         );
     }

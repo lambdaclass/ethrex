@@ -3271,21 +3271,29 @@ pub(crate) fn assess_legacy_datadir_migration_prelock(
 ) -> Result<bool, StoreError> {
     use ethrex_storage::MigratingDbState;
 
-    if base_datadir == network_datadir {
-        return Ok(false);
-    }
-    let migration_marker = base_datadir.join(MIGRATION_MARKER_FILENAME);
-    if migration_marker.try_exists().map_err(|e| {
+    // Also if this is the directory that one was moved into: files that belong to it, such as the request for
+    // its verification, can still be in the other one.
+    let migration_marker = interrupted_migration(base_datadir).map_err(|e| {
         StoreError::Custom(format!(
-            "failed to stat migration marker {}: {e}",
-            migration_marker.display()
+            "failed to look for the marker of a migration of {}: {e}",
+            base_datadir.display()
         ))
-    })? {
+    })?;
+    if let Some(migration_marker) = migration_marker {
+        let is_own = migration_marker == base_datadir.join(MIGRATION_MARKER_FILENAME);
+        let target = if is_own {
+            network_datadir
+        } else {
+            base_datadir
+        };
         return Err(StoreError::Custom(format!(
             "interrupted datadir migration marker {} exists; resolve or finish moving database files into {} before restarting",
             migration_marker.display(),
-            network_datadir.display()
+            target.display()
         )));
+    }
+    if base_datadir == network_datadir {
+        return Ok(false);
     }
     let Some(network_dir_name) = network_datadir.file_name().and_then(|n| n.to_str()) else {
         return Err(StoreError::Custom(format!(
@@ -3439,6 +3447,23 @@ pub fn migrate_datadir_if_needed(
 }
 
 pub(crate) const MIGRATION_MARKER_FILENAME: &str = ".ethrex_migration_in_progress";
+
+/// The marker of an interrupted migration out of this datadir, or into it from the directory above.
+pub(crate) fn interrupted_migration(datadir: &Path) -> std::io::Result<Option<PathBuf>> {
+    let own = datadir.join(MIGRATION_MARKER_FILENAME);
+    if own.try_exists()? {
+        return Ok(Some(own));
+    }
+    // A relative path need not name the directory above. One that does not exist yet has one too.
+    let datadir = datadir
+        .canonicalize()
+        .or_else(|_| std::path::absolute(datadir))?;
+    let Some(above) = datadir.parent() else {
+        return Ok(None);
+    };
+    let marker = above.join(MIGRATION_MARKER_FILENAME);
+    Ok(marker.try_exists()?.then_some(marker))
+}
 
 fn is_network_datadir_suffix_name(name: &str) -> bool {
     Network::all_datadir_suffixes().contains(&name)
@@ -4927,6 +4952,31 @@ async fn initialized_destination_takes_precedence_over_a_legacy_base() {
     drop(store);
     std::fs::write(base.path().join("CURRENT"), b"MANIFEST-000001\n").unwrap();
     assert!(!assess_legacy_datadir_migration_prelock(base.path(), &dest, false).unwrap());
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn half_a_migrated_database_is_not_used_from_either_side() {
+    let base = tempfile::tempdir().unwrap();
+    let half = base.path().join("mainnet");
+    std::fs::create_dir(&half).unwrap();
+    let assess = |base: &Path| {
+        assess_legacy_datadir_migration_prelock(base, &base.join("mainnet"), true)
+            .map_err(|err| err.to_string())
+    };
+    assert!(!assess(&half).unwrap());
+    std::fs::write(
+        base.path().join(MIGRATION_MARKER_FILENAME),
+        "target=mainnet\n",
+    )
+    .unwrap();
+    // The files go to the same place, whichever half was given.
+    let into = format!("into {} before", half.display());
+    assert!(assess(base.path()).unwrap_err().contains(&into));
+    assert!(assess(&half).unwrap_err().contains(&into));
+    assert!(assess(&half.join(".")).is_err());
+    assert!(!assess(&half.join("deeper")).unwrap());
 }
 
 #[cfg(test)]

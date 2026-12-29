@@ -2472,6 +2472,24 @@ async fn an_older_database_is_verified_on_request() {
     fs::create_dir(rollup.join("rollup_store")).unwrap();
     failed(run_node(&chain, "rollup", &ask), "belongs to an L2");
     assert!(!Verification::is_requested(&rollup).unwrap());
+    // Also not if it is about to be moved.
+    let old = chain.path("old-rollup");
+    copy_tree(&rollup, &old);
+    failed(run_node(&chain, "old-rollup", &ask), "belongs to an L2");
+    assert!(!Verification::is_requested(&old).unwrap() && !old.join("chain-1729").exists());
+    // Half of a database that was being moved does not start without the other half, which has the request.
+    copy_tree(&chain.path("node"), &chain.path("half"));
+    fs::write(chain.path("half/verification.request"), "").unwrap();
+    fs::write(
+        chain.path("half/.ethrex_migration_in_progress"),
+        "target=chain-1729\n",
+    )
+    .unwrap();
+    failed(
+        run_node(&chain, "half/chain-1729", &[]),
+        "interrupted datadir migration",
+    );
+    assert!(!chain.path("half/chain-1729/chain-1729").exists());
     // Nor does it matter if the head is behind the state, or missing. The start ends after the request here.
     for (name, head) in [("behind", Some(0u64)), ("headless", None)] {
         copy_tree(&chain.path("node"), &chain.path(name));
