@@ -5054,9 +5054,7 @@ impl SnapFlatStaging {
         self.adaptive_shard_wave_width(max_acct_runs, MAX_PARALLEL_ACCOUNT_SCAN_SHARDS)
     }
 
-    /// Populates exact `SubtrieSummary` buckets at depth `max_cache_depth` (clamped to `<= 5`)
-    /// in a single O(1)-RAM pass per shard and propagates bottom-up `depth -> 0` so subsequent
-    /// healing waves update ONLY dirty leaf buckets in O(dirty) time without rescanning shards.
+    /// [`Self::build_account_hash_index_on`] without threads.
     #[cfg(test)]
     pub fn build_account_hash_index(
         &self,
@@ -5065,7 +5063,10 @@ impl SnapFlatStaging {
         self.build_account_hash_index_on(max_cache_depth, None)
     }
 
-    /// [`Self::build_account_hash_index`] on `threads`, or one shard after another without them.
+    /// Populates exact `SubtrieSummary` buckets at depth `max_cache_depth` (clamped to `<= 5`)
+    /// in a single O(1)-RAM pass per shard and propagates bottom-up `depth -> 0` so subsequent
+    /// healing waves update ONLY dirty leaf buckets in O(dirty) time without rescanning shards.
+    /// Scans on `threads`, or one shard after another without them.
     pub(crate) fn build_account_hash_index_on(
         &self,
         max_cache_depth: usize,
