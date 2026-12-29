@@ -107,6 +107,7 @@ pub mod store;
 pub mod trie;
 pub mod trie_handoff;
 pub mod utils;
+pub mod verification;
 pub mod witness_cache;
 
 pub use api::{SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe, StorageStats};

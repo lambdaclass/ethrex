@@ -39,6 +39,7 @@ use crate::{
     rlp::{BlockBodyRLP, BlockHeaderRLP, BlockRLP},
     trie::{BackendTrieDB, classify_trie_key},
     utils::{ChainDataIndex, SnapStateIndex},
+    verification::{Check, Gate, Method, Verification},
     witness_cache::WitnessCache,
 };
 
@@ -3926,6 +3927,7 @@ struct FcuCommitContext {
     early_rows: canonical_staging::EarlyRows,
     /// [`Store::read_only_head_ceiling`].
     canonical_ceiling: Arc<AtomicU64>,
+    gate: Arc<Gate>,
 }
 
 impl FcuCommitContext {
@@ -4755,6 +4757,7 @@ impl Drop for BgFlushGuard {
 pub struct Store {
     /// Path to the database directory.
     db_path: Arc<PathBuf>,
+    gate: Arc<Gate>,
     follower_stop: Option<Arc<tokio::sync::Notify>>,
     /// Anchored directory file descriptor opened once when the Store initializes `db_path`,
     /// allowing subsystems (e.g. keys-only warm-start) to operate on the exact datadir opened
@@ -5662,7 +5665,22 @@ impl Store {
                 "unverified Instant Boot execution failed, stopping follower".into(),
             ));
         }
+        // Once the state is known to be right, so is the result.
+        if self.gate.is_closed()
+            && !self.gate.record().is_some_and(|record| {
+                record.failed.is_none() && record.has_passed(Check::State)
+            })
+        {
+            return Err(StoreError::Custom(
+                "a block failed on a state that is not verified yet".into(),
+            ));
+        }
         Ok(())
+    }
+
+    /// Whether the state of this database has been checked.
+    pub fn verification_gate(&self) -> &Arc<Gate> {
+        &self.gate
     }
 
     pub fn instant_boot_status(&self) -> Option<serde_json::Value> {
@@ -5675,6 +5693,11 @@ impl Store {
         if self.follower_stop.is_some() {
             return Err(StoreError::Custom(
                 "Instant Boot follower cannot build or quote payloads".into(),
+            ));
+        }
+        if self.gate.is_closed() {
+            return Err(StoreError::Custom(
+                "the downloaded state is not verified yet, no payloads are built".into(),
             ));
         }
         Ok(())
@@ -12389,7 +12412,10 @@ impl Store {
         let canonical_ceiling = Arc::new(AtomicU64::new(
             early_rows_ceiling.unwrap_or(canonical_staging::NO_CEILING),
         ));
+        let on_disk = !db_path.as_os_str().is_empty();
+        let gate = Arc::new(Gate::open(on_disk.then_some(db_path.as_path()))?);
         let fcu_commit_ctx = Arc::new(FcuCommitContext {
+            gate: gate.clone(),
             backend: backend.clone(),
             latest_block_header: latest_block_header.clone(),
             recent_headers: recent_headers.clone(),
@@ -12421,6 +12447,7 @@ impl Store {
         });
         let mut store = Self {
             db_path: Arc::new(db_path),
+            gate,
             follower_stop: backend
                 .instant_boot_status()
                 .map(|_| Arc::new(tokio::sync::Notify::new())),
@@ -15211,6 +15238,16 @@ impl Store {
                 .is_some()
                 .then(|| ctx.checkpoint_worker.pause_and_quiesce());
             if let Some(staged) = staged_pivot {
+                // From here on the state of other nodes can be used, also after a crash.
+                let record = Verification::new(Method::SnapSync, &new_head, head_hash);
+                if let Err(err) = ctx.gate.close(record) {
+                    drop(checkpoint_pause);
+                    drop(ctx);
+                    if let Some(cb) = on_commit_finished {
+                        cb(false);
+                    }
+                    return Err(err);
+                }
                 let _gen_guard = FkvTableGenGuard::enter(&ctx.fkv_table_gen);
                 let activated = ctx
                     .backend

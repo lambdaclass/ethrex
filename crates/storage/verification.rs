@@ -1,0 +1,356 @@
+//! Whether a state that came from elsewhere has been checked. See
+//! `docs/l1/architecture/verification_gate.md`.
+//!
+//! Snap sync, a clone and Instant Boot all leave the same record next to the database, before the
+//! state can be used. Until all checks have passed, the node follows the chain without vouching for
+//! it. The record is a file of its own: it does not travel with a snapshot, so nobody inherits the
+//! word of a publisher.
+use crate::{error::StoreError, store::read_datadir_regular_file_safe};
+use ethrex_common::{H256, types::BlockHeader};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::File,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub const VERIFICATION_FILENAME: &str = "verification.json";
+const VERSION: u8 = 1;
+
+/// How the state came here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Method {
+    SnapSync,
+    Clone,
+    InstantBoot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Check {
+    /// The block is on the chain that this node's consensus client calls final.
+    Anchor,
+    /// The state root follows from accounts and slots alone, and so does every stored hash.
+    State,
+    /// Pages, history records and headers.
+    Structure,
+    /// Blocks after it were executed with the right results.
+    Execution,
+}
+
+impl Check {
+    pub const ALL: [Self; 4] = [Self::Anchor, Self::State, Self::Structure, Self::Execution];
+}
+
+/// A check that passed, for the block it looked at: the first one, or one executed on it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Passed {
+    pub check: Check,
+    pub block_number: u64,
+    pub block_hash: H256,
+    pub unix_seconds: u64,
+    /// The program that checked.
+    pub version: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Verification {
+    version: u8,
+    pub method: Method,
+    /// The first block whose state is here.
+    pub block_number: u64,
+    pub block_hash: H256,
+    pub state_root: H256,
+    pub passed: Vec<Passed>,
+    /// Why the data must not be used.
+    pub failed: Option<String>,
+}
+
+impl Verification {
+    pub fn new(method: Method, header: &BlockHeader, hash: H256) -> Self {
+        Self {
+            version: VERSION,
+            method,
+            block_number: header.number,
+            block_hash: hash,
+            state_root: header.state_root,
+            passed: Vec::new(),
+            failed: None,
+        }
+    }
+
+    pub fn has_passed(&self, check: Check) -> bool {
+        self.passed.iter().any(|passed| passed.check == check)
+    }
+
+    pub fn is_verified(&self) -> bool {
+        self.failed.is_none() && Check::ALL.iter().all(|check| self.has_passed(*check))
+    }
+
+    pub fn pass(&mut self, check: Check, block_number: u64, block_hash: H256) {
+        if !self.has_passed(check) {
+            self.passed.push(Passed {
+                check,
+                block_number,
+                block_hash,
+                unix_seconds: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |now| now.as_secs()),
+                version: env!("CARGO_PKG_VERSION").into(),
+            });
+        }
+    }
+
+    /// The record in a datadir. One that cannot be read is an error, never a missing one.
+    pub fn read(datadir: &Path) -> Result<Option<Self>, StoreError> {
+        let Some(raw) = read_datadir_regular_file_safe(datadir, VERIFICATION_FILENAME)? else {
+            return Ok(None);
+        };
+        let unreadable = |why: String| {
+            StoreError::Custom(format!(
+                "cannot tell whether the database in {} was verified, {VERIFICATION_FILENAME}: {why}",
+                datadir.display()
+            ))
+        };
+        let record: Self =
+            serde_json::from_slice(&raw).map_err(|err| unreadable(err.to_string()))?;
+        if record.version != VERSION {
+            return Err(unreadable(format!("unknown version {}", record.version)));
+        }
+        Ok(Some(record))
+    }
+
+    /// Replace the record. After a crash there is the old or the new one.
+    pub fn write(&self, datadir: &Path) -> Result<(), StoreError> {
+        let io = |err: std::io::Error| {
+            StoreError::Custom(format!(
+                "cannot write {VERIFICATION_FILENAME} in {}: {err}",
+                datadir.display()
+            ))
+        };
+        let text = serde_json::to_vec_pretty(self)
+            .map_err(|err| StoreError::Custom(format!("{VERIFICATION_FILENAME}: {err}")))?;
+        let temporary = datadir.join(format!("{VERIFICATION_FILENAME}.tmp"));
+        match std::fs::remove_file(&temporary) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(io(err)),
+            _ => {}
+        }
+        let mut file = File::create_new(&temporary).map_err(io)?;
+        file.write_all(&text).map_err(io)?;
+        file.sync_all().map_err(io)?;
+        std::fs::rename(&temporary, datadir.join(VERIFICATION_FILENAME)).map_err(io)?;
+        File::open(datadir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(io)
+    }
+}
+
+/// The record of an open database. It is closed while a check is missing.
+#[derive(Debug, Default)]
+pub struct Gate {
+    /// Databases in memory have none, and nothing is recorded for them.
+    datadir: Option<PathBuf>,
+    record: Mutex<Option<Verification>>,
+    closed: AtomicBool,
+}
+
+impl Gate {
+    pub(crate) fn open(datadir: Option<&Path>) -> Result<Self, StoreError> {
+        let record = datadir.map(Verification::read).transpose()?.flatten();
+        Ok(Self {
+            datadir: datadir.map(Path::to_owned),
+            closed: AtomicBool::new(record.as_ref().is_some_and(|r| !r.is_verified())),
+            record: Mutex::new(record),
+        })
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub fn record(&self) -> Option<Verification> {
+        self.lock().clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<Verification>> {
+        self.record.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Close the gate for a state that is about to become usable. What was checked before does not
+    /// count for it.
+    pub(crate) fn close(&self, record: Verification) -> Result<(), StoreError> {
+        let Some(datadir) = &self.datadir else {
+            return Ok(());
+        };
+        let mut current = self.lock();
+        self.closed.store(true, Ordering::Release);
+        // If this fails, the state does not become usable, and the old record stays true.
+        if let Err(err) = record.write(datadir) {
+            let closed = current.as_ref().is_some_and(|r| !r.is_verified());
+            self.closed.store(closed, Ordering::Release);
+            return Err(err);
+        }
+        *current = Some(record);
+        Ok(())
+    }
+
+    /// Record a check of the state that began at `origin`. The last one opens the gate. Returns
+    /// whether it is open, and false for a state that has been replaced.
+    pub fn pass(
+        &self,
+        origin: H256,
+        check: Check,
+        block_number: u64,
+        block_hash: H256,
+    ) -> Result<bool, StoreError> {
+        self.change(origin, |record| {
+            record.pass(check, block_number, block_hash)
+        })
+    }
+
+    /// Record that the state that began at `origin` is wrong. The gate stays closed for good.
+    pub fn fail(&self, origin: H256, reason: &str) -> Result<(), StoreError> {
+        self.change(origin, |record| {
+            record.failed.get_or_insert_with(|| reason.to_owned());
+        })
+        .map(drop)
+    }
+
+    fn change(
+        &self,
+        origin: H256,
+        change: impl FnOnce(&mut Verification),
+    ) -> Result<bool, StoreError> {
+        let mut current = self.lock();
+        let (Some(datadir), Some(record)) = (&self.datadir, current.as_mut()) else {
+            return Ok(false);
+        };
+        if record.block_hash != origin {
+            return Ok(false);
+        }
+        let mut next = record.clone();
+        change(&mut next);
+        if next != *record {
+            next.write(datadir)?;
+            *record = next;
+        }
+        let verified = record.is_verified();
+        self.closed.store(!verified, Ordering::Release);
+        Ok(verified)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(number: u64) -> (Verification, H256) {
+        let header = BlockHeader {
+            number,
+            state_root: H256::from_low_u64_be(number + 100),
+            ..Default::default()
+        };
+        let hash = H256::from_low_u64_be(number);
+        (Verification::new(Method::Clone, &header, hash), hash)
+    }
+
+    #[test]
+    fn only_all_checks_open_it() -> Result<(), StoreError> {
+        let tmp = tempfile::tempdir()?;
+        let gate = Gate::open(Some(tmp.path()))?;
+        assert!(!gate.is_closed(), "a database without a record is used");
+        let (record, hash) = block(7);
+        gate.close(record)?;
+        for (index, check) in Check::ALL.into_iter().enumerate() {
+            assert!(gate.is_closed());
+            // A restart at any point changes nothing.
+            let again = Gate::open(Some(tmp.path()))?;
+            assert!(again.is_closed());
+            assert_eq!(again.record(), gate.record());
+            // Twice is not two checks.
+            for _ in 0..2 {
+                let open = gate.pass(hash, check, 9, H256::from_low_u64_be(9))?;
+                assert_eq!(open, index == 3);
+            }
+        }
+        assert!(!gate.is_closed());
+        assert!(!Gate::open(Some(tmp.path()))?.is_closed());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failure_is_for_good() -> Result<(), StoreError> {
+        let tmp = tempfile::tempdir()?;
+        let gate = Gate::open(Some(tmp.path()))?;
+        let (record, hash) = block(7);
+        gate.close(record)?;
+        gate.fail(hash, "wrong root")?;
+        gate.fail(hash, "something later")?;
+        for check in Check::ALL {
+            assert!(!gate.pass(hash, check, 7, hash)?);
+        }
+        let again = Gate::open(Some(tmp.path()))?;
+        assert!(gate.is_closed() && again.is_closed());
+        let failed = again.record().and_then(|record| record.failed);
+        assert_eq!(failed.as_deref(), Some("wrong root"));
+        Ok(())
+    }
+
+    /// A check that ends after another snap sync says nothing about the new state.
+    #[test]
+    fn checks_of_a_replaced_state_do_not_count() -> Result<(), StoreError> {
+        let tmp = tempfile::tempdir()?;
+        let gate = Gate::open(Some(tmp.path()))?;
+        let ((old, old_hash), (new, new_hash)) = (block(7), block(8));
+        gate.close(old)?;
+        for check in Check::ALL {
+            gate.pass(old_hash, check, 7, old_hash)?;
+        }
+        assert!(!gate.is_closed());
+        gate.close(new.clone())?;
+        for check in Check::ALL {
+            assert!(!gate.pass(old_hash, check, 7, old_hash)?);
+        }
+        gate.fail(old_hash, "wrong root")?;
+        assert!(gate.is_closed());
+        assert_eq!(gate.record(), Some(new));
+        assert!(gate.pass(new_hash, Check::State, 8, new_hash).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_record_is_not_a_missing_one() -> Result<(), StoreError> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join(VERIFICATION_FILENAME);
+        let (record, _) = block(7);
+        record.write(tmp.path())?;
+        let text = std::fs::read_to_string(&path)?;
+        for bad in ["", "{}", &text.replace("\"version\": 1", "\"version\": 2")] {
+            std::fs::write(&path, bad)?;
+            assert!(Gate::open(Some(tmp.path())).is_err(), "{bad}");
+        }
+        // What a crash during a change leaves does not matter.
+        std::fs::write(&path, &text)?;
+        std::fs::write(tmp.path().join("verification.json.tmp"), "half")?;
+        assert_eq!(Verification::read(tmp.path())?, Some(record.clone()));
+        record.write(tmp.path())
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_written_changes_nothing() -> Result<(), StoreError> {
+        let tmp = tempfile::tempdir()?;
+        let gate = Gate::open(Some(tmp.path()))?;
+        // Something that cannot be replaced by a file.
+        std::fs::create_dir(tmp.path().join("verification.json.tmp"))?;
+        assert!(gate.close(block(7).0).is_err());
+        assert!(!gate.is_closed());
+        assert_eq!(gate.record(), None);
+        Ok(())
+    }
+}
