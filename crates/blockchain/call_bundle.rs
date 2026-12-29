@@ -247,6 +247,7 @@ impl Blockchain {
         txs: &[(Transaction, Address)],
         options: CallBundleOptions,
     ) -> Result<CallBundleResult, CallBundleError> {
+        self.storage.require_block_production().map_err(internal)?;
         let flag = options.cancelled;
         let has_flag = flag.is_some();
         let is_cancelled = move || {

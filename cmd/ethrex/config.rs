@@ -573,6 +573,8 @@ impl EthrexConfig {
             );
         }
         let ethrexdb = ethrex_storage::EthrexDbConfig {
+            #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+            follower: None,
             cache_bytes: edb.cache_bytes,
             workers: edb.workers,
             io_backend: ethrexdb_io_backend,

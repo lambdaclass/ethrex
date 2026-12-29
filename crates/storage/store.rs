@@ -2215,6 +2215,8 @@ impl EthrexDbIoBackend {
 /// `ETHREX_IRA_ARENA` environment variables always take precedence over values in this struct.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct EthrexDbConfig {
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    pub follower: Option<crate::instant::Follower>,
     /// EthrexDB page cache size in bytes (`ETHREXDB_CACHE_BYTES`).
     pub cache_bytes: Option<usize>,
     /// `io_uring` worker thread count (`ETHREXDB_WORKERS`).
@@ -4753,6 +4755,7 @@ impl Drop for BgFlushGuard {
 pub struct Store {
     /// Path to the database directory.
     db_path: Arc<PathBuf>,
+    follower_stop: Option<Arc<tokio::sync::Notify>>,
     /// Anchored directory file descriptor opened once when the Store initializes `db_path`,
     /// allowing subsystems (e.g. keys-only warm-start) to operate on the exact datadir opened
     /// by this Store without re-resolving `db_path` by pathname.
@@ -5646,6 +5649,37 @@ pub fn tx_locations_merge(
 }
 
 impl Store {
+    pub fn follower_stop_signal(&self) -> Option<Arc<tokio::sync::Notify>> {
+        self.follower_stop.clone()
+    }
+
+    /// An unaudited parent state can make a valid child appear invalid.
+    /// Never poison consensus or persist invalidity based on that execution.
+    pub fn require_verified_invalidity(&self) -> Result<(), StoreError> {
+        if let Some(stop) = &self.follower_stop {
+            stop.notify_one();
+            return Err(StoreError::Custom(
+                "unverified Instant Boot execution failed, stopping follower".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn instant_boot_status(&self) -> Option<serde_json::Value> {
+        self.backend.instant_boot_status()
+    }
+
+    /// An overlay is disposable. Even once its base passes verification the
+    /// node must reopen the published image before it can build.
+    pub fn require_block_production(&self) -> Result<(), StoreError> {
+        if self.follower_stop.is_some() {
+            return Err(StoreError::Custom(
+                "Instant Boot follower cannot build or quote payloads".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Block until the persist worker has fully processed all previously-sent
     /// `Block` messages (staged, trie-layer built, flushed, evicted).
     ///
@@ -9138,6 +9172,7 @@ impl Store {
         bad_block: BlockHash,
         latest_valid: BlockHash,
     ) -> Result<(), StoreError> {
+        self.require_verified_invalidity()?;
         let value = latest_valid.encode_to_vec();
         // Set the conservative "may contain entries" flag BEFORE spawning the write so a
         // concurrent lookup or caller cancellation can never observe the fast-path `false`
@@ -9153,6 +9188,7 @@ impl Store {
         bad_blocks: impl IntoIterator<Item = BlockHash>,
         latest_valid: BlockHash,
     ) -> Result<(), StoreError> {
+        self.require_verified_invalidity()?;
         let value = latest_valid.encode_to_vec();
         let rows = bad_blocks
             .into_iter()
@@ -9216,6 +9252,7 @@ impl Store {
     /// kept sorted by descending block number, with the oldest dropped once the
     /// bound is exceeded. Duplicate `(number, hash)` entries are ignored.
     pub async fn add_bad_block(&self, block: Block) -> Result<(), StoreError> {
+        self.require_verified_invalidity()?;
         let mut bad_blocks = self.get_bad_blocks().await?;
         let block_number = block.header.number;
         let block_hash = block.hash();
@@ -12384,6 +12421,9 @@ impl Store {
         });
         let mut store = Self {
             db_path: Arc::new(db_path),
+            follower_stop: backend
+                .instant_boot_status()
+                .map(|_| Arc::new(tokio::sync::Notify::new())),
             #[cfg(unix)]
             datadir_fd,
             bg_flush_guard: Arc::new(BgFlushGuard::new()),
@@ -40714,6 +40754,33 @@ mod latest_block_header_cache_tests {
         let gen2 = cache.state_root_generation();
         cache.remember_state_root_on_disk(new_root, gen2);
         assert!(cache.state_root_known_on_disk(new_root));
+    }
+}
+
+#[cfg(test)]
+mod follower_invalidity_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn follower_cannot_mark_a_replayed_branch_invalid() {
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        let stop = Arc::new(tokio::sync::Notify::new());
+        store.follower_stop = Some(stop.clone());
+        let branch = [H256::repeat_byte(1), H256::repeat_byte(2)];
+        assert!(
+            store
+                .set_latest_valid_ancestors(branch, H256::zero())
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), stop.notified())
+            .await
+            .unwrap();
+        assert!(!store.has_invalid_chains.load(Ordering::Acquire));
+        let view = store.backend.begin_read().unwrap();
+        for hash in branch {
+            assert!(view.get(INVALID_CHAINS, hash.as_bytes()).unwrap().is_none());
+        }
     }
 }
 

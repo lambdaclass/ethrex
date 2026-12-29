@@ -555,7 +555,7 @@ fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     files
 }
 
-struct Node(Child, u16);
+struct Node(Child, u16, u16);
 
 impl Drop for Node {
     fn drop(&mut self) {
@@ -571,12 +571,22 @@ fn free_port() -> u16 {
 
 /// Start `ethrex` as an operator would and wait for its enode.
 fn start(chain: &Fixture, datadir: &str, extra: &[String]) -> (Node, String) {
+    start_with_epoch(chain, datadir, extra, None)
+}
+
+fn start_with_epoch(
+    chain: &Fixture,
+    datadir: &str,
+    extra: &[String],
+    epoch: Option<&str>,
+) -> (Node, String) {
     let (auth, http, p2p) = (free_port(), free_port(), free_port());
     let log = chain.path(&format!("{datadir}.log"));
     let file = fs::File::create(&log).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_ethrex"))
         .current_dir(chain.tmp.path())
         .env_clear()
+        .envs(epoch.map(|value| ("ETHREX_DATA_EPOCH", value)))
         .env("HOME", chain.tmp.path())
         .env("ETHREXDB_IO_BACKEND", "posix")
         .args(["--network", "genesis.json", "--datadir", datadir])
@@ -593,7 +603,7 @@ fn start(chain: &Fixture, datadir: &str, extra: &[String]) -> (Node, String) {
         .stdin(Stdio::null())
         .spawn()
         .unwrap();
-    let mut node = Node(child, auth);
+    let mut node = Node(child, auth, http);
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let text = fs::read_to_string(&log).unwrap();
@@ -2124,4 +2134,314 @@ async fn a_node_survives_interruptions_of_its_start() {
         assert_eq!(stored_head(&chain, &name), 0, "{name}");
         assert!(!staging(&chain, &name).exists(), "{name}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn instant_boot_follows_but_never_builds() {
+    exercise_instant_boot(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn instant_boot_with_signed_epoch_survives_restart() {
+    exercise_instant_boot(Some(COMPILED_DATA_EPOCH)).await;
+}
+
+async fn exercise_instant_boot(epoch: Option<&str>) {
+    use ethrex_rpc::types::fork_choice::PayloadAttributesV3;
+    let chain = Fixture::new(TAIL + 1).await;
+    let head = chain.head();
+    if let Some(epoch) = epoch {
+        let record = serde_json::json!({
+            "backend": "ethrexdb-pure", "data_epoch": epoch, "sync_mode": "snap",
+            "chain_id": chain.genesis.config.chain_id,
+            "genesis_hash": format!("{:#x}", chain.genesis.get_block().hash()),
+        });
+        fs::write(
+            chain.path("source/ethrex_storage_meta.json"),
+            record.to_string(),
+        )
+        .unwrap();
+    }
+    let secret = Bytes::from(vec![5; 32]);
+    fs::write(chain.path("jwt.hex"), hex::encode(&secret)).unwrap();
+    fs::write(chain.path("key.pem"), SIGNING_KEY).unwrap();
+    fs::set_permissions(chain.path("key.pem"), fs::Permissions::from_mode(0o600)).unwrap();
+    let packed = chain.run(
+        &[
+            "pack-instant",
+            "source",
+            "objects",
+            "--signing-key",
+            "key.pem",
+        ],
+        &[],
+    );
+    assert!(packed.status.success(), "{}", text(&packed));
+    let id = std::str::from_utf8(&packed.stdout).unwrap().trim();
+    let objects = chain.path("objects");
+    let settings = serde_json::json!({
+        "source":objects,"work":chain.path("work"),"manifest":id,"trusted_key":TRUSTED_KEY,
+        "history_from":SNAPSHOT,"max_bytes":1_000_000_000,
+        "anchor":{"chain_id":chain.genesis.config.chain_id,"genesis_hash":format!("{:#x}",chain.genesis.get_block().hash()),
+        "checkpoint":{"block_number":SNAPSHOT,"block_hash":format!("{:#x}",head.hash()),"state_root":format!("{:#x}",head.header.state_root)}}
+    });
+    fs::write(
+        chain.path("boot.json"),
+        serde_json::to_vec(&settings).unwrap(),
+    )
+    .unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(objects.join(id)).unwrap()).unwrap();
+    let files = manifest["files"].as_array().unwrap();
+    let object =
+        |f: &serde_json::Value| objects.join(format!("{}.pack", f["groups"][0].as_str().unwrap()));
+    let missing = object(
+        files
+            .iter()
+            .find(|f| f["name"].as_str().unwrap().ends_with("/manifest.bin"))
+            .unwrap(),
+    );
+    fs::rename(&missing, chain.path("held")).unwrap();
+    let work = chain.path("work").join(id);
+    let extra = [
+        "--instant-boot=boot.json".into(),
+        // An explicit choice, whatever else is set.
+        "--snapshot.url=http://127.0.0.1:9".into(),
+        format!("--snapshot.key={TRUSTED_KEY}"),
+        #[cfg(feature = "quote")]
+        "--quote.any".into(),
+        #[cfg(feature = "quote")]
+        "--http.api=eth,net,web3,quote".into(),
+    ];
+    let check = async |node: &Node| {
+        let client = EngineClient::new(&format!("http://127.0.0.1:{}", node.1), secret.clone());
+        let state = || ForkChoiceState {
+            head_block_hash: head.hash(),
+            safe_block_hash: head.hash(),
+            finalized_block_hash: head.hash(),
+        };
+        let err = client
+            .engine_forkchoice_updated_v3(
+                state(),
+                Some(PayloadAttributesV3 {
+                    timestamp: head.header.timestamp + 12,
+                    withdrawals: Some(vec![]),
+                    parent_beacon_block_root: Some(H256::zero()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("Instant Boot"), "{err:?}");
+        let err = client.engine_get_payload_v5(1).await.unwrap_err();
+        assert!(format!("{err:?}").contains("Instant Boot"), "{err:?}");
+        let response = client
+            .engine_forkchoice_updated_v3(state(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            response.payload_status.status,
+            PayloadValidationStatus::Valid
+        );
+    };
+    let (node, _) = start_with_epoch(&chain, "first", &extra, epoch);
+    check(&node).await;
+    use serde_json::json;
+    let jwt=jsonwebtoken::encode(&jsonwebtoken::Header::default(),&json!({"iat":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()}),&jsonwebtoken::EncodingKey::from_secret(&secret)).unwrap();
+    let http = reqwest::Client::new();
+    let rpc = async |method: &str, params: serde_json::Value| {
+        let auth = method.starts_with("engine_");
+        let port = if auth { node.1 } else { node.2 };
+        http.post(format!("http://127.0.0.1:{port}"))
+            .bearer_auth(&jwt)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+    let status = rpc("eth_instantBootStatus", json!([])).await;
+    assert_eq!(status["result"]["phase"], "Hydrating", "{status}");
+    #[cfg(feature = "quote")]
+    {
+        let pools = rpc("quote_pools", json!([])).await;
+        assert!(pools.to_string().contains("quotes are off"), "{pools}");
+    }
+    let contract = ethrex_common::evm::calculate_create_address(sender(), 49);
+    let code = rpc("eth_getCode", json!([contract, "latest"])).await;
+    assert_eq!(
+        code["result"],
+        format!("0x{}", hex::encode(runtime(25))),
+        "{code}"
+    );
+    let quote = rpc(
+        "eth_callBundle",
+        json!([{"txs":["0x01"],"blockNumber":"0x29","stateBlockNumber":"latest"}]),
+    )
+    .await;
+    assert!(quote.to_string().contains("Instant Boot"), "{quote}");
+    for version in 1..=6 {
+        let response = rpc(
+            &format!("engine_getPayloadV{version}"),
+            json!(["0x0000000000000001"]),
+        )
+        .await;
+        assert!(response.to_string().contains("Instant Boot"), "{response}");
+    }
+    let state = |hash| ForkChoiceState {
+        head_block_hash: hash,
+        safe_block_hash: head.hash(),
+        finalized_block_hash: head.hash(),
+    };
+    for version in 1..=4 {
+        let attrs = ethrex_rpc::types::fork_choice::PayloadAttributesV4::default();
+        let response = rpc(
+            &format!("engine_forkchoiceUpdatedV{version}"),
+            json!([state(head.hash()), attrs]),
+        )
+        .await;
+        assert!(response.to_string().contains("Instant Boot"), "{response}");
+    }
+    // Execute two siblings on top of the immutable checkpoint, changing
+    // canonical head twice without writing to the publisher's page cache.
+    let child = &chain.blocks[SNAPSHOT];
+    let mut sibling = child.clone();
+    sibling.header.extra_data = Bytes::from_static(b"alternate");
+    sibling.header.hash = Default::default();
+    for (version, block) in [(1, child), (2, &sibling), (3, child), (4, &sibling)] {
+        let payload = ethrex_rpc::types::payload::ExecutionPayload::from_block(block.clone(), None);
+        let res = rpc(
+            "engine_newPayloadV3",
+            json!([payload, [], block.header.parent_beacon_block_root]),
+        )
+        .await;
+        assert_eq!(res["result"]["status"], "VALID", "{res}");
+        let attrs = ethrex_rpc::types::fork_choice::PayloadAttributesV4::default();
+        let res = rpc(
+            &format!("engine_forkchoiceUpdatedV{version}"),
+            json!([state(block.hash()), attrs]),
+        )
+        .await;
+        assert_eq!(res["error"]["code"], -38003, "{res}");
+        assert_eq!(
+            rpc("eth_getBlockByNumber", json!(["latest", false])).await["result"]["hash"],
+            json!(block.hash())
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while rpc("eth_instantBootStatus", json!([])).await["result"]["checkedChunks"]
+        .as_u64()
+        .unwrap()
+        < files[0]["bytes"].as_u64().unwrap().div_ceil(65536)
+    {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(node); // SIGKILL with history still incomplete
+    assert!(!work.join("verified").exists());
+    assert_eq!(
+        fs::read_to_string(work.join("phase")).unwrap(),
+        "\"Hydrating\""
+    );
+    // The scratch directory contains no legacy state, even after a hard kill.
+    let scratch = fs::read_dir(&work)
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".follower-")
+        })
+        .unwrap()
+        .path()
+        .join("chain-1729");
+    assert_eq!(fs::metadata(scratch.join("ethrexdb.dat")).unwrap().len(), 0);
+    assert!(Store::new(&scratch, EngineType::EthrexDbPureRust).is_err());
+    let mut extra = extra.to_vec();
+    if let Some(epoch) = epoch {
+        let record = read_storage_meta_checked(&scratch).unwrap().unwrap();
+        assert_eq!(record.data_epoch.as_deref(), Some(epoch));
+        assert_eq!(record.sync_mode.as_deref(), Some("full"));
+        fs::write(
+            chain.path("restart.toml"),
+            format!("[storage.self_heal]\ndata_epoch = {epoch:?}\n"),
+        )
+        .unwrap();
+        extra.push("--config=restart.toml".into());
+    }
+    let state = object(&files[0]);
+    fs::rename(&state, chain.path("state-held")).unwrap();
+    fs::rename(&objects, chain.path("offline")).unwrap();
+    let (mut node, _) = start(&chain, "second", &extra);
+    assert!(!log(&chain, "second").contains("--syncmode auto"));
+    check(&node).await;
+    assert!(!scratch.exists());
+    fs::rename(chain.path("offline"), &objects).unwrap();
+    fs::rename(chain.path("held"), missing).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while fs::read_to_string(work.join("phase")).unwrap() != "\"Verified\"" {
+        assert!(
+            Instant::now() < deadline,
+            "{}",
+            fs::read_to_string(chain.path("second.log")).unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    check(&node).await;
+    // A wrong execution root could be caused by a bad signed parent.
+    // Do not let the CL remember this block as INVALID.
+    let mut wrong = child.clone();
+    wrong.header.state_root = H256::zero();
+    wrong.header.hash = Default::default();
+    let payload = ethrex_rpc::types::payload::ExecutionPayload::from_block(wrong.clone(), None);
+    let response = http
+        .post(format!("http://127.0.0.1:{}", node.1))
+        .bearer_auth(&jwt)
+        .json(
+            &json!({"jsonrpc":"2.0","id":2,"method":"engine_newPayloadV3",
+            "params":[payload, [], wrong.header.parent_beacon_block_root]}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert!(response["error"].is_object(), "{response}");
+    assert!(response["result"].is_null(), "{response}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = node.0.try_wait().unwrap() {
+            assert!(status.code().is_some_and(|code| code != 0));
+            break;
+        }
+        assert!(Instant::now() < deadline, "follower did not stop");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(node);
+    let record = read_storage_meta_checked(&work.join("verified/chain-1729"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.data_epoch.as_deref(), epoch);
+    let mut store = Store::new(
+        work.join("verified/chain-1729"),
+        EngineType::EthrexDbPureRust,
+    )
+    .unwrap();
+    store
+        .add_initial_state(chain.genesis.clone())
+        .await
+        .unwrap();
+    store.require_block_production().unwrap();
+    let mut blocks = chain.blocks[..SNAPSHOT].to_vec();
+    extend(&store, &mut blocks, SNAPSHOT + 1).await;
+    assert_eq!(blocks[SNAPSHOT].hash(), child.hash());
+    assert_eq!(
+        store.inline_merkle_v2_durable_head_block(),
+        Some((SNAPSHOT as u64, head.hash(), head.header.state_root))
+    );
+    store.shutdown().await.unwrap();
 }

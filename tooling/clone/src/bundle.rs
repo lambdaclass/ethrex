@@ -20,9 +20,9 @@ use std::{collections::BTreeSet, fs, os::unix::fs::OpenOptionsExt};
 #[serde(deny_unknown_fields)]
 pub(crate) struct Anchor {
     #[arg(long)]
-    chain_id: u64,
+    pub(crate) chain_id: u64,
     #[arg(long)]
-    genesis_hash: String,
+    pub(crate) genesis_hash: String,
     #[command(flatten)]
     pub(crate) checkpoint: Checkpoint,
 }
@@ -88,8 +88,8 @@ impl Trust {
 
 #[derive(Serialize)]
 pub(crate) struct HistoryTip {
-    number: u64,
-    hash: String,
+    pub(crate) number: u64,
+    pub(crate) hash: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -135,7 +135,7 @@ struct NodeRecord {
 
 /// Return the data epoch in the record. Stores written without the node have no record. Never
 /// invent one for them.
-fn check_node_record(dir: &Path, anchor: &Anchor) -> Result<Option<String>> {
+pub(crate) fn check_node_record(dir: &Path, anchor: &Anchor) -> Result<Option<String>> {
     let Some(raw) = ethrex_storage::read_datadir_regular_file_safe(dir, STORAGE_META_FILENAME)?
     else {
         return Ok(None);
@@ -316,6 +316,12 @@ pub(crate) fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
     Ok((store, anchor, tip))
 }
 
+/// Whether the node was told that this block is final before it stopped.
+pub(crate) fn is_final(store: &Store, header: &ethrex_common::types::BlockHeader) -> Result<bool> {
+    let known = store.get_finalized_block_number_sync()?;
+    Ok(known.is_some_and(|number| number >= header.number))
+}
+
 pub(super) fn inspect(dir: &Path) -> Result<()> {
     let (_guard, anchor, tip) = mount(dir)?;
     print_identity(&anchor, &tip)
@@ -387,7 +393,7 @@ pub(super) fn verify_dir(
     print_identity(&anchor, &tip)
 }
 
-fn outside_source(source: &Path, target: &Path) -> Result<()> {
+pub(crate) fn outside_source(source: &Path, target: &Path) -> Result<()> {
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -404,7 +410,7 @@ fn outside_source(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn sidecars(dir: &Path) -> Result<Vec<String>> {
+pub(crate) fn sidecars(dir: &Path) -> Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -534,9 +540,7 @@ pub(super) fn pack_dir(
                 history_from: first,
                 chain_config: guard.get_chain_config(),
                 data_epoch,
-                finalized: guard
-                    .get_finalized_block_number_sync()?
-                    .is_some_and(|number| number >= header.number),
+                finalized: is_final(&guard, &header)?,
             },
         )?;
         eprintln!("clone: signed for --trusted-key {}", signer.public_key());
