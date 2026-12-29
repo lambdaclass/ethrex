@@ -106,8 +106,8 @@ impl Estimate {
             } else {
                 wire_bytes as f64 / bytes_per_second.max(0.0) + work_seconds
             },
-            snap_sync_seconds: snap_sync_seconds.map_or_else(
-                || SNAP_START_SECONDS + gigabytes * SNAP_SECONDS_PER_GB,
+            snap_sync_seconds: snap_sync_seconds.map_or(
+                SNAP_START_SECONDS + gigabytes * SNAP_SECONDS_PER_GB,
                 |seconds| seconds as f64,
             ),
         }
