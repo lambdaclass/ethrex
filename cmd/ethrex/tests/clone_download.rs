@@ -2514,12 +2514,41 @@ async fn an_older_database_is_verified_on_request() {
         .write(&reorged)
         .unwrap();
     let store = Store::new(&reorged, EngineType::EthrexDbPureRust).unwrap();
+    // A check of the replaced block that ends only now says nothing.
+    let replaced_block = record(&reorged).unwrap();
+    assert!(
+        !store
+            .fail_verification(&replaced_block, "wrong root")
+            .await
+            .unwrap()
+    );
+    assert_eq!(record(&reorged), Some(replaced_block.clone()));
     assert!(store.verify_after_reorg().await.unwrap());
+    assert!(
+        !store
+            .fail_verification(&replaced_block, "wrong root")
+            .await
+            .unwrap()
+    );
     assert!(!store.verify_after_reorg().await.unwrap());
     assert!(record(&reorged).is_some_and(|r| {
         chain.blocks[r.block_number as usize - 1].hash() == r.block_hash && r.passed.is_empty()
     }));
+    let block_now = record(&reorged).unwrap();
+    assert!(
+        store
+            .fail_verification(&block_now, "wrong root")
+            .await
+            .unwrap()
+    );
+    assert!(record(&reorged).unwrap().failed.is_some());
     drop(store);
+    // Nor does an L2 import into it.
+    fs::write(chain.path("none.rlp"), "").unwrap();
+    for command in ["import", "import-bench"] {
+        let args = [command, "--l2", "none.rlp"].map(String::from);
+        failed(run_node(&chain, "reorged", &args), "An L2 neither uses");
+    }
     // While one waits for the checks, no snap sync begins.
     copy_tree(&chain.path("node"), &chain.path("asked"));
     let store = Store::new(chain.path("asked/chain-1729"), EngineType::EthrexDbPureRust).unwrap();

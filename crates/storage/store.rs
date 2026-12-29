@@ -6015,6 +6015,36 @@ impl Store {
         Ok(true)
     }
 
+    /// Record that what this record is about is wrong. Returns whether it still counted: a reorg can replace
+    /// the block of an operator's own database while a check runs, and then [`Store::verify_after_reorg`]
+    /// begins again.
+    pub async fn fail_verification(
+        &self,
+        record: &Verification,
+        reason: &str,
+    ) -> Result<bool, StoreError> {
+        let is_own = record.method == Method::Existing;
+        // No reorg between the look at the block and the note.
+        let _fcu_guard = if is_own {
+            Some(self.lock_fcu().await)
+        } else {
+            None
+        };
+        if self.gate.record().is_none_or(|now| now.id != record.id) {
+            return Ok(false);
+        }
+        if is_own {
+            match self.get_canonical_block_hash_sync(record.block_number) {
+                Ok(hash) if hash != Some(record.block_hash) => return Ok(false),
+                Err(err) if err.is_local_failure() => return Err(err),
+                // Damage is no reason to doubt the check.
+                _ => {}
+            }
+        }
+        self.gate.fail(&record.id, reason)?;
+        Ok(true)
+    }
+
     /// Whether the outcome of a write is not known, so that only a restart helps. Until then no check of
     /// the data says anything.
     pub fn needs_restart(&self) -> bool {

@@ -206,10 +206,19 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
                 };
                 // Nothing else counts from here on: another check that passes would replace a note of which only
                 // the last step has failed. A new snap sync may have replaced the state meanwhile.
-                while gate.record().is_some_and(|now| now.id == record.id) {
-                    let reason = format!("{check:?} check: {reason}");
-                    let Err(err) = gate.fail(&record.id, &reason) else {
-                        return Err(reason);
+                let reason = format!("{check:?} check: {reason}");
+                loop {
+                    let err = match store.fail_verification(&record, &reason).await {
+                        Ok(true) => return Err(reason),
+                        Ok(false) => {
+                            info!(
+                                ?check,
+                                "The block of this check was replaced, so its failure does not count"
+                            );
+                            *tries = Tries::default();
+                            break;
+                        }
+                        Err(err) => err,
                     };
                     // Without the note, the next start would not delete the data.
                     warn!("{reason}. This could not be recorded, trying again: {err}");

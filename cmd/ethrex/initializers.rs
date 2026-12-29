@@ -2872,7 +2872,7 @@ pub async fn init_l1(
         spawn_fatal(
             &tracker,
             cancel_token.clone(),
-            "Verification of the downloaded state",
+            "Verification of the database",
             check,
         );
     }
