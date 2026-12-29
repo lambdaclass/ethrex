@@ -25,8 +25,8 @@ impl AnyPool<'_> {
         self.rate(zero_for_one)
     }
 
-    /// About the largest input it can quote, or zero if it cannot trade that way. A little more can
-    /// fit: for Fluid pools up to a millionth.
+    /// An estimate of the largest input it can quote, or zero if it finds none. A little more can fit.
+    /// For Fluid pools it is searched for to about a millionth.
     pub fn max_in(&self, zero_for_one: bool) -> u128 {
         match self {
             Self::V3(pool) => pool.max_in(zero_for_one),
@@ -130,6 +130,10 @@ impl AnyPool<'_> {
                 }
                 high = amount;
             }
+            // Half the guess comes after amounts that can be smaller. The guess itself is bad too.
+            if high < low {
+                high = guess;
+            }
             last(low, high, good)
         };
         if amount == 0 {
@@ -197,8 +201,8 @@ impl AnyPool<'_> {
     }
 }
 
-/// A good amount with a bad one right above, between one that is good and one that is not. It is the
-/// largest good one there only if all above the first bad one are bad too.
+/// From a good amount and a bad one above it, a good amount with a bad one right above. If all above
+/// the first bad one are bad too, it is the largest good one. The same amount twice is returned.
 fn last(mut good: u128, mut bad: u128, is_good: impl Fn(u128) -> bool) -> u128 {
     while bad - good > 1 {
         let middle = good + (bad - good) / 2;
