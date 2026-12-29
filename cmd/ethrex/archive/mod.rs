@@ -1872,6 +1872,10 @@ impl BackfillJoinCommand {
             }
         };
 
+        // Before anything is written, the fence that keeps nodes off the database included.
+        if let Err(error) = target_archive.require_no_segments() {
+            return with_shutdown(&target_store, Err(error.into())).await;
+        }
         let bf_archive_path = self
             .backfill_archive_dir
             .clone()
@@ -1967,6 +1971,7 @@ impl BackfillJoinCommand {
                 }
                 // Validate archive compatibility and genesis-through-pivot bounds BEFORE mutating
                 // the target main database.
+                bf_archive.require_no_segments()?;
                 if bf_archive.schema() != target_archive.schema()
                     || bf_archive.mode() != target_archive.mode()
                     || bf_archive.trie_stride() != target_archive.trie_stride()

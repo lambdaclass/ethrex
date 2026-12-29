@@ -2407,6 +2407,7 @@ pub async fn merge_eras(
         let mut expected_schema = None;
         for (era, manifest) in eras.iter().zip(&manifests) {
             let era_arch = RocksDbArchiveStore::open_existing(&era.archive)?;
+            era_arch.require_no_segments()?;
             if era_arch.mode() != expected_mode
                 || (expected_mode == ArchiveMode::Sparse
                     && era_arch.trie_stride() != Some(manifest.trie_checkpoint_stride))
@@ -3649,6 +3650,7 @@ pub async fn merge_eras_consuming_checked(
                 }
             }
             let arch = RocksDbArchiveStore::open_existing(&era.archive)?;
+            arch.require_no_segments()?;
             if arch.has_pending_reorg()? {
                 return Err(StoreError::Custom(format!(
                     "era {index} archive at {} has a pending reorg; refusing consuming merge",
@@ -3825,6 +3827,7 @@ pub async fn merge_eras_consuming_checked(
 
     let target_archive_path = staging_db.join("archive");
     let target_archive = RocksDbArchiveStore::open_existing(&target_archive_path)?;
+    target_archive.require_no_segments()?;
     let target = open_store(&staging_db)?;
     let mut main_entries = 0u64;
     let mut archive_entries = 0u64;
