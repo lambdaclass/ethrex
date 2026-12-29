@@ -8,16 +8,47 @@ use ethrex_storage::{
     error::StoreError,
     verification::{Check, Verification},
 };
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 /// Blocks to execute on a downloaded state before it counts as good.
 pub const MIN_BLOCKS: u64 = 64;
-/// How often a check may fail before the data is given up. It can fail for a passing reason, such
-/// as a lack of memory.
+/// How often a check may fail without a clear reason before the data is given up.
 const ATTEMPTS: u32 = 3;
 const PAUSE: Duration = Duration::from_secs(2);
+/// Checks that failed for a local reason wait longer each time, up to this.
+const LONGEST_PAUSE: Duration = Duration::from_secs(300);
+
+/// The failures of one check.
+#[derive(Clone, Copy, Default)]
+struct Tries {
+    unclear: u32,
+    pause: Duration,
+    next: Option<Instant>,
+}
+
+impl Tries {
+    /// Whether to give the data up. A full disk or a failed read says nothing about the data, so the
+    /// check goes on for as long as that lasts, with a closed gate.
+    fn give_up(&mut self, local: bool) -> bool {
+        if local {
+            self.pause = (self.pause * 2).clamp(PAUSE, LONGEST_PAUSE);
+            self.next = Some(Instant::now() + self.pause);
+        } else {
+            self.unclear += 1;
+        }
+        self.unclear >= ATTEMPTS
+    }
+
+    fn is_waiting(&self) -> bool {
+        self.next.is_some_and(|next| Instant::now() < next)
+    }
+}
 
 /// The block that a check was about, if it passed. Nothing if it is too early for it.
 type Outcome = Result<Option<(u64, H256)>, Failure>;
@@ -39,7 +70,7 @@ impl From<StoreError> for Failure {
 pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> {
     let gate = store.verification_gate().clone();
     let mut threads = None;
-    let mut failures = (String::new(), [0; Check::ALL.len()]);
+    let mut tries = (String::new(), [Tries::default(); Check::ALL.len()]);
     loop {
         let record = gate.record().filter(|_| gate.is_closed());
         let record = record.filter(|_| !store.is_snap_sync_active());
@@ -47,15 +78,16 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
             if let Some(reason) = record.failed.clone() {
                 return Err(reason);
             }
-            if failures.0 != record.id {
-                failures = (record.id.clone(), [0; Check::ALL.len()]);
+            if tries.0 != record.id {
+                tries = (record.id.clone(), Default::default());
             }
             let pool = match &threads {
                 Some(pool) => Arc::clone(pool),
                 None => threads.insert(Arc::new(pool()?)).clone(),
             };
             for (index, check) in Check::ALL.into_iter().enumerate() {
-                if record.has_passed(check) || cancel.is_cancelled() {
+                let tries = &mut tries.1[index];
+                if record.has_passed(check) || tries.is_waiting() || cancel.is_cancelled() {
                     continue;
                 }
                 let (work, origin, pool) = (store.clone(), record.clone(), pool.clone());
@@ -67,27 +99,34 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
                 let reason = match result {
                     Ok(None) => continue,
                     Ok(Some((number, hash))) => {
-                        let open = gate
-                            .pass(&record.id, check, number, hash)
-                            .map_err(|err| err.to_string())?;
-                        info!(
-                            ?check,
-                            block = number,
-                            "The downloaded state passed a check"
-                        );
-                        if open {
-                            info!(
-                                block = record.block_number,
-                                "The downloaded state is verified. The node vouches for blocks now"
-                            );
+                        match gate.pass(&record.id, check, number, hash) {
+                            Ok(open) => {
+                                info!(
+                                    ?check,
+                                    block = number,
+                                    "The downloaded state passed a check"
+                                );
+                                if open {
+                                    info!(
+                                        block = record.block_number,
+                                        "The downloaded state is verified. The node vouches for blocks now"
+                                    );
+                                }
+                            }
+                            // The check has to be repeated.
+                            Err(err) => {
+                                tries.give_up(true);
+                                warn!(?check, "Could not record a check: {err}");
+                            }
                         }
                         continue;
                     }
                     Err(Failure::Wrong(reason)) => reason,
                     Err(Failure::Unclear(err)) => {
-                        failures.1[index] += 1;
-                        warn!(?check, attempt = failures.1[index], "Check failed: {err}");
-                        if failures.1[index] < ATTEMPTS {
+                        let local = err.is_local_failure();
+                        let give_up = tries.give_up(local);
+                        warn!(?check, local, "Check of the downloaded state failed: {err}");
+                        if !give_up {
                             continue;
                         }
                         err.to_string()
@@ -96,9 +135,14 @@ pub async fn run(store: Store, cancel: CancellationToken) -> Result<(), String> 
                 // A new snap sync may have replaced the state meanwhile.
                 if gate.record().is_some_and(|now| now.id == record.id) {
                     let reason = format!("{check:?} check: {reason}");
-                    gate.fail(&record.id, &reason)
-                        .map_err(|err| err.to_string())?;
-                    return Err(reason);
+                    match gate.fail(&record.id, &reason) {
+                        Ok(()) => return Err(reason),
+                        // Without the note, the next start would not delete the data.
+                        Err(err) => {
+                            tries.give_up(true);
+                            warn!("{reason}. This could not be recorded: {err}");
+                        }
+                    }
                 }
             }
         }
@@ -248,6 +292,30 @@ mod tests {
             ..Default::default()
         };
         (header.compute_block_hash(&NativeCrypto), header)
+    }
+
+    #[test]
+    fn local_trouble_never_costs_the_data() {
+        let error = |text: &str| StoreError::Custom(text.into()).is_local_failure();
+        for text in [
+            "cannot read the state: Input/output error (os error 5)",
+            "failed reading block: No space left on device",
+            "cannot write verification.json: Too many open files",
+        ] {
+            assert!(error(text), "{text}");
+        }
+        assert!(StoreError::LockError.is_local_failure());
+        for text in [
+            "inconsistent database: 1 problem",
+            "segment record payload CRC32C mismatch in seg-000001.dat",
+        ] {
+            assert!(!error(text), "{text}");
+        }
+        let mut tries = Tries::default();
+        assert!((0..100).all(|_| !tries.give_up(true)));
+        assert!(tries.is_waiting() && tries.pause == LONGEST_PAUSE);
+        // It does not make other failures count less.
+        assert!(!tries.give_up(false) && !tries.give_up(false) && tries.give_up(false));
     }
 
     #[tokio::test]

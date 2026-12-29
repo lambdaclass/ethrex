@@ -2147,10 +2147,36 @@ async fn a_damaged_history_record_is_found() {
         let mut old = [0];
         disk.read_exact_at(&mut old, at).unwrap();
         disk.write_all_at(&[old[0] ^ 1], at).unwrap();
-        found += usize::from(store.check_structure().is_err());
+        let result = store.check_structure();
+        assert!(!result.as_ref().is_err_and(|err| err.is_local_failure()));
+        found += usize::from(result.is_err());
         disk.write_all_at(&old, at).unwrap();
     }
     store.check_structure().unwrap();
+    // A file that cannot be read for now is another matter.
+    let index = fs::read_dir(&history).unwrap().map(|e| e.unwrap().path());
+    let index = index.filter(|path| {
+        path.extension()
+            .is_some_and(|end| end == "dat" || end == "sst")
+    });
+    let index: Vec<_> = index.collect();
+    let mode = |bits| {
+        for path in &index {
+            fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
+        }
+    };
+    let reopened = {
+        store.shutdown().await.unwrap();
+        drop(store);
+        Store::new(chain.path("damaged"), EngineType::EthrexDbPureRust).unwrap()
+    };
+    mode(0o000);
+    let result = reopened.check_structure();
+    mode(0o600);
+    if let Err(err) = result {
+        assert!(err.is_local_failure(), "{err}");
+    }
+    reopened.check_structure().unwrap();
     println!("{}: {found} damaged bytes found", file.display());
     assert!(found > 0);
 }

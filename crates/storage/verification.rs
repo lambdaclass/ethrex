@@ -504,7 +504,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let gate = open(tmp.path())?;
         assert!(!gate.is_closed(), "a database without a record is used");
-        let (record, id, hash) = block(7);
+        let (record, id, _) = block(7);
         gate.close(record, never)?;
         for (index, check) in Check::ALL.into_iter().enumerate() {
             assert!(gate.is_closed());

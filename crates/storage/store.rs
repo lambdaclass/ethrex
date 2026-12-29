@@ -32306,6 +32306,45 @@ pub fn mentions_exact_lock_path(lower: &str) -> bool {
     })
 }
 
+/// Whether an error is about this machine and not about the data: disk space, permissions, memory,
+/// file handles, locks or a failed read. Some paths keep only the text of such an error.
+pub fn mentions_local_failure(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    mentions_lock_status_text(&lower)
+        || [
+            "(os error ",
+            "no space left",
+            "enospc",
+            "disk full",
+            "disk quota exceeded",
+            "read-only file system",
+            "permission denied",
+            "input/output error",
+            "short write",
+            "too many open files",
+            "resource temporarily unavailable",
+            "out of memory",
+            "not enough memory",
+            "cannot allocate memory",
+            "enomem",
+            "poisoned lock",
+            "lock poisoned",
+            "mutex poisoned",
+            "durable writer tainted",
+            "task panicked:",
+        ]
+        .iter()
+        .any(|text| lower.contains(text))
+}
+
+impl StoreError {
+    /// See [`mentions_local_failure`].
+    pub fn is_local_failure(&self) -> bool {
+        matches!(self, Self::ReadError | Self::LockError)
+            || mentions_local_failure(&self.to_string())
+    }
+}
+
 /// Matches RocksDB/EthrexDB lock-contention status text outside filesystem path segments (so a
 /// datadir named `/data/lock files/MANIFEST-000001` does NOT trigger `"lock file"` / `"lock hold"`
 /// while genuine lock-contention statuses and exact `LOCK` file paths always match).

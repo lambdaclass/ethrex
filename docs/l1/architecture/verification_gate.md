@@ -60,8 +60,10 @@ leaves the old or the new one. It is no part of a snapshot, so nobody inherits t
 While the state is not verified, a block that fails is not called invalid: the state may be what is
 wrong. The node answers with an error, and the check of the state finds out.
 
-A wrong state root, a wrong stored hash or a different finalized block is final at once. Other failures
-can have a passing reason, such as a lack of memory, so those checks run up to three times. Then:
+A wrong state root, a wrong stored hash or a different finalized block is final at once. Trouble of this
+machine, such as a full disk, a failed read or a lack of memory, says nothing about the data: the gate stays
+closed, and the check is repeated for as long as it takes, with pauses of up to five minutes. Any other
+failure is final the third time. Then:
 
 1. The failure is written to the file.
 2. The node shuts down and starts itself again.

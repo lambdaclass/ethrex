@@ -906,37 +906,6 @@ impl Boot {
     }
 }
 
-// Some storage paths (including map_db_err during bulk import) retain only
-// the display text. Match operational errors without masking corrupt pages.
-fn local_resource_error(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    ethrex_storage::mentions_lock_status_text(&lower)
-        || [
-            "(os error ",
-            "no space left",
-            "enospc",
-            "disk full",
-            "disk quota exceeded",
-            "read-only file system",
-            "permission denied",
-            "input/output error",
-            "short write",
-            "too many open files",
-            "resource temporarily unavailable",
-            "out of memory",
-            "not enough memory",
-            "cannot allocate memory",
-            "enomem",
-            "poisoned lock",
-            "lock poisoned",
-            "mutex poisoned",
-            "durable writer tainted",
-            "task panicked:",
-        ]
-        .iter()
-        .any(|text| lower.contains(text))
-}
-
 // Local failures must remain retryable even when wrapped in the importer's
 // BadSnapshot context. The history backend still flattens some OS errors
 // into StoreError::Custom strings, so retain those for retry as well.
@@ -958,7 +927,7 @@ fn audit_error(error: anyhow::Error) -> anyhow::Error {
                         | ethrexdb::IoError::Os(_)
                 )
             )
-            || local_resource_error(&cause.to_string())
+            || ethrex_storage::mentions_local_failure(&cause.to_string())
     });
     if transient {
         // Strip any BadSnapshot marker so record_failure keeps retrying.
