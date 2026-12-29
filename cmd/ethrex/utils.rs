@@ -156,12 +156,6 @@ pub fn default_datadir() -> PathBuf {
     project_dir.data_local_dir().to_path_buf()
 }
 
-/// Ensures that the provided data directory exists and is a directory.
-///
-/// # Panics
-///
-/// Panics if the path points to something different than a directory, or
-/// if the directory cannot be created.
 /// Completes when the process is asked to stop: with Ctrl-C, or with `SIGTERM`, as service managers
 /// and containers do.
 ///
@@ -200,6 +194,12 @@ pub fn cancel_on_shutdown_signal(
     }))
 }
 
+/// Ensures that the provided data directory exists and is a directory.
+///
+/// # Panics
+///
+/// Panics if the path points to something different than a directory, or
+/// if the directory cannot be created.
 pub fn init_datadir(datadir: &Path) {
     if datadir.exists() {
         if !datadir.is_dir() {
