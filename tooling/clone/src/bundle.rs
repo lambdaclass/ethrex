@@ -390,14 +390,18 @@ pub(super) fn verify_dir(
     expected: &Trust,
     pinned: Option<(&Path, &str)>,
 ) -> Result<()> {
+    // It may say that this version cannot check the files.
+    let pinned = match pinned {
+        Some((objects, id)) => Some((objects, read_bundle(objects, id, expected)?)),
+        None => None,
+    };
     let (guard, anchor, tip) = mount(dir)?;
     expected.check(&guard, &anchor, &tip)?;
     verify(
         &dir.join(ETHREXDB_STATE_FILENAME),
         &expected.anchor.checkpoint,
     )?;
-    if let Some((objects, id)) = pinned {
-        let bundle = read_bundle(objects, id, expected)?;
+    if let Some((objects, bundle)) = pinned {
         let state: Manifest =
             serde_json::from_slice(&read_object(objects, &bundle.state_manifest, MAX_MANIFEST)?)?;
         ensure!(

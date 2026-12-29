@@ -304,10 +304,11 @@ every client can read, the directory manifest names it in one more field:
 "requires": ["code-slab-2"]
 ```
 
-A client that does not know a name stops before it downloads anything, asks for an update, and leaves
-nothing behind. A node that starts with `--syncmode auto` uses snap sync. Clients from before this field
+A client that does not know a name stops before it downloads any chunk and asks for an update. A node
+that starts with `--syncmode auto` uses snap sync. A publisher that is too old neither
+publishes nor replaces such a snapshot, and deletes nothing while one left the index recently. Clients from before this field
 refuse every manifest that has it. The manifest of Instant Boot has the same field with the same
-meaning. So far there is one name:
+meaning. Its cache directory may be there already when it stops, without any pages. So far there is one name:
 
 | Name | Meaning |
 |---|---|

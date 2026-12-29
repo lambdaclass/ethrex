@@ -1603,6 +1603,41 @@ mod tests {
     }
 
     #[test]
+    fn unknown_needs_are_refused_before_any_page() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut s, g) = fixture(dir.path())?;
+        let mut image: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join(&s.manifest))?)?;
+        image["requires"] = serde_json::json!(["code-slab-2", "state-7"]);
+        let data = image.to_string();
+        s.manifest = hash(data.as_bytes());
+        save(dir.path(), &s.manifest, data.as_bytes())?;
+        Signer::read(&dir.path().join("test.pem"))?.sign(
+            dir.path(),
+            &Statement {
+                manifest: s.manifest.clone(),
+                history_from: 0,
+                chain_config: g.config,
+                data_epoch: Some("one".into()),
+                finalized: true,
+            },
+        )?;
+        // Nothing can be read but the manifest and its signature.
+        for entry in fs::read_dir(dir.path())? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|kind| kind == "pack") {
+                fs::remove_file(path)?;
+            }
+        }
+        let err = Boot::open(s, &g, Some("one"), Path::new("net"), false)
+            .err()
+            .context("unknown needs accepted")?;
+        assert_eq!(issue(&err), Issue::Rejected);
+        assert!(format!("{err:#}").contains("state-7"), "{err:#}");
+        Ok(())
+    }
+
+    #[test]
     fn session_distinguishes_stalls_from_audit_and_drains_on_cancel() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (s, g) = fixture(dir.path())?;
