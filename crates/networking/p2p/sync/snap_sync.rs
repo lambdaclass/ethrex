@@ -10723,6 +10723,11 @@ mod block_sync_state_tests {
         let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).unwrap());
         let key = H256::repeat_byte(0x25);
         staging.upsert_account(key, account(1)).unwrap();
+        // Some in every shard, and more than one below the same prefix.
+        for i in 0..2_000u64 {
+            let hash = ethrex_common::utils::keccak(i.to_be_bytes());
+            staging.upsert_account(hash, account(i)).unwrap();
+        }
         let early = EarlyAccountRoot::default();
         let start = || early.start(Arc::clone(&staging), ());
 
