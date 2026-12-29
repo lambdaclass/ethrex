@@ -254,9 +254,11 @@ pub fn is_ethrexdb_artifact_filename(name: &str) -> bool {
             | ETHREXDB_CODE_FILENAME
             | "ethrexdb.code.cidx"
             | "ethrexdb.code.cidx.tmp"
+            | "ethrexdb.code.taint"
             | "code.slab"
             | "code.slab.cidx"
             | "code.slab.cidx.tmp"
+            | "code.slab.taint"
     ) || is_ethrexdb_staging_or_sidecar_filename(name)
         || is_ethrexdb_pivot_temp_filename(name)
         || is_ethrexdb_hotpages_temp_filename(name)
@@ -465,8 +467,33 @@ pub fn require_managed_code_slab(cfg: &EthrexDbConfig) -> Result<(), error::Stor
     }
 }
 
-/// Returns configured and persisted external CodeSlab paths plus their `.cidx` and `.cidx.tmp`
-/// sibling index paths so CLI preflight can reject collisions with `--authrpc.jwtsecret`,
+/// The command that runs [`acknowledge_code_slab_writeback`].
+pub const ACK_CODE_SLAB_WRITEBACK_COMMAND: &str = "ethrex doctor --ack-code-slab-writeback";
+
+/// Lets the CodeSlabs of the database at `datadir` that a failed write closed be opened again, and
+/// returns them. Only for an operator who has rebooted, or unmounted the file system, since the
+/// write failed: until then the page cache can hold bytecode that the disk does not. The next open
+/// recovers what is on disk.
+pub fn acknowledge_code_slab_writeback(
+    datadir: &std::path::Path,
+    cfg: &EthrexDbConfig,
+) -> Result<Vec<std::path::PathBuf>, error::StoreError> {
+    #[cfg(feature = "ethrexdb")]
+    {
+        backend::ethrexdb_hybrid::acknowledge_code_slab_writeback(datadir, cfg)
+    }
+    #[cfg(not(feature = "ethrexdb"))]
+    {
+        let _ = (datadir, cfg);
+        Err(error::StoreError::Custom(
+            "this binary was compiled without the `ethrexdb` feature, so it has no CodeSlab"
+                .to_string(),
+        ))
+    }
+}
+
+/// Returns configured and persisted external CodeSlab paths plus their `.cidx`, `.cidx.tmp` and
+/// `.taint` sibling paths so CLI preflight can reject collisions with `--authrpc.jwtsecret`,
 /// `node.key`, or `--ipcpath`.
 pub fn configured_external_code_slab_paths(
     datadir: &std::path::Path,
