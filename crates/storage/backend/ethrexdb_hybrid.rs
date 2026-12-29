@@ -10223,6 +10223,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         // touching the live destination file.
         let open_t0 = std::time::Instant::now();
         let existing_store = self.state_store();
+        self.unconfirmed_code_bytes.store(0, Ordering::Release);
         existing_store.flush_code_slab().map_err(map_db_err)?;
         let existing_code_slab = existing_store.code_slab();
         let new_db = open_existing_database_with_mode(
@@ -14098,7 +14099,16 @@ impl EthrexDbHybridWriteBatch {
                         added_codes = added_codes.saturating_add(1);
                     }
                 }
-                if added_codes > 0 {
+                // Also if all of them are there already, but not confirmed yet: the flush below confirms them,
+                // and this history may rely on them.
+                let confirmed_bytes = self
+                    .confirmed_flushed_code_slab
+                    .lock()
+                    .map_err(|_| {
+                        StoreError::Custom("confirmed_flushed_code_slab mutex poisoned".to_string())
+                    })?
+                    .0;
+                if added_codes > 0 || pre_stats.data_bytes > confirmed_bytes {
                     let next_bytes =
                         pre_stats
                             .data_bytes
@@ -14168,6 +14178,7 @@ impl EthrexDbHybridWriteBatch {
         let slab_op_path = self.code_slab_op_path.as_deref();
         let slab_ro_file = self.code_slab_ro_file.as_deref();
         let confirmed_flushed = &self.confirmed_flushed_code_slab;
+        let unconfirmed = &self.unconfirmed_code_bytes;
         let staged_codes = &mut self.staged_codes;
         let mut publish_codes = || -> Result<(), StoreError> {
             if let Some(ref mut hook) = caller_pre_hook {
@@ -14184,6 +14195,7 @@ impl EthrexDbHybridWriteBatch {
                     .map(|(h, b)| (*h, b.as_slice()))
                     .collect();
                 slab.put_batch(&items).map_err(map_db_err)?;
+                unconfirmed.store(0, Ordering::Release);
                 state_store.flush_code_slab().map_err(map_db_err)?;
                 let post_stats = slab.stats();
                 if let Some((exp_bytes, exp_codes, _)) = expected_post_slab_floor
@@ -15112,6 +15124,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
     fn scrub_code_slab_on_disk(&self) -> Result<(), StoreError> {
         let existing_store = self.state_store();
         if !self.read_only {
+            self.unconfirmed_code_bytes.store(0, Ordering::Release);
             existing_store.flush_code_slab().map_err(map_db_err)?;
         }
         if let Some(slab) = existing_store.code_slab() {
@@ -16353,6 +16366,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
                     if let Some(ref op_path) = self.code_slab_op_path {
                         verify_code_slab_aux_paths_safe(op_path)?;
                     }
+                    self.unconfirmed_code_bytes.store(0, Ordering::Release);
                     store.flush_code_slab().map_err(map_db_err)?;
                     let live_stats = live_slab.stats();
                     self.verify_live_code_slab_identity_and_extent(live_stats.data_bytes)?;
@@ -16548,6 +16562,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             if let Some(ref op_path) = self.code_slab_op_path {
                 verify_code_slab_aux_paths_safe(op_path)?;
             }
+            self.unconfirmed_code_bytes.store(0, Ordering::Release);
             store.flush_code_slab().map_err(map_db_err)?;
             let live_stats = live_slab.stats();
             self.verify_live_code_slab_identity_and_extent(live_stats.data_bytes)?;
@@ -22831,6 +22846,12 @@ mod tests {
             (code.hash, code)
         };
         let batch = |from: u32| (from..from + 10).map(|i| code(i, 50)).collect::<Vec<_>>();
+        let encoded = |code: &Code| {
+            let mut raw = Vec::new();
+            code.code().encode(&mut raw);
+            code.jumpdests().encode(&mut raw);
+            raw
+        };
         let has = |store: &Store, from: u32| {
             batch(from)
                 .iter()
@@ -22896,12 +22917,27 @@ mod tests {
         cut(lost.path(), confirmed + 7);
         assert!(open(lost.path()).is_err());
 
+        // An ordinary batch with the same bytecodes confirms them, and its history says so.
+        store
+            .write_account_code_batch(batch(60))
+            .await
+            .expect("write");
+        let mut tx = backend.begin_write().expect("begin_write");
+        for (hash, code) in batch(60) {
+            tx.put(ACCOUNT_CODES, hash.as_bytes(), &encoded(&code))
+                .expect("put");
+        }
+        tx.put(MISC_VALUES, b"unrelated", b"other").expect("put");
+        tx.commit().expect("commit");
+        assert_eq!(floor(&backend), slab.stats().data_bytes);
+        let saves = slab.index_saves();
+
         // Large batches are flushed on the way.
         for i in 100..105 {
             let large = vec![code(i, 5_000)];
             store.write_account_code_batch(large).await.expect("write");
         }
-        assert_eq!(slab.index_saves(), saves + 2);
+        assert_eq!(slab.index_saves(), saves + 1);
 
         // A failed flush is final, and the history does not go on without the bytecodes.
         store
