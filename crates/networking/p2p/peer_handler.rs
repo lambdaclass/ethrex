@@ -220,6 +220,49 @@ async fn ask_peer_head_number(
     }
 }
 
+/// Chunks of headers requested from a peer. A peer that takes long already has more to do than it can,
+/// and further requests there would only hold up the state requests, while a close and fast one can
+/// take many.
+#[derive(Default)]
+struct HeaderPeerLoad {
+    inflight: usize,
+    /// Moving average, once it has answered.
+    answer_time: Option<Duration>,
+}
+
+impl HeaderPeerLoad {
+    fn started(&mut self) {
+        self.inflight = self.inflight.saturating_add(1);
+    }
+
+    /// `took` is `None` for a request without headers in the answer, which says nothing about the speed.
+    fn finished(&mut self, took: Option<Duration>) {
+        self.inflight = self.inflight.saturating_sub(1);
+        if let Some(took) = took {
+            self.answer_time = Some(self.answer_time.map_or(took, |average| {
+                average.mul_f64(0.75).saturating_add(took.mul_f64(0.25))
+            }));
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        let limit = match self.answer_time.map(|time| time.as_millis()) {
+            None => 4,
+            Some(0..=300) => 64,
+            Some(301..=1_000) => 16,
+            Some(1_001..=3_000) => 8,
+            Some(_) => 4,
+        };
+        self.inflight >= limit
+    }
+}
+
+/// Timeouts of a chunk of headers in the download of the whole chain. An answer that comes later is
+/// thrown away and downloaded again, and on a full link many take more than [`PEER_REPLY_TIMEOUT`]. The
+/// last chunks of a batch get less time, because the whole batch waits for them.
+const HEADER_CHUNK_TIMEOUT: Duration = Duration::from_secs(20);
+const LAST_HEADER_CHUNKS_TIMEOUT: Duration = Duration::from_secs(8);
+
 impl PeerHandler {
     pub fn new(peer_table: PeerTable, initiator: ActorRef<RLPxInitiator>) -> PeerHandler {
         Self {
@@ -449,7 +492,7 @@ impl PeerHandler {
 
         // channel to send the tasks to the peers: (headers, peer_id, startblock, limit, dispatch_gen)
         let (task_sender, mut task_receiver) =
-            tokio::sync::mpsc::channel::<(Vec<BlockHeader>, H256, u64, u64, u64)>(1000);
+            tokio::sync::mpsc::channel::<(Vec<BlockHeader>, H256, u64, u64, u64, Duration)>(1000);
 
         let mut current_show = 0;
 
@@ -461,6 +504,10 @@ impl PeerHandler {
 
         const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 512;
         const MAX_NO_FREE_PEERS_WAIT: Duration = Duration::from_secs(30);
+        /// Chunks requested at once from all peers. See also [`HeaderPeerLoad`].
+        const MAX_INFLIGHT_CHUNKS: usize = 1_024;
+        /// Chunks at the end of a batch that get less time, see [`LAST_HEADER_CHUNKS_TIMEOUT`].
+        const LAST_CHUNKS: usize = 384;
         const MAX_HEADER_BATCH_STALL_DURATION: Duration = Duration::from_secs(90);
         let mut consecutive_empty_chunks = 0usize;
         let mut no_free_peers_since: Option<Instant> = None;
@@ -475,6 +522,7 @@ impl PeerHandler {
         //   (fail -> succeed -> delayed fail, or delayed old-gen success after new-gen failure)
         //   cannot double-penalize or erase an active cooldown (P1-3).
         let mut peer_cooldowns: HashMap<H256, HeaderPeerBackoff> = HashMap::new();
+        let mut peer_loads: HashMap<H256, HeaderPeerLoad> = HashMap::new();
         while downloaded_count < block_count || !tasks_queue_not_started.is_empty() {
             if tokio::time::Instant::now() >= stall_deadline {
                 warn!(
@@ -498,7 +546,7 @@ impl PeerHandler {
                 }
                 msg = next_response(
                     &mut task_receiver,
-                    tasks_queue_not_started.is_empty(),
+                    tasks_queue_not_started.is_empty() || inflight_tasks >= MAX_INFLIGHT_CHUNKS,
                     peers_busy,
                 ) => msg,
             };
@@ -510,10 +558,13 @@ impl PeerHandler {
                 );
                 return Ok(None);
             }
-            if let Some((headers, peer_id, startblock, previous_chunk_limit, dispatch_gen)) =
+            if let Some((headers, peer_id, startblock, previous_chunk_limit, dispatch_gen, took)) =
                 recv_opt
             {
                 inflight_tasks = inflight_tasks.saturating_sub(1);
+                if let Some(load) = peer_loads.get_mut(&peer_id) {
+                    load.finished((!headers.is_empty()).then_some(took));
+                }
                 trace!("We received a download chunk from peer");
                 if headers.is_empty() {
                     let now = Instant::now();
@@ -589,12 +640,20 @@ impl PeerHandler {
             let Some(&(startblock, chunk_limit)) = tasks_queue_not_started.front() else {
                 continue;
             };
+            if inflight_tasks >= MAX_INFLIGHT_CHUNKS {
+                continue;
+            }
             let now = Instant::now();
             // Exclude only peers whose cooldown has not elapsed while keeping all entries to
             // preserve monotonic dispatch generations and escalating failure counts.
             let excluded: Vec<H256> = peer_cooldowns
                 .iter()
                 .filter_map(|(&id, st)| st.is_cooling_down(now).then_some(id))
+                .chain(
+                    peer_loads
+                        .iter()
+                        .filter_map(|(&id, load)| load.is_full().then_some(id)),
+                )
                 .collect();
             let selected = tokio::select! {
                 biased;
@@ -651,8 +710,14 @@ impl PeerHandler {
             no_free_peers_since = None;
             peers_busy = false;
             inflight_tasks = inflight_tasks.saturating_add(1);
+            peer_loads.entry(peer_id).or_default().started();
             let dispatch_gen = peer_cooldowns.get(&peer_id).map_or(0, |st| st.generation);
             tasks_queue_not_started.pop_front();
+            let timeout = if tasks_queue_not_started.len() < LAST_CHUNKS {
+                LAST_HEADER_CHUNKS_TIMEOUT
+            } else {
+                HEADER_CHUNK_TIMEOUT
+            };
             let tx = task_sender.clone();
             debug!("Downloader {peer_id} is now busy");
 
@@ -660,22 +725,31 @@ impl PeerHandler {
                 trace!(
                     "Sync Log 5: Requesting block headers from peer {peer_id}, chunk_limit: {chunk_limit}"
                 );
+                let requested = Instant::now();
                 let headers = Self::download_chunk_from_peer(
                     peer_id,
                     &mut connection,
                     permit,
                     startblock,
                     chunk_limit,
+                    timeout,
                 )
                 .await
                 .inspect_err(|err| trace!("Sync Log 6: {peer_id} failed to download chunk: {err}"))
                 .unwrap_or_default();
 
-                tx.send((headers, peer_id, startblock, chunk_limit, dispatch_gen))
-                    .await
-                    .inspect_err(|err| {
-                        debug!("Header chunk receiver closed before reply arrived: {err}")
-                    })
+                tx.send((
+                    headers,
+                    peer_id,
+                    startblock,
+                    chunk_limit,
+                    dispatch_gen,
+                    requested.elapsed(),
+                ))
+                .await
+                .inspect_err(|err| {
+                    debug!("Header chunk receiver closed before reply arrived: {err}")
+                })
             });
         }
 
@@ -815,6 +889,7 @@ impl PeerHandler {
         permit: RequestPermit,
         startblock: u64,
         chunk_limit: u64,
+        timeout: Duration,
     ) -> Result<Vec<BlockHeader>, PeerHandlerError> {
         debug!("Requesting block headers from peer {peer_id}");
         let request_id = rand::random();
@@ -825,9 +900,7 @@ impl PeerHandler {
             skip: 0,
             reverse: false,
         });
-        let response = connection
-            .outgoing_request(request, PEER_REPLY_TIMEOUT)
-            .await;
+        let response = connection.outgoing_request(request, timeout).await;
         drop(permit);
         if let Ok(RLPxMessage::BlockHeaders(BlockHeaders {
             id: _,
@@ -1861,6 +1934,36 @@ async fn complete_block_receipts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_requests_follow_the_speed_of_a_peer() {
+        let room = |load: &HeaderPeerLoad| {
+            let mut load = HeaderPeerLoad {
+                inflight: 0,
+                answer_time: load.answer_time,
+            };
+            while !load.is_full() {
+                load.started();
+            }
+            load.inflight
+        };
+        let mut load = HeaderPeerLoad::default();
+        assert_eq!(room(&load), 4);
+        // An empty answer comes fast, but does not make the peer fast.
+        load.started();
+        load.finished(None);
+        assert_eq!((load.inflight, room(&load)), (0, 4));
+        load.finished(Some(Duration::from_millis(100)));
+        assert_eq!(room(&load), 64);
+        for expected in [16, 8] {
+            load.finished(Some(Duration::from_millis(2_500)));
+            assert_eq!(room(&load), expected);
+        }
+        for _ in 0..20 {
+            load.finished(Some(Duration::from_secs(8)));
+        }
+        assert_eq!(room(&load), 4);
+    }
     use crate::{
         network::P2PContext,
         peer_table::PeerTableServer,

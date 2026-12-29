@@ -16,7 +16,8 @@ use std::{
     io::Write as _,
     os::unix::process::ExitStatusExt as _,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command},
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -216,6 +217,22 @@ impl Stats {
     }
 }
 
+/// Held while a process is started. Until it runs its own program it has the files this one had open then,
+/// and with them the locks of databases that other tests of this binary have closed meanwhile.
+static SPAWNING: Mutex<()> = Mutex::new(());
+
+/// Starts a process, see [`wait_for_spawns`].
+pub fn spawn(command: &mut Command) -> Child {
+    let _spawning = SPAWNING.lock().unwrap_or_else(PoisonError::into_inner);
+    command.spawn().unwrap()
+}
+
+/// To be called between closing a database and opening it again.
+#[allow(dead_code)] // not by every binary with this module
+pub fn wait_for_spawns() {
+    drop(SPAWNING.lock().unwrap_or_else(PoisonError::into_inner));
+}
+
 /// Runs the ignored test `child` of this binary and kills it at a moment `rng` picks:
 /// while it recovers, or some events later. Returns false if it finished first, which it
 /// has to do successfully.
@@ -245,13 +262,13 @@ pub fn run_and_kill(
             }),
         )
     };
-    let mut process = Command::new(std::env::current_exe().unwrap())
-        .args([child, "--exact", "--ignored", "--nocapture"])
-        .envs(env.iter().map(|(key, value)| (key, value)))
-        .stdout(output.try_clone().unwrap())
-        .stderr(output)
-        .spawn()
-        .unwrap();
+    let mut process = spawn(
+        Command::new(std::env::current_exe().unwrap())
+            .args([child, "--exact", "--ignored", "--nocapture"])
+            .envs(env.iter().map(|(key, value)| (key, value)))
+            .stdout(output.try_clone().unwrap())
+            .stderr(output),
+    );
     let spawned = Instant::now();
     let mut started = None;
     let mut finished = None;

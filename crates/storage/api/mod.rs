@@ -1720,6 +1720,12 @@ pub trait StorageWriteBatch: Send {
     /// a registered merge function is an error.
     fn merge(&mut self, table: &'static str, key: &[u8], operand: &[u8]) -> Result<(), StoreError>;
 
+    /// Lets the backend put off making the bytecodes of this batch durable, if it holds nothing else. They
+    /// can be read after `commit`, but a crash may lose them until
+    /// [`StorageBackend::flush_code_slab`], so nothing durable may rely on them before. For bulk loads
+    /// such as snap sync, as each flush also writes the index of all stored bytecodes.
+    fn defer_code_flush(&mut self) {}
+
     /// Commits all changes made in this transaction.
     fn commit(&mut self) -> Result<(), StoreError>;
 

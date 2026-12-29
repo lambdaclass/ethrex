@@ -10,6 +10,7 @@ use crate::rlpx::{
 };
 
 use super::handshake::{LocalState, RemoteState};
+use crate::snap::telemetry::{WIRE_BYTES, WireKind};
 use aes::{
     Aes256Enc,
     cipher::{BlockEncrypt as _, KeyInit as _, KeyIvInit, StreamCipher as _},
@@ -471,7 +472,10 @@ impl Decoder for RLPxCodec {
                             active_budget_hold = Some((id, reg.permit));
                         }
                     }
-                    AwaitedStatus::Cancelled => continue,
+                    AwaitedStatus::Cancelled => {
+                        WIRE_BYTES.record(WireKind::Discarded, u64::from(frame_size));
+                        continue;
+                    }
                     AwaitedStatus::Unknown => {
                         return Err(PeerConnectionError::ExpectedRequestId(format!(
                             "unrequested response with message id {msg_id} and request id {id}"
@@ -479,6 +483,7 @@ impl Decoder for RLPxCodec {
                     }
                 }
             }
+            WIRE_BYTES.record(wire_kind(msg_id, eth_ver), u64::from(frame_size));
             // Hold `active_budget_hold` on the stack across `Message::decode` so concurrent
             // caller cancellation cannot release the semaphore permits while decoding is live,
             // then transfer ownership to `IncomingMessage` via `push_decoded_budget` (P1-2)!
@@ -506,6 +511,22 @@ impl Decoder for RLPxCodec {
         Self: Sized,
     {
         Framed::new(io, self)
+    }
+}
+
+fn wire_kind(msg_id: u8, eth_version: EthCapVersion) -> WireKind {
+    if let Some(code) = msg_id.checked_sub(eth_version.snap_capability_offset()) {
+        return match code {
+            1 => WireKind::Accounts,
+            3 => WireKind::Storage,
+            5 => WireKind::Codes,
+            _ => WireKind::OtherSnap,
+        };
+    }
+    match msg_id.checked_sub(eth_version.eth_capability_offset()) {
+        Some(0x04) => WireKind::Headers,
+        Some(0x02 | 0x08 | 0x0a) => WireKind::Transactions,
+        _ => WireKind::OtherEth,
     }
 }
 
