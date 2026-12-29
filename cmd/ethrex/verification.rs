@@ -284,8 +284,8 @@ fn refuse_failed(record: Option<&Verification>, datadir: &Path) -> Result<(), St
 }
 
 /// What `--verify-database` does: mark a database from before the gate as not verified, once.
-pub fn verify_existing(store: &Store) -> Result<(), StoreError> {
-    match store.verify_existing()? {
+pub async fn verify_existing(store: &Store) -> Result<(), StoreError> {
+    match store.verify_existing().await? {
         Some(block) => warn!(
             block,
             "--verify-database: the node answers SYNCING until its database is verified. This takes until the next blocks are final, and longer on a slow machine"

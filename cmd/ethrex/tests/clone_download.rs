@@ -3,7 +3,9 @@
 #![cfg(all(target_os = "linux", feature = "ethrexdb", not(feature = "l2")))]
 
 use bytes::Bytes;
-use ethrex::labs_self_heal::{COMPILED_DATA_EPOCH, read_storage_meta_checked};
+use ethrex::labs_self_heal::{
+    BOOT_FAILURES_FILENAME, COMPILED_DATA_EPOCH, read_storage_meta_checked,
+};
 use ethrex_blockchain::{
     Blockchain,
     fork_choice::apply_fork_choice_with_deep_reorg,
@@ -2355,7 +2357,7 @@ async fn an_older_database_is_verified_on_request() {
     // While one waits for the checks, no snap sync begins.
     copy_tree(&chain.path("node"), &chain.path("asked"));
     let store = Store::new(chain.path("asked/chain-1729"), EngineType::EthrexDbPureRust).unwrap();
-    assert!(store.verify_existing().unwrap().is_some());
+    assert!(store.verify_existing().await.unwrap().is_some());
     let refused = store.invalidate_flatkeyvalue_for_snap_recovery().await;
     assert!(
         refused
@@ -2365,6 +2367,17 @@ async fn an_older_database_is_verified_on_request() {
     );
     assert!(!store.is_snap_recovery_in_progress().unwrap());
     drop(store);
+    // Starts that failed before that was asked for do not make this one delete it. A new database
+    // would have no record.
+    copy_tree(&chain.path("node"), &chain.path("crashed"));
+    let crashed = chain.path("crashed/chain-1729");
+    fs::write(
+        crashed.join(BOOT_FAILURES_FILENAME),
+        r#"{"consecutive_failures": 9, "last_failure_unix": 1}"#,
+    )
+    .unwrap();
+    drop(start(&chain, "crashed", &ask));
+    assert!(record(&crashed).is_some_and(|r| r.method == Method::Existing && r.failed.is_none()));
     // It answers VALID only after all checks have passed, see there.
     catch_up_with(&chain, &ask).await;
     assert!(record(&datadir).is_some_and(|r| r.method == Method::Existing && r.is_verified()));

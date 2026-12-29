@@ -2010,7 +2010,8 @@ pub async fn init_l1(
     }
     ethrex_storage::validate_ethrexdb_io_config(&opts.ethrexdb_config)?;
 
-    let storage_policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
+    #[cfg_attr(not(feature = "ethrexdb"), allow(unused_mut))]
+    let mut storage_policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
         &datadir,
         is_memory_datadir(&datadir),
         opts.storage_backend
@@ -2019,6 +2020,16 @@ pub async fn init_l1(
         opts.dev,
         &opts.self_heal_config,
     )?;
+    // Not even the start that asks for the verification may delete the database, before that is on
+    // record.
+    #[cfg(feature = "ethrexdb")]
+    if opts.verify_database
+        && !is_memory_datadir(&datadir)
+        && ethrex_storage::verification::Verification::read(&datadir)?.is_none()
+    {
+        storage_policy.auto_reset_on_corrupt = false;
+        storage_policy.auto_reset_on_mismatch = false;
+    }
     #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
     if opts.instant_boot.is_some() {
         eyre::ensure!(
@@ -2732,7 +2743,7 @@ pub async fn init_l1(
     if opts.verify_database {
         #[cfg(feature = "ethrexdb")]
         if !is_memory_datadir(&datadir) {
-            crate::verification::verify_existing(&store)?;
+            crate::verification::verify_existing(&store).await?;
         }
         #[cfg(not(feature = "ethrexdb"))]
         eyre::bail!("--verify-database needs a binary built with the `ethrexdb` feature");

@@ -5751,7 +5751,9 @@ impl Store {
 
     /// Close the gate of a database that has no record, until the checks have passed for the state that
     /// is on disk now. Returns the number of its block, or nothing if there is nothing to do.
-    pub fn verify_existing(&self) -> Result<Option<BlockNumber>, StoreError> {
+    pub async fn verify_existing(&self) -> Result<Option<BlockNumber>, StoreError> {
+        // Snap sync looks at the record and writes its mark under this lock.
+        let _fcu_guard = self.lock_fcu().await;
         if self.gate.record().is_some() {
             return Ok(None);
         }

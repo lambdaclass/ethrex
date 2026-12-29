@@ -83,9 +83,10 @@ happens once, and goes on after a restart, also without the option. A validator 
 attest meanwhile. The checks need 64 blocks after the state on disk, some of which the start may execute
 again, and finality for its block. On Mainnet expect up to about 13 minutes, and longer on a slow machine.
 
-Such a database is never deleted, also not by an automatic reset or by a snap sync that would take its
-place while the checks go on. If a check fails, the node stops, and later starts refuse it until it is
-restored or deleted.
+From the start that asks for it until the checks have passed, such a database is never deleted, also not
+by an automatic reset or by a snap sync that would take its place. If a check fails, the node stops, and
+later starts refuse it until it is restored or deleted. Once all checks have passed, it is treated like
+any other database again: a node that was off for too long can use snap sync.
 
 ## Order of the methods
 
