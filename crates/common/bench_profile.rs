@@ -34,7 +34,6 @@ impl Drop for Guard<'_> {
 }
 
 pub static READ: Timer = Timer::new();
-pub static PRECOMPILE: Timer = Timer::new();
 pub static VM: Timer = Timer::new();
 pub static TRIE: Timer = Timer::new();
 pub static DRAIN: Timer = Timer::new();

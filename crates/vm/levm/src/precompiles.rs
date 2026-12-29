@@ -767,8 +767,6 @@ fn execute_precompile_inner(
     _stateless_validator: Option<&dyn crate::StatelessValidator>,
     check_native_crypto: bool,
 ) -> Result<Bytes, VMError> {
-    #[cfg(feature = "bench-profile")]
-    let _timer = ethrex_common::bench_profile::PRECOMPILE.start();
     // EXECUTE precompile is dispatched before the const table (LStar runtime gate;
     // L1-only enforcement is at the is_precompile call site).
     if fork >= Fork::LStar && address == EXECUTE.address {

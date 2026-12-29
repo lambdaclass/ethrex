@@ -108,7 +108,6 @@ pub struct VerificationSummary {
 pub struct ImportProfile {
     pub vm_ms: f64,
     pub read_worker_ms: f64,
-    pub precompile_worker_ms: f64,
     pub trie_ms: f64,
     pub trie_drain_ms: f64,
     pub store_enqueue_ms: f64,
@@ -123,7 +122,6 @@ impl ImportProfile {
         Self {
             vm_ms: VM.take_ms(),
             read_worker_ms: READ.take_ms(),
-            precompile_worker_ms: PRECOMPILE.take_ms(),
             trie_ms: TRIE.take_ms(),
             trie_drain_ms: DRAIN.take_ms(),
             store_enqueue_ms: STORE.take_ms(),

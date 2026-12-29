@@ -78,9 +78,10 @@ struct Cli {
     #[arg(long, default_value_t = 1)]
     warmup_blocks: usize,
 
-    /// Number of signed EIP-1559 transactions per block.
-    #[arg(long, default_value_t = 4_000)]
-    txs_per_block: usize,
+    /// Number of signed EIP-1559 transactions per block (defaults to 4000, or to what a block of the
+    /// workload holds if that is less).
+    #[arg(long)]
+    txs_per_block: Option<usize>,
 
     /// Total funded benchmark accounts (defaults to max(2 * txs_per_block + 1, 1024) for disjoint pairs + treasury).
     #[arg(long)]
@@ -256,8 +257,14 @@ async fn main() -> Result<()> {
         total_blocks <= MAX_TOTAL_BLOCKS,
         "--warmup-blocks + --blocks ({total_blocks}) exceeds maximum {MAX_TOTAL_BLOCKS}"
     );
+    let workloads = cli.workload.expand();
+    let txs_of = |workload: WorkloadKind| {
+        let default = workload.max_txs_per_block().min(4_000);
+        cli.txs_per_block.unwrap_or(default)
+    };
+    let most_txs = workloads.iter().map(|w| txs_of(*w)).max().unwrap_or(1);
     let total_corpus_txs = total_blocks
-        .checked_mul(cli.txs_per_block)
+        .checked_mul(most_txs)
         .context("total_blocks * --txs-per-block overflowed usize")?;
     ensure!(
         total_corpus_txs <= MAX_TOTAL_TXS,
@@ -276,8 +283,7 @@ async fn main() -> Result<()> {
         .build_global()
         .context("initialize global Rayon thread pool")?;
 
-    let default_accounts = cli
-        .txs_per_block
+    let default_accounts = most_txs
         .checked_mul(2)
         .and_then(|v| v.checked_add(1))
         .unwrap_or(MAX_ACCOUNTS)
@@ -289,10 +295,11 @@ async fn main() -> Result<()> {
     );
 
     let mut reports = Vec::new();
-    for workload in cli.workload.expand() {
+    for workload in workloads {
+        let txs_per_block = txs_of(workload);
         let max_txs = workload.max_txs_per_block();
         ensure!(
-            (1..=max_txs).contains(&cli.txs_per_block),
+            (1..=max_txs).contains(&txs_per_block),
             "--txs-per-block for {} must be in 1..={max_txs}",
             workload.as_str()
         );
@@ -303,7 +310,7 @@ async fn main() -> Result<()> {
             workload,
             blocks: cli.blocks,
             warmup_blocks: cli.warmup_blocks,
-            txs_per_block: cli.txs_per_block,
+            txs_per_block,
             accounts,
             conflict_ratio,
             threads,
