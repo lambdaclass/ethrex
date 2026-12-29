@@ -5755,6 +5755,12 @@ impl Store {
         if self.gate.record().is_some() {
             return Ok(None);
         }
+        // Each would wait for the other for ever.
+        if self.is_snap_recovery_in_progress()? {
+            return Err(StoreError::Custom(
+                "a snap sync has begun to replace this database, so there is nothing to verify yet. Start without --verify-database and let it finish: the node verifies what it downloads".into(),
+            ));
+        }
         let Some((number, hash, _)) = self.inline_merkle_v2_durable_head_block() else {
             return Err(StoreError::Custom(
                 "only an EthrexDB database can be verified".into(),

@@ -2340,6 +2340,31 @@ async fn an_older_database_is_verified_on_request() {
 
     drop(start(&chain, "node", &[]));
     assert_eq!(record(&datadir), None);
+    // Nor can it be asked for once a snap sync has begun to replace the database.
+    copy_tree(&chain.path("node"), &chain.path("replaced"));
+    let replaced = chain.path("replaced/chain-1729");
+    let store = Store::new(&replaced, EngineType::EthrexDbPureRust).unwrap();
+    store
+        .invalidate_flatkeyvalue_for_snap_recovery()
+        .await
+        .unwrap();
+    store.shutdown().await.unwrap();
+    drop(store);
+    failed(run_node(&chain, "replaced", &ask), "has begun to replace");
+    assert_eq!(record(&replaced), None);
+    // While one waits for the checks, no snap sync begins.
+    copy_tree(&chain.path("node"), &chain.path("asked"));
+    let store = Store::new(chain.path("asked/chain-1729"), EngineType::EthrexDbPureRust).unwrap();
+    assert!(store.verify_existing().unwrap().is_some());
+    let refused = store.invalidate_flatkeyvalue_for_snap_recovery().await;
+    assert!(
+        refused
+            .unwrap_err()
+            .to_string()
+            .contains("asked for its verification")
+    );
+    assert!(!store.is_snap_recovery_in_progress().unwrap());
+    drop(store);
     // It answers VALID only after all checks have passed, see there.
     catch_up_with(&chain, &ask).await;
     assert!(record(&datadir).is_some_and(|r| r.method == Method::Existing && r.is_verified()));
