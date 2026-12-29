@@ -19,7 +19,9 @@ use ethrex_blockchain::{
     DEFAULT_PRICE_BUMP_PERCENT, L2Config,
     error::{ChainError, InvalidBlockError},
 };
-use ethrex_common::types::{Block, DEFAULT_BUILDER_GAS_CEIL, Genesis, validate_block_body};
+use ethrex_common::types::{
+    Block, BlockHeader, DEFAULT_BUILDER_GAS_CEIL, Genesis, validate_block_body,
+};
 use ethrex_p2p::{
     discovery::INITIAL_LOOKUP_INTERVAL_MS,
     peer_table::TARGET_PEERS,
@@ -2808,6 +2810,7 @@ async fn import_blocks_with_backend_and_lock(
     let mut failed_files = 0;
     for file in &files {
         info!(path = %file.display(), "Importing blocks from file");
+        let head_before = store.get_latest_block_number()?;
         let result = match utils::read_chain_file(file) {
             Ok(blocks) => import_chain(&store, &blockchain, blocks).await,
             Err(e) => Err(ChainError::Custom(format!(
@@ -2818,7 +2821,14 @@ async fn import_blocks_with_backend_and_lock(
         match result {
             Ok(imported) => total_blocks_imported += imported,
             Err(err) if is_dir && !is_store_failure(&err) => {
-                warn!(path = %file.display(), %err, "Skipping file that failed to import");
+                // Only a file that is too long to be taken back leaves some of its blocks canonical.
+                let kept = store.get_latest_block_number()?.saturating_sub(head_before);
+                if kept > 0 {
+                    warn!(path = %file.display(), %err, kept, "Skipping the rest of a file that failed to import. The blocks before stay canonical");
+                    total_blocks_imported += usize::try_from(kept).unwrap_or(usize::MAX);
+                } else {
+                    warn!(path = %file.display(), %err, "Skipping file that failed to import");
+                }
                 failed_files += 1;
             }
             Err(err) => {
@@ -2950,8 +2960,9 @@ async fn collect_ancestry_canonical_entries(
 /// Adds one chain of blocks and makes its last block the canonical head. Returns the
 /// number of blocks in the chain, including any that were already stored.
 ///
-/// If a block fails, the error is returned and the head stays where it was. The blocks
-/// ahead of the failed one stay in the store, and become canonical once a later chain
+/// If a block fails, the error is returned and the head stays where it was, or, in a file too
+/// long to be taken back, at the last block that was imported (see [`extend_head_in_chunks`]). The
+/// blocks ahead of the failed one stay in the store, and become canonical once a later chain
 /// builds on them: a chain makes canonical every stored block below it, down to the
 /// first one that already is.
 async fn import_chain(
@@ -2995,10 +3006,11 @@ async fn import_chain(
 ///   (`<= window - 1` blocks), executes the entire file before publishing FCU once (preserving
 ///   strict file-level head immutability on failure) and derives canonical mappings strictly from
 ///   the final head's actual ancestry.
-/// - For files exceeding the atomic rollback window, refuses partial canonical publication by
-///   default unless `ETHREX_IMPORT_ALLOW_PARTIAL=1` is explicitly set to opt into resumable
-///   chunked import (which requires strictly contiguous linear ancestry and commits canonical/safe/
-///   finalized + durable checkpoints at each chunk boundary).
+/// - Longer files cannot be taken back as a whole. One that only extends the canonical head of an L1 is
+///   imported by [`extend_head_in_chunks`]. Any other is refused, unless `ETHREX_IMPORT_ALLOW_PARTIAL=1`
+///   allows to replace canonical blocks for good before the whole file is known to be valid (this
+///   requires strictly contiguous linear ancestry and commits canonical/safe/finalized + durable
+///   checkpoints at each chunk boundary). `ETHREX_IMPORT_ALLOW_PARTIAL=0` refuses every longer file.
 async fn import_chain_v2_bounded(
     store: &Store,
     blockchain: &Blockchain,
@@ -3065,17 +3077,40 @@ async fn import_chain_v2_bounded(
         }
     }
 
-    let allow_partial = std::env::var("ETHREX_IMPORT_ALLOW_PARTIAL")
-        .ok()
-        .is_some_and(|v| v.trim() == "1");
-
+    // The first block of a short import that its checks reject.
+    let mut rejected: Option<ChainError> = None;
     if remaining.len() > max_unsealed {
-        if !allow_partial {
-            return Err(ChainError::Custom(format!(
-                "chain file has {} non-canonical blocks which exceeds EthrexDB's atomic rollback window ({} blocks); refusing partial canonical advance on failure (set ETHREX_IMPORT_ALLOW_PARTIAL=1 for resumable chunked import)",
-                remaining.len(),
-                max_unsealed
-            )));
+        let setting = match std::env::var("ETHREX_IMPORT_ALLOW_PARTIAL") {
+            Err(std::env::VarError::NotPresent) => String::new(),
+            other => other
+                .map_err(|err| ChainError::Custom(format!("ETHREX_IMPORT_ALLOW_PARTIAL: {err}")))?,
+        };
+        let too_long = format!(
+            "chain file has {} non-canonical blocks which exceeds EthrexDB's atomic rollback window ({max_unsealed} blocks)",
+            remaining.len()
+        );
+        match setting.as_str() {
+            "1" => {}
+            "0" => {
+                return Err(ChainError::Custom(format!(
+                    "{too_long}; refusing it, as ETHREX_IMPORT_ALLOW_PARTIAL=0 asks"
+                )));
+            }
+            "" => {
+                let is_l1 = matches!(blockchain.options.r#type, BlockchainType::L1);
+                if is_l1 && extends_head(store, &remaining).await? {
+                    extend_head_in_chunks(store, blockchain, remaining).await?;
+                    return Ok(size);
+                }
+                return Err(ChainError::Custom(format!(
+                    "{too_long} and does not only extend the canonical head of an L1; refusing it, as a failure could not be taken back (ETHREX_IMPORT_ALLOW_PARTIAL=1 imports it in chunks all the same)"
+                )));
+            }
+            other => {
+                return Err(ChainError::Custom(format!(
+                    "ETHREX_IMPORT_ALLOW_PARTIAL is {other:?}, give 0 or 1"
+                )));
+            }
         }
         // Resumable chunked mode requires a strictly linear, contiguous chain (including across
         // any skipped-prefix boundary) before mutating any canonical state so mixed-branch or
@@ -3116,7 +3151,20 @@ async fn import_chain_v2_bounded(
         // Validate short imports up front BEFORE any capacity-preparation checkpoint so an
         // invalid body or unknown parent can never advance the durable checkpoint before failing.
         for (idx, block) in remaining.iter().enumerate() {
-            check_before_adding(store, block, &remaining[..idx]).await?;
+            let Err(err) = check_before_adding(store, block, &remaining[..idx]).await else {
+                continue;
+            };
+            // The blocks ahead of it are still stored, so that a later file can build on them,
+            // but only where that needs no checkpoint. An L2 cannot run stored blocks again that
+            // were rolled back, so there the whole file is dropped.
+            let fits = store.inline_merkle_v2_unsealed_depth() + idx <= max_unsealed;
+            let is_l1 = matches!(blockchain.options.r#type, BlockchainType::L1);
+            if idx == 0 || !fits || !is_l1 || is_store_failure(&err) {
+                return Err(err);
+            }
+            remaining.truncate(idx);
+            rejected = Some(err);
+            break;
         }
     }
 
@@ -3223,6 +3271,12 @@ async fn import_chain_v2_bounded(
             Ok(())
         };
 
+    // A file that is known to fail must not seal canonical blocks to make room for its own.
+    let _no_checkpoints = match rejected {
+        Some(_) => Some(store.pause_inline_merkle_v2_checkpoints().await?),
+        None => None,
+    };
+
     while !remaining.is_empty() {
         let take = remaining.len().min(max_unsealed);
         let chunk: Vec<Block> = remaining.drain(..take).collect();
@@ -3239,8 +3293,20 @@ async fn import_chain_v2_bounded(
             ethrex_common::types::BlockHash,
             Vec<(u64, ethrex_common::types::BlockHash)>,
         );
+        let rejected = rejected.take();
         let pre_fcu_res: Result<PreparedImportFcu, ChainError> = async {
-            add_chain_blocks(store, blockchain, chunk).await?;
+            let added = add_chain_blocks(store, blockchain, chunk).await;
+            if let Some(rejected) = rejected {
+                return Err(match added {
+                    Err(ChainError::StoreError(full)) if full.is_unsealed_capacity_exhausted() => {
+                        warn!(%full, "No room for all blocks ahead of a rejected one");
+                        rejected
+                    }
+                    Err(err) => err,
+                    Ok(()) => rejected,
+                });
+            }
+            added?;
 
             let Some(last_hdr) = chunk_last_header else {
                 return Err(ChainError::ParentNotFound);
@@ -3329,6 +3395,138 @@ async fn import_chain_v2_bounded(
     }
 
     Ok(size)
+}
+
+/// Whether `blocks` are one chain, each on the one before, and the first on the canonical head.
+async fn extends_head(store: &Store, blocks: &[Block]) -> Result<bool, ChainError> {
+    let head = store.get_latest_block_number()?;
+    let Some(mut parent) = store.get_canonical_block_hash(head).await? else {
+        return Ok(false);
+    };
+    for (number, block) in (head.saturating_add(1)..).zip(blocks) {
+        if block.header.number != number || block.header.parent_hash != parent {
+            return Ok(false);
+        }
+        parent = block.hash();
+    }
+    Ok(true)
+}
+
+/// Makes the state of `header` the one that EthrexDB is at. Blocks that are stored and known to be valid
+/// are not executed by an import, but their state is gone if they were rolled back.
+fn materialize(
+    store: &Store,
+    blockchain: &Blockchain,
+    header: &BlockHeader,
+) -> Result<(), ChainError> {
+    let _guard = store.lock_v2_branch_mutation()?;
+    let block = (header.number, header.hash(), header.state_root);
+    if store.inline_merkle_v2_head_block() != Some(block) {
+        blockchain.reconcile_v2_state_to_block(header)?;
+    }
+    Ok(())
+}
+
+/// Imports a chain that [`extends_head`] and is too long to be taken back, like a sync does: in chunks
+/// that fit into the free part of the rollback window. Each valid chunk becomes canonical. Canonical
+/// blocks are sealed only between chunks and as far as the checkpoints of a running node do it, so the
+/// usual reorgs stay possible and a chunk that fails has sealed nothing. The exception is a single block
+/// that does not fit into the overlay memory beside the canonical ones: for it, they are sealed up to
+/// the head.
+///
+/// If a block fails, the head is the last block of the chunk before. The log names it, and the same
+/// import with a corrected file goes on from there.
+async fn extend_head_in_chunks(
+    store: &Store,
+    blockchain: &Blockchain,
+    mut blocks: Vec<Block>,
+) -> Result<(), ChainError> {
+    /// As in full sync.
+    const CHUNK: usize = 64;
+    for (idx, block) in blocks.iter().enumerate() {
+        check_before_adding(store, block, &blocks[..idx]).await?;
+    }
+    let window = store.inline_merkle_v2_rollback_window().saturating_sub(1);
+    let lag = store.inline_merkle_v2_fcu_checkpoint_lag();
+    info!(
+        blocks = blocks.len(),
+        "Importing a long chain in chunks. Each one becomes canonical"
+    );
+    let mut limit = CHUNK;
+    // Held from before a chunk runs until it is canonical, also between its attempts: neither the pipeline
+    // nor the checkpoint worker may seal canonical blocks for one that may fail.
+    let mut no_checkpoints = None;
+    while !blocks.is_empty() {
+        let head = store.get_latest_block_number()?;
+        let head_header = store
+            .get_block_header(head)?
+            .ok_or(ChainError::ParentNotFound)?;
+        let room = || window.saturating_sub(store.inline_merkle_v2_unsealed_depth());
+        if no_checkpoints.is_none()
+            && room() < limit.min(blocks.len())
+            && let Some(hash) = store
+                .get_canonical_block_hash(head.saturating_sub(lag))
+                .await?
+        {
+            store.checkpoint_inline_merkle_v2_through(hash)?;
+        }
+        let take = room().max(1).min(limit).min(blocks.len());
+        let chunk = blocks[..take].to_vec();
+        let mut entries = Vec::with_capacity(take);
+        for block in &chunk {
+            entries.push((block.header.number, block.hash()));
+        }
+        let last_header = chunk.last().map(|block| block.header.clone());
+        if no_checkpoints.is_none() {
+            no_checkpoints = Some(store.pause_inline_merkle_v2_checkpoints().await?);
+        }
+        let added = match add_chain_blocks(store, blockchain, chunk).await {
+            Ok(()) => last_header
+                .as_ref()
+                .map_or(Ok(()), |last| materialize(store, blockchain, last)),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = added {
+            // The blocks before the failed one are in the store, but not canonical.
+            materialize(store, blockchain, &head_header)?;
+            store.forget_inline_merkle_v2_overlay_pressure();
+            let out_of_room =
+                matches!(&err, ChainError::StoreError(e) if e.is_unsealed_capacity_exhausted());
+            if out_of_room && take > 1 {
+                limit = take / 2;
+                warn!(%err, limit, "No room for a chunk of blocks, trying a smaller one");
+                continue;
+            }
+            // Blocks so big that the usual number of reversible ones does not fit into memory.
+            let unsealed = store.inline_merkle_v2_unsealed_depth();
+            if out_of_room && unsealed > 0 {
+                no_checkpoints = None;
+                store.checkpoint_inline_merkle_v2_through(head_header.hash())?;
+                if store.inline_merkle_v2_unsealed_depth() < unsealed {
+                    continue;
+                }
+            }
+            error!(
+                head,
+                hash = %head_header.hash(),
+                %err,
+                left = blocks.len(),
+                "The import stopped. The blocks up to this head are canonical"
+            );
+            return Err(err);
+        }
+        let Some(&(number, hash)) = entries.last() else {
+            break;
+        };
+        blocks.drain(..take);
+        // As for a short file, an import that has succeeded is final.
+        let last = blocks.is_empty().then_some(number);
+        store
+            .forkchoice_update(entries, number, hash, last, last)
+            .await?;
+        no_checkpoints = None;
+    }
+    Ok(())
 }
 
 /// Executes and stores the blocks of a chain that are not in the store yet.
@@ -4133,6 +4331,165 @@ mod tests {
     use clap::Parser;
     use ethrex_rpc::RpcNamespace;
 
+    /// Imports of more blocks than the rollback window, in an EthrexDB with little overlay memory.
+    #[cfg(feature = "ethrexdb")]
+    mod long_chain {
+        use super::*;
+        use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
+        use ethrex_common::{H160, H256};
+        use ethrex_storage::{EngineType, backend::ethrexdb_hybrid::EthrexDbHybridBackend};
+        use std::sync::Arc;
+
+        fn genesis() -> Genesis {
+            Genesis::try_from(Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/genesis/execution-api.json"
+            )))
+            .unwrap()
+        }
+
+        async fn open(dir: &Path, overlay_budget: usize) -> (Store, Arc<Blockchain>) {
+            let backend =
+                EthrexDbHybridBackend::open_with_unsealed_limits_for_test(dir, 256, overlay_budget)
+                    .unwrap();
+            let mut store = Store::from_backend_for_test(Arc::new(backend), dir).unwrap();
+            store.add_initial_state(genesis()).await.unwrap();
+            let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+            (store, blockchain)
+        }
+
+        /// `length` empty blocks on the genesis block.
+        async fn chain(length: usize) -> Vec<Block> {
+            let mut store = Store::new("chain", EngineType::InMemory).unwrap();
+            store.add_initial_state(genesis()).await.unwrap();
+            let blockchain = Blockchain::default_with_store(store.clone());
+            let mut parent = store.get_block_header(0).unwrap().unwrap();
+            let mut blocks = Vec::new();
+            for _ in 0..length {
+                let args = BuildPayloadArgs {
+                    parent: parent.hash(),
+                    timestamp: parent.timestamp + 12,
+                    fee_recipient: H160::zero(),
+                    random: H256::zero(),
+                    withdrawals: Some(Vec::new()),
+                    beacon_root: Some(H256::zero()),
+                    slot_number: None,
+                    version: 1,
+                    elasticity_multiplier: 2,
+                    gas_ceil: parent.gas_limit,
+                };
+                let payload = create_payload(&args, &store, Default::default()).unwrap();
+                let block = blockchain.build_payload(payload).unwrap().payload;
+                blockchain.add_block(block.clone()).unwrap();
+                parent = block.header.clone();
+                blocks.push(block);
+            }
+            blocks
+        }
+
+        /// `blocks` with a wrong state root in block `index`, and the ones after it on that block.
+        fn broken_at(blocks: &[Block], index: usize) -> Vec<Block> {
+            let mut chain = blocks.to_vec();
+            chain[index].header.state_root = H256::repeat_byte(0xab);
+            for i in index..chain.len() {
+                let mut header = chain[i].header.clone();
+                header.hash = Default::default();
+                if i > index {
+                    header.parent_hash = chain[i - 1].hash();
+                }
+                chain[i] = Block::new(header, chain[i].body.clone());
+            }
+            chain
+        }
+
+        fn durable(store: &Store) -> u64 {
+            store.inline_merkle_v2_durable_head_block().unwrap().0
+        }
+
+        /// A budget that some blocks fit into, but not a whole chunk, and how many do.
+        async fn budget(blocks: &[Block]) -> (usize, usize) {
+            for shift in 10..30 {
+                let dir = tempfile::tempdir().unwrap();
+                let (store, blockchain) = open(dir.path(), 1 << shift).await;
+                let mut fits = 0;
+                for block in &blocks[..60] {
+                    let added = import_chain(&store, &blockchain, vec![block.clone()]).await;
+                    if added.is_err() || durable(&store) > 0 {
+                        break;
+                    }
+                    fits += 1;
+                }
+                if (8..50).contains(&fits) {
+                    return (1 << shift, fits);
+                }
+            }
+            panic!("no budget that some of the blocks use up");
+        }
+
+        /// A chunk that runs out of memory is rolled back, and its first half run again. Those blocks are
+        /// known to be valid by then, but their state is gone.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_long_chain_imports_with_room_for_a_part_of_a_chunk() {
+            let blocks = chain(300).await;
+            let (budget, _) = budget(&blocks).await;
+            let dir = tempfile::tempdir().unwrap();
+            let (store, blockchain) = open(dir.path(), budget).await;
+            import_chain(&store, &blockchain, blocks.clone())
+                .await
+                .unwrap();
+            let head = blocks.last().unwrap();
+            assert_eq!(store.get_latest_block_number().unwrap(), 300);
+            let engine = store.inline_merkle_v2_head_block().unwrap();
+            assert_eq!(engine, (300, head.hash(), head.header.state_root));
+        }
+
+        /// With little memory the way back is given up only for blocks that became canonical in exchange,
+        /// never for a chunk that fails.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_long_chain_that_fails_seals_only_for_blocks_it_adds() {
+            let blocks = chain(330).await;
+            let (budget, fits) = budget(&blocks).await;
+            let canonical = fits - 4;
+            // The bad block comes while there is room, right after that, and much later.
+            for good in [1, 6, 20] {
+                let dir = tempfile::tempdir().unwrap();
+                let (store, blockchain) = open(dir.path(), budget).await;
+                for block in &blocks[..canonical] {
+                    import_chain(&store, &blockchain, vec![block.clone()])
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(durable(&store), 0);
+                import_chain(&store, &blockchain, broken_at(&blocks, canonical + good))
+                    .await
+                    .unwrap_err();
+                let head = store.get_latest_block_number().unwrap() as usize;
+                assert!((canonical..=canonical + good).contains(&head), "{head}");
+                // A checkpoint that was asked for before or during the import may still come.
+                assert_eq!(
+                    store.wait_for_inline_merkle_v2_checkpoints_for_test().await,
+                    None
+                );
+                let sealed = durable(&store);
+                assert!(
+                    sealed == 0 || head > canonical,
+                    "sealed {sealed}, head {head}"
+                );
+                let engine = store.inline_merkle_v2_head_block().unwrap();
+                assert_eq!(
+                    engine.1,
+                    blocks[head - 1].hash(),
+                    "the state is at the head"
+                );
+
+                import_chain(&store, &blockchain, blocks.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(store.get_latest_block_number().unwrap(), 330);
+            }
+        }
+    }
+
     /// Numbered chain files import in numeric order whether or not their names are
     /// zero-padded, ahead of any other files.
     #[test]
@@ -4143,6 +4500,164 @@ mod tests {
             files,
             ["0001.rlp", "2.rlp", "10.rlp", "a.rlp", "b.rlp"].map(PathBuf::from)
         );
+    }
+
+    #[cfg(feature = "ethrexdb")]
+    mod rejected_block {
+        use super::*;
+        use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
+        use ethrex_common::{H160, H256};
+        use ethrex_storage::{EngineType, backend::ethrexdb_hybrid::EthrexDbHybridBackend};
+        use std::sync::Arc;
+
+        const CHAIN: usize = 60;
+
+        fn genesis() -> Genesis {
+            Genesis::try_from(Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/genesis/execution-api.json"
+            )))
+            .unwrap()
+        }
+
+        /// A store whose unsealed blocks may take `overlay_budget` bytes.
+        async fn open(dir: &Path, overlay_budget: usize) -> Store {
+            let backend =
+                EthrexDbHybridBackend::open_with_unsealed_limits_for_test(dir, 256, overlay_budget)
+                    .unwrap();
+            let mut store = Store::from_backend_for_test(Arc::new(backend), dir).unwrap();
+            store.add_initial_state(genesis()).await.unwrap();
+            store
+        }
+
+        /// `length` empty blocks on the genesis block.
+        async fn chain(length: usize) -> Vec<Block> {
+            let mut store = Store::new("chain", EngineType::InMemory).unwrap();
+            store.add_initial_state(genesis()).await.unwrap();
+            let blockchain = Blockchain::default_with_store(store.clone());
+            let mut parent = store.get_block_header(0).unwrap().unwrap();
+            let mut blocks = Vec::new();
+            for _ in 0..length {
+                let args = BuildPayloadArgs {
+                    parent: parent.hash(),
+                    timestamp: parent.timestamp + 12,
+                    fee_recipient: H160::zero(),
+                    random: H256::zero(),
+                    withdrawals: Some(Vec::new()),
+                    beacon_root: Some(H256::zero()),
+                    slot_number: None,
+                    version: 1,
+                    elasticity_multiplier: 2,
+                    gas_ceil: parent.gas_limit,
+                };
+                let payload = create_payload(&args, &store, Default::default()).unwrap();
+                let block = blockchain.build_payload(payload).unwrap().payload;
+                blockchain.add_block(block.clone()).unwrap();
+                parent = block.header.clone();
+                blocks.push(block);
+            }
+            blocks
+        }
+
+        fn with_bad_body(block: &Block) -> Block {
+            let mut header = block.header.clone();
+            header.hash = Default::default();
+            header.transactions_root = H256::repeat_byte(0xcd);
+            Block::new(header, block.body.clone())
+        }
+
+        fn durable(store: &Store) -> u64 {
+            store
+                .inline_merkle_v2_durable_head_block()
+                .map_or(0, |head| head.0)
+        }
+
+        /// A file with a rejected block SHALL NOT seal canonical blocks to make room for the
+        /// blocks ahead of it, and the corrected file SHALL import, sealing what it needs.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_file_with_a_rejected_block_seals_nothing() {
+            let blocks = chain(CHAIN).await;
+            // The smallest budget that holds a dozen blocks, and how many it holds.
+            let mut found = None;
+            for shift in 10..24 {
+                let dir = tempfile::tempdir().unwrap();
+                let store = open(dir.path(), 1 << shift).await;
+                let blockchain = Blockchain::default_with_store(store.clone());
+                let mut fits = 0;
+                for block in &blocks {
+                    let added = import_chain(&store, &blockchain, vec![block.clone()]).await;
+                    if added.is_err() || durable(&store) > 0 {
+                        break;
+                    }
+                    fits += 1;
+                }
+                if (12..CHAIN - 8).contains(&fits) {
+                    found = Some((1 << shift, fits));
+                    break;
+                }
+            }
+            let (budget, fits) = found.expect("a budget that some of the blocks use up");
+
+            let dir = tempfile::tempdir().unwrap();
+            let store = open(dir.path(), budget).await;
+            let blockchain = Blockchain::default_with_store(store.clone());
+            let (canonical, file) = blocks[..fits + 3].split_at(fits - 1);
+            for block in canonical {
+                import_chain(&store, &blockchain, vec![block.clone()])
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(durable(&store), 0);
+
+            let mut failing = file.to_vec();
+            *failing.last_mut().unwrap() = with_bad_body(file.last().unwrap());
+            let err = import_chain(&store, &blockchain, failing)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ChainError::InvalidBlock(_)), "{err:?}");
+            assert_eq!(durable(&store), 0, "the failing file sealed blocks");
+            let head = canonical.last().unwrap();
+            assert_eq!(store.get_latest_block_number().unwrap(), head.header.number);
+            assert_eq!(
+                store.inline_merkle_v2_head_block().unwrap().1,
+                head.hash(),
+                "the state is back at the head"
+            );
+
+            import_chain(&store, &blockchain, file.to_vec())
+                .await
+                .unwrap();
+            assert!(
+                durable(&store) > 0,
+                "the file needs more room than there was"
+            );
+            assert_eq!(
+                store.get_latest_block_number().unwrap(),
+                file.last().unwrap().header.number
+            );
+        }
+
+        /// The corrected version of a file with a rejected block SHALL import on top of the
+        /// blocks that were kept. For an L2, which keeps none, see `l2::p2p_block_import`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_corrected_file_imports_after_the_one_with_a_rejected_block() {
+            let blocks = chain(2).await;
+            let dir = tempfile::tempdir().unwrap();
+            let store = open(dir.path(), 1 << 30).await;
+            let blockchain = Blockchain::default_with_store(store.clone());
+
+            let failing = vec![blocks[0].clone(), with_bad_body(&blocks[1])];
+            let err = import_chain(&store, &blockchain, failing)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ChainError::InvalidBlock(_)), "{err:?}");
+            assert_eq!(store.get_latest_block_number().unwrap(), 0);
+            let kept = store.get_block_number(blocks[0].hash()).await.unwrap();
+            assert_eq!(kept, Some(1));
+
+            import_chain(&store, &blockchain, blocks).await.unwrap();
+            assert_eq!(store.get_latest_block_number().unwrap(), 2);
+        }
     }
 
     /// `--http.addr` must default to `127.0.0.1` so a fresh install on a public

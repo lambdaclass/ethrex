@@ -267,7 +267,7 @@ pub async fn recover_l2_chain(
     journal: &Path,
     create_journal: Option<bool>,
 ) -> eyre::Result<()> {
-    // Recover the history head before regeneration so abandoned blocks are never
+    // Regenerate only through the target so abandoned blocks are never
     // executed or checkpointed. Keep the intent until journal and SQL also agree.
     let rewind = store.pending_l2_rewind()?;
     if let Some((batch, hash, journaled)) = rewind {
@@ -290,11 +290,19 @@ pub async fn recover_l2_chain(
                 "invalid L2 rewind target or journal configuration"
             ));
         }
+        // FCU requires the exact native block state. The target may itself
+        // have been in the unsealed suffix lost on process death. Regeneration
+        // takes an exclusive upper bound, even though FCU takes the head.
+        let end = number
+            .checked_add(1)
+            .ok_or_else(|| eyre::eyre!("L2 rewind height overflow"))?;
+        regenerate_state(store, rollup_store, blockchain, Some(end)).await?;
         store
             .forkchoice_update(vec![], number, hash, Some(number), Some(number))
             .await?;
+    } else {
+        regenerate_state(store, rollup_store, blockchain, None).await?;
     }
-    regenerate_state(store, rollup_store, blockchain, None).await?;
 
     // Attaching it verifies its database UUID and lineage before the sequencer or any RPC
     // listener starts.

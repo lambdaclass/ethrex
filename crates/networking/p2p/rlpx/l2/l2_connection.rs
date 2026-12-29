@@ -48,6 +48,9 @@ const MAX_MISSED_SIGNERS: usize = 16;
 #[derive(Debug, Clone)]
 pub struct L2ConnectedState {
     pub latest_block_sent: u64,
+    // The hash at the broadcast cursor, including blocks skipped for lack
+    // of a trusted signature. A new leader may replace them at equal height.
+    broadcast_head: Option<BroadcastHead>,
     pub latest_batch_sent: u64,
     pub batch_queue: BatchQueue,
     pub store_rollup: StoreRollup,
@@ -135,11 +138,37 @@ impl MissedMessages {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BroadcastHead {
+    hash: H256,
+    // None until we catch up to a peer that advertised a higher head.
+    epoch: Option<u64>,
+}
+
+impl BroadcastHead {
+    fn replaced(
+        &mut self,
+        epoch: u64,
+        below_cursor: bool,
+        canonical: impl FnOnce() -> Result<Option<H256>, StoreError>,
+    ) -> Result<bool, StoreError> {
+        if self.epoch == Some(epoch) || (self.epoch.is_none() && below_cursor) {
+            return Ok(false);
+        }
+        if canonical()? != Some(self.hash) {
+            return Ok(true);
+        }
+        self.epoch = Some(epoch);
+        Ok(false)
+    }
+}
+
 impl L2ConnectedState {
     #[allow(clippy::arithmetic_side_effects)]
     pub fn new(ctxt: &P2PBasedContext) -> Self {
         Self {
             latest_block_sent: 0,
+            broadcast_head: None,
             batch_queue: ctxt.batch_queue.clone(),
             latest_batch_sent: 0,
             store_rollup: ctxt.store_rollup.clone(),
@@ -407,6 +436,7 @@ impl L2ConnState {
             Message::Status71(msg) => (Some(msg.0.latest_block), msg.0.latest_block_hash),
             _ => return,
         };
+        let epoch = storage.fcu_epoch();
         state.latest_block_sent = peer_head_on_local_chain(storage, number, hash)
             .inspect_err(|err| {
                 warn!("Could not look up the peer's head, broadcasting blocks from genesis: {err}")
@@ -414,6 +444,13 @@ impl L2ConnState {
             .ok()
             .flatten()
             .unwrap_or(0);
+        let caught_up = storage
+            .get_latest_block_number()
+            .is_ok_and(|n| n >= state.latest_block_sent);
+        state.broadcast_head = (state.latest_block_sent != 0).then_some(BroadcastHead {
+            hash,
+            epoch: caught_up.then_some(epoch),
+        });
     }
 }
 
@@ -779,7 +816,18 @@ pub(crate) async fn send_new_block(
     established: &mut Established,
 ) -> Result<(), PeerConnectionError> {
     start_over_if_messages_were_missed(established).await?;
+    let epoch = established.storage.fcu_epoch();
     let latest_block_number = established.storage.get_latest_block_number()?;
+    let state = established.l2_state.connection_state_mut()?;
+    let cursor = state.latest_block_sent;
+    if let Some(head) = &mut state.broadcast_head
+        && head.replaced(epoch, latest_block_number < cursor, || {
+            established.storage.get_canonical_block_hash_sync(cursor)
+        })?
+    {
+        // Renegotiate both block and batch cursors with the peer.
+        return Err(disconnect_to_start_over(established).await);
+    }
     let latest_block_sent = established.l2_state.connection_state()?.latest_block_sent;
     // It starts at the head the peer advertised, which can be any number.
     let Some(next_block) = latest_block_sent.checked_add(1) else {
@@ -794,15 +842,33 @@ pub(crate) async fn send_new_block(
             "Broadcasting new block, current: {block_number}, last broadcasted: {}",
             l2_state.latest_block_sent
         );
-        match new_block_message(&established.storage, l2_state, block_number).await? {
+        if established.storage.fcu_epoch() != epoch {
+            break;
+        }
+        let (hash, parent, message) =
+            anchored_block_message(&established.storage, l2_state, block_number).await?;
+        if established.storage.fcu_epoch() != epoch {
+            break;
+        }
+        // Canonical replacement can become visible just before the FCU
+        // epoch advances. Never join two branches in that interval.
+        if l2_state
+            .broadcast_head
+            .is_some_and(|head| head.hash != parent)
+        {
+            return Err(disconnect_to_start_over(established).await);
+        }
+        match message {
             Outgoing::Send(new_block_msg) => send(established, new_block_msg.into()).await?,
             Outgoing::Skip => {}
             Outgoing::Wait => break,
         }
-        established
-            .l2_state
-            .connection_state_mut()?
-            .latest_block_sent = block_number;
+        let state = established.l2_state.connection_state_mut()?;
+        state.latest_block_sent = block_number;
+        state.broadcast_head = Some(BroadcastHead {
+            hash,
+            epoch: Some(epoch),
+        });
     }
 
     Ok(())
@@ -824,6 +890,16 @@ pub async fn new_block_message(
     l2_state: &L2ConnectedState,
     block_number: u64,
 ) -> Result<Outgoing<NewBlock>, PeerConnectionError> {
+    Ok(anchored_block_message(storage, l2_state, block_number)
+        .await?
+        .2)
+}
+
+async fn anchored_block_message(
+    storage: &Store,
+    l2_state: &L2ConnectedState,
+    block_number: u64,
+) -> Result<(H256, H256, Outgoing<NewBlock>), PeerConnectionError> {
     let new_block_header =
         storage
             .get_block_header(block_number)?
@@ -832,6 +908,7 @@ pub async fn new_block_message(
             ))?;
     // The rest is read by hash: another block can replace this one meanwhile.
     let block_hash = new_block_header.hash();
+    let parent = new_block_header.parent_hash;
     let new_block_body = storage.get_block_body_by_hash(block_hash).await?.ok_or(
         PeerConnectionError::InternalError(
             "Block body not found after querying for the block number".to_owned(),
@@ -848,7 +925,7 @@ pub async fn new_block_message(
     else {
         // Synced from L1, which doesn't have it. The signature covers it.
         debug!("No fee config for block {block_number}, not broadcasting it");
-        return Ok(Outgoing::Skip);
+        return Ok((block_hash, parent, Outgoing::Skip));
     };
 
     let cached = l2_state
@@ -867,9 +944,9 @@ pub async fn new_block_message(
         Outgoing::Send(signature) => signature,
         Outgoing::Skip => {
             debug!("No trusted sequencer signature for block {block_number}, not broadcasting it");
-            return Ok(Outgoing::Skip);
+            return Ok((block_hash, parent, Outgoing::Skip));
         }
-        Outgoing::Wait => return Ok(Outgoing::Wait),
+        Outgoing::Wait => return Ok((block_hash, parent, Outgoing::Wait)),
     };
     if cached != Some(signature) {
         l2_state
@@ -878,11 +955,15 @@ pub async fn new_block_message(
             .await?;
     }
 
-    Ok(Outgoing::Send(NewBlock {
-        block: new_block.into(),
-        signature,
-        fee_config,
-    }))
+    Ok((
+        block_hash,
+        parent,
+        Outgoing::Send(NewBlock {
+            block: new_block.into(),
+            signature,
+            fee_config,
+        }),
+    ))
 }
 
 /// Never signs unless our signer is the trusted sequencer: peers would reject anything else.
@@ -1217,6 +1298,7 @@ async fn seal_queued_batches(
 ) -> Result<(), PeerConnectionError> {
     let _sealing = l2_state.batch_queue.sealing.lock().await;
     loop {
+        let _chain = storage.lock_l2_publication().await?;
         let Some(latest_stored_batch) = l2_state.store_rollup.get_batch_number().await? else {
             return Ok(());
         };
@@ -1291,6 +1373,22 @@ async fn seal_queued_batches(
 mod tests {
     use super::*;
     use ethrex_l2_common::sequencer_state::SequencerStatus;
+
+    #[test]
+    fn broadcast_cursor_detects_rewind_and_same_height_replacement() -> Result<(), StoreError> {
+        let old = H256::repeat_byte(1);
+        let mut head = BroadcastHead {
+            hash: old,
+            epoch: None,
+        };
+        assert!(!head.replaced(1, true, || unreachable!())?);
+        assert!(head.replaced(2, false, || Ok(Some(H256::repeat_byte(3))))?);
+        assert!(!head.replaced(2, false, || Ok(Some(old)))?);
+        assert!(!head.replaced(2, false, || unreachable!())?);
+        assert!(head.replaced(3, true, || Ok(None))?);
+        assert!(head.replaced(4, false, || Ok(Some(H256::repeat_byte(2))))?);
+        Ok(())
+    }
 
     #[test]
     fn only_the_trusted_sequencer_is_valid() {

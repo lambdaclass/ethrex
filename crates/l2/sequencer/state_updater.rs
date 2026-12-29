@@ -151,7 +151,9 @@ impl StateUpdater {
             .update_state()
             .await
             .inspect_err(|err| error!("State Updater Error: {err}"));
-        if self.store.l2_recovery_required() {
+        // Wait for concurrent follower reconciliation to finish. The recovery
+        // latch is deliberately set during a successful rewind as well.
+        if self.store.l2_publication_stopped().await {
             error!("L2 publication stopped. Recover the datadir before restarting the sequencer");
             ctx.stop();
             return;
@@ -221,12 +223,28 @@ impl StateUpdater {
 
         let lead_sequencer = self.update_trusted_sequencer().await?;
 
-        let node_is_up_to_date = node_is_up_to_date::<StateUpdaterError>(
-            &self.eth_client,
-            self.on_chain_proposer_address,
-            &self.rollup_store,
-        )
-        .await?;
+        let node_is_up_to_date =
+            if self.store.is_inline_merkle_v2() && current_state != SequencerStatus::Sequencing {
+                let commitment = get_last_committed_batch_commitment(
+                    &self.eth_client,
+                    self.on_chain_proposer_address,
+                )
+                .await?;
+                let _publication = self.store.lock_l2_publication().await?;
+                super::utils::matches_commitment::<StateUpdaterError>(
+                    &self.store,
+                    &self.rollup_store,
+                    commitment,
+                )
+                .await?
+            } else {
+                node_is_up_to_date::<StateUpdaterError>(
+                    &self.eth_client,
+                    self.on_chain_proposer_address,
+                    &self.rollup_store,
+                )
+                .await?
+            };
 
         let new_status = determine_new_status(
             current_state,
