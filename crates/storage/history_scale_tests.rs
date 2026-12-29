@@ -481,7 +481,12 @@ async fn recover(dir: &Path, headers: &[BlockHeader], published: bool, context: 
         assert_eq!(canonical_rows(&store), tip as usize, "{context}");
         let (first, hashes) = store.staged_canonical_hashes(tip, hash).unwrap().unwrap();
         assert_eq!((first, hashes.len()), (1, tip as usize), "{context}");
-        assert!(headers.iter().zip(&hashes).all(|(h, hash)| h.hash() == *hash));
+        assert!(
+            headers
+                .iter()
+                .zip(&hashes)
+                .all(|(h, hash)| h.hash() == *hash)
+        );
     } else {
         assert_eq!(marker(&store), None, "{context}");
         assert_eq!(canonical_rows(&store), head as usize, "{context}");

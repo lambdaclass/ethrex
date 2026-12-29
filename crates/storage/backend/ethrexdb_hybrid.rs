@@ -12147,11 +12147,13 @@ fn prepare_verified_code_slab_index_before_attach(
         .as_ref()
         .and_then(CodeSlabStamp::of);
     let mut records = match CheckedCodeSlab::lock().take() {
-        Some(known) if Some(known.stamp) == stamp && known.end == strict_prefix_end => CodeRecords {
-            offset: known.end,
-            digest: known.digest,
-            entries: known.entries,
-        },
+        Some(known) if Some(known.stamp) == stamp && known.end == strict_prefix_end => {
+            CodeRecords {
+                offset: known.end,
+                digest: known.digest,
+                entries: known.entries,
+            }
+        }
         _ => CodeRecords::new(CODE_HEADER_LEN as u64, floor_codes),
     };
     let mut reader = &*pinned_code_file;
@@ -21977,7 +21979,10 @@ mod tests {
         file.write_all_at(&[9; 100], bytes).unwrap();
         for _ in 0..2 {
             let (end, entries, prepared) = prepare().unwrap();
-            assert_eq!((end, entries.len() as u64, prepared), (bytes, count, digest));
+            assert_eq!(
+                (end, entries.len() as u64, prepared),
+                (bytes, count, digest)
+            );
             assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes);
             for code in &codes {
                 let (offset, len) = entries[&ethrex_common::utils::keccak(code).0];

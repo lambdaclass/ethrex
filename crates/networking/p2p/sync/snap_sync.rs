@@ -1092,10 +1092,7 @@ const UNSTAGED_TAIL: u64 = 64;
 /// Writes the canonical rows of `chain`, checked from its first block above genesis up to the pivot
 /// and given newest first, that are not there yet. So the next restart does not check it again,
 /// also if this process found the headers without these rows.
-async fn stage_checked_chain(
-    store: &Store,
-    chain: &[(u64, H256)],
-) -> Result<(), SyncError> {
+async fn stage_checked_chain(store: &Store, chain: &[(u64, H256)]) -> Result<(), SyncError> {
     let Some(&(pivot, _)) = chain.first() else {
         return Ok(());
     };
@@ -1125,8 +1122,7 @@ async fn stage_checked_chain(
     tokio::task::spawn_blocking(move || {
         let started = Instant::now();
         let blocks = missing.len();
-        let written =
-            store.stage_canonical_hashes(staged.saturating_add(1), parent, &missing)?;
+        let written = store.stage_canonical_hashes(staged.saturating_add(1), parent, &missing)?;
         info!(
             blocks,
             written,
