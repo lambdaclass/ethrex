@@ -106,11 +106,11 @@ pub mod witness_cache;
 
 pub use api::{SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe, StorageStats};
 pub use backend::pure_rust_history::{
-    CHAIN_HISTORY_SUBDIR, PureRustHistoryHealth, TAINT_FILENAME as HISTORY_TAINT_FILENAME, TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR,
-    inspect_pure_rust_history_readonly, is_pure_rust_history_init_dirname,
-    is_pure_rust_history_snapshot_file, validate_pure_rust_history_dir_for_wipe,
-    validate_pure_rust_history_dir_readonly, validate_pure_rust_init_staging_readonly,
-    verify_pure_rust_history_readonly,
+    CHAIN_HISTORY_SUBDIR, PureRustHistoryHealth, TAINT_FILENAME as HISTORY_TAINT_FILENAME,
+    TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR, inspect_pure_rust_history_readonly,
+    is_pure_rust_history_init_dirname, is_pure_rust_history_snapshot_file,
+    validate_pure_rust_history_dir_for_wipe, validate_pure_rust_history_dir_readonly,
+    validate_pure_rust_init_staging_readonly, verify_pure_rust_history_readonly,
 };
 pub use backend::read_only::ReadOnlyBackend;
 #[cfg(feature = "ethrexdb")]
