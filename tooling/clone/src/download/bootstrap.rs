@@ -186,10 +186,7 @@ pub fn clean_up(datadir: &Path) -> Result<bool> {
 fn is_bare(staging: &Path) -> Result<bool> {
     for (path, name, kind) in entries(staging)? {
         let is_part_of_mark = || -> Result<bool> {
-            // As `tempfile` ends the names that it makes.
-            let is_made =
-                |end: &str| end.len() == 6 && end.bytes().all(|b| b.is_ascii_alphanumeric());
-            Ok(name.strip_prefix(TEMPORARY).is_some_and(is_made)
+            Ok(is_temporary(&name)
                 && fs::symlink_metadata(&path)?.len() <= AUTO_TEXT.len() as u64
                 && AUTO_TEXT.as_bytes().starts_with(&fs::read(&path)?))
         };
@@ -198,6 +195,12 @@ fn is_bare(staging: &Path) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// Whether [`Staging::write`] can have given a file this name. `tempfile` adds six letters or digits.
+fn is_temporary(name: &str) -> bool {
+    name.strip_prefix(TEMPORARY)
+        .is_some_and(|end| end.len() == 6 && end.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// Delete a staging directory, but nothing that someone else has put there.
@@ -237,7 +240,7 @@ fn contents(staging: &Staging, datadir: &Path) -> Result<Vec<PathBuf>> {
         match name.as_str() {
             AUTO | "lock" => continue,
             "manifest" | "rejected" | "publishing" | SLOTS_FILENAME if kind.is_file() => {}
-            name if name.starts_with(TEMPORARY) && kind.is_file() => {}
+            name if is_temporary(name) && kind.is_file() => {}
             "exchange-1" | "exchange-2" if kind.is_dir() => {
                 if let Some((path, ..)) = entries(&path)?.first() {
                     return Err(foreign(path));
@@ -696,6 +699,7 @@ mod tests {
             "exchange-1/notes",
             "build/ethrexdb.dat",
             ".tmp-mine",
+            ".ethrex-clone-tmp-notes.txt",
         ] {
             let file = path.join(name);
             let made = !parent(&file).exists();
