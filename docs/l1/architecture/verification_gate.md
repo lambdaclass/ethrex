@@ -11,7 +11,7 @@ it before it has been checked. The gate is one place that decides this for all t
 
 | Interface | Behaviour |
 |---|---|
-| `engine_newPayload` | Executes the block if it can, and answers `SYNCING`. `INVALID` only for faults that do not depend on the state |
+| `engine_newPayload` | Executes the block if it can, and answers `SYNCING`. `INVALID` only for faults found before execution, and then without `latestValidHash`, which would call the parent valid |
 | `engine_forkchoiceUpdated` | Follows the head, answers `SYNCING`, starts no payload |
 | `engine_getPayload`, building, bundles, quotes | Refused. Quote subscriptions pause |
 | `eth_syncing` | An object that says what is still missing |

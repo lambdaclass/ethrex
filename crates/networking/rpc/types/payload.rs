@@ -1209,16 +1209,19 @@ impl PayloadStatus {
     }
 
     /// What a consensus client may hear while the state is not verified: a block that was
-    /// executed is not yet known to be valid. It then neither attests nor proposes on it.
+    /// executed is not yet known to be valid. It then neither attests nor proposes on it. A block can
+    /// be invalid by itself, but nothing is said of its ancestors, except that none is valid (zero).
     pub(crate) fn unless_unverified(self, storage: &ethrex_storage::Store) -> Self {
-        let vouches = matches!(
-            self.status,
-            PayloadValidationStatus::Valid | PayloadValidationStatus::Accepted
-        );
-        if vouches && storage.verification_gate().is_closed() {
-            return Self::syncing();
+        if !storage.verification_gate().is_closed() {
+            return self;
         }
-        self
+        match self.status {
+            PayloadValidationStatus::Invalid => Self {
+                latest_valid_hash: self.latest_valid_hash.filter(|hash| hash.is_zero()),
+                ..self
+            },
+            _ => Self::syncing(),
+        }
     }
 
     /// Creates a PayloadStatus with syncing status and no other info

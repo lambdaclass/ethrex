@@ -2075,6 +2075,50 @@ async fn a_node_does_not_start_from_an_old_snapshot() {
     assert!(log(&chain, "older").contains("not clearly faster"));
 }
 
+/// An answer that calls a block invalid names its last valid ancestor. That is not known yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_called_invalid_on_an_unverified_state() {
+    use serde_json::json;
+    let chain = Fixture::recent(TAIL + 1).await;
+    let server = chain.forge("honest", async |_| {}).await;
+    sign(&chain, "honest", 0);
+    let secret = [5; 32];
+    fs::write(chain.path("jwt.hex"), hex::encode(secret)).unwrap();
+    let (node, _) = start(&chain, "node", &auto(&server));
+    let new_payload = async |block: &Block| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &json!({"iat": now.unwrap().as_secs()}),
+            &jsonwebtoken::EncodingKey::from_secret(&secret),
+        );
+        let payload = ethrex_rpc::types::payload::ExecutionPayload::from_block(block.clone(), None);
+        let params = json!([payload, [], block.header.parent_beacon_block_root]);
+        let request =
+            json!({"jsonrpc": "2.0", "id": 1, "method": "engine_newPayloadV3", "params": params});
+        let client = reqwest::Client::new().post(format!("http://127.0.0.1:{}", node.1));
+        let response = client
+            .bearer_auth(token.unwrap())
+            .json(&request)
+            .send()
+            .await;
+        let answer: serde_json::Value = response.unwrap().json().await.unwrap();
+        answer
+    };
+    let child = &chain.blocks[SNAPSHOT];
+    let mut wrong = child.clone();
+    wrong.header.state_root = H256::repeat_byte(1);
+    wrong.header.hash = Default::default();
+    for _ in 0..2 {
+        let answer = new_payload(&wrong).await;
+        assert!(answer["error"].is_object(), "{answer}");
+        assert!(answer["result"].is_null(), "{answer}");
+    }
+    let answer = new_payload(child).await;
+    assert_eq!(answer["result"]["status"], "SYNCING", "{answer}");
+    assert!(answer["result"]["latestValidHash"].is_null(), "{answer}");
+}
+
 /// Every record of the history is read, also those that nothing else looks at.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_damaged_history_record_is_found() {

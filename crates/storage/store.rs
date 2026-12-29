@@ -39,7 +39,7 @@ use crate::{
     rlp::{BlockBodyRLP, BlockHeaderRLP, BlockRLP},
     trie::{BackendTrieDB, classify_trie_key},
     utils::{ChainDataIndex, SnapStateIndex},
-    verification::{Check, Gate, Method, Verification},
+    verification::{Gate, Method, Verification},
     witness_cache::WitnessCache,
 };
 
@@ -5678,14 +5678,10 @@ impl Store {
         self.follower_stop.clone()
     }
 
-    /// Whether a block that fails is surely invalid. On a state that was not checked, the state may
-    /// be what is wrong.
+    /// Whether a block that fails is surely invalid. On a state that is not verified, the state may be
+    /// what is wrong. And the answer would call its parent valid.
     pub fn can_prove_invalidity(&self) -> bool {
-        self.follower_stop.is_none()
-            && (!self.gate.is_closed()
-                || self.gate.record().is_some_and(|record| {
-                    record.failed.is_none() && record.has_passed(Check::State)
-                }))
+        self.follower_stop.is_none() && !self.gate.is_closed()
     }
 
     /// An unaudited parent state can make a valid child appear invalid.
