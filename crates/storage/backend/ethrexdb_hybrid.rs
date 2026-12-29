@@ -8023,7 +8023,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 (f, pre_len, pre_extent, pre_digest, checked_stamp)
             };
             let st = state_store
-                .attach_code_slab(&code_path, DEFAULT_CODE_SLAB_CACHE_BYTES)
+                .attach_code_slab_compressed(&code_path, DEFAULT_CODE_SLAB_CACHE_BYTES)
                 .map_err(map_db_err)?;
             // Prove the attached slab matches the EXACT verified `(data_bytes, num_codes)` from
             // `prepare_verified_code_slab_index_before_attach` so an external append between unlock
