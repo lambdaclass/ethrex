@@ -1,0 +1,37 @@
+manifest_fixed	316
+table	mem_rows	mem	descriptors	sst_rows	sst_data	bloom	sparse	footer	outside_files	outside_manifest	segment_payload	segment_frame	inline
+headers	210	12180	43721	26723418	1550338292	53448484	4657236	32960	0	0	15051245287	320683560	0
+bodies	158	9152	0	0	0	0	0	0	0	0	27737138	1884	4
+receipts_v2	0	0	580	39964	2488274	79944	8696	320	8	2186048	24594105	305964	121466
+canonical_block_hashes	210	10500	22290	26723418	1336498740	53448476	1968680	32800	0	0	0	0	6930
+block_numbers	210	10500	43369	26854490	1343053948	53710636	4037394	33120	10	34186130	0	0	1680
+transaction_locations	0	0	468	40225	3325989	80466	9856	320	8	2901153	0	0	1675944
+block_access_lists	0	0	0	0	0	0	0	0	0	0	0	0	0
+execution_witnesses	0	0	0	0	0	0	0	0	0	0	0	0	0
+chain_data	6	116	0	0	0	0	0	0	0	0	1193	12	40
+misc_values	3	173	0	0	0	0	0	0	0	0	0	0	74
+snap_state	0	0	0	0	0	0	0	0	0	0	0	0	0
+fullsync_headers	0	0	0	0	0	0	0	0	0	0	0	0	0
+pending_blocks	1	57	0	0	0	0	0	0	0	0	235451	12	0
+invalid_chains	0	0	0	0	0	0	0	0	0	0	0	0	0
+bad_blocks	0	0	0	0	0	0	0	0	0	0	0	0	0
+account_codes	0	0	0	0	0	0	0	0	0	0	0	0	0
+account_code_metadata	0	0	0	0	0	0	0	0	0	0	0	0	0
+file	.ethrex_datadir.lock	0
+file	LOCK	0
+file	chain_history/durable.bin	32
+file	chain_history/format.id	12
+file	chain_history/manifest.bin	153422
+file	chain_history/wal-000815.log	0
+file	ethrex_storage_meta.json	182
+file	ethrexdb.code	18389681631
+file	ethrexdb.code.cidx	143447516
+file	ethrexdb.dat	152922066944
+file	ethrexdb.dat.hotpages	8112984
+file	ethrexdb.dat.lidx	414222692
+file	ethrexdb.dat.sflt	67941601
+file	metadata.json	25
+file	node.key	32
+file	node_config.json	470
+files	191816960111	191820959744
+code	3260170	18259274767	130406800	64
