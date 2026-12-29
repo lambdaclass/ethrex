@@ -5106,14 +5106,9 @@ async fn snap1_ethrexdb_direct_sync(
         } else {
             CleanEmptyScope::None
         };
-        let defer_v6_for_proactive_refresh = history.is_some()
-            && !proactive_refresh_attempted
-            && !pivot_rotated_in_cycle
-            && pivot_needs_proactive_storage_refresh(pivot_header, current_unix_time());
-        if roots_fresh_for_current_pivot
-            && !block_is_stale(pivot_header)
-            && !defer_v6_for_proactive_refresh
-        {
+        // Also when the pivot may be refreshed once the headers are there. Its shards are lost then, but
+        // the CPU has little else to do, and otherwise all of them are left to the end of the sync.
+        if roots_fresh_for_current_pivot && !block_is_stale(pivot_header) {
             if v6_stream
                 .as_ref()
                 .is_some_and(|s| s.pivot_state_root() != pivot_header.state_root)
@@ -5277,6 +5272,9 @@ async fn snap1_ethrexdb_direct_sync(
                             return Err(bg_codes.fail_with(err).await);
                         }
                     }
+                }
+                if round_stats.kept_aged_pivot {
+                    proactive_refresh_attempted = true;
                 }
                 if let Some(remaining) = round_stats.projected_pivot_overrun {
                     early_rotation_attempted = true;
@@ -6089,19 +6087,20 @@ async fn snap1_ethrexdb_direct_sync(
         // The pivot body, everything it depends on in chain history and the validated header chain are
         // only needed for activation, which comes after both, so prepare them meanwhile. The build
         // only writes an off-line file, which is deleted if the pivot can not be activated.
-        let authorized = async {
-            prepare_pivot_body_and_flush(peers, store, pivot_header, Some(target)).await?;
+        // Side by side as well: the flush waits for the scrub of the bytecodes, which the build runs.
+        let mut body_peers = peers.clone();
+        let (body, authorized) = tokio::join!(
+            prepare_pivot_body_and_flush(&mut body_peers, store, pivot_header, Some(target)),
             preauthorize_ethrexdb_snap_pivot(
-            store,
-            peers,
-            target,
-            block_sync_state,
-            pivot_header,
-            blockchain.options.max_reorg_depth,
+                store,
+                peers,
+                target,
+                block_sync_state,
+                pivot_header,
+                blockchain.options.max_reorg_depth,
             )
-            .await
-        }
-        .await;
+        );
+        let authorized = body.and(authorized);
         (build.await?, authorized)
     };
     let rebuild_ms = u64::try_from(rebuild_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -9390,15 +9389,7 @@ pub(crate) fn projected_pivot_overrun(
     progress_at_start: f64,
     progress: f64,
 ) -> Option<Duration> {
-    const MIN_ELAPSED: Duration = Duration::from_secs(120);
-    const MIN_PROGRESS: f64 = 0.05;
-
-    let done = progress - progress_at_start;
-    if elapsed < MIN_ELAPSED || done < MIN_PROGRESS {
-        return None;
-    }
-    let remaining_work = elapsed.as_secs_f64() * (1.0 - progress).max(0.0) / done;
-    let remaining = Duration::try_from_secs_f64(remaining_work).ok()?;
+    let remaining = projected_storage_time(elapsed, progress_at_start, progress)?;
     let expected_age = PIVOT_DISTANCE.saturating_mul(*SECONDS_PER_BLOCK);
     rotation_is_worthwhile(
         pivot_timestamp,
@@ -9409,23 +9400,55 @@ pub(crate) fn projected_pivot_overrun(
     .then_some(remaining)
 }
 
+/// Time the rest of bulk storage takes at the rate of this round, once there is enough of it to tell.
+fn projected_storage_time(
+    elapsed: Duration,
+    progress_at_start: f64,
+    progress: f64,
+) -> Option<Duration> {
+    const MIN_ELAPSED: Duration = Duration::from_secs(120);
+    const MIN_PROGRESS: f64 = 0.05;
+
+    let done = progress - progress_at_start;
+    if elapsed < MIN_ELAPSED || done < MIN_PROGRESS {
+        return None;
+    }
+    Duration::try_from_secs_f64(elapsed.as_secs_f64() * (1.0 - progress).max(0.0) / done).ok()
+}
+
+/// Whether bulk storage is projected to finish on its pivot, with a tenth to spare. A refresh would
+/// then only cost time. `false` as long as it cannot be told.
+pub(crate) fn rest_fits_on_pivot(
+    pivot_timestamp: u64,
+    now: u64,
+    elapsed: Duration,
+    progress_at_start: f64,
+    progress: f64,
+) -> bool {
+    projected_storage_time(elapsed, progress_at_start, progress).is_some_and(|remaining| {
+        remaining.mul_f64(1.1) <= usable_pivot_time(now.saturating_sub(pivot_timestamp))
+    })
+}
+
+/// How long a pivot of this age can still be downloaded from.
+fn usable_pivot_time(age: u64) -> Duration {
+    Duration::from_secs(
+        staleness_window()
+            .saturating_sub(age)
+            .saturating_sub(PIVOT_EXPIRY_MARGIN_SECS),
+    )
+}
+
 // Recheck at discovery time, before mutating the header chain or retiring the v6 session.
 // A lagging forkchoice head may advance by only one block, even after a long bulk round.
 fn rotation_is_worthwhile(old: u64, candidate: u64, now: u64, remaining: Duration) -> bool {
-    let usable = |age: u64| {
-        Duration::from_secs(
-            staleness_window()
-                .saturating_sub(age)
-                .saturating_sub(PIVOT_EXPIRY_MARGIN_SECS),
-        )
-    };
     let age = now.saturating_sub(old);
     let resumed_age = now
         .saturating_sub(candidate)
         .saturating_add(PIVOT_ROTATION_COST_SECS);
     age >= resumed_age.saturating_add(PIVOT_ROTATION_COST_SECS)
-        && remaining > usable(age)
-        && remaining <= usable(resumed_age)
+        && remaining > usable_pivot_time(age)
+        && remaining <= usable_pivot_time(resumed_age)
 }
 
 /// Minimum remaining seconds before pivot staleness required to run the optional bounded
@@ -11211,6 +11234,22 @@ mod block_sync_state_tests {
         assert!(!check(1_400, 119, 0.0, 0.1));
         assert!(!check(1_400, 400, 0.0, 0.04));
         assert!(!check(1_500, 900, 0.0, 1.0));
+
+        let fits = |age: u64, elapsed: u64, start: f64, progress: f64| {
+            rest_fits_on_pivot(
+                now - age,
+                now,
+                Duration::from_secs(elapsed),
+                start,
+                progress,
+            )
+        };
+        // 40% in 400 s leaves 600 s of work, 660 s with the margin.
+        assert!(fits(800, 400, 0.0, 0.4), "676 s left");
+        assert!(!fits(830, 400, 0.0, 0.4), "646 s left");
+        // Never while it cannot be told.
+        assert!(!fits(430, 119, 0.0, 0.5));
+        assert!(!fits(430, 400, 0.0, 0.04));
     }
 
     #[test]
