@@ -141,11 +141,7 @@ impl L2Command {
                     && ethrex_storage::verify_dir_path_no_symlink(target_dir)?
                 {
                     let lock = crate::labs_self_heal::DatadirLock::try_acquire(target_dir)?;
-                    eyre::ensure!(
-                        !ethrex_storage::verification::Verification::protects(target_dir)?,
-                        "the database in {} waits for the verification that --verify-database asked for, or failed it. Dev mode does not delete it, `ethrex removedb` does",
-                        target_dir.display()
-                    );
+                    crate::l2::initializers::refuse_database_under_verification(target_dir)?;
                     crate::l2::initializers::validate_l2_storage_backend_and_datadir(
                         effective_cli_backend,
                         Some(target_dir),

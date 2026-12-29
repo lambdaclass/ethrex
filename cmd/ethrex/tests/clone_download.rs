@@ -2483,6 +2483,8 @@ async fn an_older_database_is_verified_on_request() {
     // Neither used nor deleted, with or without the option.
     for args in [&ask[..], &[]] {
         failed(run_node(&chain, "wrong", args), "It was not changed");
+        let opened = ethrex::initializers::open_store(&wrong);
+        assert!(opened.unwrap_err().to_string().contains("was not changed"));
         assert!(wrong.join("ethrexdb.dat").exists());
         assert!(record(&wrong).is_some_and(|r| r.failed.is_some() && !r.discarded));
     }

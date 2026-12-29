@@ -267,12 +267,16 @@ fn anchor(store: &Store, record: &Verification) -> Outcome {
 /// holds until a snap sync has replaced it.
 pub fn needs_snap_sync(datadir: &Path) -> Result<bool, StoreError> {
     let record = Verification::read(datadir)?;
-    refuse_failed(record.as_ref(), datadir)?;
+    refuse_failed_record(record.as_ref(), datadir)?;
     Ok(record.is_some_and(|record| record.is_failed_download()))
 }
 
 /// An operator's own database that failed a check is neither used nor deleted.
-fn refuse_failed(record: Option<&Verification>, datadir: &Path) -> Result<(), StoreError> {
+pub fn refuse_failed(datadir: &Path) -> Result<(), StoreError> {
+    refuse_failed_record(Verification::read(datadir)?.as_ref(), datadir)
+}
+
+fn refuse_failed_record(record: Option<&Verification>, datadir: &Path) -> Result<(), StoreError> {
     let failed = record.filter(|record| !record.method.is_download());
     match failed.and_then(|record| record.failed.as_ref()) {
         Some(reason) => Err(StoreError::Custom(format!(
@@ -330,7 +334,7 @@ pub fn discard_failed(
         return Ok(());
     };
     // Here as well, as the record can have come with a migration, and this is what deletes.
-    refuse_failed(Some(&record), datadir)?;
+    refuse_failed_record(Some(&record), datadir)?;
     let Some(reason) = record.failed.clone().filter(|_| !record.discarded) else {
         return Ok(());
     };

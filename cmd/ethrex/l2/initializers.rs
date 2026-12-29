@@ -241,6 +241,17 @@ pub(crate) fn validate_l2_storage_backend_and_datadir(
     Ok(())
 }
 
+/// An L2 does not do the checks that `--verify-database` asks for, so it leaves such a database alone until
+/// an L1 node has done them.
+pub(crate) fn refuse_database_under_verification(datadir: &Path) -> eyre::Result<()> {
+    eyre::ensure!(
+        !ethrex_storage::verification::Verification::protects(datadir)?,
+        "the database in {} waits for the verification that --verify-database asked for, or failed it. An L2 neither uses nor deletes it. `ethrex removedb` deletes it",
+        datadir.display()
+    );
+    Ok(())
+}
+
 /// Whether to use an L2 journal, and if so whether it can be created. Creation is explicit: later
 /// starts find the file, or require it if `mode` is `existing`.
 ///
@@ -378,6 +389,7 @@ pub async fn init_l2(
     } else {
         None
     };
+    refuse_database_under_verification(&datadir)?;
 
     let rollup_store_dir = datadir.join("rollup_store");
 
@@ -751,6 +763,7 @@ pub async fn init_native_rollup_l2(
     } else {
         None
     };
+    refuse_database_under_verification(&datadir)?;
 
     let network = get_network(&opts.node_opts);
     let genesis = network.get_genesis()?;

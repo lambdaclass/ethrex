@@ -331,7 +331,11 @@ pub fn open_store_with_backend(
             datadir.display()
         )));
         #[cfg(feature = "ethrexdb")]
-        Store::new_with_config(datadir, EngineType::EthrexDbPureRust, config)
+        {
+            // Whatever wants to use it: a node, an L2 or an import.
+            crate::verification::refuse_failed(datadir)?;
+            Store::new_with_config(datadir, EngineType::EthrexDbPureRust, config)
+        }
     }
 }
 
