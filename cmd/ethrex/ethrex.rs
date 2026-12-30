@@ -239,11 +239,7 @@ async fn server_shutdown(
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     // Last, so that a supervisor that kills the node meanwhile only leaves files for the next start.
-    if let Err(err) =
-        tokio::task::spawn_blocking(ethrex_p2p::sync::wait_for_finished_sync_cleanup).await
-    {
-        error!("Failed to wait for the deletion of the snap sync's temporary files: {err}");
-    }
+    ethrex_p2p::sync::wait_for_finished_sync_cleanup().await;
     info!("Server shutting down!");
     store_shutdown_ok
 }

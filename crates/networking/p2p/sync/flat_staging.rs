@@ -180,8 +180,7 @@ fn remove_trash_dir_logged_unless(trash_dir: &Path, is_cancelled: impl Fn() -> b
 /// On Mainnet these are 130 GiB, and deleting them took 3 to 13 seconds. The log says by then that the
 /// sync is complete. Giving up at once left all of it in the data directory until the next start.
 pub(crate) struct FinishedSyncCleanup {
-    running: Mutex<usize>,
-    ended: Condvar,
+    running: AtomicUsize,
     /// When to give up, once the node stops.
     deadline: OnceLock<Instant>,
 }
@@ -194,17 +193,32 @@ pub fn limit_finished_sync_cleanup(deadline: Instant) {
     FINISHED_SYNC_CLEANUP.limit(deadline);
 }
 
-/// Waits for that deletion, which the limit ends. Blocks. The node has to hold the lock on its data
-/// directory meanwhile.
-pub fn wait_for_finished_sync_cleanup() {
-    FINISHED_SYNC_CLEANUP.wait();
+/// Waits for that deletion until it ends or its limit is over. The node has to hold the lock on its
+/// data directory meanwhile.
+pub async fn wait_for_finished_sync_cleanup() {
+    FINISHED_SYNC_CLEANUP.wait().await;
+}
+
+/// One deletion that is running, or about to.
+struct RunningCleanup(&'static FinishedSyncCleanup);
+
+impl Drop for RunningCleanup {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Fields are dropped in this order: whoever sees that nothing runs any more may claim the directory.
+struct FinishedStaging {
+    trash_dir: PathBuf,
+    _active: ActiveTrashDeletionGuard,
+    running: RunningCleanup,
 }
 
 impl FinishedSyncCleanup {
     const fn new() -> Self {
         Self {
-            running: Mutex::new(0),
-            ended: Condvar::new(),
+            running: AtomicUsize::new(0),
             deadline: OnceLock::new(),
         }
     }
@@ -218,63 +232,43 @@ impl FinishedSyncCleanup {
         self.deadline.get().is_some_and(|at| Instant::now() >= *at)
     }
 
-    fn running(&self) -> std::sync::MutexGuard<'_, usize> {
-        self.running
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire) > 0
     }
 
-    /// Until nothing runs or the limit is over. A file system that does not answer must not hold up a
-    /// stop, so it does not wait for the deletion to notice the limit.
-    fn wait(&self) {
-        let mut running = self.running();
-        while *running > 0 {
-            let left = self.deadline.get().map_or(Duration::ZERO, |at| {
-                at.saturating_duration_since(Instant::now())
-            });
-            if left.is_zero() {
-                return;
-            }
-            running = self
-                .ended
-                .wait_timeout(running, left)
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
+    /// Looks now and then rather than being told, so that nothing but the timer can hold it up: neither
+    /// a file system that does not answer nor busy threads. Without a limit it does not wait.
+    async fn wait(&self) {
+        while self.is_running() && self.deadline.get().is_some() && !self.give_up() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
-    /// Starts on a thread of its own, which no stopping runtime drops. It counts as running when this
-    /// returns. If there is no thread, it deletes here.
-    fn start(&'static self, trash_dir: PathBuf, active_guard: ActiveTrashDeletionGuard) {
-        struct Running(&'static FinishedSyncCleanup);
-        impl Drop for Running {
-            fn drop(&mut self) {
-                let mut running = self.0.running();
-                *running = running.saturating_sub(1);
-                self.0.ended.notify_all();
-            }
-        }
-        {
-            let mut running = self.running();
-            *running = running.saturating_add(1);
-        }
-        let running = Running(self);
-        let work = Arc::new(Mutex::new(Some((trash_dir, active_guard, running))));
-        let delete = |work: &Mutex<Option<(PathBuf, ActiveTrashDeletionGuard, Running)>>| {
-            let taken = work
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some((trash_dir, _active, running)) = taken {
-                let cleanup = running.0;
-                remove_trash_dir_logged_unless(&trash_dir, || cleanup.give_up());
-            }
-        };
-        let for_thread = Arc::clone(&work);
+    fn reserve(&'static self) -> RunningCleanup {
+        self.running.fetch_add(1, Ordering::AcqRel);
+        RunningCleanup(self)
+    }
+}
+
+impl FinishedStaging {
+    /// Deletes on a thread of its own, which no stopping runtime drops or waits for. If there is no
+    /// thread, the next start of the node deletes the directory.
+    fn delete(self) {
+        let path = self.trash_dir.clone();
         let thread = std::thread::Builder::new().name("staging-cleanup".into());
-        if let Err(err) = thread.spawn(move || delete(&for_thread)) {
-            warn!(error = %err, "No thread to delete the temporary files of the snap sync");
-            delete(&work);
+        let started = thread.spawn(move || {
+            // All of it: a closure takes only the fields it uses, and the others would be dropped as soon
+            // as the thread has started.
+            let this = self;
+            let cleanup = this.running.0;
+            remove_trash_dir_logged_unless(&this.trash_dir, || cleanup.give_up());
+        });
+        if let Err(err) = started {
+            warn!(
+                path = %path.display(),
+                error = %err,
+                "No thread to delete the temporary files of the snap sync. The next start deletes them"
+            );
         }
     }
 }
@@ -5990,6 +5984,8 @@ impl SnapFlatStaging {
         cancel: tokio_util::sync::CancellationToken,
         cleanup: &'static FinishedSyncCleanup,
     ) -> Result<(), SyncError> {
+        // From before the first wait, so that a node that stops now waits as well.
+        let running = cleanup.reserve();
         let dir = self.root_dir.clone();
         let barrier = crate::sync::snap_cycle_barrier(dir.parent().unwrap_or(&dir));
         let destroy_guard = barrier.read_owned().await;
@@ -6001,7 +5997,12 @@ impl SnapFlatStaging {
                     path = %trash_dir.display(),
                     "Deleting the temporary files of the snap sync. Until then they add to the size of the data directory"
                 );
-                cleanup.start(trash_dir, active_guard);
+                FinishedStaging {
+                    trash_dir,
+                    _active: active_guard,
+                    running,
+                }
+                .delete();
             }
             Ok(())
         })
@@ -15987,6 +15988,12 @@ mod tests {
                 .filter(|name| name.starts_with(FLAT_STAGING_DIR_NAME))
                 .count()
         };
+        let wait = |cleanup: &FinishedSyncCleanup| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build();
+            runtime.unwrap().block_on(cleanup.wait());
+        };
         let sync_and_stop = |datadir: &Path, limit: Duration| {
             let cleanup: &'static _ = Box::leak(Box::new(FinishedSyncCleanup::new()));
             let dir = datadir.join(FLAT_STAGING_DIR_NAME);
@@ -16000,7 +16007,7 @@ mod tests {
             destroyed.unwrap();
             runtime.shutdown_background();
             let started = Instant::now();
-            cleanup.wait();
+            wait(cleanup);
             assert!(started.elapsed() < Duration::from_secs(30));
             cleanup
         };
@@ -16009,7 +16016,9 @@ mod tests {
         assert_eq!(staging_left(tmp.path()), 0);
 
         let cleanup = sync_and_stop(tmp.path(), Duration::ZERO);
-        while *cleanup.running() > 0 {
+        let started = Instant::now();
+        while cleanup.is_running() {
+            assert!(started.elapsed() < Duration::from_secs(30));
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(staging_left(tmp.path()), 1);
@@ -16017,11 +16026,11 @@ mod tests {
         assert_eq!(staging_left(tmp.path()), 0);
 
         // It does not wait longer than the limit for a deletion that hangs.
-        let hangs = FinishedSyncCleanup::new();
-        *hangs.running() = 1;
+        let hangs: &'static _ = Box::leak(Box::new(FinishedSyncCleanup::new()));
+        let _running = hangs.reserve();
         hangs.limit(Instant::now() + Duration::from_millis(50));
         let started = Instant::now();
-        hangs.wait();
+        wait(hangs);
         assert!((50..30_000).contains(&started.elapsed().as_millis()));
         assert!(hangs.give_up());
     }
