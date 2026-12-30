@@ -119,6 +119,7 @@ pub use backend::pure_rust_history::{
     is_pure_rust_history_init_dirname, is_pure_rust_history_snapshot_file,
     validate_pure_rust_history_dir_for_wipe, validate_pure_rust_history_dir_readonly,
     validate_pure_rust_init_staging_readonly, verify_pure_rust_history_readonly,
+    verify_pure_rust_history_unless,
 };
 pub use backend::read_only::ReadOnlyBackend;
 #[cfg(feature = "ethrexdb")]
@@ -134,9 +135,9 @@ pub use store::{
     EngineType, EthrexDbConfig, EthrexDbIoBackend, FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES,
     FLAT_STATE_CACHE_MIN_MEMORY_BYTES, FlatStateCacheBudget, HistoryLockGuard, HostMemoryInfo,
     InlineMerkleV2CapacityRelief, LockedManagedSlab, MAX_TRIE_NODE_RLP_BYTES, MigratingDbState,
-    PersistStats, PersistStatsSnapshot, PersistTelemetryHooks, STORAGE_META_FILENAME,
-    SpeculativeCodeWarm, SpeculativeCodeWarmOutcome, StateView, Store, StoreConfig,
-    TrieReadContext, TryStateViewOutcome, UpdateBatch, V2StartupReconcileOutcome,
+    PersistStats, PersistStatsSnapshot, PersistTelemetryHooks, REPLACEMENT_BEGUN,
+    STORAGE_META_FILENAME, SpeculativeCodeWarm, SpeculativeCodeWarmOutcome, StateView, Store,
+    StoreConfig, TrieReadContext, TryStateViewOutcome, UpdateBatch, V2StartupReconcileOutcome,
     VerifiedAccountBatchItem, VerifiedAccountLookup, VerifiedBatchOutcome, VerifiedNodeCache,
     VerifiedSlotBatchItem, VerifiedSlotLookup, VerifiedStorageOwner, acquire_history_lock_guard,
     code_cache_size_for, detected_memory_limit_bytes, encode_code,

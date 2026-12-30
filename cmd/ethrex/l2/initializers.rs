@@ -244,22 +244,21 @@ pub(crate) fn validate_l2_storage_backend_and_datadir(
 /// Whether to use an L2 journal, and if so whether it can be created. Creation is explicit: later
 /// starts find the file, or require it if `mode` is `existing`.
 ///
-/// An empty file is what a start that was killed while it created the journal leaves: the complete
-/// journal replaces it at once. So the next start creates the journal again.
+/// An empty file is what a start that was killed while it created the journal leaves, but also what is left
+/// of a journal that lost its blocks. Only the operator can tell the two apart.
 pub fn l2_journal_mode(mode: Option<&str>, journal: &Path) -> eyre::Result<Option<bool>> {
     let create = match mode {
         Some("create") => true,
         Some("existing") => false,
         None => match std::fs::symlink_metadata(journal) {
             Ok(metadata) => {
-                let is_empty = metadata.is_file() && metadata.len() == 0;
-                if is_empty {
-                    warn!(
-                        "The block journal {} is empty, as an interrupted creation leaves it. Creating it again. If it was restored from a backup, the blocks it had are missing",
+                if metadata.is_file() && metadata.len() == 0 {
+                    return Err(eyre::eyre!(
+                        "the block journal {} is empty. If the start that created it was interrupted, start with ETHREX_L2_BLOCK_JOURNAL=create. If it was in use before, restore it from a backup: it may have blocks that the database lacks",
                         journal.display()
-                    );
+                    ));
                 }
-                is_empty
+                false
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err.into()),
@@ -359,6 +358,10 @@ pub async fn init_l2(
         opts.node_opts.instant_boot.is_none(),
         "Instant Boot is only supported on L1"
     );
+    eyre::ensure!(
+        !opts.node_opts.verify_database,
+        "--verify-database is only supported on L1"
+    );
     let datadir = opts.node_opts.datadir.clone();
     validate_l2_storage_backend_and_datadir(opts.node_opts.storage_backend, Some(&datadir), "L2")?;
     check_rollup_store_outlives_a_restart(&datadir, ROLLUP_STORE_ENGINE)?;
@@ -374,6 +377,7 @@ pub async fn init_l2(
     } else {
         None
     };
+    crate::initializers::refuse_database_under_verification(&datadir)?;
 
     let rollup_store_dir = datadir.join("rollup_store");
 
@@ -747,6 +751,7 @@ pub async fn init_native_rollup_l2(
     } else {
         None
     };
+    crate::initializers::refuse_database_under_verification(&datadir)?;
 
     let network = get_network(&opts.node_opts);
     let genesis = network.get_genesis()?;
@@ -966,6 +971,43 @@ mod tests {
     use secp256k1::SecretKey;
     use serde_json::{Value, json};
 
+    /// Before anything is written next to it: an L1 node refuses a datadir with a rollup store.
+    #[test]
+    fn a_database_under_verification_is_left_alone() {
+        use crate::initializers::refuse_database_under_verification;
+        use ethrex_storage::verification::{Check, Method, Verification};
+        let dir = tempfile::tempdir().unwrap();
+        let refuses = || refuse_database_under_verification(dir.path()).is_err();
+        assert!(!refuses());
+        let header = Default::default();
+        Verification::request(dir.path()).unwrap();
+        assert!(refuses());
+        // A downloaded one too.
+        for method in [Method::SnapSync, Method::Clone, Method::Existing] {
+            let mut record = Verification::new(method, &header, Default::default());
+            record.write(dir.path()).unwrap();
+            Verification::clear_request(dir.path()).unwrap();
+            assert!(refuses());
+            for check in Check::ALL {
+                record.pass(check, 0, Default::default());
+            }
+            record.write(dir.path()).unwrap();
+            assert!(!refuses());
+            record.failed = Some("wrong root".into());
+            record.write(dir.path()).unwrap();
+            assert!(refuses());
+        }
+        Verification::forget(dir.path()).unwrap();
+        assert!(!refuses());
+        // Half of a database, whichever half is asked about.
+        let marker = dir
+            .path()
+            .join(crate::initializers::MIGRATION_MARKER_FILENAME);
+        std::fs::write(marker, "").unwrap();
+        assert!(refuses());
+        assert!(refuse_database_under_verification(&dir.path().join("mainnet")).is_err());
+    }
+
     #[test]
     fn journal_selection_is_independent_of_the_initial_role() {
         let dir = tempfile::tempdir().unwrap();
@@ -982,7 +1024,8 @@ mod tests {
         assert_eq!(l2_journal_mode(None, &journal).unwrap(), None);
         // Its creation was interrupted.
         std::fs::write(&journal, "").unwrap();
-        assert_eq!(l2_journal_mode(None, &journal).unwrap(), Some(true));
+        let err = l2_journal_mode(None, &journal).unwrap_err().to_string();
+        assert!(err.contains("ETHREX_L2_BLOCK_JOURNAL=create"), "{err}");
         std::fs::write(&journal, "contents").unwrap();
         assert_eq!(l2_journal_mode(None, &journal).unwrap(), Some(false));
     }

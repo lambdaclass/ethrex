@@ -51,6 +51,9 @@ pub(crate) struct Publish {
     /// Parallel requests, at most 64.
     #[arg(long, default_value_t = 16)]
     jobs: usize,
+    /// Only publish a snapshot that is signed with this Ed25519 key, the one that clients trust.
+    #[arg(long, conflicts_with = "allow_unsigned")]
+    trusted_key: Option<sign::TrustedKey>,
     /// Publish a snapshot without a signature.
     #[arg(long)]
     allow_unsigned: bool,
@@ -379,6 +382,19 @@ fn publish(
             );
         }
     };
+    // Clients refuse the snapshot otherwise, and it takes the place of one that they accept.
+    if let Some(signature) = &signature {
+        ensure!(
+            sign::parse(&id, signature).is_some(),
+            "{signature_name} is damaged or of another snapshot. Sign it again with pack-dir --signing-key"
+        );
+        if let Some(key) = &args.trusted_key {
+            ensure!(
+                key.check(&id, signature).is_some(),
+                "{signature_name} is not signed with --trusted-key"
+            );
+        }
+    }
 
     let old_raw = bucket.read(INDEX)?;
     let empty = serde_json::to_vec(&Index {

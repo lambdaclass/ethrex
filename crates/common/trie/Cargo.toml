@@ -35,6 +35,8 @@ crossbeam = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
 
 [features]
+# Hash on the calling thread only, under Miri. For its Stacked Borrows run.
+sequential = []
 default = ["std"]
 std = [
     "ethrex-crypto/std",

@@ -1,5 +1,6 @@
 //! Fill the archive files with checked chunks, in parallel and across restarts.
 use super::{
+    arrivals::{Arrivals, is_numbered},
     bad,
     source::{FetchError, Source},
 };
@@ -17,7 +18,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::RecvTimeoutError,
     },
     time::{Duration, Instant, SystemTime},
@@ -168,7 +169,7 @@ pub(super) fn get_hashed(
     })
 }
 
-struct Chunk<'a> {
+pub(super) struct Chunk<'a> {
     file: usize,
     /// Number of the chunk in its file.
     index: usize,
@@ -258,12 +259,16 @@ pub(super) fn download(
     smaller: Option<&Smaller<'_>>,
     jobs: usize,
     limit: Option<Duration>,
+    arrivals: Option<&Arrivals>,
 ) -> Result<()> {
-    download_with(source, dir, files, smaller, jobs, limit, File::sync_data)
+    let sync = File::sync_data;
+    download_with(source, dir, files, smaller, jobs, limit, sync, arrivals)
 }
 
 /// Bring every file to its exact contents. Chunks that are already right are kept. A worker fetches,
-/// checks, decodes and writes one chunk at a time, so all of this overlaps.
+/// checks, decodes and writes one chunk at a time, so all of this overlaps. `arrivals` gives the order
+/// and hears of every chunk that is there. The caller has to end it.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn download_with(
     source: &dyn Source,
     dir: &Path,
@@ -272,6 +277,7 @@ pub(super) fn download_with(
     jobs: usize,
     limit: Option<Duration>,
     sync: fn(&File) -> std::io::Result<()>,
+    arrivals: Option<&Arrivals>,
 ) -> Result<()> {
     for entry in files {
         let file = open(dir, &entry.name)?;
@@ -282,7 +288,16 @@ pub(super) fn download_with(
     }
     let chunks = chunks(files);
     let total: u64 = files.iter().map(|entry| entry.bytes).sum();
-    let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let stop = AtomicBool::new(false);
+    let in_order;
+    let arrivals = match arrivals {
+        Some(arrivals) => arrivals,
+        None => {
+            in_order = Arrivals::new(files, "");
+            &in_order
+        }
+    };
+    ensure!(is_numbered(&chunks, arrivals), "another list of chunks");
     let (done, fetched) = (AtomicU64::new(0), AtomicU64::new(0));
     let failure: Mutex<Option<anyhow::Error>> = Mutex::new(None);
     let spent = Spent::default();
@@ -317,11 +332,12 @@ pub(super) fn download_with(
             .map(|_| {
                 scope.spawn(|| {
                     while !stop.load(Ordering::Relaxed) {
-                        let Some(chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        let Some(number) = arrivals.next() else {
                             break;
                         };
-                        if let Err(err) = work(chunk) {
-                            fail(err);
+                        match work(&chunks[number]) {
+                            Ok(()) => arrivals.arrived(number),
+                            Err(err) => fail(err),
                         }
                     }
                 })

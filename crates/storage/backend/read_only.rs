@@ -992,12 +992,29 @@ impl StorageBackend for ReadOnlyBackend {
         self.inner.backend_instance_token()
     }
 
+    fn codes_in_history(
+        &self,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<std::collections::HashSet<ethrex_common::H256>, StoreError> {
+        self.inner.codes_in_history(stop)
+    }
+
+    fn live_account_codes(
+        &self,
+    ) -> Result<std::collections::HashSet<ethrex_common::H256>, StoreError> {
+        self.inner.live_account_codes()
+    }
+
     fn scrub_code_slab_on_disk(&self) -> Result<(), StoreError> {
         Err(Self::reject("scrub_code_slab_on_disk"))
     }
 
     fn audit_state_pages(&self, _deep: bool) -> Result<(), StoreError> {
         Err(Self::reject("audit_state_pages"))
+    }
+
+    fn audit_state(&self) -> Result<Option<crate::api::AuditedState>, StoreError> {
+        Err(Self::reject("audit_state"))
     }
 }
 

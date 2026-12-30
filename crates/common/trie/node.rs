@@ -8,6 +8,14 @@ use alloc::{boxed::Box, vec::Vec};
 #[cfg(feature = "std")]
 pub use std::sync::OnceLock;
 
+/// Whether the children of a branch are hashed on rayon's pool. The `sequential` feature turns
+/// that off under Miri, which rejects what rayon does inside (see .github/scripts/miri.sh), and
+/// does nothing in any other build.
+#[cfg(all(feature = "std", not(target_os = "zkvm")))]
+fn hashes_in_parallel() -> bool {
+    !cfg!(all(miri, feature = "sequential")) && rayon::current_num_threads() > 1
+}
+
 /// Non-atomic `OnceLock` replacement used on `no_std` builds — which include the
 /// single-threaded zkVM guest (see the crate's dependency wiring in
 /// `ethrex-common`, which builds this crate without the `std` feature).
@@ -574,7 +582,7 @@ impl NodeRef {
                 .iter()
                 .filter(|c| matches!(c, NodeRef::Node(_, h) if h.get().is_none()))
                 .count();
-            if dirty >= 3 && rayon::current_num_threads() > 1 {
+            if dirty >= 3 && hashes_in_parallel() {
                 use rayon::prelude::*;
                 let child_accs: Vec<Vec<(Nibbles, Vec<u8>)>> = branch
                     .choices
@@ -1851,7 +1859,7 @@ impl Node {
                         .iter()
                         .filter(|c| matches!(c, NodeRef::Node(_, h) if h.get().is_none()))
                         .count();
-                    if dirty >= 3 && rayon::current_num_threads() > 1 {
+                    if dirty >= 3 && hashes_in_parallel() {
                         use rayon::prelude::*;
                         n.choices.par_iter().for_each(|child| {
                             if matches!(child, NodeRef::Node(_, h) if h.get().is_none()) {

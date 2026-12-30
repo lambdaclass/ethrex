@@ -45,12 +45,9 @@ const WARM_UP: Duration = Duration::from_secs(1);
 const SNAP_START_SECONDS: f64 = 91.0;
 /// The rest of a snap sync of 1,844 s, by snapshot size. It was limited by a 1 Gbit/s link.
 const SNAP_SECONDS_PER_GB: f64 = (1_844.0 - SNAP_START_SECONDS) / 191.2;
-/// Opening a snapshot with 128 blocks to replay.
-const OPEN_SECONDS_PER_GB: f64 = 60.0 / 191.2;
-/// Checking a downloaded snapshot: 331 s with 32 threads, and 1,115 s with 4 on another machine. One
-/// part of it takes the same time everywhere, and the other is divided among the threads.
-const CHECK_SECONDS_PER_GB: f64 = 219.0 / 191.2;
-const CHECK_THREAD_SECONDS_PER_GB: f64 = 3_584.0 / 191.2;
+/// From the last chunk to a running node, with 128 blocks to replay: 31 s to open the files, 34 s to sync
+/// them, and 13 s for the start. The checks go on behind the gate, as they do after a snap sync.
+const START_SECONDS_PER_GB: f64 = 78.0 / 191.2;
 /// Executing a missing block.
 const SECONDS_PER_BLOCK: f64 = 0.064;
 const SECONDS_PER_SLOT: f64 = 12.0;
@@ -91,7 +88,7 @@ pub struct Estimate {
     /// Bytes still to download.
     pub wire_bytes: u64,
     pub bytes_per_second: f64,
-    /// Checking, opening and catching up.
+    /// Opening, starting and catching up.
     pub work_seconds: f64,
     pub clone_seconds: f64,
     pub snap_sync_seconds: f64,
@@ -104,15 +101,10 @@ impl Estimate {
         (total_bytes, wire_bytes): (u64, u64),
         bytes_per_second: f64,
         snap_sync_seconds: Option<u64>,
-        threads: usize,
     ) -> Self {
         let gigabytes = total_bytes as f64 / 1e9;
         let missed_blocks = age_seconds as f64 / SECONDS_PER_SLOT;
-        // Snap sync is slower on a small machine too, but by how much is not known. So this errs on
-        // its side.
-        let check = CHECK_SECONDS_PER_GB + CHECK_THREAD_SECONDS_PER_GB / threads.max(1) as f64;
-        let work_seconds =
-            gigabytes * (check + OPEN_SECONDS_PER_GB) + missed_blocks * SECONDS_PER_BLOCK;
+        let work_seconds = gigabytes * START_SECONDS_PER_GB + missed_blocks * SECONDS_PER_BLOCK;
         Self {
             block_number,
             age_seconds,
@@ -171,11 +163,56 @@ pub fn run(
 /// not continue it.
 pub fn clean_up(datadir: &Path) -> Result<bool> {
     let path = Staging::path_for(datadir)?;
-    if fs::symlink_metadata(path.join(AUTO)).is_err() {
+    let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+    let Some(staging) = is_dir.then(|| open_own(path)).transpose()?.flatten() else {
         return Ok(false);
-    }
-    delete(&Staging::open(path)?, datadir)?;
+    };
+    delete(&staging, datadir)?;
     Ok(true)
+}
+
+/// Open the staging directory of automatic clones, and mark it if it is new. Nothing if it is someone
+/// else's, and then nothing in it changes.
+fn open_own(path: PathBuf) -> Result<Option<Staging>> {
+    let is_marked = || fs::symlink_metadata(path.join(AUTO)).is_ok();
+    let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+    if is_dir && !is_marked() && !is_bare(&path)? {
+        return Ok(None);
+    }
+    let staging = Staging::open(path.clone())?;
+    // Someone else's download may have held the lock until now, and have got further.
+    if !is_marked() {
+        if !is_bare(&path)? {
+            return Ok(None);
+        }
+        staging.write(AUTO, AUTO_TEXT)?;
+    }
+    Ok(Some(staging))
+}
+
+/// Whether a staging directory holds nothing but its lock: it is new, or its deletion was interrupted at the
+/// very end. An interruption while the mark was written has left a temporary file with a part of it,
+/// and the lock from before. To be asked before [`Staging::open`] too, as that makes a lock.
+fn is_bare(staging: &Path) -> Result<bool> {
+    let has_lock = fs::symlink_metadata(staging.join("lock")).is_ok();
+    for (path, name, kind) in entries(staging)? {
+        let is_part_of_mark = || -> Result<bool> {
+            Ok(has_lock
+                && is_temporary(&name)
+                && fs::symlink_metadata(&path)?.len() <= AUTO_TEXT.len() as u64
+                && AUTO_TEXT.as_bytes().starts_with(&fs::read(&path)?))
+        };
+        if !kind.is_file() || name != "lock" && !is_part_of_mark()? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether [`Staging::write`] can have given a file this name. `tempfile` adds six letters or digits.
+fn is_temporary(name: &str) -> bool {
+    name.strip_prefix(TEMPORARY)
+        .is_some_and(|end| end.len() == 6 && end.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// Delete a staging directory, but nothing that someone else has put there.
@@ -215,7 +252,7 @@ fn contents(staging: &Staging, datadir: &Path) -> Result<Vec<PathBuf>> {
         match name.as_str() {
             AUTO | "lock" => continue,
             "manifest" | "rejected" | "publishing" | SLOTS_FILENAME if kind.is_file() => {}
-            name if name.starts_with(TEMPORARY) && kind.is_file() => {}
+            name if is_temporary(name) && kind.is_file() => {}
             "exchange-1" | "exchange-2" if kind.is_dir() => {
                 if let Some((path, ..)) = entries(&path)?.first() {
                     return Err(foreign(path));
@@ -311,11 +348,8 @@ fn in_staging(
     fresh: &Fresh<'_>,
     starting: &(dyn Fn(&Estimate) + Sync),
 ) -> Result<Outcome> {
-    let staging = Staging::open(Staging::path_for(fresh.datadir)?)?;
-    // It is new, or its deletion was interrupted at the very end.
-    if fs::read_dir(&staging.path)?.count() == 1 {
-        staging.write(AUTO, AUTO_TEXT)?;
-    }
+    let path = Staging::path_for(fresh.datadir)?;
+    let staging = open_own(path.clone())?.ok_or_else(|| foreign(&path))?;
     // A process that ended just before the exchange has put the files of the datadir there.
     let archive = staging.join("archive");
     remove_all(
@@ -379,7 +413,7 @@ fn attempt(
     let node = Node {
         genesis: fresh.genesis,
         data_epoch: fresh.data_epoch.clone(),
-        epoch_requested: fresh.epoch_requested,
+        requested_epoch: fresh.data_epoch.clone().filter(|_| fresh.epoch_requested),
     };
     let quick = source.until(until);
     let mut ready = prepare(&args, &trust, &quick, &node, staging);
@@ -400,7 +434,6 @@ fn attempt(
         ),
         measure_speed(&source, &ready),
         settings.snap_sync_seconds,
-        checking_threads(),
     );
     if !estimate.clone_is_faster() {
         return Ok(Outcome::SnapSync(format!(
@@ -415,13 +448,10 @@ fn attempt(
         let _turn = fresh.exchange.lock().unwrap_or_else(|err| err.into_inner());
         replace(build, datadir)
     };
-    complete(&args, &source, &node, staging, &ready, limit, &publish).map(Outcome::Cloned)
-}
-
-/// The checks run in the global pool, which the operator can limit.
-fn checking_threads() -> usize {
-    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-    rayon::current_num_threads().min(cpus)
+    complete(
+        &args, &source, &node, staging, &ready, limit, &publish, true,
+    )
+    .map(Outcome::Cloned)
 }
 
 /// Bytes per second that the source delivers to as many connections as the download uses.
@@ -555,23 +585,55 @@ fn replace(build: &Path, datadir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::DirBuilderExt;
 
     const HOUR: u64 = 3_600;
     const MAINNET: u64 = 191_200_000_000;
 
     fn mainnet(age: u64, missing: u64, speed: f64) -> Estimate {
-        Estimate::new(1, age, (MAINNET, missing), speed, None, 32)
+        Estimate::new(1, age, (MAINNET, missing), speed, None)
+    }
+
+    #[test]
+    fn an_interrupted_first_write_is_not_in_the_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let datadir = dir.path().join("node");
+        let path = Staging::path_for(&datadir).unwrap();
+        let temporary = path.join(format!("{TEMPORARY}aB3xYz"));
+        for part in ["", &AUTO_TEXT[..9], AUTO_TEXT] {
+            drop(Staging::open(path.clone()).unwrap());
+            fs::write(&temporary, part).unwrap();
+            assert!(clean_up(&datadir).unwrap());
+            assert!(!path.exists() && !clean_up(&datadir).unwrap());
+        }
+        // Without a lock it is not from here, as that comes first.
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        fs::write(&temporary, &AUTO_TEXT[..4]).unwrap();
+        // Neither a clone nor the cleaning up of a later start changes that.
+        assert!(open_own(path.clone()).unwrap().is_none());
+        assert!(!clean_up(&datadir).unwrap());
+        assert!(temporary.exists() && !path.join("lock").exists());
+        fs::remove_dir_all(&path).unwrap();
+        // Anything else there may be someone's, such as the first file of a download by hand.
+        drop(Staging::open(path.clone()).unwrap());
+        let notes = path.join(format!("{TEMPORARY}notes.txt"));
+        for (name, text) in [(&temporary, "{"), (&notes, ""), (&path.join("notes"), "")] {
+            fs::write(name, text).unwrap();
+            assert!(!is_bare(&path).unwrap() && !clean_up(&datadir).unwrap());
+            assert_eq!(fs::read_dir(&path).unwrap().count(), 2);
+            fs::remove_file(name).unwrap();
+        }
     }
 
     #[test]
     fn a_clone_has_to_be_clearly_faster() {
-        // 1 Gbit/s, where both take about half an hour, and 10 Gbit/s.
+        // 1 Gbit/s, where both take about half an hour, and 10 Gbit/s. Not compressed.
         let slow = mainnet(HOUR, MAINNET, 121e6);
-        assert!((1_970.0..2_000.0).contains(&slow.clone_seconds), "{slow:?}");
+        assert!((1_670.0..1_685.0).contains(&slow.clone_seconds), "{slow:?}");
         assert!((1_840.0..1_850.0).contains(&slow.snap_sync_seconds));
         assert!(!slow.clone_is_faster());
         let fast = mainnet(HOUR, MAINNET, 1_210e6);
-        assert!((560.0..580.0).contains(&fast.clone_seconds), "{fast:?}");
+        assert!((250.0..260.0).contains(&fast.clone_seconds), "{fast:?}");
         assert!(fast.clone_is_faster());
         // Most of it is here already.
         assert!(mainnet(HOUR, MAINNET / 4, 121e6).clone_is_faster());
@@ -587,17 +649,13 @@ mod tests {
         }
         assert!(mainnet(HOUR, 0, 0.0).clone_is_faster());
         // The operator knows better.
-        let known =
-            |seconds| Estimate::new(1, HOUR, (MAINNET, MAINNET), 1_210e6, Some(seconds), 32);
-        assert!(!known(600).clone_is_faster());
-        assert!(known(900).clone_is_faster());
-        // Compressed, over 1 Gbit/s. With 4 threads the checks take longer than the download.
-        let packed =
-            |threads| Estimate::new(1, 0, (MAINNET, 107_730_000_000), 121e6, None, threads);
-        assert!((1_270.0..1_290.0).contains(&packed(32).clone_seconds));
-        assert!(packed(32).clone_is_faster());
-        assert!((2_060.0..2_070.0).contains(&packed(4).clone_seconds));
-        assert!(!packed(4).clone_is_faster());
+        let known = |seconds| Estimate::new(1, HOUR, (MAINNET, MAINNET), 1_210e6, Some(seconds));
+        assert!(!known(300).clone_is_faster());
+        assert!(known(400).clone_is_faster());
+        // Compressed, over 1 Gbit/s.
+        let packed = Estimate::new(1, 0, (MAINNET, 107_730_000_000), 121e6, None);
+        assert!((960.0..975.0).contains(&packed.clone_seconds), "{packed:?}");
+        assert!(packed.clone_is_faster());
     }
 
     #[test]
@@ -618,7 +676,7 @@ mod tests {
         assert!((limit + fast.work_seconds - fast.snap_sync_seconds).abs() < 1.0);
         assert!(limit > MAINNET as f64 / fast.bytes_per_second);
         assert_eq!(
-            Estimate::new(1, 0, (MAINNET, 0), 1.0, Some(1), 32).fetch_limit(),
+            Estimate::new(1, 0, (MAINNET, 0), 1.0, Some(1)).fetch_limit(),
             Duration::from_secs(1)
         );
     }
@@ -629,6 +687,21 @@ mod tests {
         let datadir = tmp.path().join("node");
         let path = Staging::path_for(&datadir)?;
         assert!(!clean_up(&datadir)?);
+        // Killed before the mark was there, or after it was deleted.
+        drop(Staging::open(path.clone())?);
+        assert!(clean_up(&datadir)? && !path.exists());
+        // Someone's file by the name of the lock, without the mark and with it.
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        for text in [None, Some(AUTO_TEXT)] {
+            if let Some(text) = text {
+                fs::write(path.join(AUTO), text)?;
+            }
+            fs::write(path.join("lock"), "mine")?;
+            let err = clean_up(&datadir).unwrap_err().to_string();
+            assert!(err.contains("not the one of a download"), "{err}");
+            assert_eq!(fs::read(path.join("lock"))?, b"mine");
+        }
+        fs::remove_dir_all(&path)?;
         let make = |name: &str, text: &str| -> Result<()> {
             let staging = Staging::open(path.clone())?;
             staging.write(name, text)
@@ -657,6 +730,7 @@ mod tests {
             "exchange-1/notes",
             "build/ethrexdb.dat",
             ".tmp-mine",
+            ".ethrex-clone-tmp-notes.txt",
         ] {
             let file = path.join(name);
             let made = !parent(&file).exists();
@@ -705,10 +779,14 @@ mod tests {
         drop(Staging::open(path.clone())?);
         fs::write(path.join(AUTO), "mine")?;
         fs::remove_file(path.join("lock"))?;
-        let made = std::process::Command::new("mkfifo")
-            .arg(path.join("lock"))
-            .status()?;
-        assert!(made.success());
+        // Not with a command: until it runs, a new process holds the locks of the other tests.
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            path.join("lock"),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )?;
         assert!(clean_up(&datadir).is_err());
         // Also with someone at the other end.
         let _reader = File::options()

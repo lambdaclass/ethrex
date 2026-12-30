@@ -20,6 +20,8 @@ use std::{
 };
 
 pub const VERIFICATION_FILENAME: &str = "verification.json";
+/// An operator has asked for the verification of the database, and there is no record yet.
+pub const VERIFICATION_REQUEST_FILENAME: &str = "verification.request";
 /// The next record, until it is complete.
 pub const VERIFICATION_TEMPORARY_FILENAME: &str = "verification.json.tmp";
 const VERSION: u8 = 1;
@@ -31,6 +33,16 @@ pub enum Method {
     SnapSync,
     Clone,
     InstantBoot,
+    /// It was here before, and its operator asked for a check.
+    Existing,
+}
+
+impl Method {
+    /// Whether the data came from others and can be replaced. An operator's own database is never
+    /// deleted because of a check.
+    pub fn is_download(self) -> bool {
+        self != Self::Existing
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -72,6 +84,9 @@ pub struct Verification {
     pub block_hash: H256,
     pub state_root: H256,
     pub passed: Vec<Passed>,
+    /// The first block whose body and receipts the publisher of a snapshot vouched for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_from: Option<u64>,
     /// Why the data must not be used.
     pub failed: Option<String>,
     /// After a failure: the data is gone.
@@ -81,6 +96,9 @@ pub struct Verification {
     installed: bool,
     /// Until then: what is known of the state that it replaces.
     previous: Option<Box<Verification>>,
+    /// How many reorgs this process has seen replace the block of an operator's own database.
+    #[serde(skip)]
+    reorgs: u64,
 }
 
 fn unix_time() -> Duration {
@@ -90,31 +108,46 @@ fn unix_time() -> Duration {
 }
 
 impl Verification {
-    pub fn new(method: Method, header: &BlockHeader, hash: H256) -> Self {
+    fn new_id() -> String {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = format!(
+        format!(
             "{}-{}-{}",
             unix_time().as_nanos(),
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
-        );
+        )
+    }
+
+    pub fn new(method: Method, header: &BlockHeader, hash: H256) -> Self {
         Self {
             version: VERSION,
-            id,
+            id: Self::new_id(),
             method,
             block_number: header.number,
             block_hash: hash,
             state_root: header.state_root,
             passed: Vec::new(),
+            history_from: None,
             failed: None,
             discarded: false,
             installed: method != Method::SnapSync,
             previous: None,
+            reorgs: 0,
         }
+    }
+
+    /// Whether this is about the same block as `earlier`, and no reorg was seen in between.
+    pub(crate) fn continues(&self, earlier: &Self) -> bool {
+        (self.block_hash, self.reorgs) == (earlier.block_hash, earlier.reorgs)
     }
 
     pub fn has_passed(&self, check: Check) -> bool {
         self.passed.iter().any(|passed| passed.check == check)
+    }
+
+    /// Whether the state is in the database for good.
+    pub fn is_installed(&self) -> bool {
+        self.installed
     }
 
     pub fn is_verified(&self) -> bool {
@@ -163,12 +196,67 @@ impl Verification {
         Ok(Some(record))
     }
 
+    /// Whether this is a download that failed a check.
+    pub fn is_failed_download(&self) -> bool {
+        self.failed.is_some() && self.method.is_download()
+    }
+
+    /// Whether an operator asked to verify their own database, and that is not done. Nothing may delete
+    /// it by itself then: a start that fails can have to do with the check.
+    pub fn protects(datadir: &Path) -> Result<bool, StoreError> {
+        Ok(Self::is_requested(datadir)?
+            || Self::read(datadir)?.is_some_and(|record| record.is_protected()))
+    }
+
+    /// Whether a database, of whatever origin, still has to be verified or failed that.
+    pub fn is_unverified(datadir: &Path) -> Result<bool, StoreError> {
+        Ok(Self::is_requested(datadir)?
+            || Self::read(datadir)?.is_some_and(|record| !record.is_verified()))
+    }
+
+    /// Note that the verification of the database was asked for. Opening it can change what it holds, and
+    /// only then the block for the record is known. Returns whether that was not noted before.
+    pub fn request(datadir: &Path) -> std::io::Result<bool> {
+        // An existing file may be a link to something else, so it is never opened.
+        if Self::is_requested(datadir)? {
+            // The start that made it may not have come as far as this.
+            File::open(datadir)?.sync_all()?;
+            return Ok(false);
+        }
+        File::create_new(datadir.join(VERIFICATION_REQUEST_FILENAME))?.sync_all()?;
+        File::open(datadir)?.sync_all()?;
+        Ok(true)
+    }
+
+    pub fn is_requested(datadir: &Path) -> std::io::Result<bool> {
+        match std::fs::symlink_metadata(datadir.join(VERIFICATION_REQUEST_FILENAME)) {
+            // It never has contents. One with them is someone's, and would be deleted in the end.
+            Ok(file) if file.is_file() && file.len() == 0 => Ok(true),
+            Ok(_) => Err(std::io::Error::other(format!(
+                "{VERIFICATION_REQUEST_FILENAME} in {} is not a file of ethrex",
+                datadir.display()
+            ))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// The record is there, or there is nothing to verify.
+    pub fn clear_request(datadir: &Path) -> std::io::Result<()> {
+        remove(datadir, VERIFICATION_REQUEST_FILENAME)
+    }
+
+    fn is_protected(&self) -> bool {
+        !self.method.is_download() && !self.is_verified()
+    }
+
     /// Delete the record of a database that is deleted, unless the reason was a failed check.
     pub fn forget(datadir: &Path) -> std::io::Result<()> {
-        if Self::read(datadir).is_ok_and(|record| record.is_some_and(|r| r.failed.is_some())) {
+        if Self::read(datadir).is_ok_and(|r| r.is_some_and(|r| r.is_failed_download())) {
             return Ok(());
         }
-        remove(datadir)
+        Self::clear_request(datadir)?;
+        remove(datadir, VERIFICATION_FILENAME)
     }
 
     /// Replace the record. After a crash there is the old or the new one.
@@ -196,8 +284,8 @@ impl Verification {
     }
 }
 
-fn remove(datadir: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(datadir.join(VERIFICATION_FILENAME)) {
+fn remove(datadir: &Path, name: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(datadir.join(name)) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
         Ok(()) => File::open(datadir)?.sync_all(),
@@ -214,6 +302,8 @@ pub struct Gate {
     /// Whether this process reads a state that is still being downloaded. No check opens that.
     follower: bool,
     finalized: Mutex<Option<H256>>,
+    /// Whether a reorg has replaced the block of an operator's own database, and the record knows.
+    replaced: AtomicBool,
 }
 
 impl Gate {
@@ -233,12 +323,17 @@ impl Gate {
         arrived: impl Fn(&Verification) -> Result<bool, StoreError>,
     ) -> Result<Self, StoreError> {
         let written = datadir.map(Verification::read).transpose()?.flatten();
-        let record = Self::in_use(written.clone(), &arrived)?;
+        let mut record = Self::in_use(written.clone(), &arrived)?;
         if let Some(datadir) = datadir
             && record != written
             && !read_only
         {
             Self::store(datadir, record.as_ref())?;
+        }
+        // A crash can have hidden a reorg, and blocks that were not final are executed again. So the
+        // verification of an operator's own database begins again.
+        if let Some(record) = record.as_mut().filter(|record| record.is_protected()) {
+            record.passed.clear();
         }
         Ok(Self {
             datadir: datadir.map(Path::to_owned),
@@ -246,6 +341,7 @@ impl Gate {
             record: Mutex::new(record),
             follower: false,
             finalized: Mutex::new(None),
+            replaced: AtomicBool::new(false),
         })
     }
 
@@ -258,6 +354,50 @@ impl Gate {
 
     pub fn finalized(&self) -> Option<H256> {
         *self.finalized.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Whether no other data may take the place of the database: see [`Verification::protects`].
+    pub fn protects_database(&self) -> bool {
+        self.lock().as_ref().is_some_and(Verification::is_protected)
+    }
+
+    /// Fail if [`Gate::protects_database`].
+    pub(crate) fn check_replaceable(&self) -> Result<(), StoreError> {
+        if self.protects_database() {
+            return Err(StoreError::Custom(
+                "snap sync would replace this database, whose operator asked for its verification. Let the verification end, or delete the database with `ethrex removedb`".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The block of an operator's own database, while its verification goes on.
+    pub(crate) fn own_block(&self) -> Option<(u64, H256)> {
+        let current = self.lock();
+        let record = current.as_ref().filter(|record| record.is_protected());
+        record
+            .filter(|record| record.failed.is_none())
+            .map(|record| (record.block_number, record.block_hash))
+    }
+
+    /// Tell whether [`Gate::own_block`] is canonical, before that can change, or nothing if that cannot be
+    /// read. Unless it surely is, no check counts that passed until then, also if it becomes canonical
+    /// again. A check that failed still counts if no reorg was seen. This is not written, as a start does
+    /// not count what passed before it either.
+    pub(crate) fn saw_own_block(&self, is_canonical: Option<bool>) {
+        let is_new_reorg = match is_canonical {
+            Some(is_canonical) => {
+                !self.replaced.swap(!is_canonical, Ordering::AcqRel) && !is_canonical
+            }
+            None => false,
+        };
+        if is_canonical.is_some() && !is_new_reorg {
+            return;
+        }
+        if let Some(record) = self.lock().as_mut() {
+            (record.id, record.passed) = (Verification::new_id(), Vec::new());
+            record.reorgs += u64::from(is_new_reorg);
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -290,7 +430,7 @@ impl Gate {
     fn store(datadir: &Path, record: Option<&Verification>) -> Result<(), StoreError> {
         match record {
             Some(record) => record.write(datadir),
-            None => Ok(remove(datadir)?),
+            None => Ok(remove(datadir, VERIFICATION_FILENAME)?),
         }
     }
 
@@ -343,6 +483,10 @@ impl Gate {
         let Some(datadir) = &self.datadir else {
             return Ok(());
         };
+        // Only its own verification can begin again.
+        if record.method.is_download() {
+            self.check_replaceable()?;
+        }
         let mut current = self.lock();
         if !record.installed {
             record.previous = Self::in_use(current.clone(), &arrived)?.map(Box::new);
@@ -353,6 +497,9 @@ impl Gate {
             let closed = current.as_ref().is_some_and(|r| !r.is_good());
             self.closed.store(closed, Ordering::Release);
             return Err(err);
+        }
+        if let Some(old) = current.as_ref().filter(|_| !record.method.is_download()) {
+            record.reorgs = old.reorgs + 1;
         }
         *current = Some(record);
         Ok(())
@@ -426,6 +573,25 @@ mod tests {
         Ok(false)
     }
 
+    #[test]
+    fn a_request_overwrites_nothing() -> Result<(), StoreError> {
+        let tmp = tempfile::tempdir()?;
+        assert!(!Verification::is_requested(tmp.path())?);
+        assert!(Verification::request(tmp.path())?);
+        assert!(!Verification::request(tmp.path())?);
+        assert!(Verification::protects(tmp.path())?);
+        Verification::clear_request(tmp.path())?;
+        assert!(!Verification::protects(tmp.path())?);
+        // Someone else's.
+        let data = tmp.path().join("data");
+        std::fs::write(&data, "data")?;
+        std::os::unix::fs::symlink(&data, tmp.path().join(VERIFICATION_REQUEST_FILENAME))?;
+        assert!(Verification::request(tmp.path()).is_err());
+        assert!(Verification::protects(tmp.path()).is_err());
+        assert_eq!(std::fs::read(&data)?, b"data");
+        Ok(())
+    }
+
     /// Snap sync writes the record before it replaces the database, and that can fail or be interrupted.
     #[test]
     fn a_state_that_never_arrived_changes_nothing() -> Result<(), StoreError> {
@@ -483,6 +649,35 @@ mod tests {
             assert_eq!(restart(&never)?.record(), gate.record());
         }
         Ok(())
+    }
+
+    /// Only once it is verified, it is a database like any other.
+    #[test]
+    fn snap_sync_does_not_replace_a_database_under_verification() -> Result<(), StoreError> {
+        let tmp = tempfile::tempdir()?;
+        let gate = open(tmp.path())?;
+        let (mut record, id, hash) = block(7);
+        record.method = Method::Existing;
+        gate.close(record, never)?;
+        for reason in [None, Some("wrong root")] {
+            if let Some(reason) = reason {
+                gate.fail(&id, reason)?;
+            }
+            let before = gate.record();
+            assert!(gate.check_replaceable().is_err());
+            assert!(gate.close(block(9).0, never).is_err());
+            assert_eq!((gate.record(), gate.is_closed()), (before, true));
+        }
+        let tmp = tempfile::tempdir()?;
+        let gate = open(tmp.path())?;
+        let (mut record, id, _) = block(7);
+        record.method = Method::Existing;
+        gate.close(record, never)?;
+        for check in Check::ALL {
+            gate.pass(&id, check, 7, hash)?;
+        }
+        gate.check_replaceable()?;
+        gate.close(block(9).0, never)
     }
 
     #[test]

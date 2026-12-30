@@ -34,7 +34,7 @@ When `--config` is omitted, existing valid CLI and environment-variable invocati
 
 | Section | Key Fields | Notes |
 | --- | --- | --- |
-| `[node]` | `network`, `datadir`, `dev`, `log_level`, `log_color`, `log_dir`, `no_migrate`, `skip_genesis_validation`, `precompute_witnesses`, `max_reorg_depth` | Also includes benchmarking/debug toggles (`no_precompile_cache`, `no_bal_*`). |
+| `[node]` | `network`, `datadir`, `dev`, `log_level`, `log_color`, `log_dir`, `no_migrate`, `skip_genesis_validation`, `verify_database`, `precompute_witnesses`, `max_reorg_depth` | Also includes benchmarking/debug toggles (`no_precompile_cache`, `no_bal_*`). |
 | `[mempool]` | `max_size`, `min_tip`, `private`, `price_bump`, `blob_price_bump`, `gap_admit_occupancy_threshold`, `max_queued_txs_per_account` | `gap_admit_occupancy_threshold` must be in `0..=100`. |
 | `[storage]` | `backend`, `history_cache_size`, `code_cache_size` | Persistent storage defaults to `"ethrexdb-pure"`. See [Storage backend](#storage-backend). |
 | `[storage.ethrexdb]` | `cache_bytes`, `workers`, `io_backend`, `direct_io`, `code_slab`, `code_slab_path`, `lidx`, `auto_sflt`, `sflt_path`, `pin_base_snapshot`, `flat_cache_mib`, `tight_stream`, `ira_arena` | Overridden by explicit `ETHREXDB_*` / `ETHREX_IRA_ARENA` env vars; `io_backend` accepts `"posix"`, `"uring-buffered"`, or `"uring-direct"`. |
@@ -91,9 +91,9 @@ different checkpoints.
 For a persistent standard L2 sequencer with SQL rollup storage, set
 `ETHREX_L2_BLOCK_JOURNAL=create` to initialize `ethrexdb.journal`. On subsequent starts,
 use `existing` to require the file. When unset, the node opens a journal if present and runs
-without one otherwise. If the start that creates the journal is killed, start again without
-`existing`, which completes the creation. After restoring a backup, start with `existing`, which
-refuses an empty journal. The journal can be created on a chain that already has blocks: the node
+without one otherwise. If the start that creates the journal is killed, start again with
+`create`, which completes the creation. An empty journal is refused otherwise, as it may have lost its
+blocks: restore it from a backup if it was in use before. The journal can be created on a chain that already has blocks: the node
 seals its canonical head first. Back up the journal and rollup database along with the chain.
 
 The sequencer saves the fee configuration and rollup data, syncs the signed block to the
@@ -115,17 +115,17 @@ These settings only act on a mismatch or on corruption. A datadir that matches i
 
 | Setting | Without it | With it |
 | --- | --- | --- |
-| `ETHREX_AUTO_RESET_ON_MISMATCH` / `auto_reset_on_mismatch` | A datadir whose backend differs is refused. The one automatic reset is a data-epoch change on an EthrexDB datadir, in a snap-sync node that omits `--storage-backend`. | `1`: delete the database and resync. `0`: always refuse. |
-| `ETHREX_DATA_EPOCH` / `data_epoch` | New EthrexDB datadirs are tagged with the epoch built into the binary. | An explicit value different from the stored tag requests a reset. Removing the setting preserves the existing tag. |
-| `ETHREX_AUTO_RESET_ON_CORRUPT` / `auto_reset_on_corrupt` | On for snap-sync nodes on EthrexDB that omit `--storage-backend`, off otherwise. | `1`: delete a corrupt database and resync. `0`: refuse to start. |
+| `ETHREX_AUTO_RESET_ON_MISMATCH` / `auto_reset_on_mismatch` | A datadir whose backend differs is refused. So is one whose epoch differs from an explicit `data_epoch`. | `1`: delete the database and resync. `0`: always refuse. |
+| `ETHREX_DATA_EPOCH` / `data_epoch` | New EthrexDB datadirs are tagged with the epoch built into the binary. | An explicit value different from the stored tag asks for a reset, which also needs `auto_reset_on_mismatch`. Removing the setting preserves the existing tag. |
+| `ETHREX_AUTO_RESET_ON_CORRUPT` / `auto_reset_on_corrupt` | A corrupt database is refused and kept. | `1`: delete it and resync, also after `max_boot_failures` (3) failed starts in a row. |
 
 The Docker images set none of them.
 
 ### When startup refuses a datadir
 
-The error says how to keep the database: start with `--storage-backend` set to the backend that the datadir already uses, and without `ETHREX_DATA_EPOCH` or `data_epoch`. An explicit backend keeps the epoch of the datadir and turns the default resets off. Do not drop `--storage-backend` instead: a snap-sync node on Linux would then ask for the epoch built into the binary and reset an EthrexDB datadir that has another one.
+The error says how to keep the database: start with `--storage-backend` set to the backend that the datadir already uses, and without `ETHREX_DATA_EPOCH` or `data_epoch`. The datadir keeps its epoch then.
 
-A build without `--features ethrexdb` cannot open an EthrexDB datadir. Use one that has it, such as the Linux L1 release binary or the Docker image, with `--storage-backend ethrexdb`.
+A build without `--features ethrexdb` cannot open an EthrexDB datadir. The default features, the release binaries and the Docker images have it.
 
 ## File Locations
 

@@ -2,7 +2,7 @@
 
 `ethrex fork` is a built-in, zero-copy, cryptographically verified Ethereum fork and local development simulator (drop-in Anvil/Hardhat replacement) powered by **EthrexDB** and **LEVM**.
 
-- **Zero-copy local datadir mounts (`--datadir`):** Mounts an existing quiescent `EthrexDB` or `RocksDB` datadir strictly read-only (`O_RDONLY` + shared `flock(LOCK_SH | LOCK_NB)` on `.ethrex_datadir.lock` and `ethrexdb.dat`/`ethrexdb.code`) with zero bytes copied and zero mutations to disk. On EthrexDB, private copy-on-write `StateBranch` forks compute real inline Merkle `stateRoot`s and verifiable `eth_getProof` witnesses.
+- **Zero-copy local datadir mounts (`--datadir`):** Mounts an existing quiescent `EthrexDB` datadir strictly read-only (`O_RDONLY` + shared `flock(LOCK_SH | LOCK_NB)` on `.ethrex_datadir.lock` and `ethrexdb.dat`/`ethrexdb.code`) with zero bytes copied and zero mutations to disk. On EthrexDB, private copy-on-write `StateBranch` forks compute real inline Merkle `stateRoot`s and verifiable `eth_getProof` witnesses.
 - **Cryptographically verified remote RPC forks (`--fork-url`):** Verifies remote account and storage state via `eth_getProof` MPT proofs against the pinned block's `stateRoot` (plus `keccak256` bytecode verification and persistent NVMe caching).
 - **Instant genesis mode:** Starts immediately with 10 deterministic pre-funded accounts (standard Hardhat/Anvil mnemonic), `Multicall3` + `CREATE2` + EIP-4788/2935 predeploys, copy-on-write snapshot DAG, and named branches.
 
@@ -20,7 +20,7 @@ ethrex fork --port 8545
 
 **Zero-copy fork of a synced local datadir (strictly read-only):**
 
-> Note: Mounting an EthrexDB datadir (`ethrexdb.dat`) requires building `ethrex` with `--features ethrexdb` (e.g. `cargo build --release -p ethrex --features ethrexdb`). RocksDB datadirs work with default features.
+> Note: A build with `--no-default-features` needs `--features ethrexdb` to mount a datadir. Datadirs with RocksDB files are refused.
 >
 > An EthrexDB datadir holds the state of its durable head only, up to 128 blocks below the canonical head of the node that wrote it. The fork starts at the durable head, the one block `--fork-block-number` accepts with such a datadir.
 
@@ -100,7 +100,7 @@ See runnable scripts in `examples/fork/`.
 | --- | --- | --- |
 | `-p, --port <PORT>` | `8545` | HTTP/WebSocket JSON-RPC listen port. |
 | `--host <IP>` | `127.0.0.1` | Bind IP address (non-loopback binds require `--auth-token` / `--auth-token-file` unless `--insecure-allow-remote` is explicitly passed). |
-| `--datadir <PATH>` | — | Mount an existing EthrexDB or RocksDB datadir strictly read-only (`O_RDONLY` + `LOCK_SH`). |
+| `--datadir <PATH>` | — | Mount an existing EthrexDB datadir strictly read-only (`O_RDONLY` + `LOCK_SH`). |
 | `-f, --fork-url <URL>` | — | Fork remote state over Ethereum JSON-RPC (with `eth_getProof` MPT verification enabled by default). |
 | `--fork-block-number <BLOCK>` | latest | Pin the fork to a specific block number. |
 | `--no-verify-rpc` | `false` | Disable cryptographic `eth_getProof` verification on `--fork-url` (unsafe; only for broken upstream RPCs). |

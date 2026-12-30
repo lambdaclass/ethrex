@@ -6082,27 +6082,45 @@ pub struct PureRustHistoryHealth {
 pub fn inspect_pure_rust_history_readonly(
     datadir: &Path,
 ) -> Result<Option<PureRustHistoryHealth>, StoreError> {
-    inspect_history(datadir, Some(MAX_READONLY_FULL_SEGMENT_CRC_BYTES))
+    inspect_history(datadir, Some(MAX_READONLY_FULL_SEGMENT_CRC_BYTES), &NEVER)
 }
 
 /// [`inspect_pure_rust_history_readonly`] that always reads every record, however many there are.
 pub fn scrub_pure_rust_history(
     datadir: &Path,
 ) -> Result<Option<PureRustHistoryHealth>, StoreError> {
-    inspect_history(datadir, None)
+    inspect_history(datadir, None, &NEVER)
 }
 
 /// [`scrub_pure_rust_history`] of a history that has to exist.
 pub fn verify_pure_rust_history_readonly(
     datadir: &Path,
 ) -> Result<PureRustHistoryHealth, StoreError> {
-    scrub_pure_rust_history(datadir)?
+    verify_pure_rust_history_unless(datadir, &NEVER)
+}
+
+/// [`verify_pure_rust_history_readonly`], which ends with an error soon after `stop` is set.
+pub fn verify_pure_rust_history_unless(
+    datadir: &Path,
+    stop: &AtomicBool,
+) -> Result<PureRustHistoryHealth, StoreError> {
+    inspect_history(datadir, None, stop)?
         .ok_or_else(|| StoreError::Custom("missing pure history".into()))
+}
+
+static NEVER: AtomicBool = AtomicBool::new(false);
+
+fn go_on(stop: &AtomicBool) -> Result<(), StoreError> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(StoreError::Custom("the check was stopped".into()));
+    }
+    Ok(())
 }
 
 fn inspect_history(
     datadir: &Path,
     max_segment_bytes: Option<u64>,
+    stop: &AtomicBool,
 ) -> Result<Option<PureRustHistoryHealth>, StoreError> {
     let history_dir = datadir.join(CHAIN_HISTORY_SUBDIR);
     let history_dir_handle = match fs::symlink_metadata(&history_dir) {
@@ -6142,6 +6160,7 @@ fn inspect_history(
                 &rec,
                 max_segment_bytes,
                 "read-only health check",
+                stop,
             )?;
             let segment_count = rec.seg_physical_lengths.len();
             let segment_bytes: u64 = rec
@@ -9967,6 +9986,7 @@ fn verify_indexed_segment_records(
     info: &RecoveryInfo,
     max_total_bytes: Option<u64>,
     context: &str,
+    stop: &AtomicBool,
 ) -> Result<bool, StoreError> {
     let sst_pool = Arc::new(SstReaderPool::new(
         history_dir.clone(),
@@ -9978,7 +9998,7 @@ fn verify_indexed_segment_records(
         if refs.len() < SCRUB_PART_RECORDS {
             return Ok(());
         }
-        verify_segment_records(history_dir, info, refs, context)
+        verify_segment_records(history_dir, info, refs, context, stop)
     };
     let mut archives = HashSet::new();
     let mut total_live_bytes: u64 = 0;
@@ -10011,6 +10031,7 @@ fn verify_indexed_segment_records(
             }
             let mut it = sst_pool.iter_all(sst)?;
             while let Some((_k, entry)) = it.next_entry()? {
+                go_on(stop)?;
                 if let SstEntry::Segment(loc) = entry {
                     total_live_bytes = total_live_bytes
                         .saturating_add(SEGMENT_RECORD_HEADER_LEN as u64)
@@ -10024,7 +10045,7 @@ fn verify_indexed_segment_records(
             }
         }
     }
-    verify_segment_records(history_dir, info, &mut refs, context)?;
+    verify_segment_records(history_dir, info, &mut refs, context, stop)?;
     Ok(true)
 }
 
@@ -10037,6 +10058,7 @@ fn verify_segment_records(
     info: &RecoveryInfo,
     refs: &mut Vec<ValueLoc>,
     context: &str,
+    stop: &AtomicBool,
 ) -> Result<(), StoreError> {
     refs.sort_unstable_by_key(|loc| (loc.seg_id, loc.offset));
     refs.dedup();
@@ -10044,6 +10066,7 @@ fn verify_segment_records(
     let mut cur_seg: Option<(u32, File)> = None;
     let mut rec_buf: Vec<u8> = Vec::new();
     for loc in refs.drain(..) {
+        go_on(stop)?;
         let seg_file = match cur_seg {
             Some((sid, ref mut f)) if sid == loc.seg_id => f,
             _ => {
@@ -10172,6 +10195,7 @@ fn verify_staged_checkpoint_integrity(
         &info,
         None,
         "staged checkpoint",
+        &NEVER,
     )?;
     Ok(info)
 }
@@ -13048,7 +13072,7 @@ mod tests {
         }
         db.flush().expect("flush");
         drop(db);
-        let limited = || inspect_history(dir.path(), Some(1_000));
+        let limited = || inspect_history(dir.path(), Some(1_000), &NEVER);
         let health = scrub_pure_rust_history(dir.path()).expect("clean");
         let health = health.expect("a history");
         assert!(health.full_segment_crc_verified && health.sst_count > 0);

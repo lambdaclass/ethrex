@@ -196,7 +196,7 @@ We know we have finished a range if the last of the accounts downloaded is to th
 
 To avoid having all of the accounts in memory, when their size in memory exceeds 64MiB we dump them to a new file. 
 These files are a subfolder of the datadir folder called `"account_state_snapshots"`.
-For an optimization for faster insertion, these are stored ordered in the RocksDB sst file format.
+Each file holds one RLP list of account hashes and account states.
 
 #### Flowchart
 
@@ -204,7 +204,7 @@ For an optimization for faster insertion, these are stored ordered in the RocksD
 
 ### Insertion of Accounts
 
-The sst files in the `"account_state_snapshots"` subfolder are ingested into a RocksDB database. This provides an ordered array that is used for insertion.
+With EthrexDB, the downloaded accounts and storage slots are staged in files split by key. Each part is then sorted and written, with its Merkle nodes, into a new state file. The node switches to that file only after its state root matches the one of the pivot block. Other backends insert the accounts of the `"account_state_snapshots"` subfolder into the state trie, one file after another.
 
 [More detailed documentation found in sorted_trie_insert.md](../../internal/l1/sorted_trie_insert.md).
 

@@ -28,14 +28,20 @@ All checks refer to one block `B`, the snapshot block or the pivot.
    which are recomputed. The
    word of a publisher or a peer does not count.
 2. **State.** The state root is recomputed from accounts and slots alone and equals the one in the
-   header. Every stored Merkle hash equals the recomputed one. A clone does this for `B` before it
-   is used. After a snap sync it happens in the background, for the newest state on disk, which was
-   executed on that of `B`.
-3. **Structure.** Page allocation, the bytecode of all accounts, all headers, and every record of the
-   history with its checksum, read from disk past all caches. This runs in the background for every method. Of `check-db --deep` only the
+   header. Every stored Merkle hash equals the recomputed one. A clone does this for `B` while it
+   downloads. If that has not ended when the files are complete, and after a snap sync, it happens in the
+   background, for the newest state on disk, which was executed on that of `B`. That says as much about
+   the state in use: its root is the one in the header of its own canonical block.
+3. **Structure.** Page allocation, the bytecode of all accounts and all other that is stored, all headers, and every record of the
+   history with its checksum, read from disk past all caches. For a clone also that all headers from genesis
+   lead to `B`, and that the stored bodies are the ones of their headers. It runs in the background, unless
+   a clone has done all of it during the download. Of `check-db --deep` only the
    page of the previous state root is left out: that command reports it, but does not fail on it.
 4. **Execution.** 64 canonical blocks after `B` were executed on this state, with matching state
    roots, receipts and gas. They count when they are executed, so nothing runs twice.
+
+None of them follows from another. The root says nothing about pages that are used twice, about history,
+or about whether bytecode is there, and a signature says who vouches for the data and not that it is right.
 
 Block `B` has to be canonical for all of them. The order does not matter.
 
@@ -70,10 +76,29 @@ failure is final the third time. Then:
 3. That start deletes the database, with the same crash-safe steps as other resets, and notes that.
 4. Snap sync starts, whatever `--syncmode` says. No snapshot is tried until a snap sync has succeeded.
 
+The same happens if a start fails on a snapshot whose structure was not checked yet, and the error is not
+about this machine: the checks would never get to run.
+
 From then on the database is a new one. The gate is open again until snap sync writes a new record: on a
 chain that is too short for snap sync, everything in it was executed from genesis.
 
 A crash between any of these steps leads to the same end.
+
+## Databases from before the gate
+
+A database without a record is used as before. With `--verify-database` its operator asks for the same
+checks: the start writes a record for the state on disk, and the gate closes until they have passed. Before
+it changes the database, moves it or opens it for writing, it notes the request in `verification.request`, so
+that a start that fails or is killed after that does not lose it. One that ends before has done nothing to the
+database, and has to be asked again. Otherwise once is enough: until the checks have passed,
+each restart begins them again, also without the option. A validator on that node does not attest meanwhile. If a reorg replaces that block before it is final, the verification begins again with the
+state that is on disk then. The checks need 64 blocks after the state on disk, some of which the start may execute
+again, and finality for its block. On Mainnet expect up to about 13 minutes, and longer on a slow machine.
+
+From the start that asks for it until the checks have passed, such a database is never deleted, also not
+by an automatic reset, by dev mode or by a snap sync that would take its place. The node uses full sync
+meanwhile. If a check fails, the node stops, and later starts refuse it until it is restored or deleted. Once all checks have passed, it is treated like
+any other database again: a node that was off for too long can use snap sync.
 
 ## Order of the methods
 

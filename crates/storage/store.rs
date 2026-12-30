@@ -7,10 +7,10 @@ use crate::{
     ETHREXDB_RC_LEGACY_SCHEMA_VERSION, ETHREXDB_STORE_SCHEMA_VERSION, STORE_METADATA_FILENAME,
     STORE_SCHEMA_VERSION,
     api::{
-        BulkAccountIter, BulkSlotIter, CanonicalCheckpointOutcome, CanonicalCheckpointRequest,
-        FlatStateSlotOpener, InlineMerkleV2PreviewBranch, InlineMerkleV2Session,
-        SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe, StorageBackend,
-        StorageReadView, StorageWriteBatch, V2CommitOutput,
+        AuditedState, BulkAccountIter, BulkSlotIter, CanonicalCheckpointOutcome,
+        CanonicalCheckpointRequest, FlatStateSlotOpener, InlineMerkleV2PreviewBranch,
+        InlineMerkleV2Session, SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe,
+        StorageBackend, StorageReadView, StorageWriteBatch, V2CommitOutput,
         tables::{
             ACCOUNT_CODE_METADATA, ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES,
             BAD_BLOCKS, BLOCK_ACCESS_LISTS, BLOCK_NUMBERS, BODIES, CANONICAL_BLOCK_HASHES,
@@ -39,7 +39,7 @@ use crate::{
     rlp::{BlockBodyRLP, BlockHeaderRLP, BlockRLP},
     trie::{BackendTrieDB, classify_trie_key},
     utils::{ChainDataIndex, SnapStateIndex},
-    verification::{Gate, Method, Verification},
+    verification::{Check, Gate, Method, Verification},
     witness_cache::WitnessCache,
 };
 
@@ -3815,6 +3815,9 @@ impl std::fmt::Debug for OverlaySwapHook {
     }
 }
 
+/// Why a database cannot be verified: both would wait for the other for ever.
+pub const REPLACEMENT_BEGUN: &str = "a snap sync has begun to replace this database, so there is nothing to verify yet. Start without --verify-database and let it finish: the node verifies what it downloads. If there is a file verification.request in the datadir, delete it before";
+
 /// Key in `MISC_VALUES` persisted while a destructive Snap state recovery is actively
 /// overwriting on-disk state trie nodes, and atomically deleted when the recovered pivot
 /// is canonically published via [`Store::forkchoice_update_from_snap_locked`].
@@ -3901,6 +3904,113 @@ impl Drop for LockedFcuStreamArmGuard {
             *slot = None;
         }
     }
+}
+
+/// See [`Store::verify_snapshot_code_slab`].
+#[cfg(feature = "ethrexdb")]
+pub(crate) fn verify_code_slab(
+    view: &dyn StorageReadView,
+    path: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<(), StoreError> {
+    let covered = crate::backend::ethrexdb_hybrid::verify_snapshot_code_floor(view, path, stop)?;
+    if !covered
+        && path
+            .try_exists()
+            .map_err(|e| StoreError::Custom(e.to_string()))?
+    {
+        ethrexdb::CodeSlab::open_read_only(path, 4 * 1024 * 1024)
+            .and_then(|slab| slab.scrub_all())
+            .map_err(|e| StoreError::Custom(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// See [`Store::verify_snapshot_history`]. `durable` is the block of the state, up to which bodies can
+/// be pruned below `earliest`.
+pub(crate) fn verify_canonical_history(
+    view: &dyn StorageReadView,
+    (durable_number, durable_hash): (BlockNumber, BlockHash),
+    flushed: Option<BlockNumber>,
+    earliest: BlockNumber,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<(BlockNumber, BlockHash), StoreError> {
+    let tip = view
+        .get(
+            CHAIN_DATA,
+            &chain_data_key(ChainDataIndex::LatestBlockNumber),
+        )?
+        .map(decode_block_number)
+        .transpose()?
+        .ok_or(StoreError::MissingLatestBlockNumber)?;
+    if tip < durable_number || flushed.is_some_and(|n| n < tip) {
+        return Err(StoreError::Custom(
+            "incomplete snapshot history; start the node on this datadir, let it reconcile, then stop it cleanly".into(),
+        ));
+    }
+    let head =
+        verify_canonical_history_to(view, durable_number, durable_hash, tip, earliest, stop)?;
+    Ok((tip, head))
+}
+
+/// All headers from genesis to `tip`, and every body that has to be there. Returns the hash of `tip`.
+/// `stop` ends it early, with an error.
+fn verify_canonical_history_to(
+    view: &dyn StorageReadView,
+    durable_number: BlockNumber,
+    durable_hash: BlockHash,
+    tip: BlockNumber,
+    earliest: BlockNumber,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<BlockHash, StoreError> {
+    let canonical = |number| {
+        read_canonical_hash_bounded(view, tip, number)?
+            .ok_or_else(|| StoreError::Custom(format!("missing canonical hash #{number}")))
+    };
+    let (genesis, head) = (canonical(0)?, canonical(tip)?);
+    let first = view
+        .get(HEADERS, &encode_h256_rlp_stack(genesis))?
+        .map(|raw| BlockHeader::decode(&raw))
+        .transpose()?;
+    if first.is_none_or(|header| {
+        header.number != 0 || header.compute_block_hash(&NativeCrypto) != genesis
+    }) || canonical(durable_number)? != durable_hash
+    {
+        return Err(StoreError::Custom(
+            "invalid canonical snapshot history".into(),
+        ));
+    }
+    crate::offline_import::visit_canonical_chain(
+        view,
+        genesis,
+        tip,
+        head,
+        &|header, _| {
+            if stop.load(Ordering::Relaxed) {
+                return Err(StoreError::Custom("the check was stopped".into()));
+            }
+            // Storage checksums cannot catch a validly encoded body filed under
+            // the wrong hash. Check the persisted bytes, including the replay tail
+            // above the read-only head. Historical bodies can be pruned.
+            let number = header.number;
+            let hash = header.compute_block_hash(&NativeCrypto);
+            if let Some(bytes) = view.get(BODIES, &encode_h256_rlp_stack(hash))? {
+                let mut body = BlockBodyRLP::from_bytes(bytes).to()?;
+                ethrex_common::types::normalize_legacy_withdrawals(header, &mut body);
+                ethrex_common::types::validate_historical_block_body(header, &body, &NativeCrypto)
+                    .map_err(|err| {
+                        StoreError::Custom(format!("invalid snapshot body #{number}: {err}"))
+                    })?;
+            } else if number > durable_number || number >= earliest {
+                return Err(StoreError::Custom(format!(
+                    "missing snapshot body #{number} (recorded earliest block {earliest}); if the source was snap-synced, run it with a consensus client until it reaches the head and corrects its earliest block, then stop it cleanly"
+                )));
+            }
+            Ok(())
+        },
+        stop,
+    )?;
+    Ok(head)
 }
 
 /// Whether the database holds the state of a record: its block is canonical, and the state on disk is
@@ -5713,28 +5823,38 @@ impl Store {
         Ok(())
     }
 
-    /// Check the durable state while blocks go on. Returns the number and hash of its block, which
-    /// has the state root that its header names.
-    pub fn check_state(&self) -> Result<(BlockNumber, BlockHash), StoreError> {
-        let Some((number, hash, root)) = self.backend.audit_state()? else {
+    /// Check the durable state while blocks go on. It has the state root that the header of its block names.
+    pub fn check_state(&self) -> Result<AuditedState, StoreError> {
+        let Some(state) = self.backend.audit_state()? else {
             return Err(StoreError::Custom(
                 "this database has no state that can be checked".into(),
             ));
         };
-        let header = self.get_block_header_by_hash(hash)?;
-        if header.is_none_or(|header| (header.number, header.state_root) != (number, root)) {
+        let header = self.get_block_header_by_hash(state.block_hash)?;
+        if header.is_none_or(|header| {
+            (header.number, header.state_root) != (state.block_number, state.state_root)
+        }) {
             return Err(StoreError::Custom(format!(
-                "the state is not the one of block {number} ({hash:#x})"
+                "the state is not the one of block {} ({:#x})",
+                state.block_number, state.block_hash
             )));
         }
-        Ok((number, hash))
+        Ok(state)
     }
 
     /// Check pages, bytecode, every history record and all headers while blocks go on.
     pub fn check_structure(&self) -> Result<(), StoreError> {
+        self.check_records()?;
+        self.check_account_codes(None)
+    }
+
+    /// [`Self::check_structure`] without [`Self::check_account_codes`].
+    pub fn check_records(&self) -> Result<(), StoreError> {
+        let started = Instant::now();
         self.backend.audit_state_pages(false)?;
+        let pages = started.elapsed();
         self.backend.scrub_code_slab_on_disk()?;
-        self.backend.verify_live_account_code()?;
+        let slab = started.elapsed() - pages;
         let options = crate::integrity::IntegrityOptions {
             trie: false,
             flat: false,
@@ -5746,7 +5866,195 @@ impl Store {
                 "inconsistent database: {report}"
             )));
         }
+        let history = started.elapsed() - pages - slab;
+        info!(?pages, ?slab, ?history, "Checked the database's records");
         Ok(())
+    }
+
+    /// The hashes of all bytecode that is stored outside of the bytecode file. `stop` ends it with an error.
+    pub fn codes_in_history(
+        &self,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<HashSet<H256>, StoreError> {
+        self.backend.codes_in_history(stop)
+    }
+
+    /// Check the bytecode of all accounts, and all bytecode outside of the bytecode file: a block can take
+    /// the last account away that has some code before this runs, and the next one that gets it would find
+    /// it here. `codes` is the hashes of the accounts' code as [`Self::check_state`] has found them, which is
+    /// much faster than to read all accounts again. Accounts of later blocks have code that was here
+    /// already or was executed here.
+    pub fn check_account_codes(&self, codes: Option<HashSet<H256>>) -> Result<(), StoreError> {
+        let started = Instant::now();
+        let mut codes = match codes {
+            Some(codes) => codes,
+            None => self.backend.live_account_codes()?,
+        };
+        codes.extend(self.backend.codes_in_history(&Default::default())?);
+        codes.par_iter().try_for_each(|hash| {
+            if self.verify_account_code_integrity(*hash)? {
+                return Ok(());
+            }
+            Err(StoreError::Custom(format!(
+                "missing or invalid bytecode {hash:#x}"
+            )))
+        })?;
+        let (count, elapsed) = (codes.len(), started.elapsed());
+        info!(
+            count,
+            ?elapsed,
+            "Checked the bytecode of all accounts and of the history"
+        );
+        Ok(())
+    }
+
+    /// Check history that came from elsewhere, while blocks go on: all headers from genesis to this block
+    /// lead to it, and the bodies are the ones of their headers. [`Store::check_structure`] finds
+    /// damage, but not a well-formed record of something else.
+    ///
+    /// With `complete_from`, all blocks from there on also have to have bodies and receipts that match their
+    /// headers. The earliest block that the database names does not matter for that: backfill moves it
+    /// up over blocks that are missing, and nothing ever prunes those that were there.
+    pub fn check_history_to(
+        &self,
+        number: BlockNumber,
+        hash: BlockHash,
+        complete_from: Option<BlockNumber>,
+    ) -> Result<(), StoreError> {
+        let view = self.backend.begin_snapshot_read()?;
+        let earliest = view
+            .get(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::EarliestBlockNumber),
+            )?
+            .map(decode_block_number)
+            .transpose()?
+            .ok_or(StoreError::MissingEarliestBlockNumber)?;
+        let stop = Default::default();
+        verify_canonical_history_to(view.as_ref(), number, hash, number, earliest, &stop)?;
+        let Some(from) = complete_from else {
+            return Ok(());
+        };
+        let history = crate::offline_import::HistoryArchive::over(view);
+        let from = from.max(1);
+        // In parts, so that few blocks are in memory at once.
+        for low in (from..=number).step_by(64) {
+            let headers = history.canonical_headers(low..=number.min(low + 63))?;
+            headers.par_iter().try_for_each(|header| {
+                history.block_data(header)?.map(drop).map_err(|why| {
+                    StoreError::Custom(format!("the history of block {}: {why}", header.number))
+                })
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Close the gate of a database that has no record, until the checks have passed for the state that
+    /// is on disk now. `had_blocks` tells whether the chain was longer than genesis before it was opened.
+    /// Returns the number of the state's block, or nothing if there is nothing to do.
+    pub async fn verify_existing(
+        &self,
+        had_blocks: bool,
+    ) -> Result<Option<BlockNumber>, StoreError> {
+        // Snap sync looks at the record and writes its mark under this lock.
+        let _fcu_guard = self.lock_fcu().await;
+        if self.gate.record().is_some() {
+            return Ok(None);
+        }
+        // Each would wait for the other for ever.
+        if self.is_snap_recovery_in_progress()? {
+            return Err(StoreError::Custom(REPLACEMENT_BEGUN.into()));
+        }
+        let Some((number, hash, _)) = self.inline_merkle_v2_durable_head_block() else {
+            return Err(StoreError::Custom(
+                "only an EthrexDB database can be verified".into(),
+            ));
+        };
+        // Blocks on top of the state on disk are executed again at every start. So a short chain can still
+        // have the genesis state there, with a history and bytecode that came from before. Opening goes back
+        // to genesis if that cannot work, so only the caller knows about those blocks.
+        if number == 0 && !had_blocks && self.get_latest_block_number()? == 0 {
+            return Ok(None);
+        }
+        let header = self.get_block_header_by_hash(hash)?.ok_or_else(|| {
+            StoreError::Custom(format!("the state on disk is of an unknown block {number}"))
+        })?;
+        let record = Verification::new(Method::Existing, &header, hash);
+        self.gate.close(record, |_| Ok(true))?;
+        Ok(Some(number))
+    }
+
+    /// The block of an operator's own database need not be final when its verification begins. If a reorg
+    /// has replaced it, begin again with the canonical block of the state that is on disk now. Returns
+    /// whether that happened.
+    pub async fn verify_after_reorg(&self) -> Result<bool, StoreError> {
+        let is_canonical = |number, hash| -> Result<bool, StoreError> {
+            Ok(self.get_canonical_block_hash_sync(number)? == Some(hash))
+        };
+        let _fcu_guard = self.lock_fcu().await;
+        let record = self.gate.record().filter(|record| {
+            record.method == Method::Existing && record.failed.is_none() && !record.is_verified()
+        });
+        let Some(record) = record else {
+            return Ok(false);
+        };
+        if is_canonical(record.block_number, record.block_hash)? {
+            return Ok(false);
+        }
+        let Some((number, hash, _)) = self.inline_merkle_v2_durable_head_block() else {
+            return Ok(false);
+        };
+        if !is_canonical(number, hash)? {
+            return Ok(false);
+        }
+        let Some(header) = self.get_block_header_by_hash(hash)? else {
+            return Ok(false);
+        };
+        let record = Verification::new(Method::Existing, &header, hash);
+        // That says nothing about the database, whose old block has no checks to do. So try again later.
+        if let Err(err) = self.gate.close(record, |_| Ok(true)) {
+            warn!("Could not record that a reorg replaced the block to verify: {err}");
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Note the result of a check, a reason if it failed. Returns whether the gate is open then, or nothing
+    /// if the result does not count any more: a reorg can replace the block of an operator's own database
+    /// while a check runs, and then [`Store::verify_after_reorg`] begins again.
+    pub async fn note_check(
+        &self,
+        record: &Verification,
+        result: Result<(Check, BlockNumber, BlockHash), &str>,
+    ) -> Result<Option<bool>, StoreError> {
+        let is_own = record.method == Method::Existing;
+        // No reorg between the look at the block and the note.
+        let _fcu_guard = if is_own {
+            Some(self.lock_fcu().await)
+        } else {
+            None
+        };
+        // The look at the block that comes with the lock can fail, and gives the record another id then. That
+        // is no reason to forget a failure.
+        let is_failure = is_own && result.is_err();
+        let now = self.gate.record();
+        let Some(now) =
+            now.filter(|now| now.id == record.id || is_failure && now.continues(record))
+        else {
+            return Ok(None);
+        };
+        if is_own {
+            match self.get_canonical_block_hash_sync(record.block_number) {
+                Ok(hash) if hash != Some(record.block_hash) => return Ok(None),
+                // Damage is no reason to doubt a failure.
+                Err(err) if result.is_ok() || err.is_local_failure() => return Err(err),
+                _ => {}
+            }
+        }
+        match result {
+            Ok((check, number, hash)) => self.gate.pass(&now.id, check, number, hash).map(Some),
+            Err(reason) => self.gate.fail(&now.id, reason).map(|()| Some(false)),
+        }
     }
 
     /// Whether the outcome of a write is not known, so that only a restart helps. Until then no check of
@@ -5956,6 +6264,7 @@ impl Store {
         // of them before the caller, once this returns, records how far the download got.
         let mut txn = self.backend.begin_write()?;
         let (mut rows, mut bytes) = (0, 0);
+        let mut kept = Vec::new();
 
         for header in block_headers {
             if rows >= canonical_staging::batch_rows() || bytes >= canonical_staging::BATCH_BYTES {
@@ -5964,6 +6273,12 @@ impl Store {
             }
             let block_hash = header.hash();
             let block_number = header.number;
+            // One with a damaged number is kept at that height.
+            let recent = self.recent_headers.get(block_number, &block_hash);
+            let by_hash = self.recent_headers.get_by_hash(&block_hash);
+            for header in [recent, by_hash].into_iter().flatten() {
+                kept.push((header.number, block_hash));
+            }
             let hash_key = block_hash.encode_to_vec();
             let header_value = BlockHeaderRLP::from(header).into_vec();
 
@@ -5975,6 +6290,10 @@ impl Store {
             bytes += 2 * hash_key.len() + header_value.len() + number_key.len();
         }
         txn.commit()?;
+        // The header that was in the database before can have been a damaged one.
+        for (number, hash) in kept {
+            self.recent_headers.remove(number, &hash);
+        }
         Ok(())
     }
 
@@ -6025,6 +6344,23 @@ impl Store {
     pub fn discard_staged_canonical_hashes(&self) -> Result<(), StoreError> {
         self.fcu_commit_ctx.discard_staged_canonical_rows();
         self.check_canonical_rows_deleted()
+    }
+
+    /// Deletes the highest of these rows, so that block `last` is the highest one passed. `chain` are the
+    /// hashes from the first one on. Returns `false`, and does nothing, if these are not the rows, or if
+    /// there are too many to delete.
+    pub fn cut_staged_canonical_hashes(
+        &self,
+        last: BlockNumber,
+        chain: &[BlockHash],
+    ) -> Result<bool, StoreError> {
+        self.check_fcu_state_determinate()?;
+        let ctx = &self.fcu_commit_ctx;
+        let cut = ctx.early_rows.cut(self.backend.as_ref(), last, chain)?;
+        if cut {
+            ctx.canonical.clear_hashes();
+        }
+        Ok(cut)
     }
 
     /// The highest block passed to [`Self::stage_canonical_hashes`], also by an earlier process.
@@ -8346,90 +8682,24 @@ impl Store {
                 "snapshot check requires a read-only store".into(),
             ));
         }
-        let path = self.db_path().join(crate::ETHREXDB_CODE_FILENAME);
-        let covered = crate::backend::ethrexdb_hybrid::verify_snapshot_code_floor(
+        verify_code_slab(
             self.backend.begin_read()?.as_ref(),
-            &path,
-        )?;
-        if !covered
-            && path
-                .try_exists()
-                .map_err(|e| StoreError::Custom(e.to_string()))?
-        {
-            ethrexdb::CodeSlab::open_read_only(&path, 4 * 1024 * 1024)
-                .and_then(|slab| slab.scrub_all())
-                .map_err(|e| StoreError::Custom(e.to_string()))?;
-        }
-        Ok(())
+            &self.db_path().join(crate::ETHREXDB_CODE_FILENAME),
+            &Default::default(),
+        )
     }
 
     /// Authenticate an offline snapshot's canonical links, including the persisted
     /// replay tail above the read-only state ceiling. Never expose it as live state.
     pub fn verify_snapshot_history(&self) -> Result<(BlockNumber, BlockHash), StoreError> {
-        let view = self.backend.begin_read()?;
-        let tip = view
-            .get(
-                CHAIN_DATA,
-                &chain_data_key(ChainDataIndex::LatestBlockNumber),
-            )?
-            .map(decode_block_number)
-            .transpose()?
-            .ok_or(StoreError::MissingLatestBlockNumber)?;
         let durable = self.try_get_latest_block_header()?;
-        if tip < durable.number || self.read_flushed_upto_opt()?.is_some_and(|n| n < tip) {
-            return Err(StoreError::Custom(
-                "incomplete snapshot history; start the node on this datadir, let it reconcile, then stop it cleanly".into(),
-            ));
-        }
-        let earliest = self.get_earliest_block_number_sync()?;
-        let canonical = |number| {
-            read_canonical_hash_bounded(view.as_ref(), tip, number)?
-                .ok_or_else(|| StoreError::Custom(format!("missing canonical hash #{number}")))
-        };
-        let (genesis, head) = (canonical(0)?, canonical(tip)?);
-        let first = view
-            .get(HEADERS, &encode_h256_rlp_stack(genesis))?
-            .map(|raw| BlockHeader::decode(&raw))
-            .transpose()?;
-        if first.is_none_or(|header| {
-            header.number != 0 || header.compute_block_hash(&NativeCrypto) != genesis
-        }) || canonical(durable.number)? != durable.hash()
-        {
-            return Err(StoreError::Custom(
-                "invalid canonical snapshot history".into(),
-            ));
-        }
-        crate::offline_import::visit_canonical_chain(
-            view.as_ref(),
-            genesis,
-            tip,
-            head,
-            &|header, _| {
-                // Storage checksums cannot catch a validly encoded body filed under
-                // the wrong hash. Check the persisted bytes, including the replay tail
-                // above the read-only head. Historical bodies can be pruned.
-                let number = header.number;
-                let hash = header.compute_block_hash(&NativeCrypto);
-                if let Some(bytes) = view.get(BODIES, &encode_h256_rlp_stack(hash))? {
-                    let mut body = BlockBodyRLP::from_bytes(bytes).to()?;
-                    ethrex_common::types::normalize_legacy_withdrawals(header, &mut body);
-                    ethrex_common::types::validate_historical_block_body(
-                        header,
-                        &body,
-                        &NativeCrypto,
-                    )
-                    .map_err(|err| {
-                        StoreError::Custom(format!("invalid snapshot body #{number}: {err}"))
-                    })?;
-                } else if number > durable.number || number >= earliest {
-                    return Err(StoreError::Custom(format!(
-                        "missing snapshot body #{number} (recorded earliest block {earliest}); if the source was snap-synced, run it with a consensus client until it reaches the head and corrects its earliest block, then stop it cleanly"
-                    )));
-                }
-                Ok(())
-            },
-        )?;
-        Ok((tip, head))
+        verify_canonical_history(
+            self.backend.begin_read()?.as_ref(),
+            (durable.number, durable.hash()),
+            self.read_flushed_upto_opt()?,
+            self.get_earliest_block_number_sync()?,
+            &Default::default(),
+        )
     }
 
     /// Obtain latest block number
@@ -8629,6 +8899,8 @@ impl Store {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             let _fcu_guard = fcu_guard;
+            // The first step that takes the place of the state.
+            store.gate.check_replaceable()?;
             if store.fcu_state_indeterminate.load(Ordering::Acquire) {
                 return Err(StoreError::Custom(
                     "canonical forkchoice state is indeterminate after prior ambiguous commit; refusing destructive Snap invalidation until restart"
@@ -8750,7 +9022,8 @@ impl Store {
                             .fkv_legacy_storage_reads_allowed
                             .store(false, Ordering::SeqCst);
                         store.fkv_complete.store(false, Ordering::SeqCst);
-                        store.fkv_rebuild_required.store(true, Ordering::SeqCst);
+                        store.fkv_rebuild_required
+                            .store(!store.is_inline_merkle_v2(), Ordering::SeqCst);
                         if let Ok(mut lw) = store.last_computed_flatkeyvalue.write() {
                             *lw = Vec::new();
                         }
@@ -8781,7 +9054,8 @@ impl Store {
                             .fkv_legacy_storage_reads_allowed
                             .store(false, Ordering::SeqCst);
                         store.fkv_complete.store(false, Ordering::SeqCst);
-                        store.fkv_rebuild_required.store(true, Ordering::SeqCst);
+                        store.fkv_rebuild_required
+                            .store(!store.is_inline_merkle_v2(), Ordering::SeqCst);
                         store
                             .deep_reorg_marker_active
                             .store(false, Ordering::SeqCst);
@@ -10657,6 +10931,13 @@ impl Store {
         tokio::task::spawn_blocking(move || worker.pause_and_quiesce())
             .await
             .map_err(|e| StoreError::Custom(format!("pause checkpoints join: {e}")))
+    }
+
+    /// To be called once blocks that found no room in the overlay memory are rolled back. Otherwise the
+    /// next checkpoint still seals more canonical blocks than usual, to make room for them.
+    pub fn forget_inline_merkle_v2_overlay_pressure(&self) {
+        self.backend
+            .forget_inline_merkle_v2_overlay_budget_exhausted();
     }
 
     /// Stops only the durable checkpoints that follow forkchoice updates until the guard drops,
@@ -12661,6 +12942,10 @@ impl Store {
             // Wait for the first Continue to start generation
             loop {
                 match rx.recv() {
+                    // EthrexDB keeps the flat entries itself, and there is nothing to generate. A
+                    // publication sends this without asking.
+                    Ok(FKVGeneratorControlMessage::Continue)
+                        if backend_clone.is_inline_merkle_v2() => {}
                     Ok(FKVGeneratorControlMessage::Continue) => {
                         fkv_active_clone.store(true, Ordering::SeqCst);
                         break;
@@ -14692,7 +14977,17 @@ impl Store {
     /// DB completion, canonical snapshot publication, and epoch advancement even
     /// if the awaiting RPC future is cancelled.
     pub async fn lock_fcu(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        self.fcu_lock.clone().lock_owned().await
+        let guard = self.fcu_lock.clone().lock_owned().await;
+        // Whoever changes the canonical chain comes through here. So this sees every block that another one
+        // replaces, however soon it is back.
+        if self.gate.is_closed()
+            && let Some((number, hash)) = self.gate.own_block()
+        {
+            let canonical = self.get_canonical_block_hash_sync(number);
+            self.gate
+                .saw_own_block(canonical.ok().map(|canonical| canonical == Some(hash)));
+        }
+        guard
     }
 
     /// Updates the canonical chain while the caller already holds [`Self::lock_fcu`],
@@ -21696,7 +21991,7 @@ pub(crate) fn state_history_key_number(key: &[u8]) -> Result<BlockNumber, StoreE
     Ok(BlockNumber::from_be_bytes(arr))
 }
 
-fn decode_flushed_upto(bytes: &[u8]) -> Result<BlockNumber, StoreError> {
+pub(crate) fn decode_flushed_upto(bytes: &[u8]) -> Result<BlockNumber, StoreError> {
     let arr: [u8; 8] = bytes
         .try_into()
         .map_err(|_| StoreError::Custom("Invalid flushed_upto bytes".to_string()))?;
@@ -33783,8 +34078,11 @@ mod account_code_tests {
                 std::thread::spawn(move || {
                     for i in 0..64 {
                         let code = numbered_code(thread * 1000 + i, 32 * 1024);
-                        cache.shard(&code.hash).unwrap().insert(&code).unwrap();
-                        let cached = cache.shard(&code.hash).unwrap().get(&code.hash).unwrap();
+                        // Under one lock, as other threads may evict it right after.
+                        let mut shard = cache.shard(&code.hash).unwrap();
+                        shard.insert(&code).unwrap();
+                        let cached = shard.get(&code.hash).unwrap();
+                        drop(shard);
                         assert_eq!(cached.map(|cached| cached.hash), Some(code.hash));
                     }
                 })

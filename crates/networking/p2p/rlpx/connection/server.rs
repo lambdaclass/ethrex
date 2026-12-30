@@ -2438,6 +2438,12 @@ async fn handle_incoming_message(
             if state.connection_closed.is_cancelled() {
                 return Err(PeerConnectionError::Disconnected);
             }
+            #[cfg(test)]
+            let response = {
+                let mut response = response;
+                crate::snap::test_faults::spoil_accounts(&state.blockchain, &mut response);
+                response
+            };
             send(state, Message::AccountRange(response)).await?
         }
         Message::Transactions(txs) if peer_supports_eth => {
@@ -2586,6 +2592,12 @@ async fn handle_incoming_message(
             if state.connection_closed.is_cancelled() {
                 return Err(PeerConnectionError::Disconnected);
             }
+            #[cfg(test)]
+            let block_headers = {
+                let mut block_headers = block_headers;
+                crate::snap::test_faults::spoil_headers(&state.blockchain, &mut block_headers);
+                block_headers
+            };
             send(
                 state,
                 Message::BlockHeaders(BlockHeaders { id, block_headers }),
@@ -3416,6 +3428,12 @@ async fn handle_incoming_message(
             if state.connection_closed.is_cancelled() {
                 return Err(PeerConnectionError::Disconnected);
             }
+            #[cfg(test)]
+            let response = {
+                let mut response = response;
+                crate::snap::test_faults::spoil_storage(&state.blockchain, &mut response);
+                response
+            };
             send(state, Message::StorageRanges(response)).await?
         }
         Message::GetByteCodes(req) => {

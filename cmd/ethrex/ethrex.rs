@@ -92,6 +92,10 @@ const MALLOC_CONF_PROF_STR: &core::ffi::CStr =
 #[unsafe(export_name = "malloc_conf")]
 pub static malloc_conf: MallocConf = MallocConf(MALLOC_CONF_PROF_STR.as_ptr());
 
+/// How long after the signal a node goes on deleting the temporary files of a snap sync that has just
+/// ended. It took up to 13 seconds for the 130 GiB of Mainnet.
+const SYNC_CLEANUP_LIMIT: Duration = Duration::from_secs(15);
+
 #[allow(clippy::too_many_arguments)]
 async fn server_shutdown(
     datadir: &Path,
@@ -107,6 +111,7 @@ async fn server_shutdown(
 ) -> bool {
     info!("Server shut down started...");
     let shutdown_started = std::time::Instant::now();
+    ethrex_p2p::sync::limit_finished_sync_cleanup(shutdown_started + SYNC_CLEANUP_LIMIT);
     // Close warm-start admission and stop accepting new Engine API connections/requests
     // synchronously on SIGTERM BEFORE awaiting payload-builder async mutexes, so in-flight
     // `engine_newPayload` calls drain cleanly while background work unwinds in parallel.
@@ -233,6 +238,8 @@ async fn server_shutdown(
         store_node_config_file(config, node_config_path);
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+    // Last, so that a supervisor that kills the node meanwhile only leaves files for the next start.
+    ethrex_p2p::sync::wait_for_finished_sync_cleanup().await;
     info!("Server shutting down!");
     store_shutdown_ok
 }
@@ -452,7 +459,15 @@ async fn async_main(
         blockchain,
         p2p_context,
         resolved_backend,
-    ) = init_l1(opts, Some(log_filter_handler)).await?;
+    ) = match init_l1(opts, Some(log_filter_handler)).await {
+        Ok(node) => node,
+        #[cfg(feature = "ethrexdb")]
+        Err(err) if ethrex::verification::start_failed_on_a_snapshot() => {
+            error!("The node could not start from the snapshot: {err:#}");
+            return start_again();
+        }
+        Err(err) => return Err(err),
+    };
 
     log_global_allocator();
 
@@ -477,16 +492,10 @@ async fn async_main(
     // The next start deletes the state that failed a check and uses snap sync. Do not wait for
     // somebody to start the node. Locks and ports end with this program.
     let failed = store.verification_gate().record();
-    if failed.is_some_and(|record| record.failed.is_some() && !record.discarded)
+    if failed.is_some_and(|record| record.is_failed_download() && !record.discarded)
         && ethrex::initializers::fatal_shutdown_cause().is_some()
     {
-        use std::os::unix::process::CommandExt;
-        error!("Starting again without the downloaded state");
-        let program = std::env::current_exe()?;
-        return Err(std::process::Command::new(program)
-            .args(std::env::args_os().skip(1))
-            .exec()
-            .into());
+        return start_again();
     }
 
     // A shutdown initiated by a failing subsystem exits non-zero so orchestrators
@@ -505,6 +514,17 @@ async fn async_main(
     }
 
     Ok(())
+}
+
+/// Replace this program by a new start of it. Returns only if that fails.
+fn start_again() -> eyre::Result<()> {
+    use std::os::unix::process::CommandExt;
+    error!("Starting again without the downloaded state");
+    let program = std::env::current_exe()?;
+    Err(std::process::Command::new(program)
+        .args(std::env::args_os().skip(1))
+        .exec()
+        .into())
 }
 
 #[cfg(test)]

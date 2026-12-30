@@ -1955,7 +1955,10 @@ mod tests {
     async fn pruned_batches_are_bound_by_the_last_verified_one() {
         let mut h = harness().await;
         let batches = committed_batches(&mut h, &[1, 2, 1, 1]).await;
-        let last_block = |n: usize| batches[n - 1].2.last().unwrap().hash();
+        let last_block = |n: usize| {
+            let batch = batches.get(n - 1).unwrap();
+            batch.2.last().unwrap().hash()
+        };
         let l1 = l1_with(&h, &batches).await;
         let mut node = new_node(&h, l1.clone(), FeeConfig::default()).await;
         let view = |verified| L1View {

@@ -1245,7 +1245,7 @@ old = """        // An offset or a size is a 32-byte big-endian word, so its hig
             word
         };
 
-        // Validate Offsets & Sizes
+        // Validate Offsets & Sizes (full 32-byte big-endian uint256 per EIP-6110)
         for (i, (expected_offset, expected_size)) in OFFSETS.into_iter().zip(SIZES).enumerate() {
             let offset = fixed_bytes::<WORD>(data, i * WORD)?;
             let size = fixed_bytes::<WORD>(data, expected_offset as usize)?;
@@ -1253,7 +1253,7 @@ old = """        // An offset or a size is a 32-byte big-endian word, so its hig
                 return None;
             }
         }"""
-new = """        // Validate Offsets & Sizes
+new = """        // Validate Offsets & Sizes (full 32-byte big-endian uint256 per EIP-6110)
         for (i, (expected_offset, expected_size)) in OFFSETS.into_iter().zip(SIZES).enumerate() {
             let offset = fixed_bytes::<WORD>(data, i * WORD)?;
             let size = fixed_bytes::<WORD>(data, expected_offset as usize)?;

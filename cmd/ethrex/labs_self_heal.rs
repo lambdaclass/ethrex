@@ -8,8 +8,9 @@
 //! identity, secrets, configuration, and application logs (`jwt.hex`, `node.key`, `nodekey`,
 //! `node_config.json`, `peers*`, `ethrex_*.log`, `.ethrex_datadir.lock`):
 //! - Fresh persistent nodes use `ethrexdb-pure`. Legacy RocksDB files are refused.
-//! - Default L1 snap sync uses [`COMPILED_DATA_EPOCH`]. Opt out of mismatch and corruption
-//!   recovery with `ETHREX_AUTO_RESET_ON_MISMATCH=0` and `ETHREX_AUTO_RESET_ON_CORRUPT=0`.
+//! - Default L1 snap sync uses [`COMPILED_DATA_EPOCH`]. Opt out of the reset to another epoch with
+//!   `ETHREX_AUTO_RESET_ON_MISMATCH=0`. Corrupt databases are deleted only with
+//!   `ETHREX_AUTO_RESET_ON_CORRUPT=1`.
 //! - Full sync and archive data are protected from automatic resets.
 //! - **Protected errors** (newer-schema downgrade, wrong network / chain ID, concurrent DB lock,
 //!   config/env errors, permission / read-only / disk-full / OOM / FD-exhaustion errors) NEVER
@@ -17,6 +18,7 @@
 
 use ethrex_p2p::sync::SyncMode;
 use ethrex_storage::error::StoreError;
+use ethrex_storage::verification::Verification;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -1175,17 +1177,18 @@ pub fn resolve_l1_storage_policy_with_inputs(
         None => None,
     };
 
-    // Only implicit production snap sync can request default recovery.
-    let default_auto_reset = linux_l1_auto_transition_supported
+    // Only implicit production snap sync resets by default, and only to another data epoch. A database is
+    // never deleted for suspected corruption, or after failed boots, unless the operator allows it.
+    let default_mismatch_reset = linux_l1_auto_transition_supported
         && is_default_backend
         && is_l1_snap_production
         && backend == "ethrexdb-pure";
     // Full-sync (and archive) datadirs are never reset, whatever the operator set.
     let mismatch_reset_allowed = dev || *syncmode != SyncMode::Full;
     let auto_reset_on_mismatch =
-        mismatch_reset_allowed && env_auto_reset_on_mismatch.unwrap_or(default_auto_reset);
-    let auto_reset_on_corrupt = env_auto_reset_on_corrupt.unwrap_or(default_auto_reset);
+        mismatch_reset_allowed && env_auto_reset_on_mismatch.unwrap_or(default_mismatch_reset);
     let explicit_corrupt_opt_in = env_auto_reset_on_corrupt == Some(true);
+    let auto_reset_on_corrupt = explicit_corrupt_opt_in;
 
     Ok(L1StoragePolicy {
         backend,
@@ -2265,6 +2268,7 @@ pub fn wipe_db_state_for_explicit_removedb_with_guards(
             })?;
             if name == TRANSITION_MARKER_FILENAME
                 || name == ethrex_storage::verification::VERIFICATION_FILENAME
+                || name == ethrex_storage::verification::VERIFICATION_REQUEST_FILENAME
             {
                 if let Err(err) = fs::remove_file(&path)
                     && err.kind() != io::ErrorKind::NotFound
@@ -2383,7 +2387,7 @@ pub fn is_corrupt_reset_eligible_for_datadir(
     datadir: &Path,
     expected_sync_mode: &str,
 ) -> Result<bool, StoreError> {
-    if expected_sync_mode != "snap" {
+    if expected_sync_mode != "snap" || Verification::protects(datadir)? {
         return Ok(false);
     }
     if let Some(meta) = read_storage_meta_checked(datadir)?
@@ -2434,6 +2438,12 @@ pub fn is_reserved_datadir_artifact_name(name: &str) -> bool {
         || is_wipeable_db_file(name)
         || is_wipeable_db_dir(name)
         || ethrex_storage::is_ethrexdb_artifact_filename(name)
+        || matches!(
+            name,
+            ethrex_storage::verification::VERIFICATION_FILENAME
+                | ethrex_storage::verification::VERIFICATION_TEMPORARY_FILENAME
+                | ethrex_storage::verification::VERIFICATION_REQUEST_FILENAME
+        )
 }
 
 /// Returns `true` when `name` is a reserved storage, lock, marker, L2, or node-key path inside
@@ -2672,6 +2682,13 @@ fn atomic_transition_wipe_and_write_meta(
     reason: &str,
 ) -> Result<(), StoreError> {
     let datadir = lock.datadir();
+    // Every automatic deletion comes through here. `ethrex removedb` does not.
+    if Verification::protects(datadir)? {
+        return Err(StoreError::Custom(format!(
+            "not deleting the database in {}, whose operator asked for its verification: {reason}. Delete it with `ethrex removedb` if it is no longer needed",
+            datadir.display()
+        )));
+    }
     // Validate identity symlink safety AND reserved pure-Rust history/trash/staging ownership
     // BEFORE durably publishing `.ethrex_transition_in_progress`, so a refused wipe can NEVER
     // leave an armed transition marker behind on disk.
@@ -4200,6 +4217,34 @@ mod tests {
         ));
     }
 
+    /// Starts that fail while an operator's own database is verified say nothing about it.
+    #[test]
+    fn a_database_under_verification_is_never_reset() {
+        use ethrex_storage::verification::{Check, Method};
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("ethrexdb.dat");
+        fs::write(&state, "state").unwrap();
+        let hash = ethrex_common::H256::repeat_byte(1);
+        let mut record = Verification::new(Method::Existing, &Default::default(), hash);
+        let lock = DatadirLock::try_acquire(tmp.path()).unwrap();
+        for failed in [None, Some("wrong root".to_owned())] {
+            record.failed = failed;
+            record.write(tmp.path()).unwrap();
+            assert!(!is_corrupt_reset_eligible_for_datadir(tmp.path(), "snap").unwrap());
+            let result = execute_crash_loop_reset(&lock, "ethrexdb-pure", None, 9, 3);
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("asked for its verification"), "{error}");
+            assert_eq!(fs::read(&state).unwrap(), b"state");
+        }
+        // Afterwards it is a database like any other.
+        record.failed = None;
+        for check in Check::ALL {
+            record.pass(check, 0, hash);
+        }
+        record.write(tmp.path()).unwrap();
+        assert!(is_corrupt_reset_eligible_for_datadir(tmp.path(), "snap").unwrap());
+    }
+
     #[test]
     fn crash_loop_circuit_breaker_counts_post_validation_failures_and_never_wipes_on_boot_one() {
         let dir = temp_datadir("crash_loop");
@@ -4634,7 +4679,7 @@ mod tests {
         fs::write(dir.join("jwt.hex"), b"snap-jwt").unwrap();
         fs::write(dir.join("node.key"), b"snap-node-key").unwrap();
 
-        // Default L1 snap-sync ethrexdb policy has auto_reset_on_corrupt == true.
+        // The operator allows resets of a corrupt database.
         let snap_policy = resolve_l1_storage_policy_with_inputs(
             &dir,
             false,
@@ -4647,7 +4692,7 @@ mod tests {
             COMPILED_DATA_EPOCH,
             None,
             None,
-            None,
+            Some(true),
             DEFAULT_MAX_BOOT_FAILURES,
         )
         .unwrap();
@@ -5529,7 +5574,9 @@ mod tests {
         let corrupt_err =
             prepare_datadir_for_l1_policy_checked(&lock, &implicit_snap_policy, &id).unwrap_err();
         assert!(
-            corrupt_err.to_string().contains("auto_reset_on_corrupt"),
+            corrupt_err
+                .to_string()
+                .contains("interrupted Corrupt transition marker"),
             "startup must refuse implicit corrupt resume involving ethrexdb-pure, got: {corrupt_err}"
         );
         assert!(dir.join(ethrex_storage::CHAIN_HISTORY_SUBDIR).is_dir());

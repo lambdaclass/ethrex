@@ -29,7 +29,7 @@ use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Wr
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -140,8 +140,12 @@ fn remove_dir_all_cancellable(
 }
 
 fn remove_trash_dir_logged(trash_dir: &Path, cancel: &tokio_util::sync::CancellationToken) -> bool {
+    remove_trash_dir_logged_unless(trash_dir, || cancel.is_cancelled())
+}
+
+fn remove_trash_dir_logged_unless(trash_dir: &Path, is_cancelled: impl Fn() -> bool) -> bool {
     let t0 = Instant::now();
-    match remove_dir_all_cancellable(trash_dir, cancel) {
+    match ethrex_storage::remove_dir_all_cancellable_nofollow(trash_dir, &is_cancelled) {
         Ok(true) => {
             info!(
                 path = %trash_dir.display(),
@@ -151,7 +155,7 @@ fn remove_trash_dir_logged(trash_dir: &Path, cancel: &tokio_util::sync::Cancella
             true
         }
         Ok(false) => {
-            if cancel.is_cancelled() {
+            if is_cancelled() {
                 info!(
                     path = %trash_dir.display(),
                     elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -167,6 +171,104 @@ fn remove_trash_dir_logged(trash_dir: &Path, cancel: &tokio_util::sync::Cancella
                 "Failed to remove retired snap1_flat_staging directory"
             );
             false
+        }
+    }
+}
+
+/// The deletions of staging areas whose sync has ended well, which a node that stops waits for.
+///
+/// On Mainnet these are 130 GiB, and deleting them took 3 to 13 seconds. The log says by then that the
+/// sync is complete. Giving up at once left all of it in the data directory until the next start.
+pub(crate) struct FinishedSyncCleanup {
+    running: AtomicUsize,
+    /// When to give up, once the node stops.
+    deadline: OnceLock<Instant>,
+}
+
+static FINISHED_SYNC_CLEANUP: FinishedSyncCleanup = FinishedSyncCleanup::new();
+
+/// Gives the deletion of the last sync's temporary files, if one is running, until `deadline`. To be
+/// called as soon as the node stops.
+pub fn limit_finished_sync_cleanup(deadline: Instant) {
+    FINISHED_SYNC_CLEANUP.limit(deadline);
+}
+
+/// Waits for that deletion until it ends or its limit is over. The node has to hold the lock on its
+/// data directory meanwhile.
+pub async fn wait_for_finished_sync_cleanup() {
+    FINISHED_SYNC_CLEANUP.wait().await;
+}
+
+/// One deletion that is running, or about to.
+struct RunningCleanup(&'static FinishedSyncCleanup);
+
+impl Drop for RunningCleanup {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Fields are dropped in this order: whoever sees that nothing runs any more may claim the directory.
+struct FinishedStaging {
+    trash_dir: PathBuf,
+    _active: ActiveTrashDeletionGuard,
+    running: RunningCleanup,
+}
+
+impl FinishedSyncCleanup {
+    const fn new() -> Self {
+        Self {
+            running: AtomicUsize::new(0),
+            deadline: OnceLock::new(),
+        }
+    }
+
+    fn limit(&self, deadline: Instant) {
+        // The first one counts.
+        let _ = self.deadline.set(deadline);
+    }
+
+    fn give_up(&self) -> bool {
+        self.deadline.get().is_some_and(|at| Instant::now() >= *at)
+    }
+
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire) > 0
+    }
+
+    /// Looks now and then rather than being told, so that nothing but the timer can hold it up: neither
+    /// a file system that does not answer nor busy threads. Without a limit it does not wait.
+    async fn wait(&self) {
+        while self.is_running() && self.deadline.get().is_some() && !self.give_up() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn reserve(&'static self) -> RunningCleanup {
+        self.running.fetch_add(1, Ordering::AcqRel);
+        RunningCleanup(self)
+    }
+}
+
+impl FinishedStaging {
+    /// Deletes on a thread of its own, which no stopping runtime drops or waits for. If there is no
+    /// thread, the next start of the node deletes the directory.
+    fn delete(self) {
+        let path = self.trash_dir.clone();
+        let thread = std::thread::Builder::new().name("staging-cleanup".into());
+        let started = thread.spawn(move || {
+            // All of it: a closure takes only the fields it uses, and the others would be dropped as soon
+            // as the thread has started.
+            let this = self;
+            let cleanup = this.running.0;
+            remove_trash_dir_logged_unless(&this.trash_dir, || cleanup.give_up());
+        });
+        if let Err(err) = started {
+            warn!(
+                path = %path.display(),
+                error = %err,
+                "No thread to delete the temporary files of the snap sync. The next start deletes them"
+            );
         }
     }
 }
@@ -1615,6 +1717,7 @@ impl SnapFlatStaging {
 
     /// Shutdown-cancellable variant of [`Self::open_fresh`] so open-time trash sweeps and stale
     /// staging resets yield immediately on SIGTERM instead of delaying Tokio shutdown.
+    #[cfg(test)]
     pub fn open_fresh_cancellable(
         root_dir: PathBuf,
         cancel: &tokio_util::sync::CancellationToken,
@@ -5867,19 +5970,39 @@ impl SnapFlatStaging {
     /// from inside the blocking retirement step so external future cancellation can never orphan
     /// a successfully renamed directory and post-activation live FullSync catchup starts
     /// immediately without waiting on multi-minute `remove_dir_all` of 130+ GiB of staging files.
+    ///
+    /// A stopping node waits for the deletion, see [`FinishedSyncCleanup`].
     pub async fn destroy_async(
         self,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<(), SyncError> {
+        self.destroy_async_in(cancel, &FINISHED_SYNC_CLEANUP).await
+    }
+
+    async fn destroy_async_in(
+        self,
+        cancel: tokio_util::sync::CancellationToken,
+        cleanup: &'static FinishedSyncCleanup,
+    ) -> Result<(), SyncError> {
+        // From before the first wait, so that a node that stops now waits as well.
+        let running = cleanup.reserve();
         let dir = self.root_dir.clone();
         let barrier = crate::sync::snap_cycle_barrier(dir.parent().unwrap_or(&dir));
         let destroy_guard = barrier.read_owned().await;
-        let rt = tokio::runtime::Handle::current();
         drop(self);
         tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
             let _guard = destroy_guard;
             if let Some((trash_dir, active_guard)) = retire_staging_dir_to_trash(&dir, &cancel)? {
-                spawn_delete_retired_staging_dir_on(&rt, trash_dir, active_guard, cancel);
+                info!(
+                    path = %trash_dir.display(),
+                    "Deleting the temporary files of the snap sync. Until then they add to the size of the data directory"
+                );
+                FinishedStaging {
+                    trash_dir,
+                    _active: active_guard,
+                    running,
+                }
+                .delete();
             }
             Ok(())
         })
@@ -6633,6 +6756,36 @@ impl CodeScrub {
             None => Self::run(store),
         }
     }
+
+    /// `error`, which ended the build, or what the scrub in `early` found if that is worse.
+    fn or_worse(early: &Mutex<Option<Self>>, error: SyncError) -> SyncError {
+        let handle = early
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|scrub| scrub.0.take());
+        let scrubbed = handle.map_or(Ok(()), |handle| {
+            handle.join().map_or_else(
+                |_| Err(StoreError::Custom("bytecode scrub panicked".to_string())),
+                |(scrubbed, _)| scrubbed,
+            )
+        });
+        match scrubbed {
+            Ok(()) => error,
+            Err(scrub) => {
+                tracing::error!(%scrub, %error, "The bytecodes are bad, and the build failed as well");
+                SyncError::more_severe(error, scrub_error(scrub))
+            }
+        }
+    }
+}
+
+/// What a failed scrub of the bytecodes means for a sync: bad data on this machine, which trying again
+/// does not mend.
+fn scrub_error(err: StoreError) -> SyncError {
+    SyncError::FileSystem(format!(
+        "ethrexdb CodeSlab integrity scrub failed before pivot activation: {err}"
+    ))
 }
 
 impl Drop for CodeScrub {
@@ -7465,7 +7618,7 @@ impl StreamingV6BulkCoordinator {
 
     #[allow(clippy::type_complexity)]
     fn finish_inner(
-        mut self,
+        self,
         pivot_number: u64,
         pivot_hash: H256,
         pivot_state_root: H256,
@@ -7477,7 +7630,6 @@ impl StreamingV6BulkCoordinator {
         ),
         SyncError,
     > {
-        let total_t0 = Instant::now();
         // Every required bytecode is stored by now and none is written before the activation, so the scrub
         // can go on beside all that follows.
         let early_scrub = Mutex::new(
@@ -7485,6 +7637,32 @@ impl StreamingV6BulkCoordinator {
                 .is_some()
                 .then(|| CodeScrub::start(self.store.clone())),
         );
+        self.finish_beside_scrub(
+            pivot_number,
+            pivot_hash,
+            pivot_state_root,
+            reconciled,
+            &early_scrub,
+        )
+        .map_err(|err| CodeScrub::or_worse(&early_scrub, err))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn finish_beside_scrub(
+        mut self,
+        pivot_number: u64,
+        pivot_hash: H256,
+        pivot_state_root: H256,
+        reconciled: Option<ReconciledFlatBytecodes>,
+        early_scrub: &Mutex<Option<CodeScrub>>,
+    ) -> Result<
+        (
+            Box<dyn StagedInlineMerkleV2Pivot>,
+            (usize, usize, usize, usize, bool),
+        ),
+        SyncError,
+    > {
+        let total_t0 = Instant::now();
         // Step 1: Stop background workers immediately so remaining shards burst at full
         // `max_workers` (32 on UTILITY / 8 on SIGMA) rather than draining at 2–4 threads (or wait
         // for them if they already are that many, see `build_rest_in_background`),
@@ -7826,20 +8004,17 @@ impl StreamingV6BulkCoordinator {
             let burst_staging_err_ref: &Arc<Mutex<Option<SyncError>>> = &burst_staging_err;
             let scrub_err_ref: &Mutex<Option<SyncError>> = &scrub_err;
             let scrub_ms_ref: &AtomicU64 = &scrub_ms_atomic;
-            let early_scrub_ref = &early_scrub;
 
             std::thread::scope(|scope| {
                 let abort_flag_scrub = &abort_flag;
                 let run_scrub = move || {
-                    let (scrubbed, elapsed_ms) = CodeScrub::finish(early_scrub_ref, store_ref);
+                    let (scrubbed, elapsed_ms) = CodeScrub::finish(early_scrub, store_ref);
                     if let Err(err) = scrubbed {
                         abort_flag_scrub.store(true, Ordering::Release);
                         if let Ok(mut slot) = scrub_err_ref.lock()
                             && slot.is_none()
                         {
-                            *slot = Some(SyncError::FileSystem(format!(
-                                "ethrexdb CodeSlab integrity scrub failed before pivot activation: {err}"
-                            )));
+                            *slot = Some(scrub_error(err));
                         }
                     }
                     scrub_ms_ref.store(elapsed_ms, Ordering::Release);
@@ -7924,18 +8099,20 @@ impl StreamingV6BulkCoordinator {
             let scrub_elapsed = scrub_ms_atomic.load(Ordering::Acquire);
             // P1-3 + P1-1: Inspect authoritative non-recoverable staging and CodeSlab scrub
             // errors FIRST so they are never masked by a disposable `SyncError::Store` wrapper.
-            if let Some(staging_err) = burst_staging_err
+            let staging_err = burst_staging_err
                 .lock()
                 .map_err(|_| SyncError::FlatStatePoisoned)?
-                .take()
-            {
-                return Err(staging_err);
-            }
-            if let Some(err) = scrub_err
+                .take();
+            let scrub_err = scrub_err
                 .into_inner()
-                .map_err(|_| SyncError::FlatStatePoisoned)?
-            {
-                return Err(err);
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            match (staging_err, scrub_err) {
+                (Some(staging), Some(scrub)) => {
+                    tracing::error!(%staging, %scrub, "The bytecodes are bad, and the build failed as well");
+                    return Err(SyncError::more_severe(staging, scrub));
+                }
+                (Some(err), None) | (None, Some(err)) => return Err(err),
+                (None, None) => {}
             }
             if let Some(err) = first_err
                 .into_inner()
@@ -7947,12 +8124,8 @@ impl StreamingV6BulkCoordinator {
         } else {
             // All 256 shards were pre-built cleanly: still run mandatory uncached on-disk
             // `CodeSlab::scrub_all()` right before stitching/publication.
-            let (scrubbed, elapsed_ms) = CodeScrub::finish(&early_scrub, &self.store);
-            scrubbed.map_err(|err| {
-                SyncError::FileSystem(format!(
-                    "ethrexdb CodeSlab integrity scrub failed before pivot activation: {err}"
-                ))
-            })?;
+            let (scrubbed, elapsed_ms) = CodeScrub::finish(early_scrub, &self.store);
+            scrubbed.map_err(scrub_error)?;
             elapsed_ms
         };
         let burst_ms = u64::try_from(burst_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -15654,7 +15827,7 @@ mod tests {
         let datadir = tmp.path();
         let staging_dir = datadir.join(FLAT_STAGING_DIR_NAME);
 
-        // 1. Hold `ASYNC_STAGING_DELETE_SEM` to prove `destroy_async` returns immediately after
+        // 1. Hold `ASYNC_STAGING_DELETE_SEM` to prove that retiring returns immediately after
         //    atomic rename WITHOUT waiting for the background `remove_dir_all` to finish!
         let staging = SnapFlatStaging::open_fresh(staging_dir.clone()).expect("open_fresh");
         let acct = H256::from_low_u64_be(0x1234);
@@ -15670,10 +15843,11 @@ mod tests {
             .acquire()
             .await
             .expect("hold delete sem");
-        staging
-            .destroy_async(tokio_util::sync::CancellationToken::new())
+        drop(staging);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        retire_and_delete_staging_dir_async(staging_dir.clone(), cancel)
             .await
-            .expect("destroy_async");
+            .expect("retire");
         assert!(
             !staging_dir.exists(),
             "snap1_flat_staging must be atomically retired before destroy_async returns"
@@ -15801,6 +15975,64 @@ mod tests {
             "subsequent startup sweep must reclaim interrupted trash dir"
         );
         assert!(!interrupted_dir.exists());
+    }
+
+    /// A node that stops right after a sync deletes its temporary files all the same, also if its
+    /// runtime is gone, unless the limit is over. Then the next start does.
+    #[test]
+    fn a_stop_right_after_the_sync_still_deletes_the_staging_area() {
+        let staging_left = |datadir: &Path| {
+            let entries = fs::read_dir(datadir).unwrap().flatten();
+            let names = entries.map(|e| e.file_name().to_string_lossy().into_owned());
+            names
+                .filter(|name| name.starts_with(FLAT_STAGING_DIR_NAME))
+                .count()
+        };
+        let wait = |cleanup: &FinishedSyncCleanup| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build();
+            runtime.unwrap().block_on(cleanup.wait());
+        };
+        let sync_and_stop = |datadir: &Path, limit: Duration| {
+            let cleanup: &'static _ = Box::leak(Box::new(FinishedSyncCleanup::new()));
+            let dir = datadir.join(FLAT_STAGING_DIR_NAME);
+            let staging = SnapFlatStaging::open_fresh(dir).unwrap();
+            let stopped = tokio_util::sync::CancellationToken::new();
+            stopped.cancel();
+            cleanup.limit(Instant::now() + limit);
+            cleanup.limit(Instant::now() + Duration::from_secs(3600));
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let destroyed = runtime.block_on(staging.destroy_async_in(stopped, cleanup));
+            destroyed.unwrap();
+            runtime.shutdown_background();
+            let started = Instant::now();
+            wait(cleanup);
+            assert!(started.elapsed() < Duration::from_secs(30));
+            cleanup
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        sync_and_stop(tmp.path(), Duration::from_secs(60));
+        assert_eq!(staging_left(tmp.path()), 0);
+
+        let cleanup = sync_and_stop(tmp.path(), Duration::ZERO);
+        let started = Instant::now();
+        while cleanup.is_running() {
+            assert!(started.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(staging_left(tmp.path()), 1);
+        assert_eq!(sweep_stale_deleting_staging_dirs_sync(tmp.path()), 1);
+        assert_eq!(staging_left(tmp.path()), 0);
+
+        // It does not wait longer than the limit for a deletion that hangs.
+        let hangs: &'static _ = Box::leak(Box::new(FinishedSyncCleanup::new()));
+        let _running = hangs.reserve();
+        hangs.limit(Instant::now() + Duration::from_millis(50));
+        let started = Instant::now();
+        wait(hangs);
+        assert!((50..30_000).contains(&started.elapsed().as_millis()));
+        assert!(hangs.give_up());
     }
 
     #[test]
@@ -16167,5 +16399,26 @@ mod tests {
         assert!(accounts.runs.iter().all(|r| r.pending_sync_file.is_none()));
         assert!(!storage.runs.is_empty());
         assert!(storage.runs.iter().all(|r| r.pending_sync_file.is_none()));
+    }
+
+    /// Bad bytecodes SHALL NOT disappear behind an error of the build that is worth another try.
+    #[test]
+    fn a_failed_build_reports_what_the_scrub_beside_it_found() {
+        let scrub = |result: Result<(), StoreError>| {
+            let thread = std::thread::spawn(move || (result, 0));
+            Mutex::new(Some(CodeScrub(Some(thread))))
+        };
+        let build = || SyncError::Store(StoreError::Custom("too few file descriptors".to_string()));
+        assert!(build().is_recoverable());
+
+        let bad = scrub(Err(StoreError::Custom("keccak mismatch".to_string())));
+        let err = CodeScrub::or_worse(&bad, build());
+        assert!(!err.is_recoverable(), "{err}");
+        assert!(err.to_string().contains("keccak mismatch"), "{err}");
+
+        for early in [scrub(Ok(())), Mutex::new(None)] {
+            let err = CodeScrub::or_worse(&early, build());
+            assert!(err.to_string().contains("too few"), "{err}");
+        }
     }
 }

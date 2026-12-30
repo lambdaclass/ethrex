@@ -207,6 +207,17 @@ fn list(state: &State, query: &str) -> String {
     xml + "</ListBucketResult>"
 }
 
+fn put_signature(objects: &Path, id: &str) {
+    let statement = sign::Statement {
+        manifest: id.to_owned(),
+        history_from: 0,
+        chain_config: Default::default(),
+        data_epoch: None,
+        finalized: Default::default(),
+    };
+    sign::Signer::for_tests().sign(objects, &statement).unwrap();
+}
+
 /// What `pack-dir --index --signing-key` leaves behind for a database with these files.
 fn pack(number: u64, contents: &[&str]) -> (tempfile::TempDir, String) {
     pack_chain(1, number, contents)
@@ -236,7 +247,7 @@ fn pack_chain(chain: u64, number: u64, contents: &[&str]) -> (tempfile::TempDir,
         "files": files,
     });
     let id = put(bundle.to_string().as_bytes());
-    fs::write(dir.path().join(format!("{id}.sig")), "signature").unwrap();
+    put_signature(dir.path(), &id);
     let header = BlockHeader {
         number,
         base_fee_per_gas: Some(7),
@@ -256,6 +267,7 @@ fn args(objects: &Path) -> Publish {
         keep: 2,
         grace_hours: 24,
         jobs: 4,
+        trusted_key: None,
         allow_unsigned: false,
         dry_run: false,
     }
@@ -266,6 +278,46 @@ fn at(server: &FakeS3, now: u64, args: &Publish) -> Result<serde_json::Value> {
     publish(args, &server.bucket(), &|| {
         Ok(server.with(|state| state.now))
     })
+}
+
+/// Clients would refuse it, and it would take the place of one that they accept.
+#[test]
+fn a_snapshot_with_a_bad_signature_changes_nothing() -> Result<()> {
+    let server = FakeS3::start();
+    let (good, first) = pack(100, &["same"]);
+    let mut one = args(good.path());
+    one.keep = 1;
+    one.trusted_key = Some(sign::Signer::for_tests().public_key().parse().unwrap());
+    at(&server, START, &one)?;
+    let before = server.with(|state| state.objects.clone());
+
+    let (dir, id) = pack(101, &["same", "new"]);
+    let path = dir.path().join(format!("{id}.sig"));
+    let whole = fs::read(&path)?;
+    let of_another = fs::read(good.path().join(format!("{first}.sig")))?;
+    let mut next = args(dir.path());
+    next.keep = 1;
+    for bad in [
+        &b""[..],
+        b"signature",
+        &whole[..100],
+        &whole[..whole.len() - 1],
+        &of_another,
+    ] {
+        fs::write(&path, bad)?;
+        let err = at(&server, START + HOUR, &next).unwrap_err().to_string();
+        assert!(err.contains("is damaged or of another"), "{err}");
+    }
+    fs::write(&path, &whole)?;
+    next.trusted_key = Some("11".repeat(32).parse().unwrap());
+    let err = at(&server, START + HOUR, &next).unwrap_err().to_string();
+    assert!(err.contains("not signed with --trusted-key"), "{err}");
+    assert!(server.with(|state| state.objects == before));
+    assert_eq!(server.listed(), [first]);
+    next.trusted_key = one.trusted_key;
+    at(&server, START + HOUR, &next)?;
+    assert_eq!(server.listed(), [id]);
+    Ok(())
 }
 
 #[test]
@@ -377,7 +429,7 @@ fn packed_snapshots_are_published_whole() -> Result<()> {
         bundle.version = 4;
         bundle.packing = Some(put(&serde_json::to_vec(&packing)?)?);
         let id = put(&serde_json::to_vec(&bundle)?)?;
-        fs::write(dir.path().join(format!("{id}.sig")), "signature")?;
+        put_signature(dir.path(), &id);
         let index = fs::read_to_string(dir.path().join(INDEX))?.replace(&raw, &id);
         fs::write(dir.path().join(INDEX), index)?;
 
@@ -414,7 +466,7 @@ fn require(dir: &Path, id: &str, need: &str) -> String {
     let data = bundle.to_string();
     let new = digest(data.as_bytes());
     fs::write(dir.join(&new), data).unwrap();
-    fs::write(dir.join(format!("{new}.sig")), "signature").unwrap();
+    put_signature(dir, &new);
     let index = fs::read_to_string(dir.join(INDEX)).unwrap();
     fs::write(dir.join(INDEX), index.replace(id, &new)).unwrap();
     new

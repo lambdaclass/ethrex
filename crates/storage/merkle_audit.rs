@@ -20,8 +20,8 @@
 //! with one path of anchors in memory.
 use crate::error::StoreError;
 use ethrexdb::{
-    AccountHash, AccountState, At, BlockId, Database, DbKey, H256, PageRef, PageStore,
-    S3FifoPageCache, SlotHash, U256,
+    AccountHash, AccountState, At, BlockId, Database, DbKey, EMPTY_KECCAK_HASH, H256, PageRef,
+    PageStore, S3FifoPageCache, SlotHash, U256,
     codec::{FlatAccountRow, FlatStorageRow},
     key::{KeyTag, NibblePath},
     merkle_v2::{
@@ -31,7 +31,13 @@ use ethrexdb::{
     tree::scan_range,
 };
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    collections::HashSet,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 /// Depth of the topmost anchors in the account trie.
 const STATE_DEPTH: usize = 3;
@@ -63,28 +69,61 @@ pub fn is_wrong_data(err: &StoreError) -> bool {
     matches!(err, StoreError::Custom(text) if text.starts_with(WRONG))
 }
 
+/// Whether a page audit accounts for every page of the file.
+pub fn check_page_count(audit: &ethrexdb::AuditReport) -> Result<(), StoreError> {
+    let known =
+        audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages;
+    // The first two pages are the roots.
+    let pages = audit.next_id.saturating_sub(2);
+    if known != pages {
+        return Err(StoreError::Custom(format!(
+            "state file: {known} of {pages} pages are in use or free"
+        )));
+    }
+    Ok(())
+}
+
 /// Check the durable state of `db`, whose pages `store` reads. Its root has to be `state_root`.
 pub fn audit_merkle(
     db: &Database,
     store: &dyn PageStore,
     state_root: ethrex_common::H256,
 ) -> Result<MerkleAudit, StoreError> {
-    let (block, audit) = audit_durable(db, store)?;
+    audit_merkle_and_codes(db, store, state_root).map(|(audit, _)| audit)
+}
+
+/// [`audit_merkle`], and the hashes of all bytecode that accounts have.
+pub fn audit_merkle_and_codes(
+    db: &Database,
+    store: &dyn PageStore,
+    state_root: ethrex_common::H256,
+) -> Result<(MerkleAudit, HashSet<[u8; 32]>), StoreError> {
+    let (block, audit, codes) = audit(db, store)?;
     if block.state_root.0 != state_root.0 {
         return Err(bad(format!(
             "the root is {:?} and not {state_root:?}",
             block.state_root
         )));
     }
-    Ok(audit)
+    Ok((audit, codes))
 }
 
 /// Check the durable state of `db` against the state root that it names, while blocks go on. The
-/// caller has to compare the block with the chain.
+/// caller has to compare the block with the chain. The last part is the hashes of all bytecode that
+/// accounts have.
+#[allow(clippy::type_complexity)]
 pub fn audit_durable(
     db: &Database,
     store: &dyn PageStore,
-) -> Result<(BlockId, MerkleAudit), StoreError> {
+) -> Result<(BlockId, MerkleAudit, HashSet<[u8; 32]>), StoreError> {
+    audit(db, store)
+}
+
+#[allow(clippy::type_complexity)]
+fn audit(
+    db: &Database,
+    store: &dyn PageStore,
+) -> Result<(BlockId, MerkleAudit, HashSet<[u8; 32]>), StoreError> {
     if !db.is_format_v6() {
         return Err(bad("only database format v6 can be checked"));
     }
@@ -93,6 +132,7 @@ pub fn audit_durable(
     let (_, block, state, merkle, next_id, _, _) = snapshot.ring_snapshot_info();
     let state_root = ethrex_common::H256(block.state_root.0);
     let (accounts, slots, anchors) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let codes = Mutex::new(HashSet::new());
     // Topmost anchors belong to one value of the first byte, and so does everything below them.
     let parts = (0..=u8::MAX)
         .into_par_iter()
@@ -119,6 +159,11 @@ pub fn audit_durable(
             for (key, value) in upper {
                 checker.entry(key, &value)?;
             }
+            let seen = std::mem::take(&mut checker.codes);
+            codes
+                .lock()
+                .map_err(|_| StoreError::LockError)?
+                .extend(seen);
             let found = checker.finish()?;
             accounts.fetch_add(found.1.accounts, Ordering::Relaxed);
             slots.fetch_add(found.1.slots, Ordering::Relaxed);
@@ -132,7 +177,8 @@ pub fn audit_durable(
         slots: slots.into_inner(),
         anchors: anchors.into_inner(),
     };
-    Ok((block, audit))
+    let codes = codes.into_inner().map_err(|_| StoreError::LockError)?;
+    Ok((block, audit, codes))
 }
 
 fn check_root(
@@ -434,6 +480,7 @@ struct Checker {
     tops: Vec<(usize, SubtreeSummary)>,
     account: Option<Account>,
     found: MerkleAudit,
+    codes: HashSet<[u8; 32]>,
 }
 
 struct Account {
@@ -464,6 +511,9 @@ impl Checker {
                 self.finish_account()?;
                 self.found.accounts += 1;
                 let (row, _) = FlatAccountRow::decode_for_format(value, true).map_err(bad)?;
+                if row.account.code_hash != EMPTY_KECCAK_HASH {
+                    self.codes.insert(row.account.code_hash.0);
+                }
                 self.account = Some(Account {
                     hash: key.path.prefix_h256().ok_or_else(|| bad("short account"))?,
                     path: key.path,

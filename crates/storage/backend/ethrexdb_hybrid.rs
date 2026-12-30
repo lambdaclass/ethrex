@@ -516,7 +516,7 @@ fn safe_remove_prev_state_backup(
     if !path_try_exists(prev_path, "stat previous state backup before removal")? {
         return Ok(());
     }
-    let (mut f, meta) = open_regular_nofollow_lock_safe(
+    let (mut f, mut meta) = open_regular_nofollow_lock_safe(
         prev_path,
         false,
         false,
@@ -550,6 +550,8 @@ fn safe_remove_prev_state_backup(
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
+        // Its holder may have changed it before it let go of the lock.
+        meta = f.metadata()?;
         if meta.len() >= 8 {
             use std::io::Read as _;
             let mut magic = [0u8; 8];
@@ -565,6 +567,23 @@ fn safe_remove_prev_state_backup(
                     prev_path.display()
                 )));
             }
+        }
+    }
+    // The checks were made on the open file, and the removal goes by the path. Another file may have
+    // taken that path meanwhile.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let same = match std::fs::symlink_metadata(prev_path) {
+            Ok(now) => now.is_file() && (now.dev(), now.ino()) == (meta.dev(), meta.ino()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        if !same {
+            return Err(StoreError::Custom(format!(
+                "refusing to remove previous state backup {}: another file took its place",
+                prev_path.display()
+            )));
         }
     }
     remove_file_if_exists(prev_path)?;
@@ -11895,18 +11914,33 @@ fn verify_code_slab_file_identity_and_extent(
 pub(crate) fn verify_snapshot_code_floor(
     view: &dyn StorageReadView,
     path: &Path,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Result<bool, StoreError> {
     let Some(raw) = view.get(MISC_VALUES, CODE_SLAB_FLOOR_META_KEY)? else {
         return Ok(false);
     };
     let (bytes, codes, digest) = decode_code_slab_floor(&raw)?;
-    verify_code_slab_durable_prefix_readonly(path, bytes, codes, digest)?;
+    verify_code_slab_prefix_unless(path, bytes, codes, digest, stop)?;
     Ok(bytes != 0
         && path
             .metadata()
             .map_err(|e| StoreError::Custom(format!("failed to stat snapshot slab: {e}")))?
             .len()
             == bytes)
+}
+
+struct StoppableRead<'a> {
+    file: &'a std::fs::File,
+    stop: &'a std::sync::atomic::AtomicBool,
+}
+
+impl std::io::Read for StoppableRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(std::io::Error::other("the check was stopped"));
+        }
+        self.file.read(buf)
+    }
 }
 
 /// Bytes read ahead while a bytecode file is checked.
@@ -12134,6 +12168,18 @@ fn verify_code_slab_durable_prefix_readonly(
     floor_codes: u64,
     expected_digest: Option<[u8; 32]>,
 ) -> Result<[u8; 32], StoreError> {
+    let never = Default::default();
+    verify_code_slab_prefix_unless(code_path, floor_bytes, floor_codes, expected_digest, &never)
+}
+
+/// [`verify_code_slab_durable_prefix_readonly`], which ends with an error soon after `stop` is set.
+fn verify_code_slab_prefix_unless(
+    code_path: &Path,
+    floor_bytes: u64,
+    floor_codes: u64,
+    expected_digest: Option<[u8; 32]>,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<[u8; 32], StoreError> {
     use std::io::{BufReader, Read};
     const CODE_MAGIC: &[u8; 8] = b"EDBCODE1";
     const CODE_HEADER_LEN: usize = 64;
@@ -12205,7 +12251,8 @@ fn verify_code_slab_durable_prefix_readonly(
             // Entries of an earlier check are of no use from here on.
             CheckedCodeSlab::lock().take();
             let may_keep = stamp.is_some_and(CodeSlabStamp::is_settled);
-            let mut br = BufReader::with_capacity(CODE_READ_BYTES, &file);
+            let reader = StoppableRead { file: &file, stop };
+            let mut br = BufReader::with_capacity(CODE_READ_BYTES, reader);
             let mut hdr = [0u8; CODE_HEADER_LEN];
             br.read_exact(&mut hdr).map_err(|e| {
                 StoreError::Custom(format!(
@@ -12877,9 +12924,15 @@ impl StorageReadView for EthrexDbHybridReadView {
         self.is_inline_merkle_v2
     }
 
-    fn pinned_inline_root(&self) -> Option<ethrex_common::H256> {
-        self.is_inline_merkle_v2
-            .then(|| ethrex_common::H256(self.state_snap.state_root().0))
+    fn pinned_inline_head(&self) -> Option<(u64, ethrex_common::H256, ethrex_common::H256)> {
+        self.is_inline_merkle_v2.then(|| {
+            let block = self.state_snap.block();
+            (
+                block.number,
+                ethrex_common::H256(block.hash.0),
+                ethrex_common::H256(block.state_root.0),
+            )
+        })
     }
 
     #[inline]
@@ -15200,6 +15253,11 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         self.overlay_budget_exhausted.load(Ordering::Acquire)
     }
 
+    fn forget_inline_merkle_v2_overlay_budget_exhausted(&self) {
+        self.overlay_budget_exhausted
+            .store(false, Ordering::Release);
+    }
+
     fn flush_code_slab(&self) -> Result<(), StoreError> {
         self.ensure_writable("flush_code_slab")?;
         let _fence = self.pub_fence.acquire_shared_short_read()?;
@@ -15390,25 +15448,14 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             return Ok(());
         }
         let audit = database.audit_allocator().map_err(map_db_err)?;
-        let known =
-            audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages;
-        // The first two pages are the roots.
-        if known != audit.next_id.saturating_sub(2) {
-            return Err(StoreError::Custom(format!(
-                "state file: {known} of {} pages are in use or free",
-                audit.next_id.saturating_sub(2)
-            )));
-        }
-        Ok(())
+        crate::merkle_audit::check_page_count(&audit)
     }
 
     fn scrub_history_records(&self) -> Result<(), StoreError> {
         self.history.scrub_history_records()
     }
 
-    fn audit_state(
-        &self,
-    ) -> Result<Option<(u64, ethrex_common::H256, ethrex_common::H256)>, StoreError> {
+    fn audit_state(&self) -> Result<Option<crate::api::AuditedState>, StoreError> {
         let state = self.state_store();
         let path = self.verified_op_dir()?.join(ETHREXDB_STATE_FILENAME);
         // Reads past the caches, so it sees what is on disk.
@@ -15419,7 +15466,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             return Err(StoreError::Custom("the state was replaced".into()));
         }
         let started = std::time::Instant::now();
-        let (block, audit) = crate::merkle_audit::audit_durable(state.database(), &pages)?;
+        let (block, audit, codes) = crate::merkle_audit::audit_durable(state.database(), &pages)?;
         if replaced() {
             return Err(StoreError::Custom("the state was replaced".into()));
         }
@@ -15431,11 +15478,52 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             seconds = started.elapsed().as_secs(),
             "Recomputed the state root and every stored Merkle hash"
         );
-        Ok(Some((
-            block.number,
-            ethrex_common::H256(block.hash.0),
-            ethrex_common::H256(block.state_root.0),
-        )))
+        Ok(Some(crate::api::AuditedState {
+            block_number: block.number,
+            block_hash: ethrex_common::H256(block.hash.0),
+            state_root: ethrex_common::H256(block.state_root.0),
+            codes: codes.into_iter().map(ethrex_common::H256).collect(),
+            accounts: audit.accounts,
+            slots: audit.slots,
+            anchors: audit.anchors,
+        }))
+    }
+
+    fn codes_in_history(
+        &self,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<std::collections::HashSet<ethrex_common::H256>, StoreError> {
+        let view = self.history.begin_read()?;
+        view.prefix_iterator(ACCOUNT_CODES, &[])?
+            .map(|row| {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(StoreError::Custom("the check was stopped".into()));
+                }
+                let (key, _) = row?;
+                let key: &[u8; 32] = key
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| StoreError::Custom("a bytecode row has a malformed key".into()))?;
+                Ok(ethrex_common::H256(*key))
+            })
+            .collect()
+    }
+
+    fn live_account_codes(
+        &self,
+    ) -> Result<std::collections::HashSet<ethrex_common::H256>, StoreError> {
+        let mut codes = std::collections::HashSet::new();
+        let store = self.state_store();
+        let snapshot = store.database().begin_read(At::Head).map_err(map_db_err)?;
+        snapshot
+            .visit_live_accounts(|_, state| {
+                if state.code_hash != ethrexdb::EMPTY_KECCAK_HASH {
+                    codes.insert(ethrex_common::H256(state.code_hash.0));
+                }
+                Ok(())
+            })
+            .map_err(map_db_err)?;
+        Ok(codes)
     }
 
     fn verify_live_account_code(&self) -> Result<(), StoreError> {
@@ -26237,5 +26325,81 @@ mod tests {
         let b_retry = EthrexDbPureRustBackend::open_pure_rust(retry_dir.path(), 4 * 1024 * 1024)
             .expect("reopening datadir after initial metadata sync failure must succeed");
         drop(b_retry);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod prev_state_backup_tests {
+    use super::*;
+    use rustix::fs::{FlockOperation, flock};
+    use std::time::Duration;
+
+    fn locked(path: &Path, content: &[u8]) -> std::fs::File {
+        std::fs::write(path, content).expect("write the backup");
+        let file = std::fs::File::open(path).expect("open the backup");
+        flock(&file, FlockOperation::NonBlockingLockExclusive).expect("lock the backup");
+        file
+    }
+
+    /// Runs `meanwhile` while the removal waits for the lock of the file at `path`.
+    fn remove_while(path: &Path, meanwhile: impl FnOnce()) -> Result<(), StoreError> {
+        std::thread::scope(|scope| {
+            let removal = scope.spawn(|| safe_remove_prev_state_backup(path, None));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!removal.is_finished(), "the removal waits for the lock");
+            meanwhile();
+            removal.join().expect("the removal does not panic")
+        })
+    }
+
+    #[test]
+    fn a_backup_locked_for_a_moment_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prev");
+        let holder = locked(&path, b"an old state");
+        remove_while(&path, || drop(holder)).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_backup_in_use_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prev");
+        let _holder = locked(&path, b"an old state");
+        let err = safe_remove_prev_state_backup(&path, None).unwrap_err();
+        assert!(err.to_string().contains("actively locked"), "{err}");
+        assert!(path.exists());
+    }
+
+    /// The lock belongs to the file that was opened, the removal goes by its path.
+    #[test]
+    fn a_file_that_takes_the_place_of_the_backup_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prev");
+        let holder = locked(&path, b"an old state");
+        let err = remove_while(&path, || {
+            let other = dir.path().join("other");
+            std::fs::write(&other, b"another state").unwrap();
+            std::fs::rename(&other, &path).unwrap();
+            drop(holder);
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("took its place"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"another state");
+    }
+
+    /// What the holder of the lock wrote last counts.
+    #[test]
+    fn a_backup_that_became_a_bytecode_file_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prev");
+        let holder = locked(&path, b"");
+        let err = remove_while(&path, || {
+            std::fs::write(&path, b"EDBCODE1 and more").unwrap();
+            drop(holder);
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("EDBCODE1"), "{err}");
+        assert!(path.exists());
     }
 }

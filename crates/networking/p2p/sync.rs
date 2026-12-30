@@ -12,6 +12,7 @@ mod ethrexdb_snap_tests;
 pub(crate) mod flat_healing;
 pub(crate) mod flat_staging;
 pub use flat_staging::is_retired_staging_trash_name;
+pub use flat_staging::{limit_finished_sync_cleanup, wait_for_finished_sync_cleanup};
 mod full;
 pub(crate) use full::SyncTargetGuard;
 mod healing;

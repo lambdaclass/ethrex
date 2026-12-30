@@ -73,6 +73,14 @@ See [`soundness/CHANGELOG.md`](./soundness/CHANGELOG.md) for the full detailed s
 
 ## Perf
 
+### 2026-12-30
+
+- **Snap sync downloads faster and survives bad peers ([#8138](https://github.com/lambdaclass/ethrex/pull/8138)):** header batches download at the same time, peers are asked as fast as they answer, an aged pivot is kept if storage finishes on it, and checks run beside the download. Headers that do not fit are requested from other peers instead of starting the sync over. Cold Mainnet syncs on 1 Gbps took 1,268 s to 1,308 s, against 1,838 s before.
+
+### 2026-12-29
+
+- **Snap sync overlaps more of its work with the download ([#8116](https://github.com/lambdaclass/ethrex/pull/8116)):** EthrexDB v6 shards are built by byte during bulk storage, the pivot rotates early when storage would outlive it, contract storage and bytecodes download during the state heal, and the header chain is validated beside the final build. Two cold Mainnet syncs on 1 Gbps took 1,815 s and 1,775 s, against 2,085 s and 2,557 s for the base.
+
 ### 2026-12-26
 
 - **Snap Sync Phases 4.5 → 6.6 — Streaming Per-Shard EthrexDB v6 Bulk Build & Pipelining ([#8007](https://github.com/lambdaclass/ethrex/pull/8007), [#8009](https://github.com/lambdaclass/ethrex/pull/8009), [#8020](https://github.com/lambdaclass/ethrex/pull/8020), [#8022](https://github.com/lambdaclass/ethrex/pull/8022), [#8026](https://github.com/lambdaclass/ethrex/pull/8026), [#7995](https://github.com/lambdaclass/ethrex/pull/7995)):** Added 90s fresh-head probe + async staging GC + bg post-snap flush (`#8007`), fast-peer 1 MiB storage pipelining + streaming bg bytecodes (`#8009`), streaming per-shard EthrexDB v6 bulk build (`#8020`), single-pass mega-contract clear + 8 bg v6 workers + concurrent `CodeSlab` scrub (`#8022`), deferred proactive pivot refresh + cooperative hard-cancel on stale v6 workers (`#8026`), and `snap/2` stall / pivot retry hardening (`#7995`).
