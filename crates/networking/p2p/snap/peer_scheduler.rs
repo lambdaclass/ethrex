@@ -80,6 +80,21 @@ fn ban_duration_for_strikes(strikes: u32) -> Duration {
     }
 }
 
+/// Time to the whole answer from which a peer counts as slow.
+const SLOW_RTT_MS: f64 = 900.0;
+
+/// From which time to the whole answer a peer counts as slow among others that take `rtts`. When the
+/// answers of all of them share a full link each takes long, which says nothing about its peer. Then only
+/// the slower half is slow.
+fn slow_rtt_ms(rtts: &mut [f64]) -> f64 {
+    let middle = rtts.len() / 2;
+    if middle == 0 {
+        return SLOW_RTT_MS;
+    }
+    let (_, median, _) = rtts.select_nth_unstable_by(middle, f64::total_cmp);
+    median.max(SLOW_RTT_MS)
+}
+
 /// Cooldown progression on consecutive timeout/empty failures (rapid backoff).
 fn cooldown_for_streak(streak: u32) -> Duration {
     match streak {
@@ -297,6 +312,17 @@ impl PeerSnapStats {
     /// peers stay capped at `3..=4` so slow links never hoard tasks or trigger hedge storms.
     #[allow(clippy::as_conversions)] // f64 throughput-to-slot count conversion, clamped to [1, MAX_PIPELINED_PER_PEER]
     pub fn max_concurrency_for_pool(&self, proven_pool_size: usize, now: Instant) -> usize {
+        self.max_concurrency_among(proven_pool_size, SLOW_RTT_MS, now)
+    }
+
+    /// [`Self::max_concurrency_for_pool`], where peers that take longer than `slow_rtt_ms` are slow.
+    #[allow(clippy::as_conversions)] // f64 throughput-to-slot count conversion, clamped to [1, MAX_PIPELINED_PER_PEER]
+    fn max_concurrency_among(
+        &self,
+        proven_pool_size: usize,
+        slow_rtt_ms: f64,
+        now: Instant,
+    ) -> usize {
         const FAST_TIER_FRESHNESS: Duration = Duration::from_secs(60);
         let base = self.max_concurrency(now);
         let recent_fast_eligible = self.success_count > 0
@@ -317,7 +343,7 @@ impl PeerSnapStats {
             && self.ewma_rtt_ms <= 500.0
         {
             6
-        } else if self.ewma_rtt_ms > 900.0 {
+        } else if self.ewma_rtt_ms > slow_rtt_ms {
             2
         } else if proven_pool_size <= 48 {
             4
@@ -342,8 +368,14 @@ impl PeerSnapStats {
     /// more and it is one of the `nearby_fast` peers that are close and fast. On Mainnet a single such
     /// peer can deliver most of the state. If it gets too much, its answers take longer and it is no
     /// longer one of them.
-    fn concurrency_cap(&self, proven_pool_size: usize, nearby_fast: usize, now: Instant) -> usize {
-        let cap = self.max_concurrency_for_pool(proven_pool_size, now);
+    fn concurrency_cap(
+        &self,
+        proven_pool_size: usize,
+        nearby_fast: usize,
+        slow_rtt_ms: f64,
+        now: Instant,
+    ) -> usize {
+        let cap = self.max_concurrency_among(proven_pool_size, slow_rtt_ms, now);
         if !self.is_nearby_and_fast(now) {
             return cap;
         }
@@ -702,17 +734,19 @@ impl SnapPeerScheduler {
                 .map(|s| s.rank_score_for_bytes(probe_bytes))
         });
 
-        let proven_count = candidates
+        let mut proven_rtts: Vec<f64> = candidates
             .iter()
-            .filter(|(id, conn_rem)| {
-                inner.peers.get(id).is_some_and(|s| {
-                    (*conn_rem > 0 || s.in_flight_requests > 0)
-                        && s.success_count > 0
-                        && !s.is_banned(now)
-                        && !s.is_in_cooldown(now)
-                })
+            .filter_map(|(id, conn_rem)| Some((inner.peers.get(id)?, conn_rem)))
+            .filter(|(s, conn_rem)| {
+                (**conn_rem > 0 || s.in_flight_requests > 0)
+                    && s.success_count > 0
+                    && !s.is_banned(now)
+                    && !s.is_in_cooldown(now)
             })
-            .count();
+            .map(|(s, _)| s.ewma_rtt_ms)
+            .collect();
+        let proven_count = proven_rtts.len();
+        let slow_rtt_ms = slow_rtt_ms(&mut proven_rtts);
 
         let nearby_fast = candidates
             .iter()
@@ -741,7 +775,7 @@ impl SnapPeerScheduler {
                 if s.is_banned(now) || s.is_in_cooldown(now) {
                     continue;
                 }
-                let cap = s.concurrency_cap(proven_count, nearby_fast, now);
+                let cap = s.concurrency_cap(proven_count, nearby_fast, slow_rtt_ms, now);
                 let sched_free = cap.saturating_sub(s.in_flight_requests);
                 let actual_free = sched_free.min(conn_rem);
                 // Include `in_flight_requests` even when `conn_rem == 0` so consuming a peer's
@@ -780,7 +814,8 @@ impl SnapPeerScheduler {
                         && s.probe_preemptions == 0
                         && !s.is_banned(now)
                         && !s.is_in_cooldown(now)
-                        && s.in_flight_requests < s.concurrency_cap(proven_count, nearby_fast, now)
+                        && s.in_flight_requests
+                            < s.concurrency_cap(proven_count, nearby_fast, slow_rtt_ms, now)
                     {
                         Some((id, s.first_seen))
                     } else {
@@ -803,7 +838,8 @@ impl SnapPeerScheduler {
                 if stats.is_banned(now) || stats.is_in_cooldown(now) {
                     continue;
                 }
-                if stats.in_flight_requests >= stats.concurrency_cap(proven_count, nearby_fast, now)
+                if stats.in_flight_requests
+                    >= stats.concurrency_cap(proven_count, nearby_fast, slow_rtt_ms, now)
                 {
                     continue;
                 }
@@ -1074,6 +1110,34 @@ mod tests {
         let unhedged = tuning.hedged_near_the_end(queue);
         assert_eq!(unhedged.timeout, tuning.timeout * 2);
         assert!(unhedged.hedge_after > unhedged.timeout);
+    }
+
+    #[test]
+    fn a_full_link_does_not_make_all_peers_slow() {
+        let now = Instant::now();
+        let peer = |rtt| {
+            let mut stats = PeerSnapStats::new(now);
+            stats.success_count = 5;
+            stats.last_success = Some(now);
+            stats.verified_bytes_per_sec = 2.0 * 1024.0 * 1024.0;
+            stats.ewma_rtt_ms = rtt;
+            stats
+        };
+        // On a free link a peer that takes a second is slow.
+        let mut free = [100.0, 200.0, 300.0, 400.0, 1_000.0];
+        assert_eq!(slow_rtt_ms(&mut free), SLOW_RTT_MS);
+        assert_eq!(peer(1_000.0).max_concurrency_among(60, SLOW_RTT_MS, now), 2);
+        // On a full one only those are that take longer than most.
+        let mut full = [1_400.0, 1_000.0, 1_200.0, 2_000.0, 1_100.0];
+        let slow = slow_rtt_ms(&mut full);
+        assert_eq!(slow, 1_200.0);
+        assert_eq!(peer(1_000.0).max_concurrency_among(60, slow, now), 3);
+        assert_eq!(peer(1_000.0).max_concurrency_among(40, slow, now), 4);
+        assert_eq!(peer(1_400.0).max_concurrency_among(60, slow, now), 2);
+        // The limits for very slow peers stay.
+        assert_eq!(peer(2_600.0).max_concurrency_among(60, 3_000.0, now), 1);
+        assert_eq!(slow_rtt_ms(&mut []), SLOW_RTT_MS);
+        assert_eq!(slow_rtt_ms(&mut [5_000.0]), SLOW_RTT_MS);
     }
 
     #[test]
@@ -1664,14 +1728,18 @@ mod tests {
         let sched = SnapPeerScheduler::new();
         sched.record_success(peer(1), 1024 * 1024, Duration::from_millis(100), now);
         let stats = sched.stats_for(peer(1)).unwrap();
-        assert_eq!(stats.concurrency_cap(60, 1, now), 32);
+        assert_eq!(stats.concurrency_cap(60, 1, SLOW_RTT_MS, now), 32);
         assert_eq!(
-            stats.concurrency_cap(60, 1, now + Duration::from_secs(61)),
+            stats.concurrency_cap(60, 1, SLOW_RTT_MS, now + Duration::from_secs(61)),
             3
         );
         sched.record_success(peer(1), 1024 * 1024, Duration::from_millis(1_500), now);
         let stats = sched.stats_for(peer(1)).unwrap();
-        assert_eq!(stats.concurrency_cap(60, 1, now), 6, "the next tier");
+        assert_eq!(
+            stats.concurrency_cap(60, 1, SLOW_RTT_MS, now),
+            6,
+            "the next tier"
+        );
     }
 
     #[test]
