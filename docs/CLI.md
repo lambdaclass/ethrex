@@ -15,12 +15,17 @@ Commands:
   export              Export blocks in the current chain into a file in rlp encoding
   compute-state-root  Compute the state root from a genesis file
   check-db            Check the database for consistency (run it on a stopped node)
+  repack-db           Write a smaller copy of the database to a new directory
   repl                Interactive REPL for Ethereum JSON-RPC
   doctor              Run read-only host, storage, and configuration health diagnostics
   fork                Zero-copy, cryptographically verified Ethereum fork & local simulator (drop-in Anvil replacement)
+  clone               Pack, verify or restore an offline EthrexDB snapshot
   help                Print this message or the help of the given subcommand(s)
 
 Options:
+      --instant-boot <SETTINGS_JSON>
+          Follow from a signed snapshot without enabling payload production (Linux)
+
   -h, --help
           Print help (see a summary with '-h')
 

@@ -257,13 +257,11 @@ fn assert_codeslab_hash_addressed_residency(
         "{label}: expected live contract code hashes"
     );
 
-    let mut total_bytes = 0u64;
     for &code_hash in &live_hashes {
         let ref_code = serial_mpt_store
             .get_account_code_no_cache(code_hash)
             .unwrap_or_else(|e| panic!("{label}: serial_mpt get_account_code({code_hash:#x}): {e}"))
             .unwrap_or_else(|| panic!("{label}: serial_mpt missing live code {code_hash:#x}"));
-        total_bytes = total_bytes.saturating_add(ref_code.code().len() as u64);
 
         let raw_opt = edb_backend
             .get_raw_code_typed(&code_hash.0)
@@ -330,10 +328,13 @@ fn assert_codeslab_hash_addressed_residency(
 
     let slab_meta = std::fs::metadata(edb_dir.join(ETHREXDB_CODE_FILENAME))
         .unwrap_or_else(|e| panic!("{label}: stat ethrexdb.code: {e}"));
+    // Bytecode is compressed there: the file header, and per record its header, a tag and a byte or more.
+    let least = 64 + live_hashes.len() as u64 * (40 + 4 + 1);
     assert!(
-        slab_meta.len() >= total_bytes,
-        "{label}: ethrexdb.code len ({}) < total live bytecode bytes ({total_bytes})",
-        slab_meta.len()
+        slab_meta.len() >= least,
+        "{label}: ethrexdb.code len ({}) too small for {} live bytecodes ({least})",
+        slab_meta.len(),
+        live_hashes.len()
     );
 }
 

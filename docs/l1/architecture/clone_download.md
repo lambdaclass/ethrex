@@ -9,9 +9,8 @@ ethrex clone download https://snapshots.example.org/mainnet ./data/mainnet \
 ethrex --network mainnet --datadir ./data --authrpc.jwtsecret jwt.hex
 ```
 
-It builds on the formats in [tooling/clone](../../../tooling/clone/README.md): 8 MiB
-chunks named by SHA-256, the version 1 state manifest and the version 3 directory
-manifest. Version 4 of the directory manifest adds [smaller objects](#smaller-objects).
+It builds on the formats in `tooling/clone` (see its README): 8 MiB chunks named by SHA-256, the
+version 1 state manifest and the version 3 directory manifest. Version 4 of the directory manifest adds [smaller objects](#smaller-objects).
 
 ## Decisions
 

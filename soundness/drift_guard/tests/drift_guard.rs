@@ -181,6 +181,7 @@ fn sync_mode_lock(mode: &SyncMode) -> &'static str {
     match mode {
         SyncMode::Full => "Full",
         SyncMode::Snap => "Snap",
+        SyncMode::Auto => "Auto",
         SyncMode::Witness => "Witness",
     }
 }
@@ -722,6 +723,7 @@ fn compile_time_exhaustive_enum_and_struct_surface_lock() {
     // 4. SyncMode + error enum locks
     assert_eq!(sync_mode_lock(&SyncMode::Full), "Full");
     assert_eq!(sync_mode_lock(&SyncMode::Snap), "Snap");
+    assert_eq!(sync_mode_lock(&SyncMode::Auto), "Auto");
     assert_eq!(sync_mode_lock(&SyncMode::Witness), "Witness");
     assert_eq!(
         chain_error_lock(&ChainError::InvalidBlock(
@@ -1079,6 +1081,10 @@ fn verify_classify_execution_arms(arms: &[MatchArmInfo]) -> Result<(), String> {
             None,
         ),
         (
+            "Err(error)",
+            Some("error.is_invalid_block() && !storage.can_prove_invalidity()"),
+        ),
+        (
             "Err(error @ (ChainError::InvalidBlock(_) | ChainError::EvmError(_)))",
             Some("reexecuting_canonical_block && error.is_invalid_block()"),
         ),
@@ -1163,7 +1169,28 @@ fn verify_classify_execution_arms(arms: &[MatchArmInfo]) -> Result<(), String> {
         );
     }
 
-    let canon_err_arm = &arms[3];
+    let unverified_arm = &arms[3];
+    check_ordered_top_level_stmts(
+        "crates/networking/rpc/engine/payload.rs::classify_execution [arm unverified state]",
+        &unverified_arm.stmts,
+        &[
+            TopLevelExpectation::Unconditional("storage.require_verified_invalidity()?;"),
+            TopLevelExpectation::Unconditional("Err(RpcErr::Internal(error.to_string()))"),
+        ],
+    )?;
+    // Nothing but the log line may come before: an unverified state records no block as bad.
+    if unverified_arm.stmts.len() != 3
+        || !unverified_arm.stmts.last().is_some_and(|s| {
+            s.matches_terminal_expr_anchor("Err(RpcErr::Internal(error.to_string()))")
+        })
+    {
+        return Err(
+            "DRIFT DETECTED: unverified-state arm must only log, call `require_verified_invalidity` and return `Err(RpcErr::Internal(error.to_string()))`!"
+                .to_string(),
+        );
+    }
+
+    let canon_err_arm = &arms[4];
     if !canon_err_arm.stmts.last().is_some_and(|s| {
         s.matches_terminal_expr_anchor("Ok(PayloadStatus::valid_with_hash(block_hash))")
     }) {
@@ -1173,7 +1200,7 @@ fn verify_classify_execution_arms(arms: &[MatchArmInfo]) -> Result<(), String> {
         );
     }
 
-    let invalid_arm = &arms[4];
+    let invalid_arm = &arms[5];
     check_ordered_top_level_stmts(
         "crates/networking/rpc/engine/payload.rs::classify_execution [arm InvalidBlock]",
         &invalid_arm.stmts,
@@ -1200,7 +1227,7 @@ fn verify_classify_execution_arms(arms: &[MatchArmInfo]) -> Result<(), String> {
         );
     }
 
-    let store_err_arm = &arms[5];
+    let store_err_arm = &arms[6];
     if !store_err_arm
         .stmts
         .last()
@@ -1212,7 +1239,7 @@ fn verify_classify_execution_arms(arms: &[MatchArmInfo]) -> Result<(), String> {
         );
     }
 
-    let other_err_arm = &arms[6];
+    let other_err_arm = &arms[7];
     if !other_err_arm
         .stmts
         .last()
@@ -1224,7 +1251,7 @@ fn verify_classify_execution_arms(arms: &[MatchArmInfo]) -> Result<(), String> {
         );
     }
 
-    let ok_arm = &arms[7];
+    let ok_arm = &arms[8];
     check_ordered_top_level_stmts(
         "crates/networking/rpc/engine/payload.rs::classify_execution [arm Ok(witness)]",
         &ok_arm.stmts,
@@ -2020,7 +2047,7 @@ fn protocol_ordering_anchors_new_payload_persistence_and_reorg() {
 
         // Lock delegated classification semantics in `ChainError::is_invalid_block()` &
         // `EvmError::is_local_failure()` so local node/DB failures can NEVER silently become
-        // `INVALID` even while the 7-arm match syntax stays unchanged!
+        // `INVALID` even while the match syntax stays unchanged!
         use ethrex_blockchain::error::{ChainError, InvalidBlockError};
         use ethrex_storage::error::StoreError;
         use ethrex_vm::EvmError;
@@ -3085,6 +3112,12 @@ fn sanitizer_and_tla_parser_self_tests() {
         Err(ChainError::EvmError(ethrex_vm::EvmError::DB(error))) => {
             Err(RpcErr::Internal(error))
         }"#;
+    let arm_unverified = r#"
+        Err(error) if error.is_invalid_block() && !storage.can_prove_invalidity() => {
+            warn!("unverified state");
+            storage.require_verified_invalidity()?;
+            Err(RpcErr::Internal(error.to_string()))
+        }"#;
     let arm_store_err = r#"
         Err(ChainError::StoreError(error)) => {
             Err(RpcErr::Internal(error.to_string()))
@@ -3098,9 +3131,9 @@ fn sanitizer_and_tla_parser_self_tests() {
             let mut status = PayloadStatus::valid_with_hash(block_hash);
             Ok(status)
         }"#;
-    // Control: valid complete 8-arm fixture passes shared `verify_classify_execution_arms`!
+    // Control: valid complete 9-arm fixture passes shared `verify_classify_execution_arms`!
     let valid_classify_src = make_classify_fixture(&format!(
-        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_canon_err}\n{arm_invalid}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
+        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_unverified}\n{arm_canon_err}\n{arm_invalid}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
     ));
     let valid_arms = extract_unique_terminal_match_by_scrutinee(
         &valid_classify_src,
@@ -3114,7 +3147,7 @@ fn sanitizer_and_tla_parser_self_tests() {
         .unwrap_or_else(|e| panic!("valid classify fixture failed shared checker: {e}"));
     // Negative 1: guarded arm moved below is_invalid_block arm -> rejected!
     let swapped_invalid_src = make_classify_fixture(&format!(
-        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_invalid}\n{arm_canon_err}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
+        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_unverified}\n{arm_invalid}\n{arm_canon_err}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
     ));
     let swapped_invalid_arms = extract_unique_terminal_match_by_scrutinee(
         &swapped_invalid_src,
@@ -3130,7 +3163,7 @@ fn sanitizer_and_tla_parser_self_tests() {
     );
     // Negative 2: missing guarded canonical arm -> rejected!
     let missing_canon_src = make_classify_fixture(&format!(
-        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_invalid}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
+        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_unverified}\n{arm_invalid}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
     ));
     let missing_canon_arms = extract_unique_terminal_match_by_scrutinee(
         &missing_canon_src,
@@ -3144,6 +3177,46 @@ fn sanitizer_and_tla_parser_self_tests() {
         verify_classify_execution_arms(&missing_canon_arms).is_err(),
         "missing guarded canonical-reexecution arm MUST fail shared verify_classify_execution_arms!"
     );
+    // Negative 3: the unverified-state arm missing, too late, or recording the block as bad -> rejected!
+    let recording_unverified_arm = arm_unverified.replace(
+        "warn!(\"unverified state\");",
+        "storage.add_bad_block(rebuild_bad_block()?).await?;\nwarn!(\"unverified state\");",
+    );
+    let answering_unverified_arm = arm_unverified.replace(
+        "Err(RpcErr::Internal(error.to_string()))",
+        "Ok(PayloadStatus::invalid_with(latest_valid_hash, error.to_string()))",
+    );
+    for (what, middle) in [
+        ("missing", format!("{arm_canon_err}\n{arm_invalid}")),
+        (
+            "below is_invalid_block",
+            format!("{arm_canon_err}\n{arm_invalid}\n{arm_unverified}"),
+        ),
+        (
+            "recording a bad block",
+            format!("{recording_unverified_arm}\n{arm_canon_err}\n{arm_invalid}"),
+        ),
+        (
+            "answering INVALID",
+            format!("{answering_unverified_arm}\n{arm_canon_err}\n{arm_invalid}"),
+        ),
+    ] {
+        let src = make_classify_fixture(&format!(
+            "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{middle}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
+        ));
+        let arms = extract_unique_terminal_match_by_scrutinee(
+            &src,
+            None,
+            "classify_execution",
+            "result",
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("extract failed: {e}"));
+        assert!(
+            verify_classify_execution_arms(&arms).is_err(),
+            "unverified-state arm {what} MUST fail shared verify_classify_execution_arms!"
+        );
+    }
     // Negative 4: `.map(...)` transforming terminal `Ok(PayloadStatus::invalid_with(...))` -> rejected!
     let mapped_invalid_arm = r#"
         Err(error) if error.is_invalid_block() => {
@@ -3157,7 +3230,7 @@ fn sanitizer_and_tla_parser_self_tests() {
             Ok(PayloadStatus::invalid_with(latest_valid_hash, validation_error)).map(|_| PayloadStatus::syncing())
         }"#;
     let mapped_invalid_src = make_classify_fixture(&format!(
-        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_canon_err}\n{mapped_invalid_arm}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
+        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_unverified}\n{arm_canon_err}\n{mapped_invalid_arm}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
     ));
     let mapped_invalid_arms = extract_unique_terminal_match_by_scrutinee(
         &mapped_invalid_src,
@@ -3187,7 +3260,7 @@ fn sanitizer_and_tla_parser_self_tests() {
             Ok(PayloadStatus::invalid_with(latest_valid_hash, validation_error))
         }"#;
     let swapped_args_classify_src = make_classify_fixture(&format!(
-        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_canon_err}\n{swapped_args_invalid_arm}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
+        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_unverified}\n{arm_canon_err}\n{swapped_args_invalid_arm}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
     ));
     let swapped_args_classify_arms = extract_unique_terminal_match_by_scrutinee(
         &swapped_args_classify_src,
@@ -3209,7 +3282,7 @@ fn sanitizer_and_tla_parser_self_tests() {
             Ok(PayloadStatus::syncing())
         }"#;
     let hijacked_classify_src = make_classify_fixture(&format!(
-        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{hijacking_arm}\n{arm_canon_err}\n{arm_invalid}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
+        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_unverified}\n{hijacking_arm}\n{arm_canon_err}\n{arm_invalid}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
     ));
     let hijacked_classify_arms = extract_unique_terminal_match_by_scrutinee(
         &hijacked_classify_src,
@@ -3236,7 +3309,7 @@ fn sanitizer_and_tla_parser_self_tests() {
             Ok(PayloadStatus::invalid_with(block_hash, validation_error))
         }"#;
     let wrong_lvh_src = make_classify_fixture(&format!(
-        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_canon_err}\n{wrong_lvh_arm}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
+        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_unverified}\n{arm_canon_err}\n{wrong_lvh_arm}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
     ));
     let wrong_lvh_arms = extract_unique_terminal_match_by_scrutinee(
         &wrong_lvh_src,

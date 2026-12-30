@@ -115,6 +115,7 @@ use ethrex_soundness_parallel_equiv::{
 use ethrex_storage::api::StorageBackend;
 use ethrex_storage::api::tables::{ACCOUNT_CODE_METADATA, ACCOUNT_CODES, BODIES, HEADERS};
 use ethrex_storage::backend::ethrexdb_hybrid::EthrexDbHybridBackend;
+use ethrex_storage::verification::Check;
 use ethrex_storage::{
     ETHREXDB_CODE_FILENAME, ETHREXDB_PIVOT_MANIFEST_FILENAME, ETHREXDB_PREV_STATE_FILENAME,
     ETHREXDB_STATE_FILENAME, EngineType, Store, StoreConfig,
@@ -584,7 +585,8 @@ fn recompute_storage_mpt_from_scratch(slots: &BTreeMap<H256, U256>) -> H256 {
 ///    background compaction!) and proves `ACCOUNT_CODES` has `None` for EVERY live `code_hash`.
 /// 2. Queries `ethrexdb_backend.get_raw_code_typed` + `get_pinned_with(ACCOUNT_CODE_METADATA)`
 ///    for EVERY live `code_hash` and asserts exact byte-for-byte, length, and keccak match.
-/// 3. Verifies the managed `ethrexdb.code` file size covers all live bytecodes.
+/// 3. Verifies the managed `ethrexdb.code` file is large enough for a record per live bytecode. Bytecode
+///    is compressed there, so its own length is no lower bound.
 fn assert_codeslab_hash_addressed_residency(
     label: &str,
     ethrexdb_dir: &Path,
@@ -595,10 +597,7 @@ fn assert_codeslab_hash_addressed_residency(
         .begin_locked(ACCOUNT_CODES)
         .unwrap_or_else(|e| panic!("{label}: ethrexdb_backend.begin_locked(ACCOUNT_CODES): {e}"));
 
-    let mut total_live_bytes = 0u64;
     for (&code_hash, expected_bytes) in live_codes {
-        total_live_bytes = total_live_bytes.saturating_add(expected_bytes.len() as u64);
-
         // 1. Prove in-memory MPT `ACCOUNT_CODES` CF holds NONE of the live bytecodes (zero fallback!).
         let serial_mpt_entry = serial_mpt_codes_view
             .get(code_hash.as_bytes())
@@ -656,10 +655,13 @@ fn assert_codeslab_hash_addressed_residency(
 
     let slab_meta = std::fs::metadata(ethrexdb_dir.join(ETHREXDB_CODE_FILENAME))
         .unwrap_or_else(|e| panic!("{label}: stat ethrexdb.code: {e}"));
+    // File header, and per record its header, a tag and at least one byte.
+    let least = 64 + live_codes.len() as u64 * (40 + 4 + 1);
     assert!(
-        slab_meta.len() >= total_live_bytes,
-        "{label}: ethrexdb.code file size ({}) smaller than total live bytecodes ({total_live_bytes})",
-        slab_meta.len()
+        slab_meta.len() >= least,
+        "{label}: ethrexdb.code file size ({}) too small for {} live bytecodes ({least})",
+        slab_meta.len(),
+        live_codes.len()
     );
 }
 
@@ -2634,6 +2636,37 @@ fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
                     slot_bytes: 8 << 20,
                     account_bytes: 8 << 20,
                 });
+
+            // 0) A downloaded state is not built on before it is verified, also after a restart.
+            let gate = Arc::clone(snap_reopened.verification_gate());
+            assert!(gate.is_closed(), "gate open right after snap sync");
+            let refused = create_payload(&corpus.b4_args, &snap_reopened, Bytes::new())
+                .expect_err("payload built on an unverified state");
+            assert!(
+                refused.to_string().contains("not verified yet"),
+                "refused for another reason: {refused}"
+            );
+            let record = gate.record().expect("snap sync left no record");
+            assert_eq!(
+                (record.block_number, record.block_hash),
+                (pivot.header.number, pivot.hash())
+            );
+            let audited = snap_reopened
+                .check_state()
+                .unwrap_or_else(|e| panic!("check of the downloaded state: {e}"));
+            assert_eq!(audited.state_root, pivot.header.state_root);
+            snap_reopened
+                .check_structure()
+                .unwrap_or_else(|e| panic!("check of the downloaded records: {e}"));
+            // The node also waits for finality and later blocks, which this test does not have.
+            for check in Check::ALL {
+                assert!(gate.is_closed(), "gate open before {check:?}");
+                snap_reopened
+                    .note_check(&record, Ok((check, record.block_number, record.block_hash)))
+                    .await
+                    .unwrap_or_else(|e| panic!("note {check:?}: {e}"));
+            }
+            assert!(!gate.is_closed(), "gate closed after all checks");
 
             // 1) Verify `build_payload_with_transactions` directly on top of the restarted
             //    snap-synced EthrexDB v6 store produces bit-identical B4 commitments vs Full Sync!

@@ -75,6 +75,7 @@ See [`soundness/CHANGELOG.md`](./soundness/CHANGELOG.md) for the full detailed s
 
 ### 2026-12-30
 
+- **`ethrex repack-db` stores old headers in one compact file ([#8140](https://github.com/lambdaclass/ethrex/pull/8140)):** headers, their numbers and the canonical hashes of all blocks but the last 1,024 go into one immutable file, each header still checked against its hash when read. On a Mainnet database they take 11.9 GB instead of 19.8 GB, and the whole database 160.1 GB instead of 168.1 GB, with no measured slowdown of block execution. Older binaries refuse the new directory version.
 - **Snap sync downloads faster and survives bad peers ([#8138](https://github.com/lambdaclass/ethrex/pull/8138)):** header batches download at the same time, peers are asked as fast as they answer, an aged pivot is kept if storage finishes on it, and checks run beside the download. Headers that do not fit are requested from other peers instead of starting the sync over. Cold Mainnet syncs on 1 Gbps took 1,268 s to 1,308 s, against 1,838 s before.
 
 ### 2026-12-29
