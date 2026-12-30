@@ -36,8 +36,7 @@ type PeekCodeRef<'db> = (Option<&'db Code>, Option<(Address, u64)>);
 
 /// Fast inline check for whether a bytecode slice could be an EIP-7702 delegation indicator
 /// (`0xef0100 || 20-byte address`, always exactly 23 bytes). 99.9%+ of contract code has
-/// `len != 23`, turning the hot-path check into a single integer comparison. It does not look at
-/// the fork: [`peek_delegation_cold`] does, and treats the bytes as ordinary code before Prague.
+/// `len != 23`, turning the hot-path check into a single integer comparison.
 #[inline(always)]
 fn code_might_be_delegation(bytes: &[u8]) -> bool {
     const DELEGATION_LEN: usize = 23;
@@ -53,10 +52,10 @@ fn peek_delegation_cold<'db>(
     substate: &Substate,
     fork: Fork,
 ) -> Result<PeekCodeRef<'db>, VMError> {
-    if !code_has_delegation(code.code(), fork)? {
+    if !code_has_delegation(code.code())? {
         return Ok(((!code.is_empty()).then_some(code), None));
     }
-    let auth_address = get_authorized_address_from_code(code.code(), fork)?;
+    let auth_address = get_authorized_address_from_code(code.code())?;
     let access_cost = if substate.is_address_accessed(&auth_address) {
         gas_cost::WARM_ADDRESS_ACCESS_COST
     } else {

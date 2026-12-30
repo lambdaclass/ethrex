@@ -244,3 +244,34 @@ fn legacy_datadir_is_never_silently_reinitialized() {
         }
     }
 }
+
+/// A node that failed to start three times SHALL NOT delete its database, unless the operator allows it.
+#[test]
+fn failed_boots_delete_a_database_only_if_the_operator_allows_it() {
+    let tmp = temp_test_dir("failed_boots");
+    let base = tmp.path().join("data");
+    let dir = base.join("mainnet");
+    fs::create_dir_all(&dir).unwrap();
+    let jwt = dir.join("jwt.hex");
+    write_test_jwt(&jwt);
+    let args = ["--syncmode", "snap"];
+    boot(&base, &jwt, &args, &[]);
+    // Open until the end, so that a new file cannot get the inode number of a deleted one.
+    let _old = File::open(dir.join("ethrexdb.dat")).unwrap();
+    let id = inode(&dir.join("ethrexdb.dat"));
+    let fail_three_times = || {
+        let failures = r#"{"consecutive_failures":3,"last_failure_unix":1}"#;
+        fs::write(dir.join("ethrex_boot_failures.json"), failures).unwrap();
+    };
+
+    fail_three_times();
+    let logs = boot(&base, &jwt, &args, &[]);
+    assert!(!logs.contains("CRASH-LOOP"), "{logs}");
+    assert_eq!(inode(&dir.join("ethrexdb.dat")), id);
+
+    fail_three_times();
+    let allowed = [("ETHREX_AUTO_RESET_ON_CORRUPT", "1")];
+    let logs = boot(&base, &jwt, &args, &allowed);
+    assert!(logs.contains("CRASH-LOOP"), "{logs}");
+    assert_ne!(inode(&dir.join("ethrexdb.dat")), id);
+}

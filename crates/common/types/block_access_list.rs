@@ -27,28 +27,23 @@ where
         buf.put_u8(0xc0);
         return;
     }
-    let payload_len: usize = items.iter().map(|item| item.length()).sum();
-    encode_length(payload_len, buf);
-    // Already ordered inputs (including equal keys) are unchanged by a stable sort.
-    if items.is_sorted_by_key(&key_fn) {
-        for item in items {
-            item.encode(buf);
-        }
-        return;
-    }
     let mut indices: Vec<usize> = (0..items.len()).collect();
     indices.sort_by(|&i, &j| key_fn(&items[i]).cmp(&key_fn(&items[j])));
+
+    let payload_len: usize = items.iter().map(|item| item.length()).sum();
+    encode_length(payload_len, buf);
     for &i in &indices {
         items[i].encode(buf);
     }
 }
 
-// A BAL nests lists several levels deep. Compute lengths from fields so that
-// sizing the outer lists never has to sort or encode their contents.
-fn encode_change(index: u32, value: &impl RLPEncode, buf: &mut dyn BufMut) {
-    encode_length(index.length() + value.length(), buf);
-    index.encode(buf);
-    value.encode(buf);
+/// Calculate the encoded length of a sorted list.
+fn sorted_list_length<T: RLPEncode>(items: &[T]) -> usize {
+    if items.is_empty() {
+        return 1;
+    }
+    let payload_len: usize = items.iter().map(|item| item.length()).sum();
+    list_length(payload_len)
 }
 
 /// Memory left for the block access lists being decoded.
@@ -169,12 +164,11 @@ impl StorageChange {
 }
 
 impl RLPEncode for StorageChange {
-    fn encode(&self, buf: &mut dyn BufMut) {
-        encode_change(self.block_access_index, &self.post_value, buf);
-    }
-
-    fn length(&self) -> usize {
-        list_length(self.block_access_index.length() + self.post_value.length())
+    fn encode(&self, buf: &mut dyn bytes::BufMut) {
+        structs::Encoder::new(buf)
+            .encode_field(&self.block_access_index)
+            .encode_field(&self.post_value)
+            .finish();
     }
 }
 
@@ -223,19 +217,10 @@ impl SlotChange {
     }
 }
 
-impl SlotChange {
-    fn payload_len(&self) -> usize {
-        self.slot.length() + self.slot_changes.length()
-    }
-}
-
 impl RLPEncode for SlotChange {
-    fn length(&self) -> usize {
-        list_length(self.payload_len())
-    }
-
     fn encode(&self, buf: &mut dyn BufMut) {
-        encode_length(self.payload_len(), buf);
+        let payload_len = self.slot.length() + sorted_list_length(&self.slot_changes);
+        encode_length(payload_len, buf);
         self.slot.encode(buf);
         encode_sorted_by(&self.slot_changes, buf, |s| s.block_access_index);
     }
@@ -281,12 +266,11 @@ impl BalanceChange {
 }
 
 impl RLPEncode for BalanceChange {
-    fn encode(&self, buf: &mut dyn BufMut) {
-        encode_change(self.block_access_index, &self.post_balance, buf);
-    }
-
-    fn length(&self) -> usize {
-        list_length(self.block_access_index.length() + self.post_balance.length())
+    fn encode(&self, buf: &mut dyn bytes::BufMut) {
+        structs::Encoder::new(buf)
+            .encode_field(&self.block_access_index)
+            .encode_field(&self.post_balance)
+            .finish();
     }
 }
 
@@ -324,12 +308,11 @@ impl NonceChange {
 }
 
 impl RLPEncode for NonceChange {
-    fn encode(&self, buf: &mut dyn BufMut) {
-        encode_change(self.block_access_index, &self.post_nonce, buf);
-    }
-
-    fn length(&self) -> usize {
-        list_length(self.block_access_index.length() + self.post_nonce.length())
+    fn encode(&self, buf: &mut dyn bytes::BufMut) {
+        structs::Encoder::new(buf)
+            .encode_field(&self.block_access_index)
+            .encode_field(&self.post_nonce)
+            .finish();
     }
 }
 
@@ -367,12 +350,11 @@ impl CodeChange {
 }
 
 impl RLPEncode for CodeChange {
-    fn encode(&self, buf: &mut dyn BufMut) {
-        encode_change(self.block_access_index, &self.new_code, buf);
-    }
-
-    fn length(&self) -> usize {
-        list_length(self.block_access_index.length() + self.new_code.length())
+    fn encode(&self, buf: &mut dyn bytes::BufMut) {
+        structs::Encoder::new(buf)
+            .encode_field(&self.block_access_index)
+            .encode_field(&self.new_code)
+            .finish();
     }
 }
 
@@ -495,24 +477,16 @@ impl AccountChanges {
     }
 }
 
-impl AccountChanges {
-    fn payload_len(&self) -> usize {
-        self.address.length()
-            + self.storage_changes.length()
-            + self.storage_reads.length()
-            + self.balance_changes.length()
-            + self.nonce_changes.length()
-            + self.code_changes.length()
-    }
-}
-
 impl RLPEncode for AccountChanges {
-    fn length(&self) -> usize {
-        list_length(self.payload_len())
-    }
-
     fn encode(&self, buf: &mut dyn BufMut) {
-        encode_length(self.payload_len(), buf);
+        let payload_len = self.address.length()
+            + sorted_list_length(&self.storage_changes)
+            + sorted_list_length(&self.storage_reads)
+            + sorted_list_length(&self.balance_changes)
+            + sorted_list_length(&self.nonce_changes)
+            + sorted_list_length(&self.code_changes);
+
+        encode_length(payload_len, buf);
         self.address.encode(buf);
         encode_sorted_by(&self.storage_changes, buf, |s| s.slot);
         encode_sorted_by(&self.storage_reads, buf, |s| *s);
@@ -921,10 +895,6 @@ pub fn has_exact_change_storage(changes: &[StorageChange], idx: u32) -> bool {
 }
 
 impl RLPEncode for BlockAccessList {
-    fn length(&self) -> usize {
-        self.inner.length()
-    }
-
     fn encode(&self, buf: &mut dyn BufMut) {
         encode_sorted_by(&self.inner, buf, |a| a.address);
     }
@@ -3377,77 +3347,6 @@ mod canonical_encoding_hash {
                 bal.compute_hash(&crypto),
                 BlockAccessList::hash_of_canonical_encoding(&bal.encode_to_vec(), &crypto),
             );
-        }
-    }
-}
-
-#[cfg(test)]
-mod bal_encoding_tests {
-    use super::*;
-
-    #[test]
-    fn nested_lengths_and_canonical_bytes_match_buffered_fields() {
-        for len in [0, 1, 2, 52, 53, 54, 55, 56, 255, 256, 1024] {
-            let code = Bytes::from(vec![0x7f; len]);
-            let address = Address::repeat_byte(0x42);
-            let changes = vec![
-                (0u32, U256::zero()),
-                (127, U256::from(128)),
-                (128, U256::MAX),
-                (u32::MAX, U256::one()),
-            ];
-            let slots = vec![(U256::MAX, changes.clone())];
-            let reads = vec![U256::zero(), U256::from(127), U256::from(128)];
-            let nonces = vec![(1u32, u64::MAX)];
-            let codes = vec![(128u32, code.clone())];
-
-            // Buffer the lists using the general RLP encoder and sorted tuples,
-            // independently of every BAL-specific length and encoding method.
-            let mut account = Vec::new();
-            structs::Encoder::new(&mut account)
-                .encode_field(&address)
-                .encode_field(&slots)
-                .encode_field(&reads)
-                .encode_field(&changes)
-                .encode_field(&nonces)
-                .encode_field(&codes)
-                .finish();
-            let mut expected = Vec::new();
-            encode_length(account.len(), &mut expected);
-            expected.extend_from_slice(&account);
-
-            let entry = AccountChanges::new(address)
-                .with_storage_changes(vec![SlotChange::with_changes(
-                    U256::MAX,
-                    changes
-                        .iter()
-                        .rev()
-                        .map(|&(i, v)| StorageChange::new(i, v))
-                        .collect(),
-                )])
-                .with_storage_reads(reads.into_iter().rev().collect())
-                .with_balance_changes(
-                    changes
-                        .iter()
-                        .map(|&(i, v)| BalanceChange::new(i, v))
-                        .collect(),
-                )
-                .with_nonce_changes(vec![NonceChange::new(1, u64::MAX)])
-                .with_code_changes(vec![CodeChange::new(128, code)]);
-            let bal = BlockAccessList::from_accounts(vec![entry]);
-            assert_eq!(bal.length(), expected.len());
-            assert_eq!(bal.encode_to_vec(), expected);
-        }
-    }
-
-    #[test]
-    fn equal_indices_keep_input_order_in_both_paths() {
-        let expected = vec![(1u32, 9u64), (1, 4), (2, 0)].encode_to_vec();
-        for indices in [[(1, 9), (1, 4), (2, 0)], [(2, 0), (1, 9), (1, 4)]] {
-            let items = indices.map(|(i, n)| NonceChange::new(i, n));
-            let mut actual = Vec::new();
-            encode_sorted_by(&items, &mut actual, |item| item.block_access_index);
-            assert_eq!(actual, expected);
         }
     }
 }

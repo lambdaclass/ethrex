@@ -150,13 +150,13 @@ mod inner {
     /// circuited the lazy hook and tx 1 saw the stale value.
     #[test]
     fn lazy_bal_takes_precedence_over_shared_base() {
-        use ethrex_common::seeded_hash::SeededHashMap;
         use ethrex_common::types::AccountInfo;
         use ethrex_levm::account::LevmAccount;
+        use rustc_hash::FxHashMap;
 
         let post_balance = U256::from(42_000u64);
 
-        let mut shared = SeededHashMap::default();
+        let mut shared = FxHashMap::default();
         shared.insert(
             CONTRACT,
             LevmAccount {

@@ -7997,7 +7997,6 @@ mod tests {
                             used_timestamp: true,
                             used_prevrandao: true,
                             used_gaslimit: true,
-                            used_slot_number: false,
                         };
                         assert_eq!(db_tco.tx_reads.as_ref().unwrap().env, expected_env);
                         assert_eq!(db_fast.tx_reads.as_ref().unwrap().env, expected_env);

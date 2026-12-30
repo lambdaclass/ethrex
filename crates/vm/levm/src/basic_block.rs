@@ -1,8 +1,8 @@
 //! Compiled basic-block IR, peephole/constant folding, and pre-validated static-jump
 //! quickening for LEVM.
 //!
-//! Analyzes deployed bytecode (`code.hash != H256::zero()`) once per distinct code hash and fork
-//! in a single `O(code.len())` linear pass and caches the resulting [`BasicBlockTable`] in a
+//! Analyzes deployed bytecode (`code.hash != H256::zero()`) once per distinct code hash in a
+//! single `O(code.len())` linear pass and caches the resulting [`BasicBlockTable`] in a
 //! fixed-size 4,096-set 8-way static global cache fronted by a lock-free, atomic-free
 //! direct-mapped thread-local L1 cache ([`BasicBlockHandle`]).
 //!
@@ -42,7 +42,7 @@ use crate::opcode_handlers::{
 };
 use ethrex_common::{
     H256, U256,
-    types::{BYTECODE_PADDING, Code, Fork},
+    types::{BYTECODE_PADDING, Code},
 };
 use std::{
     cell::RefCell,
@@ -124,8 +124,7 @@ fn bb_hash_seed() -> u64 {
 }
 
 /// Derives per-process randomized `(global_set_idx, tl_slot_idx)` from `code.hash` so
-/// offline-mined bytecode hashes cannot collide into a single cache set. The fork is left out, so
-/// one code's tables share a set; [`CacheKey`] tells them apart.
+/// offline-mined bytecode hashes cannot collide into a single cache set.
 #[inline(always)]
 fn cache_indices(hash: &H256) -> (usize, usize) {
     let w0 = u64::from_le_bytes([
@@ -215,30 +214,14 @@ fn entry_bytes(entry: &SharedEntry) -> usize {
     entry.as_ref().map_or(0, |t| t.byte_size())
 }
 
-/// What a compiled table is cached under. A table holds gas sums and opcode choices, so one
-/// compiled at a fork must never run at another, even while both would come out the same.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct CacheKey {
-    hash: H256,
-    fork: Fork,
-}
-
-impl CacheKey {
-    /// The key of an empty slot. No lookup uses it: code with a zero hash is never cached.
-    const EMPTY: Self = Self {
-        hash: H256::zero(),
-        fork: Fork::Frontier,
-    };
-}
-
 struct GlobalSlot {
-    key: CacheKey,
+    hash: H256,
     entry: SharedEntry,
 }
 
 impl GlobalSlot {
     const EMPTY: Self = Self {
-        key: CacheKey::EMPTY,
+        hash: H256::zero(),
         entry: None,
     };
 }
@@ -255,9 +238,9 @@ impl GlobalSet {
     };
 
     #[inline]
-    fn get(&self, key: &CacheKey) -> Option<SharedEntry> {
+    fn get(&self, hash: &H256) -> Option<SharedEntry> {
         for slot in &self.slots {
-            if slot.key == *key {
+            if slot.hash == *hash {
                 return Some(slot.entry.clone());
             }
         }
@@ -271,7 +254,7 @@ impl GlobalSet {
             #[expect(clippy::indexing_slicing, reason = "way masked to 0..GLOBAL_WAYS")]
             let slot = &mut self.slots[way];
             if slot.entry.is_some() {
-                slot.key = CacheKey::EMPTY;
+                slot.hash = H256::zero();
                 self.next_victim = u8::try_from(way).unwrap_or(0).wrapping_add(1);
                 return slot.entry.take();
             }
@@ -282,13 +265,13 @@ impl GlobalSet {
     #[inline]
     fn insert_or_get(
         &mut self,
-        key: CacheKey,
+        hash: H256,
         entry: SharedEntry,
         pre_reserved: bool,
     ) -> (SharedEntry, bool) {
         let new_bytes = entry_bytes(&entry);
         for slot in &self.slots {
-            if slot.key == key {
+            if slot.hash == hash {
                 if pre_reserved {
                     release_global_bytes(new_bytes);
                 }
@@ -301,8 +284,8 @@ impl GlobalSet {
                 table.tracked_bytes.store(new_bytes, Ordering::Relaxed);
             }
             for slot in &mut self.slots {
-                if slot.key == CacheKey::EMPTY {
-                    slot.key = key;
+                if slot.hash.is_zero() {
+                    slot.hash = hash;
                     slot.entry = entry.clone();
                     return (entry, true);
                 }
@@ -311,7 +294,7 @@ impl GlobalSet {
             self.next_victim = self.next_victim.wrapping_add(1);
             #[expect(clippy::indexing_slicing, reason = "way masked to 0..GLOBAL_WAYS")]
             let victim = &mut self.slots[way];
-            victim.key = key;
+            victim.hash = hash;
             victim.entry = entry.clone();
             return (entry, true);
         }
@@ -325,14 +308,14 @@ impl GlobalSet {
                 continue;
             }
             let old = victim.entry.take();
-            victim.key = CacheKey::EMPTY;
+            victim.hash = H256::zero();
             drop(old);
             if try_reserve_global_bytes(new_bytes) {
                 reserved = true;
                 if let Some(table) = &entry {
                     table.tracked_bytes.store(new_bytes, Ordering::Relaxed);
                 }
-                victim.key = key;
+                victim.hash = hash;
                 victim.entry = entry.clone();
                 self.next_victim = u8::try_from(way).unwrap_or(0).wrapping_add(1);
                 break;
@@ -351,14 +334,14 @@ static GLOBAL_BB_CACHE: [RwLock<GlobalSet>; GLOBAL_SETS] =
     [const { RwLock::new(GlobalSet::EMPTY) }; GLOBAL_SETS];
 
 struct TlSlot {
-    key: CacheKey,
+    hash: H256,
     entry: LocalEntry,
     bytes: usize,
 }
 
 impl TlSlot {
     const EMPTY: Self = Self {
-        key: CacheKey::EMPTY,
+        hash: H256::zero(),
         entry: None,
         bytes: 0,
     };
@@ -366,7 +349,7 @@ impl TlSlot {
 
 struct TlCache {
     epoch: usize,
-    last_key: CacheKey,
+    last_hash: H256,
     last_entry: LocalEntry,
     total_bytes: usize,
     evict_cursor: usize,
@@ -376,7 +359,7 @@ struct TlCache {
 impl TlCache {
     const EMPTY: Self = Self {
         epoch: 0,
-        last_key: CacheKey::EMPTY,
+        last_hash: H256::zero(),
         last_entry: None,
         total_bytes: 0,
         evict_cursor: 0,
@@ -386,13 +369,13 @@ impl TlCache {
     #[inline]
     fn clear_all(&mut self, new_epoch: usize) {
         for slot in &mut self.slots {
-            slot.key = CacheKey::EMPTY;
+            slot.hash = H256::zero();
             slot.entry = None;
             slot.bytes = 0;
         }
         self.total_bytes = 0;
         self.evict_cursor = 0;
-        self.last_key = CacheKey::EMPTY;
+        self.last_hash = H256::zero();
         self.last_entry = None;
         self.epoch = new_epoch;
     }
@@ -406,7 +389,7 @@ impl TlCache {
     }
 
     #[inline]
-    fn insert(&mut self, tl_idx: usize, key: CacheKey, local: LocalEntry) {
+    fn insert(&mut self, tl_idx: usize, hash: H256, local: LocalEntry) {
         self.sync_epoch();
         let new_bytes = local.as_ref().map_or(0, |h| h.as_table().byte_size());
         if new_bytes > MAX_TL_CACHE_BYTES {
@@ -427,11 +410,11 @@ impl TlCache {
             let vslot = &mut self.slots[victim];
             if vslot.bytes > 0 {
                 self.total_bytes = self.total_bytes.saturating_sub(vslot.bytes);
-                if self.last_key == vslot.key {
-                    self.last_key = CacheKey::EMPTY;
+                if self.last_hash == vslot.hash {
+                    self.last_hash = H256::zero();
                     self.last_entry = None;
                 }
-                vslot.key = CacheKey::EMPTY;
+                vslot.hash = H256::zero();
                 vslot.entry = None;
                 vslot.bytes = 0;
             }
@@ -441,11 +424,11 @@ impl TlCache {
             self.clear_all(epoch);
         }
         self.total_bytes = self.total_bytes.saturating_add(new_bytes);
-        self.last_key = key;
+        self.last_hash = hash;
         self.last_entry = local.clone();
         #[expect(clippy::indexing_slicing, reason = "tl_idx masked to 0..TL_SLOTS")]
         {
-            self.slots[tl_idx].key = key;
+            self.slots[tl_idx].hash = hash;
             self.slots[tl_idx].entry = local;
             self.slots[tl_idx].bytes = new_bytes;
         }
@@ -457,10 +440,10 @@ thread_local! {
 }
 
 /// Returns a thread-local non-atomic handle to the [`BasicBlockTable`] for `code`, analyzing it
-/// once per distinct deployed `code.hash` and `fork`. Initcodes (`hash == H256::zero()`) and tiny
-/// contracts (`len < 8`) return `None` immediately.
+/// once per distinct deployed `code.hash`. Initcodes (`hash == H256::zero()`) and tiny contracts
+/// (`len < 8`) return `None` immediately.
 #[inline]
-pub fn get_or_compile(code: &Code, fork: Fork) -> Option<BasicBlockHandle> {
+pub fn get_or_compile(code: &Code) -> Option<BasicBlockHandle> {
     if cfg!(target_os = "zkvm") {
         return None;
     }
@@ -468,23 +451,20 @@ pub fn get_or_compile(code: &Code, fork: Fork) -> Option<BasicBlockHandle> {
     if !(8..=MAX_QUICKENED_CODE_LEN).contains(&len) || code.hash.is_zero() {
         return None;
     }
-    let key = CacheKey {
-        hash: code.hash,
-        fork,
-    };
-    let (set_idx, tl_idx) = cache_indices(&key.hash);
+    let hash = code.hash;
+    let (set_idx, tl_idx) = cache_indices(&hash);
 
     if let Some(hit) = TL_BB_CACHE.with(|tl| {
         let mut cache = tl.borrow_mut();
         cache.sync_epoch();
-        if cache.last_key == key {
+        if cache.last_hash == hash {
             return Some(cache.last_entry.clone());
         }
         #[expect(clippy::indexing_slicing, reason = "tl_idx masked to 0..TL_SLOTS")]
         let slot = &cache.slots[tl_idx];
-        if slot.key == key {
+        if slot.hash == hash {
             let found = slot.entry.clone();
-            cache.last_key = key;
+            cache.last_hash = hash;
             cache.last_entry = found.clone();
             return Some(found);
         }
@@ -497,7 +477,7 @@ pub fn get_or_compile(code: &Code, fork: Fork) -> Option<BasicBlockHandle> {
     let set = &GLOBAL_BB_CACHE[set_idx];
     let (shared, admitted): (SharedEntry, bool) = {
         if let Ok(guard) = set.read()
-            && let Some(existing) = guard.get(&key)
+            && let Some(existing) = guard.get(&hash)
         {
             (existing, true)
         } else {
@@ -517,7 +497,7 @@ pub fn get_or_compile(code: &Code, fork: Fork) -> Option<BasicBlockHandle> {
                 pre_reserved = try_reserve_global_bytes(needed);
             }
             if let Ok(mut guard) = set.write() {
-                guard.insert_or_get(key, compiled, pre_reserved)
+                guard.insert_or_get(hash, compiled, pre_reserved)
             } else {
                 if pre_reserved {
                     release_global_bytes(needed);
@@ -535,15 +515,14 @@ pub fn get_or_compile(code: &Code, fork: Fork) -> Option<BasicBlockHandle> {
         .filter(|t| t.code_len() == len)
         .map(BasicBlockHandle::from_arc);
     TL_BB_CACHE.with(|tl| {
-        tl.borrow_mut().insert(tl_idx, key, local.clone());
+        tl.borrow_mut().insert(tl_idx, hash, local.clone());
     });
 
     local
 }
 
 /// Returns whether `code_hash` currently has a compiled [`BasicBlockTable`] resident in the
-/// global cache, for any fork (exposed for cross-feature soundness harnesses verifying BB-IR
-/// compilation ran).
+/// global cache (exposed for cross-feature soundness harnesses verifying BB-IR compilation ran).
 pub fn is_cached_compiled(code_hash: H256) -> bool {
     if code_hash.is_zero() {
         return false;
@@ -551,12 +530,11 @@ pub fn is_cached_compiled(code_hash: H256) -> bool {
     let (set_idx, _) = cache_indices(&code_hash);
     #[expect(clippy::indexing_slicing, reason = "set_idx masked to 0..GLOBAL_SETS")]
     let set = &GLOBAL_BB_CACHE[set_idx];
-    set.read().ok().is_some_and(|guard| {
-        guard
-            .slots
-            .iter()
-            .any(|slot| slot.key.hash == code_hash && slot.entry.is_some())
-    })
+    set.read()
+        .ok()
+        .and_then(|guard| guard.get(&code_hash))
+        .flatten()
+        .is_some()
 }
 
 /// Sentinel opcode written into a quickened copy of `dispatch_buf` at the start PC of each
@@ -4458,50 +4436,6 @@ mod tests {
             probe.calldata_bailouts >= 1,
             "expected compiled CalldataBail on CallData::CallerMemory (probe={probe:?})"
         );
-    }
-
-    /// A table compiled at one fork must never be served at another, from any cache level.
-    #[test]
-    fn compiled_tables_are_cached_per_fork() {
-        fn address(code: &Code, fork: Fork) -> usize {
-            let handle = get_or_compile(code, fork).unwrap();
-            std::ptr::from_ref(handle.as_table()).addr()
-        }
-        let compile = |tag: u8| {
-            // PUSH1 tag; PUSH1 0x37; ADD; PUSH1 0; MSTORE; PUSH1 0x20; PUSH1 0; RETURN
-            let code = [
-                0x60, tag, 0x60, 0x37, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3,
-            ];
-            Code::from_bytecode(code.to_vec().into(), &ethrex_crypto::NativeCrypto)
-        };
-        let (code, other) = (compile(0xA7), compile(0xA8));
-        assert!(!is_cached_compiled(code.hash));
-
-        let forks = [Fork::Shanghai, Fork::Prague, Fork::Osaka, Fork::Amsterdam];
-        let tables = forks.map(|fork| address(&code, fork));
-        assert!(is_cached_compiled(code.hash));
-        for (i, table) in tables.iter().enumerate() {
-            assert!(
-                !tables[..i].contains(table),
-                "{:?} shares a table",
-                forks[i]
-            );
-        }
-        for (fork, table) in forks.into_iter().zip(tables) {
-            // From the global cache, then the thread's last entry, then the thread's slot.
-            assert_eq!(address(&code, fork), table);
-            assert_eq!(address(&code, fork), table);
-            address(&other, fork);
-            assert_eq!(address(&code, fork), table);
-        }
-        // Another thread starts with an empty local cache.
-        std::thread::spawn(move || {
-            for (fork, table) in forks.into_iter().zip(tables) {
-                assert_eq!(address(&code, fork), table);
-            }
-        })
-        .join()
-        .unwrap();
     }
 
     #[cfg(all(feature = "debug", not(feature = "perf_opcode_timings")))]

@@ -1393,10 +1393,8 @@ impl<'a> VM<'a> {
     pub fn ensure_current_frame_basic_blocks(&mut self) {
         if self.current_call_frame.basic_blocks.is_none()
             && self.current_call_frame.bytecode.len() >= 8
-            && let Some(handle) = crate::basic_block::get_or_compile(
-                &self.current_call_frame.bytecode,
-                self.env.config.fork,
-            )
+            && let Some(handle) =
+                crate::basic_block::get_or_compile(&self.current_call_frame.bytecode)
         {
             self.current_call_frame.basic_blocks = Some(handle);
         }

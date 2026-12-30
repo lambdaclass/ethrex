@@ -1008,8 +1008,7 @@ const PEAK_HEALING_RUNS_PER_SHARD: usize = MAX_HEALING_RUNS_PER_SHARD + 1;
 /// Hard ceiling on total open segment reader FDs held across ALL concurrent flat storage healing
 /// reader caches (background prefetch + foreground parallel shard apply + heavy parallel nibble
 /// hashing: `17 * PEAK_HEALING_RUNS_PER_SHARD = 1,105` on high-`ulimit` hosts, further clamped to
-/// `soft_nofile / 4` on low-`ulimit` hosts). Up to 4,641 where shards may have more runs, see
-/// [`healing_reader_cache_fd_budget`].
+/// `soft_nofile / 4` on low-`ulimit` hosts).
 const MAX_STORAGE_PREP_CACHE_FDS: usize = (SHARD_COUNT + 1) * PEAK_HEALING_RUNS_PER_SHARD;
 
 /// Yield cadence on Tokio async loops over large candidate cohorts so `PeerTable` / RPC stay responsive.
@@ -1024,11 +1023,7 @@ fn process_soft_nofile_limit() -> usize {
 /// Compute the strict aggregate reader-cache FD ceiling (`min(soft_nofile / 4,
 /// MAX_STORAGE_PREP_CACHE_FDS, live_available_fd_headroom_including_cached)`).
 pub(crate) fn healing_reader_cache_fd_budget(staging: &SnapFlatStaging) -> usize {
-    // Shards may have more runs than that where descriptors are plentiful.
-    let max_cache_fds = MAX_STORAGE_PREP_CACHE_FDS.max(
-        (SHARD_COUNT + 1).saturating_mul(staging.storage_healing_run_limit().saturating_add(1)),
-    );
-    let soft_budget = (process_soft_nofile_limit() / 4).min(max_cache_fds);
+    let soft_budget = (process_soft_nofile_limit() / 4).min(MAX_STORAGE_PREP_CACHE_FDS);
     soft_budget.min(staging.live_available_fd_headroom_including_cached())
 }
 

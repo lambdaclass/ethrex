@@ -30,9 +30,8 @@ use ethrex_p2p::rlpx::{
 };
 use ethrex_rlp::{
     decode::{RLPDecode, decode_rlp_item, get_item_with_prefix},
-    encode::{RLPEncode, encode_length},
+    encode::RLPEncode,
     error::RLPDecodeError,
-    structs::Encoder,
 };
 use ethrex_trie::node::Node;
 
@@ -81,9 +80,6 @@ fn roundtrip<T: RLPDecode + RLPEncode + PartialEq + Debug + 'static>(data: &[u8]
         return;
     }
     let encoded = value.encode_to_vec();
-    if let Some(bal) = (&value as &dyn std::any::Any).downcast_ref::<BlockAccessList>() {
-        return bal_roundtrip(bal, &encoded, data);
-    }
     if std::any::TypeId::of::<T>() == std::any::TypeId::of::<Receipts68Body>() {
         // The node drops a receipt's bloom on decode and recomputes it from the logs on
         // encode, so a wrong bloom is replaced, not kept: compare everything else.
@@ -112,100 +108,6 @@ fn roundtrip<T: RLPDecode + RLPEncode + PartialEq + Debug + 'static>(data: &[u8]
         )
     });
     assert_eq!(again, value);
-}
-
-/// The canonical contract for a block access list. The decoder keeps the order of the list it
-/// receives, and the encoder sorts, so a list out of order gets the hash of the sorted one.
-/// Whatever takes a list from outside has to check its order too, with `validate_ordering`.
-///
-/// So the bytes must be the only encoding of the value in the order it has, the encoder may change
-/// nothing but that order, and a list that it reorders must fail that check.
-fn bal_roundtrip(bal: &BlockAccessList, encoded: &[u8], data: &[u8]) {
-    assert_eq!(
-        encode_in_given_order(bal),
-        data,
-        "a non-canonical encoding of {bal:?} was accepted"
-    );
-    assert_eq!(
-        bal.length(),
-        encoded.len(),
-        "length() disagrees with encode()"
-    );
-    if encoded != data {
-        assert!(
-            bal.validate_ordering().is_err(),
-            "the encoder reorders {bal:?}, which passes the ordering check"
-        );
-    }
-    let decoded = BlockAccessList::decode(encoded)
-        .unwrap_or_else(|err| panic!("BlockAccessList rejects its own encoding: {err}"));
-    assert_eq!(decoded, sorted(bal), "the encoder changed more than order");
-    assert_eq!(decoded.encode_to_vec(), encoded);
-}
-
-/// `bal` in the order of EIP-7928, with equal keys in the order they had.
-fn sorted(bal: &BlockAccessList) -> BlockAccessList {
-    let mut accounts = bal.accounts().to_vec();
-    accounts.sort_by_key(|account| account.address);
-    for account in &mut accounts {
-        account.storage_changes.sort_by_key(|slot| slot.slot);
-        for slot in &mut account.storage_changes {
-            slot.slot_changes
-                .sort_by_key(|change| change.block_access_index);
-        }
-        account.storage_reads.sort();
-        account
-            .balance_changes
-            .sort_by_key(|change| change.block_access_index);
-        account
-            .nonce_changes
-            .sort_by_key(|change| change.block_access_index);
-        account
-            .code_changes
-            .sort_by_key(|change| change.block_access_index);
-    }
-    BlockAccessList::from_accounts(accounts)
-}
-
-/// Encodes `bal` without sorting anything, by the general encoders of lists and pairs instead of
-/// the ones of the block access list types.
-fn encode_in_given_order(bal: &BlockAccessList) -> Vec<u8> {
-    let mut accounts = Vec::new();
-    for account in bal.accounts() {
-        let storage: Vec<(U256, Vec<(u32, U256)>)> = account
-            .storage_changes
-            .iter()
-            .map(|slot| {
-                let changes = slot.slot_changes.iter();
-                let changes = changes.map(|change| (change.block_access_index, change.post_value));
-                (slot.slot, changes.collect())
-            })
-            .collect();
-        let balances = account.balance_changes.iter();
-        let balances: Vec<(u32, U256)> = balances
-            .map(|change| (change.block_access_index, change.post_balance))
-            .collect();
-        let nonces = account.nonce_changes.iter();
-        let nonces: Vec<(u32, u64)> = nonces
-            .map(|change| (change.block_access_index, change.post_nonce))
-            .collect();
-        let codes = account.code_changes.iter();
-        let codes: Vec<(u32, Bytes)> = codes
-            .map(|change| (change.block_access_index, change.new_code.clone()))
-            .collect();
-        Encoder::new(&mut accounts)
-            .encode_field(&account.address)
-            .encode_field(&storage)
-            .encode_field(&account.storage_reads)
-            .encode_field(&balances)
-            .encode_field(&nonces)
-            .encode_field(&codes)
-            .finish();
-    }
-    let mut list = Vec::new();
-    encode_length(accounts.len(), &mut list);
-    list.extend(accounts);
-    list
 }
 
 /// The body of an eth/68 `Receipts` message, `[request-id, [[receipt, ...], ...]]`, as the

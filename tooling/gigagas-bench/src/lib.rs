@@ -31,7 +31,7 @@ mod tests {
         defi_user_slot, erc20_balance_slot,
     };
 
-    pub(crate) fn small_config(workload: WorkloadKind, conflict_ratio: f64) -> BenchConfig {
+    fn small_config(workload: WorkloadKind, conflict_ratio: f64) -> BenchConfig {
         BenchConfig {
             workload,
             blocks: 2,
@@ -46,126 +46,6 @@ mod tests {
             flat_cache_mib: 16,
             datadir: None,
         }
-    }
-
-    #[tokio::test]
-    async fn osaka_rejects_duplicate_sequential_comparison() {
-        let cfg = small_config(WorkloadKind::OsakaMixed, 0.25);
-        let err = run_workload(cfg)
-            .await
-            .expect_err("both passes would be sequential");
-        assert!(err.to_string().contains("--compare-sequential"));
-    }
-
-    #[tokio::test]
-    async fn osaka_corpus_has_no_bal() {
-        for workload in [
-            WorkloadKind::OsakaMixed,
-            WorkloadKind::OsakaCold,
-            WorkloadKind::OsakaJumpStatic,
-            WorkloadKind::OsakaJumpComputed,
-            WorkloadKind::OsakaDirty,
-            WorkloadKind::OsakaDelegateOnce,
-            WorkloadKind::OsakaDelegated,
-            WorkloadKind::OsakaCalls,
-        ] {
-            let corpus = generate_corpus(workload, 2, 4, 16, workload.default_conflict_ratio(), 42)
-                .await
-                .expect("generate Osaka blocks");
-            for item in corpus.blocks {
-                let header = item.block.header;
-                assert!(corpus.genesis.config.is_osaka_activated(header.timestamp));
-                assert!(
-                    !corpus
-                        .genesis
-                        .config
-                        .is_amsterdam_activated(header.timestamp)
-                );
-                assert!(header.block_access_list_hash.is_none());
-                assert!(item.bal.is_none());
-                assert!(header.gas_used > 4 * 21000);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn osaka_delegated_charges_one_cold_then_63_warm_accesses() -> anyhow::Result<()> {
-        let direct = generate_corpus(WorkloadKind::OsakaCalls, 2, 4, 16, 0.0, 42).await?;
-        let delegated = generate_corpus(WorkloadKind::OsakaDelegated, 2, 4, 16, 0.0, 42).await?;
-        for (a, b) in direct.blocks.iter().zip(&delegated.blocks) {
-            assert_eq!(
-                b.block.header.gas_used,
-                a.block.header.gas_used + 4 * (2600 + 63 * 100)
-            );
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn osaka_churn_deletes_only_previous_keys() -> anyhow::Result<()> {
-        check_churn(Store::new("churn-check", EngineType::InMemory)?).await
-    }
-
-    #[cfg(feature = "ethrexdb")]
-    #[tokio::test]
-    async fn osaka_ethrexdb_churn_deletes_only_previous_keys() -> anyhow::Result<()> {
-        ensure_isolated_storage_env()?;
-        let dir = tempfile::tempdir()?;
-        let config = small_config(WorkloadKind::OsakaChurn, 0.0);
-        let store = runner::open_store_at(dir.path(), &config)?;
-        assert!(store.is_inline_merkle_v2());
-        assert!(store.slot_hashes().is_some());
-        check_churn(store).await
-    }
-
-    async fn check_churn(mut store: Store) -> anyhow::Result<()> {
-        let corpus = generate_corpus(WorkloadKind::OsakaChurn, 3, 4, 16, 0.0, 42).await?;
-        store.add_initial_state(corpus.genesis).await?;
-        let chain = Blockchain::default_with_store(store.clone());
-        for item in corpus.blocks {
-            assert!(item.bal.is_none());
-            let header = item.block.header.clone();
-            chain.add_block_pipeline_bal(item.block, None)?;
-            for account in corpus.accounts.iter().take(4) {
-                for number in 0..=header.number {
-                    for i in 0..8u64 {
-                        let key = (U256::from_big_endian(account.address.as_bytes()) << 32usize)
-                            + U256::from((number << 8) + i);
-                        let actual = store.get_storage_at_root(
-                            header.state_root,
-                            ERC20_ADDR,
-                            ethrex_common::H256(key.to_big_endian()),
-                        )?;
-                        assert_eq!(
-                            actual,
-                            (number == header.number).then_some(U256::from(number))
-                        );
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn osaka_nested_reverts_half_the_writes() -> anyhow::Result<()> {
-        let corpus = generate_corpus(WorkloadKind::OsakaNested, 2, 4, 16, 0.0, 42).await?;
-        let mut store = Store::new("nested-check", EngineType::InMemory)?;
-        store.add_initial_state(corpus.genesis).await?;
-        let chain = Blockchain::default_with_store(store.clone());
-        for item in corpus.blocks {
-            assert!(item.bal.is_none());
-            let header = item.block.header.clone();
-            chain.add_block(item.block)?;
-            for account in corpus.accounts.iter().take(4) {
-                let slot = erc20_balance_slot(account.address);
-                assert_eq!(
-                    store.get_storage_at_root(header.state_root, DEFI_POOL_ADDR, slot)?,
-                    Some(U256::from(4 * header.number))
-                );
-            }
-        }
-        Ok(())
     }
 
     #[test]

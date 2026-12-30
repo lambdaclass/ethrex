@@ -223,7 +223,6 @@ pub struct BlockEnvReads {
     pub used_timestamp: bool,
     pub used_prevrandao: bool,
     pub used_gaslimit: bool,
-    pub used_slot_number: bool,
 }
 
 /// The state a transaction read: each account and storage slot as the transaction first found
@@ -251,8 +250,7 @@ pub struct TxReads {
     /// Addresses that triggered an OutOfGas on a cold-access gas check before `get_account`
     /// ran (EIP-3651 soundness guard for pre-slot warming when `header.coinbase != env.coinbase`).
     pub cold_checked_addresses: SeededHashSet<Address>,
-    /// Block-header environment fields read via `COINBASE`, `TIMESTAMP`, `PREVRANDAO`, `GASLIMIT`,
-    /// or `SLOTNUM`.
+    /// Block-header environment fields read via `COINBASE`, `TIMESTAMP`, `PREVRANDAO`, or `GASLIMIT`.
     pub env: BlockEnvReads,
 }
 

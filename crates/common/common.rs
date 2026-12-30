@@ -9,8 +9,6 @@ pub mod types;
 pub mod validation;
 pub use bytes::Bytes;
 pub mod base64;
-#[cfg(feature = "bench-profile")]
-pub mod bench_profile;
 pub mod errors;
 pub mod evm;
 pub mod fd_limit;

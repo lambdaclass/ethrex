@@ -266,9 +266,6 @@ impl OpcodeHandler for OpSlotNumHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::SLOTNUM)?;
 
-        if let Some(reads) = vm.db.tx_reads.as_mut() {
-            reads.env.used_slot_number = true;
-        }
         vm.current_call_frame.stack.push(vm.env.slot_number)?;
 
         Ok(OpcodeResult::Continue)

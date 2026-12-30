@@ -50,7 +50,6 @@ secp256k1.workspace = true
 path = "./blockchain.rs"
 
 [features]
-bench-profile = ["ethrex-common/bench-profile", "ethrex-vm/bench-profile"]
 default = ["secp256k1", "rayon", "nightly-tco"]
 rayon = ["ethrex-vm/rayon"]
 secp256k1 = ["ethrex-common/secp256k1", "ethrex-vm/secp256k1"]

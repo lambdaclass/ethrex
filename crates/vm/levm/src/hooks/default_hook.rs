@@ -234,7 +234,7 @@ impl Hook for DefaultHook {
         // (9) SENDER_NOT_EOA
         if !vm.env.disable_sender_eoa_check && sender_code_hash != *EMPTY_KECCAK_HASH {
             let code = vm.db.get_code(sender_code_hash)?;
-            validate_sender(sender_address, code.code(), vm.env.config.fork)?;
+            validate_sender(sender_address, code.code())?;
         }
 
         // (10) GAS_ALLOWANCE_EXCEEDED
@@ -317,9 +317,8 @@ impl Hook for DefaultHook {
                         None
                     } else {
                         let code = vm.db.get_code(recipient_code_hash)?.code_bytes();
-                        let fork = vm.env.config.fork;
-                        if code_has_delegation(&code, fork)? {
-                            Some(get_authorized_address_from_code(&code, fork)?)
+                        if code_has_delegation(&code)? {
+                            Some(get_authorized_address_from_code(&code)?)
                         } else {
                             None
                         }
@@ -998,9 +997,8 @@ pub fn validate_type_4_tx(vm: &mut VM<'_>) -> Result<(), VMError> {
     vm.eip7702_set_access_code()
 }
 
-/// EIP-3607: rejects a sender with code, unless the code is an EIP-7702 delegation (Prague+).
-pub fn validate_sender(sender_address: Address, code: &[u8], fork: Fork) -> Result<(), VMError> {
-    if !code.is_empty() && !code_has_delegation(code, fork)? {
+pub fn validate_sender(sender_address: Address, code: &[u8]) -> Result<(), VMError> {
+    if !code.is_empty() && !code_has_delegation(code)? {
         return Err(TxValidationError::SenderNotEOA(sender_address).into());
     }
     Ok(())

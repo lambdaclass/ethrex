@@ -30,11 +30,7 @@ use ethrex_common::types::{
     AccountState, AuthorizationTuple, Block, BlockBody, BlockHeader, EIP1559Transaction,
     EIP2930Transaction, EIP4844Transaction, EIP7702Transaction, FeeTokenTransaction, ForkId,
     FrameTransaction, LegacyTransaction, Log, P2PTransaction, Receipt, ReceiptWithBloom,
-    Transaction, TxType, Withdrawal, WrappedEIP4844Transaction,
-    block_access_list::{
-        AccountChanges, BalanceChange, BlockAccessList, CodeChange, NonceChange, SlotChange,
-        StorageChange,
-    },
+    Transaction, TxType, Withdrawal, WrappedEIP4844Transaction, block_access_list::BlockAccessList,
 };
 use ethrex_common::types::{BYTES_PER_BLOB, BlobsBundle, TxKind};
 use ethrex_fuzz::{
@@ -270,39 +266,6 @@ fn main() {
     rlp_seed!(rlp, "default", AccountState, Default::default());
     rlp_seed!(rlp, "default", ForkId, Default::default());
     rlp_seed!(rlp, "default", BlockAccessList, Default::default());
-    // Every nested list filled, with values and lists on both sides of the 55-byte limit of a
-    // short RLP item: the encoder adds up the lengths of all levels from their fields.
-    let account = |byte: u8, code_len: usize| {
-        AccountChanges::new(Address::repeat_byte(byte))
-            .with_storage_changes(vec![
-                SlotChange::with_changes(U256::one(), vec![StorageChange::new(0, U256::zero())]),
-                SlotChange::with_changes(
-                    U256::MAX,
-                    vec![
-                        StorageChange::new(127, U256::from(128)),
-                        StorageChange::new(u32::MAX, U256::MAX),
-                    ],
-                ),
-            ])
-            .with_storage_reads(vec![U256::zero(), U256::from(127), U256::from(128)])
-            .with_balance_changes(vec![BalanceChange::new(1, U256::MAX)])
-            .with_nonce_changes(vec![
-                NonceChange::new(1, 1),
-                NonceChange::new(128, u64::MAX),
-            ])
-            .with_code_changes(vec![CodeChange::new(2, vec![0x5b; code_len].into())])
-    };
-    rlp_seed!(
-        rlp,
-        "nested",
-        BlockAccessList,
-        BlockAccessList::from_accounts(vec![
-            account(0x11, 0),
-            account(0x22, 55),
-            account(0x33, 56),
-            AccountChanges::new(Address::repeat_byte(0x44)),
-        ])
-    );
     let log = Log {
         address: H160::from_low_u64_be(0xdead),
         topics: vec![H256::repeat_byte(0xdd), H256::repeat_byte(0x01)],
@@ -603,6 +566,8 @@ fn rpc_params(method: &str, chain: &Chain) -> Vec<String> {
     );
     let root = format!(r#""{beacon_root}""#);
     let one = |param: String| vec![format!("[{param}]")];
+    // One of the pairs of the harness's quote engine.
+    let trade = r#""tokenIn":"0x0000000000000000000000000000000000000000","tokenOut":"0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48","amountIn":"0xde0b6b3a7640000""#;
     match method {
         "eth_chainId"
         | "eth_syncing"
@@ -770,6 +735,18 @@ fn rpc_params(method: &str, chain: &Chain) -> Vec<String> {
         "admin_addPeer" => Vec::new(),
         "web3_sha3" => one(r#""0x68656c6c6f""#.into()),
         "txpool_contentFrom" => one(format!(r#""{sender}""#)),
+        "quote_pools" => vec!["[]".into()],
+        "quote_exactInput" => one(format!("{{{trade}}}")),
+        "quote_route" => vec![
+            format!(r#"[{{{trade},"legCost":"0x1","makers":true}}]"#),
+            format!(r#"[{{{trade},"gasPrice":"0x1","after":"pending"}}]"#),
+        ],
+        "quote_swap" => vec![
+            format!(
+                r#"[{{{trade},"sender":"{sender}","slippageBps":50,"deadline":4294967295,"makers":true}}]"#
+            ),
+            format!(r#"[{{{trade},"recipient":"{sender}","after":["{tx_hash}"]}}]"#),
+        ],
         other => panic!("no seed parameters for {other}: add them to rpc_params"),
     }
 }

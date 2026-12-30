@@ -3920,10 +3920,6 @@ struct FcuCommitContext {
     /// completes without a stream-aware transition callback (e.g. full/snap sync, raw
     /// `apply_fork_choice`, or an indeterminate commit outcome) so Streams fails closed.
     stream_external_commit_hook: Arc<StreamExternalCommitHook>,
-    /// Canonical rows of the chain that is being downloaded.
-    early_rows: canonical_staging::EarlyRows,
-    /// [`Store::read_only_head_ceiling`].
-    canonical_ceiling: Arc<AtomicU64>,
 }
 
 impl FcuCommitContext {
@@ -3958,46 +3954,12 @@ impl FcuCommitContext {
     /// Deletes canonical rows above the head after a publication that failed or moved the head far
     /// down. If that fails too, canonical reads and updates stop until a restart deletes them.
     fn discard_staged_canonical_rows(&self) {
-        self.discard_staged_canonical_rows_locked(&mut self.early_rows.lock());
-    }
-
-    /// After startup moved the head to `head`. Rows restored for the old one do not follow it.
-    fn startup_moved_head(&self, head: BlockNumber) {
-        let mut early = self.early_rows.lock();
-        if self.canonical_ceiling.load(Ordering::Acquire) != canonical_staging::NO_CEILING {
-            *early = None;
-            self.canonical_ceiling.store(head, Ordering::Release);
-        }
-    }
-
-    /// After a publication failed. Rows staged while the chain is downloaded stay, unless it had
-    /// taken them already.
-    fn discard_rows_of_failed_publication(&self, early: &mut Option<canonical_staging::EarlyRun>) {
-        if early.is_none() {
-            self.discard_staged_canonical_rows_locked(early);
-        }
-    }
-
-    fn discard_staged_canonical_rows_locked(
-        &self,
-        early: &mut Option<canonical_staging::EarlyRun>,
-    ) {
-        *early = None;
-        match canonical_staging::discard(self.backend.as_ref()) {
-            Ok(discarded) => {
-                if discarded > 0 {
-                    self.canonical.clear_hashes();
-                }
-                self.canonical_ceiling
-                    .store(canonical_staging::NO_CEILING, Ordering::Release);
-            }
-            Err(err) => {
-                self.fcu_state_indeterminate.store(true, Ordering::SeqCst);
-                error!(
-                    %err,
-                    "Failed to delete canonical rows above the head; restart required to delete them"
-                );
-            }
+        if let Err(err) = canonical_staging::discard(self.backend.as_ref()) {
+            self.fcu_state_indeterminate.store(true, Ordering::SeqCst);
+            error!(
+                %err,
+                "Failed to delete canonical rows above the head; restart required to delete them"
+            );
         }
     }
 
@@ -4017,13 +3979,7 @@ impl FcuCommitContext {
         } else if let Some(cached) = self.canonical.get(target) {
             Some(cached)
         } else {
-            read_canonical_block_hash(
-                self.backend.as_ref(),
-                &self.canonical_ceiling,
-                &self.canonical,
-                target,
-                last.number,
-            )?
+            read_canonical_block_hash(self.backend.as_ref(), &self.canonical, target, last.number)?
         };
         let Some(hash) = hash else {
             return Ok(None);
@@ -4191,7 +4147,6 @@ impl FcuCommitContext {
         retire_stashed_accepted: Option<BlockHash>,
         commit_attempted: &mut bool,
         prev_durable_latest: &mut BlockNumber,
-        early: &mut Option<canonical_staging::EarlyRun>,
     ) -> Result<u64, StoreError> {
         let db = &self.backend;
         let journal_pruning_paused = &self.journal_pruning_paused;
@@ -4430,39 +4385,13 @@ impl FcuCommitContext {
             //
             // Rows up to the head are replaced together with it. If they alone are more than a
             // batch may hold, it is refused as a whole.
-            //
-            // Rows staged while the chain was downloaded need not be written again.
-            let reused = canonical_staging::take_early(
-                db.as_ref(),
-                early,
-                latest,
-                head_number,
-                new_canonical_blocks
-                    .iter()
-                    .chain(std::iter::once((head_number, head_hash))),
-            )?;
-            let staged =
-                reused.is_some() || new_canonical_blocks.len() > canonical_staging::batch_rows();
+            let staged = new_canonical_blocks.len() > canonical_staging::batch_rows();
             if staged {
-                let started = std::time::Instant::now();
-                let written = reused.map_or(latest, |rows| rows.last);
-                let missing = new_canonical_blocks
+                let above_head = new_canonical_blocks
                     .iter()
-                    .filter(|(number, _)| *number > written);
+                    .filter(|(number, _)| *number > latest);
                 // On any error from here on, the caller deletes what was staged.
-                if reused.is_some() {
-                    canonical_staging::extend(db.as_ref(), reused, None, missing)?;
-                } else {
-                    *early = None;
-                    canonical_staging::stage(db.as_ref(), missing)?;
-                }
-                info!(
-                    head_number,
-                    staged_early = written - latest,
-                    staged_now = head_number.saturating_sub(written),
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "Staged the canonical rows of a publication"
-                );
+                canonical_staging::stage(db.as_ref(), above_head)?;
             }
 
             let mut txn = db.begin_write()?;
@@ -4479,12 +4408,7 @@ impl FcuCommitContext {
                 txn.put(CANONICAL_BLOCK_HASHES, &head_key, &head_value)?;
             }
 
-            canonical_staging::truncate(db.as_ref(), txn.as_mut(), head_number, latest)?;
-            if head_number > latest
-                && self.canonical_ceiling.load(Ordering::Acquire) != canonical_staging::NO_CEILING
-            {
-                canonical_staging::forget_early(txn.as_mut())?;
-            }
+            canonical_staging::truncate(txn.as_mut(), head_number, latest)?;
 
             let head_key = head_number.to_le_bytes();
             let head_value = encode_h256_rlp_stack(head_hash);
@@ -4647,21 +4571,8 @@ impl FcuCommitContext {
             drop(marker_publish_guard);
             drop(_marker_lock);
             crash_point!(ForkchoiceAfterWrite, Some(head_number), detail);
-            if staged {
-                self.canonical_ceiling
-                    .store(canonical_staging::NO_CEILING, Ordering::Release);
-            } else if self.canonical_ceiling.load(Ordering::Acquire)
-                != canonical_staging::NO_CEILING
-            {
-                // The head moved without the rows staged above the old one.
-                self.canonical_ceiling.store(head_number, Ordering::Release);
-                if head_number != latest {
-                    // Some of them were replaced, or are deleted when the head moves back.
-                    *early = None;
-                }
-            }
             if canonical_staging::defers_truncation(head_number, latest) {
-                self.discard_staged_canonical_rows_locked(early);
+                self.discard_staged_canonical_rows();
             }
             let epoch = if new_canonical_blocks.len() > CANONICAL_HASH_SLOTS {
                 canonical.clear_hashes();
@@ -4782,10 +4693,9 @@ pub struct Store {
     /// opportunistic read-path write backfills, and shutdown flushes; paired with
     /// [`crate::ReadOnlyBackend`] so all mutations fail closed.
     read_only: bool,
-    /// Canonical block-number visibility ceiling for read-only mounts (`u64::MAX` during startup
-    /// hydration; set to the verified durable head height once `open_read_only_inner` commits
-    /// `latest_block_header`). On writable stores `u64::MAX`, or the head while there may be
-    /// canonical rows above it (see [`canonical_staging::EarlyRows`]).
+    /// Canonical block-number visibility ceiling for read-only mounts (`u64::MAX` on writable
+    /// stores and during startup hydration; set to the verified durable head height once
+    /// `open_read_only_inner` commits `latest_block_header`).
     read_only_head_ceiling: Arc<AtomicU64>,
     /// Chain configuration (fork schedule, chain ID, etc.).
     chain_config: Arc<ChainConfig>,
@@ -5812,6 +5722,7 @@ impl Store {
         // of them before the caller, once this returns, records how far the download got.
         let mut txn = self.backend.begin_write()?;
         let (mut rows, mut bytes) = (0, 0);
+        let mut kept = Vec::new();
 
         for header in block_headers {
             if rows >= canonical_staging::batch_rows() || bytes >= canonical_staging::BATCH_BYTES {
@@ -5820,6 +5731,12 @@ impl Store {
             }
             let block_hash = header.hash();
             let block_number = header.number;
+            // One with a damaged number is kept at that height.
+            let recent = self.recent_headers.get(block_number, &block_hash);
+            let by_hash = self.recent_headers.get_by_hash(&block_hash);
+            for header in [recent, by_hash].into_iter().flatten() {
+                kept.push((header.number, block_hash));
+            }
             let hash_key = block_hash.encode_to_vec();
             let header_value = BlockHeaderRLP::from(header).into_vec();
 
@@ -5831,6 +5748,10 @@ impl Store {
             bytes += 2 * hash_key.len() + header_value.len() + number_key.len();
         }
         txn.commit()?;
+        // The header that was in the database before can have been a damaged one.
+        for (number, hash) in kept {
+            self.recent_headers.remove(number, &hash);
+        }
         Ok(())
     }
 
@@ -5847,61 +5768,6 @@ impl Store {
         tokio::task::spawn_blocking(move || store.add_block_headers_sync(block_headers))
             .await
             .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
-    }
-
-    /// Writes the canonical rows of blocks that a snap sync is going to publish, `hashes` from
-    /// `first` on, while it is still downloading. They must be linked to each other and to those
-    /// passed before. Nothing sees them until the publication, which then has fewer to write.
-    ///
-    /// `parent` is the parent of the first one. The headers must be stored already, as a sync that
-    /// resumes after a restart takes these rows as proof that they are and that they are linked
-    /// ([`Self::staged_canonical_hashes`]). Rows passed before may be repeated.
-    ///
-    /// Returns `false` if the rows do not follow the head or those passed before. Then the
-    /// publication writes them.
-    pub fn stage_canonical_hashes(
-        &self,
-        first: BlockNumber,
-        parent: BlockHash,
-        hashes: &[BlockHash],
-    ) -> Result<bool, StoreError> {
-        self.check_fcu_state_determinate()?;
-        let ctx = &self.fcu_commit_ctx;
-        ctx.early_rows.stage(
-            self.backend.as_ref(),
-            &ctx.canonical_ceiling,
-            first,
-            parent,
-            hashes,
-        )
-    }
-
-    /// Deletes the rows of [`Self::stage_canonical_hashes`], after a chain with them turned out not
-    /// to be stored completely, so that the next attempt checks every header. Blocks while it does.
-    pub fn discard_staged_canonical_hashes(&self) -> Result<(), StoreError> {
-        self.fcu_commit_ctx.discard_staged_canonical_rows();
-        self.check_canonical_rows_deleted()
-    }
-
-    /// The highest block passed to [`Self::stage_canonical_hashes`], also by an earlier process.
-    pub fn staged_canonical_tip(&self) -> Option<(BlockNumber, BlockHash)> {
-        self.fcu_commit_ctx.early_rows.tip()
-    }
-
-    /// The chain passed to [`Self::stage_canonical_hashes`], also by an earlier process, up to
-    /// block `number`, if that is the block `hash`: its first height, one above the canonical head,
-    /// and its hashes by ascending height. `None` if the rows do not have that block.
-    ///
-    /// Reads all rows once, tens of millions on Mainnet, so call it on a blocking thread.
-    pub fn staged_canonical_hashes(
-        &self,
-        number: BlockNumber,
-        hash: BlockHash,
-    ) -> Result<Option<(BlockNumber, Vec<BlockHash>)>, StoreError> {
-        self.check_fcu_state_determinate()?;
-        self.fcu_commit_ctx
-            .early_rows
-            .up_to(self.backend.as_ref(), number, hash)
     }
 
     /// Obtain canonical block header
@@ -6021,9 +5887,6 @@ impl Store {
                             ));
                         }
                         for ((_, index), value) in missing.into_iter().zip(values) {
-                            if self.exceeds_read_only_head_ceiling(rows[index].0) {
-                                continue;
-                            }
                             rows[index].1 = value.and_then(|bytes| {
                                 bytes
                                     .map(|raw| H256::decode(&raw).map_err(StoreError::from))
@@ -6104,9 +5967,6 @@ impl Store {
             block_number.to_le_bytes().as_slice(),
             &mut |bytes| canonical_hash = Some(H256::decode(bytes)),
         )?;
-        if self.exceeds_read_only_head_ceiling(block_number) {
-            return Ok(None);
-        }
         Ok(canonical_hash.transpose()?)
     }
 
@@ -6349,7 +6209,7 @@ impl Store {
         let backend = self.backend.clone();
         let fcu_state_indeterminate = self.fcu_state_indeterminate.clone();
         let fcu_commit_gen = self.fcu_commit_gen.clone();
-        let ceiling = self.read_only_head_ceiling.clone();
+        let read_only_ceiling = self.read_only_head_ceiling_opt();
         tokio::task::spawn_blocking(move || {
             let (txn, hashes) =
                 read_canonical_under_fcu_gen(&fcu_state_indeterminate, &fcu_commit_gen, || {
@@ -6357,11 +6217,15 @@ impl Store {
                     let txn = backend.begin_history_read()?;
                     let mut hashes: Vec<Option<BlockHash>> = Vec::with_capacity(numbers.len());
                     for number in numbers {
+                        if read_only_ceiling.is_some_and(|ceiling| number > ceiling) {
+                            hashes.push(None);
+                            continue;
+                        }
                         let hash = txn
                             .get(CANONICAL_BLOCK_HASHES, number.to_le_bytes().as_slice())?
                             .map(|bytes| H256::decode(bytes.as_slice()))
                             .transpose()?;
-                        hashes.push(hash.filter(|_| !above_ceiling(&ceiling, number)));
+                        hashes.push(hash);
                     }
                     Ok((txn, hashes))
                 })?;
@@ -6710,10 +6574,15 @@ impl Store {
         let db = self.backend.clone();
         let fcu_state_indeterminate = self.fcu_state_indeterminate.clone();
         let fcu_commit_gen = self.fcu_commit_gen.clone();
-        let ceiling = self.read_only_head_ceiling.clone();
+        let read_only_ceiling = self.read_only_head_ceiling_opt();
         tokio::task::spawn_blocking(move || {
             read_canonical_under_fcu_gen(&fcu_state_indeterminate, &fcu_commit_gen, || {
-                canonical_transaction_location(db.as_ref(), transaction_hash, &buffered, &ceiling)
+                canonical_transaction_location(
+                    db.as_ref(),
+                    transaction_hash,
+                    &buffered,
+                    read_only_ceiling,
+                )
             })
         })
         .await
@@ -6732,12 +6601,13 @@ impl Store {
         if let Some(location) = self.location_on_buffered_head_chain(&buffered)? {
             return Ok(Some(location));
         }
+        let read_only_ceiling = self.read_only_head_ceiling_opt();
         read_canonical_under_fcu_gen(&self.fcu_state_indeterminate, &self.fcu_commit_gen, || {
             canonical_transaction_location(
                 self.backend.as_ref(),
                 transaction_hash,
                 &buffered,
-                &self.read_only_head_ceiling,
+                read_only_ceiling,
             )
         })
     }
@@ -7960,7 +7830,6 @@ impl Store {
             return Ok(Some(hash));
         }
         let backend = self.backend.clone();
-        let ceiling = self.read_only_head_ceiling.clone();
         let canonical = self.canonical.clone();
         let fcu_state_indeterminate = self.fcu_state_indeterminate.clone();
         let fcu_commit_gen = self.fcu_commit_gen.clone();
@@ -7973,8 +7842,7 @@ impl Store {
             let (epoch, hash) =
                 read_canonical_under_fcu_gen(&fcu_state_indeterminate, &fcu_commit_gen, || {
                     let epoch = canonical.epoch();
-                    let hash =
-                        read_canonical_block_hash_raw(backend.as_ref(), &ceiling, block_number)?;
+                    let hash = read_canonical_block_hash_raw(backend.as_ref(), block_number)?;
                     Ok((epoch, hash))
                 })?;
             if let Some(hash) = hash
@@ -8263,28 +8131,6 @@ impl Store {
         Ok(())
     }
 
-    /// Commits a batch that moves the head at startup. If that fails, the head may have moved all
-    /// the same, without what follows it, so this store must not be used any more.
-    fn commit_startup_head(&self, tx: &mut dyn StorageWriteBatch) -> Result<(), StoreError> {
-        let committed = tx.commit();
-        #[cfg(test)]
-        let committed = committed.and_then(|()| {
-            if FAIL_AFTER_STARTUP_COMMIT.with(|fail| fail.take()) {
-                return Err(StoreError::Custom("injected commit failure".to_string()));
-            }
-            Ok(())
-        });
-        if committed.is_err() {
-            self.fcu_state_indeterminate.store(true, Ordering::SeqCst);
-        }
-        committed
-    }
-
-    /// Fails if a write of this store may or may not have reached the disk. Only a restart tells.
-    pub fn check_writes_determinate(&self) -> Result<(), StoreError> {
-        self.check_fcu_state_determinate()
-    }
-
     fn check_fcu_state_determinate(&self) -> Result<(), StoreError> {
         check_canonical_state_determinate(&self.fcu_state_indeterminate, &self.trie_commits)
     }
@@ -8511,7 +8357,8 @@ impl Store {
                             .fkv_legacy_storage_reads_allowed
                             .store(false, Ordering::SeqCst);
                         store.fkv_complete.store(false, Ordering::SeqCst);
-                        store.fkv_rebuild_required.store(true, Ordering::SeqCst);
+                        store.fkv_rebuild_required
+                            .store(!store.is_inline_merkle_v2(), Ordering::SeqCst);
                         if let Ok(mut lw) = store.last_computed_flatkeyvalue.write() {
                             *lw = Vec::new();
                         }
@@ -8542,7 +8389,8 @@ impl Store {
                             .fkv_legacy_storage_reads_allowed
                             .store(false, Ordering::SeqCst);
                         store.fkv_complete.store(false, Ordering::SeqCst);
-                        store.fkv_rebuild_required.store(true, Ordering::SeqCst);
+                        store.fkv_rebuild_required
+                            .store(!store.is_inline_merkle_v2(), Ordering::SeqCst);
                         store
                             .deep_reorg_marker_active
                             .store(false, Ordering::SeqCst);
@@ -8773,7 +8621,6 @@ impl Store {
             let mut commit_attempted = false;
             let mut prev_durable_latest = 0;
             let _v2_branch_guard = ctx.backend.lock_v2_branch_mutation()?;
-            let mut early = ctx.early_rows.lock();
             ctx.forkchoice_update_inner_with_sync(
                 &entries,
                 head_number,
@@ -8786,7 +8633,6 @@ impl Store {
                 None,
                 &mut commit_attempted,
                 &mut prev_durable_latest,
-                &mut early,
             )
         })
         .await
@@ -9042,6 +8888,22 @@ impl Store {
             .await
     }
 
+    /// [`Self::set_latest_valid_ancestor`] for several blocks that share it, in one write.
+    pub async fn set_latest_valid_ancestors(
+        &self,
+        bad_blocks: impl IntoIterator<Item = BlockHash>,
+        latest_valid: BlockHash,
+    ) -> Result<(), StoreError> {
+        let value = latest_valid.encode_to_vec();
+        let rows = bad_blocks
+            .into_iter()
+            .map(|hash| (hash.as_bytes().to_vec(), value.clone()))
+            .collect();
+        // Before the write, as above.
+        self.has_invalid_chains.store(true, Ordering::Release);
+        self.write_batch_async(INVALID_CHAINS, rows).await
+    }
+
     /// Returns the latest valid ancestor hash for a given invalid block hash.
     /// Used to provide `latest_valid_hash` in the Engine API when processing invalid payloads.
     pub async fn get_latest_valid_ancestor(
@@ -9165,11 +9027,7 @@ impl Store {
             &self.fcu_commit_gen,
             || {
                 let epoch = self.canonical.epoch();
-                let hash = read_canonical_block_hash_raw(
-                    self.backend.as_ref(),
-                    &self.read_only_head_ceiling,
-                    block_number,
-                )?;
+                let hash = read_canonical_block_hash_raw(self.backend.as_ref(), block_number)?;
                 Ok((epoch, hash))
             },
         )?;
@@ -9689,6 +9547,12 @@ impl Store {
     /// Current head `(block_number, block_hash, state_root)` of this Format v2 inline-Merkle backend.
     pub fn inline_merkle_v2_head_block(&self) -> Option<(u64, H256, H256)> {
         self.backend.inline_merkle_v2_head_block()
+    }
+
+    /// The last block in the journal at `path`, `None` if it has none. Neither attaches nor changes
+    /// the journal, whose blocks can be ahead of the chain after a crash.
+    pub fn last_block_in_l2_journal(&self, path: &Path) -> Result<Option<BlockNumber>, StoreError> {
+        self.backend.last_block_in_l2_journal(path)
     }
 
     /// Attaches the journal at `path`, and returns the blocks in it that are after the state's
@@ -10230,10 +10094,7 @@ impl Store {
                 &encode_h256_rlp_stack(*h),
             )?;
         }
-        canonical_staging::truncate(self.backend.as_ref(), tx.as_mut(), target_num, rocks_latest)?;
-        if target_num != rocks_latest {
-            canonical_staging::forget_early(tx.as_mut())?;
-        }
+        canonical_staging::truncate(tx.as_mut(), target_num, rocks_latest)?;
         tx.put(
             CANONICAL_BLOCK_HASHES,
             &target_num.to_le_bytes(),
@@ -10269,10 +10130,7 @@ impl Store {
         {
             write_flushed_upto(tx.as_mut(), target_num)?;
         }
-        self.commit_startup_head(tx.as_mut())?;
-        if target_num != rocks_latest {
-            self.fcu_commit_ctx.startup_moved_head(target_num);
-        }
+        tx.commit()?;
 
         if let Some(flushed) = current_flushed
             && flushed > target_num
@@ -12048,18 +11906,15 @@ impl Store {
         allow_disk_root_cache: bool,
         read_only: bool,
     ) -> Result<Self, StoreError> {
-        let (early_rows, early_rows_ceiling) = if read_only {
-            Default::default()
-        } else {
-            let (rows, head, discarded) = canonical_staging::EarlyRows::restore(backend.as_ref())?;
+        if !read_only {
+            let discarded = canonical_staging::discard(backend.as_ref())?;
             if discarded > 0 {
                 warn!(
                     discarded,
                     "Deleted canonical rows above the head, left by an interrupted publication"
                 );
             }
-            (rows, head)
-        };
+        }
         debug!("Initializing Store with {commit_threshold} in-memory diff-layers");
         let (fkv_tx, fkv_rx) = std::sync::mpsc::sync_channel(0);
         let persist_cap = persist_channel_capacity.max(1); // clamp: 0 would be a rendezvous channel
@@ -12222,9 +12077,6 @@ impl Store {
         // Explicit checkpoints, flushes and database copies respect the blocks held for
         // commits too, not only the checkpoints this worker asks for.
         backend.set_inline_merkle_v2_extended_blocks(checkpoint_worker.extended_blocks_source());
-        let canonical_ceiling = Arc::new(AtomicU64::new(
-            early_rows_ceiling.unwrap_or(canonical_staging::NO_CEILING),
-        ));
         let fcu_commit_ctx = Arc::new(FcuCommitContext {
             backend: backend.clone(),
             latest_block_header: latest_block_header.clone(),
@@ -12252,8 +12104,6 @@ impl Store {
             v2_validated_blocks: v2_validated_blocks.clone(),
             checkpoint_worker: checkpoint_worker.clone(),
             stream_external_commit_hook,
-            early_rows,
-            canonical_ceiling: canonical_ceiling.clone(),
         });
         let mut store = Self {
             db_path: Arc::new(db_path),
@@ -12267,7 +12117,7 @@ impl Store {
             backend,
             uses_cow_snapshots: true,
             read_only,
-            read_only_head_ceiling: canonical_ceiling,
+            read_only_head_ceiling: Arc::new(AtomicU64::new(u64::MAX)),
             chain_config: Arc::new(ChainConfig::default()),
             latest_block_header,
             recent_headers,
@@ -12375,6 +12225,10 @@ impl Store {
             // Wait for the first Continue to start generation
             loop {
                 match rx.recv() {
+                    // EthrexDB keeps the flat entries itself, and there is nothing to generate. A
+                    // publication sends this without asking.
+                    Ok(FKVGeneratorControlMessage::Continue)
+                        if backend_clone.is_inline_merkle_v2() => {}
                     Ok(FKVGeneratorControlMessage::Continue) => {
                         fkv_active_clone.store(true, Ordering::SeqCst);
                         break;
@@ -15125,8 +14979,6 @@ impl Store {
                 // concurrent block execution holding `v2_branch_lock` and performing an uncached
                 // canonical lookup (`read_canonical_under_fcu_gen`) can never form a lock cycle.
                 let _v2_branch_guard = ctx.backend.lock_v2_branch_mutation()?;
-                // Wait for a batch of canonical rows that is being staged before reads have to wait.
-                let mut early = ctx.early_rows.lock();
                 // Bracket `txn.commit()`, ambiguous-commit snapshot reconciliation, and in-memory
                 // canonical cache publication with an odd `fcu_commit_gen` so concurrent DB
                 // canonical reads wait for reconciliation to complete and fail closed if
@@ -15144,7 +14996,6 @@ impl Store {
                     retire_stashed_accepted,
                     &mut commit_attempted,
                     &mut prev_durable_latest,
-                    &mut early,
                 ) {
                     Ok(epoch) => epoch,
                     Err(err) => {
@@ -15283,12 +15134,12 @@ impl Store {
                         match reconcile {
                             CommitReconcile::ConfirmedLanded => {
                                 // A head that moved far down left its old rows for afterwards.
-                                ctx.discard_staged_canonical_rows_locked(&mut early);
+                                ctx.discard_staged_canonical_rows();
                                 ctx.canonical.set_forkchoice_numbers(safe, finalized);
                                 ctx.canonical.epoch()
                             }
                             CommitReconcile::ConfirmedNotLanded => {
-                                ctx.discard_rows_of_failed_publication(&mut early);
+                                ctx.discard_staged_canonical_rows();
                                 return Err(err);
                             }
                             CommitReconcile::Indeterminate(read_err) => {
@@ -18875,9 +18726,6 @@ impl Store {
                     decoded = Some(H256::decode(bytes).map_err(StoreError::from));
                 },
             )?;
-            if self.exceeds_read_only_head_ceiling(block_number) {
-                return Ok(None);
-            }
             decoded.transpose()
         })
     }
@@ -21309,7 +21157,7 @@ impl Store {
                 // metadata above the recovered durable head.
                 let latest_key = chain_data_key(ChainDataIndex::LatestBlockNumber);
                 tx.put(CHAIN_DATA, &latest_key, &head.to_le_bytes())?;
-                canonical_staging::truncate(self.backend.as_ref(), tx.as_mut(), head, latest)?;
+                canonical_staging::truncate(tx.as_mut(), head, latest)?;
             }
             if let Some(s) = clamped_safe {
                 tx.put(
@@ -21331,7 +21179,7 @@ impl Store {
             #[cfg(any(test, feature = "testing"))]
             let detail = || format!("reanchor={reanchor} prev_latest={latest}");
             crash_point!(AnchorBeforeWrite, Some(head), detail);
-            let committed = self.commit_startup_head(tx.as_mut());
+            let committed = tx.commit();
             // The stored latest number and truncated suffix may have moved: drop cached
             // canonical entries in `(head + 1)..=latest`.
             if reanchor {
@@ -21346,9 +21194,6 @@ impl Store {
                 buf.reset_flushed_upto(head);
             }
             crash_point!(AnchorAfterWrite, Some(head), detail);
-            if reanchor && head != latest {
-                self.fcu_commit_ctx.startup_moved_head(head);
-            }
             if reanchor && canonical_staging::defers_truncation(head, latest) {
                 self.fcu_commit_ctx.discard_staged_canonical_rows();
                 self.check_canonical_rows_deleted()?;
@@ -21476,12 +21321,6 @@ std::thread_local! {
     /// returns and before validating `fcu_state_indeterminate` / `fcu_commit_gen`.
     static CANONICAL_READ_AFTER_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         std::cell::RefCell::new(None);
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Makes the next [`Store::commit_startup_head`] report an error although it wrote the batch.
-    pub(crate) static FAIL_AFTER_STARTUP_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -32363,11 +32202,8 @@ where
 /// Reads the canonical hash of `block_number` directly from the database without mutating
 /// `CanonicalChainCache`. Callers reading under [`read_canonical_under_fcu_gen`] must use this
 /// helper and populate `CanonicalChainCache` only after the seqlock read validates.
-///
-/// Gives `None` above `ceiling` (see [`Store::read_only_head_ceiling`]).
 fn read_canonical_block_hash_raw(
     backend: &dyn StorageBackend,
-    ceiling: &AtomicU64,
     block_number: BlockNumber,
 ) -> Result<Option<BlockHash>, StoreError> {
     let mut decoded: Option<Result<BlockHash, StoreError>> = None;
@@ -32390,16 +32226,7 @@ fn read_canonical_block_hash_raw(
         );
     }
     lookup?;
-    if above_ceiling(ceiling, block_number) {
-        return Ok(None);
-    }
     decoded.transpose()
-}
-
-/// Whether a canonical row for `number` does not count. To be asked after reading the row: the
-/// ceiling is set before any row above it is written.
-fn above_ceiling(ceiling: &AtomicU64, number: BlockNumber) -> bool {
-    number > ceiling.load(Ordering::Acquire)
 }
 
 /// The canonical hash of `block_number` read from the database, kept in `canonical` unless
@@ -32408,13 +32235,12 @@ fn above_ceiling(ceiling: &AtomicU64, number: BlockNumber) -> bool {
 /// client would take the slot of a recent one the forkchoice reads.
 fn read_canonical_block_hash(
     backend: &dyn StorageBackend,
-    ceiling: &AtomicU64,
     canonical: &CanonicalChainCache,
     block_number: BlockNumber,
     latest_number: BlockNumber,
 ) -> Result<Option<BlockHash>, StoreError> {
     let epoch = canonical.epoch();
-    let hash = read_canonical_block_hash_raw(backend, ceiling, block_number)?;
+    let hash = read_canonical_block_hash_raw(backend, block_number)?;
     if let Some(hash) = hash
         && block_number.saturating_add(CANONICAL_HASH_SLOTS as u64) > latest_number
     {
@@ -32425,12 +32251,12 @@ fn read_canonical_block_hash(
 
 /// The first of `buffered_locations`, followed by the ones the transaction index holds for
 /// `transaction_hash`, whose block is the canonical one at its height (and within
-/// `ceiling`, see [`Store::read_only_head_ceiling`]).
+/// `max_block_number` when bounded on a read-only mount).
 fn canonical_transaction_location(
     backend: &dyn StorageBackend,
     transaction_hash: H256,
     buffered_locations: &[(BlockNumber, BlockHash, Index)],
-    ceiling: &AtomicU64,
+    max_block_number: Option<BlockNumber>,
 ) -> Result<Option<(BlockNumber, BlockHash, Index)>, StoreError> {
     let tx = backend.begin_history_read()?;
     let mut locations = buffered_locations.to_vec();
@@ -32438,6 +32264,9 @@ fn canonical_transaction_location(
         locations.extend(<Vec<(BlockNumber, BlockHash, Index)>>::decode(&bytes)?);
     }
     for (block_number, block_hash, index) in locations {
+        if max_block_number.is_some_and(|max| block_number > max) {
+            continue;
+        }
         let canonical_hash = tx
             .get(
                 CANONICAL_BLOCK_HASHES,
@@ -32445,7 +32274,7 @@ fn canonical_transaction_location(
             )?
             .map(|bytes| H256::decode(bytes.as_slice()))
             .transpose()?;
-        if canonical_hash == Some(block_hash) && !above_ceiling(ceiling, block_number) {
+        if canonical_hash == Some(block_hash) {
             return Ok(Some((block_number, block_hash, index)));
         }
     }
@@ -33427,8 +33256,9 @@ mod account_code_tests {
                     for i in 0..64 {
                         let code = numbered_code(thread * 1000 + i, 32 * 1024);
                         cache.shard(&code.hash).unwrap().insert(&code).unwrap();
+                        // The other threads may have evicted it by now.
                         let cached = cache.shard(&code.hash).unwrap().get(&code.hash).unwrap();
-                        assert_eq!(cached.map(|cached| cached.hash), Some(code.hash));
+                        assert!(cached.is_none_or(|cached| cached.hash == code.hash));
                     }
                 })
             })

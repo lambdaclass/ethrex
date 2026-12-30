@@ -494,6 +494,17 @@ pub trait InlineMerkleV2ProofReader: Send + Sync {
     ) -> Result<InlineMerkleV2Proof, StoreError>;
 }
 
+/// The state on disk, after [`StorageBackend::audit_state`].
+pub struct AuditedState {
+    pub block_number: u64,
+    pub block_hash: ethrex_common::H256,
+    pub state_root: ethrex_common::H256,
+    pub accounts: u64,
+    pub slots: u64,
+    /// Stored summaries of subtrees whose hashes were compared.
+    pub anchors: u64,
+}
+
 /// This trait provides a minimal set of operations required from a database backend.
 /// Implementations should focus on providing efficient access to the underlying storage
 /// without implementing business logic.
@@ -653,6 +664,13 @@ pub trait StorageBackend: Debug + Send + Sync {
         &self,
     ) -> Option<(u64, ethrex_common::H256, ethrex_common::H256)> {
         None
+    }
+
+    /// The last block in the L2 journal at `path`, which is not attached and stays as it is.
+    fn last_block_in_l2_journal(&self, _path: &std::path::Path) -> Result<Option<u64>, StoreError> {
+        Err(StoreError::Custom(
+            "this backend has no L2 journal".to_string(),
+        ))
     }
 
     /// Optional sequencer WAL. Only a writable EthrexDB instance can attach one.
@@ -1241,6 +1259,19 @@ pub trait StorageBackend: Debug + Send + Sync {
         None
     }
 
+    /// Offline-only: reads every page of the state file and checks that each one is used exactly
+    /// once or free. `deep` also checks the anchors and recomputes the state root, which includes
+    /// [`Self::verify_inline_merkle_v2`]. No-op on backends without such a file.
+    fn audit_state_pages(&self, _deep: bool) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Recomputes the state root of the durable state from accounts and slots alone, and compares every
+    /// Merkle hash stored next to them. `None` on backends without such a file.
+    fn audit_state(&self) -> Result<Option<AuditedState>, StoreError> {
+        Ok(None)
+    }
+
     /// Offline-only scan for contracts referring to unavailable bytecode.
     fn verify_live_account_code(&self) -> Result<(), StoreError> {
         Ok(())
@@ -1337,8 +1368,9 @@ pub trait StorageReadView: Send + Sync {
         false
     }
 
-    /// Root of this particular inline state pin, for chain-only integrity checks.
-    fn pinned_inline_root(&self) -> Option<ethrex_common::H256> {
+    /// Number, hash and state root of the block of this particular inline state pin, for chain-only
+    /// integrity checks.
+    fn pinned_inline_head(&self) -> Option<(u64, ethrex_common::H256, ethrex_common::H256)> {
         None
     }
 

@@ -26,11 +26,6 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
-/// Runs the tests of this file one at a time. One of them starts processes, and such a process
-/// has copies of all open files between its fork and its exec. If another test closes a writer
-/// store in that moment, the copy keeps the datadir locked, and its replica cannot open it.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 const DEFAULT_BUILDER_GAS_CEIL: u64 = 30_000_000;
 const ELASTICITY_MULTIPLIER: u64 = 2;
 const CHAIN_ID: u64 = 424242;
@@ -399,7 +394,6 @@ fn hex_u256_32(val: U256) -> String {
 
 #[tokio::test]
 async fn two_concurrent_replicas_share_one_datadir_with_bit_identical_reads_and_zero_mutations() {
-    let _serial = SERIAL.lock().await;
     let tmp = TempDir::new().expect("tempdir");
     let slot_val = U256::from(0x0000_0000_0000_cafeu64);
     let fixture = create_fixture_datadir(tmp.path(), CHAIN_ID, &[slot_val]).await;
@@ -834,7 +828,6 @@ async fn two_concurrent_replicas_share_one_datadir_with_bit_identical_reads_and_
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn head_refresh_atomically_swaps_snapshot_enforces_invariants_and_releases_old_lock() {
-    let _serial = SERIAL.lock().await;
     use std::os::unix::fs::symlink;
 
     let root = TempDir::new().expect("root tempdir");
@@ -1207,7 +1200,6 @@ fn free_loopback_port() -> u16 {
 #[cfg(unix)]
 #[tokio::test]
 async fn two_cli_replica_processes_share_one_datadir_and_handle_sigint_and_sigterm() {
-    let _serial = SERIAL.lock().await;
     let tmp = TempDir::new().expect("tempdir");
     let slot_val = U256::from(0x55aa_1234u64);
     let fixture = create_fixture_datadir(tmp.path(), CHAIN_ID, &[slot_val]).await;

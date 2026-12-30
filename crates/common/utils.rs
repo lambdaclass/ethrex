@@ -2302,10 +2302,7 @@ mod tests {
         use std::sync::{Arc, Barrier};
         use std::time::{Duration, Instant};
 
-        // A lost wakeup shows as a wait of the whole cap, so the cap is far longer than any
-        // stall of the drivers on a loaded machine.
-        let max_wait = Duration::from_secs(60);
-        let fence = Arc::new(super::NewPayloadPriorityFence::new(max_wait));
+        let fence = Arc::new(super::NewPayloadPriorityFence::new(Duration::from_secs(5)));
         let done = Arc::new(AtomicBool::new(false));
         // Synchronize all 4 drivers + 8 waiters so they genuinely overlap on the fence.
         let start_barrier = Arc::new(Barrier::new(12));
@@ -2325,7 +2322,7 @@ mod tests {
         }
 
         // 8 concurrent background waiter threads waiting repeatedly until drivers finish.
-        // Assert BOTH `cleared == true`, per-wait elapsed below half the safety cap,
+        // Assert BOTH `cleared == true`, per-wait elapsed `< 500 ms` (well below 5s safety cap),
         // and that EVERY waiter individually completes at least one wait.
         let mut waiters = Vec::new();
         for _ in 0..8 {
@@ -2341,11 +2338,11 @@ mod tests {
                     let elapsed = t0.elapsed();
                     assert!(
                         cleared,
-                        "short burst windows must never hit the timeout (elapsed={elapsed:?})"
+                        "short burst windows must never hit 5s timeout (elapsed={elapsed:?})"
                     );
                     assert!(
-                        elapsed < max_wait / 2,
-                        "waiter must wake after short burst window (elapsed={elapsed:?})"
+                        elapsed < Duration::from_millis(500),
+                        "waiter must wake promptly after short burst window (elapsed={elapsed:?})"
                     );
                     my_waits += 1;
                     if d.load(Ordering::Acquire) {

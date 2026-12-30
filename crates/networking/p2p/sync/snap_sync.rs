@@ -201,25 +201,6 @@ impl SnapBlockSyncState {
         self.speculative_codes.mark_anchored();
     }
 
-    /// Installs `chain`, checked from above genesis up to `pivot` and given newest first.
-    fn install_checked_chain(
-        &mut self,
-        chain: &[(u64, H256)],
-        pivot: &BlockHeader,
-    ) -> Result<(), StoreError> {
-        if chain.len() <= self.block_hashes.len() {
-            return Ok(());
-        }
-        let Some(genesis) = self.store.get_canonical_block_hash_sync(0)? else {
-            return Ok(());
-        };
-        self.block_hashes = chain.iter().rev().map(|(_, hash)| *hash).collect();
-        self.verified_base_parent = Some((0, genesis));
-        self.verified_tip = Some((pivot.number, pivot.hash()));
-        self.verified_contiguous = true;
-        Ok(())
-    }
-
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub(crate) fn contiguity_metadata(
@@ -480,7 +461,6 @@ impl SnapBlockSyncState {
         block_headers_vec: Vec<BlockHeader>,
         checkpoint: H256,
         expected_rev: Option<u64>,
-        kind: HeaderBatch,
     ) -> Result<PersistHeadersOutcome, SyncError> {
         if self.persist_checkpoint {
             // Store the headers before the checkpoint that references them: a
@@ -490,14 +470,7 @@ impl SnapBlockSyncState {
             // authorization under `fcu_lock` before committing the checkpoint so a
             // concurrent superseding FCU can never have a stale checkpoint written over it.
             let wait = Wait::HeaderCommit.start();
-            match kind {
-                HeaderBatch::Download => {
-                    store_downloaded_headers(&self.store, block_headers_vec).await?
-                }
-                HeaderBatch::PivotRefresh => {
-                    self.store.add_block_headers(block_headers_vec).await?
-                }
-            }
+            self.store.add_block_headers(block_headers_vec).await?;
             drop(wait);
             let fcu_guard = self.store.lock_fcu().await;
             if let Some(target) = self.target.as_ref() {
@@ -550,12 +523,7 @@ impl SnapBlockSyncState {
             self.plan_header_contiguity(&block_headers_vec);
         let checkpoint = *block_hashes.last().ok_or(SyncError::InvalidRangeReceived)?;
         match self
-            .persist_headers_and_checkpoint_for_rev(
-                block_headers_vec,
-                checkpoint,
-                expected_rev,
-                HeaderBatch::Download,
-            )
+            .persist_headers_and_checkpoint_for_rev(block_headers_vec, checkpoint, expected_rev)
             .await?
         {
             PersistHeadersOutcome::Persisted(staged_tip) => {
@@ -689,12 +657,7 @@ impl SnapBlockSyncState {
                 self.plan_header_contiguity(&block_headers);
             let checkpoint = *block_hashes.last().ok_or(SyncError::InvalidRangeReceived)?;
             return match self
-                .persist_headers_and_checkpoint_for_rev(
-                    block_headers,
-                    checkpoint,
-                    approved_rev,
-                    HeaderBatch::PivotRefresh,
-                )
+                .persist_headers_and_checkpoint_for_rev(block_headers, checkpoint, approved_rev)
                 .await?
             {
                 PersistHeadersOutcome::Persisted(staged_tip) => {
@@ -1007,12 +970,7 @@ impl SnapBlockSyncState {
             );
         let checkpoint = *new_hashes.last().ok_or(SyncError::InvalidRangeReceived)?;
         match self
-            .persist_headers_and_checkpoint_for_rev(
-                bridge_desc,
-                checkpoint,
-                approved_rev,
-                HeaderBatch::PivotRefresh,
-            )
+            .persist_headers_and_checkpoint_for_rev(bridge_desc, checkpoint, approved_rev)
             .await?
         {
             PersistHeadersOutcome::Persisted(staged_tip) => {
@@ -1047,93 +1005,6 @@ impl SnapBlockSyncState {
             }
         }
     }
-}
-
-/// Why headers are stored.
-#[derive(Clone, Copy)]
-enum HeaderBatch {
-    /// The forward download of the chain.
-    Download,
-    /// A newer pivot. The last blocks may still be reorganized, so their canonical rows wait for
-    /// the publication.
-    PivotRefresh,
-}
-
-/// Stores headers of the forward download. On a node without a canonical chain it also writes
-/// their canonical rows ahead, if the headers are linked to each other and to those before. They
-/// tell a sync that resumes after a restart that this part of the chain has been checked.
-async fn store_downloaded_headers(
-    store: &Store,
-    headers: Vec<BlockHeader>,
-) -> Result<(), StoreError> {
-    let store = store.clone();
-    tokio::task::spawn_blocking(move || {
-        let first = headers
-            .first()
-            .map(|header| (header.number, header.parent_hash))
-            .filter(|_| headers_form_contiguous_chain(&headers));
-        let hashes: Vec<H256> = headers.iter().map(BlockHeader::hash).collect();
-        store.add_block_headers_sync(headers)?;
-        if let Some((first, parent)) = first
-            && store.get_latest_block_number()? == 0
-        {
-            store.stage_canonical_hashes(first, parent, &hashes)?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| StoreError::Custom(format!("header write join: {e}")))?
-}
-
-/// Blocks below the pivot whose canonical rows are left to the publication, as they may still be
-/// reorganized.
-const UNSTAGED_TAIL: u64 = 64;
-
-/// Writes the canonical rows of `chain`, checked from its first block above genesis up to the pivot
-/// and given newest first, that are not there yet. So the next restart does not check it again,
-/// also if this process found the headers without these rows.
-async fn stage_checked_chain(store: &Store, chain: &[(u64, H256)]) -> Result<(), SyncError> {
-    let Some(&(pivot, _)) = chain.first() else {
-        return Ok(());
-    };
-    let last = pivot.saturating_sub(UNSTAGED_TAIL);
-    // Those up to the highest staged block are there if it is in this chain.
-    let hash_at = |number: u64| {
-        let index = usize::try_from(pivot.checked_sub(number)?).ok()?;
-        chain.get(index).filter(|(n, _)| *n == number).map(|e| e.1)
-    };
-    let (staged, parent) = match store.staged_canonical_tip() {
-        Some((number, hash)) if hash_at(number) == Some(hash) => (number, hash),
-        _ => match store.get_canonical_block_hash_sync(0)? {
-            Some(genesis) => (0, genesis),
-            None => return Ok(()),
-        },
-    };
-    let missing: Vec<H256> = chain
-        .iter()
-        .rev()
-        .filter(|(number, _)| (staged.saturating_add(1)..=last).contains(number))
-        .map(|(_, hash)| *hash)
-        .collect();
-    if missing.is_empty() {
-        return Ok(());
-    }
-    let store = store.clone();
-    tokio::task::spawn_blocking(move || {
-        let started = Instant::now();
-        let blocks = missing.len();
-        let written = store.stage_canonical_hashes(staged.saturating_add(1), parent, &missing)?;
-        info!(
-            blocks,
-            written,
-            elapsed_ms = started.elapsed().as_millis(),
-            "Recorded the checked header chain for later restarts"
-        );
-        Ok::<_, StoreError>(())
-    })
-    .await
-    .map_err(|e| StoreError::Custom(format!("canonical row write join: {e}")))??;
-    Ok(())
 }
 
 enum PersistHeadersOutcome {
@@ -1223,25 +1094,14 @@ async fn anchored_history(
     ) -> Result<(), SyncError> {
         let store_bg = store.clone();
         let retained = pw.retained;
-        let first = retained
-            .first()
-            .map(|header| (header.number, header.parent_hash));
-        let batch_hashes = pw.batch_hashes;
-        let checkpoint = batch_hashes.last().copied();
         // Offload the synchronous RLP-encoding + chain history WriteBatch commit to the blocking pool
         // so concurrent header network fetches and account downloads never stall on Tokio workers.
         let wait = Wait::HeaderCommit.start();
-        let batch_hashes = tokio::task::spawn_blocking(move || {
-            store_bg.add_block_headers_sync(retained)?;
-            // Writing the canonical rows of the whole chain takes about a minute on Mainnet, which
-            // would otherwise pass at the end of the sync, when nothing else is left to do.
-            if let Some((first, parent)) = first {
-                store_bg.stage_canonical_hashes(first, parent, &batch_hashes)?;
-            }
-            Ok::<_, StoreError>(batch_hashes)
-        })
-        .await
-        .map_err(|e| SyncError::Store(StoreError::Custom(format!("header write join: {e}"))))??;
+        tokio::task::spawn_blocking(move || store_bg.add_block_headers_sync(retained))
+            .await
+            .map_err(|e| {
+                SyncError::Store(StoreError::Custom(format!("header write join: {e}")))
+            })??;
         drop(wait);
 
         let hard_superseded = || {
@@ -1252,7 +1112,10 @@ async fn anchored_history(
         };
 
         if pw.checkpoint_authorized {
-            let checkpoint = checkpoint.ok_or(SyncError::InvalidRangeReceived)?;
+            let checkpoint = *pw
+                .batch_hashes
+                .last()
+                .ok_or(SyncError::InvalidRangeReceived)?;
             let fcu_guard = store.lock_fcu().await;
             let authorized = !sync_target.is_cancelled()
                 && store.is_snap_sync_active()
@@ -1273,7 +1136,7 @@ async fn anchored_history(
         }
 
         state.apply_header_contiguity(
-            &batch_hashes,
+            &pw.batch_hashes,
             pw.next_base_parent,
             pw.next_tip,
             pw.next_contiguous,
@@ -1882,12 +1745,20 @@ async fn run_overlapped_snap_cycle_with_target(
         height = head.number,
         "Downloading snap/1 accounts alongside historical headers"
     );
-    let history = anchored_history(&mut history_peers, store, &head, diagnostics, target, tx);
+    // Boxed, as both are large: together they overflow the 2 MiB stack of a thread in debug builds.
+    let history = Box::pin(anchored_history(
+        &mut history_peers,
+        store,
+        &head,
+        diagnostics,
+        target,
+        tx,
+    ));
     // History errors close the sender. Drain account file writers before
     // returning, so a new cycle cannot race the previous cycle's writes.
     let (history, accounts) = tokio::join!(
         history,
-        snap_sync_with_history(
+        Box::pin(snap_sync_with_history(
             peers,
             store,
             &mut state,
@@ -1896,7 +1767,7 @@ async fn run_overlapped_snap_cycle_with_target(
             diagnostics,
             target,
             Some(pending),
-        )
+        ))
     );
     overlapped_cycle_result(history, accounts)
 }
@@ -2920,7 +2791,7 @@ async fn sequential_snap(
                 // contiguity so `ensure_contiguous_pivot_chain` stays O(1) instead of rescanning
                 // 26M+ headers one-by-one from chain history.
                 let wait = Wait::HeaderCommit.start();
-                store_downloaded_headers(&store, headers_vec).await?;
+                store.add_block_headers(headers_vec).await?;
                 drop(wait);
                 block_sync_state.apply_header_contiguity(
                     &batch_hashes,
@@ -3047,12 +2918,6 @@ async fn sequential_snap(
             }
             return Ok(());
         };
-        if !uncommitted_escalation && anchor_height == 0 && store.get_latest_block_number()? == 0 {
-            // A resumed sync only had the headers downloaded since. With all of them the
-            // publication checks the chain in parallel instead of walking back to genesis.
-            block_sync_state.install_checked_chain(&verified_chain, &pivot_header)?;
-            stage_checked_chain(&store, &verified_chain).await?;
-        }
         let approved_rev = match target
             .resolve_eligibility_outside_lock_detailed(
                 &store,
@@ -3700,16 +3565,7 @@ const MID_BULK_HEAL_MAX_SECONDS: u64 = 60;
 /// `deferred_delta_heal` contracts on a freshly rotated pivot (`< PROACTIVE_STORAGE_PIVOT_MAX_AGE_SECS`)
 /// before entering bulk storage, clearing `healed_accounts` so all 256 byte-shards unblock for
 /// overlapped EthrexDB v6 builds. Any final escalation clear/compaction finishes cleanly afterwards.
-///
 const POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS: u64 = 90;
-
-/// Limit of [`POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS`] plus the time for which storage can be
-/// downloaded meanwhile, so that waiting costs little.
-///
-/// The drain comes to the giant contracts last. On Mainnet it took 90 seconds to all but 13 of 6,233,
-/// and 45 more for those. If it stops before, their byte-shards can only be built at the very end,
-/// which takes one thread up to 6 minutes.
-const POST_ROTATION_DELTA_UNBLOCK_OVERLAPPED_MAX_SECONDS: u64 = 240;
 
 /// Bounded mid-bulk healing drain shared between post-reconciliation saturation / post-rotation
 /// delta-unblock checks (P1-3) and post-round saturation / 3-retry transfer checks (P1-4).
@@ -3959,8 +3815,7 @@ async fn snap1_ethrexdb_direct_sync(
     });
     let mut manifest_saved = has_resumed_manifest;
     let mut destroy_staging_on_exit = false;
-    // On the heap, as unoptimized builds would copy a future of this size over the stack.
-    let body_res: Result<bool, SyncError> = Box::pin(async {
+    let body_res: Result<bool, SyncError> = async {
         let mut storage_accounts = AccountStorageRoots::default();
         storage_accounts.set_spill_dir(staging.verified_roots_spill_dir());
         storage_accounts.set_storage_response_budget(snap_storage_response_budget(datadir));
@@ -4209,27 +4064,17 @@ async fn snap1_ethrexdb_direct_sync(
         single_pivot = match dl_res {
             Ok(sp) => sp,
             Err(err) => {
-                let err = match err {
+                return Err(match err {
                     crate::snap::SnapError::TargetSuperseded => SyncError::TargetSuperseded,
                     crate::snap::SnapError::PivotUpdate(sync_err) => *sync_err,
                     other => SyncError::Snap(other),
-                };
-                // A failure to write what was downloaded must not look like one of a peer.
-                let writer_errors = [writers_res.err(), early_res.and_then(|res| res.err())];
-                return Err(writer_errors
-                    .into_iter()
-                    .flatten()
-                    .fold(err, SyncError::more_severe));
+                });
             }
         };
-        let (written_ms, early_res) = match (writers_res, early_res.transpose()) {
-            (Ok(written_ms), Ok(early_res)) => (written_ms, early_res),
-            (Err(err), Err(early_err)) => return Err(SyncError::more_severe(err, early_err)),
-            (Err(err), _) | (_, Err(err)) => return Err(err),
-        };
-        disk_write_ms = disk_write_ms.saturating_add(written_ms);
+        disk_write_ms = disk_write_ms.saturating_add(writers_res?);
 
         if let Some(early_out) = early_res {
+            let early_out = early_out?;
             wait_peer_ms = wait_peer_ms.saturating_add(early_out.stats.wait_peer_ms);
             verify_cpu_ms = verify_cpu_ms.saturating_add(early_out.stats.verify_cpu_ms);
             disk_write_ms = disk_write_ms.saturating_add(early_out.stats.disk_write_ms);
@@ -4547,19 +4392,16 @@ async fn snap1_ethrexdb_direct_sync(
                 let pair = match idx_res {
                     Ok(Ok(pair)) => pair,
                     Ok(Err(err)) => {
-                        let err = match storage_overlap {
-                            Some(overlap) => overlap.cancel(err).await,
-                            None => err,
-                        };
+                        if let Some(overlap) = storage_overlap {
+                            overlap.cancel().await;
+                        }
                         return Err(bg_codes.fail_with(err).await);
                     }
                     Err(join_err) => {
-                        let err = SyncError::from(join_err);
-                        let err = match storage_overlap {
-                            Some(overlap) => overlap.cancel(err).await,
-                            None => err,
-                        };
-                        return Err(bg_codes.fail_with(err).await);
+                        if let Some(overlap) = storage_overlap {
+                            overlap.cancel().await;
+                        }
+                        return Err(bg_codes.fail_with(SyncError::from(join_err)).await);
                     }
                 };
                 let hash_elapsed = hash_t0.elapsed();
@@ -4582,7 +4424,7 @@ async fn snap1_ethrexdb_direct_sync(
                 // discarded during reconciliation.
                 storage_accounts.initial_bulk_cursor =
                     Some((disk_cursor.position(), !has_resumed_manifest));
-                let heal = Box::pin(heal_flat_state_wrap(
+                let heal = heal_flat_state_wrap(
                     pivot_header.state_root,
                     &staging,
                     &mut account_hash_index,
@@ -4592,7 +4434,7 @@ async fn snap1_ethrexdb_direct_sync(
                     &mut storage_accounts,
                     &mut code_hash_collector,
                     &mut heal_timings,
-                ));
+                );
                 let state_res = match &storage_overlap {
                     Some(overlap) => overlap.during_heal(heal).await,
                     None => heal.await,
@@ -4601,10 +4443,9 @@ async fn snap1_ethrexdb_direct_sync(
                 match state_res {
                     Ok(done) => done,
                     Err(err) => {
-                        let err = match storage_overlap {
-                            Some(overlap) => overlap.cancel(err).await,
-                            None => err,
-                        };
+                        if let Some(overlap) = storage_overlap {
+                            overlap.cancel().await;
+                        }
                         return Err(bg_codes.fail_with(err).await);
                     }
                 }
@@ -4952,6 +4793,14 @@ async fn snap1_ethrexdb_direct_sync(
             && storage_accounts.has_pending_healed_accounts()
             && !block_is_stale(pivot_header)
         {
+            let (flush_max_secs, flush_reason) = if pending_post_rotation_delta_unblock {
+                (
+                    POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS,
+                    "post_rotation_delta_unblock",
+                )
+            } else {
+                (MID_BULK_HEAL_MAX_SECONDS, "recovery_set_saturated")
+            };
             // Keep the link busy: the drain only touches contracts in the recovery set, and the
             // overlap only contracts outside of it.
             let storage_overlap = if has_resumed_manifest || !roots_fresh_for_current_pivot {
@@ -4972,18 +4821,7 @@ async fn snap1_ethrexdb_direct_sync(
                     }
                 }
             };
-            let (flush_max_secs, flush_reason) = if pending_post_rotation_delta_unblock {
-                let overlap_secs = storage_overlap
-                    .as_ref()
-                    .map_or(0, StateHealStorageOverlap::expected_secs);
-                let max_secs = POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS
-                    .saturating_add(overlap_secs)
-                    .min(POST_ROTATION_DELTA_UNBLOCK_OVERLAPPED_MAX_SECONDS);
-                (max_secs, "post_rotation_delta_unblock")
-            } else {
-                (MID_BULK_HEAL_MAX_SECONDS, "recovery_set_saturated")
-            };
-            let flush = Box::pin(run_mid_bulk_healing_flush(
+            let flush = run_mid_bulk_healing_flush(
                 pivot_header,
                 &staging,
                 &mut storage_accounts,
@@ -4997,49 +4835,50 @@ async fn snap1_ethrexdb_direct_sync(
                 &mut heal_timings,
                 flush_max_secs,
                 flush_reason,
-            ));
+            );
             let flush_res = match &storage_overlap {
                 Some(overlap) => overlap.during_heal(flush).await,
                 None => flush.await,
             };
-            let went_stale = match flush_res {
-                Ok((_drained, went_stale)) => went_stale,
+            if let Some(overlap) = storage_overlap {
+                if flush_res.is_err() {
+                    overlap.cancel().await;
+                } else {
+                    match overlap.finish(&staging, &mut storage_accounts).await {
+                        Ok(stats) => {
+                            wait_peer_ms = wait_peer_ms.saturating_add(stats.wait_peer_ms);
+                            verify_cpu_ms = verify_cpu_ms.saturating_add(stats.verify_cpu_ms);
+                            disk_write_ms = disk_write_ms.saturating_add(stats.disk_write_ms);
+                            downloaded_storage_accounts = downloaded_storage_accounts
+                                .saturating_add(stats.accounts_completed);
+                            downloaded_storage_slots =
+                                downloaded_storage_slots.saturating_add(stats.slots_downloaded);
+                        }
+                        Err(err) => {
+                            return Err(bg_codes.fail_with(err).await);
+                        }
+                    }
+                }
+            }
+            match flush_res {
+                Ok((_drained, went_stale)) => {
+                    if went_stale {
+                        last_round_pivot_went_stale = true;
+                        // P1-3: Ensure the next usable pivot dispatches bulk storage FIRST before
+                        // another potentially unsuccessful trie-node recovery attempt.
+                        skip_pre_bulk_recovery_once = true;
+                    }
+                    // P1-6: Always yield back to the bulk feeder after spending up to
+                    // `flush_max_secs` on a fresh pivot so broken trie-node peers can
+                    // never monopolize successive pivot windows (re-arms automatically if bulk
+                    // hits saturation again).
+                    pending_mid_bulk_healing_flush = false;
+                    pending_post_rotation_delta_unblock = false;
+                }
                 Err(err) => {
-                    let err = match storage_overlap {
-                        Some(overlap) => overlap.cancel(err).await,
-                        None => err,
-                    };
                     return Err(bg_codes.fail_with(err).await);
                 }
-            };
-            if let Some(overlap) = storage_overlap {
-                match overlap.finish(&staging, &mut storage_accounts).await {
-                    Ok(stats) => {
-                        wait_peer_ms = wait_peer_ms.saturating_add(stats.wait_peer_ms);
-                        verify_cpu_ms = verify_cpu_ms.saturating_add(stats.verify_cpu_ms);
-                        disk_write_ms = disk_write_ms.saturating_add(stats.disk_write_ms);
-                        downloaded_storage_accounts =
-                            downloaded_storage_accounts.saturating_add(stats.accounts_completed);
-                        downloaded_storage_slots =
-                            downloaded_storage_slots.saturating_add(stats.slots_downloaded);
-                    }
-                    Err(err) => {
-                        return Err(bg_codes.fail_with(err).await);
-                    }
-                }
             }
-            if went_stale {
-                last_round_pivot_went_stale = true;
-                // P1-3: Ensure the next usable pivot dispatches bulk storage FIRST before
-                // another potentially unsuccessful trie-node recovery attempt.
-                skip_pre_bulk_recovery_once = true;
-            }
-            // P1-6: Always yield back to the bulk feeder after spending up to
-            // `flush_max_secs` on a fresh pivot so broken trie-node peers can
-            // never monopolize successive pivot windows (re-arms automatically if bulk
-            // hits saturation again).
-            pending_mid_bulk_healing_flush = false;
-            pending_post_rotation_delta_unblock = false;
             if last_round_pivot_went_stale || block_is_stale(pivot_header) {
                 continue;
             }
@@ -6085,7 +5924,7 @@ async fn snap1_ethrexdb_direct_sync(
                 Some(reconciled_codes),
             )
         });
-        // The pivot body, everything it depends on in chain history and the validated header chain are
+        // The pivot body, everything it depends on in the chain history and the validated header chain are
         // only needed for activation, which comes after both, so prepare them meanwhile. The build
         // only writes an off-line file, which is deleted if the pivot can not be activated.
         let authorized = async {
@@ -6170,7 +6009,7 @@ async fn snap1_ethrexdb_direct_sync(
         destroy_staging_on_exit = true;
     }
     Ok(published)
-    })
+    }
     .await;
 
     // P2-3: Centralized staging lifecycle cleanup after all local writers, index builders, and
@@ -6232,19 +6071,9 @@ pub(super) async fn save_flat_staging_progress(
     storage_accounts: &mut AccountStorageRoots,
     accounts_complete: bool,
 ) -> Result<(), SyncError> {
-    // Builders carry on meanwhile, so look again right before the new manifest replaces the old one.
-    let builder_error = builders.map(StreamingV6BulkCoordinator::staging_error);
-    let usable = move || {
-        let Some(error) = &builder_error else {
-            return Ok(());
-        };
-        let failure = error
-            .lock()
-            .map_err(|_| SyncError::FlatStatePoisoned)?
-            .take();
-        failure.map_or(Ok(()), Err)
-    };
-    usable()?;
+    if let Some(builders) = builders {
+        builders.check_staging()?;
+    }
     let st = staging.clone();
     let pivot_number = pivot_header.number;
     let pivot_hash = pivot_header.hash();
@@ -6253,14 +6082,13 @@ pub(super) async fn save_flat_staging_progress(
     let guard = snap_cycle_barrier(datadir).read_owned().await;
     let (verified, res) = tokio::task::spawn_blocking(move || {
         let _guard = guard;
-        let res = st.commit_manifest_if(
+        let res = st.commit_manifest(
             genesis_hash,
             accounts_complete,
             pivot_number,
             pivot_hash,
             pivot_state_root,
             &verified,
-            usable,
         );
         (verified, res)
     })
@@ -7695,6 +7523,12 @@ async fn compute_recovered_body_frontier(
     reconcile_frontier(store).await
 }
 
+/// Whether a stored header is the one its key says. The store takes the hash from the key, so
+/// `header.hash()` does not tell.
+fn is_header_of(header: &BlockHeader, hash: H256) -> bool {
+    header.compute_block_hash(&ethrex_common::NativeCrypto) == hash
+}
+
 /// Promotes verified preflight headers staged in `FULLSYNC_HEADERS` into canonical `HEADERS`
 /// in bounded batches after destructive Snap invalidation commits.
 async fn promote_staged_fullsync_headers(
@@ -7709,7 +7543,9 @@ async fn promote_staged_fullsync_headers(
             tokio::task::spawn_blocking(move || -> Result<Vec<BlockHeader>, SyncError> {
                 let mut batch = Vec::new();
                 for (num, hash) in entries {
-                    if store_clone.get_block_header_by_hash(hash)?.is_none()
+                    // One that is damaged is replaced.
+                    let stored = store_clone.get_block_header_by_hash(hash)?;
+                    if !stored.is_some_and(|header| is_header_of(&header, hash))
                         && let Some(hdr) = store_clone.get_fullsync_header_sync(num)?
                         && hdr.hash() == hash
                     {
@@ -7737,10 +7573,7 @@ async fn promote_staged_fullsync_headers(
 ///   `prefix_tip` matches `pivot_header`, and `prefix_base_parent` is already canonical in `store`,
 ///   returns `numbers_and_hashes` immediately with ZERO database header reloads (even for millions
 ///   of headers).
-/// - **Resumed download:** the canonical rows written ahead during the download, also by an earlier
-///   process, stand for headers that are stored and linked down to the canonical head, so once the
-///   chain reaches one of them the rest is read from there ([`Store::staged_canonical_hashes`]).
-/// - **Rehydration path:** Without such rows, walks locally stored headers in bounded
+/// - **Resumed checkpoint / rehydration path:** Walks locally stored headers in bounded
 ///   `spawn_blocking` batches of 4,096 (checking cancellation and `fcu_epoch` between batches,
 ///   with NO arbitrary 65,536 ceiling on locally stored headers so restarts at checkpoint 500,000+
 ///   succeed cleanly). Network P2P fetches are bounded separately (`MAX_REBUILD_P2P_BATCHES = 32`)
@@ -7834,10 +7667,6 @@ async fn ensure_contiguous_pivot_chain(
     let mut p2p_batches: usize = 0;
     const LOCAL_REHYDRATE_BATCH: usize = 4_096;
     const MAX_REBUILD_P2P_BATCHES: usize = 32;
-    const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
-    let started = Instant::now();
-    let first_num = expected_num;
-    let mut last_progress = started;
 
     loop {
         if target.is_cancelled() || store.fcu_epoch() != target.target_fcu_epoch {
@@ -7868,34 +7697,6 @@ async fn ensure_contiguous_pivot_chain(
             continue;
         }
 
-        let (rows_store, rows_num, rows_hash) = (store.clone(), expected_num, cursor);
-        let staged = tokio::task::spawn_blocking(move || {
-            rows_store.staged_canonical_hashes(rows_num, rows_hash)
-        })
-        .await
-        .map_err(|e| {
-            SyncError::Store(ethrex_storage::error::StoreError::Custom(e.to_string()))
-        })??;
-        if let Some((first, hashes)) = staged {
-            info!(
-                blocks = hashes.len(),
-                walked = first_num.saturating_sub(expected_num),
-                elapsed_ms = started.elapsed().as_millis(),
-                "Resumed the header chain that was checked while it was downloaded"
-            );
-            rebuilt.extend((first..).zip(hashes).collect::<Vec<_>>().into_iter().rev());
-            return Ok(Some((rebuilt, first.saturating_sub(1))));
-        }
-        if last_progress.elapsed() >= PROGRESS_INTERVAL {
-            last_progress = Instant::now();
-            info!(
-                checked = first_num.saturating_sub(expected_num),
-                remaining = expected_num,
-                elapsed_s = started.elapsed().as_secs(),
-                "Checking the stored header chain below the snap pivot"
-            );
-        }
-
         // Walk up to `LOCAL_REHYDRATE_BATCH` locally stored headers on a blocking worker thread
         // (no Tokio worker starvation and no 65,536 cap on locally stored checkpoint headers).
         let store_clone = store.clone();
@@ -7919,11 +7720,14 @@ async fn ensure_contiguous_pivot_chain(
                     if num == 0 {
                         return Ok(LocalBatchOutcome::Invalid);
                     }
-                    let header_opt = match store_clone.get_block_header_by_hash(cur)? {
+                    // A damaged one is asked for again, as the publication would refuse it every
+                    // time.
+                    let stored = store_clone.get_block_header_by_hash(cur)?;
+                    let header_opt = match stored.filter(|header| is_header_of(header, cur)) {
                         Some(hdr) => Some(hdr),
                         None if stage_in_fullsync => store_clone
                             .get_fullsync_header_sync(num)?
-                            .filter(|hdr| hdr.hash() == cur),
+                            .filter(|hdr| is_header_of(hdr, cur)),
                         None => None,
                     };
                     let Some(header) = header_opt else {
@@ -8478,12 +8282,6 @@ async fn preauthorize_ethrexdb_snap_pivot(
             pivot_hash = %format!("{:#x}", pivot_header.hash()),
             "Skipping EthrexDB snap pivot activation: could not establish contiguous canonical header chain"
         );
-        // Otherwise the next cycle would take the same rows for a checked chain, and end here again.
-        // Without them it walks the chain and downloads the headers that are missing.
-        let rows_store = store.clone();
-        tokio::task::spawn_blocking(move || rows_store.discard_staged_canonical_hashes())
-            .await
-            .map_err(|e| StoreError::Custom(format!("canonical row deletion join: {e}")))??;
         return Ok(None);
     };
     let validate_ms = u64::try_from(val_t0.elapsed().as_millis()).unwrap_or(u64::MAX);

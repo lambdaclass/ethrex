@@ -46,7 +46,6 @@ use crate::backend::pure_rust_history::{EthrexDbChainHistory, HistorySnapshot};
 use crate::error::StoreError;
 use crate::store::{FLUSHED_UPTO_KEY, chain_data_key, decode_block_number};
 use crate::utils::ChainDataIndex;
-use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use ethrexdb::codec::{FlatAccountRow, rlp_decode_u256, rlp_encode_u256_stack};
@@ -515,7 +514,7 @@ fn safe_remove_prev_state_backup(
     if !path_try_exists(prev_path, "stat previous state backup before removal")? {
         return Ok(());
     }
-    let (mut f, meta) = open_regular_nofollow_lock_safe(
+    let (mut f, mut meta) = open_regular_nofollow_lock_safe(
         prev_path,
         false,
         false,
@@ -549,6 +548,8 @@ fn safe_remove_prev_state_backup(
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
+        // Its holder may have changed it before it let go of the lock.
+        meta = f.metadata()?;
         if meta.len() >= 8 {
             use std::io::Read as _;
             let mut magic = [0u8; 8];
@@ -564,6 +565,23 @@ fn safe_remove_prev_state_backup(
                     prev_path.display()
                 )));
             }
+        }
+    }
+    // The checks were made on the open file, and the removal goes by the path. Another file may have
+    // taken that path meanwhile.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let same = match std::fs::symlink_metadata(prev_path) {
+            Ok(now) => now.is_file() && (now.dev(), now.ino()) == (meta.dev(), meta.ino()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        if !same {
+            return Err(StoreError::Custom(format!(
+                "refusing to remove previous state backup {}: another file took its place",
+                prev_path.display()
+            )));
         }
     }
     remove_file_if_exists(prev_path)?;
@@ -6277,23 +6295,13 @@ fn canonical_ancestor_above(
     mut hash: ethrex_common::H256,
     durable: u64,
 ) -> Result<Option<u64>, StoreError> {
-    // Rows above the head may be staged for a publication, and are not canonical.
-    let head = view
-        .get(
-            CHAIN_DATA,
-            &chain_data_key(ChainDataIndex::LatestBlockNumber),
-        )?
-        .map(decode_block_number)
-        .transpose()?;
     while number > durable {
-        if head.is_some_and(|head| number <= head) {
-            let canonical = view
-                .get(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())?
-                .map(|bytes| ethrex_common::H256::decode(&bytes))
-                .transpose()?;
-            if canonical == Some(hash) {
-                return Ok(Some(number));
-            }
+        let canonical = view
+            .get(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())?
+            .map(|bytes| ethrex_common::H256::decode(&bytes))
+            .transpose()?;
+        if canonical == Some(hash) {
+            return Ok(Some(number));
         }
         let Some(header_bytes) = view.get(HEADERS, &hash.encode_to_vec())? else {
             return Ok(None);
@@ -7873,7 +7881,6 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 pre_attach_len,
                 pre_verified_extent,
                 initial_code_slab_digest,
-                checked_stamp,
             ) = {
                 let (mut f, fmeta) = open_regular_nofollow_lock_safe(
                     &code_path,
@@ -7913,11 +7920,10 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                         pre_len,
                         persisted_code_slab_floor,
                     )
-                    .map(|(bytes, codes, digest)| (Some((bytes, codes)), digest))
+                    .map(|(b, c, d)| (Some((b, c)), d))
                 } else {
                     Ok((None, [0u8; 32]))
                 };
-                let checked_stamp = f.metadata().ok().as_ref().and_then(CodeSlabStamp::of);
                 #[cfg(unix)]
                 {
                     use rustix::fs::{FlockOperation, flock};
@@ -7933,7 +7939,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                     unlock_res?;
                 }
                 let (pre_extent, pre_digest) = pre_scan_res?;
-                (f, pre_len, pre_extent, pre_digest, checked_stamp)
+                (f, pre_len, pre_extent, pre_digest)
             };
             let st = state_store
                 .attach_code_slab(&code_path, DEFAULT_CODE_SLAB_CACHE_BYTES)
@@ -7941,14 +7947,14 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             // Prove the attached slab matches the EXACT verified `(data_bytes, num_codes)` from
             // `prepare_verified_code_slab_index_before_attach` so an external append between unlock
             // and attach can NEVER pair a newer extent with an older digest!
-            if let Some((exp_bytes, exp_codes)) = &pre_verified_extent
-                && (st.data_bytes != *exp_bytes || st.num_codes != exp_codes.len() as u64)
+            if let Some((exp_bytes, exp_codes)) = pre_verified_extent
+                && (st.data_bytes != exp_bytes || st.num_codes != exp_codes)
             {
                 return Err(StoreError::Custom(format!(
                     "EthrexDB CodeSlab {} changed during attachment (verified {} bytes / {} codes != attached {} bytes / {} codes); refusing to persist mismatched digest",
                     code_path.display(),
                     exp_bytes,
-                    exp_codes.len(),
+                    exp_codes,
                     st.data_bytes,
                     st.num_codes
                 )));
@@ -7974,40 +7980,12 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 st.data_bytes,
             )?;
             verify_code_slab_aux_paths_safe(&code_path)?;
-            // The attached `.cidx` index must have exactly the records that were just checked, so a
-            // stale or substituted one with the same number of them can never hide committed codes.
-            // An offset that is wrong is found by the read, which checks the hash, length and
-            // CRC32C it finds there. (`scrub_all` would read and hash the whole file again, on one
-            // core, which took most of a minute on Mainnet.)
+            // Cryptographically prove exact 1-to-1 `(code_hash, offset, len)` agreement between
+            // the attached `.cidx` index and every primary record in `ethrexdb.code`, so a stale
+            // or substituted `.cidx` with matching aggregate counts can never hide committed codes.
             if let Some(attached_slab) = state_store.code_slab() {
-                // It was unlocked for a moment before it was attached.
-                let now = pinned_code_file
-                    .metadata()
-                    .ok()
-                    .as_ref()
-                    .and_then(CodeSlabStamp::of);
-                let unchanged = now.is_some() && now == checked_stamp;
-                match &pre_verified_extent {
-                    Some((_, codes)) if unchanged => {
-                        let missing = codes
-                            .par_iter()
-                            .find_any(|(hash, (_, len))| {
-                                attached_slab.get_len(H256(**hash)) != Some(*len)
-                            })
-                            .map(|(hash, _)| ethrex_common::H256(*hash));
-                        if let Some(hash) = missing {
-                            return Err(StoreError::Custom(format!(
-                                "index of EthrexDB CodeSlab {} does not have bytecode {hash:#x} as it is in the file",
-                                code_path.display()
-                            )));
-                        }
-                    }
-                    _ => {
-                        attached_slab.scrub_all().map_err(map_db_err)?;
-                    }
-                }
+                attached_slab.scrub_all().map_err(map_db_err)?;
             }
-            drop(pre_verified_extent);
             state_store.flush_code_slab().map_err(map_db_err)?;
             // Establish full parent + physical ancestor durability for the CodeSlab file's
             // directory (especially when located on an external filesystem!) BEFORE committing
@@ -11711,191 +11689,6 @@ fn verify_code_slab_file_identity_and_extent(
     Ok(())
 }
 
-/// Bytes read ahead while a bytecode file is checked.
-const CODE_READ_BYTES: usize = 1024 * 1024;
-
-/// `(offset, length)` by code hash.
-type CodeEntries = FxHashMap<[u8; 32], (u64, u32)>;
-
-/// The records of a bytecode file up to `offset`, all checked.
-struct CodeRecords {
-    offset: u64,
-    /// [`code_slab_digest_step`] over them.
-    digest: [u8; 32],
-    entries: CodeEntries,
-}
-
-impl CodeRecords {
-    fn new(offset: u64, expected_codes: u64) -> Self {
-        Self {
-            offset,
-            digest: [0; 32],
-            entries: CodeEntries::with_capacity_and_hasher(
-                usize::try_from(expected_codes).unwrap_or(0).min(1 << 20),
-                Default::default(),
-            ),
-        }
-    }
-
-    /// Checks the length, CRC32C and hash of every record from `self.offset`, where `reader` has to
-    /// be, up to `end`, where a record has to end. Stops at the first bad one, with `self.offset` at
-    /// its start, and says what is wrong with it. I/O errors are returned as errors.
-    ///
-    /// Reading is sequential, but the records are hashed on all cores: Mainnet has 18 GB of them.
-    fn check_up_to(
-        &mut self,
-        reader: &mut impl std::io::Read,
-        code_path: &Path,
-        end: u64,
-    ) -> Result<Option<&'static str>, StoreError> {
-        const REC_HEADER_LEN: usize = 40;
-        const MAX_CODE_LEN: usize = 16 * 1024 * 1024;
-        const BATCH_BYTES: usize = 64 * 1024 * 1024;
-        struct Record {
-            hash: [u8; 32],
-            len: u32,
-            crc: u32,
-            start: usize,
-        }
-        let mut payloads: Vec<u8> = Vec::new();
-        let mut batch: Vec<Record> = Vec::new();
-        let mut bad_header = None;
-        while bad_header.is_none() && self.offset < end {
-            payloads.clear();
-            batch.clear();
-            let mut next = self.offset;
-            while next < end && payloads.len() < BATCH_BYTES {
-                let remaining = end - next;
-                if remaining < REC_HEADER_LEN as u64 {
-                    bad_header = Some("truncated record header");
-                    break;
-                }
-                let io_error = |what: &str, e: std::io::Error| {
-                    StoreError::Custom(format!(
-                        "failed reading CodeSlab {} record {what} at offset {next}: {e}",
-                        code_path.display()
-                    ))
-                };
-                let mut header = [0u8; REC_HEADER_LEN];
-                reader
-                    .read_exact(&mut header)
-                    .map_err(|e| io_error("header", e))?;
-                let mut hash = [0u8; 32];
-                hash.copy_from_slice(&header[..32]);
-                let len = u32::from_le_bytes([header[32], header[33], header[34], header[35]]);
-                let crc = u32::from_le_bytes([header[36], header[37], header[38], header[39]]);
-                let bytes = len as usize;
-                if bytes == 0
-                    || bytes > MAX_CODE_LEN
-                    || REC_HEADER_LEN as u64 + u64::from(len) > remaining
-                {
-                    bad_header = Some("corrupt record length");
-                    break;
-                }
-                if hash == ethrex_common::constants::EMPTY_KECCAK_HASH.0 {
-                    bad_header = Some("unexpected EMPTY_KECCAK_HASH record");
-                    break;
-                }
-                let start = payloads.len();
-                payloads.resize(start + bytes, 0);
-                reader
-                    .read_exact(&mut payloads[start..])
-                    .map_err(|e| io_error("payload", e))?;
-                batch.push(Record {
-                    hash,
-                    len,
-                    crc,
-                    start,
-                });
-                next += REC_HEADER_LEN as u64 + u64::from(len);
-            }
-            let bad = batch
-                .par_iter()
-                .enumerate()
-                .filter_map(|(index, record)| {
-                    let payload = &payloads[record.start..record.start + record.len as usize];
-                    let crc = crate::backend::pure_rust_history::crc32c(&record.hash);
-                    let crc = crate::backend::pure_rust_history::crc32c_update(
-                        crc,
-                        &record.len.to_le_bytes(),
-                    );
-                    if crate::backend::pure_rust_history::crc32c_update(crc, payload) != record.crc
-                    {
-                        return Some((index, "corrupt record CRC32C"));
-                    }
-                    (ethrex_common::utils::keccak(payload).0 != record.hash)
-                        .then_some((index, "corrupt record keccak256"))
-                })
-                .min_by_key(|(index, _)| *index);
-            for record in &batch[..bad.map_or(batch.len(), |(index, _)| index)] {
-                self.entries
-                    .entry(record.hash)
-                    .or_insert((self.offset, record.len));
-                self.digest =
-                    code_slab_digest_step(self.digest, self.offset, record.hash, record.len);
-                self.offset += REC_HEADER_LEN as u64 + u64::from(record.len);
-            }
-            if let Some((_, what)) = bad {
-                return Ok(Some(what));
-            }
-        }
-        Ok(bad_header)
-    }
-}
-
-/// What tells that nobody wrote to a file: every write changes its times.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct CodeSlabStamp {
-    inode: (u64, u64),
-    len: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
-
-impl CodeSlabStamp {
-    #[cfg(unix)]
-    fn of(meta: &std::fs::Metadata) -> Option<Self> {
-        use std::os::unix::fs::MetadataExt;
-        Some(Self {
-            inode: (meta.dev(), meta.ino()),
-            len: meta.len(),
-            modified: (meta.mtime(), meta.mtime_nsec()),
-            changed: (meta.ctime(), meta.ctime_nsec()),
-        })
-    }
-
-    #[cfg(not(unix))]
-    fn of(_: &std::fs::Metadata) -> Option<Self> {
-        None
-    }
-
-    /// Whether the last write is so long ago that another one from now on gets a later time, which
-    /// the clock of a file system may be too coarse to tell otherwise.
-    fn is_settled(self) -> bool {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |now| i64::try_from(now.as_secs()).unwrap_or(0));
-        self.modified.0.max(self.changed.0).saturating_add(2) <= now
-    }
-}
-
-/// The durable prefix of the bytecode file that was checked last. A node checks it before it changes
-/// anything, before it opens the state and before it attaches the file, and only has to read it
-/// once if nobody writes to it in between. The last of these takes the entries.
-struct CheckedCodeSlab {
-    stamp: CodeSlabStamp,
-    end: u64,
-    digest: [u8; 32],
-    entries: CodeEntries,
-}
-
-impl CheckedCodeSlab {
-    fn lock() -> std::sync::MutexGuard<'static, Option<Self>> {
-        static LAST: std::sync::Mutex<Option<CheckedCodeSlab>> = std::sync::Mutex::new(None);
-        LAST.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
 /// Strictly read-only cryptographic pre-scan of `code_path`'s durable prefix `0..floor_bytes`
 /// invoked BEFORE `attach_code_slab()` opens the file writable. Validates the 64-byte `EDBCODE1`
 /// v1 header CRC32C, every record's CRC32C and `keccak256(payload) == code_hash` up to
@@ -11912,6 +11705,8 @@ fn verify_code_slab_durable_prefix_readonly(
     const CODE_MAGIC: &[u8; 8] = b"EDBCODE1";
     const CODE_VERSION: u32 = 1;
     const CODE_HEADER_LEN: usize = 64;
+    const CODE_REC_HEADER_LEN: usize = 40;
+    const MAX_CODE_LEN: usize = 16 * 1024 * 1024;
 
     if floor_bytes == 0 && floor_codes == 0 {
         return Ok([0u8; 32]);
@@ -11968,83 +11763,109 @@ fn verify_code_slab_durable_prefix_readonly(
         )));
     }
 
-    let stamp = CodeSlabStamp::of(&meta);
-    let known = CheckedCodeSlab::lock()
-        .as_ref()
-        .filter(|known| Some(known.stamp) == stamp && known.end == floor_bytes)
-        .map(|known| (known.entries.len(), known.digest));
-    let (codes, digest) = match known {
-        Some(known) => known,
-        None => {
-            let started = std::time::Instant::now();
-            // Entries of an earlier check are of no use from here on.
-            CheckedCodeSlab::lock().take();
-            let may_keep = stamp.is_some_and(CodeSlabStamp::is_settled);
-            let mut br = BufReader::with_capacity(CODE_READ_BYTES, &file);
-            let mut hdr = [0u8; CODE_HEADER_LEN];
-            br.read_exact(&mut hdr).map_err(|e| {
-                StoreError::Custom(format!(
-                    "failed reading persisted CodeSlab {} header during durable-floor verification: {e}",
-                    code_path.display()
-                ))
-            })?;
-            if &hdr[0..8] != CODE_MAGIC {
-                return Err(StoreError::Custom(format!(
-                    "persisted CodeSlab {} bad header magic inside durable floor",
-                    code_path.display()
-                )));
-            }
-            let ver = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-            if ver != CODE_VERSION {
-                return Err(StoreError::Custom(format!(
-                    "persisted CodeSlab {} unsupported version {ver}",
-                    code_path.display()
-                )));
-            }
-            let stored_hdr_crc = u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]);
-            let actual_hdr_crc = crate::backend::pure_rust_history::crc32c(&hdr[0..60]);
-            if stored_hdr_crc != actual_hdr_crc {
-                return Err(StoreError::Custom(format!(
-                    "persisted CodeSlab {} header CRC32C mismatch inside durable floor",
-                    code_path.display()
-                )));
-            }
-            let mut records = CodeRecords::new(CODE_HEADER_LEN as u64, floor_codes);
-            if let Some(bad) = records.check_up_to(&mut br, code_path, floor_bytes)? {
-                return Err(StoreError::Custom(format!(
-                    "persisted CodeSlab {} {bad} inside durable floor at offset {}; refusing destructive open",
-                    code_path.display(),
-                    records.offset
-                )));
-            }
-            drop(br);
-            info!(
-                bytes = floor_bytes,
-                codes = records.entries.len(),
-                elapsed_ms = started.elapsed().as_millis(),
-                "Checked every record of the bytecode file"
-            );
-            let result = (records.entries.len(), records.digest);
-            // Only if nothing wrote to the file meanwhile.
-            if may_keep
-                && let Some(stamp) = stamp
-                && file.metadata().ok().as_ref().and_then(CodeSlabStamp::of) == Some(stamp)
-            {
-                *CheckedCodeSlab::lock() = Some(CheckedCodeSlab {
-                    stamp,
-                    end: floor_bytes,
-                    digest: records.digest,
-                    entries: records.entries,
-                });
-            }
-            result
-        }
-    };
-
-    if (codes as u64) < floor_codes {
+    let mut br = BufReader::with_capacity(256 * 1024, file);
+    let mut hdr = [0u8; CODE_HEADER_LEN];
+    br.read_exact(&mut hdr).map_err(|e| {
+        StoreError::Custom(format!(
+            "failed reading persisted CodeSlab {} header during durable-floor verification: {e}",
+            code_path.display()
+        ))
+    })?;
+    if &hdr[0..8] != CODE_MAGIC {
         return Err(StoreError::Custom(format!(
-            "persisted CodeSlab {} durable prefix contains only {codes} unique bytecodes < durable floor {floor_codes}",
+            "persisted CodeSlab {} bad header magic inside durable floor",
+            code_path.display()
+        )));
+    }
+    let ver = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    if ver != CODE_VERSION {
+        return Err(StoreError::Custom(format!(
+            "persisted CodeSlab {} unsupported version {ver}",
+            code_path.display()
+        )));
+    }
+    let stored_hdr_crc = u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]);
+    let actual_hdr_crc = crate::backend::pure_rust_history::crc32c(&hdr[0..60]);
+    if stored_hdr_crc != actual_hdr_crc {
+        return Err(StoreError::Custom(format!(
+            "persisted CodeSlab {} header CRC32C mismatch inside durable floor",
+            code_path.display()
+        )));
+    }
+
+    let mut offset = CODE_HEADER_LEN as u64;
+    let mut rec_hdr = [0u8; CODE_REC_HEADER_LEN];
+    let mut payload = Vec::new();
+    let mut seen_hashes =
+        std::collections::HashSet::with_capacity((floor_codes as usize).min(1 << 20));
+    let mut digest = [0u8; 32];
+    while offset < floor_bytes {
+        let remaining = floor_bytes - offset;
+        if remaining < CODE_REC_HEADER_LEN as u64 {
+            return Err(StoreError::Custom(format!(
+                "persisted CodeSlab {} corrupt/truncated record header inside durable floor at offset {offset}",
+                code_path.display()
+            )));
+        }
+        br.read_exact(&mut rec_hdr).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed reading persisted CodeSlab {} record header at {offset}: {e}",
+                code_path.display()
+            ))
+        })?;
+        let mut hash_bytes = [0u8; 32];
+        hash_bytes.copy_from_slice(&rec_hdr[0..32]);
+        let len = u32::from_le_bytes([rec_hdr[32], rec_hdr[33], rec_hdr[34], rec_hdr[35]]);
+        let stored_crc = u32::from_le_bytes([rec_hdr[36], rec_hdr[37], rec_hdr[38], rec_hdr[39]]);
+        let len_usize = len as usize;
+        if len_usize == 0
+            || len_usize > MAX_CODE_LEN
+            || (CODE_REC_HEADER_LEN as u64 + len as u64) > remaining
+        {
+            return Err(StoreError::Custom(format!(
+                "persisted CodeSlab {} corrupt record length (len={len}) inside durable floor at offset {offset}",
+                code_path.display()
+            )));
+        }
+        if hash_bytes == ethrex_common::constants::EMPTY_KECCAK_HASH.0 {
+            return Err(StoreError::Custom(format!(
+                "persisted CodeSlab {} unexpected EMPTY_KECCAK_HASH record inside durable floor at offset {offset}",
+                code_path.display()
+            )));
+        }
+        payload.resize(len_usize, 0);
+        br.read_exact(&mut payload).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed reading persisted CodeSlab {} payload at {offset}: {e}",
+                code_path.display()
+            ))
+        })?;
+        let c1 = crate::backend::pure_rust_history::crc32c(&hash_bytes);
+        let c2 = crate::backend::pure_rust_history::crc32c_update(c1, &len.to_le_bytes());
+        let actual_crc = crate::backend::pure_rust_history::crc32c_update(c2, &payload);
+        if actual_crc != stored_crc {
+            return Err(StoreError::Custom(format!(
+                "persisted CodeSlab {} corrupt record CRC32C inside durable floor at offset {offset}; refusing destructive open",
+                code_path.display()
+            )));
+        }
+        let actual_hash = ethrex_common::utils::keccak(&payload).0;
+        if actual_hash != hash_bytes {
+            return Err(StoreError::Custom(format!(
+                "persisted CodeSlab {} corrupt record keccak256 inside durable floor at offset {offset}; refusing destructive open",
+                code_path.display()
+            )));
+        }
+        seen_hashes.insert(hash_bytes);
+        digest = code_slab_digest_step(digest, offset, hash_bytes, len);
+        offset += CODE_REC_HEADER_LEN as u64 + len as u64;
+    }
+
+    if (seen_hashes.len() as u64) < floor_codes {
+        return Err(StoreError::Custom(format!(
+            "persisted CodeSlab {} durable prefix contains only {} unique bytecodes < durable floor {floor_codes}",
             code_path.display(),
+            seen_hashes.len()
         )));
     }
     if let Some(exp) = expected_digest
@@ -12069,11 +11890,13 @@ fn prepare_verified_code_slab_index_before_attach(
     pinned_code_file: &mut std::fs::File,
     pre_len: u64,
     floor: Option<(u64, u64, Option<[u8; 32]>)>,
-) -> Result<(u64, CodeEntries, [u8; 32]), StoreError> {
+) -> Result<(u64, u64, [u8; 32]), StoreError> {
     use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
     const CODE_MAGIC: &[u8; 8] = b"EDBCODE1";
     const CODE_VERSION: u32 = 1;
     const CODE_HEADER_LEN: usize = 64;
+    const CODE_REC_HEADER_LEN: usize = 40;
+    const MAX_CODE_LEN: usize = 16 * 1024 * 1024;
     const IDX_MAGIC: &[u8; 8] = b"EDBCIDX1";
     const IDX_VERSION: u32 = 1;
     const IDX_HEADER_LEN: usize = 32;
@@ -12129,6 +11952,33 @@ fn prepare_verified_code_slab_index_before_attach(
         )));
     }
 
+    let mut offset = CODE_HEADER_LEN as u64;
+    let mut rec_hdr = [0u8; CODE_REC_HEADER_LEN];
+    let mut payload = Vec::new();
+    let mut entries: FxHashMap<[u8; 32], (u64, u32)> = FxHashMap::with_capacity_and_hasher(
+        (floor_codes as usize).min(1 << 20),
+        Default::default(),
+    );
+    let mut digest = [0u8; 32];
+    let mut floor_checked = floor_bytes == 0;
+    if !floor_checked && offset == floor_bytes {
+        if floor_codes > 0 {
+            return Err(StoreError::Custom(format!(
+                "persisted CodeSlab {} header-only floor requires {floor_codes} codes",
+                code_path.display()
+            )));
+        }
+        if let Some(exp) = expected_digest
+            && digest != exp
+        {
+            return Err(StoreError::Custom(format!(
+                "persisted CodeSlab {} header-only durable prefix digest mismatch",
+                code_path.display()
+            )));
+        }
+        floor_checked = true;
+    }
+
     // Legacy slabs without persisted `CODE_SLAB_FLOOR_META_KEY` (`floor.is_none()`) have no
     // recorded durable boundary — treat the ENTIRE existing file `0..pre_len` as fail-closed so
     // upgrading a pre-existing RocksDB-backed CodeSlab can never silently truncate committed
@@ -12136,68 +11986,98 @@ fn prepare_verified_code_slab_index_before_attach(
     let strict_prefix_end = if floor.is_none() {
         pre_len
     } else {
-        floor_bytes.max(CODE_HEADER_LEN as u64)
+        floor_bytes
     };
 
-    // The checks before this open have read the durable prefix already, unless the file was written
-    // to since.
-    let stamp = pinned_code_file
-        .metadata()
-        .ok()
-        .as_ref()
-        .and_then(CodeSlabStamp::of);
-    let mut records = match CheckedCodeSlab::lock().take() {
-        Some(known) if Some(known.stamp) == stamp && known.end == strict_prefix_end => {
-            CodeRecords {
-                offset: known.end,
-                digest: known.digest,
-                entries: known.entries,
+    while offset < pre_len {
+        let in_durable_prefix = offset < strict_prefix_end;
+        let remaining = pre_len - offset;
+        if remaining < CODE_REC_HEADER_LEN as u64 {
+            if in_durable_prefix {
+                return Err(StoreError::Custom(format!(
+                    "persisted CodeSlab {} truncated record header inside durable prefix at offset {offset}",
+                    code_path.display()
+                )));
             }
+            break;
         }
-        _ => CodeRecords::new(CODE_HEADER_LEN as u64, floor_codes),
-    };
-    let mut reader = &*pinned_code_file;
-    reader.seek(SeekFrom::Start(records.offset)).map_err(|e| {
-        StoreError::Custom(format!(
-            "failed seeking CodeSlab {} to {}: {e}",
-            code_path.display(),
-            records.offset
-        ))
-    })?;
-    let mut br = BufReader::with_capacity(CODE_READ_BYTES, reader);
-    if let Some(bad) = records.check_up_to(&mut br, code_path, strict_prefix_end)? {
-        return Err(StoreError::Custom(format!(
-            "persisted CodeSlab {} {bad} inside durable prefix at offset {}",
-            code_path.display(),
-            records.offset
-        )));
-    }
-    if floor_bytes > 0 {
-        if (records.entries.len() as u64) < floor_codes {
+        if let Err(e) = br.read_exact(&mut rec_hdr) {
+            // Propagate ALL I/O errors (including transient `EIO`) fail-closed without truncating!
             return Err(StoreError::Custom(format!(
-                "persisted CodeSlab {} durable prefix contains only {} unique bytecodes < durable floor {floor_codes}",
-                code_path.display(),
-                records.entries.len()
-            )));
-        }
-        if let Some(exp) = expected_digest
-            && records.digest != exp
-        {
-            return Err(StoreError::Custom(format!(
-                "persisted CodeSlab {} durable prefix digest mismatch (possible substituted slab)",
+                "failed reading CodeSlab {} record header at offset {offset}: {e}",
                 code_path.display()
             )));
         }
+        let mut hash_bytes = [0u8; 32];
+        hash_bytes.copy_from_slice(&rec_hdr[0..32]);
+        let len = u32::from_le_bytes([rec_hdr[32], rec_hdr[33], rec_hdr[34], rec_hdr[35]]);
+        let stored_crc = u32::from_le_bytes([rec_hdr[36], rec_hdr[37], rec_hdr[38], rec_hdr[39]]);
+        let len_usize = len as usize;
+        let rec_total = CODE_REC_HEADER_LEN as u64 + len as u64;
+        if len_usize == 0
+            || len_usize > MAX_CODE_LEN
+            || rec_total > remaining
+            || (in_durable_prefix && offset + rec_total > strict_prefix_end)
+            || hash_bytes == ethrex_common::constants::EMPTY_KECCAK_HASH.0
+        {
+            if in_durable_prefix {
+                return Err(StoreError::Custom(format!(
+                    "persisted CodeSlab {} corrupt record length/hash inside durable prefix at offset {offset}",
+                    code_path.display()
+                )));
+            }
+            break;
+        }
+        payload.resize(len_usize, 0);
+        if let Err(e) = br.read_exact(&mut payload) {
+            return Err(StoreError::Custom(format!(
+                "failed reading CodeSlab {} payload at offset {offset}: {e}",
+                code_path.display()
+            )));
+        }
+        let c1 = crate::backend::pure_rust_history::crc32c(&hash_bytes);
+        let c2 = crate::backend::pure_rust_history::crc32c_update(c1, &len.to_le_bytes());
+        let actual_crc = crate::backend::pure_rust_history::crc32c_update(c2, &payload);
+        let actual_hash = ethrex_common::utils::keccak(&payload).0;
+        if actual_crc != stored_crc || actual_hash != hash_bytes {
+            if in_durable_prefix {
+                return Err(StoreError::Custom(format!(
+                    "persisted CodeSlab {} corrupt record CRC/keccak inside durable prefix at offset {offset}",
+                    code_path.display()
+                )));
+            }
+            break;
+        }
+        entries.entry(hash_bytes).or_insert((offset, len));
+        digest = code_slab_digest_step(digest, offset, hash_bytes, len);
+        offset += rec_total;
+        if !floor_checked && offset == floor_bytes {
+            if (entries.len() as u64) < floor_codes {
+                return Err(StoreError::Custom(format!(
+                    "persisted CodeSlab {} durable prefix contains only {} unique bytecodes < durable floor {floor_codes}",
+                    code_path.display(),
+                    entries.len()
+                )));
+            }
+            if let Some(exp) = expected_digest
+                && digest != exp
+            {
+                return Err(StoreError::Custom(format!(
+                    "persisted CodeSlab {} durable prefix digest mismatch (possible substituted slab)",
+                    code_path.display()
+                )));
+            }
+            floor_checked = true;
+        }
     }
-    // A bad record behind the durable prefix is a torn tail, cut off below. I/O errors are not.
-    let _ = records.check_up_to(&mut br, code_path, pre_len)?;
     drop(br);
-    let CodeRecords {
-        offset,
-        digest,
-        entries,
-    } = records;
 
+    if !floor_checked {
+        return Err(StoreError::Custom(format!(
+            "persisted CodeSlab {} failed to reach durable floor boundary ({offset} != {floor_bytes})",
+            code_path.display()
+        )));
+    }
     if (entries.len() as u64) < floor_codes {
         return Err(StoreError::Custom(format!(
             "persisted CodeSlab {} contains only {} unique bytecodes < durable floor {floor_codes}",
@@ -12348,7 +12228,7 @@ fn prepare_verified_code_slab_index_before_attach(
         fsync_dir(parent)?;
     }
 
-    Ok((valid_end, entries, digest))
+    Ok((valid_end, total_entries, digest))
 }
 
 /// Cryptographically proves that a staged checkpoint `ethrexdb.code` file descriptor matches the
@@ -12639,9 +12519,15 @@ impl StorageReadView for EthrexDbHybridReadView {
         self.is_inline_merkle_v2
     }
 
-    fn pinned_inline_root(&self) -> Option<ethrex_common::H256> {
-        self.is_inline_merkle_v2
-            .then(|| ethrex_common::H256(self.state_snap.state_root().0))
+    fn pinned_inline_head(&self) -> Option<(u64, ethrex_common::H256, ethrex_common::H256)> {
+        self.is_inline_merkle_v2.then(|| {
+            let block = self.state_snap.block();
+            (
+                block.number,
+                ethrex_common::H256(block.hash.0),
+                ethrex_common::H256(block.state_root.0),
+            )
+        })
     }
 
     #[inline]
@@ -14519,6 +14405,21 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         })
     }
 
+    fn last_block_in_l2_journal(&self, path: &Path) -> Result<Option<u64>, StoreError> {
+        // Its creation was interrupted before it had any block.
+        if std::fs::symlink_metadata(path)?.len() == 0 {
+            return Ok(None);
+        }
+        let store = self.state_store();
+        let database = store.database();
+        let identity = ethrexdb::block_journal::JournalIdentity {
+            db_uuid: database.db_uuid(),
+            genesis_hash: database.genesis_hash(),
+        };
+        let journal = ethrexdb::BlockJournal::open_read_only(path, identity).map_err(map_db_err)?;
+        Ok(journal.head().map(|head| head.number))
+    }
+
     fn attach_l2_journal(
         &self,
         path: &Path,
@@ -14966,6 +14867,44 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             slab.scrub_all().map_err(map_db_err)?;
         }
         Ok(())
+    }
+
+    fn audit_state_pages(&self, deep: bool) -> Result<(), StoreError> {
+        let store = self.state_store();
+        let database = store.database();
+        if deep {
+            let report = database.scrub_all_pages().map_err(map_db_err)?;
+            info!(
+                live_pages = report.live_tree_pages,
+                free_pages = report.free_or_quarantined_pages,
+                anchors = report.merkle_anchors_verified,
+                alternate_root_valid = report.alternate_root_valid,
+                "Checked every page of the state file"
+            );
+            return Ok(());
+        }
+        let audit = database.audit_allocator().map_err(map_db_err)?;
+        crate::merkle_audit::check_page_count(&audit)
+    }
+
+    fn audit_state(&self) -> Result<Option<crate::api::AuditedState>, StoreError> {
+        let state = self.state_store();
+        let path = self.verified_op_dir()?.join(ETHREXDB_STATE_FILENAME);
+        // Reads past the caches, so it sees what is on disk.
+        let pages = PosixFileStore::open_read_only(&path)
+            .map_err(|err| StoreError::Custom(format!("cannot read the state file: {err}")))?;
+        let (block, audit, _) = crate::merkle_audit::audit_durable(state.database(), &pages)?;
+        if !Arc::ptr_eq(&state, &self.state_store()) {
+            return Err(StoreError::Custom("the state was replaced".into()));
+        }
+        Ok(Some(crate::api::AuditedState {
+            block_number: block.number,
+            block_hash: ethrex_common::H256(block.hash.0),
+            state_root: ethrex_common::H256(block.state_root.0),
+            accounts: audit.accounts,
+            slots: audit.slots,
+            anchors: audit.anchors,
+        }))
     }
 
     fn verify_live_account_code(&self) -> Result<(), StoreError> {
@@ -21933,76 +21872,6 @@ mod tests {
         );
     }
 
-    /// The checks at startup read the bytecode file once, but never miss a write in between.
-    #[test]
-    fn a_bytecode_file_changed_between_checks_is_checked_again() {
-        use std::os::unix::fs::FileExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ethrexdb.code");
-        let codes: Vec<Vec<u8>> = (0..500u32)
-            .map(|i| i.to_le_bytes().repeat(1 + i as usize % 40))
-            .collect();
-        let stats = {
-            let slab = CodeSlab::open_or_create(&path, 0).unwrap();
-            for code in &codes {
-                slab.put(H256(ethrex_common::utils::keccak(code).0), code)
-                    .unwrap();
-            }
-            slab.sync_and_save_index().unwrap();
-            slab.stats()
-        };
-        let (bytes, count) = (stats.data_bytes, stats.num_codes);
-        assert_eq!(count, 500);
-        // Until the last write is old enough no check is reused.
-        std::thread::sleep(Duration::from_secs(3));
-        let check = || verify_code_slab_durable_prefix_readonly(&path, bytes, count, None);
-        let digest = check().unwrap();
-        assert_eq!(check().unwrap(), digest);
-        // Another test may take or replace the kept check at any time.
-        let stamp = CodeSlabStamp::of(&std::fs::metadata(&path).unwrap());
-        assert!((0..100).any(|_| {
-            check().unwrap();
-            let kept = CheckedCodeSlab::lock();
-            kept.as_ref().is_some_and(|kept| Some(kept.stamp) == stamp)
-        }));
-        assert!(verify_code_slab_durable_prefix_readonly(&path, bytes, count + 1, None).is_err());
-        let wrong = Some([7; 32]);
-        assert!(verify_code_slab_durable_prefix_readonly(&path, bytes, count, wrong).is_err());
-
-        let prepare = || {
-            let mut file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .unwrap();
-            let len = file.metadata().unwrap().len();
-            let floor = Some((bytes, count, Some(digest)));
-            prepare_verified_code_slab_index_before_attach(&path, &mut file, len, floor)
-        };
-        // A torn record behind the durable part is cut off, one inside is refused.
-        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        file.write_all_at(&[9; 100], bytes).unwrap();
-        for _ in 0..2 {
-            let (end, entries, prepared) = prepare().unwrap();
-            assert_eq!(
-                (end, entries.len() as u64, prepared),
-                (bytes, count, digest)
-            );
-            assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes);
-            for code in &codes {
-                let (offset, len) = entries[&ethrex_common::utils::keccak(code).0];
-                assert_eq!(len as usize, code.len());
-                assert!(offset < bytes);
-            }
-        }
-        std::thread::sleep(Duration::from_secs(3));
-        check().unwrap();
-        file.write_all_at(&[0xff], bytes / 2).unwrap();
-        assert!(check().is_err());
-        assert!(prepare().is_err());
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes);
-    }
-
     #[test]
     fn code_slab_metadata_symmetry_elides_sidecar_traffic_and_preserves_legacy_fallback() {
         use ethrex_common::{Bytes, H256 as CommonH256};
@@ -23000,28 +22869,6 @@ mod tests {
             .expect("typed reads supported")
             .expect("read updated slot");
         assert_eq!(got_slot, Some(new_slot_val));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn removing_the_previous_state_waits_for_a_short_lock_only() {
-        use rustix::fs::{FlockOperation, flock};
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ethrexdb.dat.prev");
-        std::fs::write(&path, [0u8; 64]).unwrap();
-        let holder = std::fs::File::open(&path).unwrap();
-        flock(&holder, FlockOperation::LockShared).unwrap();
-        safe_remove_prev_state_backup(&path, None).unwrap_err();
-        assert!(path.exists());
-
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(PREV_STATE_LOCK_WAIT / 5);
-            drop(holder);
-        });
-        safe_remove_prev_state_backup(&path, None).unwrap();
-        assert!(!path.exists());
-        release.join().unwrap();
     }
 
     #[test]
@@ -25573,5 +25420,81 @@ mod tests {
         let b_retry = EthrexDbPureRustBackend::open_pure_rust(retry_dir.path(), 4 * 1024 * 1024)
             .expect("reopening datadir after initial metadata sync failure must succeed");
         drop(b_retry);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod prev_state_backup_tests {
+    use super::*;
+    use rustix::fs::{FlockOperation, flock};
+    use std::time::Duration;
+
+    fn locked(path: &Path, content: &[u8]) -> std::fs::File {
+        std::fs::write(path, content).expect("write the backup");
+        let file = std::fs::File::open(path).expect("open the backup");
+        flock(&file, FlockOperation::NonBlockingLockExclusive).expect("lock the backup");
+        file
+    }
+
+    /// Runs `meanwhile` while the removal waits for the lock of the file at `path`.
+    fn remove_while(path: &Path, meanwhile: impl FnOnce()) -> Result<(), StoreError> {
+        std::thread::scope(|scope| {
+            let removal = scope.spawn(|| safe_remove_prev_state_backup(path, None));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!removal.is_finished(), "the removal waits for the lock");
+            meanwhile();
+            removal.join().expect("the removal does not panic")
+        })
+    }
+
+    #[test]
+    fn a_backup_locked_for_a_moment_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prev");
+        let holder = locked(&path, b"an old state");
+        remove_while(&path, || drop(holder)).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_backup_in_use_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prev");
+        let _holder = locked(&path, b"an old state");
+        let err = safe_remove_prev_state_backup(&path, None).unwrap_err();
+        assert!(err.to_string().contains("actively locked"), "{err}");
+        assert!(path.exists());
+    }
+
+    /// The lock belongs to the file that was opened, the removal goes by its path.
+    #[test]
+    fn a_file_that_takes_the_place_of_the_backup_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prev");
+        let holder = locked(&path, b"an old state");
+        let err = remove_while(&path, || {
+            let other = dir.path().join("other");
+            std::fs::write(&other, b"another state").unwrap();
+            std::fs::rename(&other, &path).unwrap();
+            drop(holder);
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("took its place"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"another state");
+    }
+
+    /// What the holder of the lock wrote last counts.
+    #[test]
+    fn a_backup_that_became_a_bytecode_file_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prev");
+        let holder = locked(&path, b"");
+        let err = remove_while(&path, || {
+            std::fs::write(&path, b"EDBCODE1 and more").unwrap();
+            drop(holder);
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("EDBCODE1"), "{err}");
+        assert!(path.exists());
     }
 }
