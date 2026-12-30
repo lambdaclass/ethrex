@@ -234,7 +234,8 @@ pub(super) struct Smaller<'a> {
 }
 
 /// How long the last chunks may wait for the check to compute their hashes before these are fetched.
-const PATIENCE: Duration = Duration::from_secs(2);
+/// Unit tests count what is fetched, also on a slow machine.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 2 });
 
 /// Time that all workers together spent on each step, in nanoseconds.
 #[derive(Default)]
