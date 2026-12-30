@@ -8394,8 +8394,11 @@ async fn ensure_contiguous_pivot_chain(
     let mut p2p_cache: std::collections::HashMap<H256, BlockHeader> =
         std::collections::HashMap::new();
     let mut p2p_batches: usize = 0;
+    let mut failed_requests: u64 = 0;
     const LOCAL_REHYDRATE_BATCH: usize = 4_096;
     const MAX_REBUILD_P2P_BATCHES: usize = 32;
+    const PEER_RETRY_DELAY: Duration = Duration::from_millis(250);
+    const NO_PEER_RETRY_DELAY: Duration = Duration::from_secs(2);
     const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
     let started = Instant::now();
     let first_num = expected_num;
@@ -8568,12 +8571,13 @@ async fn ensure_contiguous_pivot_chain(
                 let Some(peer_handler) = peers.as_deref_mut() else {
                     return Ok(None);
                 };
-                p2p_batches += 1;
                 match peer_handler
                     .request_block_headers_from_hash(cursor, BlockRequestOrder::NewToOld)
                     .await
                 {
                     Ok(HeaderFetchOutcome::Headers(headers)) if !headers.is_empty() => {
+                        p2p_batches += 1;
+                        failed_requests = 0;
                         if stage_in_fullsync {
                             // Uncommitted Full->Snap escalation preflight: persist ancestry
                             // headers into `FULLSYNC_HEADERS` (separate from `HEADERS` /
@@ -8592,7 +8596,34 @@ async fn ensure_contiguous_pivot_chain(
                             return Ok(None);
                         }
                     }
-                    _ => return Ok(None),
+                    // One peer that fails or sends other headers must not end the cycle: the same
+                    // header is asked for again, from another peer.
+                    Ok(outcome) => {
+                        failed_requests += 1;
+                        if failed_requests >= MAX_HEADER_FETCH_ATTEMPTS {
+                            warn!(
+                                number = expected_num,
+                                hash = %format!("{cursor:#x}"),
+                                attempts = failed_requests,
+                                reason = outcome.failure_reason(),
+                                "No peer sent a missing header below the snap pivot"
+                            );
+                            return Ok(None);
+                        }
+                        let delay = match outcome {
+                            HeaderFetchOutcome::NoPeerAvailable => NO_PEER_RETRY_DELAY,
+                            _ => PEER_RETRY_DELAY,
+                        };
+                        tokio::select! {
+                            biased;
+                            () = target.cancel_token.cancelled() => {}
+                            () = tokio::time::sleep(delay) => {}
+                        }
+                    }
+                    Err(error) => {
+                        warn!(%error, "Could not ask for a missing header below the snap pivot");
+                        return Ok(None);
+                    }
                 }
             }
             LocalBatchOutcome::Invalid => return Ok(None),

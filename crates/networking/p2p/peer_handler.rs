@@ -2554,7 +2554,7 @@ async fn complete_block_receipts(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -3256,7 +3256,7 @@ mod tests {
 
     /// A handler with `peers` eth/70 peers connected, each of which answers what it is asked
     /// with what `answer` returns for it, if anything.
-    async fn handler_with_peers(
+    pub(crate) async fn handler_with_peers(
         peers: u8,
         answer: impl Fn(RLPxMessage) -> Option<RLPxMessage> + Clone + Send + Sync + 'static,
     ) -> PeerHandler {

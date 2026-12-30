@@ -1079,3 +1079,123 @@ async fn a_damaged_stored_header_is_asked_for_again() {
         assert_eq!((stored.number, stored.gas_used), (right.number, 0));
     }
 }
+
+/// A missing header below the pivot is asked for until a peer sends it. Before, one peer that sent
+/// other headers or none ended the sync cycle. If no peer has it the walk ends after a limit.
+#[tokio::test]
+async fn a_bad_peer_does_not_end_the_walk_below_the_pivot() {
+    use crate::peer_handler::tests::handler_with_peers;
+    use crate::rlpx::{eth::blocks::BlockHeaders, message::Message};
+    use crate::sync::full::SyncTargetGuard;
+    use crate::sync_manager::SyncTargetState;
+    use ethrex_common::types::Genesis;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let chain_of = |mut parent: BlockHeader, gas_limit| {
+        let mut headers = Vec::new();
+        for number in 1..=20 {
+            let header = BlockHeader {
+                parent_hash: parent.hash(),
+                number,
+                timestamp: parent.timestamp + 12,
+                gas_limit,
+                ..Default::default()
+            };
+            headers.push(header.clone());
+            parent = header;
+        }
+        headers
+    };
+    for staged in [false, true] {
+        for bad_answers in [
+            0,
+            3,
+            MAX_HEADER_FETCH_ATTEMPTS - 1,
+            MAX_HEADER_FETCH_ATTEMPTS,
+        ] {
+            let mut store = Store::new("", EngineType::InMemory).expect("in-memory store");
+            store
+                .add_initial_state(Genesis::default())
+                .await
+                .expect("genesis");
+            let genesis = store.get_block_header(0).unwrap().unwrap();
+            let headers = chain_of(genesis.clone(), 1);
+            let other_chain = chain_of(genesis, 2);
+            // Headers 1 to 10 are missing.
+            store
+                .add_block_headers(headers[10..].to_vec())
+                .await
+                .unwrap();
+            store.set_snap_sync_active(true);
+            let pivot = headers.last().unwrap();
+
+            let asked = Arc::new(AtomicU64::new(0));
+            let mut peers = {
+                let (asked, headers, other_chain) =
+                    (Arc::clone(&asked), headers.clone(), other_chain.clone());
+                handler_with_peers(20, move |request| {
+                    let Message::GetBlockHeaders(request) = request else {
+                        return None;
+                    };
+                    let number = asked.fetch_add(1, Ordering::SeqCst);
+                    let answer = if number >= bad_answers {
+                        headers[..10].iter().rev().cloned().collect()
+                    } else {
+                        match number % 3 {
+                            // Linked, but of another chain.
+                            0 => other_chain[..10].iter().rev().cloned().collect(),
+                            // Not linked.
+                            1 => vec![headers[9].clone(), headers[3].clone()],
+                            _ => Vec::new(),
+                        }
+                    };
+                    Some(Message::BlockHeaders(BlockHeaders::new(request.id, answer)))
+                })
+                .await
+            };
+            let epoch = store.fcu_epoch();
+            let shared = Arc::new(arc_swap::ArcSwap::from_pointee(SyncTargetState {
+                rev: 1,
+                epoch,
+                head: pivot.hash(),
+                is_explicit_fcu: true,
+            }));
+            let target = SyncTargetGuard::with_shared_target(epoch, 1, pivot.hash(), true, shared);
+            let walked = ensure_contiguous_pivot_chain(
+                &store,
+                Some(&mut peers),
+                &target,
+                pivot,
+                vec![(pivot.number, pivot.hash())],
+                false,
+                None,
+                None,
+                staged,
+            )
+            .await
+            .unwrap();
+            if bad_answers < MAX_HEADER_FETCH_ATTEMPTS {
+                let (chain, anchor) = walked.expect("the last peer sent the headers");
+                let expected = headers
+                    .iter()
+                    .rev()
+                    .map(|header| (header.number, header.hash()));
+                assert!(chain.into_iter().eq(expected));
+                assert_eq!(anchor, 0);
+                assert_eq!(asked.load(Ordering::SeqCst), bad_answers + 1);
+            } else {
+                assert!(walked.is_none());
+                assert_eq!(asked.load(Ordering::SeqCst), MAX_HEADER_FETCH_ATTEMPTS);
+            }
+            // Nothing of the other chain is stored.
+            for header in &other_chain {
+                assert!(
+                    store
+                        .get_block_header_by_hash(header.hash())
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+    }
+}

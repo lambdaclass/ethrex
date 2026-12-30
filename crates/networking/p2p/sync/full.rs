@@ -316,7 +316,7 @@ pub(crate) struct SyncTargetGuard {
     /// shared with `SyncManager` so repeated identical FCUs do not restart rejected work until
     /// a new target or authoritative FCU epoch arrives.
     reorg_rejected_rev: Arc<std::sync::atomic::AtomicU64>,
-    cancel_token: CancellationToken,
+    pub(super) cancel_token: CancellationToken,
     latest_target: Option<crate::sync_manager::SharedSyncTarget>,
 }
 
