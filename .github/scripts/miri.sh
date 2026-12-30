@@ -24,16 +24,13 @@ cd "$(dirname "$0")/../.."
 TB="-Zmiri-tree-borrows -Zmiri-ignore-leaks"
 SB="-Zmiri-ignore-leaks"
 
-# Tests that start rayon or crossbeam threads. crossbeam-epoch 0.9.18 breaks a
-# Stacked Borrows rule in its own intrusive list (it is clean under Tree Borrows), so
-# these only run under Tree Borrows. None of them reaches ethrex `unsafe` code that
-# the other tests do not.
+# crossbeam-epoch, which rayon uses, breaks a Stacked Borrows rule in its own intrusive list
+# (it is clean under Tree Borrows). So the Stacked Borrows run of ethrex-trie hashes without
+# rayon, by its `sequential` feature, and leaves out the one test that starts rayon in another
+# way. Tree Borrows runs everything, in parallel. That test reaches no ethrex `unsafe` code
+# that the other tests do not.
 SB_SKIP=(
     --skip tests::parallel_branch_bucket_update_commits_and_invalidates_on_error
-    --skip tests::shared_uncommitted_root_commits_to_independent_dbs
-    --skip trie_sorted::
-    --skip ordered::tests::simd_root_matches_scalar_crypto_across_sizes
-    --skip verify_range::complete_tests::range_nodes_require_a_valid_proof_and_omit_flat_rows
 )
 
 run() {
@@ -52,7 +49,7 @@ if want trie; then
 # ethrex-trie (std): the whole suite, which reaches every `unsafe` block in
 # nibbles.rs through the x86_64 SSE2/SSSE3/AVX2 kernels and their scalar tails.
 run "$TB" -p ethrex-trie --lib
-run "$SB" -p ethrex-trie --lib -- "${SB_SKIP[@]}"
+run "$SB" -p ethrex-trie --features sequential --lib -- "${SB_SKIP[@]}"
 
 # ethrex-trie (no_std): the non-atomic `OnceLock` only exists without `std`.
 run "$TB" -p ethrex-trie --no-default-features --lib node::once_lock

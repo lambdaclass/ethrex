@@ -501,6 +501,10 @@ pub struct AuditedState {
     pub state_root: ethrex_common::H256,
     /// The hashes of all bytecode that its accounts have.
     pub codes: std::collections::HashSet<ethrex_common::H256>,
+    pub accounts: u64,
+    pub slots: u64,
+    /// Stored summaries of subtrees whose hashes were compared.
+    pub anchors: u64,
 }
 
 /// This trait provides a minimal set of operations required from a database backend.
@@ -804,6 +808,9 @@ pub trait StorageBackend: Debug + Send + Sync {
     fn inline_merkle_v2_overlay_budget_exhausted(&self) -> bool {
         false
     }
+
+    /// Makes [`Self::inline_merkle_v2_overlay_budget_exhausted`] `false` until the next block is refused.
+    fn forget_inline_merkle_v2_overlay_budget_exhausted(&self) {}
 
     /// Flush any attached bytecode slab (`CodeSlab`) durably to disk before publishing dependent state.
     fn flush_code_slab(&self) -> Result<(), StoreError> {
@@ -1388,8 +1395,9 @@ pub trait StorageReadView: Send + Sync {
         false
     }
 
-    /// Root of this particular inline state pin, for chain-only integrity checks.
-    fn pinned_inline_root(&self) -> Option<ethrex_common::H256> {
+    /// Number, hash and state root of the block of this particular inline state pin, for chain-only
+    /// integrity checks.
+    fn pinned_inline_head(&self) -> Option<(u64, ethrex_common::H256, ethrex_common::H256)> {
         None
     }
 

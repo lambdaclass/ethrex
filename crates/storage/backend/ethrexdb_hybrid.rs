@@ -12924,9 +12924,15 @@ impl StorageReadView for EthrexDbHybridReadView {
         self.is_inline_merkle_v2
     }
 
-    fn pinned_inline_root(&self) -> Option<ethrex_common::H256> {
-        self.is_inline_merkle_v2
-            .then(|| ethrex_common::H256(self.state_snap.state_root().0))
+    fn pinned_inline_head(&self) -> Option<(u64, ethrex_common::H256, ethrex_common::H256)> {
+        self.is_inline_merkle_v2.then(|| {
+            let block = self.state_snap.block();
+            (
+                block.number,
+                ethrex_common::H256(block.hash.0),
+                ethrex_common::H256(block.state_root.0),
+            )
+        })
     }
 
     #[inline]
@@ -15247,6 +15253,11 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         self.overlay_budget_exhausted.load(Ordering::Acquire)
     }
 
+    fn forget_inline_merkle_v2_overlay_budget_exhausted(&self) {
+        self.overlay_budget_exhausted
+            .store(false, Ordering::Release);
+    }
+
     fn flush_code_slab(&self) -> Result<(), StoreError> {
         self.ensure_writable("flush_code_slab")?;
         let _fence = self.pub_fence.acquire_shared_short_read()?;
@@ -15472,6 +15483,9 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             block_hash: ethrex_common::H256(block.hash.0),
             state_root: ethrex_common::H256(block.state_root.0),
             codes: codes.into_iter().map(ethrex_common::H256).collect(),
+            accounts: audit.accounts,
+            slots: audit.slots,
+            anchors: audit.anchors,
         }))
     }
 

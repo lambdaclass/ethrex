@@ -655,6 +655,33 @@ impl BlockFetcher {
         Ok(batch)
     }
 
+    async fn read_commit(
+        &self,
+        batch_committed_log: &RpcLog,
+        batch_number: U256,
+    ) -> Result<CommittedBatch, BlockFetcherError> {
+        let tx = self
+            .eth_client
+            .get_transaction_by_hash(batch_committed_log.transaction_hash)
+            .await?
+            .ok_or(BlockFetcherError::RetrievalError(format!(
+                "Failed to get the receipt for transaction {:x}",
+                batch_committed_log.transaction_hash
+            )))?
+            .tx;
+
+        let batch = decode_batch_from_calldata(tx.data())?;
+        let state_root = batch_committed_log.log.topics.get(2);
+        if (batch.number, Some(&batch.state_root)) != (batch_number, state_root) {
+            return Err(BlockFetcherError::WrongBatchCalldata(format!(
+                "it has batch {} with state root {:#x}, but batch {batch_number} was committed with {state_root:?}",
+                batch.number, batch.state_root
+            )));
+        }
+
+        Ok(batch)
+    }
+
     /// Process the logs from the event `BatchCommitted`.
     /// Gets the committed batches that are missing in the local store from the logs,
     /// and seals the batch in the rollup store. Only takes batches that L1 has in `view`. Any other
@@ -2018,6 +2045,129 @@ mod tests {
         };
         let last_block = node.last_block_of_pruned_batch(1, &view).await.unwrap();
         assert_eq!(last_block, blocks.first().unwrap().header.parent_hash);
+    }
+
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn fetched_batch_keeps_the_journal_contiguous_for_the_next_leader() {
+        for (committed, journaled) in [(1, true), (2, true), (2, false)] {
+            let mut h = harness().await;
+            let batches = committed_batches(&mut h, &[3, 1, 1]).await;
+            let l1 = l1_with(&h, batches.get(..committed).unwrap()).await;
+            l1.lock().unwrap().verified = u64::try_from(committed).unwrap();
+            let mut node = new_node(&h, l1, FeeConfig::default()).await;
+            let dir = tempfile::tempdir().unwrap();
+            let journal = dir.path().join("ethrexdb.journal");
+            let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
+            store.add_initial_state(h.genesis().clone()).await.unwrap();
+            if journaled {
+                store.attach_l2_journal(&journal, true).unwrap();
+            }
+            node.blockchain = Arc::new(Blockchain::new(
+                store.clone(),
+                node.blockchain.options.clone(),
+            ));
+            node.store = store.clone();
+            let first = &batches.first().unwrap().2;
+            // Two uncommitted peer blocks. The next L1 batch replaces the second
+            // while this node remains a follower throughout the branch change.
+            let mut peer = first.get(..2).unwrap().to_vec();
+            let conflicting = &mut peer.last_mut().unwrap().header;
+            conflicting.extra_data = b"old leader".to_vec().into();
+            conflicting.hash = Default::default();
+            node.store_batch(&peer).await.unwrap();
+            assert_ne!(
+                store.get_canonical_block_hash_sync(2).unwrap(),
+                Some(h.header(2).hash())
+            );
+            let old = peer.last().unwrap();
+            node.rollup_store
+                .seal_batch(Batch {
+                    number: 1,
+                    first_block: 1,
+                    last_block: 2,
+                    last_block_hash: None,
+                    state_root: old.header.state_root,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            node.last_l1_block_fetched = 1.into();
+            node.do_fetch().await.unwrap();
+            assert_has(&node, batches.get(..committed).unwrap()).await;
+            node.store_batch(first).await.unwrap();
+            let next = batches.get(committed).unwrap().2.last().unwrap();
+            node.blockchain
+                .add_l2_block(next.clone(), FeeConfig::default())
+                .unwrap();
+            if !journaled {
+                assert_eq!(store.inline_merkle_v2_head_block().unwrap().1, next.hash());
+                store.shutdown().await.unwrap();
+                continue;
+            }
+            store.journal_import(next).unwrap();
+            drop(node);
+            store.shutdown().await.unwrap();
+            drop(store);
+            let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
+            store.add_initial_state(h.genesis().clone()).await.unwrap();
+            let replay = store.attach_l2_journal(&journal, false).unwrap();
+            assert_eq!(replay.last().unwrap().hash(), next.hash());
+            assert_eq!(replay.len(), 3 + committed);
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_finds_a_commit_behind_the_scan_cursor() {
+        let mut h = harness().await;
+        let batches = committed_batches(&mut h, &[1, 1]).await;
+        // Either the scan is empty, or the second commit is visible first.
+        for count in [1, 2] {
+            let batches = batches.get(..count).unwrap();
+            let l1 = l1_with(&h, batches).await;
+            let mut node = new_node(&h, l1, FeeConfig::default()).await;
+            node.last_l1_block_fetched = 1.into();
+            assert!(node.do_fetch().await.is_err());
+            assert_eq!(node.last_l1_block_fetched, node.deployment_cursor);
+            node.do_fetch().await.unwrap();
+            assert_has(&node, batches).await;
+        }
+    }
+
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn fresh_and_lagging_followers_catch_up_after_verification_prunes_parents() {
+        let mut h = harness().await;
+        let batches = committed_batches(&mut h, &[1, 1, 1]).await;
+        for (already_sealed, journaled) in [(0, true), (1, true), (1, false)] {
+            let l1 = l1_with(&h, &batches).await;
+            l1.lock().unwrap().verified = 3;
+            let mut node = new_node(&h, l1, FeeConfig::default()).await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
+            store.add_initial_state(h.genesis().clone()).await.unwrap();
+            if journaled {
+                store
+                    .attach_l2_journal(&dir.path().join("ethrexdb.journal"), true)
+                    .unwrap();
+            }
+            node.blockchain = Arc::new(Blockchain::new(
+                store.clone(),
+                node.blockchain.options.clone(),
+            ));
+            node.store = store;
+            if already_sealed == 1 {
+                let first = &batches.first().unwrap().2;
+                node.store_batch(first).await.unwrap();
+                node.seal_batch(first, 1.into(), H256::zero())
+                    .await
+                    .unwrap();
+                node.last_l1_block_fetched = 1.into();
+            }
+            node.do_fetch().await.unwrap();
+            assert_has(&node, &batches).await;
+            node.store.shutdown().await.unwrap();
+        }
     }
 
     #[cfg(feature = "ethrexdb")]

@@ -5673,6 +5673,12 @@ async fn real_subprocess_sigkill_and_sigterm_crash_recovery_on_ethrexdb() {
         }
 
         if mode == "sigkill_worker" {
+            // A background worker writes the blocks. After a kill the head is the last block that
+            // it has written, so all four have to be there before the parent kills this process.
+            store
+                .wait_for_persistence_idle()
+                .await
+                .expect("blocks 1..=4 written");
             // Print exact block 2 & 4 hashes so parent can assert bit-exact recovery.
             println!("READY_FOR_SIGKILL:{:?}:{:?}", hashes[1], hashes[3]);
             let _ = std::io::stdout().flush();
@@ -8275,7 +8281,7 @@ async fn streaming_v6_bulk_coordinator_builds_byte_shards_while_siblings_downloa
     let dir = tempfile::tempdir().expect("tempdir");
     let store = Store::new(
         dir.path().join("ethrexdb_stream_siblings"),
-        EngineType::EthrexDbHybrid,
+        EngineType::EthrexDbPureRust,
     )
     .expect("open EthrexDB store");
     let mut staging = SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open");
@@ -8419,8 +8425,8 @@ async fn background_v6_build_reads_uncompacted_runs_of_a_live_shard() {
 
     const RUNS: usize = 30;
     let dir = tempfile::tempdir().expect("tempdir");
-    let store =
-        Store::new(dir.path().join("db"), EngineType::EthrexDbHybrid).expect("open EthrexDB store");
+    let store = Store::new(dir.path().join("db"), EngineType::EthrexDbPureRust)
+        .expect("open EthrexDB store");
     let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
 
     let slots: Vec<(H256, U256)> = (0..RUNS as u64)
@@ -8500,8 +8506,8 @@ async fn background_v6_drain_builds_idle_shards_and_rebuilds_healed_ones() {
 
     const HELD_BACK: u8 = 0x42;
     let dir = tempfile::tempdir().expect("tempdir");
-    let store =
-        Store::new(dir.path().join("db"), EngineType::EthrexDbHybrid).expect("open EthrexDB store");
+    let store = Store::new(dir.path().join("db"), EngineType::EthrexDbPureRust)
+        .expect("open EthrexDB store");
     let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
 
     let slot = keccak(b"slot");
@@ -10366,7 +10372,7 @@ async fn streaming_v6_finish_rejects_code_slab_corruption_after_reconciliation_t
     let cold_store = Store::new_with_config(&store_dir, EngineType::EthrexDbPureRust, cold_cfg)
         .expect("reopen cold EthrexDB store");
     raw[last_idx] ^= 0xff;
-    std::fs::write(&code_path, &raw).expect("corrupt cold slab");
+    std::fs::write(&code_path, &raw).expect("corrupt code before cold read");
     let cold_staging = staging.clone();
     let cold_res = tokio::task::spawn_blocking(move || {
         let burst = StreamingV6BulkCoordinator::open_burst_only(cold_store, cold_staging, root)?;
