@@ -11,23 +11,19 @@ pub const DEFAULT_REFRESH_MS: u64 = 500;
 /// On-disk storage backend selector for a read-only RPC replica.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum StorageBackendChoice {
-    /// Auto-detect EthrexDB (`ethrexdb.dat`) vs RocksDB (`CURRENT`) strictly read-only.
+    /// Detect the pure-Rust datadir strictly read-only.
     #[default]
     Auto,
     /// Require an EthrexDB (`ethrexdb.dat`) datadir and fail closed on mismatch.
-    #[value(name = "ethrexdb")]
+    #[value(name = "ethrexdb-pure", alias = "ethrexdb")]
     EthrexDb,
-    /// Require a plain RocksDB (`CURRENT`, no EthrexDB state) datadir and fail closed on mismatch.
-    #[value(name = "rocksdb")]
-    RocksDb,
 }
 
 impl StorageBackendChoice {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
-            Self::EthrexDb => "ethrexdb",
-            Self::RocksDb => "rocksdb",
+            Self::EthrexDb => "ethrexdb-pure",
         }
     }
 }
@@ -37,7 +33,7 @@ impl StorageBackendChoice {
 #[command(
     name = "ethrex-rpc-replica",
     version,
-    about = "Read-only horizontal JSON-RPC replica sharing an on-disk EthrexDB or RocksDB datadir"
+    about = "Read-only horizontal JSON-RPC replica sharing an on-disk EthrexDB datadir"
 )]
 pub struct CliOptions {
     /// Path to an existing Ethrex datadir to mount strictly read-only (`LOCK_SH`).

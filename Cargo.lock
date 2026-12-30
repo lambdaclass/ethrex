@@ -2050,16 +2050,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bzip2-sys"
-version = "0.1.13+1.0.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "225bff33b2141874fe80d71e07d6eec4f85c5c216453dd96388240f96e1acc14"
-dependencies = [
- "cc",
- "pkg-config",
-]
-
-[[package]]
 name = "c-kzg"
 version = "2.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4058,6 +4048,7 @@ dependencies = [
  "ethrex-storage-rollup",
  "ethrex-trie",
  "ethrex-vm",
+ "ethrexdb",
  "futures",
  "hex",
  "jsonwebtoken",
@@ -4257,7 +4248,6 @@ dependencies = [
  "prometheus",
  "rand 0.8.8",
  "rayon",
- "rocksdb",
  "rustc-hash 2.1.2",
  "secp256k1 0.30.0",
  "serde",
@@ -4586,7 +4576,6 @@ dependencies = [
  "lru 0.16.4",
  "proptest",
  "rayon",
- "rocksdb",
  "rustc-hash 2.1.2",
  "rustix 1.1.6",
  "serde",
@@ -4739,7 +4728,7 @@ dependencies = [
 [[package]]
 name = "ethrexdb"
 version = "0.5.0"
-source = "git+https://github.com/lambdaclass/ethrexdb.git?rev=2ad1b338ba594235c9577b7e4327305f2e6e9308#2ad1b338ba594235c9577b7e4327305f2e6e9308"
+source = "git+https://github.com/lambdaclass/ethrexdb.git?rev=8ed775f72875b65114c98729aea863f6992a3936#8ed775f72875b65114c98729aea863f6992a3936"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -6736,20 +6725,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "librocksdb-sys"
-version = "0.17.3+10.4.2"
-source = "git+https://github.com/lambdaclass/rust-rocksdb.git?rev=2091be6bbae86c9ca0e5c49ce5ce4d61c04097f2#2091be6bbae86c9ca0e5c49ce5ce4d61c04097f2"
-dependencies = [
- "bindgen 0.72.1",
- "bzip2-sys",
- "cc",
- "libc",
- "libz-sys",
- "lz4-sys",
- "pkg-config",
-]
-
-[[package]]
 name = "libsql"
 version = "0.9.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7024,16 +6999,6 @@ name = "lru-slab"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
-
-[[package]]
-name = "lz4-sys"
-version = "1.11.1+lz4-1.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bd8c0d6c6ed0cd30b3652886bb8711dc4bb01d637a68105a3d5158039b418e6"
-dependencies = [
- "cc",
- "libc",
-]
 
 [[package]]
 name = "mach2"
@@ -10550,16 +10515,6 @@ checksum = "fa24e92bb2a83198bb76d661a71df9f7076b8c420b8696e4d3d97d50d94479e3"
 dependencies = [
  "bytes",
  "rustc-hex",
-]
-
-[[package]]
-name = "rocksdb"
-version = "0.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddb7af00d2b17dbd07d82c0063e25411959748ff03e8d4f96134c2ff41fce34f"
-dependencies = [
- "libc",
- "librocksdb-sys",
 ]
 
 [[package]]

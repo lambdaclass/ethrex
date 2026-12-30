@@ -32,43 +32,11 @@ pub mod tables;
 /// Type alias for the result of a prefix iterator.
 pub type PrefixResult = Result<(Box<[u8]>, Box<[u8]>), StoreError>;
 
-/// Per-column-family on-disk statistics, for DB observability.
+/// Combined segment value and decoded SST cache accounting for chain history.
 #[derive(Debug, Clone, Default)]
-pub struct CfStats {
-    pub name: String,
-    /// Live SST bytes on disk for this CF.
-    pub live_sst_bytes: u64,
-    /// Total SST bytes incl. not-yet-compacted/obsolete (for space amplification).
-    pub total_sst_bytes: u64,
-    /// Estimated live (logical) data size.
-    pub live_data_bytes: u64,
-    /// Estimated number of keys.
-    pub num_keys: u64,
-    /// Live SST file count across all levels.
-    pub num_files: u64,
-    /// Live SST file count at level 0 (overlapping uncompacted SSTs).
-    pub l0_files: u64,
-    /// Live blob file bytes (only ACCOUNT_CODES uses blobs).
-    pub blob_bytes: u64,
-    /// Estimated pending compaction bytes (write-debt indicator).
-    pub pending_compaction_bytes: u64,
-    /// Current memtable bytes for this CF.
-    pub memtable_bytes: u64,
-}
-
-/// Snapshot of RocksDB observability stats: per-CF sizes plus DB-wide block-cache
-/// counters. Read from RocksDB properties (+ statistics, when enabled).
-#[derive(Debug, Clone, Default)]
-pub struct RocksDbStats {
-    pub cfs: Vec<CfStats>,
+pub struct StorageStats {
     pub block_cache_usage_bytes: u64,
     pub block_cache_capacity_bytes: u64,
-    pub block_cache_pinned_bytes: u64,
-    pub running_compactions: u64,
-    /// Cumulative block-cache hits (0 unless RocksDB statistics are enabled).
-    pub block_cache_hits: u64,
-    /// Cumulative block-cache misses (0 unless RocksDB statistics are enabled).
-    pub block_cache_misses: u64,
 }
 
 /// Output of a Format v2 Unified Inline-Merkle block commit:
@@ -526,6 +494,17 @@ pub trait InlineMerkleV2ProofReader: Send + Sync {
     ) -> Result<InlineMerkleV2Proof, StoreError>;
 }
 
+/// The state on disk, after [`StorageBackend::audit_state`].
+pub struct AuditedState {
+    pub block_number: u64,
+    pub block_hash: ethrex_common::H256,
+    pub state_root: ethrex_common::H256,
+    pub accounts: u64,
+    pub slots: u64,
+    /// Stored summaries of subtrees whose hashes were compared.
+    pub anchors: u64,
+}
+
 /// This trait provides a minimal set of operations required from a database backend.
 /// Implementations should focus on providing efficient access to the underlying storage
 /// without implementing business logic.
@@ -682,6 +661,43 @@ pub trait StorageBackend: Debug + Send + Sync {
         None
     }
 
+    /// The last block in the L2 journal at `path`, which is not attached and stays as it is.
+    fn last_block_in_l2_journal(&self, _path: &std::path::Path) -> Result<Option<u64>, StoreError> {
+        Err(StoreError::Custom(
+            "this backend has no L2 journal".to_string(),
+        ))
+    }
+
+    /// Optional sequencer WAL. Only a writable EthrexDB instance can attach one.
+    fn attach_l2_journal(
+        &self,
+        _path: &Path,
+        _create: bool,
+    ) -> Result<Vec<ethrex_common::types::Block>, StoreError> {
+        Err(StoreError::Custom(
+            "L2 journal requires writable EthrexDB".into(),
+        ))
+    }
+    /// Validate or apply a committed-batch rewind, including any published journal suffix.
+    fn rewind_l2_journal(
+        &self,
+        _header: &ethrex_common::types::BlockHeader,
+        _apply: bool,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Custom("L2 journal unavailable".into()))
+    }
+
+    fn l2_journal_enabled(&self) -> bool {
+        false
+    }
+    fn append_l2_journal(
+        &self,
+        _header: &ethrex_common::types::BlockHeader,
+        _payload: &[u8],
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Custom("L2 journal unavailable".into()))
+    }
+
     /// Current durable checkpoint `(block_number, block_hash, state_root)` persisted on disk in
     /// this Format v2 inline-Merkle backend.
     fn inline_merkle_v2_durable_head_block(
@@ -781,6 +797,9 @@ pub trait StorageBackend: Debug + Send + Sync {
     fn inline_merkle_v2_overlay_budget_exhausted(&self) -> bool {
         false
     }
+
+    /// Makes [`Self::inline_merkle_v2_overlay_budget_exhausted`] `false` until the next block is refused.
+    fn forget_inline_merkle_v2_overlay_budget_exhausted(&self) {}
 
     /// Flush any attached bytecode slab (`CodeSlab`) durably to disk before publishing dependent state.
     fn flush_code_slab(&self) -> Result<(), StoreError> {
@@ -1159,9 +1178,9 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(())
     }
 
-    /// Returns per-column-family and DB-wide RocksDB observability stats, or
+    /// Returns chain history cache accounting, or
     /// `None` for backends that don't expose them (e.g. in-memory).
-    fn db_stats(&self) -> Option<RocksDbStats> {
+    fn db_stats(&self) -> Option<StorageStats> {
         None
     }
 
@@ -1233,6 +1252,24 @@ pub trait StorageBackend: Debug + Send + Sync {
     /// snap-sync reconciliation tokens and staged pivot handles strictly to the originating store).
     fn backend_instance_token(&self) -> Option<std::sync::Arc<()>> {
         None
+    }
+
+    /// Offline-only: reads every page of the state file and checks that each one is used exactly
+    /// once or free. `deep` also checks the anchors and recomputes the state root, which includes
+    /// [`Self::verify_inline_merkle_v2`]. No-op on backends without such a file.
+    fn audit_state_pages(&self, _deep: bool) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Recomputes the state root of the durable state from accounts and slots alone, and compares every
+    /// Merkle hash stored next to them. `None` on backends without such a file.
+    fn audit_state(&self) -> Result<Option<AuditedState>, StoreError> {
+        Ok(None)
+    }
+
+    /// Offline-only scan for contracts referring to unavailable bytecode.
+    fn verify_live_account_code(&self) -> Result<(), StoreError> {
+        Ok(())
     }
 
     /// Deeply verify every persisted `CodeSlab` record directly from disk (bypassing the SIEVE RAM
@@ -1324,6 +1361,12 @@ pub trait StorageReadView: Send + Sync {
     /// that maintains its own rollback ring and never writes `STATE_HISTORY` journal rows.
     fn is_inline_merkle_v2(&self) -> bool {
         false
+    }
+
+    /// Number, hash and state root of the block of this particular inline state pin, for chain-only
+    /// integrity checks.
+    fn pinned_inline_head(&self) -> Option<(u64, ethrex_common::H256, ethrex_common::H256)> {
+        None
     }
 
     /// Native zero-RLP typed account lookup by pre-hashed 32-byte account key.

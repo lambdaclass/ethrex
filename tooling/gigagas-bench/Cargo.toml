@@ -41,9 +41,7 @@ rayon = [
   "ethrex-common/rayon",
   "ethrex-blockchain/rayon",
 ]
-rocksdb = ["ethrex-storage/rocksdb"]
 ethrexdb = [
-  "rocksdb",
   "ethrex-storage/ethrexdb",
   "ethrex-blockchain/ethrexdb",
 ]

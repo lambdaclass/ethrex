@@ -1102,6 +1102,39 @@ impl StoreVmDatabase {
         self.state_view.as_ref()
     }
 
+    /// Warm the per-VM cache in one native batch. Bound speculative work independently
+    /// of user-supplied access lists and leave errors to the actual execution reads.
+    pub fn warm_call_accounts<'a>(
+        &self,
+        calls: impl IntoIterator<Item = &'a ethrex_common::types::GenericTransaction>,
+    ) {
+        if !self
+            .state_view
+            .as_ref()
+            .is_some_and(|view| view.supports_flat_batches())
+        {
+            return;
+        }
+        let mut addresses: Vec<_> = calls
+            .into_iter()
+            .flat_map(|call| {
+                let recipient = match call.to {
+                    ethrex_common::types::TxKind::Call(to) => Some(to),
+                    ethrex_common::types::TxKind::Create => None,
+                };
+                std::iter::once(call.from)
+                    .chain(recipient)
+                    .chain(call.access_list.iter().map(|entry| entry.address))
+            })
+            .take(64)
+            .collect();
+        if addresses.len() >= 2 {
+            addresses.sort_unstable();
+            addresses.dedup();
+            let _ = self.get_account_states_batch_inner(&addresses, false);
+        }
+    }
+
     fn get_cached_account_state_entry(
         &self,
         address: Address,

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![recursion_limit = "256"]
 
-//! Read-only horizontal JSON-RPC replica sharing an on-disk EthrexDB or RocksDB datadir.
+//! Read-only horizontal JSON-RPC replica sharing an on-disk EthrexDB datadir.
 //!
 //! Each replica mounts the datadir strictly read-only via
 //! `Store::open_read_only_strict_with_config` (`LOCK_SH`, requiring an existing regular

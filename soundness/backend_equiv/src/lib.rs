@@ -3,7 +3,7 @@
 //! Cross-backend metamorphic equivalence suite (`P0.G2`).
 //!
 //! Proves bit-for-bit consensus equivalence across:
-//! - `EngineType::RocksDB`
+//! - `EngineType::InMemory`
 //! - `EngineType::EthrexDbHybrid` (Format v6)
 //! - `EngineType::EthrexDbHybrid` after clean shutdown & cold restart
 //! - `EngineType::EthrexDbHybrid` after live multi-block reorg

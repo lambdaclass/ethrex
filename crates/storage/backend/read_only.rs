@@ -9,9 +9,9 @@ use std::{any::Any, path::Path, sync::Arc};
 use crate::api::{
     BulkAccountIter, FlatStateSlotOpener, InlineMerkleV2PreviewBranch, InlineMerkleV2Proof,
     InlineMerkleV2ProofReader, InlineMerkleV2Session, PinnedSliceResult, PrefixResult,
-    PreviewChainBlock, RocksDbStats, SaveHotPagesOutcome, ShardedBulkLoadSession,
-    ShardedFlatStateSource, SpeculativeBatchResult, SstFilterProbe, StagedInlineMerkleV2Pivot,
-    StorageBackend, StorageLockedView, StorageReadView, StorageWriteBatch, V2BranchGuard,
+    PreviewChainBlock, SaveHotPagesOutcome, ShardedBulkLoadSession, ShardedFlatStateSource,
+    SpeculativeBatchResult, SstFilterProbe, StagedInlineMerkleV2Pivot, StorageBackend,
+    StorageLockedView, StorageReadView, StorageStats, StorageWriteBatch, V2BranchGuard,
     V2CommitOutput, V2PreviewBlockRoots,
 };
 use crate::error::StoreError;
@@ -468,7 +468,7 @@ impl ReadOnlyBackend {
 
     /// Wraps `inner` in a fail-closed read-only guard while tying `datadir_lock`'s lifetime to this
     /// backend and every [`StorageReadView`] / [`StorageLockedView`] created from it.
-    #[cfg(any(test, feature = "rocksdb"))]
+    #[cfg(any(test, feature = "ethrexdb"))]
     pub(crate) fn with_lock_guard(inner: Arc<dyn StorageBackend>, datadir_lock: LockGuard) -> Self {
         Self {
             inner,
@@ -942,7 +942,7 @@ impl StorageBackend for ReadOnlyBackend {
         Err(Self::reject("compact_all_cfs"))
     }
 
-    fn db_stats(&self) -> Option<RocksDbStats> {
+    fn db_stats(&self) -> Option<StorageStats> {
         self.inner.db_stats()
     }
 
@@ -994,6 +994,14 @@ impl StorageBackend for ReadOnlyBackend {
 
     fn scrub_code_slab_on_disk(&self) -> Result<(), StoreError> {
         Err(Self::reject("scrub_code_slab_on_disk"))
+    }
+
+    fn audit_state_pages(&self, _deep: bool) -> Result<(), StoreError> {
+        Err(Self::reject("audit_state_pages"))
+    }
+
+    fn audit_state(&self) -> Result<Option<crate::api::AuditedState>, StoreError> {
+        Err(Self::reject("audit_state"))
     }
 }
 

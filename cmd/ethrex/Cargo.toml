@@ -24,6 +24,7 @@ ethrex-metrics = { path = "../../crates/blockchain/metrics" }
 ethrex-p2p.workspace = true
 ethrex-repl.workspace = true
 ethrex-l2-prover = { workspace = true, optional = true, features = ["l2"] }
+tempfile = { workspace = true, optional = true }
 ethrex-rlp.workspace = true
 ethrex-rpc.workspace = true
 ethrex-sdk = { workspace = true, optional = true }
@@ -84,7 +85,7 @@ path = "./lib.rs"
 
 [features]
 debug = ["ethrex-vm/debug"]
-default = ["rocksdb", "c-kzg", "secp256k1", "metrics", "jemalloc", "dev", "rayon", "nightly-tco", "fork"]
+default = ["ethrexdb", "c-kzg", "secp256k1", "metrics", "jemalloc", "dev", "rayon", "nightly-tco", "fork"]
 dev = ["dep:ethrex-dev"]
 secp256k1 = [
   "ethrex-vm/secp256k1",
@@ -107,9 +108,7 @@ c-kzg = [
   "ethrex-rpc/c-kzg",
 ]
 metrics = ["ethrex-blockchain/metrics", "ethrex-l2?/metrics", "ethrex-p2p/metrics"]
-rocksdb = ["ethrex-storage/rocksdb", "ethrex-p2p/rocksdb", "ethrex-l2?/rocksdb"]
-rocksdb-io-uring = ["rocksdb", "ethrex-storage/rocksdb-io-uring"]
-ethrexdb = ["rocksdb", "ethrex-storage/ethrexdb", "ethrex-p2p/ethrexdb", "ethrex-blockchain/ethrexdb", "ethrex-fork?/ethrexdb"]
+ethrexdb = ["ethrex-storage/ethrexdb", "ethrex-p2p/ethrexdb", "ethrex-blockchain/ethrexdb", "ethrex-fork?/ethrexdb"]
 jemalloc = ["dep:tikv-jemallocator"]
 jemalloc_profiling = [
   "jemalloc",
@@ -126,6 +125,7 @@ partial = ["dep:ethrex-partial"]
 quote = ["dep:ethrex-quote-engine", "ethrex-rpc/quote"]
 
 l2 = [
+  "ethrexdb",
   "ethrex-l2",
   "ethrex-l2-common",
   "ethrex-l2-rpc",
@@ -138,6 +138,7 @@ l2 = [
   "dep:thiserror",
   "dep:serde_json",
   "dep:hex",
+  "dep:tempfile",
 ]
 l2-sql = ["ethrex-storage-rollup/sql"]
 sp1 = ["ethrex-l2-prover/sp1", "ethrex-l2/sp1"]

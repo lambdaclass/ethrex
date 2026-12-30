@@ -29,7 +29,7 @@ use ethrex_storage::{
         StorageBackend as _,
         tables::{CANONICAL_BLOCK_HASHES, CHAIN_DATA, HEADERS},
     },
-    backend::rocksdb::RocksDBBackend,
+    backend::pure_rust_history::HistorySnapshot,
     failpoint::{self, CrashPoint, Trigger},
     utils::ChainDataIndex,
 };
@@ -162,22 +162,35 @@ async fn open_blockchain(datadir: &Path) -> Store {
 
 /// Creates the blockchain store of a node with blocks 1 to 4 after the genesis one, and returns the
 /// hashes of all of them.
-async fn create_blocks(datadir: &Path) -> Vec<H256> {
+async fn create_blocks(datadir: &Path, durable: usize) -> Vec<H256> {
     let store = open_blockchain(datadir).await;
     let mut parent_hash = store
         .get_block_header(0)
         .expect("genesis")
         .expect("genesis")
         .hash();
+    let state_root = store.inline_merkle_v2_head_root().unwrap();
     let mut hashes = vec![parent_hash];
     let mut canonical = Vec::new();
     for number in 1..=4 {
         let header = BlockHeader {
             number,
             parent_hash,
+            state_root,
             ..Default::default()
         };
         let block = Block::new(header, Default::default());
+        store
+            .commit_flat_v2_block(
+                number - 1,
+                parent_hash,
+                state_root,
+                number,
+                block.hash(),
+                None,
+                &[],
+            )
+            .unwrap();
         parent_hash = block.hash();
         hashes.push(parent_hash);
         canonical.push((number, parent_hash));
@@ -187,6 +200,10 @@ async fn create_blocks(datadir: &Path) -> Vec<H256> {
         .forkchoice_update(canonical, 4, parent_hash, None, None)
         .await
         .expect("head");
+    store
+        .checkpoint_inline_merkle_v2_through(hashes[durable])
+        .unwrap();
+    store.shutdown().await.unwrap();
     hashes
 }
 
@@ -210,7 +227,7 @@ async fn stored_blocks(datadir: &Path, blocks: &[H256]) -> Vec<H256> {
 /// The number of the head in the database, and whether its header is there. The node isn't started:
 /// it would look for another head if this one is missing.
 fn head_on_disk(datadir: &Path) -> (u64, bool) {
-    let database = RocksDBBackend::open_read_only(datadir).expect("database");
+    let database = HistorySnapshot::open(datadir).expect("database");
     let view = database.begin_read().expect("database");
     let head = ChainDataIndex::LatestBlockNumber as u8;
     let number = view.get(CHAIN_DATA, &head.encode_to_vec()).expect("head");
@@ -334,7 +351,7 @@ async fn the_blocks_after_the_batch_are_deleted() {
     // The last block of batch 0, which has no hash, is the genesis one.
     for last_kept in [0, 2, 3] {
         let dir = tempfile::tempdir().expect("temporary directory");
-        let blocks = create_blocks(dir.path()).await;
+        let blocks = create_blocks(dir.path(), last_kept as usize).await;
         create_batches_of(dir.path(), &blocks).await;
         assert_eq!(chain(dir.path()).await, (4, blocks.clone()));
 
@@ -346,6 +363,75 @@ async fn the_blocks_after_the_batch_are_deleted() {
         let kept = blocks[..=last_kept as usize].to_vec();
         assert_eq!(chain(dir.path()).await, (last_kept, kept.clone()));
         assert_eq!(stored_blocks(dir.path(), &blocks).await, kept);
+    }
+}
+
+/// A sequencer writes a block to its journal before the block is in the chain. After a crash in
+/// between, the next start would bring back a block that was meant to be deleted.
+#[tokio::test]
+async fn nothing_is_deleted_if_only_the_journal_has_a_later_block() {
+    for journaled in [false, true] {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let store = open_blockchain(dir.path()).await;
+        let genesis = store.get_block_header(0).expect("genesis");
+        let mut parent_hash = genesis.expect("genesis").hash();
+        let state_root = store.inline_merkle_v2_head_root().expect("root");
+        let mut blocks = vec![parent_hash];
+        for number in 1..=4 {
+            let header = BlockHeader {
+                number,
+                parent_hash,
+                state_root,
+                ..Default::default()
+            };
+            let block = Block::new(header, Default::default());
+            if number == 4 {
+                let journal = dir.path().join("ethrexdb.journal");
+                store.attach_l2_journal(&journal, true).expect("journal");
+                if !journaled {
+                    break;
+                }
+            }
+            store
+                .commit_flat_v2_block(
+                    number - 1,
+                    parent_hash,
+                    state_root,
+                    number,
+                    block.hash(),
+                    None,
+                    &[],
+                )
+                .expect("state");
+            if number == 4 {
+                store
+                    .append_l2_journal(&block.header, &block.encode_to_vec())
+                    .expect("journal");
+                break;
+            }
+            parent_hash = block.hash();
+            blocks.push(parent_hash);
+            store.add_block(block).await.expect("block");
+            store
+                .forkchoice_update(vec![(number, parent_hash)], number, parent_hash, None, None)
+                .await
+                .expect("head");
+        }
+        store.shutdown().await.expect("shutdown");
+        drop(store);
+        create_batches_of(dir.path(), &blocks).await;
+
+        let output = revert_batch(dir.path(), &[&DELETE_BLOCKS[..], &["3"]].concat(), &[]);
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), !journaled, "{output:?}");
+        assert_eq!(
+            stderr.contains("journal is present"),
+            journaled,
+            "{output:?}"
+        );
+        assert_eq!(last_batch(dir.path()).await, Some(3));
+        assert_eq!(chain(dir.path()).await, (3, blocks));
     }
 }
 
@@ -367,7 +453,7 @@ async fn nothing_is_deleted_if_the_last_block_of_the_batch_is_another_one() {
         (None, "There is no record of the hash of block 2"),
     ] {
         let dir = tempfile::tempdir().expect("temporary directory");
-        let blocks = create_blocks(dir.path()).await;
+        let blocks = create_blocks(dir.path(), 2).await;
         seal_batches(dir.path(), |number| match number {
             2 => last_block_hash,
             _ => Some(blocks[number as usize]),
@@ -446,7 +532,7 @@ async fn an_interrupted_command_can_be_run_again() {
     ];
     for state in states {
         let dir = tempfile::tempdir().expect("temporary directory");
-        let blocks = create_blocks(dir.path()).await;
+        let blocks = create_blocks(dir.path(), 2).await;
         create_batches_of(dir.path(), &blocks).await;
         let (head, left) = match state {
             "before the head is changed" => {
@@ -494,7 +580,7 @@ async fn an_interrupted_command_can_be_run_again() {
 #[tokio::test]
 async fn nothing_is_deleted_if_the_batch_is_not_in_the_store() {
     let dir = tempfile::tempdir().expect("temporary directory");
-    let blocks = create_blocks(dir.path()).await;
+    let blocks = create_blocks(dir.path(), 2).await;
     create_batches_of(dir.path(), &blocks).await;
     let before = chain(dir.path()).await;
     let l1 = L1::start();
@@ -544,7 +630,7 @@ async fn nothing_is_deleted_if_the_last_block_of_the_batch_is_not_known() {
         ),
     ] {
         let dir = tempfile::tempdir().expect("temporary directory");
-        let blocks = create_blocks(dir.path()).await;
+        let blocks = create_blocks(dir.path(), 2).await;
         create_batches_of(dir.path(), &blocks).await;
         let before = chain(dir.path()).await;
         change_rollup_store(dir.path(), statement).await;
@@ -571,4 +657,28 @@ async fn a_rollup_store_without_a_complete_first_batch_is_an_error() {
     let rollup_store = StoreRollup::new(&path, EngineTypeRollup::SQL).expect("rollup store");
     let last_batch = rollup_store.get_batch_number().await;
     assert_eq!(last_batch.expect("batch"), Some(3));
+}
+
+#[tokio::test]
+async fn operator_revert_cannot_overtake_an_interrupted_handover() {
+    let dir = tempfile::tempdir().expect("directory");
+    let blocks = create_blocks(dir.path(), 2).await;
+    create_batches_of(dir.path(), &blocks).await;
+    let store = open_blockchain(dir.path()).await;
+    let target = store.get_block_header(2).expect("read").expect("target");
+    store.begin_l2_rewind(2, &target).expect("persist intent");
+    store.shutdown().await.expect("shutdown");
+    drop(store);
+    for args in [
+        vec!["--local-only", "1"],
+        [&DELETE_BLOCKS[..], &["1"]].concat(),
+    ] {
+        let output = revert_batch(dir.path(), &args, &[]);
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("unfinished L2 rewind"),
+            "{output:?}"
+        );
+        assert_eq!(last_batch(dir.path()).await, Some(3));
+    }
 }

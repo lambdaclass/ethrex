@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::SystemTime;
@@ -28,9 +28,7 @@ use crate::policy::replica_allowed_namespaces;
 
 /// First two 4 KiB CoW RootPages (superblocks) of `ethrexdb.dat`.
 const ETHREXDB_ROOT_HEADER_BYTES: usize = 8192;
-/// Maximum bytes read from RocksDB's `CURRENT` pointer file.
-const MAX_CURRENT_FILE_BYTES: usize = 4096;
-/// Bounded tail sample read from RocksDB's active `MANIFEST-*` file to detect same-mtime appends.
+/// Sample the manifest tail to detect same-size rewrites.
 const MAX_MANIFEST_TAIL_BYTES: usize = 8192;
 /// Maximum simultaneously live open database instances (1 active + at most 1 draining retired
 /// generation, tracked strictly until `ReadOnlyBackend` AND all escaping `Store`/`ReadView`
@@ -152,7 +150,7 @@ pub struct RefreshStatus {
 ///
 /// Attached inside `ReadOnlyBackend` after its `inner` database field so this guard stays alive
 /// across all cloned `Store`, `Blockchain`, and escaping `StorageReadView` handles, and decrements
-/// `live_db_instances` ONLY AFTER `RocksDB::drop` / `EthrexDB::drop` has completely finished.
+/// `live_db_instances` ONLY AFTER `EthrexDB::drop` has completely finished.
 struct DbInstanceLifetimeGuard {
     counter: Arc<AtomicUsize>,
 }
@@ -223,7 +221,7 @@ impl FileStat {
 ///
 /// Capturing a fingerprint NEVER creates, modifies, or locks any file inside the datadir; it only
 /// performs read-only `stat()` calls plus bounded `O_RDONLY` reads (`ethrexdb.dat` dual CoW
-/// superblock pages, `ethrexdb.code`, RocksDB's `CURRENT` pointer, active `MANIFEST-*` tail, and
+/// superblock pages, `ethrexdb.code`, chain history manifest tail, and
 /// sorted SST/WAL metadata) so idle polling causes zero DB reopens and zero cache churn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatadirFingerprint {
@@ -235,10 +233,8 @@ pub struct DatadirFingerprint {
     ethrexdb_code_cidx_stat: Option<FileStat>,
     ethrexdb_lidx_stat: Option<FileStat>,
     ethrexdb_sflt_stat: Option<FileStat>,
-    current_bytes: Option<Vec<u8>>,
-    manifest_stat: Option<FileStat>,
     manifest_tail: Option<Vec<u8>>,
-    rocksdb_files: Vec<(String, FileStat)>,
+    history_files: Vec<(String, FileStat)>,
     chain_history_manifest_stat: Option<FileStat>,
 }
 
@@ -261,38 +257,24 @@ impl DatadirFingerprint {
         let ethrexdb_lidx_stat = FileStat::stat_opt(&resolved_dir.join("ethrexdb.dat.lidx"))?;
         let ethrexdb_sflt_stat = FileStat::stat_opt(&resolved_dir.join("ethrexdb.dat.sflt"))?;
 
-        let current_path = resolved_dir.join("CURRENT");
-        let current_bytes = read_prefix_readonly(&current_path, MAX_CURRENT_FILE_BYTES)?;
-        let (manifest_stat, manifest_tail) = match current_bytes
-            .as_deref()
-            .and_then(parse_safe_single_filename)
-        {
-            Some(manifest_name) => {
-                let manifest_path = resolved_dir.join(manifest_name);
-                let stat = FileStat::stat_opt(&manifest_path)?;
-                let tail = if stat.is_some() {
-                    read_tail_readonly(&manifest_path, MAX_MANIFEST_TAIL_BYTES)?
-                } else {
-                    None
-                };
-                (stat, tail)
+        let history = resolved_dir.join("chain_history");
+        let mut history_files = Vec::new();
+        let mut manifest_tail = None;
+        match fs::symlink_metadata(&history) {
+            Ok(meta) if meta.is_dir() => {
+                manifest_tail =
+                    read_tail_readonly(&history.join("manifest.bin"), MAX_MANIFEST_TAIL_BYTES)?;
+                for entry in fs::read_dir(&history)? {
+                    let entry = entry?;
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    history_files.push((name, FileStat::from_metadata(&entry.metadata()?)));
+                }
+                history_files.sort_by(|a, b| a.0.cmp(&b.0));
             }
-            None => (None, None),
-        };
-
-        let mut rocksdb_files = Vec::new();
-        for entry in fs::read_dir(resolved_dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if is_tracked_rocksdb_filename(name_str) {
-                let meta = fs::metadata(entry.path())?;
-                rocksdb_files.push((name_str.to_owned(), FileStat::from_metadata(&meta)));
-            }
+            Ok(_) => return Err(std::io::Error::other("chain_history must be a directory")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
-        rocksdb_files.sort_by(|a, b| a.0.cmp(&b.0));
 
         let chain_history_manifest_stat =
             FileStat::stat_opt(&resolved_dir.join("chain_history").join("manifest.bin"))?;
@@ -306,20 +288,11 @@ impl DatadirFingerprint {
             ethrexdb_code_cidx_stat,
             ethrexdb_lidx_stat,
             ethrexdb_sflt_stat,
-            current_bytes,
-            manifest_stat,
             manifest_tail,
-            rocksdb_files,
+            history_files,
             chain_history_manifest_stat,
         })
     }
-}
-
-fn is_tracked_rocksdb_filename(name: &str) -> bool {
-    name.ends_with(".sst")
-        || name.ends_with(".ldb")
-        || name.ends_with(".log")
-        || name.starts_with("MANIFEST-")
 }
 
 fn read_prefix_readonly(path: &Path, max_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
@@ -349,18 +322,6 @@ fn read_tail_readonly(path: &Path, max_bytes: usize) -> std::io::Result<Option<V
     }
 }
 
-fn parse_safe_single_filename(raw: &[u8]) -> Option<&str> {
-    let trimmed = std::str::from_utf8(raw).ok()?.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut comps = Path::new(trimmed).components();
-    match (comps.next(), comps.next()) {
-        (Some(Component::Normal(_)), None) => Some(trimmed),
-        _ => None,
-    }
-}
-
 /// Authoritative layout classification derived from inspecting a concrete resolved datadir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValidatedLayout {
@@ -369,11 +330,7 @@ pub struct ValidatedLayout {
 
 impl ValidatedLayout {
     pub fn backend_label(self) -> &'static str {
-        if self.is_ethrexdb {
-            "ethrexdb"
-        } else {
-            "rocksdb"
-        }
+        "ethrexdb-pure"
     }
 }
 
@@ -474,6 +431,12 @@ fn validate_resolved_datadir(
         }
     }
 
+    if has_rocksdb {
+        return Err(ReplicaError::BackendMismatch {
+            path: resolved_dir.to_path_buf(),
+            reason: "legacy CURRENT file is incompatible with pure-Rust history".into(),
+        });
+    }
     match backend {
         StorageBackendChoice::Auto => {
             if !has_ethrexdb && has_any_ethrexdb_artifact {
@@ -484,11 +447,11 @@ fn validate_resolved_datadir(
                     ),
                 });
             }
-            if !has_ethrexdb && !has_rocksdb {
+            if !has_ethrexdb {
                 return Err(ReplicaError::InvalidDatadir {
                     path: resolved_dir.to_path_buf(),
                     reason: format!(
-                        "datadir does not contain an EthrexDB ({ETHREXDB_STATE_FILENAME}) or RocksDB (CURRENT) database"
+                        "datadir does not contain an EthrexDB ({ETHREXDB_STATE_FILENAME}) database"
                     ),
                 });
             }
@@ -517,20 +480,6 @@ fn validate_resolved_datadir(
                     reason: format!(
                         "requested `--storage-backend ethrexdb`, but {ETHREXDB_STATE_FILENAME} does not exist"
                     ),
-                });
-            }
-        }
-        StorageBackendChoice::RocksDb => {
-            if has_ethrexdb || has_any_ethrexdb_artifact {
-                return Err(ReplicaError::BackendMismatch {
-                    path: resolved_dir.to_path_buf(),
-                    reason: "requested `--storage-backend rocksdb`, but datadir contains EthrexDB state/artifacts (use `--storage-backend ethrexdb` or `auto`)".to_string(),
-                });
-            }
-            if !has_rocksdb {
-                return Err(ReplicaError::BackendMismatch {
-                    path: resolved_dir.to_path_buf(),
-                    reason: "requested `--storage-backend rocksdb`, but RocksDB CURRENT file does not exist".to_string(),
                 });
             }
         }
@@ -615,21 +564,6 @@ fn open_read_only_snapshot(
     if authoritative_backend != validated_layout.backend_label() {
         return Err(ReplicaError::ConcurrentModification { path: resolved_dir });
     }
-    match backend_choice {
-        StorageBackendChoice::EthrexDb if authoritative_backend != "ethrexdb" => {
-            return Err(ReplicaError::BackendMismatch {
-                path: resolved_dir,
-                reason: format!("expected ethrexdb backend, opened {authoritative_backend}"),
-            });
-        }
-        StorageBackendChoice::RocksDb if authoritative_backend != "rocksdb" => {
-            return Err(ReplicaError::BackendMismatch {
-                path: resolved_dir,
-                reason: format!("expected rocksdb backend, opened {authoritative_backend}"),
-            });
-        }
-        _ => {}
-    }
 
     // Post-open consistency verification: confirm the concrete directory's contents and inode
     // identity did NOT change mid-open AND `configured_datadir` still resolves to the exact same
@@ -695,7 +629,7 @@ fn open_read_only_snapshot(
     let head_number = latest_header.number;
 
     // Validate refresh invariants INSIDE the blocking worker so any rejected `Store` (and its
-    // RocksDB/EthrexDB handles) is destroyed off the async Tokio runtime.
+    // EthrexDB handles) is destroyed off the async Tokio runtime.
     if let Some(inv) = invariants {
         if chain_id != inv.expected_chain_id {
             return Err(ReplicaError::ChainIdMismatch {
@@ -1033,19 +967,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_safe_single_filename_rejects_traversal_and_empty() {
-        assert_eq!(
-            parse_safe_single_filename(b"MANIFEST-000042\n"),
-            Some("MANIFEST-000042")
-        );
-        assert_eq!(parse_safe_single_filename(b""), None);
-        assert_eq!(parse_safe_single_filename(b"   \n"), None);
-        assert_eq!(parse_safe_single_filename(b"../MANIFEST-000001\n"), None);
-        assert_eq!(parse_safe_single_filename(b"sub/MANIFEST-000001\n"), None);
-        assert_eq!(parse_safe_single_filename(b"/etc/passwd\n"), None);
-    }
-
-    #[test]
     fn validate_backend_choice_rejects_missing_lock_file_without_creating_it() {
         let dir = TempDir::new().expect("create tempdir");
         fs::write(dir.path().join("CURRENT"), b"MANIFEST-000001\n").expect("write CURRENT");
@@ -1078,16 +999,7 @@ mod tests {
         let rocks = TempDir::new().expect("create rocks tempdir");
         touch_lock_file(rocks.path());
         fs::write(rocks.path().join("CURRENT"), b"MANIFEST-000001\n").expect("write CURRENT");
-        assert_eq!(
-            validate_backend_choice(rocks.path(), StorageBackendChoice::Auto)
-                .expect("auto accepts"),
-            ValidatedLayout { is_ethrexdb: false }
-        );
-        assert_eq!(
-            validate_backend_choice(rocks.path(), StorageBackendChoice::RocksDb)
-                .expect("rocksdb accepts"),
-            ValidatedLayout { is_ethrexdb: false }
-        );
+        assert!(validate_backend_choice(rocks.path(), StorageBackendChoice::Auto).is_err());
         assert!(matches!(
             validate_backend_choice(rocks.path(), StorageBackendChoice::EthrexDb),
             Err(ReplicaError::BackendMismatch { .. })
@@ -1098,11 +1010,9 @@ mod tests {
         touch_lock_file(hybrid.path());
         fs::write(hybrid.path().join(ETHREXDB_STATE_FILENAME), b"stub").expect("write dat");
         fs::write(hybrid.path().join("CURRENT"), b"MANIFEST-000001\n").expect("write CURRENT");
-        // Must NEVER allow mounting an EthrexDB hybrid datadir as plain RocksDB!
-        assert!(matches!(
-            validate_backend_choice(hybrid.path(), StorageBackendChoice::RocksDb),
-            Err(ReplicaError::BackendMismatch { .. })
-        ));
+        assert!(validate_backend_choice(hybrid.path(), StorageBackendChoice::Auto).is_err());
+        fs::remove_file(hybrid.path().join("CURRENT")).unwrap();
+        fs::create_dir(hybrid.path().join("chain_history")).unwrap();
         #[cfg(feature = "ethrexdb")]
         {
             assert_eq!(
@@ -1139,24 +1049,24 @@ mod tests {
             Err(ReplicaError::BackendMismatch { .. })
         ));
         assert!(matches!(
-            validate_backend_choice(partial.path(), StorageBackendChoice::RocksDb),
+            validate_backend_choice(partial.path(), StorageBackendChoice::EthrexDb),
             Err(ReplicaError::BackendMismatch { .. })
         ));
     }
 
     #[test]
-    fn fingerprint_detects_same_timestamp_superblock_codeslab_and_rocksdb_changes() {
+    fn fingerprint_detects_same_timestamp_superblock_codeslab_and_history_changes() {
         let dir = TempDir::new().expect("create tempdir");
         let resolved = fs::canonicalize(dir.path()).expect("canonicalize tempdir");
         let dat = resolved.join(ETHREXDB_STATE_FILENAME);
         let code = resolved.join(ETHREXDB_CODE_FILENAME);
-        let current = resolved.join("CURRENT");
-        let manifest = resolved.join("MANIFEST-000001");
-        let sst = resolved.join("000005.sst");
+        let history = resolved.join("chain_history");
+        fs::create_dir(&history).unwrap();
+        let manifest = history.join("manifest.bin");
+        let sst = history.join("idx-000005.sst");
 
         fs::write(&dat, vec![0xAAu8; ETHREXDB_ROOT_HEADER_BYTES]).expect("write dat");
         fs::write(&code, b"code-v1").expect("write ethrexdb.code");
-        fs::write(&current, b"MANIFEST-000001\n").expect("write CURRENT");
         fs::write(&manifest, b"m1-payload").expect("write manifest");
         fs::write(&sst, b"sst-1").expect("write sst");
 
@@ -1185,7 +1095,7 @@ mod tests {
             "superblock root-page update must change fingerprint even with identical size & mtime"
         );
 
-        // Same-size, same-mtime overwrite of active RocksDB manifest tail!
+        // Same-size, same-mtime overwrite of active history manifest tail!
         {
             let mut f = fs::OpenOptions::new().write(true).open(&manifest).unwrap();
             use std::io::Write;
@@ -1199,9 +1109,9 @@ mod tests {
         );
 
         // New SST file added
-        fs::write(resolved.join("000006.sst"), b"sst-2").expect("write sst 2");
+        fs::write(history.join("idx-000006.sst"), b"sst-2").expect("write sst 2");
         let fp5 = DatadirFingerprint::capture(&resolved).expect("capture fp5");
-        assert_ne!(fp4, fp5, "new RocksDB SST file must change fingerprint");
+        assert_ne!(fp4, fp5, "new history SST file must change fingerprint");
 
         // Managed CodeSlab (`ethrexdb.code`) growth
         fs::write(&code, b"code-v1-extended").expect("extend ethrexdb.code");

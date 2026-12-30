@@ -47,12 +47,6 @@ use tracing_subscriber::{
     EnvFilter, Layer, Registry, filter::Directive, fmt, layer::SubscriberExt, reload,
 };
 
-// Compile-time check to ensure that at least one of the database features is enabled.
-#[cfg(not(feature = "rocksdb"))]
-const _: () = {
-    compile_error!("Database feature must be enabled (Available: `rocksdb`).");
-};
-
 pub fn init_tracing(
     opts: &Options,
 ) -> (
@@ -156,8 +150,7 @@ pub fn init_metrics(opts: &Options, network: &Network, tracker: TaskTracker) {
     spawn_logged(&tracker, "metrics server", metrics_api);
 }
 
-/// Interval between RocksDB observability samples. 60 seconds keeps Grafana panels
-/// responsive while reducing periodic RocksDB sample frequency by 4x compared to 15s.
+/// Interval between database observability samples.
 const DB_METRICS_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Periodically computes the total on-disk size of `datadir` off the async runtime
@@ -184,13 +177,8 @@ pub(crate) fn spawn_datadir_size_collector(
     });
 }
 
-/// Periodically exports RocksDB observability metrics: per-column-family sizes,
-/// key/file counts and compaction debt, plus DB-wide block-cache usage and the
-/// history-backfill frontier. Populates the gauges surfaced by the metrics API.
-///
-/// A no-op for non-RocksDB backends (`rocksdb_stats()` returns `None`). Spawned
-/// only when metrics are enabled.
-pub(crate) fn spawn_rocksdb_metrics_collector(
+/// Export the history backfill frontier and cache accounting.
+pub(crate) fn spawn_history_metrics_collector(
     store: Store,
     tracker: &TaskTracker,
     cancel_token: CancellationToken,
@@ -199,56 +187,10 @@ pub(crate) fn spawn_rocksdb_metrics_collector(
 
     tracker.spawn(async move {
         loop {
-            // Each sample reads several RocksDB properties per column family;
-            // keep that off the async runtime like the rest of the storage layer.
-            let stats = {
-                let store = store.clone();
-                let cancelled = cancel_token.clone();
-                match tokio::task::spawn_blocking(move || {
-                    ethrex_common::utils::new_payload_priority_fence()
-                        .wait_until_idle_or_cancelled(|| cancelled.is_cancelled());
-                    if cancelled.is_cancelled() {
-                        return None;
-                    }
-                    store.rocksdb_stats()
-                })
-                .await
-                {
-                    Ok(stats) => stats,
-                    Err(e) => {
-                        warn!("RocksDB metrics sample panicked: {e}");
-                        None
-                    }
-                }
-            };
-            if cancel_token.is_cancelled() {
-                return;
-            }
-            if let Some(stats) = stats {
-                let mut total_live_sst = 0u64;
-                for cf in &stats.cfs {
-                    METRICS_DB.set_cf(
-                        &cf.name,
-                        cf.live_sst_bytes,
-                        cf.total_sst_bytes,
-                        cf.live_data_bytes,
-                        cf.num_keys,
-                        cf.num_files,
-                        cf.l0_files,
-                        cf.blob_bytes,
-                        cf.pending_compaction_bytes,
-                        cf.memtable_bytes,
-                    );
-                    total_live_sst += cf.live_sst_bytes;
-                }
-                METRICS_DB.set_global(
-                    total_live_sst,
+            if let Some(stats) = store.storage_stats() {
+                METRICS_DB.set_history_cache(
                     stats.block_cache_usage_bytes,
                     stats.block_cache_capacity_bytes,
-                    stats.block_cache_pinned_bytes,
-                    stats.running_compactions,
-                    stats.block_cache_hits,
-                    stats.block_cache_misses,
                 );
             }
             if let Ok(frontier) = store.get_earliest_block_number().await {
@@ -359,7 +301,7 @@ pub fn open_store_with_config(datadir: &Path, config: StoreConfig) -> Result<Sto
 }
 
 /// Opens a pre-existing Store or creates a new one with an explicit optional storage backend
-/// override (`"rocksdb"`, `"ethrexdb"`, or `"ethrexdb-pure"`), falling back to
+/// override (`"ethrexdb"` or `"ethrexdb-pure"`), falling back to
 /// `ETHREX_STORAGE_BACKEND`.
 pub fn open_store_with_backend(
     datadir: &Path,
@@ -379,44 +321,8 @@ pub fn open_store_with_backend(
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
             });
-        let requested_backend =
-            crate::labs_self_heal::normalize_storage_backend_name(requested_raw)?;
-        match requested_backend {
-            "ethrexdb" => {
-                #[cfg(feature = "ethrexdb")]
-                {
-                    Store::new_with_config(datadir, EngineType::EthrexDbHybrid, config)
-                }
-                #[cfg(not(feature = "ethrexdb"))]
-                {
-                    Err(StoreError::Custom(
-                        "ETHREX_STORAGE_BACKEND=ethrexdb requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
-                            .to_string(),
-                    ))
-                }
-            }
-            "ethrexdb-pure" => {
-                #[cfg(feature = "ethrexdb")]
-                {
-                    Store::new_with_config(datadir, EngineType::EthrexDbPureRust, config)
-                }
-                #[cfg(not(feature = "ethrexdb"))]
-                {
-                    Err(StoreError::Custom(
-                        "storage backend 'ethrexdb-pure' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
-                            .to_string(),
-                    ))
-                }
-            }
-            "rocksdb" => {
-                #[cfg(feature = "rocksdb")]
-                let engine_type = EngineType::RocksDB;
-                Store::new_with_config(datadir, engine_type, config)
-            }
-            _ => unreachable!(
-                "normalize_storage_backend_name only yields rocksdb, ethrexdb, or ethrexdb-pure"
-            ),
-        }
+        crate::labs_self_heal::normalize_storage_backend_name(requested_raw)?;
+        Store::new_with_config(datadir, EngineType::EthrexDbPureRust, config)
     }
 }
 
@@ -2051,18 +1957,18 @@ pub async fn init_l1(
     if !is_memory_datadir(&datadir) && requested_backend == "ethrexdb-pure" {
         if opts.snap_version == ethrex_p2p::sync::SnapVersion::V2 {
             return Err(eyre::eyre!(
-                "storage backend 'ethrexdb-pure' does not yet support --snap-version 2 (Snap/2 flat staging still uses RocksDB); use --snap-version auto or --snap-version 1"
+                "storage backend 'ethrexdb-pure' does not yet support --snap-version 2 (Snap/2 staging is memory-only); use --snap-version auto or --snap-version 1"
             ));
         }
         if opts.snap_version == ethrex_p2p::sync::SnapVersion::Auto {
             info!(
-                "Constraining --snap-version auto to snap/1 on ethrexdb-pure (Snap/2 flat staging is not yet pure-Rust)"
+                "Constraining --snap-version auto to snap/1 on ethrexdb-pure (Snap/2 staging is memory-only)"
             );
             opts.snap_version = ethrex_p2p::sync::SnapVersion::V1;
         }
     }
-    if let Some(cache_size) = opts.rocksdb_block_cache_size {
-        ethrex_storage::validate_rocksdb_block_cache_size(cache_size)?;
+    if let Some(cache_size) = opts.history_cache_size {
+        ethrex_storage::validate_history_cache_size(cache_size)?;
     }
 
     // Determine whether an authorized pre-open wipe (interrupted transition marker OR authorized
@@ -2121,8 +2027,7 @@ pub async fn init_l1(
     }
 
     // Cross-check configured (and non-superseded persisted) external CodeSlab/index/tmp paths
-    // against `--authrpc.jwtsecret`, `node.key`, and `--ipcpath` ONLY when EthrexDB is selected so
-    // RocksDB startup is unaffected by unused `ETHREXDB_CODE_SLAB_PATH`.
+    // against `--authrpc.jwtsecret`, `node.key`, and `--ipcpath` for persistent storage.
     if crate::labs_self_heal::is_ethrexdb_backend(requested_backend) && !is_memory_datadir(&datadir)
     {
         validate_external_code_slab_collisions_with_stream_and_opts(
@@ -2292,24 +2197,19 @@ pub async fn init_l1(
     };
 
     // Only for an accepted datadir: a refused one does not open, and a reset one is not kept.
-    if prepare_outcome == crate::labs_self_heal::DatadirPrepareOutcome::Ready {
-        if storage_policy.keeps_existing_rocksdb {
-            warn!(
-                "{}",
-                crate::labs_self_heal::existing_rocksdb_kept_notice(&datadir)
-            );
-        } else if storage_policy.auto_detected_existing_backend {
-            info!(
-                datadir = %datadir.display(),
-                storage_backend = requested_backend,
-                syncmode = ?opts.syncmode,
-                dev = opts.dev,
-                "Auto-detected existing datadir storage backend without explicit --storage-backend; opening safely without reset"
-            );
-        }
+    if prepare_outcome == crate::labs_self_heal::DatadirPrepareOutcome::Ready
+        && storage_policy.auto_detected_existing_backend
+    {
+        info!(
+            datadir = %datadir.display(),
+            storage_backend = requested_backend,
+            syncmode = ?opts.syncmode,
+            dev = opts.dev,
+            "Auto-detected existing datadir storage backend without explicit --storage-backend; opening safely without reset"
+        );
     }
 
-    // Verify sidecar persisted chain ID before opening the store; authoritative RocksDB persisted
+    // Verify sidecar persisted chain ID before opening the store; authoritative persisted
     // `ChainConfig.chain_id` enforcement runs inside `Store::add_initial_state_inner()` prior to
     // `set_chain_config()` without swallowing operational errors.
     if !is_memory_datadir(&datadir)
@@ -2327,8 +2227,8 @@ pub async fn init_l1(
         code_cache_size: opts.code_cache_size,
         ethrexdb: opts.ethrexdb_config.clone(),
         ..opts
-            .rocksdb_block_cache_size
-            .map(StoreConfig::with_rocksdb_block_cache_size)
+            .history_cache_size
+            .map(StoreConfig::with_history_cache_size)
             .unwrap_or_default()
     };
     let open_l1_store = |genesis_arg: Genesis, cfg_arg: StoreConfig| {
@@ -2653,7 +2553,7 @@ pub async fn init_l1(
         } else if store.is_inline_merkle_v2() {
             "ethrexdb-v6"
         } else {
-            "rocksdb"
+            "legacy"
         },
         data_epoch = ?requested_epoch,
         transition_outcome = ?prepare_outcome,
@@ -2801,7 +2701,7 @@ pub async fn init_l1(
 
     if opts.metrics_enabled {
         init_metrics(&opts, &network, tracker.clone());
-        spawn_rocksdb_metrics_collector(store.clone(), &tracker, cancel_token.clone());
+        spawn_history_metrics_collector(store.clone(), &tracker, cancel_token.clone());
         spawn_datadir_size_collector(datadir.clone(), &tracker, cancel_token.clone());
     }
 
@@ -3167,6 +3067,11 @@ pub(crate) fn assess_legacy_datadir_migration_prelock(
     let dest_exists =
         ethrex_storage::verify_datadir_child_no_symlink(base_datadir, network_dir_name)?;
     if dest_exists {
+        if ethrex_storage::inspect_datadir_layout(network_datadir)?.has_rocksdb_files {
+            return Err(StoreError::Custom(
+                "legacy RocksDB datadir is unsupported, use a fresh datadir".into(),
+            ));
+        }
         match ethrex_storage::inspect_migrating_db_state(network_datadir)? {
             MigratingDbState::ValidDb | MigratingDbState::InterruptedTransition => {
                 // Destination either already holds a valid DB or has an active transition marker
@@ -3176,29 +3081,8 @@ pub(crate) fn assess_legacy_datadir_migration_prelock(
             MigratingDbState::Empty | MigratingDbState::IncompleteDestination => {}
         }
     }
-    match ethrex_storage::inspect_migrating_db_state(base_datadir)? {
-        MigratingDbState::Empty => return Ok(false),
-        MigratingDbState::InterruptedTransition => {
-            return Err(StoreError::Custom(format!(
-                "legacy base datadir {} has an interrupted transition marker (.ethrex_transition_in_progress); resolve it before migrating to {}",
-                base_datadir.display(),
-                network_datadir.display()
-            )));
-        }
-        MigratingDbState::IncompleteDestination => {
-            return Err(StoreError::Custom(format!(
-                "legacy base datadir {} contains metadata.json without initialized database files; remove the incomplete metadata or restore database files before restarting",
-                base_datadir.display()
-            )));
-        }
-        MigratingDbState::ValidDb => {}
-    }
-    if dest_exists {
-        return Err(StoreError::Custom(format!(
-            "ambiguous empty or incomplete migration destination {} exists alongside legacy database in {}; remove the empty/incomplete destination or finish migrating manually before restarting",
-            network_datadir.display(),
-            base_datadir.display()
-        )));
+    if no_migrate {
+        return Ok(false);
     }
     for entry in std::fs::read_dir(base_datadir).map_err(|e| {
         StoreError::Custom(format!(
@@ -3228,12 +3112,41 @@ pub(crate) fn assess_legacy_datadir_migration_prelock(
                     base_datadir.display()
                 )));
             }
-            if ft.is_dir() {
+            if ft.is_dir() && entry.path() != network_datadir {
                 return Ok(false);
             }
         }
     }
-    Ok(!no_migrate)
+    if ethrex_storage::inspect_datadir_layout(base_datadir)?.has_rocksdb_files {
+        return Err(StoreError::Custom(
+            "legacy RocksDB migration source is unsupported, use a fresh datadir".into(),
+        ));
+    }
+    match ethrex_storage::inspect_migrating_db_state(base_datadir)? {
+        MigratingDbState::Empty => return Ok(false),
+        MigratingDbState::InterruptedTransition => {
+            return Err(StoreError::Custom(format!(
+                "legacy base datadir {} has an interrupted transition marker (.ethrex_transition_in_progress); resolve it before migrating to {}",
+                base_datadir.display(),
+                network_datadir.display()
+            )));
+        }
+        MigratingDbState::IncompleteDestination => {
+            return Err(StoreError::Custom(format!(
+                "legacy base datadir {} contains metadata.json without initialized database files; remove the incomplete metadata or restore database files before restarting",
+                base_datadir.display()
+            )));
+        }
+        MigratingDbState::ValidDb => {}
+    }
+    if dest_exists {
+        return Err(StoreError::Custom(format!(
+            "ambiguous empty or incomplete migration destination {} exists alongside legacy database in {}; remove the empty/incomplete destination or finish migrating manually before restarting",
+            network_datadir.display(),
+            base_datadir.display()
+        )));
+    }
+    Ok(true)
 }
 
 /// Strictly read-only, fallible migration assessment shared between startup and `ethrex doctor`.
@@ -3308,7 +3221,7 @@ fn is_network_datadir_suffix_name(name: &str) -> bool {
 /// Variant of [`migrate_datadir_if_needed`] that uses the already-validated `expected_chain_id`
 /// from the single upfront genesis parse, eliminating independent re-reads of custom genesis files.
 ///
-/// Acquires RocksDB's native `<base_datadir>/LOCK` guard BEFORE authorizing or moving files,
+/// Acquires the native `<base_datadir>/LOCK` guard BEFORE authorizing or moving files,
 /// locks the fresh non-symlinked destination directory, journals migration progress durably with
 /// `.ethrex_migration_in_progress`, and propagates inspection, enumeration, symlink, and rollback
 /// failures so an interrupted or damaged migration can NEVER silently initialize a fresh database.
@@ -3345,7 +3258,7 @@ pub fn migrate_datadir_if_needed_with_chain_id(
     // Acquire exclusive native `<base_datadir>/LOCK` ownership BEFORE reading identity or moving
     // any files, and retain it across enumeration, renames, and rollback so an older running node
     // holding only `LOCK` can never have its database moved out from underneath it.
-    let native_lock = ethrex_storage::acquire_rocksdb_native_lock_guard(base_datadir)?;
+    let native_lock = ethrex_storage::acquire_history_lock_guard(base_datadir)?;
 
     // Verify chain IDs match under the held native lock, propagating mixed-layout and read errors
     // instead of collapsing them into `None`.
@@ -3458,8 +3371,7 @@ pub fn migrate_datadir_if_needed_with_chain_id(
             };
         }
     };
-    let dest_native_lock = match ethrex_storage::acquire_rocksdb_native_lock_guard(network_datadir)
-    {
+    let dest_native_lock = match ethrex_storage::acquire_history_lock_guard(network_datadir) {
         Ok(l) => l,
         Err(e) => {
             // We do NOT own `<network_datadir>/LOCK`, so refuse to unlink any lock files inside
@@ -3478,33 +3390,32 @@ pub fn migrate_datadir_if_needed_with_chain_id(
     // lock files (verifying exact `(dev, ino)` of both `LOCK` and `.ethrex_datadir.lock` on Unix)
     // via the pinned destination descriptor, remove the verified empty destination via
     // `native_lock`'s pinned parent descriptor, fsync, and clear the migration marker.
-    let cleanup_owned_dest_and_clear_marker =
-        |dest_native: ethrex_storage::RocksDbNativeLockGuard,
-         dest_datadir: crate::labs_self_heal::DatadirLock|
-         -> Result<(), StoreError> {
-            #[cfg(unix)]
-            {
-                dest_native.unlink_owned_locks_and_rmdir_from_parent(
-                    &native_lock,
-                    &network_dir_name,
-                    Some((
-                        crate::labs_self_heal::DATADIR_LOCK_FILENAME,
-                        Some(dest_datadir.lock_file()),
-                    )),
-                )?;
-                drop(dest_datadir);
-            }
-            #[cfg(not(unix))]
-            {
-                drop(dest_datadir);
-                dest_native.unlink_owned_locks_and_rmdir_from_parent(
-                    &native_lock,
-                    &network_dir_name,
-                    Some((crate::labs_self_heal::DATADIR_LOCK_FILENAME, None)),
-                )?;
-            }
-            remove_migration_marker_durable()
-        };
+    let cleanup_owned_dest_and_clear_marker = |dest_native: ethrex_storage::HistoryLockGuard,
+                                               dest_datadir: crate::labs_self_heal::DatadirLock|
+     -> Result<(), StoreError> {
+        #[cfg(unix)]
+        {
+            dest_native.unlink_owned_locks_and_rmdir_from_parent(
+                &native_lock,
+                &network_dir_name,
+                Some((
+                    crate::labs_self_heal::DATADIR_LOCK_FILENAME,
+                    Some(dest_datadir.lock_file()),
+                )),
+            )?;
+            drop(dest_datadir);
+        }
+        #[cfg(not(unix))]
+        {
+            drop(dest_datadir);
+            dest_native.unlink_owned_locks_and_rmdir_from_parent(
+                &native_lock,
+                &network_dir_name,
+                Some((crate::labs_self_heal::DATADIR_LOCK_FILENAME, None)),
+            )?;
+        }
+        remove_migration_marker_durable()
+    };
 
     // Collect entries to move, propagating ALL enumeration and destination stat errors.
     let mut moves: Vec<(std::ffi::OsString, PathBuf, PathBuf)> = Vec::new();
@@ -3676,8 +3587,8 @@ async fn regenerate_head_state_inner(
     blockchain: &Arc<Blockchain>,
     snap_recovery_in_progress: bool,
 ) -> eyre::Result<()> {
-    // Startup Two-DB Head Reconciler for EthrexDB Format v6: compare RocksDB's canonical head
-    // against EthrexDB's durable checkpoint before walking state. Automatically rewinds RocksDB
+    // Startup Two-DB Head Reconciler for EthrexDB Format v6: compare chain history's canonical head
+    // against EthrexDB's durable checkpoint before walking state. Automatically rewinds chain history
     // canonical/safe/finalized pointers to EthrexDB's exact durable block on SIGKILL missing-body
     // gaps, fork mismatches, or when `ETHREX_STARTUP_REWIND_TO_DURABLE=1` is set.
     if store.is_inline_merkle_v2() {
@@ -3712,7 +3623,7 @@ async fn regenerate_head_state_inner(
                     to_number,
                     to_hash = %to_hash,
                     duration_ms,
-                    "EthrexDB startup head reconciliation rewound RocksDB to durable head"
+                    "EthrexDB startup head reconciliation rewound chain history to durable head"
                 );
                 return Ok(());
             }
@@ -3726,7 +3637,7 @@ async fn regenerate_head_state_inner(
                     rocks_latest,
                     lag_blocks = rocks_latest.saturating_sub(durable_number),
                     duration_ms,
-                    "EthrexDB durable head lags RocksDB; replaying canonical blocks"
+                    "EthrexDB durable head lags chain history; replaying canonical blocks"
                 );
             }
             ethrex_storage::V2StartupReconcileOutcome::NotApplicable => {}
@@ -3841,7 +3752,7 @@ async fn regenerate_head_state_inner(
     for i in (last_state_number + 1)..=head_block_number {
         if store.is_inline_merkle_v2() && store.inline_merkle_v2_unsealed_depth() >= v2_max_unsealed
         {
-            // Every block up to `i - 1` is already durably canonical in RocksDB and materialized
+            // Every block up to `i - 1` is already durably canonical in chain history and materialized
             // in EthrexDB; advance EthrexDB's durable checkpoint to free rollback headroom while
             // keeping as much of the configured lag as fits in `v2_max_unsealed`.
             let prev_num = i.saturating_sub(1);
@@ -3882,7 +3793,7 @@ async fn regenerate_head_state_inner(
                 warn!(
                     block_number = i,
                     error = %err,
-                    "EthrexDB startup replay failed; rewinding RocksDB canonical pointers to EthrexDB durable head so the CL can replay cleanly"
+                    "EthrexDB startup replay failed; rewinding chain history canonical pointers to EthrexDB durable head so the CL can replay cleanly"
                 );
                 store.reconcile_v2_head_on_startup(true)?;
                 return Ok(());
@@ -4769,4 +4680,36 @@ mod tests {
             .collect();
         assert_eq!(names, ["node_config.json"]);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn initialized_destination_takes_precedence_over_a_legacy_base() {
+    let base = tempfile::tempdir().unwrap();
+    let dest = base.path().join("mainnet");
+    let mut store =
+        ethrex_storage::Store::new(&dest, ethrex_storage::EngineType::EthrexDbPureRust).unwrap();
+    store.add_initial_state(Default::default()).await.unwrap();
+    store.shutdown().await.unwrap();
+    drop(store);
+    std::fs::write(base.path().join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+    assert!(!assess_legacy_datadir_migration_prelock(base.path(), &dest, false).unwrap());
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn unrelated_legacy_base_does_not_shadow_selected_network() {
+    let base = tempfile::tempdir().unwrap();
+    let dest = base.path().join("mainnet");
+    let assess = |skip| assess_legacy_datadir_migration_prelock(base.path(), &dest, skip);
+    std::fs::write(base.path().join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+    assert!(assess(false).is_err());
+    assert!(!assess(true).unwrap());
+    std::fs::create_dir(base.path().join("sepolia")).unwrap();
+    assert!(!assess(false).unwrap());
+    std::fs::create_dir(&dest).unwrap();
+    std::fs::write(dest.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+    assert!(assess(true).is_err());
 }

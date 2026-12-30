@@ -138,6 +138,9 @@ impl SQLStore {
         // https://sqlite.org/wal.html#concurrency
         // still a limit of only 1 writer is imposed by sqlite databases
         self.query("PRAGMA journal_mode=WAL;", ()).await?;
+        // This is connection-local. A journal record can only be replayed if its fee
+        // configuration survived the same power failure.
+        self.execute("PRAGMA synchronous=FULL", ()).await?;
 
         // Create DB schema if not exists
         let empty_param = ().into_params()?;

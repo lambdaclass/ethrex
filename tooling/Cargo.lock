@@ -845,11 +845,11 @@ dependencies = [
  "clap 4.6.0",
  "clap_complete",
  "ethrex",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-crypto",
- "ethrex-rlp 35.0.0",
+ "ethrex-rlp",
  "ethrex-rpc",
- "ethrex-storage 35.0.0",
+ "ethrex-storage",
  "eyre",
  "hex",
  "lazy_static",
@@ -1150,6 +1150,12 @@ dependencies = [
  "num-traits",
  "rand 0.8.5",
 ]
+
+[[package]]
+name = "array-const-fn-init"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bcb85e548c05d407fa6faff46b750ba287714ef32afc0f5e15b4641ffd6affb"
 
 [[package]]
 name = "arrayref"
@@ -1480,42 +1486,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bindgen"
-version = "0.71.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f58bf3d7db68cfbac37cfc485a8d711e87e064c3d0fe0435b92f7a407f9d6b3"
-dependencies = [
- "bitflags 2.11.0",
- "cexpr",
- "clang-sys",
- "itertools 0.13.0",
- "proc-macro2",
- "quote",
- "regex",
- "rustc-hash 2.1.2",
- "shlex",
- "syn 2.0.117",
-]
-
-[[package]]
-name = "bindgen"
-version = "0.72.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "993776b509cfb49c750f11b8f07a46fa23e0a1386ffc01fb1e7d343efc387895"
-dependencies = [
- "bitflags 2.11.0",
- "cexpr",
- "clang-sys",
- "itertools 0.13.0",
- "proc-macro2",
- "quote",
- "regex",
- "rustc-hash 2.1.2",
- "shlex",
- "syn 2.0.117",
-]
-
-[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1751,16 +1721,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bzip2-sys"
-version = "0.1.13+1.0.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "225bff33b2141874fe80d71e07d6eec4f85c5c216453dd96388240f96e1acc14"
-dependencies = [
- "cc",
- "pkg-config",
-]
-
-[[package]]
 name = "c-kzg"
 version = "2.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1879,6 +1839,17 @@ name = "cfg_aliases"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
+
+[[package]]
+name = "chacha20"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.0",
+ "rand_core 0.10.1",
+]
 
 [[package]]
 name = "chrono"
@@ -2203,6 +2174,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19d374276b40fb8bbdee95aef7c7fa6b5316ec764510eb64b8dd0e2ed0d7e7f5"
 
 [[package]]
+name = "crc32c"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
+dependencies = [
+ "rustc_version 0.4.1",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2210,6 +2190,12 @@ checksum = "9481c1c90cbf2ac953f07c8d4a58aa3945c425b7185c9154d67a65e4230da511"
 dependencies = [
  "cfg-if",
 ]
+
+[[package]]
+name = "critical-section"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
 
 [[package]]
 name = "crossbeam"
@@ -2910,11 +2896,11 @@ dependencies = [
  "bytes",
  "datatest-stable",
  "ethrex-blockchain",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-crypto",
  "ethrex-guest-program",
- "ethrex-rlp 35.0.0",
- "ethrex-storage 35.0.0",
+ "ethrex-rlp",
+ "ethrex-storage",
  "ethrex-vm",
  "hex",
  "lazy_static",
@@ -2935,12 +2921,12 @@ dependencies = [
  "ctor",
  "datatest-stable",
  "ethrex-blockchain",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-crypto",
  "ethrex-p2p",
- "ethrex-rlp 35.0.0",
+ "ethrex-rlp",
  "ethrex-rpc",
- "ethrex-storage 35.0.0",
+ "ethrex-storage",
  "hex",
  "rayon",
  "regex",
@@ -2976,11 +2962,11 @@ dependencies = [
  "clap_complete",
  "colored",
  "ethrex-blockchain",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-crypto",
  "ethrex-levm",
- "ethrex-rlp 35.0.0",
- "ethrex-storage 35.0.0",
+ "ethrex-rlp",
+ "ethrex-storage",
  "ethrex-vm",
  "hex",
  "itertools 0.13.0",
@@ -3005,12 +2991,12 @@ dependencies = [
  "clap_complete",
  "colored",
  "ethrex-blockchain",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-crypto",
  "ethrex-l2-rpc",
  "ethrex-levm",
- "ethrex-rlp 35.0.0",
- "ethrex-storage 35.0.0",
+ "ethrex-rlp",
+ "ethrex-storage",
  "ethrex-vm",
  "hex",
  "prettytable-rs",
@@ -3248,7 +3234,7 @@ dependencies = [
  "clap 4.6.0",
  "directories",
  "ethrex-blockchain",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-config",
  "ethrex-crypto",
  "ethrex-dev",
@@ -3260,10 +3246,10 @@ dependencies = [
  "ethrex-metrics",
  "ethrex-p2p",
  "ethrex-repl",
- "ethrex-rlp 35.0.0",
+ "ethrex-rlp",
  "ethrex-rpc",
  "ethrex-sdk",
- "ethrex-storage 35.0.0",
+ "ethrex-storage",
  "ethrex-storage-rollup",
  "ethrex-vm",
  "eyre",
@@ -3279,6 +3265,7 @@ dependencies = [
  "serde_json",
  "spawned-concurrency",
  "spawned-rt",
+ "tempfile",
  "thiserror 2.0.18",
  "tikv-jemallocator",
  "tokio",
@@ -3299,13 +3286,13 @@ dependencies = [
  "arc-swap",
  "bytes",
  "crossbeam",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-crypto",
  "ethrex-guest-program",
  "ethrex-metrics",
- "ethrex-rlp 35.0.0",
- "ethrex-storage 35.0.0",
- "ethrex-trie 35.0.0",
+ "ethrex-rlp",
+ "ethrex-storage",
+ "ethrex-trie",
  "ethrex-vm",
  "hashbrown 0.16.1",
  "libssz",
@@ -3321,41 +3308,14 @@ dependencies = [
 
 [[package]]
 name = "ethrex-common"
-version = "1.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?tag=v1.0.0#a976db3e20acb441b930e1afd156586f222e8f79"
-dependencies = [
- "bytes",
- "crc32fast",
- "ethereum-types",
- "ethrex-rlp 1.0.0",
- "ethrex-trie 1.0.0",
- "hex",
- "kzg-rs",
- "lazy_static",
- "once_cell",
- "rayon",
- "rkyv",
- "secp256k1 0.30.0",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sha3",
- "thiserror 2.0.18",
- "tinyvec",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "ethrex-common"
 version = "35.0.0"
 dependencies = [
  "bytes",
  "crc32fast",
  "ethereum-types",
  "ethrex-crypto",
- "ethrex-rlp 35.0.0",
- "ethrex-trie 35.0.0",
+ "ethrex-rlp",
+ "ethrex-trie",
  "foldhash 0.2.0",
  "hex",
  "hex-literal",
@@ -3384,7 +3344,7 @@ dependencies = [
 name = "ethrex-config"
 version = "35.0.0"
 dependencies = [
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-p2p",
  "hex",
  "serde",
@@ -3440,11 +3400,11 @@ dependencies = [
  "clap 4.6.0",
  "ef_tests-statev2",
  "ethrex-blockchain",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-crypto",
  "ethrex-levm",
- "ethrex-rlp 35.0.0",
- "ethrex-storage 35.0.0",
+ "ethrex-rlp",
+ "ethrex-storage",
  "ethrex-vm",
  "hex",
  "serde",
@@ -3461,11 +3421,11 @@ dependencies = [
  "axum 0.8.8",
  "bytes",
  "ethrex-blockchain",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-crypto",
- "ethrex-rlp 35.0.0",
- "ethrex-storage 35.0.0",
- "ethrex-trie 35.0.0",
+ "ethrex-rlp",
+ "ethrex-storage",
+ "ethrex-trie",
  "ethrex-vm",
  "flate2",
  "futures",
@@ -3492,10 +3452,10 @@ version = "35.0.0"
 dependencies = [
  "bytes",
  "ethereum-types",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-crypto",
  "ethrex-l2-common",
- "ethrex-rlp 35.0.0",
+ "ethrex-rlp",
  "ethrex-vm",
  "hex",
  "libssz",
@@ -3520,7 +3480,7 @@ dependencies = [
  "clap 4.6.0",
  "ethereum-types",
  "ethrex-blockchain",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-config",
  "ethrex-crypto",
  "ethrex-guest-program",
@@ -3530,12 +3490,12 @@ dependencies = [
  "ethrex-metrics",
  "ethrex-monitor",
  "ethrex-p2p",
- "ethrex-rlp 35.0.0",
+ "ethrex-rlp",
  "ethrex-rpc",
  "ethrex-sdk",
- "ethrex-storage 35.0.0",
+ "ethrex-storage",
  "ethrex-storage-rollup",
- "ethrex-trie 35.0.0",
+ "ethrex-trie",
  "ethrex-vm",
  "futures",
  "hex",
@@ -3568,7 +3528,7 @@ version = "35.0.0"
 dependencies = [
  "bytes",
  "ethereum-types",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-crypto",
  "k256 0.13.4 (registry+https://github.com/rust-lang/crates.io-index)",
  "lambdaworks-crypto 0.13.0",
@@ -3587,14 +3547,14 @@ dependencies = [
  "clap 4.6.0",
  "ethereum-types",
  "ethrex-blockchain",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-guest-program",
  "ethrex-l2",
  "ethrex-l2-common",
  "ethrex-prover",
- "ethrex-rlp 35.0.0",
+ "ethrex-rlp",
  "ethrex-sdk",
- "ethrex-storage 35.0.0",
+ "ethrex-storage",
  "ethrex-vm",
  "hex",
  "rkyv",
@@ -3615,13 +3575,13 @@ dependencies = [
  "bytes",
  "ethereum-types",
  "ethrex-blockchain",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-crypto",
  "ethrex-l2-common",
  "ethrex-p2p",
- "ethrex-rlp 35.0.0",
+ "ethrex-rlp",
  "ethrex-rpc",
- "ethrex-storage 35.0.0",
+ "ethrex-storage",
  "ethrex-storage-rollup",
  "hex",
  "reqwest 0.12.28",
@@ -3644,9 +3604,9 @@ version = "35.0.0"
 dependencies = [
  "bytes",
  "derive_more 1.0.0",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-crypto",
- "ethrex-rlp 35.0.0",
+ "ethrex-rlp",
  "libssz",
  "malachite",
  "rayon",
@@ -3661,7 +3621,7 @@ name = "ethrex-metrics"
 version = "35.0.0"
 dependencies = [
  "axum 0.8.8",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "prometheus",
  "serde",
  "serde_json",
@@ -3678,13 +3638,13 @@ dependencies = [
  "bytes",
  "chrono",
  "crossterm 0.29.0",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-config",
  "ethrex-l2-common",
- "ethrex-rlp 35.0.0",
+ "ethrex-rlp",
  "ethrex-rpc",
  "ethrex-sdk",
- "ethrex-storage 35.0.0",
+ "ethrex-storage",
  "ethrex-storage-rollup",
  "futures",
  "hex",
@@ -3711,18 +3671,20 @@ dependencies = [
  "concat-kdf",
  "crossbeam",
  "ctr",
+ "data-encoding",
  "ethereum-types",
  "ethrex-blockchain",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-crypto",
  "ethrex-l2-common",
  "ethrex-metrics",
- "ethrex-rlp 35.0.0",
- "ethrex-storage 35.0.0",
+ "ethrex-rlp",
+ "ethrex-storage",
  "ethrex-storage-rollup",
- "ethrex-trie 35.0.0",
+ "ethrex-trie",
  "futures",
  "hex",
+ "hickory-resolver",
  "hkdf",
  "hmac",
  "indexmap 2.14.0",
@@ -3731,7 +3693,6 @@ dependencies = [
  "prometheus",
  "rand 0.8.5",
  "rayon",
- "rocksdb",
  "rustc-hash 2.1.2",
  "secp256k1 0.30.0",
  "serde",
@@ -3753,10 +3714,10 @@ dependencies = [
  "bincode",
  "bytes",
  "clap 4.6.0",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-crypto",
  "ethrex-guest-program",
- "ethrex-rlp 35.0.0",
+ "ethrex-rlp",
  "ethrex-vm",
  "libssz",
  "rkyv",
@@ -3789,20 +3750,6 @@ dependencies = [
 
 [[package]]
 name = "ethrex-rlp"
-version = "1.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?tag=v1.0.0#a976db3e20acb441b930e1afd156586f222e8f79"
-dependencies = [
- "bytes",
- "ethereum-types",
- "hex",
- "lazy_static",
- "snap",
- "thiserror 2.0.18",
- "tinyvec",
-]
-
-[[package]]
-name = "ethrex-rlp"
 version = "35.0.0"
 dependencies = [
  "bytes",
@@ -3821,13 +3768,13 @@ dependencies = [
  "envy",
  "ethereum-types",
  "ethrex-blockchain",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-crypto",
  "ethrex-metrics",
  "ethrex-p2p",
- "ethrex-rlp 35.0.0",
- "ethrex-storage 35.0.0",
- "ethrex-trie 35.0.0",
+ "ethrex-rlp",
+ "ethrex-storage",
+ "ethrex-trie",
  "ethrex-vm",
  "futures",
  "hex",
@@ -3862,10 +3809,10 @@ dependencies = [
  "bytes",
  "ethereum-types",
  "ethrex-blockchain",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-l2-common",
  "ethrex-l2-rpc",
- "ethrex-rlp 35.0.0",
+ "ethrex-rlp",
  "ethrex-rpc",
  "ethrex-sdk-contract-utils",
  "hex",
@@ -3889,44 +3836,21 @@ dependencies = [
 
 [[package]]
 name = "ethrex-storage"
-version = "1.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?tag=v1.0.0#a976db3e20acb441b930e1afd156586f222e8f79"
-dependencies = [
- "anyhow",
- "async-trait",
- "bincode",
- "bytes",
- "ethereum-types",
- "ethrex-common 1.0.0",
- "ethrex-rlp 1.0.0",
- "ethrex-trie 1.0.0",
- "hex",
- "libmdbx",
- "serde",
- "serde_json",
- "sha3",
- "thiserror 2.0.18",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "ethrex-storage"
 version = "35.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
  "bytes",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-crypto",
- "ethrex-rlp 35.0.0",
- "ethrex-trie 35.0.0",
+ "ethrex-rlp",
+ "ethrex-trie",
+ "ethrexdb",
  "fastbloom",
  "hashbrown 0.16.1",
  "indexmap 2.14.0",
  "lru 0.16.3",
  "rayon",
- "rocksdb",
  "rustc-hash 2.1.2",
  "rustix 1.1.4",
  "serde",
@@ -3943,31 +3867,10 @@ dependencies = [
  "async-trait",
  "bincode",
  "ethereum-types",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-l2-common",
  "futures",
  "rkyv",
- "thiserror 2.0.18",
- "tracing",
-]
-
-[[package]]
-name = "ethrex-trie"
-version = "1.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?tag=v1.0.0#a976db3e20acb441b930e1afd156586f222e8f79"
-dependencies = [
- "anyhow",
- "bytes",
- "digest 0.10.7",
- "ethereum-types",
- "ethrex-rlp 1.0.0",
- "hex",
- "lazy_static",
- "libmdbx",
- "serde",
- "serde_json",
- "sha3",
- "smallvec",
  "thiserror 2.0.18",
  "tracing",
 ]
@@ -3981,7 +3884,7 @@ dependencies = [
  "crossbeam",
  "ethereum-types",
  "ethrex-crypto",
- "ethrex-rlp 35.0.0",
+ "ethrex-rlp",
  "hashbrown 0.15.5",
  "rayon",
  "rkyv",
@@ -3998,15 +3901,33 @@ dependencies = [
  "bytes",
  "derive_more 1.0.0",
  "dyn-clone",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-crypto",
  "ethrex-levm",
- "ethrex-rlp 35.0.0",
+ "ethrex-rlp",
  "rayon",
  "rustc-hash 2.1.2",
  "serde",
  "thiserror 2.0.18",
  "tracing",
+]
+
+[[package]]
+name = "ethrexdb"
+version = "0.5.0"
+source = "git+https://github.com/lambdaclass/ethrexdb.git?rev=8ed775f72875b65114c98729aea863f6992a3936#8ed775f72875b65114c98729aea863f6992a3936"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "crc32c",
+ "io-uring",
+ "libc",
+ "pulp",
+ "rustix 1.1.4",
+ "spawned-concurrency",
+ "thiserror 2.0.18",
+ "tiny-keccak",
+ "uuid 1.23.0",
 ]
 
 [[package]]
@@ -4398,6 +4319,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi 6.0.0",
+ "rand_core 0.10.1",
  "wasip2",
  "wasip3",
 ]
@@ -4712,6 +4634,76 @@ dependencies = [
 ]
 
 [[package]]
+name = "hickory-net"
+version = "0.26.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea9b43710d47761c90da994eeec7e1bee50095f2b4bcdfd42acd67ca5f814e47"
+dependencies = [
+ "async-trait",
+ "cfg-if",
+ "data-encoding",
+ "futures-channel",
+ "futures-io",
+ "futures-util",
+ "hickory-proto",
+ "idna",
+ "ipnet",
+ "jni 0.22.5",
+ "rand 0.10.5",
+ "thiserror 2.0.18",
+ "tinyvec",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "hickory-proto"
+version = "0.26.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "927c672dc4fd1e4b7cfcb7b751fe1d5766638080b8d243b78165ef660c2061e7"
+dependencies = [
+ "data-encoding",
+ "idna",
+ "ipnet",
+ "jni 0.22.5",
+ "once_cell",
+ "prefix-trie",
+ "rand 0.10.5",
+ "ring",
+ "thiserror 2.0.18",
+ "tinyvec",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "hickory-resolver"
+version = "0.26.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e847eb9a1b4e6bd038c2ff9400aff8ba02b450baa7f691bc56359c9af0418145"
+dependencies = [
+ "cfg-if",
+ "futures-util",
+ "hickory-net",
+ "hickory-proto",
+ "ipconfig",
+ "ipnet",
+ "jni 0.22.5",
+ "moka",
+ "ndk-context",
+ "once_cell",
+ "parking_lot 0.12.5",
+ "rand 0.10.5",
+ "resolv-conf",
+ "smallvec",
+ "system-configuration 0.8.0",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "hive_report"
 version = "4.0.0"
 dependencies = [
@@ -4891,11 +4883,11 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "socket2 0.6.3",
- "system-configuration",
+ "system-configuration 0.7.0",
  "tokio",
  "tower-service",
  "tracing",
- "windows-registry",
+ "windows-registry 0.6.1",
 ]
 
 [[package]]
@@ -5101,12 +5093,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "impls"
-version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a46645bbd70538861a90d0f26c31537cdf1e44aae99a794fb75a664b70951bc"
-
-[[package]]
 name = "indenter"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5189,10 +5175,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-uring"
+version = "0.7.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42a8b27af47f173c8ccb750868620435d2afc8190ca314356f9dc29470274123"
+dependencies = [
+ "bitflags 2.11.0",
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
+name = "ipconfig"
+version = "0.3.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7abb1e07b0e8d30f90c5555a8201d19176373d6a6bad988f7a44bbe89d3877b8"
+dependencies = [
+ "socket2 0.6.3",
+ "widestring",
+ "windows-link 0.101.0",
+ "windows-registry 0.101.0",
+ "windows-result 0.101.0",
+]
+
+[[package]]
 name = "ipnet"
 version = "2.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d98f6fed1fde3f8c21bc40a1abb88dd75e67924f9cffc3ef95607bad8017f8e2"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "iri-string"
@@ -5277,6 +5290,35 @@ dependencies = [
  "thiserror 1.0.69",
  "walkdir",
  "windows-sys 0.45.0",
+]
+
+[[package]]
+name = "jni"
+version = "0.22.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4248e6ad2d64f22d2571c2797765524dd5b54edb4fa77179bdee2130d85baf34"
+dependencies = [
+ "android_system_properties",
+ "cfg-if",
+ "jni-macros",
+ "jni-sys 0.4.1",
+ "log",
+ "simd_cesu8",
+ "thiserror 2.0.18",
+ "windows-link 0.100.0",
+]
+
+[[package]]
+name = "jni-macros"
+version = "0.22.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "672258ce91341391d5c8d2cea722d54890592df5f63c388d8316d01814fb38f9"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "rustc_version 0.4.1",
+ "simd_cesu8",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -5523,48 +5565,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
-name = "libmdbx"
-version = "0.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63a680ffe20d9f3cd4b0bf2587c01b837ac2a12976ff984838b27830366ccc92"
-dependencies = [
- "anyhow",
- "arrayref",
- "arrayvec",
- "bitflags 2.11.0",
- "derive_more 1.0.0",
- "impls",
- "indexmap 2.14.0",
- "libc",
- "mdbx-sys",
- "parking_lot 0.12.5",
- "sealed",
- "tempfile",
- "thiserror 2.0.18",
-]
-
-[[package]]
 name = "libredox"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e02f3bb43d335493c96bf3fd3a321600bf6bd07ed34bc64118e9293bdffea46c"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "librocksdb-sys"
-version = "0.17.3+10.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cef2a00ee60fe526157c9023edab23943fae1ce2ab6f4abb2a807c1746835de9"
-dependencies = [
- "bindgen 0.72.1",
- "bzip2-sys",
- "cc",
- "libc",
- "libz-sys",
- "lz4-sys",
- "zstd-sys",
 ]
 
 [[package]]
@@ -5709,7 +5715,7 @@ dependencies = [
  "clap 4.6.0",
  "ethereum-types",
  "ethrex-blockchain",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-l2-common",
  "ethrex-l2-rpc",
  "ethrex-rpc",
@@ -5800,16 +5806,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 
 [[package]]
-name = "lz4-sys"
-version = "1.11.1+lz4-1.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bd8c0d6c6ed0cd30b3652886bb8711dc4bb01d637a68105a3d5158039b418e6"
-dependencies = [
- "cc",
- "libc",
-]
-
-[[package]]
 name = "macro-string"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5888,17 +5884,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
-name = "mdbx-sys"
-version = "12.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "970abf35a0fde64c0c72971908bcd2fe0350d7da27d8dd0f02b4a00705d21c5d"
-dependencies = [
- "bindgen 0.71.1",
- "cc",
- "libc",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5918,23 +5903,6 @@ name = "memuse"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d97bbf43eb4f088f8ca469930cde17fa036207c9a5e02ccc5107c4e8b17c964"
-
-[[package]]
-name = "migrations"
-version = "4.0.0"
-dependencies = [
- "clap 4.6.0",
- "ethrex-blockchain",
- "ethrex-common 1.0.0",
- "ethrex-common 35.0.0",
- "ethrex-storage 1.0.0",
- "ethrex-storage 35.0.0",
- "libc",
- "rocksdb",
- "tokio",
- "tracing",
- "tracing-subscriber 0.3.23",
-]
 
 [[package]]
 name = "mime"
@@ -5990,6 +5958,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "moka"
+version = "0.12.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "957228ad12042ee839f93c8f257b62b4c0ab5eaae1d4fa60de53b27c9d7c5046"
+dependencies = [
+ "crossbeam-channel",
+ "crossbeam-epoch",
+ "crossbeam-utils",
+ "equivalent",
+ "parking_lot 0.12.5",
+ "portable-atomic",
+ "smallvec",
+ "tagptr",
+ "uuid 1.23.0",
+]
+
+[[package]]
 name = "munge"
 version = "0.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6025,6 +6010,12 @@ dependencies = [
  "security-framework-sys",
  "tempfile",
 ]
+
+[[package]]
+name = "ndk-context"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
 
 [[package]]
 name = "neli"
@@ -6175,6 +6166,7 @@ version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495"
 dependencies = [
+ "bytemuck",
  "num-traits",
 ]
 
@@ -6361,6 +6353,10 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+dependencies = [
+ "critical-section",
+ "portable-atomic",
+]
 
 [[package]]
 name = "once_cell_polyfill"
@@ -7198,6 +7194,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "prefix-trie"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77fe9ec8fb906114b52bc2e9aa142ac11817d0fcd33a32fb2feb94d823ad9a4d"
+dependencies = [
+ "array-const-fn-init",
+ "either",
+ "ipnet",
+ "num-traits",
+ "smallvec",
+]
+
+[[package]]
 name = "prettyplease"
 version = "0.2.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7440,6 +7449,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulp"
+version = "0.22.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "046aa45b989642ec2e4717c8e72d677b13edd831a4d3b6cf37d9a3e54912496a"
+dependencies = [
+ "bytemuck",
+ "cfg-if",
+ "libm",
+ "num-complex",
+ "paste",
+ "pulp-wasm-simd-flag",
+ "raw-cpuid",
+ "reborrow",
+ "version_check",
+]
+
+[[package]]
+name = "pulp-wasm-simd-flag"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d8f70e07b9c3962945a74e59ca1c511bba65b6419468acc217c457d93f3c740"
+
+[[package]]
 name = "quick-error"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7571,6 +7603,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rand"
+version = "0.10.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
+dependencies = [
+ "chacha20",
+ "getrandom 0.4.2",
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "rand_chacha"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7608,6 +7651,12 @@ dependencies = [
  "getrandom 0.3.4",
  "serde",
 ]
+
+[[package]]
+name = "rand_core"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "rand_xorshift"
@@ -7661,6 +7710,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "raw-cpuid"
+version = "11.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "498cd0dc59d73224351ee52a95fee0f1a617a2eae0e7d9d720cc622c73a54186"
+dependencies = [
+ "bitflags 2.11.0",
+]
+
+[[package]]
 name = "rayon"
 version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7688,6 +7746,12 @@ checksum = "3f87cc11a0140b4b0da0ffc889885760c61b13672d80a908920b2c0df078fa14"
 dependencies = [
  "rayon",
 ]
+
+[[package]]
+name = "reborrow"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03251193000f4bd3b042892be858ee50e8b3719f2b08e5833ac4353724632430"
 
 [[package]]
 name = "redox_syscall"
@@ -7782,7 +7846,7 @@ version = "4.0.0"
 dependencies = [
  "ethrex",
  "ethrex-blockchain",
- "ethrex-common 35.0.0",
+ "ethrex-common",
  "ethrex-config",
  "ethrex-l2-common",
  "ethrex-l2-rpc",
@@ -7899,6 +7963,12 @@ dependencies = [
  "thiserror 1.0.69",
  "tower-service",
 ]
+
+[[package]]
+name = "resolv-conf"
+version = "0.7.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e061d1b48cb8d38042de4ae0a7a6401009d6143dc80d2e2d6f31f0bdd6470c7"
 
 [[package]]
 name = "revm"
@@ -8182,16 +8252,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rocksdb"
-version = "0.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddb7af00d2b17dbd07d82c0063e25411959748ff03e8d4f96134c2ff41fce34f"
-dependencies = [
- "libc",
- "librocksdb-sys",
-]
-
-[[package]]
 name = "rrs-succinct"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8371,7 +8431,7 @@ checksum = "1d99feebc72bae7ab76ba994bb5e121b8d83d910ca40b36e0921f53becc41784"
 dependencies = [
  "core-foundation 0.10.1",
  "core-foundation-sys",
- "jni",
+ "jni 0.21.1",
  "log",
  "once_cell",
  "rustls",
@@ -8582,17 +8642,6 @@ name = "sdd"
 version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "490dcfcbfef26be6800d11870ff2df8774fa6e86d047e3e8c8a76b25655e41ca"
-
-[[package]]
-name = "sealed"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22f968c5ea23d555e670b449c1c5e7b2fc399fdaec1d304a17cd48e288abc107"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.117",
-]
 
 [[package]]
 name = "sec1"
@@ -8986,6 +9035,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "simd_cesu8"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51d61a816cde498a2e06c57cadc42c3f2f149eadcaf9e18ab388d4190d683873"
+dependencies = [
+ "simdutf8",
+]
+
+[[package]]
 name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9115,9 +9173,9 @@ dependencies = [
 
 [[package]]
 name = "smallvec"
-version = "1.15.1"
+version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
+checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 dependencies = [
  "serde",
 ]
@@ -9546,7 +9604,7 @@ checksum = "933ef703fb1c7a25e987a76ad705e60bb53730469766363b771baf3082a50fa0"
 dependencies = [
  "anyhow",
  "bincode",
- "bindgen 0.70.1",
+ "bindgen",
  "cc",
  "cfg-if",
  "hex",
@@ -9844,6 +9902,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "syn"
+version = "3.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "unicode-ident",
+]
+
+[[package]]
 name = "syn-solidity"
 version = "1.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9902,6 +9971,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "system-configuration"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "501336eb7ba9e417300a6a0fa985721065467aa83a6dcf0422a8e43e4c0328fa"
+dependencies = [
+ "bitflags 2.11.0",
+ "core-foundation 0.10.1",
+ "system-configuration-sys",
+]
+
+[[package]]
 name = "system-configuration-sys"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9910,6 +9990,12 @@ dependencies = [
  "core-foundation-sys",
  "libc",
 ]
+
+[[package]]
+name = "tagptr"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
 
 [[package]]
 name = "tap"
@@ -11062,6 +11148,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "widestring"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
+
+[[package]]
 name = "winapi"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11194,6 +11286,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
 
 [[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
 name = "windows-registry"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11202,6 +11300,17 @@ dependencies = [
  "windows-link 0.2.1",
  "windows-result 0.4.1",
  "windows-strings 0.5.1",
+]
+
+[[package]]
+name = "windows-registry"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12fbe4d85e19fcacc2735a3585205c4fb144b6a434db14d4c17919f2caca2ae7"
+dependencies = [
+ "windows-link 0.101.0",
+ "windows-result 0.101.0",
+ "windows-strings 0.101.0",
 ]
 
 [[package]]
@@ -11223,6 +11332,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-result"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a02baed928b12dbc90e3a37d1504af179d275e13427510f6bcded0607c9251a7"
+dependencies = [
+ "windows-link 0.101.0",
+]
+
+[[package]]
 name = "windows-strings"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11238,6 +11356,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a70b590c684f1d2854f74999896f7c0558f1bdde62f599088599e20ea1d2f60"
 dependencies = [
  "windows-link 0.100.0",
+]
+
+[[package]]
+name = "windows-strings"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3301e29c2a308301e0e84fe4242684b1310864f3e15aba65b4ae41f1a44f7f95"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -11822,13 +11949,3 @@ name = "zmij"
 version = "1.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa"
-
-[[package]]
-name = "zstd-sys"
-version = "2.0.16+zstd.1.5.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91e19ebc2adc8f83e43039e79776e3fda8ca919132d68a1fed6a5faca2683748"
-dependencies = [
- "cc",
- "pkg-config",
-]

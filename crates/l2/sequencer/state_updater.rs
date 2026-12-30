@@ -151,6 +151,13 @@ impl StateUpdater {
             .update_state()
             .await
             .inspect_err(|err| error!("State Updater Error: {err}"));
+        // Wait for concurrent follower reconciliation to finish. The recovery
+        // latch is deliberately set during a successful rewind as well.
+        if self.store.l2_publication_stopped().await {
+            error!("L2 publication stopped. Recover the datadir before restarting the sequencer");
+            ctx.stop();
+            return;
+        }
         send_after(
             Duration::from_millis(self.check_interval_ms),
             ctx.clone(),
@@ -206,6 +213,7 @@ impl StateUpdater {
                         return Err(err);
                     }
                 }
+                let _publication = self.store.lock_l2_publication().await?;
                 self.sequencer_state.new_status(new_state);
                 info!("The sequencer is now {new_state}");
             }
@@ -215,12 +223,28 @@ impl StateUpdater {
 
         let lead_sequencer = self.update_trusted_sequencer().await?;
 
-        let node_is_up_to_date = node_is_up_to_date::<StateUpdaterError>(
-            &self.eth_client,
-            self.on_chain_proposer_address,
-            &self.rollup_store,
-        )
-        .await?;
+        let node_is_up_to_date =
+            if self.store.is_inline_merkle_v2() && current_state != SequencerStatus::Sequencing {
+                let commitment = get_last_committed_batch_commitment(
+                    &self.eth_client,
+                    self.on_chain_proposer_address,
+                )
+                .await?;
+                let _publication = self.store.lock_l2_publication().await?;
+                super::utils::matches_commitment::<StateUpdaterError>(
+                    &self.store,
+                    &self.rollup_store,
+                    commitment,
+                )
+                .await?
+            } else {
+                node_is_up_to_date::<StateUpdaterError>(
+                    &self.eth_client,
+                    self.on_chain_proposer_address,
+                    &self.rollup_store,
+                )
+                .await?
+            };
 
         let new_status = determine_new_status(
             current_state,
@@ -232,7 +256,12 @@ impl StateUpdater {
         if current_state != new_status {
             info!("State transition: {:?} -> {:?}", current_state, new_status);
 
+            if new_status == SequencerStatus::Sequencing {
+                finish_peer_work(&self.sequencer_state).await;
+            }
+            let _publication = self.store.lock_l2_publication().await?;
             if current_state == SequencerStatus::Sequencing {
+                self.sequencer_state.pause_production();
                 info!("Stopping sequencing.");
                 match self.revert_uncommitted_state().await {
                     // These don't go away by trying again, and the node must not go on producing
@@ -241,17 +270,29 @@ impl StateUpdater {
                         err @ (StateUpdaterError::NotTheCommittedBatch(_)
                         | StateUpdaterError::MissingData(_)),
                     ) => result = Err(err),
-                    reverted => reverted?,
+                    Err(err) => return Err(err),
+                    // Without the committed batch there is nothing of it to go back to.
+                    Ok(_) => {}
                 }
             }
 
             if new_status == SequencerStatus::Sequencing {
                 info!("Starting sequencing as lead sequencer.");
-                finish_peer_work(&self.sequencer_state).await;
-                if let Err(err) = self.revert_uncommitted_state().await {
-                    // The status doesn't change, so nothing else lets peer work begin again.
-                    self.sequencer_state.new_status(current_state);
-                    return Err(err);
+                match self.revert_uncommitted_state().await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        // A batch was committed after the check above. Blocks built without it
+                        // would not be in the chain of L1, so it has to be fetched first.
+                        info!("Not sequencing yet: L1 has a batch that this node doesn't have.");
+                        self.blockchain.set_not_synced();
+                        self.sequencer_state.new_status(SequencerStatus::Syncing);
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        // The status doesn't change, so nothing else lets peer work begin again.
+                        self.sequencer_state.new_status(current_state);
+                        return Err(err);
+                    }
                 }
             }
 
@@ -269,10 +310,10 @@ impl StateUpdater {
                     info!("Node is synchronizing to catch up with the latest state.");
                 }
             }
+            self.sequencer_state.new_status(new_status);
+        } else if new_status == SequencerStatus::Sequencing {
+            self.sequencer_state.new_status(new_status);
         }
-
-        // Update the state
-        self.sequencer_state.new_status(new_status);
 
         result
     }
@@ -340,11 +381,12 @@ impl StateUpdater {
     }
 
     /// Goes back to the last batch committed on L1, if the node has it: removes the batches after it
-    /// from the rollup store, and makes its last block the head of the chain.
+    /// from the rollup store, and makes its last block the head of the chain. Returns whether the
+    /// node has it.
     ///
     /// Fails without changing anything if L1 doesn't say which one it is, or if the local batch with
     /// its number isn't that one.
-    async fn revert_uncommitted_state(&self) -> Result<(), StateUpdaterError> {
+    async fn revert_uncommitted_state(&self) -> Result<bool, StateUpdaterError> {
         // As above, `get_last_committed_batch` could return 0 for a contract that isn't there.
         let committed =
             get_last_committed_batch_commitment(&self.eth_client, self.on_chain_proposer_address)
@@ -359,7 +401,7 @@ impl StateUpdater {
         else {
             // Node is not up to date. There is no uncommitted state to revert.
             info!("No uncommitted state to revert. Node is not up to date.");
-            return Ok(());
+            return Ok(false);
         };
 
         let Some(last_block) = committed_blocks.last() else {
@@ -397,13 +439,25 @@ impl StateUpdater {
         info!(
             "Reverting uncommitted state to the last committed batch block {last_block} with hash {hash:#x}"
         );
-        // In this order, for no batch to be left without its blocks if the node stops in between.
-        self.rollup_store.revert_to_batch(committed.number).await?;
+        let _pause = self.store.pause_inline_merkle_v2_checkpoints().await?;
+        if self.store.is_inline_merkle_v2() {
+            self.store.begin_l2_rewind(committed.number, &header)?;
+        }
         self.store
-            .forkchoice_update(vec![], *last_block, hash, None, None)
+            .forkchoice_update(
+                vec![],
+                *last_block,
+                hash,
+                Some(*last_block),
+                Some(*last_block),
+            )
             .await?;
+        self.rollup_store.revert_to_batch(committed.number).await?;
+        if self.store.is_inline_merkle_v2() {
+            self.store.complete_l2_rewind()?;
+        }
 
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -464,7 +518,7 @@ fn determine_new_status(
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use ethrex_common::{
         H256,
@@ -816,7 +870,7 @@ mod tests {
 
             // The second time there is nothing left to revert.
             for _ in 0..2 {
-                updater.revert_uncommitted_state().await.unwrap();
+                assert!(updater.revert_uncommitted_state().await.unwrap());
 
                 assert_eq!(sealed_batches(&updater).await, expected);
                 assert_eq!(canonical_blocks(&updater).await, blocks);
@@ -856,9 +910,41 @@ mod tests {
 
         // It doesn't have this one, so there is nothing to compare.
         *l1.lock().unwrap() = CommittedOnL1::Batch(3);
-        updater.revert_uncommitted_state().await.unwrap();
+        assert!(!updater.revert_uncommitted_state().await.unwrap());
         assert_eq!(sealed_batches(&updater).await, sealed);
         assert_eq!(canonical_blocks(&updater).await, blocks);
+    }
+
+    /// The former leader can commit a batch right before its turn ends, after this node compared its
+    /// batches with L1.
+    #[tokio::test]
+    async fn based_node_does_not_sequence_without_a_batch_committed_meanwhile() {
+        let l1 = Arc::new(Mutex::new(CommittedOnL1::Batch(1)));
+        let mut updater = based_node(&[Peer], l1.clone()).await;
+        let blocks = canonical_blocks(&updater).await;
+        // Holds the update between the two.
+        let peer_work = updater.sequencer_state.begin_peer_work().unwrap();
+        let state = updater.sequencer_state.clone();
+        let update = tokio::spawn(async move {
+            updater.update_state().await.unwrap();
+            updater
+        });
+        while state.accepts_peer_work() {
+            sleep(PEER_WORK_CHECK_INTERVAL).await;
+        }
+        *l1.lock().unwrap() = CommittedOnL1::Batch(2);
+        drop(peer_work);
+
+        let mut updater = update.await.unwrap();
+        assert_eq!(state.status(), SequencerStatus::Syncing);
+        assert!(state.begin_peer_work().is_some());
+        assert_eq!(canonical_blocks(&updater).await, blocks);
+
+        // It sequences once it has the batch, here because L1 went back. It follows first.
+        *l1.lock().unwrap() = CommittedOnL1::Batch(1);
+        updater.update_state().await.unwrap();
+        updater.update_state().await.unwrap();
+        assert_eq!(state.status(), SequencerStatus::Sequencing);
     }
 
     /// As in a node that isn't based, see `standby_takes_peer_work_again_if_it_cannot_unseal`.
@@ -889,6 +975,30 @@ mod tests {
             .sequencer_state
             .new_status(SequencerStatus::Sequencing);
         updater
+    }
+
+    pub(in crate::sequencer) async fn change_leader(
+        store: &Store,
+        sql: &StoreRollup,
+        state: &SequencerState,
+        chain: Arc<Blockchain>,
+        committed: u64,
+        lead: bool,
+    ) -> Result<(), StateUpdaterError> {
+        let l1 = Arc::new(Mutex::new(CommittedOnL1::Batch(committed)));
+        let mut updater = former_leader(&[], l1.clone()).await;
+        updater.store = store.clone();
+        updater.rollup_store = sql.clone();
+        updater.blockchain = chain;
+        updater.sequencer_state = state.clone();
+        if lead {
+            updater.sequencer_address = Address::zero();
+        }
+        let headers = (0..=committed)
+            .map(|n| store.get_block_header(n).unwrap().unwrap())
+            .collect();
+        updater.eth_client = Arc::new(EthClient::new(rpc_node(l1, headers).await).unwrap());
+        updater.update_state().await
     }
 
     /// Otherwise it goes on producing blocks after ones that are not in the chain of L1, and it
@@ -947,6 +1057,7 @@ mod tests {
         for _ in 0..2 {
             let error = updater.update_state().await.unwrap_err();
             assert!(matches!(error, StateUpdaterError::EthClientError(_)));
+            assert!(!updater.sequencer_state.can_produce());
             assert_eq!(
                 updater.sequencer_state.status(),
                 SequencerStatus::Sequencing

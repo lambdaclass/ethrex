@@ -32,7 +32,7 @@ ethrex-levm = { path = "../crates/vm/levm" }
 ethrex-p2p = { path = "../crates/networking/p2p" }
 ethrex-rlp = { path = "../crates/common/rlp" }
 ethrex-rpc = { path = "../crates/networking/rpc" }
-ethrex-storage = { path = "../crates/storage", features = ["rocksdb", "ethrexdb"] }
+ethrex-storage = { path = "../crates/storage", features = ["ethrexdb"] }
 ethrex-trie = { path = "../crates/common/trie" }
 ethrex-vm = { path = "../crates/vm", features = ["ethrexdb"] }
 
@@ -63,6 +63,3 @@ opt-level = 2
 
 [profile.dev.package.ethrex-soundness-vopr]
 opt-level = 2
-
-[patch.crates-io]
-librocksdb-sys = { git = "https://github.com/lambdaclass/rust-rocksdb.git", rev = "2091be6bbae86c9ca0e5c49ce5ce4d61c04097f2" }

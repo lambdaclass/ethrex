@@ -74,7 +74,7 @@ docker run \
 
 **Tip:** You can add more Ethrex CLI arguments at the end of the command as needed.
 
-The L1 image uses the EthrexDB v6 storage backend by default for a new volume with snap sync, the default sync mode. With `--syncmode full`, and in the L2 image, a new volume uses RocksDB. A volume created by v34 or earlier keeps using RocksDB, without a resync. See [Storage backend](../../l1/running/configuration.md#storage-backend) for upgrades, migration and rollback.
+The images use the EthrexDB v6 storage backend. A volume with RocksDB files is refused, also if it already has an `ethrexdb.dat`: start with a new volume and resync. See [Storage backend](../../l1/running/configuration.md#storage-backend) for upgrades, migration and rollback.
 
 ---
 

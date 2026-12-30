@@ -13,15 +13,20 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use ethrex_common::{
     Address, H256, U256,
-    types::{AccountState, Block, BlockBody, BlockHeader, Genesis, GenesisAccount},
+    constants::DEFAULT_OMMERS_HASH,
+    types::{
+        AccountState, Block, BlockBody, BlockHeader, Genesis, GenesisAccount,
+        compute_transactions_root,
+    },
 };
-use ethrex_crypto::keccak::keccak_hash;
+use ethrex_crypto::{NativeCrypto, keccak::keccak_hash};
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::{
     EngineType, Store,
     api::tables::{
-        ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES, BLOCK_NUMBERS, BODIES, CHAIN_DATA,
-        HEADERS, MISC_VALUES, STATE_HISTORY, STORAGE_FLATKEYVALUE, STORAGE_TRIE_NODES,
+        ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES, BLOCK_NUMBERS, BODIES,
+        CANONICAL_BLOCK_HASHES, CHAIN_DATA, HEADERS, MISC_VALUES, STATE_HISTORY,
+        STORAGE_FLATKEYVALUE, STORAGE_TRIE_NODES,
     },
     apply_prefix, hash_address, hash_key,
     integrity::{IntegrityOptions, IntegrityReport, Location, ProblemKind},
@@ -105,7 +110,9 @@ async fn build_store_with(engine: EngineType, path: &str, blocks: u64, stale_sta
     let mut store = Store::new(path, engine).unwrap();
     let genesis = genesis();
     store.add_initial_state(genesis.clone()).await.unwrap();
-    wait_for_flat_tables(&store).await;
+    if !store.is_inline_merkle_v2() {
+        wait_for_flat_tables(&store).await;
+    }
 
     let genesis_header = store.get_block_header(0).unwrap().unwrap();
     let mut parent = genesis_header.clone();
@@ -121,6 +128,8 @@ async fn build_store_with(engine: EngineType, path: &str, blocks: u64, stale_sta
             } else {
                 genesis_header.state_root
             },
+            transactions_root: compute_transactions_root(&[], &NativeCrypto),
+            ommers_hash: *DEFAULT_OMMERS_HASH,
             ..Default::default()
         };
         let block = Block::new(header.clone(), BlockBody::default());
@@ -128,7 +137,25 @@ async fn build_store_with(engine: EngineType, path: &str, blocks: u64, stale_sta
         canonical.push((number, header.hash()));
         parent = header;
     }
-    if blocks > 0 {
+    if blocks > 0 && store.is_inline_merkle_v2() {
+        // As after a crash: the blocks are stored, and the state is still that of genesis.
+        for (number, hash) in canonical {
+            store
+                .write(
+                    CANONICAL_BLOCK_HASHES,
+                    number.to_le_bytes().to_vec(),
+                    hash.encode_to_vec(),
+                )
+                .unwrap();
+        }
+        store
+            .write(
+                CHAIN_DATA,
+                vec![ChainDataIndexByte::LATEST],
+                blocks.to_le_bytes().to_vec(),
+            )
+            .unwrap();
+    } else if blocks > 0 {
         store
             .forkchoice_update(canonical, blocks, parent.hash(), None, None)
             .await
@@ -198,6 +225,7 @@ fn code_row(code: &Bytes, bitmap: &[u8]) -> Vec<u8> {
 struct ChainDataIndexByte;
 impl ChainDataIndexByte {
     const EARLIEST: u8 = 1;
+    const LATEST: u8 = 4;
     const SAFE: u8 = 3;
 }
 
@@ -791,6 +819,44 @@ async fn corrupt_replay_body_is_caught() {
     );
 }
 
+/// A body that decodes, but of another block.
+#[tokio::test]
+async fn a_replay_body_of_another_block_is_caught() {
+    use ethrex_common::types::{EIP1559Transaction, Transaction};
+    let ommer = BlockHeader::default();
+    let transaction = Transaction::EIP1559Transaction(EIP1559Transaction::default());
+    for body in [
+        BlockBody {
+            transactions: vec![transaction],
+            ..Default::default()
+        },
+        BlockBody {
+            ommers: vec![ommer],
+            ..Default::default()
+        },
+        BlockBody {
+            withdrawals: Some(vec![]),
+            ..Default::default()
+        },
+    ] {
+        let store = build_store_with(EngineType::InMemory, "", 3, true).await;
+        let hash = store.get_block_header(2).unwrap().unwrap().hash();
+        store
+            .write(BODIES, hash.encode_to_vec(), body.encode_to_vec())
+            .unwrap();
+        let report = check(&store);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.kind == ProblemKind::CorruptBody
+                    && p.location == Location::Block { number: 2 }
+                    && p.detail.contains("commits to")),
+            "{report}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn missing_header_is_caught() {
     let store = build_store(3).await;
@@ -925,7 +991,7 @@ async fn non_canonical_header_on_canonical_number_is_caught() {
         .unwrap();
     store
         .write(
-            ethrex_storage::api::tables::CANONICAL_BLOCK_HASHES,
+            CANONICAL_BLOCK_HASHES,
             2u64.to_le_bytes().to_vec(),
             stray.hash().encode_to_vec(),
         )
@@ -956,13 +1022,63 @@ async fn replay_gap_needs_bodies() {
     );
 }
 
-#[cfg(feature = "rocksdb")]
+/// The state is that of genesis, so block 1 is executed again on start, also if it changes nothing. Its
+/// state root is the same, and does not hide a wrong body.
+#[cfg(feature = "ethrexdb")]
 #[tokio::test]
-async fn rocksdb_database_passes_and_catches_a_deleted_node() {
+async fn a_wrong_body_of_an_empty_block_after_the_durable_one_is_found() {
+    use ethrex_common::types::{EIP1559Transaction, Transaction};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let hash = {
+        let store = build_store_with(EngineType::EthrexDbPureRust, path, 3, false).await;
+        let durable = store.inline_merkle_v2_durable_head_block().unwrap();
+        assert_eq!(durable.0, 0);
+        let hash = store.get_block_header(1).unwrap().unwrap().hash();
+        store.shutdown().await.unwrap();
+        hash
+    };
+    let check = |deep| {
+        let opts = IntegrityOptions { deep, ..opts() };
+        ethrex_storage::integrity::check_history_read_only(dir.path(), &opts).unwrap()
+    };
+    for deep in [false, true] {
+        let report = check(deep);
+        assert_clean(&report);
+        assert_eq!(report.head.state_block, Some(0));
+    }
+    let body = BlockBody {
+        transactions: vec![Transaction::EIP1559Transaction(
+            EIP1559Transaction::default(),
+        )],
+        ..Default::default()
+    };
+    {
+        let store = Store::new(path, EngineType::EthrexDbPureRust).unwrap();
+        store
+            .write(BODIES, hash.encode_to_vec(), body.encode_to_vec())
+            .unwrap();
+        store.shutdown().await.unwrap();
+    }
+    for deep in [false, true] {
+        let report = check(deep);
+        assert!(
+            report.problems.iter().any(|p| {
+                p.kind == ProblemKind::CorruptBody && p.location == Location::Block { number: 1 }
+            }),
+            "{report}"
+        );
+    }
+}
+
+#[cfg(feature = "ethrexdb")]
+#[tokio::test]
+async fn pure_database_passes_and_rejects_truncated_state() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_str().unwrap();
     {
-        let store = build_store_with(EngineType::RocksDB, path, 2, false).await;
+        let mut store = Store::new(path, EngineType::EthrexDbPureRust).unwrap();
+        store.add_initial_state(genesis()).await.unwrap();
         store.shutdown().await.unwrap();
     }
     // `ethrex check-db` opens it read-only and leaves every file as it was.
@@ -979,26 +1095,155 @@ async fn rocksdb_database_passes_and_catches_a_deleted_node() {
         files
     };
     let before = files();
-    let report = ethrex_storage::integrity::check_rocksdb_read_only(dir.path(), &opts()).unwrap();
+    let report = ethrex_storage::integrity::check_history_read_only(dir.path(), &opts()).unwrap();
     assert_clean(&report);
     assert_eq!(files(), before, "the read-only check wrote to the database");
     let missing = dir.path().join("missing");
-    assert!(ethrex_storage::integrity::check_rocksdb_read_only(&missing, &opts()).is_err());
+    assert!(ethrex_storage::integrity::check_history_read_only(&missing, &opts()).is_err());
     assert!(!missing.exists(), "the read-only check created a database");
 
     // Reopen, as the crash-matrix tests do after a simulated crash.
-    let store = Store::new(path, EngineType::RocksDB).unwrap();
+    let store = Store::new(path, EngineType::EthrexDbPureRust).unwrap();
     let report = check(&store);
     assert_clean(&report);
-    assert_eq!(report.stats.accounts, ACCOUNTS);
+    store.shutdown().await.unwrap();
+    drop(store);
+    std::fs::write(dir.path().join("ethrexdb.dat"), b"truncated").unwrap();
+    assert!(ethrex_storage::integrity::check_history_read_only(dir.path(), &opts()).is_err());
+}
 
-    store.delete(ACCOUNT_TRIE_NODES, vec![0xa]).unwrap();
-    let report = check(&store);
-    assert!(
-        report
-            .problems
-            .iter()
-            .any(|p| p.kind == ProblemKind::MissingNode
-                && p.location == Location::AccountTrie { path: vec![0xa] })
-    );
+/// Stored hashes of subtrees decide the roots of later blocks. A wrong one, in a page with a valid
+/// checksum, leaves the state root as it is, so only the deep check finds it.
+#[cfg(feature = "ethrexdb")]
+#[tokio::test]
+async fn the_deep_check_compares_stored_subtree_hashes() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut store =
+            Store::new(dir.path().to_str().unwrap(), EngineType::EthrexDbPureRust).unwrap();
+        store.add_initial_state(genesis()).await.unwrap();
+        store.shutdown().await.unwrap();
+    }
+    let check = |deep| {
+        let opts = IntegrityOptions { deep, ..opts() };
+        ethrex_storage::integrity::check_history_read_only(dir.path(), &opts)
+    };
+    let report = check(true).unwrap();
+    assert_clean(&report);
+    let note = |note: &&String| note.contains("stored subtree hashes");
+    let note = report.notes.iter().find(note).expect("a note");
+    assert!(note.contains(&format!("{ACCOUNTS} accounts")), "{note}");
+
+    let state = dir.path().join("ethrexdb.dat");
+    let clean = std::fs::read(&state).unwrap();
+    let mut only_deep = 0;
+    for at in (2 * ethrexdb::PAGE_SIZE..clean.len()).step_by(61) {
+        let mut damaged = clean.clone();
+        let start = at - at % ethrexdb::PAGE_SIZE;
+        if at - start < 64 {
+            continue;
+        }
+        damaged[at] ^= 1;
+        let page: &mut [u8; ethrexdb::PAGE_SIZE] = (&mut damaged
+            [start..start + ethrexdb::PAGE_SIZE])
+            .try_into()
+            .unwrap();
+        let crc = ethrexdb::page::page_crc32c(page, 8);
+        page[8..12].copy_from_slice(&crc.to_le_bytes());
+        std::fs::write(&state, damaged).unwrap();
+        if check(false).is_ok_and(|report| report.problems.is_empty())
+            && let Err(err) = check(true)
+        {
+            only_deep += usize::from(err.to_string().contains("wrong state data"));
+        }
+        if only_deep == 3 {
+            break;
+        }
+    }
+    assert!(only_deep > 0, "no stored hash was compared");
+}
+
+/// What the default check does not read: a page of the state file that nothing uses, and a record of
+/// the chain history.
+#[cfg(feature = "ethrexdb")]
+#[tokio::test]
+async fn the_deep_check_reads_the_whole_database() {
+    use ethrex_storage::api::tables::RECEIPTS_V2;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut store =
+            Store::new(dir.path().to_str().unwrap(), EngineType::EthrexDbPureRust).unwrap();
+        store.add_initial_state(genesis()).await.unwrap();
+        // Values this long go to a segment.
+        store
+            .write(RECEIPTS_V2, vec![5; 40], vec![0xab; 1_000])
+            .unwrap();
+        store.shutdown().await.unwrap();
+    }
+    let check = |deep| {
+        let opts = IntegrityOptions { deep, ..opts() };
+        ethrex_storage::integrity::check_history_read_only(dir.path(), &opts)
+    };
+    assert_clean(&check(false).unwrap());
+    let report = check(true).unwrap();
+    assert_clean(&report);
+    assert!(report.notes.iter().any(|note| note.contains("CRC32C")));
+
+    let segment = dir.path().join("chain_history/seg-000000.dat");
+    let clean = std::fs::read(&segment).unwrap();
+    let at = clean.windows(100).position(|w| w == [0xab; 100]).unwrap();
+    let mut damaged = clean.clone();
+    damaged[at + 500] ^= 1;
+    std::fs::write(&segment, damaged).unwrap();
+    assert_clean(&check(false).unwrap());
+    assert!(check(true).is_err(), "accepted a damaged record");
+    std::fs::write(&segment, clean).unwrap();
+    assert_clean(&check(true).unwrap());
+
+    // Every page after the two roots, unless it is free.
+    let state = dir.path().join("ethrexdb.dat");
+    let clean = std::fs::read(&state).unwrap();
+    let (mut found, mut found_deep) = (0, 0);
+    for page in (2 * 4_096..clean.len()).step_by(4_096) {
+        let mut damaged = clean.clone();
+        damaged[page + 2_000] ^= 1;
+        std::fs::write(&state, damaged).unwrap();
+        found += usize::from(check(false).is_err());
+        found_deep += usize::from(check(true).is_err());
+    }
+    std::fs::write(&state, clean).unwrap();
+    assert_clean(&check(true).unwrap());
+    println!("found {found} and {found_deep}");
+    assert!(found > 0 && found_deep >= found);
+}
+
+#[cfg(feature = "ethrexdb")]
+#[tokio::test]
+async fn offline_check_rejects_corrupt_or_missing_contract_code() {
+    for remove in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut store =
+                Store::new(dir.path().to_str().unwrap(), EngineType::EthrexDbPureRust).unwrap();
+            store.add_initial_state(genesis()).await.unwrap();
+            store.shutdown().await.unwrap();
+        }
+        let check = || ethrex_storage::integrity::check_history_read_only(dir.path(), &opts());
+        assert_clean(&check().unwrap());
+        let index = dir.path().join("ethrexdb.code.cidx");
+        // A stale acceleration index is disposable. The read-only opener must
+        // recover from the records without repairing the file or masking damage.
+        std::fs::write(&index, b"stale index").unwrap();
+        assert_clean(&check().unwrap());
+        assert_eq!(std::fs::read(&index).unwrap(), b"stale index");
+        let slab = dir.path().join("ethrexdb.code");
+        if remove {
+            std::fs::remove_file(slab).unwrap();
+        } else {
+            let mut data = std::fs::read(&slab).unwrap();
+            *data.last_mut().unwrap() ^= 1;
+            std::fs::write(slab, data).unwrap();
+        }
+        assert!(check().is_err(), "accepted damaged code (missing={remove})");
+    }
 }

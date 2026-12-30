@@ -28,8 +28,8 @@
 //!    leaf across:
 //!    - **(A)** Full optimized path: `EthrexDbHybrid` v6 (`.lidx` + `CodeSlab`) + `FlatStateCache`
 //!      + precompile cache + parallel Warmer (`add_block_pipeline`)
-//!    - **(B)** Strictly sequential unoptimized cold-store reference: `RocksDB` + zero
-//!      `FlatStateCache` + precompile cache OFF + `add_block` + cold reopen
+//!    - **(B)** Strictly sequential unoptimized cold-store reference: `in-memory MPT` + zero
+//!      `FlatStateCache` + precompile cache OFF + `add_block` + replay from genesis
 //!    - **(C)** Independent naive MPT reconstruction from scratch!
 //!
 //! 2. **`p0c2_consensus_invalid_block_mutation_matrix_and_recovery`**:
@@ -42,7 +42,7 @@
 //!    ommers body, missing withdrawals body with `EMPTY_TRIE_HASH` root, bad block number,
 //!    timestamp <= parent) PLUS an isolated `ParentNotFound` orphan check and a trusted-history
 //!    `normalize_legacy_withdrawals` replay check on BOTH `EthrexDbHybrid` (`add_block_pipeline`)
-//!    and `RocksDB` (`add_block`), asserting exact structured error parity, zero panics, zero
+//!    and `in-memory MPT` (`add_block`), asserting exact structured error parity, zero panics, zero
 //!    state/cache/body/receipt leakage after every single mutation, and clean acceptance of
 //!    subsequent valid blocks `B2` and `B3`.
 //!
@@ -131,14 +131,14 @@ const SECP256K1_N_BE: [u8; 32] = [
 
 fn small_store_config() -> StoreConfig {
     StoreConfig {
-        rocksdb_block_cache_size: 32 * 1024 * 1024,
+        history_cache_size: 32 * 1024 * 1024,
         ..Default::default()
     }
 }
 
-fn open_rocksdb_cold_store(path: &Path) -> Store {
-    Store::new_with_config(path, EngineType::RocksDB, small_store_config())
-        .unwrap_or_else(|e| panic!("open RocksDB at {}: {e}", path.display()))
+fn open_memory_cold_store(path: &Path) -> Store {
+    Store::new_with_config(path, EngineType::InMemory, small_store_config())
+        .unwrap_or_else(|e| panic!("open in-memory MPT at {}: {e}", path.display()))
 }
 
 fn open_ethrexdb_store(path: &Path) -> (Store, Arc<EthrexDbHybridBackend>) {
@@ -699,7 +699,7 @@ async fn build_rich_3block_corpus() -> RichCorpus {
     let chain_id = genesis.config.chain_id;
 
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("corpus tempdir: {e}"));
-    let mut store = open_rocksdb_cold_store(dir.path());
+    let mut store = open_memory_cold_store(dir.path());
     store
         .add_initial_state(genesis.clone())
         .await
@@ -1285,24 +1285,24 @@ async fn p0c2_full_feature_optimization_independence_ethrexdb_vs_cold_serial() {
         .unwrap_or_else(|e| panic!("edb genesis: {e}"));
     let edb_bc = build_optimized_blockchain(edb_store.clone());
 
-    // Path B: Strictly sequential unoptimized cold-store reference (RocksDB + zero FlatStateCache + no precompile cache + add_block).
-    let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("rocks tempdir: {e}"));
-    let mut rocks_store = open_rocksdb_cold_store(rocks_dir.path());
-    rocks_store
+    // Path B: Strictly sequential unoptimized cold-store reference (in-memory MPT + zero FlatStateCache + no precompile cache + add_block).
+    let serial_mpt_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("serial_mpt tempdir: {e}"));
+    let mut serial_mpt_store = open_memory_cold_store(serial_mpt_dir.path());
+    serial_mpt_store
         .add_initial_state(corpus.genesis.clone())
         .await
-        .unwrap_or_else(|e| panic!("rocks genesis: {e}"));
-    let rocks_bc = build_cold_serial_blockchain(rocks_store.clone());
+        .unwrap_or_else(|e| panic!("serial_mpt genesis: {e}"));
+    let serial_mpt_bc = build_cold_serial_blockchain(serial_mpt_store.clone());
 
     let mut parent_hash = corpus.genesis_hash;
     let mut edb_b3_pre_shutdown: Option<BlockConsensusDigest> = None;
-    let mut rocks_b3_pre_shutdown: Option<BlockConsensusDigest> = None;
+    let mut serial_mpt_b3_pre_shutdown: Option<BlockConsensusDigest> = None;
     for (idx, block) in corpus.blocks.iter().enumerate() {
         let block_num = u64::try_from(idx + 1).unwrap_or(0);
         // Freshly RLP-decode each block so transient tx caches (`sender_cache`, `inner_hash`)
         // start genuinely cold on BOTH execution paths.
         let edb_block = decode_fresh_block(block);
-        let rocks_block = decode_fresh_block(block);
+        let serial_mpt_block = decode_fresh_block(block);
 
         edb_bc
             .add_block_pipeline(edb_block, None)
@@ -1317,17 +1317,17 @@ async fn p0c2_full_feature_optimization_independence_ethrexdb_vs_cold_serial() {
             "FlatStateCache tip must track canonical head at B{block_num}"
         );
 
-        rocks_bc
-            .add_block(rocks_block)
-            .unwrap_or_else(|e| panic!("RocksDB cold serial failed on B{block_num}: {e}"));
+        serial_mpt_bc
+            .add_block(serial_mpt_block)
+            .unwrap_or_else(|e| panic!("in-memory MPT cold serial failed on B{block_num}: {e}"));
         apply_fork_choice_with_deep_reorg(
-            &rocks_bc,
+            &serial_mpt_bc,
             block.hash(),
             parent_hash,
             corpus.genesis_hash,
         )
         .await
-        .unwrap_or_else(|e| panic!("RocksDB FCU B{block_num}: {e}"));
+        .unwrap_or_else(|e| panic!("in-memory MPT FCU B{block_num}: {e}"));
 
         let edb_digest = capture_consensus_digest(
             &format!("edb_B{block_num}"),
@@ -1338,9 +1338,9 @@ async fn p0c2_full_feature_optimization_independence_ethrexdb_vs_cold_serial() {
             &corpus.watched_code_hashes,
         )
         .await;
-        let rocks_digest = capture_consensus_digest(
-            &format!("rocks_B{block_num}"),
-            &rocks_store,
+        let serial_mpt_digest = capture_consensus_digest(
+            &format!("serial_mpt_B{block_num}"),
+            &serial_mpt_store,
             block_num,
             &corpus.watched_accounts,
             &corpus.watched_slots,
@@ -1348,13 +1348,13 @@ async fn p0c2_full_feature_optimization_independence_ethrexdb_vs_cold_serial() {
         )
         .await;
         assert_eq!(
-            edb_digest, rocks_digest,
-            "CONSENSUS DIVERGENCE at B{block_num}: optimized EthrexDB != cold sequential RocksDB!"
+            edb_digest, serial_mpt_digest,
+            "CONSENSUS DIVERGENCE at B{block_num}: optimized EthrexDB != cold sequential in-memory MPT!"
         );
 
-        // Independent naive MPT reconstruction from scratch over ALL state leaves in RocksDB.
+        // Independent naive MPT reconstruction from scratch over ALL state leaves in in-memory MPT.
         let (reconstructed_root, acct_count, slot_count) =
-            independently_reconstruct_state_root(&rocks_store, block.header.state_root);
+            independently_reconstruct_state_root(&serial_mpt_store, block.header.state_root);
         assert_eq!(
             reconstructed_root, block.header.state_root,
             "independent naive MPT mismatch at B{block_num}"
@@ -1363,7 +1363,7 @@ async fn p0c2_full_feature_optimization_independence_ethrexdb_vs_cold_serial() {
 
         if block_num == 3 {
             edb_b3_pre_shutdown = Some(edb_digest);
-            rocks_b3_pre_shutdown = Some(rocks_digest);
+            serial_mpt_b3_pre_shutdown = Some(serial_mpt_digest);
         }
 
         parent_hash = block.hash();
@@ -1577,17 +1577,17 @@ async fn p0c2_full_feature_optimization_independence_ethrexdb_vs_cold_serial() {
         None
     );
 
-    // 6. Full leaf-by-leaf state comparison across ALL accounts & storage slots in RocksDB vs EthrexDB!
+    // 6. Full leaf-by-leaf state comparison across ALL accounts & storage slots in in-memory MPT vs EthrexDB!
     let b3_root = corpus.blocks[2].header.state_root;
-    let rocks_leaves = collect_state_leaves(&rocks_store, b3_root);
+    let serial_mpt_leaves = collect_state_leaves(&serial_mpt_store, b3_root);
     assert!(
-        !rocks_leaves.is_empty(),
-        "RocksDB state leaves must be non-empty"
+        !serial_mpt_leaves.is_empty(),
+        "in-memory MPT state leaves must be non-empty"
     );
     let edb_snap = edb_backend
         .begin_snapshot_read()
         .unwrap_or_else(|e| panic!("edb snapshot read: {e}"));
-    for (hashed_address, expected_account, storage_slots) in &rocks_leaves {
+    for (hashed_address, expected_account, storage_slots) in &serial_mpt_leaves {
         let edb_acct = edb_snap
             .get_flat_account_typed(&hashed_address.0)
             .unwrap_or_else(|| panic!("EthrexDB must support typed flat account reads"))
@@ -1611,27 +1611,26 @@ async fn p0c2_full_feature_optimization_independence_ethrexdb_vs_cold_serial() {
     }
     drop(edb_snap);
 
-    // Finalize B3 on both stores so RocksDB commits B3's trie diff-layers to disk before shutdown,
-    // enabling a genuine cold-reopen post-restart consensus parity verification.
+    // Finalize B3 on both paths before restarting the native store.
     let b3_hash = corpus.blocks[2].hash();
     apply_fork_choice_with_deep_reorg(&edb_bc, b3_hash, b3_hash, b3_hash)
         .await
         .unwrap_or_else(|e| panic!("edb finalize B3: {e}"));
-    apply_fork_choice_with_deep_reorg(&rocks_bc, b3_hash, b3_hash, b3_hash)
+    apply_fork_choice_with_deep_reorg(&serial_mpt_bc, b3_hash, b3_hash, b3_hash)
         .await
-        .unwrap_or_else(|e| panic!("rocks finalize B3: {e}"));
-    rocks_store
+        .unwrap_or_else(|e| panic!("serial_mpt finalize B3: {e}"));
+    serial_mpt_store
         .commit_state_root_to_disk(b3_root)
         .await
-        .unwrap_or_else(|e| panic!("rocks commit_state_root_to_disk(B3): {e}"));
+        .unwrap_or_else(|e| panic!("serial_mpt commit_state_root_to_disk(B3): {e}"));
     edb_store
         .wait_for_persistence_idle()
         .await
         .unwrap_or_else(|e| panic!("edb wait_for_persistence_idle: {e}"));
-    rocks_store
+    serial_mpt_store
         .wait_for_persistence_idle()
         .await
-        .unwrap_or_else(|e| panic!("rocks wait_for_persistence_idle: {e}"));
+        .unwrap_or_else(|e| panic!("serial_mpt wait_for_persistence_idle: {e}"));
 
     assert_ethrexdb_code_slab_attached(
         "p0c2_opt_indep_B3_pre_shutdown",
@@ -1639,7 +1638,7 @@ async fn p0c2_full_feature_optimization_independence_ethrexdb_vs_cold_serial() {
         &edb_store,
     );
 
-    // Clean shutdown + cold reopen parity check on both stores. A shutdown leaves the last 128
+    // Cold reopen on disk, independent cold serial replay in memory. A shutdown leaves the last 128
     // blocks unsealed, so EthrexDB is sealed at the tip for its state to be read from disk.
     let tip = edb_store
         .get_latest_block_number()
@@ -1655,18 +1654,43 @@ async fn p0c2_full_feature_optimization_independence_ethrexdb_vs_cold_serial() {
         .shutdown()
         .await
         .unwrap_or_else(|e| panic!("edb shutdown: {e}"));
-    rocks_store
+    serial_mpt_store
         .shutdown()
         .await
-        .unwrap_or_else(|e| panic!("rocks shutdown: {e}"));
+        .unwrap_or_else(|e| panic!("serial_mpt shutdown: {e}"));
     drop(edb_bc);
-    drop(rocks_bc);
+    drop(serial_mpt_bc);
     drop(edb_store);
     drop(edb_backend);
-    drop(rocks_store);
+    drop(serial_mpt_store);
 
     let (edb_reopen, _edb_reopen_backend) = open_ethrexdb_store(edb_dir.path());
-    let rocks_reopen = open_rocksdb_cold_store(rocks_dir.path());
+    let mut reference = open_memory_cold_store(serial_mpt_dir.path());
+    reference
+        .add_initial_state(corpus.genesis.clone())
+        .await
+        .expect("reference genesis");
+    let serial = build_cold_serial_blockchain(reference.clone());
+    for block in &corpus.blocks {
+        serial
+            .add_block(decode_fresh_block(block))
+            .expect("cold serial replay");
+        apply_fork_choice_with_deep_reorg(
+            &serial,
+            block.hash(),
+            block.header.parent_hash,
+            corpus.genesis_hash,
+        )
+        .await
+        .expect("reference fork choice");
+    }
+    apply_fork_choice_with_deep_reorg(&serial, b3_hash, b3_hash, b3_hash)
+        .await
+        .expect("reference finality");
+    reference
+        .wait_for_persistence_idle()
+        .await
+        .expect("drain reference writes");
     assert_ethrexdb_code_slab_attached("p0c2_opt_indep_B3_reopen", edb_dir.path(), &edb_reopen);
     let edb_post = capture_consensus_digest(
         "edb_reopen_B3",
@@ -1677,9 +1701,9 @@ async fn p0c2_full_feature_optimization_independence_ethrexdb_vs_cold_serial() {
         &corpus.watched_code_hashes,
     )
     .await;
-    let rocks_post = capture_consensus_digest(
-        "rocks_reopen_B3",
-        &rocks_reopen,
+    let serial_mpt_post = capture_consensus_digest(
+        "serial_replay_B3",
+        &reference,
         3,
         &corpus.watched_accounts,
         &corpus.watched_slots,
@@ -1687,8 +1711,8 @@ async fn p0c2_full_feature_optimization_independence_ethrexdb_vs_cold_serial() {
     )
     .await;
     assert_eq!(
-        edb_post, rocks_post,
-        "post-reopen EthrexDB != RocksDB state at B3!"
+        edb_post, serial_mpt_post,
+        "post-reopen EthrexDB != in-memory MPT state at B3!"
     );
     assert_eq!(
         Some(&edb_post),
@@ -1696,9 +1720,9 @@ async fn p0c2_full_feature_optimization_independence_ethrexdb_vs_cold_serial() {
         "post-reopen EthrexDB diverged from pre-shutdown B3 digest!"
     );
     assert_eq!(
-        Some(&rocks_post),
-        rocks_b3_pre_shutdown.as_ref(),
-        "post-reopen RocksDB diverged from pre-shutdown B3 digest!"
+        Some(&serial_mpt_post),
+        serial_mpt_b3_pre_shutdown.as_ref(),
+        "replayed in-memory MPT diverged from pre-shutdown B3 digest!"
     );
 }
 
@@ -1846,7 +1870,7 @@ async fn p0c2_consensus_invalid_block_mutation_matrix_and_recovery() {
     // Rebuild B1..B3 on the genesis that includes `low_bal_acct` and `gas_limit = 17_000_000`.
     let chain_id = corpus.genesis.config.chain_id;
     let builder_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("builder tempdir: {e}"));
-    let mut builder_store = open_rocksdb_cold_store(builder_dir.path());
+    let mut builder_store = open_memory_cold_store(builder_dir.path());
     builder_store
         .add_initial_state(corpus.genesis.clone())
         .await
@@ -2341,7 +2365,7 @@ async fn p0c2_consensus_invalid_block_mutation_matrix_and_recovery() {
     assert_eq!(mutations.len(), 30);
 
     // Run ALL 30 mutations against BOTH EthrexDbHybrid (`add_block_pipeline` + FlatStateCache)
-    // AND RocksDB (`add_block` cold sequential)!
+    // AND in-memory MPT (`add_block` cold sequential)!
     let edb_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("inv edb tempdir: {e}"));
     let (mut edb_store, _edb_backend) = open_ethrexdb_store(edb_dir.path());
     edb_store
@@ -2350,13 +2374,14 @@ async fn p0c2_consensus_invalid_block_mutation_matrix_and_recovery() {
         .unwrap_or_else(|e| panic!("inv edb genesis: {e}"));
     let edb_bc = build_optimized_blockchain(edb_store.clone());
 
-    let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("inv rocks tempdir: {e}"));
-    let mut rocks_store = open_rocksdb_cold_store(rocks_dir.path());
-    rocks_store
+    let serial_mpt_dir =
+        tempfile::tempdir().unwrap_or_else(|e| panic!("inv serial_mpt tempdir: {e}"));
+    let mut serial_mpt_store = open_memory_cold_store(serial_mpt_dir.path());
+    serial_mpt_store
         .add_initial_state(corpus.genesis.clone())
         .await
-        .unwrap_or_else(|e| panic!("inv rocks genesis: {e}"));
-    let rocks_bc = build_cold_serial_blockchain(rocks_store.clone());
+        .unwrap_or_else(|e| panic!("inv serial_mpt genesis: {e}"));
+    let serial_mpt_bc = build_cold_serial_blockchain(serial_mpt_store.clone());
 
     // Advance both stores to valid B1.
     edb_bc
@@ -2366,12 +2391,12 @@ async fn p0c2_consensus_invalid_block_mutation_matrix_and_recovery() {
         .await
         .unwrap_or_else(|e| panic!("inv edb FCU B1: {e}"));
     edb_bc.flat_state_cache().settle();
-    rocks_bc
+    serial_mpt_bc
         .add_block(decode_fresh_block(b1))
-        .unwrap_or_else(|e| panic!("inv rocks B1: {e}"));
-    apply_fork_choice_with_deep_reorg(&rocks_bc, b1.hash(), genesis_hash, genesis_hash)
+        .unwrap_or_else(|e| panic!("inv serial_mpt B1: {e}"));
+    apply_fork_choice_with_deep_reorg(&serial_mpt_bc, b1.hash(), genesis_hash, genesis_hash)
         .await
-        .unwrap_or_else(|e| panic!("inv rocks FCU B1: {e}"));
+        .unwrap_or_else(|e| panic!("inv serial_mpt FCU B1: {e}"));
 
     let pre_edb = capture_consensus_digest(
         "pre_edb_B1",
@@ -2384,7 +2409,7 @@ async fn p0c2_consensus_invalid_block_mutation_matrix_and_recovery() {
     .await;
     let pre_rocks = capture_consensus_digest(
         "pre_rocks_B1",
-        &rocks_store,
+        &serial_mpt_store,
         1,
         &corpus.watched_accounts,
         &corpus.watched_slots,
@@ -2397,21 +2422,21 @@ async fn p0c2_consensus_invalid_block_mutation_matrix_and_recovery() {
     for (name, bad_block, expected) in &mutations {
         let bad_hash = bad_block.hash();
         let edb_res = edb_bc.add_block_pipeline(decode_fresh_block(bad_block), None);
-        let rocks_res = rocks_bc.add_block(decode_fresh_block(bad_block));
+        let serial_mpt_res = serial_mpt_bc.add_block(decode_fresh_block(bad_block));
 
         let edb_err = edb_res.expect_err(&format!(
             "CONSENSUS BUG: EthrexDB accepted invalid block `{name}`!"
         ));
-        let rocks_err = rocks_res.expect_err(&format!(
-            "CONSENSUS BUG: RocksDB accepted invalid block `{name}`!"
+        let serial_mpt_err = serial_mpt_res.expect_err(&format!(
+            "CONSENSUS BUG: in-memory MPT accepted invalid block `{name}`!"
         ));
 
         expected.assert_matches(name, "ethrexdb", &edb_err);
-        expected.assert_matches(name, "rocksdb", &rocks_err);
+        expected.assert_matches(name, "memory", &serial_mpt_err);
         assert_eq!(
             edb_err.to_string(),
-            rocks_err.to_string(),
-            "`{name}`: EthrexDB and RocksDB returned different error messages"
+            serial_mpt_err.to_string(),
+            "`{name}`: EthrexDB and in-memory MPT returned different error messages"
         );
 
         // Zero state / canonical head / body / receipt / FlatStateCache leakage after EVERY mutation!
@@ -2421,7 +2446,7 @@ async fn p0c2_consensus_invalid_block_mutation_matrix_and_recovery() {
             Some(b1.hash()),
             "`{name}` corrupted EthrexDB FlatStateCache tip"
         );
-        for (store_label, store) in [("ethrexdb", &edb_store), ("rocksdb", &rocks_store)] {
+        for (store_label, store) in [("ethrexdb", &edb_store), ("memory", &serial_mpt_store)] {
             assert_eq!(
                 store
                     .get_latest_block_number()
@@ -2475,19 +2500,20 @@ async fn p0c2_consensus_invalid_block_mutation_matrix_and_recovery() {
         let edb_err = edb_bc
             .add_block_pipeline(decode_fresh_block(&orphan_block), None)
             .expect_err("orphan block must return ParentNotFound on EthrexDB");
-        let rocks_err = rocks_bc
+        let serial_mpt_err = serial_mpt_bc
             .add_block(decode_fresh_block(&orphan_block))
-            .expect_err("orphan block must return ParentNotFound on RocksDB");
+            .expect_err("orphan block must return ParentNotFound on in-memory MPT");
         assert!(
             matches!(edb_err, ChainError::ParentNotFound) && !edb_err.is_invalid_block(),
             "EthrexDB orphan expected non-invalid ParentNotFound, got: {edb_err:?}"
         );
         assert!(
-            matches!(rocks_err, ChainError::ParentNotFound) && !rocks_err.is_invalid_block(),
-            "RocksDB orphan expected non-invalid ParentNotFound, got: {rocks_err:?}"
+            matches!(serial_mpt_err, ChainError::ParentNotFound)
+                && !serial_mpt_err.is_invalid_block(),
+            "in-memory MPT orphan expected non-invalid ParentNotFound, got: {serial_mpt_err:?}"
         );
         assert_eq!(edb_bc.flat_state_cache().tip(), Some(b1.hash()));
-        for (store_label, store) in [("ethrexdb", &edb_store), ("rocksdb", &rocks_store)] {
+        for (store_label, store) in [("ethrexdb", &edb_store), ("memory", &serial_mpt_store)] {
             assert!(
                 store
                     .get_pending_block(orphan_hash)
@@ -2529,7 +2555,7 @@ async fn p0c2_consensus_invalid_block_mutation_matrix_and_recovery() {
     .await;
     let post_rej_rocks = capture_consensus_digest(
         "post_rej_rocks_B1",
-        &rocks_store,
+        &serial_mpt_store,
         1,
         &corpus.watched_accounts,
         &corpus.watched_slots,
@@ -2548,12 +2574,12 @@ async fn p0c2_consensus_invalid_block_mutation_matrix_and_recovery() {
         .unwrap_or_else(|e| panic!("recovery EthrexDB FCU B2: {e}"));
     edb_bc.flat_state_cache().settle();
 
-    rocks_bc
+    serial_mpt_bc
         .add_block(decode_fresh_block(b2))
-        .unwrap_or_else(|e| panic!("recovery RocksDB B2: {e}"));
-    apply_fork_choice_with_deep_reorg(&rocks_bc, b2.hash(), b1.hash(), genesis_hash)
+        .unwrap_or_else(|e| panic!("recovery in-memory MPT B2: {e}"));
+    apply_fork_choice_with_deep_reorg(&serial_mpt_bc, b2.hash(), b1.hash(), genesis_hash)
         .await
-        .unwrap_or_else(|e| panic!("recovery RocksDB FCU B2: {e}"));
+        .unwrap_or_else(|e| panic!("recovery in-memory MPT FCU B2: {e}"));
 
     let d_edb_b2 = capture_consensus_digest(
         "recovery_edb_B2",
@@ -2566,7 +2592,7 @@ async fn p0c2_consensus_invalid_block_mutation_matrix_and_recovery() {
     .await;
     let d_rocks_b2 = capture_consensus_digest(
         "recovery_rocks_B2",
-        &rocks_store,
+        &serial_mpt_store,
         2,
         &corpus.watched_accounts,
         &corpus.watched_slots,
@@ -2578,7 +2604,7 @@ async fn p0c2_consensus_invalid_block_mutation_matrix_and_recovery() {
 
     // Mutation 31 (direct regression test for `execute_block` body validation fix!):
     // B3 has `withdrawals_root == Some(EMPTY_TRIE_HASH)`, `body.withdrawals = None` MUST be
-    // rejected as `InvalidBody(WithdrawalsRootNotMatch)` on BOTH EthrexDB and RocksDB on fresh import!
+    // rejected as `InvalidBody(WithdrawalsRootNotMatch)` on BOTH EthrexDB and in-memory MPT on fresh import!
     let normalized_legacy_b3 = {
         let mut missing_wd_b3 = b3.clone();
         missing_wd_b3.body.withdrawals = None;
@@ -2586,9 +2612,9 @@ async fn p0c2_consensus_invalid_block_mutation_matrix_and_recovery() {
         let edb_err = edb_bc
             .add_block_pipeline(missing_wd_b3.clone(), None)
             .expect_err("EthrexDB must reject post-Shanghai block with body.withdrawals == None");
-        let rocks_err = rocks_bc
-            .add_block(missing_wd_b3.clone())
-            .expect_err("RocksDB must reject post-Shanghai block with body.withdrawals == None");
+        let serial_mpt_err = serial_mpt_bc.add_block(missing_wd_b3.clone()).expect_err(
+            "in-memory MPT must reject post-Shanghai block with body.withdrawals == None",
+        );
         ExpectedInvalidError::WithdrawalsRootNotMatch.assert_matches(
             "31_missing_withdrawals_body_with_empty_root",
             "ethrexdb",
@@ -2596,17 +2622,17 @@ async fn p0c2_consensus_invalid_block_mutation_matrix_and_recovery() {
         );
         ExpectedInvalidError::WithdrawalsRootNotMatch.assert_matches(
             "31_missing_withdrawals_body_with_empty_root",
-            "rocksdb",
-            &rocks_err,
+            "memory",
+            &serial_mpt_err,
         );
         assert_eq!(
             edb_err.to_string(),
-            rocks_err.to_string(),
+            serial_mpt_err.to_string(),
             "`31_missing_withdrawals_body_with_empty_root`: backend error mismatch"
         );
         edb_bc.flat_state_cache().settle();
         assert_eq!(edb_bc.flat_state_cache().tip(), Some(b2.hash()));
-        for (store_label, store) in [("ethrexdb", &edb_store), ("rocksdb", &rocks_store)] {
+        for (store_label, store) in [("ethrexdb", &edb_store), ("memory", &serial_mpt_store)] {
             assert_eq!(
                 store
                     .get_latest_block_number()
@@ -2660,8 +2686,8 @@ async fn p0c2_consensus_invalid_block_mutation_matrix_and_recovery() {
             .expect_err(
                 "EthrexDB must reject non-empty withdrawals_root + None body after normalize",
             );
-        let rocks_bad_err = rocks_bc.add_block(bad_root_none_wd).expect_err(
-            "RocksDB must reject non-empty withdrawals_root + None body after normalize",
+        let serial_mpt_bad_err = serial_mpt_bc.add_block(bad_root_none_wd).expect_err(
+            "in-memory MPT must reject non-empty withdrawals_root + None body after normalize",
         );
         ExpectedInvalidError::WithdrawalsRootNotMatch.assert_matches(
             "31b_normalize_legacy_withdrawals_does_not_mask_bad_root",
@@ -2670,17 +2696,17 @@ async fn p0c2_consensus_invalid_block_mutation_matrix_and_recovery() {
         );
         ExpectedInvalidError::WithdrawalsRootNotMatch.assert_matches(
             "31b_normalize_legacy_withdrawals_does_not_mask_bad_root",
-            "rocksdb",
-            &rocks_bad_err,
+            "memory",
+            &serial_mpt_bad_err,
         );
         assert_eq!(
             edb_bad_err.to_string(),
-            rocks_bad_err.to_string(),
+            serial_mpt_bad_err.to_string(),
             "`31b_normalize_legacy_withdrawals_does_not_mask_bad_root`: backend error mismatch"
         );
         edb_bc.flat_state_cache().settle();
         assert_eq!(edb_bc.flat_state_cache().tip(), Some(b2.hash()));
-        for (store_label, store) in [("ethrexdb", &edb_store), ("rocksdb", &rocks_store)] {
+        for (store_label, store) in [("ethrexdb", &edb_store), ("memory", &serial_mpt_store)] {
             assert_eq!(
                 store
                     .get_latest_block_number()
@@ -2730,7 +2756,7 @@ async fn p0c2_consensus_invalid_block_mutation_matrix_and_recovery() {
         .await;
         let post_31_rocks = capture_consensus_digest(
             "post_31_rocks_B2",
-            &rocks_store,
+            &serial_mpt_store,
             2,
             &corpus.watched_accounts,
             &corpus.watched_slots,
@@ -2741,13 +2767,13 @@ async fn p0c2_consensus_invalid_block_mutation_matrix_and_recovery() {
         assert_eq!(post_31_rocks, d_rocks_b2);
 
         // 2. With `withdrawals_root == Some(EMPTY_TRIE_HASH)` and `body.withdrawals == None`,
-        //    normalizing restores `Some(vec![])` and replays cleanly through `rocks_bc.add_block` below!
+        //    normalizing restores `Some(vec![])` and replays cleanly through `serial_mpt_bc.add_block` below!
         normalize_legacy_withdrawals(&missing_wd_b3.header, &mut missing_wd_b3.body);
         assert_eq!(missing_wd_b3.body.withdrawals.as_deref(), Some(&[][..]));
         missing_wd_b3
     };
 
-    // Recovery proof step 2: accept valid B3 on EthrexDB AND the normalized legacy B3 on RocksDB,
+    // Recovery proof step 2: accept valid B3 on EthrexDB AND the normalized legacy B3 on in-memory MPT,
     // verifying both execute cleanly and produce bit-identical state digests!
     edb_bc
         .add_block_pipeline(decode_fresh_block(b3), None)
@@ -2757,12 +2783,12 @@ async fn p0c2_consensus_invalid_block_mutation_matrix_and_recovery() {
         .unwrap_or_else(|e| panic!("recovery EthrexDB FCU B3: {e}"));
     edb_bc.flat_state_cache().settle();
 
-    rocks_bc
+    serial_mpt_bc
         .add_block(decode_fresh_block(&normalized_legacy_b3))
-        .unwrap_or_else(|e| panic!("recovery RocksDB normalized legacy B3: {e}"));
-    apply_fork_choice_with_deep_reorg(&rocks_bc, b3.hash(), b2.hash(), genesis_hash)
+        .unwrap_or_else(|e| panic!("recovery in-memory MPT normalized legacy B3: {e}"));
+    apply_fork_choice_with_deep_reorg(&serial_mpt_bc, b3.hash(), b2.hash(), genesis_hash)
         .await
-        .unwrap_or_else(|e| panic!("recovery RocksDB FCU B3: {e}"));
+        .unwrap_or_else(|e| panic!("recovery in-memory MPT FCU B3: {e}"));
 
     let d_edb_b3 = capture_consensus_digest(
         "recovery_edb_B3",
@@ -2775,7 +2801,7 @@ async fn p0c2_consensus_invalid_block_mutation_matrix_and_recovery() {
     .await;
     let d_rocks_b3 = capture_consensus_digest(
         "recovery_rocks_B3",
-        &rocks_store,
+        &serial_mpt_store,
         3,
         &corpus.watched_accounts,
         &corpus.watched_slots,

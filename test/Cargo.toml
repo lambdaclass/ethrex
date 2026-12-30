@@ -8,7 +8,7 @@ license.workspace = true
 path = "src/lib.rs"
 
 [features]
-rocksdb = ["ethrex-storage/rocksdb"]
+ethrexdb = ["ethrex-storage/ethrexdb"]
 # Matches the feature set the L2 node itself is built with (`-F l2,l2-sql`), so
 # the test binary reuses those artifacts instead of compiling the whole L2 stack
 # a second time in a different configuration.

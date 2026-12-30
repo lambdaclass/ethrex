@@ -20,6 +20,3 @@ pub mod pure_rust_history;
 pub(crate) mod pure_rust_index;
 /// Fail-closed read-only backend wrapper for zero-write mounts
 pub mod read_only;
-/// RocksDB backend
-#[cfg(feature = "rocksdb")]
-pub mod rocksdb;

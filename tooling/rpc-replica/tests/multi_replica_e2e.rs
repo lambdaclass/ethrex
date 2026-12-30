@@ -123,36 +123,13 @@ fn sign_eip1559_tx(
 }
 
 fn test_engine_type() -> EngineType {
-    #[cfg(feature = "ethrexdb")]
-    {
-        EngineType::EthrexDbHybrid
-    }
-    #[cfg(not(feature = "ethrexdb"))]
-    {
-        EngineType::RocksDB
-    }
+    EngineType::EthrexDbPureRust
 }
-
 fn expected_backend_label() -> &'static str {
-    #[cfg(feature = "ethrexdb")]
-    {
-        "ethrexdb"
-    }
-    #[cfg(not(feature = "ethrexdb"))]
-    {
-        "rocksdb"
-    }
+    "ethrexdb-pure"
 }
-
 fn expected_backend_choice() -> StorageBackendChoice {
-    #[cfg(feature = "ethrexdb")]
-    {
-        StorageBackendChoice::EthrexDb
-    }
-    #[cfg(not(feature = "ethrexdb"))]
-    {
-        StorageBackendChoice::RocksDb
-    }
+    StorageBackendChoice::EthrexDb
 }
 
 struct FixtureMetadata {
@@ -216,7 +193,7 @@ async fn create_fixture_datadir_with_extra_balance(
     let mut store = Store::new(dir, test_engine_type()).expect("open writable fixture store");
     store
         .set_commit_threshold_for_test(0)
-        .expect("configure zero commit threshold so RocksDB flushes every block to disk");
+        .expect("configure zero commit threshold for the writer fixture");
     store
         .add_initial_state(genesis)
         .await
@@ -318,6 +295,9 @@ async fn create_fixture_datadir_with_extra_balance(
         .wait_for_persistence_idle()
         .await
         .expect("drain pending trie/block persistence before shutdown");
+    store
+        .checkpoint_inline_merkle_v2_through(parent.hash())
+        .unwrap();
     store
         .shutdown()
         .await

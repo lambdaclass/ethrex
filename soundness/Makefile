@@ -40,6 +40,7 @@ help:
 	@echo "  kani              Run #[cfg(kani)] formal CBMC harnesses in soundness/kani (requires cargo-kani)"
 	@echo "  parallel-equiv    Run P1.1 bounded-proofs + Optimized (pipeline / FlatStateCache / BAL) == Naive Serial equivalence & live reorg suite"
 	@echo "  backend-equiv     Run Cross-Backend Metamorphic Equivalence (P0.G2), Optimization-Independence Matrix (P0.G3), & Real OS SIGKILL Crash Suite (P0.G4)"
+	@echo "  history-power-loss Run 1,000 lost-WAL images and 1,000 real process kills"
 	@echo "  vopr              Run TigerBeetle-style multi-node deterministic VOPR integration tests, 5/5 planted-bug gate, corpus replay, delta-shrinker proof, & bounded vopr-sweep"
 	@echo "  vopr-sweep        Run parallel deterministic multi-seed VOPR sweep (VOPR_SEEDS, VOPR_START_SEED, VOPR_THREADS, VOPR_STEPS, VOPR_CORPUS_DIR, VOPR_RELEASE=0|1)"
 	@echo "  vopr-sim          Run spawned 0.9.2 --cfg spawned_sim deterministic L2<->L1 actor simulation tests"
@@ -149,7 +150,7 @@ parallel-equiv: bounded-proofs
 		both_paths_reject_corrupted_state_root \
 		live_one_block_reorg_matches_clean_serial_chain_with_zero_stale_state \
 		live_multi_block_reorg_a1_a3_to_b1_b4_matches_clean_serial_chain \
-		live_rocksdb_one_block_reorg_survives_shutdown_reopen_and_n_plus_2 \
+		live_ethrexdb_one_block_reorg_survives_shutdown_reopen_and_n_plus_2 \
 		block_stm_same_sender_nonce_chains_and_interleaved_transfers_equiv \
 		block_stm_coinbase_balance_readers_and_direct_calls_equiv \
 		block_stm_selfdestruct_recreate_and_reverted_readsets_equiv \
@@ -175,7 +176,7 @@ backend-equiv:
 	for t in \
 		six_way_cross_backend_metamorphic_equivalence_prague \
 		ira_read_arena_on_vs_off_and_codeslab_metadata_parity_on_ethrexdb \
-		ethrexdb_amsterdam_bal_pipeline_matches_rocksdb_and_stateless_guest \
+		ethrexdb_amsterdam_bal_pipeline_matches_memory_and_stateless_guest \
 		ethrexdb_rejects_corrupted_state_root_and_preserves_canonical_state; do \
 		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required backend-equiv test did not pass: $$t" >&2; exit 1; }; \
 	done; \
@@ -205,17 +206,22 @@ backend-equiv:
 		hybrid_sigkill_mid_commit_and_repeated_kill_restart_storm \
 		hybrid_sigkill_mid_reorg_prague_and_amsterdam_convergence \
 		hybrid_sigkill_auto_sflt_and_corrupt_sidecars_fail_closed_recovery \
-		full_block_invalid_rejection_parity_ethrexdb_vs_rocksdb; do \
+		full_block_invalid_rejection_parity_ethrexdb_vs_memory; do \
 		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required hybrid_sigkill_crash test did not pass: $$t" >&2; exit 1; }; \
 	done; \
 	$(ETHREXDB_PATH_SANITIZE) ETHREXDB_LIDX=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test pure_rust_sigkill_and_equiv -- --test-threads=1 | tee "$$log"; \
-	grep -Fq "test result: ok. 3 passed; 0 failed; 1 ignored;" "$$log" || { echo "ERROR: pure_rust_sigkill_and_equiv did not run all 3 expected tests (plus 1 ignored child dispatcher)!" >&2; exit 1; }; \
+	grep -Fq "test result: ok. 4 passed; 0 failed; 1 ignored;" "$$log" || { echo "ERROR: pure_rust_sigkill_and_equiv did not run all 4 expected tests (plus 1 ignored child dispatcher)!" >&2; exit 1; }; \
 	for t in \
-		pure_rust_three_way_metamorphic_equiv_vs_rocksdb_and_hybrid \
+		pure_rust_metamorphic_equiv_vs_memory_and_compatibility_alias \
+		journal_sigkill_before_publication_replays_once \
 		pure_rust_real_os_sigkill_and_failpoint_reorg_convergence \
 		pure_rust_sst_archival_scale_checkpoint_and_reopen_soundness; do \
 		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required pure_rust_sigkill_and_equiv test did not pass: $$t" >&2; exit 1; }; \
 	done; \
+	$(ETHREXDB_PATH_SANITIZE) cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test history_power_loss -- --test-threads=1 | tee "$$log"; \
+	grep -Fxq "test torn_batch_recovery ... ok" "$$log" || exit 1; \
+	$(ETHREXDB_PATH_SANITIZE) cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-vopr --test pure_history -- --test-threads=1 | tee "$$log"; \
+	grep -Fxq "test pure_history_matches_seeded_dag_across_restarts ... ok" "$$log" || exit 1; \
 	$(ETHREXDB_PATH_SANITIZE) env -u SKIP_START_SNAP_SYNC -u SNAP_LIMIT -u SECONDS_PER_BLOCK -u EXECUTE_BATCH_SIZE ETHREXDB_CODE_SLAB=1 ETHREXDB_LIDX=1 MIN_FULL_BLOCKS=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test snap_sync_metamorphic_equiv -- --test-threads=4 | tee "$$log"; \
 	grep -Fq "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;" "$$log" || { echo "ERROR: snap_sync_metamorphic_equiv did not run all 4 expected tests!" >&2; exit 1; }; \
 	for t in \
@@ -408,3 +414,7 @@ fuzz-diff:
 	fi
 
 check-all: fmt-check drift-guard tla bounded-proofs parallel-equiv backend-equiv vopr vopr-sim planted clippy
+
+.PHONY: history-power-loss
+history-power-loss:
+	$(ETHREXDB_PATH_SANITIZE) cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test history_power_loss -- --include-ignored --skip history_writer --test-threads=1

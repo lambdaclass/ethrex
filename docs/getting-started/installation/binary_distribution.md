@@ -62,7 +62,7 @@ sudo mv ethrex /usr/local/bin/
 
 ## Storage backend
 
-The Linux L1 binaries (`ethrex-linux-x86_64` and `ethrex-linux-aarch64`) include EthrexDB v6, like the Docker image. New snap-sync datadirs use it by default. Datadirs created by v34 or earlier keep using RocksDB, without a resync. See [Storage backend](../../l1/running/configuration.md#storage-backend) for upgrades, migration and rollback.
+The Linux L1 binaries (`ethrex-linux-x86_64` and `ethrex-linux-aarch64`) include EthrexDB v6, like the Docker image. All nodes use it. Datadirs with RocksDB files are refused, also those that already have an `ethrexdb.dat`: start with a fresh datadir and resync. See [Storage backend](../../l1/running/configuration.md#storage-backend) for upgrades, migration and rollback.
 
 ## Verify the installation
 

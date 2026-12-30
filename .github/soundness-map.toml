@@ -193,7 +193,7 @@ covers = [
     "crates/storage/api/tables.rs",
     "crates/storage/store.rs",
     "crates/storage/reorg_marker.rs",
-    "crates/storage/backend/rocksdb.rs",
+    "crates/storage/backend/pure_rust_history.rs",
     "crates/blockchain/fork_choice.rs",
     "cmd/ethrex/initializers.rs",
 ]
@@ -207,10 +207,10 @@ run = "cargo test -p ethrex --test storage_crash_matrix"
 runs_in = ".github/workflows/pr-main_l1.yaml"
 
 [[harness.storage-integrity.exhaustiveness]]
-# every_table_is_checked_or_excluded_with_a_reason. It needs RocksDB built, so it stays
+# every_table_is_checked_or_excluded_with_a_reason. It needs EthrexDB built, so it stays
 # in the L1 workflow's storage-integrity job, which runs on these paths.
 name = "every table is checked or excluded"
-run = "cargo test -p ethrex-storage --features rocksdb --lib integrity"
+run = "cargo test -p ethrex-storage --features ethrexdb --lib integrity"
 runs_in = ".github/workflows/pr-main_l1.yaml"
 requires = ["every_table_is_checked_or_excluded_with_a_reason"]  # checked there too
 

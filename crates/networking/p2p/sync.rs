@@ -2022,8 +2022,6 @@ pub enum SyncError {
     AccountTempDBDirNotFound(String),
     #[error("Failed to get storage temp db directory: {0}")]
     StorageTempDBDirNotFound(String),
-    #[error("RocksDB Error: {0}")]
-    RocksDBError(String),
     #[error("Flat state lock poisoned")]
     FlatStatePoisoned,
     #[error("snap/2 catch-up stalled at block {0}: {1}")]
@@ -2117,7 +2115,6 @@ impl SyncError {
             | SyncError::TrieGenerationError(_)
             | SyncError::AccountTempDBDirNotFound(_)
             | SyncError::StorageTempDBDirNotFound(_)
-            | SyncError::RocksDBError(_)
             | SyncError::FlatStatePoisoned
             | SyncError::BytecodeFileError
             | SyncError::NoLatestCanonical
@@ -2183,7 +2180,7 @@ impl<T> From<SendError<T>> for SyncError {
     }
 }
 
-#[cfg(all(test, feature = "rocksdb"))]
+#[cfg(all(test, feature = "ethrexdb"))]
 mod snap_bench;
 
 #[cfg(test)]

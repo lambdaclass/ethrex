@@ -1,4 +1,4 @@
-//! Run with cargo test --release -p ethrex-p2p --features rocksdb,test-utils --lib snap_bench -- --ignored --nocapture --test-threads=1
+//! Run with cargo test --release -p ethrex-p2p --features ethrexdb,test-utils --lib snap_bench -- --ignored --nocapture --test-threads=1
 //! The snap/1 test uses encrypted loopback peers. The snap/2 test starts
 //! with downloaded flat state. Both exclude setup and final validation walks.
 use super::{SnapBlockSyncState, SyncDiagnostics, snap_sync};
@@ -97,8 +97,8 @@ async fn snap_loopback() {
     let full = false;
     let engine = match full {
         #[cfg(feature = "ethrexdb")]
-        true => EngineType::EthrexDbHybrid,
-        _ => EngineType::RocksDB,
+        true => EngineType::EthrexDbPureRust,
+        _ => EngineType::EthrexDbPureRust,
     };
     let mut store = Store::new(dir.path().join("client"), engine).expect("client");
     if full {
@@ -377,7 +377,7 @@ async fn snap_header_loopback() {
 #[ignore = "snap/2 reconstruction performance benchmark"]
 async fn snap2_reconstruction() {
     use super::snap2::{FlatState, reconstruct_and_verify};
-    use crate::utils::{dump_accounts_to_rocks_db, dump_storages_to_rocks_db};
+    use crate::utils::{dump_accounts_to_file, dump_storages_to_file};
     use ethrex_common::{
         constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH},
         types::{AccountState, BlockHeader},
@@ -410,23 +410,24 @@ async fn snap2_reconstruction() {
                     code_hash: code.map(keccak).unwrap_or(*EMPTY_KECCAK_HASH),
                 },
             ));
-            slots.extend((1..=count).map(|j| {
-                (
-                    key,
-                    keccak(U256::from(j).to_big_endian()),
-                    U256::from(i + j),
-                )
-            }));
+            if count > 0 {
+                slots.push(crate::utils::AccountsWithStorage {
+                    accounts: vec![key],
+                    storages: (1..=count)
+                        .map(|j| (keccak(U256::from(j).to_big_endian()), U256::from(i + j)))
+                        .collect(),
+                });
+            }
         }
         let dir = tempfile::tempdir().expect("flat state directory");
         let flat = FlatState::open(dir.path()).expect("flat state");
         let chunks = tempfile::tempdir_in(dir.path()).expect("account chunks");
-        dump_accounts_to_rocks_db(&chunks.path().join("accounts.sst"), accounts).expect("accounts");
+        dump_accounts_to_file(&chunks.path().join("accounts.rlp"), accounts).expect("accounts");
         flat.absorb_account_chunks(chunks.path())
             .await
             .expect("ingest accounts");
         let chunks = tempfile::tempdir_in(dir.path()).expect("storage chunks");
-        dump_storages_to_rocks_db(&chunks.path().join("slots.sst"), slots).expect("slots");
+        dump_storages_to_file(&chunks.path().join("slots.rlp"), slots).expect("slots");
         flat.absorb_storage_chunks(chunks.path())
             .await
             .expect("ingest slots");
@@ -436,7 +437,8 @@ async fn snap2_reconstruction() {
         };
         for run in 1..=5 {
             let db = tempfile::tempdir().expect("client directory");
-            let store = Store::new(db.path().join("client"), EngineType::RocksDB).expect("client");
+            let store =
+                Store::new(db.path().join("client"), EngineType::EthrexDbPureRust).expect("client");
             let start = Instant::now();
             reconstruct_and_verify(&store, &flat, &pivot)
                 .await

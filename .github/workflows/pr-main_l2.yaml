@@ -38,6 +38,7 @@ jobs:
               - "crates/l2/**"
               - "test/tests/l2/**"
               - "cmd/ethrex/tests/l2_revert_batch.rs"
+              - "cmd/ethrex/tests/l2_reconstruct.rs"
               - "fixtures/keys/**"
               - "fixtures/genesis/l1.json"
               - "fixtures/genesis/l2.json"
@@ -138,11 +139,11 @@ jobs:
       - name: Run ethrex-l2 unit tests
         run: |
           cargo test -p ethrex-l2 --lib
-          cargo test -p ethrex-l2 --lib --features rocksdb
+          cargo test -p ethrex-l2 --lib --features ethrexdb
           cargo test -p ethrex-storage-rollup --lib
 
       - name: Run L2 command tests
-        run: cargo test -p ethrex --features l2,l2-sql --test l2_revert_batch
+        run: cargo test -p ethrex --features l2,l2-sql --test l2_revert_batch --test l2_reconstruct
 
       - name: Run native rollup unit tests
         run: |

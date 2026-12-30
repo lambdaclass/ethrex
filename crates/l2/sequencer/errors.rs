@@ -227,6 +227,13 @@ pub enum BlockProducerError {
     StoreError(#[from] StoreError),
     #[error("Block Producer failed because of a rollup store error: {0}")]
     RollupStoreError(#[from] RollupStoreError),
+    #[error(
+        "Block Producer failed to publish a block: {cause}. It could not be taken back either, so no other block can be produced until the node restarts: {rollback}"
+    )]
+    UnpublishedBlockNotRolledBack {
+        cause: Box<BlockProducerError>,
+        rollback: StoreError,
+    },
     #[error("Block Producer failed retrieve block from storage, data is None.")]
     StorageDataIsNone,
     #[error("Block Producer failed to read jwt_secret: {0}")]

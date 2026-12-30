@@ -25,7 +25,7 @@
 //!        adversarial vectors, PLUS live LEVM vs `revm 43.0.3` EVM bytecode execution across all 8
 //!        arithmetic opcodes (`DIV`, `SDIV`, `MOD`, `SMOD`, `ADDMOD`, `MULMOD`, `EXP`, `SIGNEXTEND`).
 //!
-//! 2. **Full-Stack Prague & Osaka `EthrexDB v6` ≡ `RocksDB` ≡ `ethrex-guest` ≡ `revm 43.0.3` +
+//! 2. **Full-Stack Prague & Osaka `EthrexDB v6` ≡ `in-memory MPT` ≡ `ethrex-guest` ≡ `revm 43.0.3` +
 //!    Adversarial Witness Corruption Matrix (`p0c6_full_stack_prague_and_osaka_ethrex_guest_revm_parity_and_witness_attacks`):**
 //!    - Multi-block sequences (`B1 -> B2 -> B3`) on **BOTH Prague AND Osaka** with EIP-7702
 //!      delegations, EIP-4844 blobs (`BLOBHASH` / `BLOBBASEFEE`), `CREATE` / `CREATE2`, EIP-6780
@@ -36,7 +36,7 @@
 //!      `sha256`, `modexp`, `bn254Add`, `bn254Mul`, `blake2f`, plus `p256verify` on Osaka).
 //!    - Verifies bit-for-bit parity of canonical Ethereum `state_root`, `receipts_root`,
 //!      `logs_bloom`, `gas_used`, `requests_hash`, and per-tx receipts across **EthrexDB v6**,
-//!      **RocksDB**, **`ethrex-guest-program` (`execute_blocks` + `validate_blocks_statelessly`)**,
+//!      **in-memory MPT**, **`ethrex-guest-program` (`execute_blocks` + `validate_blocks_statelessly`)**,
 //!      and **`revm 43.0.3`** after every block.
 //!    - **7 Adversarial Witness Attacks (100% fail-closed `Err`):**
 //!      1. Forged noncontiguous `block_headers` `BLOCKHASH` injection (regression test for the
@@ -48,7 +48,7 @@
 //!      6. Mutated post-state `header.state_root` (`InvalidFinalStateTrie`).
 //!      7. A second header of one height, before or after the real one.
 //!
-//! 3. **Amsterdam (`EIP-7928 BAL`) 4-Way Parity (`EthrexDB v6` BAL ≡ `RocksDB` BAL ≡ `RocksDB`
+//! 3. **Amsterdam (`EIP-7928 BAL`) 4-Way Parity (`EthrexDB v6` BAL ≡ `in-memory MPT` BAL ≡ `in-memory MPT`
 //!    Sequential ≡ `ethrex-guest` Stateless) + Negative BAL Tampering
 //!    (`p0c6_amsterdam_bal_four_way_parity_and_negative_tampering`):**
 //!    - Multi-block Amsterdam (`EIP-7928` + `EIP-7843` + `EIP-7778`) sequence with conflicting
@@ -58,7 +58,7 @@
 //!      `block_access_list_hash`, `state_root`, `receipts_root`, `gas_used`, and per-tx receipts
 //!      across all 4 paths, plus fail-closed rejection on tampered `block_access_list_hash` (in
 //!      stateless guest) and tampered `BlockAccessList` (in `add_block_pipeline_bal`, preserving
-//!      clean head/cache/canonical state on both EthrexDB v6 and RocksDB).
+//!      clean head/cache/canonical state on both EthrexDB v6 and in-memory MPT).
 //!
 //! 4. **Blob base fee past 256 bits
 //!    (`blob_base_fee_past_256_bits_is_one_rule_for_the_node_and_both_guests`):**
@@ -646,9 +646,9 @@ fn open_ethrexdb_store(path: &Path) -> (Store, Arc<EthrexDbHybridBackend>) {
     (store, backend)
 }
 
-fn open_rocksdb_cold_store(path: &Path) -> Store {
-    Store::new(path, EngineType::RocksDB)
-        .unwrap_or_else(|e| panic!("open RocksDB {}: {e}", path.display()))
+fn open_memory_cold_store(path: &Path) -> Store {
+    Store::new(path, EngineType::InMemory)
+        .unwrap_or_else(|e| panic!("open in-memory MPT {}: {e}", path.display()))
 }
 
 fn build_optimized_blockchain(store: Store) -> Blockchain {
@@ -1724,7 +1724,7 @@ fn p0c6_consensus_arithmetic_exhaustive_boundary_and_fuzz_oracle() {
 }
 
 // ============================================================================
-// TEST 2: Full-Stack Prague & Osaka `EthrexDB v6` ≡ `RocksDB` ≡ `ethrex-guest`
+// TEST 2: Full-Stack Prague & Osaka `EthrexDB v6` ≡ `in-memory MPT` ≡ `ethrex-guest`
 //         ≡ `revm 43.0.3` Parity + 7 Adversarial Witness Corruption Attacks
 // ============================================================================
 
@@ -2385,7 +2385,7 @@ async fn run_full_stack_fork_suite(is_osaka: bool) {
     }
 
     let builder_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("builder tempdir: {e}"));
-    let mut builder_store = open_rocksdb_cold_store(builder_dir.path());
+    let mut builder_store = open_memory_cold_store(builder_dir.path());
     builder_store
         .add_initial_state(genesis.clone())
         .await
@@ -2737,7 +2737,7 @@ async fn run_full_stack_fork_suite(is_osaka: bool) {
         .await
         .unwrap_or_else(|e| panic!("{fork_label} builder FCU B3: {e}"));
 
-    // 4-Way Execution: EthrexDB v6 + RocksDB + revm 43.0.3 + ethrex-guest stateless!
+    // 4-Way Execution: EthrexDB v6 + in-memory MPT + revm 43.0.3 + ethrex-guest stateless!
     let edb_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("edb tempdir: {e}"));
     let (mut edb_store, _edb_backend) = open_ethrexdb_store(edb_dir.path());
     edb_store
@@ -2746,13 +2746,13 @@ async fn run_full_stack_fork_suite(is_osaka: bool) {
         .unwrap_or_else(|e| panic!("{fork_label} edb genesis: {e}"));
     let edb_bc = build_optimized_blockchain(edb_store.clone());
 
-    let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("rocks tempdir: {e}"));
-    let mut rocks_store = open_rocksdb_cold_store(rocks_dir.path());
-    rocks_store
+    let serial_mpt_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("serial_mpt tempdir: {e}"));
+    let mut serial_mpt_store = open_memory_cold_store(serial_mpt_dir.path());
+    serial_mpt_store
         .add_initial_state(genesis.clone())
         .await
-        .unwrap_or_else(|e| panic!("{fork_label} rocks genesis: {e}"));
-    let rocks_bc = build_cold_serial_blockchain(rocks_store.clone());
+        .unwrap_or_else(|e| panic!("{fork_label} serial_mpt genesis: {e}"));
+    let serial_mpt_bc = build_cold_serial_blockchain(serial_mpt_store.clone());
 
     let mut revm_oracle = RevmChainOracle::from_genesis(&genesis, genesis_hash, revm_spec);
     let blocks = [b1.clone(), b2.clone(), b3.clone()];
@@ -2769,12 +2769,12 @@ async fn run_full_stack_fork_suite(is_osaka: bool) {
             .unwrap_or_else(|e| panic!("{fork_label} edb FCU B{bnum}: {e}"));
         edb_bc.flat_state_cache().settle();
 
-        rocks_bc
+        serial_mpt_bc
             .add_block(decode_fresh_block(blk))
-            .unwrap_or_else(|e| panic!("{fork_label} rocks B{bnum}: {e}"));
-        apply_fork_choice_with_deep_reorg(&rocks_bc, blk.hash(), parent, genesis_hash)
+            .unwrap_or_else(|e| panic!("{fork_label} serial_mpt B{bnum}: {e}"));
+        apply_fork_choice_with_deep_reorg(&serial_mpt_bc, blk.hash(), parent, genesis_hash)
             .await
-            .unwrap_or_else(|e| panic!("{fork_label} rocks FCU B{bnum}: {e}"));
+            .unwrap_or_else(|e| panic!("{fork_label} serial_mpt FCU B{bnum}: {e}"));
 
         let (revm_receipts, revm_gas, revm_req_hash, revm_state_root) =
             revm_oracle.execute_block(blk);
@@ -2782,14 +2782,14 @@ async fn run_full_stack_fork_suite(is_osaka: bool) {
             .get_receipts_for_block(&blk.hash())
             .await
             .unwrap_or_else(|e| panic!("{fork_label} edb receipts B{bnum}: {e}"));
-        let rocks_receipts = rocks_store
+        let serial_mpt_receipts = serial_mpt_store
             .get_receipts_for_block(&blk.hash())
             .await
-            .unwrap_or_else(|e| panic!("{fork_label} rocks receipts B{bnum}: {e}"));
+            .unwrap_or_else(|e| panic!("{fork_label} serial_mpt receipts B{bnum}: {e}"));
 
         assert_eq!(
-            edb_receipts, rocks_receipts,
-            "{fork_label} B{bnum} edb != rocks receipts"
+            edb_receipts, serial_mpt_receipts,
+            "{fork_label} B{bnum} edb != serial_mpt receipts"
         );
         assert_eq!(
             edb_receipts, revm_receipts,
@@ -2842,9 +2842,9 @@ async fn run_full_stack_fork_suite(is_osaka: bool) {
                     .get_storage_at(1, FEATURE_CONTRACT_ADDR, key)
                     .unwrap_or_else(|e| panic!("edb B1 slot: {e}"))
                     .unwrap_or_default();
-                let r_v = rocks_store
+                let r_v = serial_mpt_store
                     .get_storage_at(1, FEATURE_CONTRACT_ADDR, key)
-                    .unwrap_or_else(|e| panic!("rocks B1 slot: {e}"))
+                    .unwrap_or_else(|e| panic!("serial_mpt B1 slot: {e}"))
                     .unwrap_or_default();
                 let rv_v = revm_oracle.get_storage(FEATURE_CONTRACT_ADDR, U256::from(slot));
                 assert_eq!(
@@ -2863,9 +2863,9 @@ async fn run_full_stack_fork_suite(is_osaka: bool) {
                             .get_storage_at(1, PRECOMPILE_CALLER_ADDR, p256_ok_key)
                             .unwrap_or_else(|e| panic!("edb p256 ok: {e}"))
                             .unwrap_or_default(),
-                        rocks_store
+                        serial_mpt_store
                             .get_storage_at(1, PRECOMPILE_CALLER_ADDR, p256_ok_key)
-                            .unwrap_or_else(|e| panic!("rocks p256 ok: {e}"))
+                            .unwrap_or_else(|e| panic!("serial_mpt p256 ok: {e}"))
                             .unwrap_or_default(),
                         revm_oracle
                             .get_storage(PRECOMPILE_CALLER_ADDR, U256::from((0x0100u64 << 8) | 1)),
@@ -2879,9 +2879,9 @@ async fn run_full_stack_fork_suite(is_osaka: bool) {
                             .get_storage_at(1, PRECOMPILE_CALLER_ADDR, p256_hash_key)
                             .unwrap_or_else(|e| panic!("edb p256 hash: {e}"))
                             .unwrap_or_default(),
-                        rocks_store
+                        serial_mpt_store
                             .get_storage_at(1, PRECOMPILE_CALLER_ADDR, p256_hash_key)
-                            .unwrap_or_else(|e| panic!("rocks p256 hash: {e}"))
+                            .unwrap_or_else(|e| panic!("serial_mpt p256 hash: {e}"))
                             .unwrap_or_default(),
                         revm_oracle
                             .get_storage(PRECOMPILE_CALLER_ADDR, U256::from((0x0100u64 << 8) | 2)),
@@ -2932,7 +2932,7 @@ async fn run_full_stack_fork_suite(is_osaka: bool) {
     );
 
     // Multi-block batch witness (`[B1, B2, B3]`) verified end-to-end by `ethrex-guest`!
-    let batch_w = rocks_bc
+    let batch_w = serial_mpt_bc
         .generate_witness_for_blocks(&blocks)
         .await
         .unwrap_or_else(|e| panic!("{fork_label} batch generate_witness: {e}"));
@@ -2948,7 +2948,7 @@ async fn run_full_stack_fork_suite(is_osaka: bool) {
     assert_eq!(batch_res.last_block_hash, b3.hash());
     assert_eq!(batch_res.receipts, all_expected_receipts);
 
-    // Non-vacuous post-state parity between EthrexDB v6, RocksDB, and `revm 43.0.3`!
+    // Non-vacuous post-state parity between EthrexDB v6, in-memory MPT, and `revm 43.0.3`!
     let create2_child = derive_create2_address(
         FEATURE_CONTRACT_ADDR,
         H256::from_low_u64_be(7),
@@ -2982,9 +2982,9 @@ async fn run_full_stack_fork_suite(is_osaka: bool) {
             .get_storage_at(3, addr, key)
             .unwrap_or_else(|e| panic!("edb slot: {e}"))
             .unwrap_or_default();
-        let r_v = rocks_store
+        let r_v = serial_mpt_store
             .get_storage_at(3, addr, key)
-            .unwrap_or_else(|e| panic!("rocks slot: {e}"))
+            .unwrap_or_else(|e| panic!("serial_mpt slot: {e}"))
             .unwrap_or_default();
         let rv_v = revm_oracle.get_storage(addr, U256::from(slot));
         assert_eq!(
@@ -3003,9 +3003,9 @@ async fn run_full_stack_fork_suite(is_osaka: bool) {
             .get_storage_at(3, PRECOMPILE_CALLER_ADDR, ok_key)
             .unwrap_or_else(|e| panic!("edb precompile ok: {e}"))
             .unwrap_or_default();
-        let r_ok = rocks_store
+        let r_ok = serial_mpt_store
             .get_storage_at(3, PRECOMPILE_CALLER_ADDR, ok_key)
-            .unwrap_or_else(|e| panic!("rocks precompile ok: {e}"))
+            .unwrap_or_else(|e| panic!("serial_mpt precompile ok: {e}"))
             .unwrap_or_default();
         let rv_ok = revm_oracle.get_storage(PRECOMPILE_CALLER_ADDR, U256::from(ok_slot));
         assert_eq!(
@@ -3017,9 +3017,9 @@ async fn run_full_stack_fork_suite(is_osaka: bool) {
             .get_storage_at(3, PRECOMPILE_CALLER_ADDR, hash_key)
             .unwrap_or_else(|e| panic!("edb precompile hash: {e}"))
             .unwrap_or_default();
-        let r_h = rocks_store
+        let r_h = serial_mpt_store
             .get_storage_at(3, PRECOMPILE_CALLER_ADDR, hash_key)
-            .unwrap_or_else(|e| panic!("rocks precompile hash: {e}"))
+            .unwrap_or_else(|e| panic!("serial_mpt precompile hash: {e}"))
             .unwrap_or_default();
         let rv_h = revm_oracle.get_storage(PRECOMPILE_CALLER_ADDR, U256::from(hash_slot));
         assert_eq!(
@@ -3042,7 +3042,7 @@ async fn run_full_stack_fork_suite(is_osaka: bool) {
             ),
         }
     }
-    // Actively pruned pre-funded child MUST be absent across EthrexDB, RocksDB, AND revm!
+    // Actively pruned pre-funded child MUST be absent across EthrexDB, in-memory MPT, AND revm!
     assert_eq!(
         edb_store
             .get_account_info(3, prefunded_child)
@@ -3051,10 +3051,10 @@ async fn run_full_stack_fork_suite(is_osaka: bool) {
         None
     );
     assert_eq!(
-        rocks_store
+        serial_mpt_store
             .get_account_info(3, prefunded_child)
             .await
-            .unwrap_or_else(|e| panic!("rocks pruned: {e}")),
+            .unwrap_or_else(|e| panic!("serial_mpt pruned: {e}")),
         None
     );
     assert_eq!(revm_oracle.account_balance_and_nonce(prefunded_child), None);
@@ -3064,17 +3064,17 @@ async fn run_full_stack_fork_suite(is_osaka: bool) {
         .await
         .unwrap_or_else(|e| panic!("edb sd target: {e}"))
         .unwrap_or_else(|| panic!("edb missing PREEXIST_SD_TARGET"));
-    let rocks_sd_target = rocks_store
+    let serial_mpt_sd_target = serial_mpt_store
         .get_account_info(3, PREEXIST_SD_TARGET)
         .await
-        .unwrap_or_else(|e| panic!("rocks sd target: {e}"))
-        .unwrap_or_else(|| panic!("rocks missing PREEXIST_SD_TARGET"));
+        .unwrap_or_else(|e| panic!("serial_mpt sd target: {e}"))
+        .unwrap_or_else(|| panic!("serial_mpt missing PREEXIST_SD_TARGET"));
     assert_eq!(
         (edb_sd_target.balance, edb_sd_target.nonce),
         (U256::from(5_000u64), 0)
     );
     assert_eq!(
-        (rocks_sd_target.balance, rocks_sd_target.nonce),
+        (serial_mpt_sd_target.balance, serial_mpt_sd_target.nonce),
         (U256::from(5_000u64), 0)
     );
     assert_eq!(
@@ -3085,7 +3085,7 @@ async fn run_full_stack_fork_suite(is_osaka: bool) {
     // ------------------------------------------------------------------------
     // 7 Adversarial Witness Corruption Attacks (100% fail-closed `Err`!)
     // ------------------------------------------------------------------------
-    let b3_witness = rocks_bc
+    let b3_witness = serial_mpt_bc
         .generate_witness_for_blocks(std::slice::from_ref(&b3))
         .await
         .unwrap_or_else(|e| panic!("{fork_label} B3 witness: {e}"));
@@ -3296,7 +3296,7 @@ async fn p0c6_full_stack_prague_and_osaka_ethrex_guest_revm_parity_and_witness_a
 
 // ============================================================================
 // TEST 3: Amsterdam (`EIP-7928 BAL`) 4-Way Parity (`EthrexDB v6` BAL ≡
-//         `RocksDB` BAL ≡ `RocksDB` Sequential ≡ `ethrex-guest` Stateless)
+//         `in-memory MPT` BAL ≡ `in-memory MPT` Sequential ≡ `ethrex-guest` Stateless)
 //         + Negative BAL Tampering
 // ============================================================================
 
@@ -3378,7 +3378,7 @@ async fn p0c6_amsterdam_bal_four_way_parity_and_negative_tampering() {
 
     // Build 3 Amsterdam blocks with real EIP-7928 BlockAccessLists!
     let builder_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("ams builder tempdir: {e}"));
-    let mut builder_store = open_rocksdb_cold_store(builder_dir.path());
+    let mut builder_store = open_memory_cold_store(builder_dir.path());
     builder_store
         .add_initial_state(genesis.clone())
         .await
@@ -3543,8 +3543,8 @@ async fn p0c6_amsterdam_bal_four_way_parity_and_negative_tampering() {
 
     // 4 Independent Amsterdam Execution Paths:
     // (1) EthrexDB v6 parallel BAL (`add_block_pipeline_bal`)
-    // (2) RocksDB parallel BAL (`add_block_pipeline_bal`)
-    // (3) RocksDB cold sequential (`add_block`, no BAL hint)
+    // (2) in-memory MPT parallel BAL (`add_block_pipeline_bal`)
+    // (3) in-memory MPT cold sequential (`add_block`, no BAL hint)
     // (4) `ethrex-guest` stateless (`execute_blocks` + `validate_blocks_statelessly`)
     let edb_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("ams edb tempdir: {e}"));
     let (mut edb_store, _edb_backend) = open_ethrexdb_store(edb_dir.path());
@@ -3554,23 +3554,23 @@ async fn p0c6_amsterdam_bal_four_way_parity_and_negative_tampering() {
         .unwrap_or_else(|e| panic!("ams edb genesis: {e}"));
     let edb_bc = build_optimized_blockchain(edb_store.clone());
 
-    let rocks_bal_dir =
-        tempfile::tempdir().unwrap_or_else(|e| panic!("ams rocks_bal tempdir: {e}"));
-    let mut rocks_bal_store = open_rocksdb_cold_store(rocks_bal_dir.path());
-    rocks_bal_store
+    let serial_mpt_bal_dir =
+        tempfile::tempdir().unwrap_or_else(|e| panic!("ams serial_mpt_bal tempdir: {e}"));
+    let mut serial_mpt_bal_store = open_memory_cold_store(serial_mpt_bal_dir.path());
+    serial_mpt_bal_store
         .add_initial_state(genesis.clone())
         .await
-        .unwrap_or_else(|e| panic!("ams rocks_bal genesis: {e}"));
-    let rocks_bal_bc = build_optimized_blockchain(rocks_bal_store.clone());
+        .unwrap_or_else(|e| panic!("ams serial_mpt_bal genesis: {e}"));
+    let serial_mpt_bal_bc = build_optimized_blockchain(serial_mpt_bal_store.clone());
 
-    let rocks_seq_dir =
-        tempfile::tempdir().unwrap_or_else(|e| panic!("ams rocks_seq tempdir: {e}"));
-    let mut rocks_seq_store = open_rocksdb_cold_store(rocks_seq_dir.path());
-    rocks_seq_store
+    let serial_mpt_seq_dir =
+        tempfile::tempdir().unwrap_or_else(|e| panic!("ams serial_mpt_seq tempdir: {e}"));
+    let mut serial_mpt_seq_store = open_memory_cold_store(serial_mpt_seq_dir.path());
+    serial_mpt_seq_store
         .add_initial_state(genesis.clone())
         .await
-        .unwrap_or_else(|e| panic!("ams rocks_seq genesis: {e}"));
-    let rocks_seq_bc = build_cold_serial_blockchain(rocks_seq_store.clone());
+        .unwrap_or_else(|e| panic!("ams serial_mpt_seq genesis: {e}"));
+    let serial_mpt_seq_bc = build_cold_serial_blockchain(serial_mpt_seq_store.clone());
 
     let expected_tx_counts = [5usize, 3, 3];
     let mut all_ams_expected_receipts: Vec<Vec<Receipt>> = Vec::with_capacity(3);
@@ -3594,38 +3594,38 @@ async fn p0c6_amsterdam_bal_four_way_parity_and_negative_tampering() {
             .unwrap_or_else(|e| panic!("ams edb FCU AB{num}: {e}"));
         edb_bc.flat_state_cache().settle();
 
-        let rocks_bal_ret = rocks_bal_bc
+        let serial_mpt_bal_ret = serial_mpt_bal_bc
             .add_block_pipeline_bal(decode_fresh_block(blk), Some(Arc::new(bal.clone())))
-            .unwrap_or_else(|e| panic!("ams rocks BAL AB{num}: {e}"));
+            .unwrap_or_else(|e| panic!("ams serial_mpt BAL AB{num}: {e}"));
         assert!(
-            rocks_bal_ret.is_none(),
-            "RocksDB Amsterdam AB{num} must accept valid parallel BAL"
+            serial_mpt_bal_ret.is_none(),
+            "in-memory MPT Amsterdam AB{num} must accept valid parallel BAL"
         );
-        apply_fork_choice_with_deep_reorg(&rocks_bal_bc, blk.hash(), parent, genesis_hash)
+        apply_fork_choice_with_deep_reorg(&serial_mpt_bal_bc, blk.hash(), parent, genesis_hash)
             .await
-            .unwrap_or_else(|e| panic!("ams rocks BAL FCU AB{num}: {e}"));
-        rocks_bal_bc.flat_state_cache().settle();
+            .unwrap_or_else(|e| panic!("ams serial_mpt BAL FCU AB{num}: {e}"));
+        serial_mpt_bal_bc.flat_state_cache().settle();
 
-        rocks_seq_bc
+        serial_mpt_seq_bc
             .add_block(decode_fresh_block(blk))
-            .unwrap_or_else(|e| panic!("ams rocks seq AB{num}: {e}"));
-        apply_fork_choice_with_deep_reorg(&rocks_seq_bc, blk.hash(), parent, genesis_hash)
+            .unwrap_or_else(|e| panic!("ams serial_mpt seq AB{num}: {e}"));
+        apply_fork_choice_with_deep_reorg(&serial_mpt_seq_bc, blk.hash(), parent, genesis_hash)
             .await
-            .unwrap_or_else(|e| panic!("ams rocks seq FCU AB{num}: {e}"));
+            .unwrap_or_else(|e| panic!("ams serial_mpt seq FCU AB{num}: {e}"));
 
-        // Receipts & checkpoint parity across EthrexDB BAL, RocksDB BAL, RocksDB seq!
+        // Receipts & checkpoint parity across EthrexDB BAL, in-memory MPT BAL, in-memory MPT seq!
         let r_edb = edb_store
             .get_receipts_for_block(&blk.hash())
             .await
             .unwrap_or_else(|e| panic!("ams edb rcpts AB{num}: {e}"));
-        let r_rbal = rocks_bal_store
+        let r_rbal = serial_mpt_bal_store
             .get_receipts_for_block(&blk.hash())
             .await
-            .unwrap_or_else(|e| panic!("ams rocks_bal rcpts AB{num}: {e}"));
-        let r_rseq = rocks_seq_store
+            .unwrap_or_else(|e| panic!("ams serial_mpt_bal rcpts AB{num}: {e}"));
+        let r_rseq = serial_mpt_seq_store
             .get_receipts_for_block(&blk.hash())
             .await
-            .unwrap_or_else(|e| panic!("ams rocks_seq rcpts AB{num}: {e}"));
+            .unwrap_or_else(|e| panic!("ams serial_mpt_seq rcpts AB{num}: {e}"));
         assert_eq!(r_edb.len(), expected_tx_counts[idx]);
         assert!(
             r_edb.iter().all(|r| r.succeeded),
@@ -3633,11 +3633,11 @@ async fn p0c6_amsterdam_bal_four_way_parity_and_negative_tampering() {
         );
         assert_eq!(
             r_edb, r_rbal,
-            "AB{num}: EthrexDB BAL != RocksDB BAL receipts"
+            "AB{num}: EthrexDB BAL != in-memory MPT BAL receipts"
         );
         assert_eq!(
             r_edb, r_rseq,
-            "AB{num}: EthrexDB BAL != RocksDB seq receipts"
+            "AB{num}: EthrexDB BAL != in-memory MPT seq receipts"
         );
 
         // Non-vacuous Amsterdam BAL content + EIP-7778 pre-refund block gas assertions!
@@ -3723,7 +3723,7 @@ async fn p0c6_amsterdam_bal_four_way_parity_and_negative_tampering() {
         parent = blk.hash();
     }
 
-    // Verify exact post-state storage across EthrexDB BAL, RocksDB BAL, and RocksDB sequential at AB3!
+    // Verify exact post-state storage across EthrexDB BAL, in-memory MPT BAL, and in-memory MPT sequential at AB3!
     for &(addr, slot, expected) in &[
         (AMS_STORAGE_ADDR, 1u64, U256::from(0x4444u64)),
         (AMS_STORAGE_ADDR, 2, U256::from(0x5555u64)),
@@ -3744,13 +3744,13 @@ async fn p0c6_amsterdam_bal_four_way_parity_and_negative_tampering() {
             .get_storage_at(3, addr, key)
             .unwrap_or_else(|e| panic!("ams edb slot: {e}"))
             .unwrap_or_default();
-        let rb_v = rocks_bal_store
+        let rb_v = serial_mpt_bal_store
             .get_storage_at(3, addr, key)
-            .unwrap_or_else(|e| panic!("ams rocks_bal slot: {e}"))
+            .unwrap_or_else(|e| panic!("ams serial_mpt_bal slot: {e}"))
             .unwrap_or_default();
-        let rs_v = rocks_seq_store
+        let rs_v = serial_mpt_seq_store
             .get_storage_at(3, addr, key)
-            .unwrap_or_else(|e| panic!("ams rocks_seq slot: {e}"))
+            .unwrap_or_else(|e| panic!("ams serial_mpt_seq slot: {e}"))
             .unwrap_or_default();
         assert_eq!(
             (e_v, rb_v, rs_v),
@@ -3765,7 +3765,7 @@ async fn p0c6_amsterdam_bal_four_way_parity_and_negative_tampering() {
         .iter()
         .map(|(_, bal)| Some(bal.clone()))
         .collect();
-    let batch_w = rocks_seq_bc
+    let batch_w = serial_mpt_seq_bc
         .generate_witness_for_blocks(&all_ams_blocks)
         .await
         .unwrap_or_else(|e| panic!("ams batch witness: {e}"));
@@ -3787,7 +3787,7 @@ async fn p0c6_amsterdam_bal_four_way_parity_and_negative_tampering() {
 
     // Negative Amsterdam BAL Tampering #1: Mutate `header.block_access_list_hash` in stateless guest -> MUST fail!
     let (ab3, _) = &built_blocks[2];
-    let ab3_w = rocks_seq_bc
+    let ab3_w = serial_mpt_seq_bc
         .generate_witness_for_blocks(std::slice::from_ref(ab3))
         .await
         .unwrap_or_else(|e| panic!("ab3 witness: {e}"));
@@ -3813,7 +3813,7 @@ async fn p0c6_amsterdam_bal_four_way_parity_and_negative_tampering() {
     // Negative Amsterdam BAL Tampering #2 + Isolated EIP-7778 Refund Check:
     // Build AB4 wiping existing non-zero slot 1 (`0x4444 -> 0`, ZERO EIP-8037 state gas so
     // `header.gas_used - receipt.cumulative_gas_used == header.gas_used / 5` isolates EIP-7778 strictly!),
-    // tamper its BAL and verify fail-closed rejection on BOTH EthrexDB v6 & RocksDB, then
+    // tamper its BAL and verify fail-closed rejection on BOTH EthrexDB v6 & in-memory MPT, then
     // import pristine AB4 + orig_bal proving clean recovery to height 4!
     let ab4_tpl = create_payload(
         &make_payload_args(
@@ -3875,28 +3875,31 @@ async fn p0c6_amsterdam_bal_four_way_parity_and_negative_tampering() {
         ),
         "EthrexDB v6 tampered BAL: expected inline BAL storage mismatch error, got {edb_tamper_err:?}"
     );
-    let rocks_tamper_err = rocks_bal_bc
+    let serial_mpt_tamper_err = serial_mpt_bal_bc
         .add_block_pipeline_bal(decode_fresh_block(&ab4), Some(tampered_bal_arc))
-        .expect_err("RocksDB MUST reject tampered Amsterdam BAL!");
+        .expect_err("in-memory MPT MUST reject tampered Amsterdam BAL!");
     assert!(
         matches!(
-            &rocks_tamper_err,
+            &serial_mpt_tamper_err,
             ChainError::EvmError(EvmError::Custom(msg))
                 if msg.contains("BAL validation failed") && msg.contains("storage slot 1 mismatch")
         ),
-        "RocksDB tampered BAL: expected inline BAL storage mismatch error, got {rocks_tamper_err:?}"
+        "in-memory MPT tampered BAL: expected inline BAL storage mismatch error, got {serial_mpt_tamper_err:?}"
     );
     edb_bc.flat_state_cache().settle();
-    rocks_bal_bc.flat_state_cache().settle();
+    serial_mpt_bal_bc.flat_state_cache().settle();
     assert_eq!(edb_bc.flat_state_cache().tip(), Some(ab3.hash()));
-    assert_eq!(rocks_bal_bc.flat_state_cache().tip(), Some(ab3.hash()));
+    assert_eq!(serial_mpt_bal_bc.flat_state_cache().tip(), Some(ab3.hash()));
     assert_eq!(
         edb_store
             .verify_inline_merkle_v2()
             .unwrap_or_else(|e| panic!("post-tamper verify: {e}")),
         Some(ab3.header.state_root)
     );
-    for (label, store) in [("EthrexDB", &edb_store), ("RocksDB", &rocks_bal_store)] {
+    for (label, store) in [
+        ("EthrexDB", &edb_store),
+        ("in-memory MPT", &serial_mpt_bal_store),
+    ] {
         assert_eq!(
             store
                 .get_latest_block_number()
@@ -3940,7 +3943,7 @@ async fn p0c6_amsterdam_bal_four_way_parity_and_negative_tampering() {
         );
     }
 
-    // Recovery proof: both EthrexDB v6 and RocksDB cleanly import pristine AB4 + orig_bal to height 4!
+    // Recovery proof: both EthrexDB v6 and in-memory MPT cleanly import pristine AB4 + orig_bal to height 4!
     let orig_bal_arc = Arc::new(orig_bal);
     assert!(
         edb_bc
@@ -3963,17 +3966,20 @@ async fn p0c6_amsterdam_bal_four_way_parity_and_negative_tampering() {
     );
 
     assert!(
-        rocks_bal_bc
+        serial_mpt_bal_bc
             .add_block_pipeline_bal(decode_fresh_block(&ab4), Some(orig_bal_arc))
-            .unwrap_or_else(|e| panic!("RocksDB recovery AB4 failed: {e}"))
+            .unwrap_or_else(|e| panic!("in-memory MPT recovery AB4 failed: {e}"))
             .is_none()
     );
-    apply_fork_choice_with_deep_reorg(&rocks_bal_bc, ab4.hash(), ab3.hash(), genesis_hash)
+    apply_fork_choice_with_deep_reorg(&serial_mpt_bal_bc, ab4.hash(), ab3.hash(), genesis_hash)
         .await
-        .unwrap_or_else(|e| panic!("RocksDB recovery FCU AB4: {e}"));
-    rocks_bal_bc.flat_state_cache().settle();
+        .unwrap_or_else(|e| panic!("in-memory MPT recovery FCU AB4: {e}"));
+    serial_mpt_bal_bc.flat_state_cache().settle();
 
-    for (label, store) in [("EthrexDB", &edb_store), ("RocksDB", &rocks_bal_store)] {
+    for (label, store) in [
+        ("EthrexDB", &edb_store),
+        ("in-memory MPT", &serial_mpt_bal_store),
+    ] {
         assert_eq!(
             store
                 .get_latest_block_number()

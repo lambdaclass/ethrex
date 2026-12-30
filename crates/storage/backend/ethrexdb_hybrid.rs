@@ -4,8 +4,7 @@
 //! Snap sync builds a scratch trie and streams verified state into a staged
 //! Format v6 database. Headers, bodies, receipts, and metadata live behind the
 //! zero-overhead [`crate::backend::chain_history::ChainHistoryStore`] trait boundary
-//! (defaulting to [`crate::backend::chain_history::RocksDbChainHistory`] with static dispatch;
-//! see `docs/developers/storage/rocksdb_removal_plan.md` for Stage 2 pure-Rust replacement).
+//! (defaulting to the pure-Rust [`crate::backend::pure_rust_history::EthrexDbChainHistory`]).
 //! Linux uses buffered io_uring by default. Set `ETHREXDB_IO_BACKEND` to
 //! `uring-direct` or `posix` to override it.
 
@@ -34,17 +33,16 @@ use crate::api::{
     BulkAccountIter, CanonicalCheckpointAdvance, CanonicalCheckpointOutcome,
     CanonicalCheckpointRequest, ExtendedBlocksSource, ExtendedBlocksVisitor, FlatStateSlotOpener,
     InlineMerkleV2PrefetchHandle, InlineMerkleV2PreviewBranch, InlineMerkleV2Session,
-    PinnedSliceResult, PrefixResult, PreviewChainBlock, RocksDbStats, SaveHotPagesOutcome,
+    PinnedSliceResult, PrefixResult, PreviewChainBlock, SaveHotPagesOutcome,
     ShardedBulkLoadSession, ShardedFlatStateSource, SpeculativeBatchResult, SstFilterProbe,
-    StagedInlineMerkleV2Pivot, StorageBackend, StorageLockedView, StorageReadView,
+    StagedInlineMerkleV2Pivot, StorageBackend, StorageLockedView, StorageReadView, StorageStats,
     StorageWriteBatch, V2BranchGuard, V2BranchLock, V2CommitOutput, V2PreviewBlockRoots,
 };
-use crate::backend::chain_history::{CHAIN_HISTORY_TABLES, ChainHistoryStore, RocksDbChainHistory};
+use crate::backend::chain_history::{CHAIN_HISTORY_TABLES, ChainHistoryStore};
 use crate::backend::ira_arena::{
     IraArenaConfig, IraPinMetrics, IraReadArena, ira_arena_enabled, ira_telemetry_enabled,
 };
-#[cfg(test)]
-use crate::backend::rocksdb::RocksDBBackend;
+use crate::backend::pure_rust_history::{EthrexDbChainHistory, HistorySnapshot};
 use crate::error::StoreError;
 use crate::store::{FLUSHED_UPTO_KEY, chain_data_key, decode_block_number};
 use crate::utils::ChainDataIndex;
@@ -250,9 +248,9 @@ struct PivotInstallManifest {
     prev_state_root: [u8; 32],
     #[serde(default = "default_true")]
     has_prev: bool,
-    /// RocksDB durable canonical `(block_number, block_hash)` observed immediately before this
+    /// chain history durable canonical `(block_number, block_hash)` observed immediately before this
     /// pivot installation was staged. Used to reject false "committed" classification when a
-    /// recovery pivot targets an already-canonical ancestor and fails before rewinding RocksDB.
+    /// recovery pivot targets an already-canonical ancestor and fails before rewinding chain history.
     #[serde(default)]
     pre_install_rocks_head: Option<(u64, [u8; 32])>,
 }
@@ -500,6 +498,10 @@ fn remove_pivot_recovery_files(
     fsync_dir(dir)
 }
 
+/// How long [`safe_remove_prev_state_backup`] waits for somebody else's lock.
+#[cfg(unix)]
+const PREV_STATE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Safely removes an orphaned or superseded `ethrexdb.dat.prev` backup only after proving it is a
 /// non-symlinked regular file (not an active same-process `LOCK` inode) and either matches
 /// `expected_self_inode` (our own live active state hard link whose `flock` is held by this
@@ -512,7 +514,7 @@ fn safe_remove_prev_state_backup(
     if !path_try_exists(prev_path, "stat previous state backup before removal")? {
         return Ok(());
     }
-    let (mut f, meta) = open_regular_nofollow_lock_safe(
+    let (mut f, mut meta) = open_regular_nofollow_lock_safe(
         prev_path,
         false,
         false,
@@ -532,13 +534,22 @@ fn safe_remove_prev_state_backup(
         #[cfg(unix)]
         {
             use rustix::fs::{FlockOperation, flock};
-            flock(&f, FlockOperation::NonBlockingLockExclusive).map_err(|e| {
-                StoreError::Custom(format!(
-                    "refusing to remove actively locked file at previous state backup {}: {e}",
-                    prev_path.display()
-                ))
-            })?;
+            // Something may hold the lock for a moment: a read-only mount that inspects the
+            // datadir, or a process that is just being spawned and inherited our own descriptor.
+            // That must not fail the last step of a snap sync.
+            let started = std::time::Instant::now();
+            while let Err(e) = flock(&f, FlockOperation::NonBlockingLockExclusive) {
+                if e != rustix::io::Errno::WOULDBLOCK || started.elapsed() > PREV_STATE_LOCK_WAIT {
+                    return Err(StoreError::Custom(format!(
+                        "refusing to remove actively locked file at previous state backup {}: {e}",
+                        prev_path.display()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
+        // Its holder may have changed it before it let go of the lock.
+        meta = f.metadata()?;
         if meta.len() >= 8 {
             use std::io::Read as _;
             let mut magic = [0u8; 8];
@@ -554,6 +565,23 @@ fn safe_remove_prev_state_backup(
                     prev_path.display()
                 )));
             }
+        }
+    }
+    // The checks were made on the open file, and the removal goes by the path. Another file may have
+    // taken that path meanwhile.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let same = match std::fs::symlink_metadata(prev_path) {
+            Ok(now) => now.is_file() && (now.dev(), now.ino()) == (meta.dev(), meta.ino()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        if !same {
+            return Err(StoreError::Custom(format!(
+                "refusing to remove previous state backup {}: another file took its place",
+                prev_path.display()
+            )));
         }
     }
     remove_file_if_exists(prev_path)?;
@@ -966,7 +994,7 @@ fn is_pivot_manifest_committed<H: ChainHistoryStore>(
 }
 
 /// Inspects any on-disk pivot installation manifest. Returns `Ok(true)` when no uncommitted pivot
-/// installation is active (cleaning up a stranded manifest + `.prev` backup if RocksDB already
+/// installation is active (cleaning up a stranded manifest + `.prev` backup if chain history already
 /// committed the pivot or a canonical descendant), or `Ok(false)` when an uncommitted pivot
 /// installation is genuinely still in progress.
 fn path_try_exists(path: &Path, context: &str) -> Result<bool, StoreError> {
@@ -1179,7 +1207,7 @@ fn recover_incomplete_pivot_installation<H: ChainHistoryStore>(
             target_block = manifest.target_block_number,
             target_hash = %target_hash,
             phase = %manifest.phase,
-            "Recovering completed pivot installation: RocksDB and live ethrexdb.dat reached target; keeping new ethrexdb.dat"
+            "Recovering completed pivot installation: chain history and live ethrexdb.dat reached target; keeping new ethrexdb.dat"
         );
         return remove_pivot_recovery_files(dir, None, || {});
     }
@@ -1189,7 +1217,7 @@ fn recover_incomplete_pivot_installation<H: ChainHistoryStore>(
         target_hash = %target_hash,
         rocks_head = ?history_head,
         phase = %manifest.phase,
-        "Recovering incomplete pivot installation: RocksDB did not reach target; restoring previous ethrexdb generation"
+        "Recovering incomplete pivot installation: chain history did not reach target; restoring previous ethrexdb generation"
     );
     let expected_prev = BlockId {
         number: manifest.prev_block_number,
@@ -3215,7 +3243,7 @@ fn probe_dir_writable(dir: &Path, label: &str) -> Result<(), StoreError> {
 }
 
 /// Returns normalized external CodeSlab paths (from BOTH `ETHREXDB_CODE_SLAB_PATH` AND any
-/// previously persisted external binding in RocksDB `MISC_VALUES`) plus their `.cidx` and
+/// previously persisted external binding in chain history `MISC_VALUES`) plus their `.cidx` and
 /// `.cidx.tmp` sibling index paths, so CLI preflight can reject collisions with
 fn is_directory_form_path_str(raw: &str) -> bool {
     raw.is_empty()
@@ -3563,7 +3591,7 @@ fn advance_code_slab_digest_from_fd(
 }
 
 /// Reads a single metadata value strictly read-only from whichever chain-history backend
-/// (`RocksDbChainHistory` or pure-Rust `EthrexDbChainHistory`) exists inside `datadir`.
+/// (`EthrexDbChainHistory` or pure-Rust `EthrexDbChainHistory`) exists inside `datadir`.
 fn read_history_metadata_value_readonly(
     datadir: &Path,
     table: &'static str,
@@ -3575,7 +3603,9 @@ fn read_history_metadata_value_readonly(
             datadir.display()
         ))
     })? {
-        return RocksDbChainHistory::read_metadata_value_readonly(datadir, table, key);
+        return Err(StoreError::Custom(
+            "legacy RocksDB datadir requires a fresh sync".into(),
+        ));
     }
     if datadir
         .join(crate::backend::pure_rust_history::CHAIN_HISTORY_SUBDIR)
@@ -3606,7 +3636,7 @@ pub(crate) fn configured_external_code_slab_paths_with_config_opts(
     skip_persisted: bool,
 ) -> Result<Vec<PathBuf>, StoreError> {
     if skip_persisted {
-        return configured_external_code_slab_paths_for_opts::<RocksDbChainHistory>(
+        return configured_external_code_slab_paths_for_opts::<EthrexDbChainHistory>(
             datadir,
             cfg.code_slab_path.as_deref(),
             true,
@@ -3633,7 +3663,7 @@ pub(crate) fn configured_external_code_slab_paths_with_config_opts(
             crate::backend::pure_rust_history::EthrexDbChainHistory,
         >(datadir, cfg.code_slab_path.as_deref(), false);
     }
-    configured_external_code_slab_paths_for_opts::<RocksDbChainHistory>(
+    configured_external_code_slab_paths_for_opts::<EthrexDbChainHistory>(
         datadir,
         cfg.code_slab_path.as_deref(),
         false,
@@ -4785,7 +4815,6 @@ pub(crate) fn inspect_ethrexdb_head_read_only(
 }
 
 enum ReadonlyHistory {
-    Rocks(RocksDbChainHistory),
     PureRust(PathBuf),
 }
 
@@ -4795,7 +4824,6 @@ impl ReadonlyHistory {
         manifest: &PivotInstallManifest,
     ) -> Result<bool, StoreError> {
         match self {
-            Self::Rocks(rocks) => is_pivot_manifest_committed(rocks, manifest),
             Self::PureRust(datadir) => Ok(
                 crate::backend::pure_rust_history::EthrexDbChainHistory::read_metadata_snapshot_readonly(
                     datadir,
@@ -4812,7 +4840,6 @@ impl ReadonlyHistory {
         live: BlockId,
     ) -> Result<bool, StoreError> {
         match self {
-            Self::Rocks(rocks) => is_durable_past_pivot(rocks, manifest, live),
             Self::PureRust(datadir) => Ok(
                 crate::backend::pure_rust_history::EthrexDbChainHistory::read_metadata_snapshot_readonly(
                     datadir,
@@ -4833,8 +4860,9 @@ fn open_history_readonly(datadir: &Path) -> Result<Option<ReadonlyHistory>, Stor
         ))
     })?;
     if has_current {
-        return RocksDbChainHistory::open_read_only(datadir)
-            .map(|rocks| Some(ReadonlyHistory::Rocks(rocks)));
+        return Err(StoreError::Custom(
+            "legacy RocksDB datadir requires a fresh sync".into(),
+        ));
     }
     let pure_hist_dir = datadir.join(crate::backend::pure_rust_history::CHAIN_HISTORY_SUBDIR);
     let has_pure_rust_history = pure_hist_dir.try_exists().map_err(|e| {
@@ -6038,7 +6066,7 @@ fn open_existing_database_with_mode(
 }
 
 /// Retained pre-pivot live database handle and its conservative `sealed_rollback_floor` while
-/// a staged pivot installation is pending RocksDB canonical publication.
+/// a staged pivot installation is pending chain history canonical publication.
 ///
 /// Only populated when `.prev` was created by hard-linking `ethrexdb.dat` (so `store`'s open
 /// file descriptor references the exact restored inode on rollback, never an unlinked file).
@@ -6325,7 +6353,7 @@ pub type SnapshotOpenHook = Arc<dyn Fn(ethrex_common::H256) + Send + Sync>;
 
 static NEXT_HYBRID_BACKEND_ID: AtomicU64 = AtomicU64::new(1);
 
-pub struct EthrexDbHybridBackend<H: ChainHistoryStore = RocksDbChainHistory> {
+pub struct EthrexDbHybridBackend<H: ChainHistoryStore = EthrexDbChainHistory> {
     backend_instance_id: u64,
     dir: PathBuf,
     /// Opaque per-instance ownership token verified before finalizing a [`EthrexDbShardedBulkSession`]
@@ -6384,7 +6412,7 @@ pub struct EthrexDbHybridBackend<H: ChainHistoryStore = RocksDbChainHistory> {
     /// cleanly on error.
     ckpt_lock: Mutex<()>,
     /// Shared Format v2 branch-mutation and canonical-publication lock. Serializes execution,
-    /// reconciliation, rollback, FCU canonical RocksDB commits, and checkpoint target selection.
+    /// reconciliation, rollback, FCU canonical chain history commits, and checkpoint target selection.
     v2_branch_lock: V2BranchLock,
     /// Target block number of the currently in-flight `checkpoint_through` (0 when idle).
     /// Combined with `durable_head().block.number` and `sealed_rollback_floor`, this keeps
@@ -6416,7 +6444,7 @@ pub struct EthrexDbHybridBackend<H: ChainHistoryStore = RocksDbChainHistory> {
     #[cfg(any(test, feature = "testing"))]
     snapshot_open_hook: Mutex<Option<SnapshotOpenHook>>,
     /// Retained pre-pivot `Arc<EthrexStateStore>` + `sealed_rollback_floor` while a hard-linked
-    /// staged pivot installation is pending RocksDB canonical publication.
+    /// staged pivot installation is pending chain history canonical publication.
     /// Leaf lock: never acquire any other lock while holding `pending_prev_store`.
     pending_prev_store: Mutex<Option<PendingPrevStore>>,
     ira_pins: Arc<IraPinMetrics>,
@@ -6446,6 +6474,9 @@ pub struct EthrexDbHybridBackend<H: ChainHistoryStore = RocksDbChainHistory> {
     /// backends. Declared LAST so `history` and `state_store` close BEFORE the OS lock is
     /// released, and propagated to escaping read views, read-only handles, and staging sessions.
     _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// The last block this process appended to the L2 journal. Only this one can be dropped from
+    /// it again, and only until it is canonical.
+    last_journaled: Mutex<Option<BlockId>>,
 }
 
 impl<H: ChainHistoryStore> Drop for EthrexDbHybridBackend<H> {
@@ -6567,12 +6598,7 @@ fn next_ira_cold_recommended(
     }
 }
 
-/// Opt-in 100% pure-Rust EthrexDB backend pairing EthrexDB v6 live state & `CodeSlab` with
-/// [`crate::backend::pure_rust_history::EthrexDbChainHistory`] (zero RocksDB files or C++ calls).
-///
-/// The default [`EthrexDbHybridBackend`] continues to use `RocksDbChainHistory` in Stage 2b so
-/// existing production/Labs datadirs keep the RocksDB sidecar layout until Stage 3 cutover (while
-/// sharing the generic `CodeSlab` durability-floor metadata and validation hardening).
+/// EthrexDB v6 with pure-Rust chain history.
 pub type EthrexDbPureRustBackend =
     EthrexDbHybridBackend<crate::backend::pure_rust_history::EthrexDbChainHistory>;
 
@@ -6597,10 +6623,10 @@ impl EthrexDbPureRustBackend {
     }
 }
 
-impl EthrexDbHybridBackend<RocksDbChainHistory> {
+impl EthrexDbHybridBackend<HistorySnapshot> {
     /// Opens an existing EthrexDB hybrid datadir strictly read-only (`O_RDONLY` +
     /// `flock(LOCK_SH | LOCK_NB)` on `ethrexdb.dat` and `ethrexdb.code`, plus
-    /// `RocksDbChainHistory::open_read_only`).
+    /// `EthrexDbChainHistory::open_read_only`).
     ///
     /// Multiple processes can mount the same datadir concurrently with zero copies while failing
     /// closed immediately if a live writer holds `LOCK_EX`. Zero bytes are ever written to disk.
@@ -6639,7 +6665,7 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
             )));
         }
 
-        let history = Arc::new(RocksDbChainHistory::open_read_only(&dir)?);
+        let history = Arc::new(HistorySnapshot::open(&dir)?);
         let requested_io_mode = EthrexDbIoMode::from_env_and_config(ethrexdb_cfg)?;
         let (queue_depth, workers) = resolve_uring_params(ethrexdb_cfg.workers);
 
@@ -6958,9 +6984,11 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
             #[cfg(any(test, feature = "testing"))]
             state_snapshots_opened: AtomicU64::new(0),
             _datadir_lock: Some(datadir_lock),
+            last_journaled: Mutex::new(None),
         })
     }
-
+}
+impl EthrexDbHybridBackend<EthrexDbChainHistory> {
     pub fn open(path: impl AsRef<Path>, block_cache_size: usize) -> Result<Self, StoreError> {
         Self::open_with_config(
             path,
@@ -6987,7 +7015,7 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
     ) -> Result<Self, StoreError> {
         let path = path.as_ref();
         let history_block_cache_size = 8 * 1024 * 1024;
-        let history = Arc::new(RocksDbChainHistory::open_archival_sidecar(
+        let history = Arc::new(EthrexDbChainHistory::open_archival_sidecar(
             path,
             history_block_cache_size,
         )?);
@@ -7165,7 +7193,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
     fn open_with_unsealed_limits(
         path: &Path,
         history: Arc<H>,
-        history_block_cache_size: usize,
+        _history_block_cache_size: usize,
         code_slab_env: Option<String>,
         env_code_slab_path_raw: Option<String>,
         ethrexdb_cfg: &crate::store::EthrexDbConfig,
@@ -7275,8 +7303,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         // the internal rollback floor never drift apart with hidden pending-sealed overlays.
         let async_ckpt = false;
         // Always disable automatic speculative checkpointing in the hybrid backend so EthrexDB's
-        // durable base can NEVER advance ahead of RocksDB's durable canonical metadata/code or
-        // bypass explicit CodeSlab + RocksDB WAL fsync barriers.
+        // durable base can NEVER advance ahead of chain history's durable canonical metadata/code or
+        // bypass explicit CodeSlab + chain history WAL fsync barriers.
         let auto_ckpt = false;
         // Keep the unsealed rollback window at the full ring capacity (`ring_capacity - 1`) so
         // speculative execution never seals overlays early and FCU's checkpoint lag always stays
@@ -8238,11 +8266,6 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         }
 
         let head = state_store.database().head_block();
-        let (rocks_hot_cache_bytes, rocks_cold_cache_bytes) =
-            crate::backend::rocksdb::archival_sidecar_block_cache_bytes(
-                history_block_cache_size,
-                detected_mem,
-            );
         info!(
             path = %state_path.display(),
             format_major = state_store.database().format_major(),
@@ -8256,8 +8279,6 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             eff_row_bytes,
             eff_og_bytes,
             storage_row_cache_bytes = ?storage_row_cache_bytes,
-            rocks_hot_cache_bytes,
-            rocks_cold_cache_bytes,
             async_ckpt,
             checkpoint_lag,
             pin_base_snapshot,
@@ -8349,6 +8370,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             #[cfg(any(test, feature = "testing"))]
             state_snapshots_opened: AtomicU64::new(0),
             _datadir_lock: None,
+            last_journaled: Mutex::new(None),
         })
     }
 
@@ -8530,7 +8552,13 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             )));
         }
         self.check_rollback_keeps_checkpoint_target(parent_block_number, parent_block_hash)?;
-        let rolled = store.rollback_to_block(expected_parent).map_err(|e| {
+        let rolled = if store.block_journal().is_some() {
+            self.check_rollback_keeps_journaled_blocks(store, parent_block_number)?;
+            store.rollback_l2_to_block(expected_parent)
+        } else {
+            store.rollback_to_block(expected_parent)
+        }
+        .map_err(|e| {
             StoreError::Custom(format!(
                 "ethrexdb v2 parent mismatch (db head={} blk={} hash={}; requested={} blk={} hash={}): {e}",
                 current_head.state_root,
@@ -8550,6 +8578,44 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             "Rolled back ethrexdb v2 head to common ancestor for reorg"
         );
         Ok(rolled)
+    }
+
+    /// Fails if going back to block `target_number` would drop a block from the L2 journal that
+    /// may have been acknowledged. EthrexDB's own rollback drops whatever is above the target.
+    ///
+    /// The only one that wasn't for sure is the last one, if this process appended it and it isn't
+    /// canonical. A block found in the journal at startup is not: it may have been published right
+    /// before a crash, so failing to replay it must not lose it.
+    fn check_rollback_keeps_journaled_blocks(
+        &self,
+        store: &EthrexStateStore,
+        target_number: u64,
+    ) -> Result<(), StoreError> {
+        let Some(tip) = store.block_journal().and_then(|journal| journal.head()) else {
+            return Ok(());
+        };
+        if tip.number <= target_number {
+            return Ok(());
+        }
+        let last_journaled = *self
+            .last_journaled
+            .lock()
+            .map_err(|_| StoreError::LockError)?;
+        let is_only_block_above = tip.number == target_number.saturating_add(1);
+        let is_canonical = self
+            .history
+            .begin_read()?
+            .get(CANONICAL_BLOCK_HASHES, &tip.number.to_le_bytes())?
+            .map(|hash| ethrex_common::H256::decode(&hash))
+            .transpose()?
+            .is_some_and(|hash| hash.0 == tip.hash.0);
+        if is_only_block_above && !is_canonical && last_journaled == Some(tip) {
+            return Ok(());
+        }
+        Err(StoreError::Custom(format!(
+            "rolling back to block {target_number} would drop blocks up to {} ({}) from the L2 journal, and they may have been published",
+            tip.number, tip.hash
+        )))
     }
 
     /// Takes the branch lock, unless this thread holds it, when making the parent the head
@@ -9003,7 +9069,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         Ok(held.then_some(hash))
     }
 
-    /// Reads the durable canonical target from RocksDB while the caller holds `v2_branch_lock`
+    /// Reads the durable canonical target from chain history while the caller holds `v2_branch_lock`
     /// (preventing concurrent FCU canonical metadata writes), verifying that the target block's
     /// `HEADERS` row exists, is not an unexecuted ACCEPTED stash, and is materialized in EthrexDB
     /// above `durable_head`.
@@ -10243,10 +10309,10 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             .map_err(|_| StoreError::LockError)?;
         let mut excl_fence = self.pub_fence.acquire_exclusive()?;
 
-        // If an earlier pivot installation failed after the live swap but before RocksDB
+        // If an earlier pivot installation failed after the live swap but before chain history
         // canonical finalization, preserve the original `.prev` backup and recorded `prev_*`
         // metadata so a retry can never overwrite the recoverable generation with an uncommitted
-        // pivot. Require BOTH RocksDB AND the live EthrexDB state to match the prior manifest's
+        // pivot. Require BOTH chain history AND the live EthrexDB state to match the prior manifest's
         // target before considering it committed (P0-1).
         let mut pending_manifest: Option<PivotInstallManifest> = None;
         if path_try_exists(
@@ -12453,6 +12519,17 @@ impl StorageReadView for EthrexDbHybridReadView {
         self.is_inline_merkle_v2
     }
 
+    fn pinned_inline_head(&self) -> Option<(u64, ethrex_common::H256, ethrex_common::H256)> {
+        self.is_inline_merkle_v2.then(|| {
+            let block = self.state_snap.block();
+            (
+                block.number,
+                ethrex_common::H256(block.hash.0),
+                ethrex_common::H256(block.state_root.0),
+            )
+        })
+    }
+
     #[inline]
     fn get_flat_account_typed(
         &self,
@@ -14323,6 +14400,117 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         })
     }
 
+    fn last_block_in_l2_journal(&self, path: &Path) -> Result<Option<u64>, StoreError> {
+        // Its creation was interrupted before it had any block.
+        if std::fs::symlink_metadata(path)?.len() == 0 {
+            return Ok(None);
+        }
+        let store = self.state_store();
+        let database = store.database();
+        let identity = ethrexdb::block_journal::JournalIdentity {
+            db_uuid: database.db_uuid(),
+            genesis_hash: database.genesis_hash(),
+        };
+        let journal = ethrexdb::BlockJournal::open_read_only(path, identity).map_err(map_db_err)?;
+        Ok(journal.head().map(|head| head.number))
+    }
+
+    fn attach_l2_journal(
+        &self,
+        path: &Path,
+        create: bool,
+    ) -> Result<Vec<ethrex_common::types::Block>, StoreError> {
+        let store = self.state_store();
+        if create {
+            store.attach_block_journal(path)
+        } else {
+            store.attach_existing_block_journal(path)
+        }
+        .map_err(map_db_err)?;
+        store
+            .pending_journal_blocks()
+            .map_err(map_db_err)?
+            .into_iter()
+            .map(|entry| {
+                let block = ethrex_common::types::Block::decode(&entry.payload)?;
+                if block.header.number != entry.block.number
+                    || block.hash().0 != entry.block.hash.0
+                    || block.header.parent_hash.0 != entry.parent_hash.0
+                    || block.header.state_root.0 != entry.block.state_root.0
+                {
+                    return Err(StoreError::Custom(format!(
+                        "journal payload mismatch at block {}",
+                        entry.block.number
+                    )));
+                }
+                Ok(block)
+            })
+            .collect()
+    }
+    fn rewind_l2_journal(
+        &self,
+        header: &ethrex_common::types::BlockHeader,
+        apply: bool,
+    ) -> Result<(), StoreError> {
+        let _branch = self.v2_branch_lock.lock_unless_held()?;
+        let store = self.state_store();
+        let target = BlockId {
+            number: header.number,
+            hash: H256(header.hash().0),
+            state_root: H256(header.state_root.0),
+        };
+        self.check_rollback_keeps_checkpoint_target(header.number, header.hash())?;
+        let journal = store
+            .block_journal()
+            .ok_or_else(|| StoreError::Custom("missing L2 journal".into()))?;
+        journal
+            .validate_rollback_target(target)
+            .map_err(map_db_err)?;
+        if apply {
+            // The adapter validates the native ring first, then syncs a rollback record
+            // before it removes any overlays. Repeating the same target is idempotent.
+            store.rollback_l2_to_block(target).map_err(map_db_err)?;
+            *self
+                .last_journaled
+                .lock()
+                .map_err(|_| StoreError::LockError)? = None;
+        }
+        Ok(())
+    }
+
+    fn l2_journal_enabled(&self) -> bool {
+        self.state_store().block_journal().is_some()
+    }
+    fn append_l2_journal(
+        &self,
+        header: &ethrex_common::types::BlockHeader,
+        payload: &[u8],
+    ) -> Result<(), StoreError> {
+        let store = self.state_store();
+        let journal = store
+            .block_journal()
+            .ok_or_else(|| StoreError::Custom("missing L2 journal".into()))?;
+        let head = store.database().head_block();
+        if head.number != header.number
+            || head.hash.0 != header.hash().0
+            || head.state_root.0 != header.state_root.0
+        {
+            return Err(StoreError::Custom("L2 journal head mismatch".into()));
+        }
+        // Retain the fallback root's suffix even after the newer checkpoint is durable.
+        if head.number.is_multiple_of(256) {
+            store.prune_block_journal().map_err(map_db_err)?;
+        }
+        journal
+            .append_block(head, H256(header.parent_hash.0), payload)
+            .map_err(map_db_err)?;
+        *self
+            .last_journaled
+            .lock()
+            .map_err(|_| StoreError::LockError)? = Some(head);
+        Ok(())
+    }
+
     #[inline]
     fn inline_merkle_v2_durable_head_block(
         &self,
@@ -14437,13 +14625,20 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
                 "ethrexdb v2 rollback of block {block_number} ({block_hash:#x}) conflicts with in-flight EthrexDB checkpoint at block {target_number} ({target_hash:#x})"
             )));
         }
-        store
-            .rollback_if_head(BlockId {
-                number: block_number,
-                hash: H256(block_hash.0),
-                state_root: H256(state_root.0),
-            })
-            .map_err(map_db_err)
+        let expected_head = BlockId {
+            number: block_number,
+            hash: H256(block_hash.0),
+            state_root: H256(state_root.0),
+        };
+        if store.block_journal().is_none() {
+            return store.rollback_if_head(expected_head).map_err(map_db_err);
+        }
+        // Blocks are committed under the branch lock too, so the head can't move in between.
+        if store.database().head_block() != expected_head {
+            return Ok(false);
+        }
+        self.check_rollback_keeps_journaled_blocks(&store, block_number.saturating_sub(1))?;
+        store.rollback_l2(1).map(|_| true).map_err(map_db_err)
     }
 
     fn rollback_inline_merkle_v2_to_block(
@@ -14490,6 +14685,11 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
 
     fn inline_merkle_v2_overlay_budget_exhausted(&self) -> bool {
         self.overlay_budget_exhausted.load(Ordering::Acquire)
+    }
+
+    fn forget_inline_merkle_v2_overlay_budget_exhausted(&self) {
+        self.overlay_budget_exhausted
+            .store(false, Ordering::Release);
     }
 
     fn flush_code_slab(&self) -> Result<(), StoreError> {
@@ -14662,6 +14862,84 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             slab.scrub_all().map_err(map_db_err)?;
         }
         Ok(())
+    }
+
+    fn audit_state_pages(&self, deep: bool) -> Result<(), StoreError> {
+        let store = self.state_store();
+        let database = store.database();
+        if deep {
+            let report = database.scrub_all_pages().map_err(map_db_err)?;
+            info!(
+                live_pages = report.live_tree_pages,
+                free_pages = report.free_or_quarantined_pages,
+                anchors = report.merkle_anchors_verified,
+                alternate_root_valid = report.alternate_root_valid,
+                "Checked every page of the state file"
+            );
+            return Ok(());
+        }
+        let audit = database.audit_allocator().map_err(map_db_err)?;
+        crate::merkle_audit::check_page_count(&audit)
+    }
+
+    fn audit_state(&self) -> Result<Option<crate::api::AuditedState>, StoreError> {
+        let state = self.state_store();
+        let path = self.verified_op_dir()?.join(ETHREXDB_STATE_FILENAME);
+        // Reads past the caches, so it sees what is on disk.
+        let pages = PosixFileStore::open_read_only(&path)
+            .map_err(|err| StoreError::Custom(format!("cannot read the state file: {err}")))?;
+        let (block, audit, _) = crate::merkle_audit::audit_durable(state.database(), &pages)?;
+        if !Arc::ptr_eq(&state, &self.state_store()) {
+            return Err(StoreError::Custom("the state was replaced".into()));
+        }
+        Ok(Some(crate::api::AuditedState {
+            block_number: block.number,
+            block_hash: ethrex_common::H256(block.hash.0),
+            state_root: ethrex_common::H256(block.state_root.0),
+            accounts: audit.accounts,
+            slots: audit.slots,
+            anchors: audit.anchors,
+        }))
+    }
+
+    fn verify_live_account_code(&self) -> Result<(), StoreError> {
+        let existing_store = self.state_store();
+        let mut seen = std::collections::HashSet::new();
+        // A structurally valid slab can still lack code referenced by a live account.
+        // Read through the normal fallback for contracts stored in chain history.
+        let snapshot = existing_store
+            .database()
+            .begin_read(At::Head)
+            .map_err(map_db_err)?;
+        let view = self.begin_read()?;
+        let mut failure = None;
+        snapshot
+            .visit_live_accounts(|account, state| {
+                if failure.is_none()
+                    && state.code_hash != ethrexdb::EMPTY_KECCAK_HASH
+                    && seen.insert(state.code_hash.0)
+                {
+                    let hash = ethrex_common::H256(state.code_hash.0);
+                    failure = (|| {
+                        let raw = view.get(ACCOUNT_CODES, hash.as_bytes())?.ok_or_else(|| {
+                            StoreError::Custom(format!(
+                                "account {account:?} missing code {hash:#x}"
+                            ))
+                        })?;
+                        let code = crate::store::decode_code_slice(&hash, &raw)?;
+                        if ethrex_crypto::keccak::keccak_hash(code.code()) != hash.0 {
+                            return Err(StoreError::Custom(format!(
+                                "invalid bytecode for {hash:#x}"
+                            )));
+                        }
+                        Ok(())
+                    })()
+                    .err();
+                }
+                Ok(())
+            })
+            .map_err(map_db_err)?;
+        failure.map_or(Ok(()), Err)
     }
 
     fn rollback_pending_pivot_installation(&self) -> Result<(), StoreError> {
@@ -15422,10 +15700,10 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         // its sidecar save cannot deadlock against `pub_fence(exclusive)`.
         let _sflt_pause = self.auto_sflt.pause_and_join();
         // Strict lock order: ckpt_lock -> v2_branch_lock -> pub_fence(exclusive).
-        // Holding `v2_branch_lock` + `pub_fence(exclusive)` across the durable flush, RocksDB
-        // checkpoint, and `ethrexdb.dat` copy guarantees that canonical RocksDB metadata and
+        // Holding `v2_branch_lock` + `pub_fence(exclusive)` across the durable flush, chain history
+        // checkpoint, and `ethrexdb.dat` copy guarantees that canonical chain history metadata and
         // EthrexDB's durable head are captured at the exact same atomic block boundary (no FCU
-        // can interleave between sealing and RocksDB checkpointing).
+        // can interleave between sealing and chain history checkpointing).
         let _ckpt_guard = self
             .ckpt_lock
             .lock()
@@ -16271,7 +16549,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         self.history.compact_all_cfs()
     }
 
-    fn db_stats(&self) -> Option<RocksDbStats> {
+    fn db_stats(&self) -> Option<StorageStats> {
         self.history.db_stats()
     }
 
@@ -18943,37 +19221,6 @@ mod tests {
     }
 
     #[test]
-    fn rocksdb_backend_refuses_existing_ethrexdb_hybrid_datadir() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        {
-            let store =
-                crate::Store::new(dir.path(), crate::EngineType::EthrexDbHybrid).expect("open v2");
-            assert!(store.is_inline_merkle_v2());
-        }
-        assert!(dir.path().join(ETHREXDB_STATE_FILENAME).exists());
-        assert!(matches!(
-            crate::Store::new(dir.path(), crate::EngineType::RocksDB),
-            Err(StoreError::IncompatibleDBVersion {
-                found: crate::ETHREXDB_STORE_SCHEMA_VERSION,
-                expected: crate::STORE_SCHEMA_VERSION,
-            })
-        ));
-
-        // A release-candidate datadir still has the RocksDB version: its files give it away.
-        std::fs::write(
-            dir.path().join(crate::STORE_METADATA_FILENAME),
-            format!("{{\"schema_version\":{}}}", crate::STORE_SCHEMA_VERSION),
-        )
-        .expect("write schema version");
-        let err = crate::Store::new(dir.path(), crate::EngineType::RocksDB)
-            .expect_err("RocksDB must refuse opening an existing ethrexdb.dat datadir");
-        assert!(
-            err.to_string().contains("ethrexdb.dat"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
     fn code_slab_serves_account_code_metadata_with_rocksdb_fallback() {
         let dir = tempfile::tempdir().expect("tempdir");
         let backend = EthrexDbHybridBackend::open_with_code_slab_env(
@@ -18984,7 +19231,7 @@ mod tests {
         )
         .expect("open hybrid backend with code slab");
 
-        // 1. Code written ONLY to CodeSlab (no ACCOUNT_CODE_METADATA row in RocksDB) must be
+        // 1. Code written ONLY to CodeSlab (no ACCOUNT_CODE_METADATA row in chain history) must be
         //    served via `StorageBackend` pinned metadata lookups (the `Store::get_code_metadata` path).
         let slab_code =
             ethrex_common::Bytes::from_static(b"\x60\x2a\x60\x00\x52\x60\x20\x60\x00\xf3");
@@ -19010,7 +19257,7 @@ mod tests {
         assert_eq!(seen_backend.as_deref(), Some(expected_slab_len.as_slice()));
 
         // `get_pinned_no_cache_with` must not populate CodeSlab's cache on metadata lookups;
-        // a slab-only code without a RocksDB metadata row returns `false` on the no-cache path.
+        // a slab-only code without a chain history metadata row returns `false` on the no-cache path.
         assert!(
             !backend
                 .get_pinned_no_cache_with(ACCOUNT_CODE_METADATA, slab_hash.as_bytes(), &mut |_| {})
@@ -19054,7 +19301,7 @@ mod tests {
         );
         assert_eq!(seen_7702.as_deref(), Some(23u64.to_be_bytes().as_slice()));
 
-        // 2. Legacy metadata present ONLY in RocksDB (absent from CodeSlab) must still fall back.
+        // 2. Legacy metadata present ONLY in chain history (absent from CodeSlab) must still fall back.
         let legacy_hash = ethrex_common::H256::repeat_byte(0xab);
         let legacy_len = 1337u64.to_be_bytes();
         let mut tx2 = backend.begin_write().expect("begin_write legacy");
@@ -19083,8 +19330,8 @@ mod tests {
         assert_eq!(seen_legacy_nc.as_deref(), Some(legacy_len.as_slice()));
 
         // 3. Read views & snapshots serve CodeSlab-owned metadata symmetrically (matching
-        //    `ACCOUNT_CODES` content-addressed semantics) with zero redundant RocksDB writes,
-        //    while legacy-only RocksDB metadata preserves RocksDB MVCC snapshot isolation.
+        //    `ACCOUNT_CODES` content-addressed semantics) with zero redundant chain history writes,
+        //    while legacy-only chain history metadata preserves chain history MVCC snapshot isolation.
         let view = backend.begin_read().expect("begin_read");
         assert_eq!(
             view.get(ACCOUNT_CODE_METADATA, slab_hash.as_bytes())
@@ -19142,7 +19389,7 @@ mod tests {
         )
         .expect("put post snap legacy metadata");
         tx3.commit().expect("commit post snap code");
-        // CodeSlab-owned code must NOT have written a redundant metadata row to RocksDB.
+        // CodeSlab-owned code must NOT have written a redundant metadata row to chain history.
         assert!(
             !backend
                 .get_pinned_no_cache_with(
@@ -19158,7 +19405,7 @@ mod tests {
                 .expect("snapshot CodeSlab metadata lookup"),
             Some((post_snap_code.len() as u64).to_be_bytes().to_vec())
         );
-        // Legacy-only RocksDB metadata written after `snap` remains MVCC-isolated.
+        // Legacy-only chain history metadata written after `snap` remains MVCC-isolated.
         assert_eq!(
             snap.get(ACCOUNT_CODE_METADATA, post_snap_legacy_hash.as_bytes())
                 .expect("snapshot post-snap legacy metadata lookup"),
@@ -19213,7 +19460,7 @@ mod tests {
     #[test]
     fn committed_descendant_reconciles_stranded_pivot_manifest() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let rocks = RocksDBBackend::open(dir.path(), 8 * 1024 * 1024).expect("open rocks");
+        let rocks = EthrexDbChainHistory::open(dir.path(), 8 * 1024 * 1024).expect("open rocks");
         let pivot_hdr = ethrex_common::types::BlockHeader {
             number: 10,
             ..Default::default()
@@ -19923,7 +20170,7 @@ mod tests {
             "live background build must stay in-memory and never block FCU with live disk save"
         );
 
-        // Commit block 104 and record canonical tip in RocksDB WITHOUT manually calling
+        // Commit block 104 and record canonical tip in chain history WITHOUT manually calling
         // `checkpoint_through` so `flush_for_shutdown()` ITSELF advances durability 100 -> 101
         // and binds `.sflt` to the new durable head!
         let b104_hash = ethrex_common::H256::from([0x24; 32]);
@@ -20184,7 +20431,7 @@ mod tests {
             .expect("concurrent commit + hybrid flush blocked by in-flight auto-sflt");
         prog_handle.join().expect("progress thread joined");
 
-        // Record canonical tip 102 in RocksDB while durable head is still 100.
+        // Record canonical tip 102 in chain history while durable head is still 100.
         record_canonical_head(&backend, &b101).expect("record canonical 101");
         {
             let mut rtx = backend.history.begin_write().expect("history tx");
@@ -20532,7 +20779,7 @@ mod tests {
         ));
     }
 
-    /// Minimal pure-Rust non-RocksDB `ChainHistoryStore` wrapper around `InMemoryBackend`
+    /// Minimal pure-Rust non-chain history `ChainHistoryStore` wrapper around `InMemoryBackend`
     /// that records lifecycle hook invocations (`sync_wal`, `drop_obsolete_cfs`, `flush`)
     /// and supports injecting a `sync_wal` failure to verify barrier ordering.
     #[derive(Debug)]
@@ -20857,7 +21104,7 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // 2. Fresh pure-Rust non-RocksDB hybrid startup (zero RocksDB files in datadir!).
+        // 2. Fresh pure-Rust non-chain history hybrid startup (zero chain history files in datadir!).
         let dir = tempfile::tempdir().expect("pure-rust hybrid tempdir");
         let history = Arc::new(RecordingInMemoryChainHistory::new());
         let backend = EthrexDbHybridBackend::open_with_owned_history_and_code_slab_env(
@@ -20872,7 +21119,7 @@ mod tests {
 
         assert!(
             !dir.path().join("CURRENT").exists(),
-            "pure-Rust ChainHistoryStore must not create RocksDB files"
+            "pure-Rust ChainHistoryStore must not create a RocksDB CURRENT marker"
         );
         assert_eq!(
             backend
@@ -21396,32 +21643,29 @@ mod tests {
     }
 
     #[test]
-    fn pure_rust_history_and_rocksdb_mutually_exclude_same_and_cross_process() {
-        use crate::backend::pure_rust_history::{CHAIN_HISTORY_SUBDIR, EthrexDbChainHistory};
+    fn pure_rust_history_writers_mutually_exclude_same_and_cross_process() {
+        use crate::backend::pure_rust_history::EthrexDbChainHistory;
 
-        // 1. Pure-Rust opened first: blocks same-process RocksDB, cross-process RocksDB, and
+        // 1. Pure-Rust opened first: blocks same-process history writer, cross-process history writer, and
         //    mixed-format datadir opens, AND failed same-process attempts MUST NOT release the
         //    underlying POSIX fcntl(F_SETLK) lock for external processes!
         let dir = tempfile::tempdir().expect("lock tempdir");
         let pure_rust =
             EthrexDbChainHistory::open(dir.path(), 4 * 1024 * 1024).expect("open pure-rust");
 
-        let same_proc_rocks_err =
-            RocksDBBackend::open_archival_sidecar(dir.path(), 4 * 1024 * 1024)
-                .expect_err("same-process RocksDB open must fail on pure-Rust datadir");
+        let second_writer_err =
+            EthrexDbChainHistory::open_archival_sidecar(dir.path(), 4 * 1024 * 1024)
+                .expect_err("same-process history writer open must fail on pure-Rust datadir");
         assert!(
-            matches!(same_proc_rocks_err, StoreError::LockError)
-                || same_proc_rocks_err
-                    .to_string()
-                    .contains("refusing to open RocksDB on pure-Rust"),
-            "unexpected same-process rocksdb error: {same_proc_rocks_err}"
+            matches!(second_writer_err, StoreError::LockError),
+            "unexpected same-process writer error: {second_writer_err}"
         );
 
         let exe = std::env::current_exe().expect("current_exe");
         let blocked = std::process::Command::new(&exe)
             .args([
                 "--exact",
-                "backend::ethrexdb_hybrid::tests::pure_rust_history_rocksdb_lock_probe_child",
+                "backend::ethrexdb_hybrid::tests::pure_rust_history_lock_probe_child",
                 "--ignored",
                 "--nocapture",
             ])
@@ -21432,27 +21676,15 @@ mod tests {
         let blocked_stdout = String::from_utf8_lossy(&blocked.stdout);
         assert!(
             blocked.status.success() && blocked_stdout.contains("1 passed"),
-            "child RocksDB open should have executed and been blocked by EthrexDbChainHistory LOCK:\nstdout={blocked_stdout}\nstderr={}",
+            "child history writer open should have executed and been blocked by EthrexDbChainHistory LOCK:\nstdout={blocked_stdout}\nstderr={}",
             String::from_utf8_lossy(&blocked.stderr),
         );
 
-        // Even after dropping pure_rust, opening RocksDB while chain_history/ exists MUST refuse!
         drop(pure_rust);
-        let mixed_err = RocksDBBackend::open_archival_sidecar(dir.path(), 4 * 1024 * 1024)
-            .expect_err("RocksDB must refuse existing pure-Rust chain_history/ datadir");
-        assert!(
-            mixed_err
-                .to_string()
-                .contains("refusing to open RocksDB on pure-Rust"),
-            "unexpected mixed error: {mixed_err}"
-        );
-
-        // Remove chain_history/ so the released datadir is clean for RocksDB to open.
-        std::fs::remove_dir_all(dir.path().join(CHAIN_HISTORY_SUBDIR)).expect("rm chain_history");
         let unblocked = std::process::Command::new(&exe)
             .args([
                 "--exact",
-                "backend::ethrexdb_hybrid::tests::pure_rust_history_rocksdb_lock_probe_child",
+                "backend::ethrexdb_hybrid::tests::pure_rust_history_lock_probe_child",
                 "--ignored",
                 "--nocapture",
             ])
@@ -21463,27 +21695,27 @@ mod tests {
         let unblocked_stdout = String::from_utf8_lossy(&unblocked.stdout);
         assert!(
             unblocked.status.success() && unblocked_stdout.contains("1 passed"),
-            "child RocksDB open should execute and succeed after LOCK release:\nstdout={unblocked_stdout}\nstderr={}",
+            "child history writer open should execute and succeed after LOCK release:\nstdout={unblocked_stdout}\nstderr={}",
             String::from_utf8_lossy(&unblocked.stderr),
         );
 
-        // 2. Reverse order: RocksDB opened first -> same-process EthrexDbChainHistory MUST fail
+        // 2. Reverse order: history writer opened first -> same-process EthrexDbChainHistory MUST fail
         //    with LockError BEFORE touching LOCK, keeping external process STILL blocked!
         let rev_dir = tempfile::tempdir().expect("reverse lock tempdir");
-        let rocks =
-            RocksDBBackend::open_archival_sidecar(rev_dir.path(), 4 * 1024 * 1024).expect("rocks");
+        let rocks = EthrexDbChainHistory::open_archival_sidecar(rev_dir.path(), 4 * 1024 * 1024)
+            .expect("rocks");
         let rev_err = EthrexDbChainHistory::open(rev_dir.path(), 4 * 1024 * 1024)
-            .expect_err("same-process pure-Rust open must fail while RocksDB holds datadir");
+            .expect_err("same-process pure-Rust open must fail while history writer holds datadir");
         assert!(
             matches!(rev_err, StoreError::LockError),
             "expected LockError before touching LOCK, got: {rev_err}"
         );
-        // Verify RocksDB's external POSIX `fcntl(F_SETLK)` lock was NOT dropped by the failed
+        // Verify history writer's external POSIX `fcntl(F_SETLK)` lock was NOT dropped by the failed
         // same-process open!
         let still_blocked = std::process::Command::new(&exe)
             .args([
                 "--exact",
-                "backend::ethrexdb_hybrid::tests::pure_rust_history_rocksdb_lock_probe_child",
+                "backend::ethrexdb_hybrid::tests::pure_rust_history_lock_probe_child",
                 "--ignored",
                 "--nocapture",
             ])
@@ -21502,8 +21734,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "child process helper invoked by pure_rust_history_and_rocksdb_mutually_exclude_same_and_cross_process"]
-    fn pure_rust_history_rocksdb_lock_probe_child() {
+    #[ignore = "child process helper invoked by pure_rust_history_writers_mutually_exclude_same_and_cross_process"]
+    fn pure_rust_history_lock_probe_child() {
         let dir = PathBuf::from(
             std::env::var_os("ETHREX_TEST_LOCK_PROBE_DIR")
                 .expect("ETHREX_TEST_LOCK_PROBE_DIR must be set"),
@@ -21513,7 +21745,7 @@ mod tests {
         let mode = std::env::var("ETHREX_TEST_LOCK_PROBE_MODE").unwrap_or_default();
         // In blocked mode (explicit `mode == "fcntl"` or against a pure-Rust parent), probe POSIX
         // `fcntl(F_SETLK)` ONLY (never `flock`) so BOTH forward and reverse directions strictly
-        // verify RocksDB-compatible POSIX record-lock exclusion!
+        // verify POSIX record-lock exclusion!
         let direct_fcntl_probe = expect == "blocked"
             && (mode == "fcntl"
                 || dir
@@ -21542,10 +21774,10 @@ mod tests {
             }
             #[cfg(not(unix))]
             {
-                crate::store::acquire_rocksdb_native_lock_guard(&dir).map(|_| ())
+                crate::store::acquire_history_lock_guard(&dir).map(|_| ())
             }
         } else {
-            RocksDBBackend::open_archival_sidecar(&dir, 4 * 1024 * 1024).map(|_| ())
+            EthrexDbChainHistory::open_archival_sidecar(&dir, 4 * 1024 * 1024).map(|_| ())
         };
         match expect.as_str() {
             "blocked" => {
@@ -21566,7 +21798,7 @@ mod tests {
                 }
             }
             "ok" => {
-                res.expect("RocksDB open should succeed after LOCK release");
+                res.expect("history writer open should succeed after LOCK release");
             }
             other => panic!("unexpected ETHREX_TEST_LOCK_PROBE_EXPECT={other}"),
         }
@@ -23661,7 +23893,7 @@ mod tests {
         let headers = closed_chain_with_an_old_backup(dir.path());
         write_pivot_manifest_atomic(dir.path(), &manifest_at_block_5(&headers)).unwrap();
         {
-            let rocks = RocksDBBackend::open(dir.path(), 8 * 1024 * 1024).unwrap();
+            let rocks = EthrexDbChainHistory::open(dir.path(), 8 * 1024 * 1024).unwrap();
             let mut tx = rocks.begin_write().unwrap();
             tx.put(
                 CANONICAL_BLOCK_HASHES,
@@ -23689,9 +23921,9 @@ mod tests {
         std::fs::remove_file(prev_state_path(dir.path())).unwrap();
         std::fs::create_dir(prev_state_path(dir.path())).unwrap();
         let manifest = manifest_at_block_5(&headers);
-        let rocks = RocksDBBackend::open(dir.path(), 8 * 1024 * 1024).unwrap();
+        let rocks = EthrexDbChainHistory::open(dir.path(), 8 * 1024 * 1024).unwrap();
 
-        type Finalize = fn(&Path, &RocksDBBackend) -> Result<(), StoreError>;
+        type Finalize = fn(&Path, &EthrexDbChainHistory) -> Result<(), StoreError>;
         let finalizers: [Finalize; 2] = [
             |dir, rocks| recover_incomplete_pivot_installation(dir, rocks),
             |dir, rocks| {
@@ -25192,5 +25424,81 @@ mod tests {
         let b_retry = EthrexDbPureRustBackend::open_pure_rust(retry_dir.path(), 4 * 1024 * 1024)
             .expect("reopening datadir after initial metadata sync failure must succeed");
         drop(b_retry);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod prev_state_backup_tests {
+    use super::*;
+    use rustix::fs::{FlockOperation, flock};
+    use std::time::Duration;
+
+    fn locked(path: &Path, content: &[u8]) -> std::fs::File {
+        std::fs::write(path, content).expect("write the backup");
+        let file = std::fs::File::open(path).expect("open the backup");
+        flock(&file, FlockOperation::NonBlockingLockExclusive).expect("lock the backup");
+        file
+    }
+
+    /// Runs `meanwhile` while the removal waits for the lock of the file at `path`.
+    fn remove_while(path: &Path, meanwhile: impl FnOnce()) -> Result<(), StoreError> {
+        std::thread::scope(|scope| {
+            let removal = scope.spawn(|| safe_remove_prev_state_backup(path, None));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!removal.is_finished(), "the removal waits for the lock");
+            meanwhile();
+            removal.join().expect("the removal does not panic")
+        })
+    }
+
+    #[test]
+    fn a_backup_locked_for_a_moment_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prev");
+        let holder = locked(&path, b"an old state");
+        remove_while(&path, || drop(holder)).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_backup_in_use_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prev");
+        let _holder = locked(&path, b"an old state");
+        let err = safe_remove_prev_state_backup(&path, None).unwrap_err();
+        assert!(err.to_string().contains("actively locked"), "{err}");
+        assert!(path.exists());
+    }
+
+    /// The lock belongs to the file that was opened, the removal goes by its path.
+    #[test]
+    fn a_file_that_takes_the_place_of_the_backup_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prev");
+        let holder = locked(&path, b"an old state");
+        let err = remove_while(&path, || {
+            let other = dir.path().join("other");
+            std::fs::write(&other, b"another state").unwrap();
+            std::fs::rename(&other, &path).unwrap();
+            drop(holder);
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("took its place"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"another state");
+    }
+
+    /// What the holder of the lock wrote last counts.
+    #[test]
+    fn a_backup_that_became_a_bytecode_file_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prev");
+        let holder = locked(&path, b"");
+        let err = remove_while(&path, || {
+            std::fs::write(&path, b"EDBCODE1 and more").unwrap();
+            drop(holder);
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("EDBCODE1"), "{err}");
+        assert!(path.exists());
     }
 }
