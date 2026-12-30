@@ -135,7 +135,6 @@ impl HeaderPeerBackoff {
         }
         self.generation = self.generation.saturating_add(1);
         self.failures = self.failures.saturating_add(1);
-        self.disputed = false;
         let backoff_secs = match self.failures {
             1 => 5,
             2 => 15,
@@ -143,20 +142,26 @@ impl HeaderPeerBackoff {
             // Less than a batch waits for progress, so that it can still use the peer.
             _ => 60,
         };
-        if let Some(until) = now.checked_add(Duration::from_secs(backoff_secs)) {
-            self.cooldown_until = until;
-        }
+        self.cool_down(now, Duration::from_secs(backoff_secs), false);
         true
+    }
+
+    /// Does not end a longer cooldown early, unless that was only for disputed headers.
+    fn cool_down(&mut self, now: Instant, cooldown: Duration, disputed: bool) {
+        let Some(until) = now.checked_add(cooldown) else {
+            return;
+        };
+        if self.disputed || until >= self.cooldown_until {
+            self.cooldown_until = until;
+            self.disputed = disputed;
+        }
     }
 
     /// Keeps requests from a peer whose headers were wrong.
     fn record_wrong_headers(&mut self, now: Instant, cooldown: Duration) {
         self.generation = self.generation.saturating_add(1);
         self.failures = self.failures.saturating_add(1);
-        self.disputed = cooldown == DISPUTED_HEADERS_COOLDOWN;
-        if let Some(until) = now.checked_add(cooldown) {
-            self.cooldown_until = until;
-        }
+        self.cool_down(now, cooldown, cooldown == DISPUTED_HEADERS_COOLDOWN);
     }
 
     /// Record a non-empty response for `dispatch_gen`. Resets failure count and cooldown ONLY for
@@ -2542,6 +2547,22 @@ async fn complete_block_receipts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dispute_does_not_end_the_cooldown_for_wrong_headers() {
+        let now = Instant::now();
+        let mut backoff = HeaderPeerBackoff::new(now);
+        backoff.record_wrong_headers(now, DISPUTED_HEADERS_COOLDOWN);
+        assert!(backoff.disputed);
+        backoff.record_wrong_headers(now, WRONG_HEADERS_COOLDOWN);
+        let until = now + WRONG_HEADERS_COOLDOWN;
+        for _ in 0..2 {
+            assert!(!backoff.disputed);
+            assert_eq!(backoff.cooldown_until, until);
+            backoff.record_wrong_headers(now, DISPUTED_HEADERS_COOLDOWN);
+            backoff.record_empty_chunk(backoff.generation, now);
+        }
+    }
 
     #[test]
     fn header_requests_follow_the_speed_of_a_peer() {

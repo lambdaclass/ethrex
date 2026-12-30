@@ -1908,13 +1908,16 @@ async fn anchored_history_from(
             // is wrong, or nobody who is there may have a child of it for longer, as the one who sent it can
             // be gone. At the end what is wrong can be found by hash.
             let unsupported = !linked.parent_supported && unlinked_rounds >= 3;
-            if !is_last && !unsupported && !linked.parent_refuted && unlinked_rounds >= 3 {
-                // Those that support it may be gone as well.
+            let go_back = unsupported || linked.parent_refuted && unlinked_rounds >= 2;
+            if !is_last && unlinked_rounds >= 3 && (!go_back || next == 1) {
+                // Those that support it may be gone as well. And genesis is never wrong, so what does not
+                // follow it is. A peer is not asked again for what it has sent, so all is dropped.
                 undecided.clear();
+                unlinked_rounds = 0;
                 repair = false;
                 continue;
             }
-            if !is_last && (unsupported || linked.parent_refuted && unlinked_rounds >= 2) {
+            if !is_last && go_back {
                 let first_step: usize = if cfg!(test) { 8 } else { 256 };
                 let dropped = first_step.saturating_mul(4usize.saturating_pow(steps_back.min(4)));
                 keep = Some(state.block_hashes.len().saturating_sub(dropped));

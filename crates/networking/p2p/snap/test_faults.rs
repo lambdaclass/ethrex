@@ -7,7 +7,7 @@ use std::sync::{
 
 use bytes::Bytes;
 use ethrex_blockchain::Blockchain;
-use ethrex_common::{U256, types::BlockHeader};
+use ethrex_common::{H256, U256, types::BlockHeader};
 
 use crate::rlpx::snap::{AccountRange, StorageRanges};
 
@@ -16,6 +16,8 @@ use crate::rlpx::snap::{AccountRange, StorageRanges};
 pub(crate) enum Lie {
     /// Makes up headers from this block on.
     HeadersFrom(u64),
+    /// Sends block 1 with another parent, and the blocks after it linked to that, but only once.
+    WrongStartOnce,
     /// Sends no more than this many headers, which is allowed.
     FewHeaders(usize),
     Accounts,
@@ -48,15 +50,22 @@ fn lie_of(blockchain: &Arc<Blockchain>) -> Option<(Lie, WrongAnswers)> {
 
 /// Made up headers are linked to each other and to the real parent of the first one.
 pub(crate) fn spoil_headers(blockchain: &Arc<Blockchain>, headers: &mut Vec<BlockHeader>) {
+    let mut parent = None;
     let from = match lie_of(blockchain) {
         Some((Lie::HeadersFrom(from), answers)) => {
             answers.fetch_add(1, Ordering::Relaxed);
             from
         }
+        Some((Lie::WrongStartOnce, answers))
+            if headers.first().is_some_and(|header| header.number == 1)
+                && answers.fetch_add(1, Ordering::Relaxed) == 0 =>
+        {
+            parent = Some(H256::repeat_byte(1));
+            1
+        }
         Some((Lie::FewHeaders(few), _)) => return headers.truncate(few),
         _ => return,
     };
-    let mut parent = None;
     for header in headers.iter_mut().filter(|header| header.number >= from) {
         header.extra_data = Bytes::from_static(b"made up");
         header.parent_hash = parent.unwrap_or(header.parent_hash);
