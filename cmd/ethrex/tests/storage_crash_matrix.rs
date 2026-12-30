@@ -30,7 +30,7 @@ mod random_kill;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
-    io::Write as _,
+    io::{Read as _, Write as _},
     os::unix::process::ExitStatusExt as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -698,6 +698,11 @@ fn crash_matrix_child() {
         // A checkpoint of the setup flushes block data too. Stalled there, the worker would never get to
         // the block that the workload waits for.
         store.wait_for_inline_merkle_v2_checkpoints_for_test().await;
+        // Nor may one start during the workload.
+        let _no_checkpoints = match case.stall {
+            Some(_) => Some(store.pause_inline_merkle_v2_checkpoints().await.unwrap()),
+            None => None,
+        };
         arm();
         run_steps(&store, &blockchain, &chains, case.shape.workload).await;
         store.wait_for_persistence_idle().await.unwrap();
@@ -760,6 +765,9 @@ fn crash(case: &Case, dir: &Path, phase: &str) -> Report {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
+        |child| {
+            let _some_or_end = child.stdout.as_mut().unwrap().read(&mut [0]).unwrap();
+        },
     )
     .wait_with_output()
     .unwrap();

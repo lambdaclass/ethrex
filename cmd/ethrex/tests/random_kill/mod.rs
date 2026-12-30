@@ -217,14 +217,17 @@ impl Stats {
     }
 }
 
-/// Held while a process is started. Until it runs its own program it has the files this one had open then,
+/// Held while a process is started. Until its own program runs it has the files this one had open then,
 /// and with them the locks of databases that other tests of this binary have closed meanwhile.
 static SPAWNING: Mutex<()> = Mutex::new(());
 
-/// Starts a process, see [`wait_for_spawns`].
-pub fn spawn(command: &mut Command) -> Child {
+/// Starts a process, see [`wait_for_spawns`]. The start of the process can return before those files are
+/// closed, so `runs` waits for the first output of its program, or for its end.
+pub fn spawn(command: &mut Command, runs: impl FnOnce(&mut Child)) -> Child {
     let _spawning = SPAWNING.lock().unwrap_or_else(PoisonError::into_inner);
-    command.spawn().unwrap()
+    let mut child = command.spawn().unwrap();
+    runs(&mut child);
+    child
 }
 
 /// To be called between closing a database and opening it again.
@@ -268,6 +271,12 @@ pub fn run_and_kill(
             .envs(env.iter().map(|(key, value)| (key, value)))
             .stdout(output.try_clone().unwrap())
             .stderr(output),
+        |child| {
+            while std::fs::metadata(&log).unwrap().len() == 0 && child.try_wait().unwrap().is_none()
+            {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        },
     );
     let spawned = Instant::now();
     let mut started = None;
