@@ -1,94 +1,13 @@
 use super::*;
 use crate::hashes::Known;
 use anyhow::Context;
-use ethrexdb::{
-    AccountHash, AccountState, BlockId, Config, Database, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH,
-    FlatBlockUpdate, H256, PosixFileStore, SlotHash as DbSlotHash, U256, keccak256,
-};
-use std::{fs, sync::Arc};
-
-fn hash(kind: &str, number: usize) -> H256 {
-    keccak256(format!("{kind} {number}").as_bytes())
-}
+use ethrex_storage::state_testing::{database_of, hash};
+use ethrexdb::{H256, keccak256};
+use std::fs;
 
 /// Contracts of all sizes, whose slots partly have the same hashes, and plain accounts.
 pub(crate) fn database(path: &Path) -> Result<()> {
     database_of(path, 3_000, 20_000)
-}
-
-/// With so many accounts, and so many slots in the largest contract.
-pub(crate) fn database_of(path: &Path, size: usize, most_slots: usize) -> Result<()> {
-    let genesis = BlockId {
-        number: 0,
-        hash: H256([1; 32]),
-        state_root: EMPTY_TRIE_HASH,
-    };
-    let config = Config::default()
-        .cache_bytes(16 << 20)
-        .async_checkpoint(false);
-    let store = Arc::new(PosixFileStore::create_new(path)?);
-    let db = Database::create_v6(store, config, genesis)?;
-    let mut parent = genesis;
-    for round in 1..=3 {
-        let (mut accounts, mut storage) = (Vec::new(), Vec::new());
-        for number in 0..size {
-            let account = AccountHash(hash("account", number));
-            let is_contract = number % 3 == 0;
-            accounts.push((
-                account,
-                Some(AccountState {
-                    nonce: (number * round) as u64,
-                    balance: U256::from_u64((number as u64) << (number % 40)),
-                    storage_root: EMPTY_TRIE_HASH,
-                    code_hash: match is_contract {
-                        true => hash("code", number % 7),
-                        false => EMPTY_KECCAK_HASH,
-                    },
-                }),
-            ));
-            if is_contract {
-                let slots = match number {
-                    0 => most_slots,
-                    _ if number % 30 == 0 => 400,
-                    _ => number % 25,
-                };
-                let slots = (0..slots).map(|slot| {
-                    let common = slot % 2 == 0;
-                    let key = match common {
-                        true => hash("common", slot),
-                        false => hash("own", number * 100_000 + slot),
-                    };
-                    let mut value = [0; 32];
-                    let len = 1 + (slot * 7 + number) % 32;
-                    value[32 - len..].copy_from_slice(&hash("value", slot % 90 + round).0[..len]);
-                    if slot % 5 == 0 {
-                        value[20..].fill(0);
-                    }
-                    value[8] = 1;
-                    (DbSlotHash(key), Some(U256(value)))
-                });
-                storage.push((account, slots.collect()));
-            }
-        }
-        let update = FlatBlockUpdate {
-            parent,
-            block_number: round as u64,
-            block_hash: hash("block", round),
-            accounts,
-            storage,
-            // Later generations of the storage of some contracts.
-            wiped_storages: match round {
-                1 => vec![],
-                _ => (0..size)
-                    .step_by(33)
-                    .map(|number| AccountHash(hash("account", number)))
-                    .collect(),
-            },
-        };
-        parent = db.commit_flat_v2(update)?.visible.block;
-        db.checkpoint_through(parent.hash)?;
-    }
-    Ok(())
 }
 
 fn rlp_header(number: u64, parent: H256, fields: usize) -> Vec<u8> {

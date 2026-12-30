@@ -95,7 +95,11 @@ pub mod integrity;
 pub mod journal;
 mod layering;
 #[cfg(feature = "ethrexdb")]
+pub mod leaf_page;
+#[cfg(feature = "ethrexdb")]
 pub mod merkle_audit;
+#[cfg(all(any(test, feature = "state-testing"), feature = "ethrexdb"))]
+mod merkle_reference;
 pub mod migrations;
 pub mod offline_import;
 mod recent_headers;
@@ -105,6 +109,10 @@ pub mod repack;
 pub mod rlp;
 pub mod slot_hashes;
 pub mod speculative_block;
+#[cfg(all(any(test, feature = "state-testing"), feature = "ethrexdb"))]
+pub mod state_testing;
+#[cfg(feature = "ethrexdb")]
+pub mod state_walk;
 pub mod store;
 pub mod trie;
 pub mod trie_handoff;

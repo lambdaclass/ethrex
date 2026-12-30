@@ -8,14 +8,14 @@
 //! The memory for this is limited. Beyond it, chunks are fetched together with their hashes. That is also
 //! the better choice on a fast link, where the check cannot keep up.
 use super::arrivals::Arrivals;
-use crate::{
-    CHUNK,
-    hashes::{Pages, Parts, WrongState, has, read_again},
-    packing::{Entry, raw_value, seal},
-};
+use crate::{CHUNK, packing::Entry};
 #[cfg(test)]
 use anyhow::anyhow;
 use anyhow::{Context, Result, ensure};
+use ethrex_storage::{
+    leaf_page::{raw_value, seal},
+    state_walk::{Pages, Parts, WrongState, has, read_again},
+};
 use ethrexdb::{AlignedPage, PAGE_SIZE, PageId};
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -24,7 +24,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -32,9 +32,10 @@ const PAGES: usize = CHUNK / PAGE_SIZE;
 /// Memory that a chunk takes here. Its list of entries is far smaller than the chunk: an entry with hashes
 /// has at least 32 bytes of them, and 5 bytes in the list.
 const ROOM: u64 = (CHUNK + CHUNK / 4) as u64;
-/// Memory for waiting chunks: a part of what is free, within these limits.
-const LEAST: u64 = 256 << 20;
+/// Memory for waiting chunks: a quarter of what is free, but not more than this.
 const MOST: u64 = 8 << 30;
+/// If the system does not say what is free.
+const UNKNOWN: u64 = 1 << 30;
 
 /// A chunk that lacks hashes.
 struct Waiting {
@@ -79,6 +80,8 @@ pub(super) struct Pool {
     /// So many chunks at the start of the file are always fetched with their hashes. Everyone needs the root
     /// pages there first, also those who only read what is complete.
     root_chunks: usize,
+    /// The check has ended, so nobody computes any more hashes.
+    closed: AtomicBool,
     /// Chunks that wait, and that nobody fetches again.
     waiting: Mutex<BTreeSet<usize>>,
     arrivals: Arc<Arrivals>,
@@ -130,8 +133,8 @@ fn below_limits(root: &Path, group: &str) -> Option<u64> {
 impl Pool {
     /// For the state file at `path`, which exists.
     pub(super) fn new(path: &Path, bytes: u64, arrivals: Arc<Arrivals>) -> Result<Self> {
-        let limit = free_memory().unwrap_or_default() / 4;
-        Self::with_limit(path, bytes, arrivals, limit.clamp(LEAST, MOST))
+        let limit = free_memory().unwrap_or(UNKNOWN) / 4;
+        Self::with_limit(path, bytes, arrivals, limit.min(MOST))
     }
 
     pub(super) fn with_limit(
@@ -153,6 +156,7 @@ impl Pool {
             held: AtomicU64::new(0),
             limit,
             root_chunks: 1,
+            closed: AtomicBool::new(false),
             waiting: Mutex::default(),
             arrivals,
         })
@@ -161,16 +165,33 @@ impl Pool {
     /// Take room for a chunk that may come without its hashes. The caller has to [hold](Self::hold) it or
     /// [give the room back](Self::release).
     pub(super) fn reserve(&self, number: usize) -> bool {
-        let add = |held: u64| {
-            held.checked_add(ROOM)
-                .filter(|held| *held <= self.limit.max(ROOM))
-        };
+        let add = |held: u64| held.checked_add(ROOM).filter(|held| *held <= self.limit);
         number >= self.first + self.root_chunks
-            && self.limit > 0
+            && !self.is_closed()
             && self
                 .held
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, add)
                 .is_ok()
+    }
+
+    /// [Closes](Self::close) the pool when this goes away, also in a panic.
+    pub(super) fn closes(&self) -> impl Drop + '_ {
+        struct Closes<'a>(&'a Pool);
+        impl Drop for Closes<'_> {
+            fn drop(&mut self) {
+                self.0.close();
+            }
+        }
+        Closes(self)
+    }
+
+    /// Nobody computes hashes any more. Chunks that still wait need theirs from the publisher, at once.
+    pub(super) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.arrivals.stopped().load(Ordering::Acquire)
     }
 
     pub(super) fn release(&self) {
@@ -343,7 +364,8 @@ impl Pages for Pool {
 /// if the result is refused or differs.
 #[cfg(test)]
 pub(crate) fn rebuilds(state: &[u8]) -> Result<()> {
-    use crate::{bundle::Sidecar, hashes};
+    use crate::bundle::Sidecar;
+    use ethrex_storage::state_walk::{Roots, walk};
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("ethrexdb.dat");
     std::fs::write(&path, state)?;
@@ -367,14 +389,11 @@ pub(crate) fn rebuilds(state: &[u8]) -> Result<()> {
     }
     // The file on disk is complete, so whoever waits for a chunk that left the pool can go on.
     let db = crate::open(&path)?;
-    let (roots, root) = (
-        hashes::Roots::of(&db, &pool)?,
-        db.durable_head().block.state_root,
-    );
+    let (roots, root) = (Roots::of(&db, &pool)?, db.durable_head().block.state_root);
     let done = AtomicU64::new(0);
     std::thread::scope(|scope| {
         let checked = scope.spawn(|| {
-            let result = hashes::walk(&pool, roots, root, arrivals.stopped());
+            let result = walk(&pool, roots, root, arrivals.stopped());
             done.store(1, Ordering::Release);
             result
         });
@@ -415,9 +434,14 @@ mod tests {
     };
     use crate::{
         bundle::Sidecar,
-        hashes::{Known, Roots, walk},
-        packing::{Format, Packed, PackedFile, Packer, decode, storage_root},
+        hashes::Known,
+        packing::{Format, Packed, PackedFile, Packer, decode},
         read_object,
+    };
+    use ethrex_storage::{
+        leaf_page::{kind, storage_root},
+        state_testing::{Damage, old_checks_accept},
+        state_walk::{Roots, walk},
     };
     use ethrexdb::EMPTY_TRIE_HASH;
     use std::{fs, path::PathBuf, sync::atomic::AtomicUsize};
@@ -496,7 +520,9 @@ mod tests {
                     let pages = ArrivingPages::open(&path, bytes, &arrivals, pool.clone())?;
                     let db = crate::open_pages(Arc::new(pages))?;
                     let root = db.durable_head().block.state_root;
-                    walk(&*pool, Roots::of(&db, &*pool)?, root, arrivals.stopped()).map(drop)
+                    let result = walk(&*pool, Roots::of(&db, &*pool)?, root, arrivals.stopped());
+                    pool.close();
+                    result.map(drop)
                 }
                 false => {
                     arrivals.stop();
@@ -525,7 +551,7 @@ mod tests {
         // gives up.
         assert_eq!(download(&snapshot, u64::MAX, true)?, chunks + 1);
         assert_eq!(download(&snapshot, 0, true)?, 2 * chunks);
-        assert!(download(&snapshot, u64::MAX, false)? > 2 * chunks);
+        assert!(download(&snapshot, u64::MAX, false)? >= 2 * chunks);
         Ok(())
     }
 
@@ -636,7 +662,7 @@ mod tests {
             let at = usize::from(place) * PAGE_SIZE;
             let page: &[u8; PAGE_SIZE] = bare[at..].first_chunk().context("short")?;
             let value = raw_value(page, entry.into()).context("no value")?;
-            let kind = crate::packing::kind(page, entry.into()).context("no entry")?;
+            let kind = kind(page, entry.into()).context("no entry")?;
             let root = match kind & 7 {
                 1 => storage_root(&page[value.clone()], kind).context("no root")?,
                 _ => continue,
@@ -672,6 +698,24 @@ mod tests {
             }
         }
         Err(anyhow!("only {tried} accounts with storage"))
+    }
+
+    /// The walk itself is tested in `ethrex_storage`. Here the same databases come without their hashes, as a client
+    /// gets them.
+    #[test]
+    fn nothing_is_rebuilt_that_the_old_checks_refuse() -> Result<()> {
+        let mut damage = Damage::new(23)?;
+        damage.intact().try_for_each(rebuilds)?;
+        rebuilds(&ethrex_storage::state_testing::many_accounts(60_000)?)?;
+        let mut refused = 0;
+        for round in 0..200 {
+            let bytes = damage.damaged()?;
+            let old = old_checks_accept(&bytes)?;
+            assert!(old || rebuilds(&bytes).is_err(), "round {round}");
+            refused += usize::from(!old);
+        }
+        assert!(refused > 50, "{refused}");
+        Ok(())
     }
 
     /// The hashes fit the accounts, but the chunk is another one.

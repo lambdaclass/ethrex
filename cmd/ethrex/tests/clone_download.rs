@@ -1859,7 +1859,10 @@ async fn a_signature_does_not_replace_the_state_root() {
     sign(&chain, "hashes", 0);
     let output = chain.download(&server, "from-hashes", &deep);
     assert!(text(&output).contains("is invalid"), "{}", text(&output));
-    failed(output, "a stored hash is wrong");
+    failed(
+        output,
+        "a hash that is stored next to the accounts and slots is wrong",
+    );
     assert!(!chain.path("from-hashes").exists());
     copy_tree(&chain.path("source"), &chain.path("spoiled"));
     forge_hash(&chain.path("spoiled/ethrexdb.dat"));

@@ -214,7 +214,9 @@ The client also makes the index of the bytecode file while the state is download
 the database reads the whole file first. This does not change the file: one that ends in the middle of a record is
 refused.
 
-If a check fails, it is done once more on the complete files. That is the same check, not a weaker one.
+If a check fails, it is done once more on the complete files. That is the same check, not a weaker one. The
+node's verification gate and `check-db --deep` use the same code for the state, `ethrex_storage::state_walk`, but the
+gate checks the use of pages by itself, since a running node changes it.
 
 `ethrex clone download` waits for all of them. A node that starts with `--syncmode auto` does not: it
 stops what is still running once the files are complete, belong to the trusted block, have a replay tail
@@ -331,12 +333,15 @@ Clients from before this field refuse such a snapshot before they download chunk
 for each page whether its hashes are missing. The publisher only leaves them out where its own pass over the
 state came to the same ones. Leftovers of destroyed contracts have hashes that nothing follows from.
 
+This is for downloads with `--trusted-key` and automatic starts from a signed snapshot. Without a key, and with
+`--deep-verify`, all hashes are downloaded.
+
 A client fetches the object for a chunk, and keeps the chunk in memory. When its pass over the state has
 computed all missing hashes of the chunk, it puts them in, and has the engine's rules checked on each page. Then
 the chunk has to have the hash in the manifest, like any other, before it is written. So the result is the same file,
 byte for byte, and a mistake in this cannot get into a database.
 
-Chunks may take a quarter of the free memory, within 256 MiB and 8 GiB, and less in a container with a limit. If
+Chunks may take a quarter of the free memory and at most 8 GiB. The limit of a container or service counts. If
 there is no room, chunks are fetched together with their hashes. This also happens on a link that is faster than the
 hashing, and to the last chunks if the pass has to stop. Then the stored hashes are compared with the computed ones.
 The first chunk of the file always comes with its hashes.

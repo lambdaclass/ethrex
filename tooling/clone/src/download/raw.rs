@@ -8,16 +8,15 @@ use super::{
     bad, check_history_unless, check_logs,
     pool::Pool,
 };
-use crate::{
-    bundle,
-    hashes::{self, Known, Pages, WrongState},
-    timed,
-};
+use crate::{bundle, timed};
 use anyhow::{Context, Result, anyhow, ensure};
 use ethrex_common::H256;
 use ethrex_storage::{
     CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME,
-    Store, integrity::IntegrityOptions, offline_import::HistoryArchive,
+    Store,
+    integrity::IntegrityOptions,
+    offline_import::HistoryArchive,
+    state_walk::{Pages, Roots, Stored, WrongState, walk},
     verify_pure_rust_history_unless,
 };
 use ethrexdb::{CodeSlab, Database, DbError, DiffError, PageStore, PosixFileStore};
@@ -178,6 +177,8 @@ pub(super) fn check_early(
     let stopped = || arrivals.stopped().load(Ordering::Acquire);
     std::thread::scope(|scope| {
         let state = scope.spawn(|| {
+            // However this ends, the download does not wait for more hashes.
+            let _closed = pool.closes();
             let path = dir.join(ETHREXDB_STATE_FILENAME);
             let pages = ArrivingPages::open(&path, bytes, arrivals, pool.clone())?;
             check_state(Arc::new(pages), pool.as_ref(), target, arrivals.stopped())
@@ -261,10 +262,9 @@ fn check_state_deeply(dir: &Path, target: &Target<'_>) -> Result<()> {
 /// The same check as during a download. A weaker one here would accept what that has refused.
 fn check_complete_state(dir: &Path, target: &Target<'_>) -> Result<()> {
     let path = dir.join(ETHREXDB_STATE_FILENAME);
-    let pages = PosixFileStore::open_read_only_shared_lock(&path)?;
-    let known = Known::nothing(&path)?;
+    let file = Arc::new(PosixFileStore::open_read_only_shared_lock(&path)?);
     let stop = AtomicBool::new(false);
-    check_state(Arc::new(pages), &known, target, &stop).map(drop)
+    check_state(file.clone(), &Stored::new(&*file), target, &stop).map(drop)
 }
 
 fn check_block(db: &Database, target: &Target<'_>) -> Result<()> {
@@ -295,9 +295,9 @@ fn check_state(
         .thread_name(|index| format!("state-{index}"))
         .build()?;
     let walked = timed("computed state root and all Merkle hashes", || {
-        let roots = hashes::Roots::of(&db, pages).context(UNSURE)?;
+        let roots = Roots::of(&db, pages).context(UNSURE)?;
         let root = ethrexdb::H256(target.header.state_root.0);
-        let walked = threads.install(|| hashes::walk(pages, roots, root, stop));
+        let walked = threads.install(|| walk(pages, roots, root, stop));
         walked.map_err(|err| match err.downcast_ref::<WrongState>() {
             Some(why) => bad(format!("{WRONG_ROOT}: {why}")),
             None => err.context(UNSURE),

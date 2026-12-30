@@ -20,7 +20,7 @@ use crate::{CHUNK, bundle::Sidecar, digest, object, publish, read_object};
 use anyhow::{Result, anyhow, ensure};
 use ethrex_storage::{CHAIN_HISTORY_SUBDIR, ETHREXDB_STATE_FILENAME};
 use ethrexdb::PAGE_SIZE;
-pub(crate) use pages::{CanBeApart, Entry, kind, raw_value, seal, storage_root};
+pub(crate) use pages::{CanBeApart, Entry};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 pub(crate) use slots::{SlotHash, SlotIndex};

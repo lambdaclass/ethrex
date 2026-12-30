@@ -1,5 +1,6 @@
 //! Byte columns, each compressed on its own. Values of one kind compress better next to each other.
 use super::{unzip, zip};
+pub(super) use ethrex_storage::leaf_page::varint_len;
 
 /// Columns to read from the front. Reading past an end gives `None`, whatever the lengths say.
 pub(super) struct Reader<'a>(Vec<&'a [u8]>);
@@ -36,12 +37,6 @@ impl<'a> Reader<'a> {
     pub(super) fn is_empty(&self) -> bool {
         self.0.iter().all(|column| column.is_empty())
     }
-}
-
-/// Length of the number at the start of `bytes`, at most ten bytes.
-pub(super) fn varint_len(bytes: &[u8]) -> Option<usize> {
-    let end = bytes.iter().take(10).position(|byte| byte & 128 == 0)?;
-    Some(end + 1)
 }
 
 pub(super) fn put_varint(out: &mut Vec<u8>, mut value: u64) {

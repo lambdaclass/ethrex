@@ -41,8 +41,6 @@ use ethrex_storage::{
 use ethrexdb::PAGE_SIZE;
 use import::Target;
 use pool::Pool;
-#[cfg(test)]
-pub(crate) use pool::rebuilds;
 use rayon::prelude::*;
 use rustix::fs::{CWD, OFlags, RenameFlags, renameat_with, statvfs};
 use serde::{Deserialize, Serialize};

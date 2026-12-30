@@ -156,6 +156,12 @@ pub(super) fn with_retry<T>(
                     .min(Duration::from_millis(50)),
             );
         }
+        if stop.is_set() {
+            return Err(FetchError {
+                message: format!("{name}: {} (given up)", err.message),
+                ..err
+            });
+        }
         delay = (delay * 2).min(MAX_DELAY);
     }
     unreachable!("the loop returns")
@@ -409,8 +415,8 @@ pub(super) fn download_with(
                         } else if let Some(number) = arrivals.next() {
                             work(number)
                         } else if let Some(pool) = pool.filter(|pool| !pool.is_empty()) {
-                            // Only the check still has something to do. It may also have given up.
-                            let patient = !arrivals.stopped().load(Ordering::Acquire);
+                            // Only the check still has something to do. It may also have ended.
+                            let patient = !pool.is_closed();
                             if patient && idle.elapsed() < PATIENCE {
                                 std::thread::sleep(Duration::from_millis(5));
                                 continue;
@@ -550,9 +556,12 @@ fn get_chunk(
         _ => None,
     };
     let bytes = bytes + hashes.map_or(0, |Packed(_, bytes)| *bytes);
-    let hashes = hashes
-        .map(|Packed(id, bytes)| get(id, *bytes))
-        .transpose()?;
+    let hashes = match hashes {
+        // Nobody needs the rest any more.
+        Some(_) if stop.is_set() => return Err(anyhow!("the download was stopped")),
+        Some(Packed(id, bytes)) => Some(get(id, *bytes)?),
+        None => None,
+    };
     let data = count(&spent.decoding, || {
         let slot = |place: usize| slot_at(&smaller.slots, place);
         let len = chunk.len as usize;

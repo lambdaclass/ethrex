@@ -4,7 +4,7 @@
 //! waits for it, and the download fetches those first. Since the whole file is needed in the end,
 //! that costs nothing.
 use super::{fetch::Chunk, pool::Pool};
-use crate::hashes::Pages;
+use ethrex_storage::state_walk::Pages;
 use ethrexdb::{IoError, IoStatsSnapshot, PageId, PageStore, PosixFileStore, ReadBatch, WritePage};
 use std::{
     collections::{HashMap, VecDeque},
