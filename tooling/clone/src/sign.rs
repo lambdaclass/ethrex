@@ -59,6 +59,12 @@ impl Signer {
         Ok(Self(key))
     }
 
+    /// A key that no publisher has.
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        Self(Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap())
+    }
+
     pub(crate) fn public_key(&self) -> String {
         hex::encode(self.0.public_key())
     }
@@ -97,20 +103,29 @@ impl std::fmt::Display for TrustedKey {
     }
 }
 
+/// The parts of a signature object that is complete and about `manifest`: the signature, the text that it
+/// covers, and the statement in that. [`TrustedKey::check`] tells whether it is valid.
+pub(crate) fn parse<'a>(
+    manifest: &str,
+    object: &'a [u8],
+) -> Option<([u8; 64], &'a str, Statement)> {
+    let (hexadecimal, text) = std::str::from_utf8(object).ok()?.split_once('\n')?;
+    let text = text.strip_suffix('\n')?;
+    let mut signature = [0; 64];
+    hex::decode_to_slice(hexadecimal, &mut signature).ok()?;
+    let statement: Statement = serde_json::from_str(text).ok()?;
+    (statement.manifest == manifest).then_some((signature, text, statement))
+}
+
 impl TrustedKey {
     /// The statement in `object`, the contents of a signature object, if this key signed it and it
     /// is about `manifest`.
     pub(crate) fn check(&self, manifest: &str, object: &[u8]) -> Option<Statement> {
-        let (signature, text) = std::str::from_utf8(object).ok()?.split_once('\n')?;
-        let text = text.strip_suffix('\n')?;
+        let (signature, text, statement) = parse(manifest, object)?;
         UnparsedPublicKey::new(&ED25519, self.0)
-            .verify(
-                format!("{CONTEXT}{text}").as_bytes(),
-                &hex::decode(signature).ok()?,
-            )
+            .verify(format!("{CONTEXT}{text}").as_bytes(), &signature)
             .ok()?;
-        let statement: Statement = serde_json::from_str(text).ok()?;
-        (statement.manifest == manifest).then_some(statement)
+        Some(statement)
     }
 }
 
