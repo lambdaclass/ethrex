@@ -806,6 +806,8 @@ fn complete(
         let (index, indexed) = std::sync::mpsc::channel();
         let checks = early.then(|| {
             scope.spawn(|| {
+                // There is one whenever the checks begin early.
+                let pool = pool.context("no pool")?;
                 let beside = raw::Beside {
                     arrivals: &arrivals,
                     pool,

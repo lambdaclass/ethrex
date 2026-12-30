@@ -88,14 +88,43 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-/// What the system can give without swapping.
+/// Memory that this process can still use: what the system can give without swapping, or less in a container
+/// or a service with a limit.
 fn free_memory() -> Option<u64> {
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = info
-        .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
-    let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
-    Some(kib * 1024)
+    let kib = field(&info, "MemAvailable:")?;
+    let limits = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let group = limits.lines().find_map(|line| line.strip_prefix("0::"));
+    let limited = group.and_then(|group| below_limits(Path::new("/sys/fs/cgroup"), group));
+    Some(limited.unwrap_or(u64::MAX).min(kib * 1024))
+}
+
+/// The number after a name at the start of a line.
+fn field(text: &str, name: &str) -> Option<u64> {
+    let line = text.lines().find_map(|line| line.strip_prefix(name))?;
+    line.split_whitespace().next()?.parse().ok()
+}
+
+/// What is left below the memory limits of a control group and of all that contain it. None without a limit.
+fn below_limits(root: &Path, group: &str) -> Option<u64> {
+    let group = root.join(group.trim_start_matches('/'));
+    let groups = group
+        .ancestors()
+        .take_while(|group| group.starts_with(root));
+    let left = groups.filter_map(|group| {
+        let read = |name: &str| std::fs::read_to_string(group.join(name)).ok();
+        let number = |name: &str| read(name)?.trim().parse::<u64>().ok();
+        // "max" is no number.
+        let limit = match (number("memory.max"), number("memory.high")) {
+            (Some(max), Some(high)) => max.min(high),
+            (max, high) => max.or(high)?,
+        };
+        // File pages that nobody uses are given back first.
+        let files = field(&read("memory.stat")?, "inactive_file ").unwrap_or_default();
+        let used = number("memory.current")?.saturating_sub(files);
+        Some(limit.saturating_sub(used))
+    });
+    left.min()
 }
 
 impl Pool {
@@ -464,8 +493,7 @@ mod tests {
             let walked = scope.spawn(|| match check {
                 true => {
                     // The engine reads the roots of both trees when it opens the database. Their chunk lacks hashes.
-                    let pages =
-                        ArrivingPages::open(&path, bytes, arrivals.clone(), Some(pool.clone()))?;
+                    let pages = ArrivingPages::open(&path, bytes, &arrivals, pool.clone())?;
                     let db = crate::open_pages(Arc::new(pages))?;
                     let root = db.durable_head().block.state_root;
                     walk(&*pool, Roots::of(&db, &*pool)?, root, arrivals.stopped()).map(drop)
@@ -507,6 +535,32 @@ mod tests {
     fn hashes_that_cannot_be_computed_are_fetched() -> Result<()> {
         let snapshot = snapshot(|_, _, _| true)?;
         assert!(download(&snapshot, u64::MAX, true)? > snapshot.packed.objects.len());
+        Ok(())
+    }
+
+    #[test]
+    fn the_limits_of_a_container_count() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let inner = root.path().join("service/inner");
+        fs::create_dir_all(&inner)?;
+        let left = || below_limits(root.path(), "/service/inner");
+        assert_eq!(left(), None);
+        let put = |group: &Path, max: &str, current: &str, files: &str| -> Result<()> {
+            fs::write(group.join("memory.max"), max)?;
+            fs::write(group.join("memory.high"), "max\n")?;
+            fs::write(group.join("memory.current"), current)?;
+            let stat = format!("anon 5\ninactive_file {files}\nactive_file 7\n");
+            Ok(fs::write(group.join("memory.stat"), stat)?)
+        };
+        put(&inner, "max\n", "100\n", "0")?;
+        assert_eq!(left(), None);
+        put(&root.path().join("service"), "1000\n", "700\n", "300")?;
+        assert_eq!(left(), Some(600));
+        put(&inner, "500\n", "400\n", "50")?;
+        assert_eq!(left(), Some(150));
+        fs::write(inner.join("memory.high"), "300\n")?;
+        assert_eq!(left(), Some(0));
+        assert!(free_memory().is_some());
         Ok(())
     }
 

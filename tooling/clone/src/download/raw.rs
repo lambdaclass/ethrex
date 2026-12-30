@@ -10,17 +10,14 @@ use super::{
 };
 use crate::{
     bundle,
-    hashes::{self, WrongState},
+    hashes::{self, Known, Pages, WrongState},
     timed,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use ethrex_common::H256;
 use ethrex_storage::{
     CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME,
-    Store,
-    integrity::IntegrityOptions,
-    merkle_audit::{audit_merkle_and_codes, check_page_count, is_wrong_data},
-    offline_import::HistoryArchive,
+    Store, integrity::IntegrityOptions, offline_import::HistoryArchive,
     verify_pure_rust_history_unless,
 };
 use ethrexdb::{CodeSlab, Database, DbError, DiffError, PageStore, PosixFileStore};
@@ -61,10 +58,7 @@ pub(super) fn adopt(
             if deep {
                 return check_state_deeply(dir, target);
             }
-            let path = dir.join(ETHREXDB_STATE_FILENAME);
-            let pages = PosixFileStore::open_read_only_shared_lock(path)?;
-            let state = check_state(Arc::new(pages), target, None, &AtomicBool::new(false))?;
-            state.pages.and(state.codes.map(drop))
+            check_complete_state(dir, target)
         });
         let history = check_rest(dir, target, history_from);
         (state.join(), history)
@@ -149,7 +143,7 @@ fn finished<T>(result: Result<T>, stopped: impl Fn() -> bool) -> Result<Option<T
 /// What connects [`check_early`] with the download beside it.
 pub(super) struct Beside<'a> {
     pub(super) arrivals: &'a Arc<Arrivals>,
-    pub(super) pool: Option<&'a Arc<Pool>>,
+    pub(super) pool: &'a Arc<Pool>,
     /// Hears when the bytecode has its index.
     pub(super) indexed: Sender<()>,
     /// Gives the store on the complete files.
@@ -185,9 +179,8 @@ pub(super) fn check_early(
     std::thread::scope(|scope| {
         let state = scope.spawn(|| {
             let path = dir.join(ETHREXDB_STATE_FILENAME);
-            let pages = ArrivingPages::open(&path, bytes, arrivals.clone(), pool.cloned())?;
-            let pool = pool.map(Arc::as_ref);
-            check_state(Arc::new(pages), target, pool, arrivals.stopped())
+            let pages = ArrivingPages::open(&path, bytes, arrivals, pool.clone())?;
+            check_state(Arc::new(pages), pool.as_ref(), target, arrivals.stopped())
         });
         let history = scope.spawn(|| {
             arrivals.wait_for_others(ETHREXDB_STATE_FILENAME)?;
@@ -215,19 +208,13 @@ pub(super) fn check_early(
         });
         let state = state.join().map_err(|_| anyhow!("a check crashed"))?;
         let history = history.join().map_err(|_| anyhow!("a check crashed"))?;
-        let (pages, codes) = match finished(state, stopped)? {
-            Some(state) => (
-                finished(state.pages, stopped)?,
-                finished(state.codes, stopped)?,
-            ),
-            None => (None, None),
-        };
+        let codes = finished(state, stopped)?;
         let mut checked = Checked {
             state: codes.is_some(),
             structure: false,
         };
         let history = finished(history, stopped)?;
-        if let (Some(()), Some(codes), Some(())) = (pages, codes, history)
+        if let (Some(codes), Some(())) = (codes, history)
             && let Ok(store) = mounted.recv()
             && !arrivals.stopped().load(Ordering::Acquire)
         {
@@ -261,15 +248,23 @@ fn classify(err: DbError) -> anyhow::Error {
 }
 
 fn check_state_deeply(dir: &Path, target: &Target<'_>) -> Result<()> {
-    let path = dir.join(ETHREXDB_STATE_FILENAME);
-    let db = crate::open(&path).context(UNSURE)?;
+    let db = crate::open(&dir.join(ETHREXDB_STATE_FILENAME)).context(UNSURE)?;
     check_block(&db, target)?;
     // Includes the other branch.
     timed("checked state pages and root", || {
         db.scrub_all_pages().map_err(classify)
     })?;
+    drop(db);
+    check_complete_state(dir, target)
+}
+
+/// The same check as during a download. A weaker one here would accept what that has refused.
+fn check_complete_state(dir: &Path, target: &Target<'_>) -> Result<()> {
+    let path = dir.join(ETHREXDB_STATE_FILENAME);
     let pages = PosixFileStore::open_read_only_shared_lock(&path)?;
-    check_root(&db, &pages, target).map(drop)
+    let known = Known::nothing(&path)?;
+    let stop = AtomicBool::new(false);
+    check_state(Arc::new(pages), &known, target, &stop).map(drop)
 }
 
 fn check_block(db: &Database, target: &Target<'_>) -> Result<()> {
@@ -283,65 +278,29 @@ fn check_block(db: &Database, target: &Target<'_>) -> Result<()> {
     Ok(())
 }
 
-/// The two checks of the state file.
-struct State {
-    /// Every page is used once or free.
-    pages: Result<()>,
-    /// The state root and all stored hashes are right. The hashes of all bytecode that accounts have.
-    codes: Result<HashSet<H256>>,
-}
-
-/// With a `pool`, this also computes the hashes that its chunks lack.
+/// From accounts and slots alone: the state root, and every hash that is stored next to them. `pages` may lack
+/// hashes, and gets them. Also whether every page of the file has one use. Returns the hashes of all bytecode
+/// that accounts have.
 fn check_state(
-    pages: Arc<dyn PageStore>,
+    file: Arc<dyn PageStore>,
+    pages: &dyn Pages,
     target: &Target<'_>,
-    pool: Option<&Pool>,
     stop: &AtomicBool,
-) -> Result<State> {
-    let db = crate::open_pages(pages.clone()).context(UNSURE)?;
+) -> Result<HashSet<H256>> {
+    let db = crate::open_pages(file).context(UNSURE)?;
     check_block(&db, target)?;
     // Threads of their own, as they may wait for pages to arrive. The other checks go on meanwhile.
     let threads = rayon::ThreadPoolBuilder::new()
         .num_threads(rayon::current_num_threads())
         .thread_name(|index| format!("state-{index}"))
         .build()?;
-    std::thread::scope(|scope| {
-        let audit = scope.spawn(|| {
-            // With a pool, the walk through the state does this too.
-            if pool.is_some() {
-                return Ok(());
-            }
-            timed("audited state pages", || {
-                let audit = threads.install(|| db.audit_allocator()).context(UNSURE)?;
-                check_page_count(&audit).context(UNSURE)
-            })
-        });
-        let codes = threads.install(|| match pool {
-            Some(pool) => compute_hashes(&db, pool, target, stop),
-            None => check_root(&db, pages.as_ref(), target),
-        });
-        let pages = audit
-            .join()
-            .map_err(|_| anyhow!("the page audit crashed"))?;
-        Ok(State { pages, codes })
-    })
-}
-
-/// Like [`check_root`], from pages that may still lack hashes, which get them here.
-fn compute_hashes(
-    db: &Database,
-    pool: &Pool,
-    target: &Target<'_>,
-    stop: &AtomicBool,
-) -> Result<HashSet<H256>> {
     let walked = timed("computed state root and all Merkle hashes", || {
-        let roots = hashes::Roots::of(db, pool).context(UNSURE)?;
+        let roots = hashes::Roots::of(&db, pages).context(UNSURE)?;
         let root = ethrexdb::H256(target.header.state_root.0);
-        hashes::walk(pool, roots, root, stop).map_err(|err| {
-            match err.downcast_ref::<WrongState>() {
-                Some(why) => bad(format!("{WRONG_ROOT}: {why}")),
-                None => err.context(UNSURE),
-            }
+        let walked = threads.install(|| hashes::walk(pages, roots, root, stop));
+        walked.map_err(|err| match err.downcast_ref::<WrongState>() {
+            Some(why) => bad(format!("{WRONG_ROOT}: {why}")),
+            None => err.context(UNSURE),
         })
     })?;
     eprintln!(
@@ -349,20 +308,6 @@ fn compute_hashes(
         walked.accounts, walked.slots, walked.anchors
     );
     Ok(walked.codes.into_iter().map(H256).collect())
-}
-
-/// From accounts and slots alone, and then every hash that is stored next to them.
-fn check_root(db: &Database, pages: &dyn PageStore, target: &Target<'_>) -> Result<HashSet<H256>> {
-    let (_, codes) = timed("recomputed state root and stored hashes", || {
-        audit_merkle_and_codes(db, pages, target.header.state_root).map_err(|err| {
-            if is_wrong_data(&err) {
-                bad(format!("{WRONG_ROOT}: {err}"))
-            } else {
-                anyhow::Error::from(err).context(UNSURE)
-            }
-        })
-    })?;
-    Ok(codes.into_iter().map(H256).collect())
 }
 
 /// History files, all headers back to genesis, stored bodies and receipts, and the bytecode of every

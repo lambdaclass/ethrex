@@ -1859,7 +1859,7 @@ async fn a_signature_does_not_replace_the_state_root() {
     sign(&chain, "hashes", 0);
     let output = chain.download(&server, "from-hashes", &deep);
     assert!(text(&output).contains("is invalid"), "{}", text(&output));
-    failed(output, "wrong state data");
+    failed(output, "a stored hash is wrong");
     assert!(!chain.path("from-hashes").exists());
     copy_tree(&chain.path("source"), &chain.path("spoiled"));
     forge_hash(&chain.path("spoiled/ethrexdb.dat"));
@@ -1956,7 +1956,7 @@ async fn signed_files_are_checked_all_the_same() {
             });
         })
         .await;
-    refused(&server, "allocator", "leaked/unaccounted page", false);
+    refused(&server, "allocator", "is neither used nor free", false);
 
     let server = chain
         .forge("code", async |dir| {

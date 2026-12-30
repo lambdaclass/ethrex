@@ -94,10 +94,34 @@ impl OpenFiles<'_> {
     }
 }
 
+/// Whether nobody needs the result any more.
+pub(super) trait Stop: Sync {
+    fn is_set(&self) -> bool;
+}
+
+impl Stop for AtomicBool {
+    fn is_set(&self) -> bool {
+        self.load(Ordering::Relaxed)
+    }
+}
+
+/// For a chunk that is fetched again: it may get its hashes meanwhile.
+struct Replacement<'a> {
+    stop: &'a AtomicBool,
+    pool: &'a Pool,
+    number: usize,
+}
+
+impl Stop for Replacement<'_> {
+    fn is_set(&self) -> bool {
+        self.stop.is_set() || !self.pool.is_waiting(self.number)
+    }
+}
+
 /// Run `work` until it succeeds, retrying what may pass, but never waiting beyond `until`.
 pub(super) fn with_retry<T>(
     name: &str,
-    stop: &AtomicBool,
+    stop: &dyn Stop,
     until: Option<Instant>,
     work: impl Fn() -> Result<T, FetchError>,
 ) -> Result<T, FetchError> {
@@ -114,7 +138,7 @@ pub(super) fn with_retry<T>(
         let wait = delay.mul_f64(0.5 + f64::from(nanos % 1_000) / 2_000.0);
         let end = Instant::now() + err.after.unwrap_or(wait);
         let late = until.is_some_and(|until| end >= until);
-        if !err.retry || attempt == ATTEMPTS || stop.load(Ordering::Relaxed) || late {
+        if !err.retry || attempt == ATTEMPTS || stop.is_set() || late {
             let late = if err.retry && late {
                 ", out of time"
             } else {
@@ -126,7 +150,7 @@ pub(super) fn with_retry<T>(
             });
         }
         // Workers whose download was given up must not hold it.
-        while Instant::now() < end && !stop.load(Ordering::Relaxed) {
+        while Instant::now() < end && !stop.is_set() {
             std::thread::sleep(
                 end.saturating_duration_since(Instant::now())
                     .min(Duration::from_millis(50)),
@@ -142,7 +166,7 @@ pub(super) fn get_with_retry(
     source: &dyn Source,
     name: &str,
     limit: u64,
-    stop: &AtomicBool,
+    stop: &dyn Stop,
     check: impl Fn(&[u8]) -> Result<(), FetchError>,
 ) -> Result<Vec<u8>, FetchError> {
     with_retry(name, stop, source.deadline(), || {
@@ -157,7 +181,7 @@ pub(super) fn get_hashed(
     id: &str,
     limit: u64,
     exact: Option<u64>,
-    stop: &AtomicBool,
+    stop: &dyn Stop,
 ) -> Result<Vec<u8>, FetchError> {
     get_with_retry(source, id, limit, stop, |data| {
         if exact.is_some_and(|len| data.len() as u64 != len) {
@@ -328,8 +352,8 @@ pub(super) fn download_with(
         done.fetch_add(chunk.len, Ordering::Relaxed);
         Ok(())
     };
-    let get = |chunk: &Chunk<'_>, complete| {
-        let (data, bytes) = get_chunk(source, chunk, smaller, complete, &stop, &spent)?;
+    let get = |chunk: &Chunk<'_>, complete, stop: &dyn Stop| {
+        let (data, bytes) = get_chunk(source, chunk, smaller, complete, stop, &spent)?;
         fetched.fetch_add(bytes, Ordering::Relaxed);
         anyhow::Ok(data)
     };
@@ -343,7 +367,7 @@ pub(super) fn download_with(
             let Decoded {
                 chunk: data,
                 missing,
-            } = get(chunk, pool.is_none())?;
+            } = get(chunk, pool.is_none(), &stop)?;
             if let (Some(pool), false) = (pool, missing.is_empty()) {
                 pool.hold(number, data, missing);
                 return Ok(());
@@ -392,7 +416,15 @@ pub(super) fn download_with(
                                 continue;
                             }
                             match pool.last() {
-                                Some(number) => match get(&chunks[number], true) {
+                                Some(number) => match get(
+                                    &chunks[number],
+                                    true,
+                                    &Replacement {
+                                        stop: &stop,
+                                        pool,
+                                        number,
+                                    },
+                                ) {
                                     Ok(data) => {
                                         let result = pool.replace(number, data.chunk);
                                         result.map_err(|err| bad(format!("{err:#}")))
@@ -436,7 +468,9 @@ pub(super) fn download_with(
         let (start, mut reported) = (Instant::now(), Instant::now());
         while !workers.iter().all(|worker| worker.is_finished()) {
             std::thread::sleep(Duration::from_millis(50));
+            // Workers may still be busy with something that nobody needs any more.
             if limit.is_some_and(|limit| start.elapsed() > limit)
+                && done.load(Ordering::Relaxed) < total
                 && !stop.swap(true, Ordering::Relaxed)
                 && let Ok(mut slot) = failure.lock()
             {
@@ -494,7 +528,7 @@ fn get_chunk(
     chunk: &Chunk<'_>,
     smaller: Option<&Smaller<'_>>,
     complete: bool,
-    stop: &AtomicBool,
+    stop: &dyn Stop,
     spent: &Spent,
 ) -> Result<(Decoded, u64)> {
     let get = |id: &str, bytes: u64| {

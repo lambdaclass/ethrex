@@ -5,10 +5,7 @@
 //! that costs nothing.
 use super::{fetch::Chunk, pool::Pool};
 use crate::hashes::Pages;
-use ethrexdb::{
-    AlignedPage, IoError, IoStatsSnapshot, PAGE_SIZE, PageId, PageStore, PosixFileStore, ReadBatch,
-    WritePage,
-};
+use ethrexdb::{IoError, IoStatsSnapshot, PageId, PageStore, PosixFileStore, ReadBatch, WritePage};
 use std::{
     collections::{HashMap, VecDeque},
     io,
@@ -18,8 +15,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-
-use crate::CHUNK;
 
 pub(super) struct Arrivals {
     /// Number of the first chunk of a file, and how many it has, by file name.
@@ -233,16 +228,13 @@ impl Drop for Guard<'_> {
     }
 }
 
-/// Reads the pages of a file that is still being downloaded. A page is only read once its chunk has
-/// arrived.
+/// The pages of a file that is still being downloaded, for the engine to open the database. It needs the roots
+/// of the trees, which can be in a chunk that lacks hashes. A page is only read once its chunk has arrived.
 pub(super) struct ArrivingPages {
+    /// Locks the file. Nothing is read from it here.
     file: PosixFileStore,
     bytes: u64,
-    first: usize,
-    arrivals: Arc<Arrivals>,
-    /// Has the chunks that are not on disk because they lack hashes. The engine needs none of these to open a
-    /// database, but the roots of the trees can be in such a chunk.
-    pool: Option<Arc<Pool>>,
+    pool: Arc<Pool>,
 }
 
 impl ArrivingPages {
@@ -250,11 +242,11 @@ impl ArrivingPages {
     pub(super) fn open(
         path: &Path,
         bytes: u64,
-        arrivals: Arc<Arrivals>,
-        pool: Option<Arc<Pool>>,
+        arrivals: &Arrivals,
+        pool: Arc<Pool>,
     ) -> anyhow::Result<Self> {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let Some(&(first, count)) = arrivals.files.get(name.as_ref()) else {
+        let Some((first, count)) = arrivals.chunks_of(&name) else {
             anyhow::bail!("{name} is not downloaded");
         };
         anyhow::ensure!(count > 0, "{name} is empty");
@@ -262,74 +254,20 @@ impl ArrivingPages {
         Ok(Self {
             file: PosixFileStore::open_read_only_shared_lock(path)?,
             bytes,
-            first,
-            arrivals,
             pool,
         })
-    }
-
-    fn wait(&self, pages: &[PageId]) -> Result<(), IoError> {
-        let mut chunks: Vec<usize> = Vec::new();
-        for &page in pages {
-            // Pages beyond the end fail when they are read.
-            let end = page.saturating_add(1).saturating_mul(PAGE_SIZE as u64);
-            if end <= self.bytes {
-                let chunk = self.first + (page as usize * PAGE_SIZE) / CHUNK;
-                if chunks.last() != Some(&chunk) {
-                    chunks.push(chunk);
-                }
-            }
-        }
-        self.arrivals.wait(&chunks).map_err(IoError::Os)
     }
 }
 
 impl PageStore for ArrivingPages {
-    fn uses_direct_io(&self) -> bool {
-        self.file.uses_direct_io()
-    }
-
-    fn buffered_point_reads(&self) -> Option<(u64, u64)> {
-        self.file.buffered_point_reads()
-    }
-
     fn read_pages(&self, ids: &[PageId]) -> Result<ReadBatch, IoError> {
-        if let Some(pool) = &self.pool {
-            let page = |id: &PageId| {
-                let page = pool.page(*id);
-                page.map_err(|err| IoError::Os(io::Error::other(format!("{err:#}"))))
-            };
-            return Ok(ReadBatch {
-                outcomes: ids.iter().map(page).collect(),
-            });
-        }
-        self.wait(ids)?;
-        self.file.read_pages(ids)
-    }
-
-    fn read_page_into(&self, id: PageId, dst: &mut AlignedPage) -> Result<(), IoError> {
-        if self.pool.is_some() {
-            for page in self.read_pages(&[id])?.outcomes {
-                dst.0 = page?.0;
-            }
-            return Ok(());
-        }
-        self.wait(&[id])?;
-        self.file.read_page_into(id, dst)
-    }
-
-    fn read_pages_streaming(
-        &self,
-        ids: &[PageId],
-        on_page: &mut dyn FnMut(usize, Result<Arc<AlignedPage>, IoError>),
-    ) -> Result<(), IoError> {
-        if self.pool.is_some() {
-            let pages = self.read_pages(ids)?.outcomes.into_iter().enumerate();
-            pages.for_each(|(index, page)| on_page(index, page));
-            return Ok(());
-        }
-        self.wait(ids)?;
-        self.file.read_pages_streaming(ids, on_page)
+        let page = |id: &PageId| {
+            let page = self.pool.page(*id);
+            page.map_err(|err| IoError::Os(io::Error::other(format!("{err:#}"))))
+        };
+        Ok(ReadBatch {
+            outcomes: ids.iter().map(page).collect(),
+        })
     }
 
     fn write_pages(&self, _: &[WritePage<'_>]) -> Result<(), IoError> {
@@ -373,6 +311,7 @@ pub(super) fn is_numbered(chunks: &[Chunk<'_>], arrivals: &Arrivals) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CHUNK;
     use crate::bundle::Sidecar;
     use std::time::Duration;
 

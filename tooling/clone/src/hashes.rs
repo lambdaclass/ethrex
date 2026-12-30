@@ -8,15 +8,16 @@
 //! Keys are stored in order, an anchor directly before everything below it. One pass over the keys is
 //! enough, with one path of anchors in memory. Nothing that is stored is used to compute a hash, only
 //! accounts and slots, so a result is right whatever the file said. `ethrex_storage::merkle_audit` has
-//! the rules for which anchors there have to be.
+//! the rules for which anchors there have to be. Which of the two trees an entry belongs to is a rule of the
+//! engine, which looks for it only there.
 //!
 //! The same pass comes to every page of the trees. So it also finds out whether each page of the file is
 //! used once or free, like `Database::audit_allocator`, which reads all of them again.
 use crate::packing::{kind, raw_value, storage_root};
 use anyhow::{Context, Result, anyhow, ensure};
 use ethrexdb::{
-    AccountHash, AccountState, AlignedPage, At, Database, DbKey, EMPTY_KECCAK_HASH, H256,
-    PAGE_SIZE, PageId, PageRef, SlotHash, U256,
+    AccountHash, AccountState, AlignedPage, At, Database, DbKey, EMPTY_KECCAK_HASH,
+    EMPTY_TRIE_HASH, H256, PAGE_SIZE, PageId, PageRef, SlotHash, StorageAnchorLoc, U256,
     codec::{FlatAccountRow, FlatStorageRow},
     key::{KeyTag, NibblePath},
     merkle_v2::{
@@ -137,15 +138,20 @@ pub(crate) struct Known {
 }
 
 impl Known {
+    /// Nothing yet, for a [walk] through the state file at `path`.
+    pub(crate) fn nothing(path: &Path) -> Result<Self> {
+        let file = File::open(path)?;
+        let pages = file.metadata()?.len() / PAGE_SIZE as u64;
+        Ok(Self {
+            file,
+            entries: (0..pages).map(|_| AtomicU8::new(0)).collect(),
+        })
+    }
+
     /// Compare all hashes in the state file at `path`.
     pub(crate) fn find(path: &Path) -> Result<Self> {
         let db = crate::open(path)?;
-        let file = File::open(path)?;
-        let pages = file.metadata()?.len() / PAGE_SIZE as u64;
-        let known = Self {
-            file,
-            entries: (0..pages).map(|_| AtomicU8::new(0)).collect(),
-        };
+        let known = Self::nothing(path)?;
         let roots = Roots::of(&db, &known)?;
         let root = db.durable_head().block.state_root;
         walk(&known, roots, root, &AtomicBool::new(false))?;
@@ -295,9 +301,9 @@ pub(crate) fn walk(
             let prefix = prefix_from_bucket_index(index, STATE_DEPTH);
             let mut walker = Walker::new(pages);
             let range = Range::new(prefix)?;
-            let leaves = |root| Leaves::new(pages, &owners, root, roots.next_id, &range, stop);
+            let leaves = |tree| Leaves::new(pages, &owners, roots, tree, &range, stop);
             // Few entries of each tree are in memory at a time.
-            let (mut upper, mut lower) = (leaves(roots.upper), leaves(roots.state));
+            let (mut upper, mut lower) = (leaves(Tree::Upper), leaves(Tree::State));
             let (mut next_upper, mut next_lower) = (upper.next()?, lower.next()?);
             loop {
                 let from_upper = match (&next_upper, &next_lower) {
@@ -373,7 +379,16 @@ impl Range {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tree {
+    /// Accounts and slots, and the anchors next to them that no other anchor is below.
+    State,
+    /// All other anchors.
+    Upper,
+}
+
 struct Entry {
+    tree: Tree,
     key: DbKey,
     /// As the engine gives it. References to other entries of the page are resolved.
     value: Value,
@@ -397,6 +412,7 @@ impl Value {
 struct Leaves<'a> {
     pages: &'a dyn Pages,
     owners: &'a Owners,
+    tree: Tree,
     next_id: u64,
     range: &'a Range,
     stop: &'a AtomicBool,
@@ -430,13 +446,16 @@ impl<'a> Leaves<'a> {
     fn new(
         pages: &'a dyn Pages,
         owners: &'a Owners,
-        root: PageRef,
-        next_id: u64,
+        roots: Roots,
+        tree: Tree,
         range: &'a Range,
         stop: &'a AtomicBool,
     ) -> Self {
         let root = Node {
-            page: root,
+            page: match tree {
+                Tree::State => roots.state,
+                Tree::Upper => roots.upper,
+            },
             level: None,
             low: None,
             high: None,
@@ -444,7 +463,8 @@ impl<'a> Leaves<'a> {
         Self {
             pages,
             owners,
-            next_id,
+            tree,
+            next_id: roots.next_id,
             range,
             stop,
             left: match root.page.is_null() {
@@ -526,8 +546,10 @@ impl<'a> Leaves<'a> {
             if key < self.range.low || key > self.range.high {
                 continue;
             }
-            let value = view.with_value_at(index, |bytes| read_value(key.tag, bytes))?;
+            let value =
+                view.with_value_at(index, |bytes| read_value(&key, Some(self.tree), bytes))?;
             entries.push(Entry {
+                tree: self.tree,
                 key,
                 value,
                 page: page.clone(),
@@ -568,10 +590,10 @@ impl<'a> Leaves<'a> {
 pub(crate) fn read_again(page: &AlignedPage) -> Result<()> {
     let view = KvPageView::decode(page, None, None, None).map_err(wrong)?;
     for index in 0..view.len() {
-        let tag = view.key_at(index).tag;
+        let key = view.key_at(index);
         view.with_value_at(index, |bytes| {
-            read_value(tag, bytes)?;
-            if tag == KeyTag::FlatAccount {
+            read_value(&key, None, bytes)?;
+            if key.tag == KeyTag::FlatAccount {
                 FlatAccountRow::decode_for_format(bytes, true).map_err(wrong)?;
             }
             anyhow::Ok(())
@@ -581,20 +603,40 @@ pub(crate) fn read_again(page: &AlignedPage) -> Result<()> {
 }
 
 /// Keep the value of an account or slot. That of an anchor is read from the page later, with the places of
-/// its hashes. Here it has to be one that the engine understands, also if nothing uses it any more.
-fn read_value(tag: KeyTag, bytes: &[u8]) -> Result<Value> {
+/// its hashes. Here it has to be one that the engine understands, also if nothing uses it any more, and in the
+/// right `tree`.
+fn read_value(key: &DbKey, tree: Option<Tree>, bytes: &[u8]) -> Result<Value> {
+    let is_in = |right: Tree| {
+        ensure!(
+            tree.is_none_or(|tree| tree == right),
+            wrong(format!("{key:?} is in the wrong tree"))
+        );
+        Ok(())
+    };
     let mut value = Value([0; 128], 0);
-    match tag {
+    match key.tag {
         KeyTag::FlatAccount | KeyTag::FlatStorage => {
+            is_in(Tree::State)?;
             let target = value.0.get_mut(..bytes.len()).context("damaged page")?;
             target.copy_from_slice(bytes);
             value.1 = bytes.len();
         }
         KeyTag::StateMerkleAnchor => {
-            SubtreeSummary::decode_for_format(bytes, true).map_err(wrong)?;
+            let summary = SubtreeSummary::decode_for_format(bytes, true).map_err(wrong)?;
+            is_in(
+                match summary.is_leaf_split() && key.path.len() > STATE_DEPTH {
+                    true => Tree::State,
+                    false => Tree::Upper,
+                },
+            )?;
         }
         KeyTag::StorageMerkleAnchor => {
-            SubtreeSummary::decode_storage_for_format(bytes, true).map_err(wrong)?;
+            let (_, summary) =
+                SubtreeSummary::decode_storage_for_format(bytes, true).map_err(wrong)?;
+            is_in(match summary.is_leaf_split() {
+                true => Tree::State,
+                false => Tree::Upper,
+            })?;
         }
         KeyTag::StateNode | KeyTag::StorageNode => {}
     }
@@ -636,8 +678,10 @@ struct Anchor {
     end: usize,
     /// Summaries of the children so far. None if it summarizes its keys without children.
     children: Option<Box<[SubtreeSummary; 16]>>,
-    /// Children that say that they have an anchor of their own.
+    /// Children that say that they have an anchor of their own, and those that say that it is in the state's
+    /// tree.
     split: u16,
+    beside: u16,
     /// The child that is being read, and whether it had an anchor of its own.
     child: usize,
     anchored: bool,
@@ -690,12 +734,12 @@ fn node_len(node: &[u8]) -> Option<usize> {
     })
 }
 
-/// Whether a child has an anchor of its own.
-fn is_split(summary: &[u8], (tag, at): (u8, usize)) -> bool {
-    match tag {
-        2 | 4 => true,
-        3 => matches!(summary.get(at + 2), Some(3 | 6)),
-        _ => false,
+/// The tree with the anchor of a child, if it has one of its own.
+fn tree_of(summary: &[u8], (tag, at): (u8, usize)) -> Option<Tree> {
+    match (tag, summary.get(at + 2)) {
+        (2, _) | (3, Some(3)) => Some(Tree::Upper),
+        (4, _) | (3, Some(6)) => Some(Tree::State),
+        _ => None,
     }
 }
 
@@ -1023,11 +1067,19 @@ impl<L: Leaf> Trie<L> {
             None => return Err(bad("has no parent")),
             Some(parent) => {
                 let depth = parent.prefix.len();
+                let expected = || {
+                    let child = prefix.get(depth);
+                    let tree = match parent.beside >> child & 1 == 1 {
+                        true => Tree::State,
+                        false => Tree::Upper,
+                    };
+                    parent.split >> child & 1 == 1 && tree == entry.tree
+                };
                 let expected = parent.children.is_some()
                     && prefix.len() == depth + 1
                     && !parent.anchored
                     && self.keys.is_empty()
-                    && parent.split >> prefix.get(depth) & 1 == 1;
+                    && expected();
                 if !expected {
                     return Err(bad("is not in its place"));
                 }
@@ -1035,12 +1087,14 @@ impl<L: Leaf> Trie<L> {
             }
         }
         let summary = &entry.page.0[value.clone()];
-        let (mut split, mut computed) = (0, None);
+        let (mut split, mut beside, mut computed) = (0, 0, None);
         match summary.first() {
             Some(&(GENERAL_CHILDREN | SHORT_CHILDREN)) if prefix.len() < 64 => {
                 let children = children(summary).ok_or_else(|| bad("is damaged"))?;
                 for (index, child) in children.into_iter().enumerate() {
-                    split |= u16::from(is_split(summary, child)) << index;
+                    let tree = tree_of(summary, child);
+                    split |= u16::from(tree.is_some()) << index;
+                    beside |= u16::from(tree == Some(Tree::State)) << index;
                 }
                 computed = Some(Box::new([const { SubtreeSummary::Empty }; 16]));
             }
@@ -1056,6 +1110,7 @@ impl<L: Leaf> Trie<L> {
             end: value.end,
             children: computed,
             split,
+            beside,
             child: 0,
             anchored: false,
         });
@@ -1101,6 +1156,9 @@ struct Account {
     hash: H256,
     path: NibblePath,
     row: FlatAccountRow,
+    /// Where it says that the topmost anchor of its storage is, and where that was.
+    says: StorageAnchorLoc,
+    top: Option<Tree>,
     /// Of the account itself.
     page: Arc<AlignedPage>,
     id: PageId,
@@ -1133,7 +1191,7 @@ impl<'a> Walker<'a> {
             KeyTag::FlatAccount => {
                 self.finish_account()?;
                 self.walked.accounts += 1;
-                let (row, _) =
+                let (row, says) =
                     FlatAccountRow::decode_for_format(entry.value.bytes(), true).map_err(wrong)?;
                 if row.account.code_hash != EMPTY_KECCAK_HASH {
                     self.walked.codes.insert(row.account.code_hash.0);
@@ -1142,6 +1200,8 @@ impl<'a> Walker<'a> {
                     hash: key.path.prefix_h256().ok_or_else(damaged)?,
                     path: key.path,
                     row,
+                    says,
+                    top: None,
                     page: entry.page,
                     id: entry.id,
                     index: entry.index,
@@ -1175,6 +1235,9 @@ impl<'a> Walker<'a> {
                 value.start += 8;
                 self.walked.anchors += 1;
                 let is_top = path.is_empty();
+                if is_top {
+                    account.top = Some(entry.tree);
+                }
                 account
                     .storage
                     .anchor(self.pages, path, entry, value, is_top)
@@ -1192,6 +1255,20 @@ impl<'a> Walker<'a> {
             Some((_, summary)) => summary.to_root_hash(),
             None => U256::summary(&account.storage.keys).to_root_hash(),
         };
+        // The engine looks for the anchor only there.
+        let place = match account.top {
+            _ if root == EMPTY_TRIE_HASH => StorageAnchorLoc::Unknown,
+            None => StorageAnchorLoc::Inline,
+            Some(Tree::State) => StorageAnchorLoc::CoLocated,
+            Some(Tree::Upper) => StorageAnchorLoc::MerkleTree,
+        };
+        ensure!(
+            place == account.says,
+            wrong(format!(
+                "account {:?} names a wrong place for its storage anchor",
+                account.hash
+            ))
+        );
         let kind = kind(&account.page.0, account.index).unwrap_or_default();
         let value = raw_value(&account.page.0, account.index);
         let place = value.and_then(|value| {
@@ -1347,7 +1424,11 @@ mod tests {
                 let mut page = AlignedPage([0; PAGE_SIZE]);
                 page.0[100..100 + summary.len()].copy_from_slice(&summary);
                 let split = children(&summary).context("no children")?;
-                assert!(split.iter().all(|child| !is_split(&summary, *child)));
+                assert!(
+                    split
+                        .iter()
+                        .all(|child| tree_of(&summary, *child).is_none())
+                );
                 let mut children = Box::new(all.clone());
                 if change {
                     children[9] = SubtreeSummary::Empty;
@@ -1361,6 +1442,7 @@ mod tests {
                     end: 100 + summary.len(),
                     children: Some(children),
                     split: 0,
+                    beside: 0,
                     child: 16,
                     anchored: false,
                 };
@@ -1381,7 +1463,9 @@ mod tests {
         };
         let bytes = row.encode();
         assert_eq!(bytes.len(), 115);
-        let value = read_value(KeyTag::FlatAccount, &bytes)?;
+        let key = DbKey::flat_account(AccountHash(H256([3; 32])));
+        let value = read_value(&key, Some(Tree::State), &bytes)?;
+        assert!(read_value(&key, Some(Tree::Upper), &bytes).is_err());
         assert_eq!(FlatAccountRow::decode(value.bytes())?, row);
         Ok(())
     }
@@ -1562,6 +1646,14 @@ mod tests {
         let mut bytes = good.clone();
         change_root(&mut bytes, |root| root.merkle_root = root.physical_root)?;
         refused("one root for two trees", &bytes)?;
+
+        // Both trees in each other's place. Only the walk knows where an entry belongs.
+        let mut bytes = good.clone();
+        change_root(&mut bytes, |root| {
+            std::mem::swap(&mut root.merkle_root, &mut root.physical_root);
+        })?;
+        let err = check(&bytes)?.0.unwrap_err();
+        assert!(err.downcast_ref::<WrongState>().is_some(), "{err:#}");
 
         // One more page at the end.
         let mut bytes = good.clone();

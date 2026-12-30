@@ -193,8 +193,10 @@ With `--trusted-key` the client
    slot. With `--block-hash` there is only the local clock. An older signed snapshot within
    `--max-age-days` can still be served by a hostile host. The command prints the age,
 3. downloads and hashes the files as usual, and removes any other file from the directory,
-4. audits the page allocator, and recomputes the state root and all storage roots from the accounts
-   and slots,
+4. goes through the accounts and slots in the order of their keys. From them alone it computes the state
+   root, all storage roots and every other Merkle hash in the file, see [below](#hashes-that-the-client-computes).
+   The same pass checks that every page has one use, that every key is where the pages above it say, and that
+   every entry is in the tree where the engine looks for it,
 5. at the same time checks the files as `pack-dir` does: checksums of the history, every header back to
    genesis, stored bodies, the bytecode file and the bytecode of every account, no unfinished
    rewind or publication. It also checks the receipts as far back as the publisher claims,
@@ -203,10 +205,16 @@ With `--trusted-key` the client
 7. writes its own node record, syncs all files and renames the directory into place.
 
 Steps 4 and 5 begin while the files are still being downloaded. The history and the bytecode come first,
-and the state after them. A check that needs a chunk waits until its hash was found right and it is
-written, and the download fetches that chunk next. The checks read from disk, so they see the same bytes
-as they would afterwards. The bytecode that accounts have is collected by the recomputation of the state
-root, which reads every account anyway.
+and the state after them. A check that needs a chunk waits until it has arrived, and the download fetches
+that chunk next. Chunks of the history are written by then. Those of the state can still be in memory. Nothing
+is written that does not have the hash in the manifest. The bytecode that accounts have is collected on the way
+through the state.
+
+The client also makes the index of the bytecode file while the state is downloaded. Without it, everyone who opens
+the database reads the whole file first. This does not change the file: one that ends in the middle of a record is
+refused.
+
+If a check fails, it is done once more on the complete files. That is the same check, not a weaker one.
 
 `ethrex clone download` waits for all of them. A node that starts with `--syncmode auto` does not: it
 stops what is still running once the files are complete, belong to the trusted block, have a replay tail
@@ -221,8 +229,8 @@ structure. It takes several minutes more.
 | Accounts and slots | finalized block | finalized block |
 | Headers, bodies and claimed receipts | finalized block | finalized block |
 | Contract code | finalized block | finalized block |
-| Page allocator | built locally | audited |
-| Stored Merkle nodes | built locally | recomputed and compared. `--deep-verify` also checks their structure |
+| Page allocator | built locally | checked |
+| Stored Merkle nodes | built locally | computed, or compared with the computed ones. `--deep-verify` also checks their structure |
 | Transaction lookups, receipts older than claimed, side records | built locally or left out | publisher |
 | Blocks above the snapshot's block (up to 128) | left out | publisher, then executed by the node when it starts |
 
@@ -286,6 +294,8 @@ The first byte of an object names its coding:
 | 1 | one zstd frame, used where it is smaller than the chunk |
 | 2 | pages of the state file as columns |
 | 3 | records of a history segment as columns |
+| 4 | like 2, without the Merkle hashes of some pages |
+| 5 | the hashes that belong to an object with coding 4 |
 
 Columns put values of one kind next to each other, each column in its own zstd frame, or plain if
 that is not longer. What
@@ -302,6 +312,34 @@ A client fetches it first and holds it in memory, 0.9 GB for Mainnet.
 The publisher decodes every object again before it stores it. A new coding gets a new
 number, and any other change of the packing a new `version`. Old clients stop at both, keep the download
 and ask for an update.
+
+#### Hashes that the client computes
+
+The state file has Merkle hashes next to its accounts and slots: the root of each contract's storage, and
+summaries of parts of the trie, so that a block only has to hash what it changed. They follow from the accounts
+and slots, but do not compress. They are about a fifth of a snapshot. Since a client computes all of them to check
+them, it need not download them.
+
+`pack-dir` puts them into objects of their own. `packing` then has one more field, with one of these objects for
+each in `state`:
+
+```json
+"state_hashes": [["<sha256>", 900000], "..."]
+```
+
+Clients from before this field refuse such a snapshot before they download chunks. An object with coding 4 says
+for each page whether its hashes are missing. The publisher only leaves them out where its own pass over the
+state came to the same ones. Leftovers of destroyed contracts have hashes that nothing follows from.
+
+A client fetches the object for a chunk, and keeps the chunk in memory. When its pass over the state has
+computed all missing hashes of the chunk, it puts them in, and has the engine's rules checked on each page. Then
+the chunk has to have the hash in the manifest, like any other, before it is written. So the result is the same file,
+byte for byte, and a mistake in this cannot get into a database.
+
+Chunks may take a quarter of the free memory, within 256 MiB and 8 GiB, and less in a container with a limit. If
+there is no room, chunks are fetched together with their hashes. This also happens on a link that is faster than the
+hashing, and to the last chunks if the pass has to stop. Then the stored hashes are compared with the computed ones.
+The first chunk of the file always comes with its hashes.
 
 `pack-dir --format` selects `columns`, `zstd` (codings 0 and 1, level 3, no table) or `raw` (version 3 of
 the directory manifest). Clients read all three.
