@@ -413,7 +413,7 @@ fn attempt(
     let node = Node {
         genesis: fresh.genesis,
         data_epoch: fresh.data_epoch.clone(),
-        epoch_requested: fresh.epoch_requested,
+        requested_epoch: fresh.data_epoch.clone().filter(|_| fresh.epoch_requested),
     };
     let quick = source.until(until);
     let mut ready = prepare(&args, &trust, &quick, &node, staging);
@@ -698,7 +698,7 @@ mod tests {
             }
             fs::write(path.join("lock"), "mine")?;
             let err = clean_up(&datadir).unwrap_err().to_string();
-            assert!(err.contains("it has contents"), "{err}");
+            assert!(err.contains("not the one of a download"), "{err}");
             assert_eq!(fs::read(path.join("lock"))?, b"mine");
         }
         fs::remove_dir_all(&path)?;
