@@ -962,6 +962,25 @@ pub(super) mod tests {
         assert_eq!(canonical_blocks(&updater).await, blocks);
     }
 
+    /// The batch that this node waits for can also go away again.
+    #[tokio::test]
+    async fn based_node_sequences_again_after_l1_went_back_to_its_last_batch() {
+        let l1 = Arc::new(Mutex::new(CommittedOnL1::Batch(2)));
+        let mut updater = based_node(&[Peer], l1.clone()).await;
+        let blocks = canonical_blocks(&updater).await;
+        let state = updater.sequencer_state.clone();
+        for _ in 0..2 {
+            updater.update_state().await.unwrap();
+            assert_eq!(state.status(), SequencerStatus::Syncing);
+        }
+        *l1.lock().unwrap() = CommittedOnL1::Batch(1);
+        for status in [SequencerStatus::Following, SequencerStatus::Sequencing] {
+            updater.update_state().await.unwrap();
+            assert_eq!(state.status(), status);
+        }
+        assert_eq!(canonical_blocks(&updater).await, blocks);
+    }
+
     /// What is committed in a block that L1 dropped says nothing about the chain it has now.
     #[tokio::test]
     async fn based_node_does_not_sequence_from_a_block_that_l1_dropped() {
