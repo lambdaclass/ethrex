@@ -469,6 +469,7 @@ fn check_backend(
     opts: &IntegrityOptions,
 ) -> Result<IntegrityReport, StoreError> {
     let view = backend.begin_snapshot_read()?;
+    let mut audited = None;
     let root = if view.is_inline_merkle_v2() {
         let (_, _, durable) = backend
             .inline_merkle_v2_durable_head_block()
@@ -484,6 +485,20 @@ fn check_backend(
         }
         if opts.trie || opts.flat {
             backend.audit_state_pages(opts.deep)?;
+            if opts.deep {
+                let started = Instant::now();
+                audited = backend
+                    .audit_state()?
+                    .map(|state| (state, started.elapsed()));
+                if let Some((state, _)) = &audited
+                    && state.state_root != durable
+                {
+                    return Err(StoreError::Custom(format!(
+                        "the accounts and slots give the state root {:#x} and not {durable:#x}",
+                        state.state_root
+                    )));
+                }
+            }
             backend.scrub_code_slab_on_disk()?;
             backend.verify_live_account_code()?;
         }
@@ -491,7 +506,15 @@ fn check_backend(
     } else {
         None
     };
-    check_snapshot(view.as_ref(), opts, root)
+    let mut report = check_snapshot(view.as_ref(), opts, root)?;
+    if let Some((state, took)) = audited {
+        report.notes.push(format!(
+            "state of block {}: recomputed the root from {} accounts and {} slots, and compared {} stored subtree hashes",
+            state.block_number, state.accounts, state.slots, state.anchors
+        ));
+        report.timings.push(("state audit", took));
+    }
+    Ok(report)
 }
 
 /// Runs the checks against one read view. See [`Store::check_integrity`].

@@ -12208,6 +12208,10 @@ impl Store {
             // Wait for the first Continue to start generation
             loop {
                 match rx.recv() {
+                    // EthrexDB keeps the flat entries itself, and there is nothing to generate. A
+                    // publication sends this without asking.
+                    Ok(FKVGeneratorControlMessage::Continue)
+                        if backend_clone.is_inline_merkle_v2() => {}
                     Ok(FKVGeneratorControlMessage::Continue) => {
                         fkv_active_clone.store(true, Ordering::SeqCst);
                         break;

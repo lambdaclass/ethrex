@@ -7920,7 +7920,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                     )
                     .map(|(b, c, d)| (Some((b, c)), d))
                 } else {
-                    Ok((None, [0u8; 32], None))
+                    Ok((None, [0u8; 32]))
                 };
                 #[cfg(unix)]
                 {
@@ -12214,6 +12214,7 @@ fn prepare_verified_code_slab_index_before_attach(
             tmp_path.display()
         ))
     })?;
+    drop(tmp_file);
     std::fs::rename(&tmp_path, &index_path).map_err(|e| {
         StoreError::Custom(format!(
             "failed publishing CodeSlab index {} -> {}: {e}",
@@ -14872,16 +14873,27 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             return Ok(());
         }
         let audit = database.audit_allocator().map_err(map_db_err)?;
-        let known =
-            audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages;
-        // The first two pages are the roots.
-        if known != audit.next_id.saturating_sub(2) {
-            return Err(StoreError::Custom(format!(
-                "state file: {known} of {} pages are in use or free",
-                audit.next_id.saturating_sub(2)
-            )));
+        crate::merkle_audit::check_page_count(&audit)
+    }
+
+    fn audit_state(&self) -> Result<Option<crate::api::AuditedState>, StoreError> {
+        let state = self.state_store();
+        let path = self.verified_op_dir()?.join(ETHREXDB_STATE_FILENAME);
+        // Reads past the caches, so it sees what is on disk.
+        let pages = PosixFileStore::open_read_only(&path)
+            .map_err(|err| StoreError::Custom(format!("cannot read the state file: {err}")))?;
+        let (block, audit, _) = crate::merkle_audit::audit_durable(state.database(), &pages)?;
+        if !Arc::ptr_eq(&state, &self.state_store()) {
+            return Err(StoreError::Custom("the state was replaced".into()));
         }
-        Ok(())
+        Ok(Some(crate::api::AuditedState {
+            block_number: block.number,
+            block_hash: ethrex_common::H256(block.hash.0),
+            state_root: ethrex_common::H256(block.state_root.0),
+            accounts: audit.accounts,
+            slots: audit.slots,
+            anchors: audit.anchors,
+        }))
     }
 
     fn verify_live_account_code(&self) -> Result<(), StoreError> {

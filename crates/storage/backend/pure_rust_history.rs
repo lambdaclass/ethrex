@@ -9554,7 +9554,7 @@ fn verify_indexed_segment_records(
     ));
     // Verified in parts, each in the order of the segments, as Mainnet has tens of millions.
     let mut refs: Vec<ValueLoc> = Vec::new();
-    let mut verify_full_part = |refs: &mut Vec<ValueLoc>| {
+    let verify_full_part = |refs: &mut Vec<ValueLoc>| {
         if refs.len() < SCRUB_PART_RECORDS {
             return Ok(());
         }

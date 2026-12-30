@@ -494,6 +494,17 @@ pub trait InlineMerkleV2ProofReader: Send + Sync {
     ) -> Result<InlineMerkleV2Proof, StoreError>;
 }
 
+/// The state on disk, after [`StorageBackend::audit_state`].
+pub struct AuditedState {
+    pub block_number: u64,
+    pub block_hash: ethrex_common::H256,
+    pub state_root: ethrex_common::H256,
+    pub accounts: u64,
+    pub slots: u64,
+    /// Stored summaries of subtrees whose hashes were compared.
+    pub anchors: u64,
+}
+
 /// This trait provides a minimal set of operations required from a database backend.
 /// Implementations should focus on providing efficient access to the underlying storage
 /// without implementing business logic.
@@ -1248,6 +1259,12 @@ pub trait StorageBackend: Debug + Send + Sync {
     /// [`Self::verify_inline_merkle_v2`]. No-op on backends without such a file.
     fn audit_state_pages(&self, _deep: bool) -> Result<(), StoreError> {
         Ok(())
+    }
+
+    /// Recomputes the state root of the durable state from accounts and slots alone, and compares every
+    /// Merkle hash stored next to them. `None` on backends without such a file.
+    fn audit_state(&self) -> Result<Option<AuditedState>, StoreError> {
+        Ok(None)
     }
 
     /// Offline-only scan for contracts referring to unavailable bytecode.

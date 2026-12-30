@@ -92,6 +92,8 @@ mod history_scale_tests;
 pub mod integrity;
 pub mod journal;
 mod layering;
+#[cfg(feature = "ethrexdb")]
+pub mod merkle_audit;
 pub mod migrations;
 mod recent_headers;
 pub mod reorg_marker;

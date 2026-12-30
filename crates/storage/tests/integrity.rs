@@ -1041,6 +1041,57 @@ async fn pure_database_passes_and_rejects_truncated_state() {
     assert!(ethrex_storage::integrity::check_history_read_only(dir.path(), &opts()).is_err());
 }
 
+/// Stored hashes of subtrees decide the roots of later blocks. A wrong one, in a page with a valid
+/// checksum, leaves the state root as it is, so only the deep check finds it.
+#[cfg(feature = "ethrexdb")]
+#[tokio::test]
+async fn the_deep_check_compares_stored_subtree_hashes() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut store =
+            Store::new(dir.path().to_str().unwrap(), EngineType::EthrexDbPureRust).unwrap();
+        store.add_initial_state(genesis()).await.unwrap();
+        store.shutdown().await.unwrap();
+    }
+    let check = |deep| {
+        let opts = IntegrityOptions { deep, ..opts() };
+        ethrex_storage::integrity::check_history_read_only(dir.path(), &opts)
+    };
+    let report = check(true).unwrap();
+    assert_clean(&report);
+    let note = |note: &&String| note.contains("stored subtree hashes");
+    let note = report.notes.iter().find(note).expect("a note");
+    assert!(note.contains(&format!("{ACCOUNTS} accounts")), "{note}");
+
+    let state = dir.path().join("ethrexdb.dat");
+    let clean = std::fs::read(&state).unwrap();
+    let mut only_deep = 0;
+    for at in (2 * ethrexdb::PAGE_SIZE..clean.len()).step_by(61) {
+        let mut damaged = clean.clone();
+        let start = at - at % ethrexdb::PAGE_SIZE;
+        if at - start < 64 {
+            continue;
+        }
+        damaged[at] ^= 1;
+        let page: &mut [u8; ethrexdb::PAGE_SIZE] = (&mut damaged
+            [start..start + ethrexdb::PAGE_SIZE])
+            .try_into()
+            .unwrap();
+        let crc = ethrexdb::page::page_crc32c(page, 8);
+        page[8..12].copy_from_slice(&crc.to_le_bytes());
+        std::fs::write(&state, damaged).unwrap();
+        if check(false).is_ok_and(|report| report.problems.is_empty())
+            && let Err(err) = check(true)
+        {
+            only_deep += usize::from(err.to_string().contains("wrong state data"));
+        }
+        if only_deep == 3 {
+            break;
+        }
+    }
+    assert!(only_deep > 0, "no stored hash was compared");
+}
+
 /// What the default check does not read: a page of the state file that nothing uses, and a record of
 /// the chain history.
 #[cfg(feature = "ethrexdb")]

@@ -802,3 +802,73 @@ async fn superseded_snap_pivot_does_not_leave_unexecuted_body_canonicalizable_by
         "canonical head must remain Q after refusing unexecuted snap pivot P"
     );
 }
+
+/// The walk down the stored chain does not take a header that is not the one its key says. It asks a
+/// peer for it, and here there is none. Before, the publication refused such a chain every time.
+#[tokio::test]
+async fn a_damaged_stored_header_is_asked_for_again() {
+    use crate::sync::full::SyncTargetGuard;
+    use crate::sync_manager::SyncTargetState;
+    use ethrex_common::types::Genesis;
+    use ethrex_rlp::encode::RLPEncode as _;
+
+    let mut store = Store::new("", EngineType::InMemory).expect("in-memory store");
+    store
+        .add_initial_state(Genesis::default())
+        .await
+        .expect("genesis");
+    let mut parent = store.get_block_header(0).unwrap().unwrap();
+    let mut headers = Vec::new();
+    // So many that the store does not keep the damaged one in memory.
+    for number in 1..=10_000 {
+        let header = BlockHeader {
+            parent_hash: parent.hash(),
+            number,
+            timestamp: parent.timestamp + 12,
+            state_root: parent.state_root,
+            ..Default::default()
+        };
+        headers.push(header.clone());
+        parent = header;
+    }
+    store.add_block_headers(headers.clone()).await.unwrap();
+    store.set_snap_sync_active(true);
+    let pivot = headers.last().unwrap();
+    let walk = async || {
+        let epoch = store.fcu_epoch();
+        let shared = Arc::new(arc_swap::ArcSwap::from_pointee(SyncTargetState {
+            rev: 1,
+            epoch,
+            head: pivot.hash(),
+            is_explicit_fcu: true,
+        }));
+        let target = SyncTargetGuard::with_shared_target(epoch, 1, pivot.hash(), true, shared);
+        ensure_contiguous_pivot_chain(
+            &store,
+            None,
+            &target,
+            pivot,
+            vec![(pivot.number, pivot.hash())],
+            false,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+    };
+    assert_eq!(walk().await.expect("the whole chain").0.len(), 10_000);
+
+    let mut damaged = headers[4_999].clone();
+    let key = damaged.hash();
+    damaged.gas_used = 1;
+    damaged.hash = Default::default();
+    store
+        .write(
+            ethrex_storage::api::tables::HEADERS,
+            key.encode_to_vec(),
+            damaged.encode_to_vec(),
+        )
+        .unwrap();
+    assert!(walk().await.is_none());
+}
