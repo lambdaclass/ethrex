@@ -321,6 +321,18 @@ Currently, if ethrex has been downloading storages for more than 2 pivots, the n
 
 Whenever an account is downloaded or healed we check if the code is not empty. If it isn't, we store it for future download. This is added to a list, and when the list grows beyond a certain size it is written to disk. After the healing is done and we have a complete state and storage tree, we start with the download of bytecodes, chunking them to avoid memory overflow.
 
+### Disk use and restarts
+
+A snap/1 sync with EthrexDB keeps what it downloads in `snap1_flat_staging`, and builds the new state file from it while the download goes on. The two would not fit on a disk of 200 GB together, so staged data does not stay longer than it is needed:
+
+1. Accounts are staged first, and stay until the end. A typical one takes 43 bytes.
+2. Storage is downloaded in the order of the account hashes. When all storage of the accounts that begin with the same byte is there, this *byte-shard* is built into the state file (`ethrexdb.dat.bulk`), read back and verified, and synced.
+3. A release record in `snap1_flat_staging/released` then says where the shard is in the state file, and only after that is its staged storage deleted. The last 8 GiB are kept until the end of the sync.
+4. If healing changes the storage of a released byte-shard, the changes are staged above the built shard, and the byte-shard is built again from both. The pages of the old version are used for the next shards.
+5. When all 256 byte-shards are built and the state root is right, the file becomes `ethrexdb.dat`, and `snap1_flat_staging` is deleted.
+
+A sync that was interrupted at any point, also by a power cut, goes on from the last checkpoint (`manifest.bin`) and from the release records that were stored since. It verifies all finished shards in the state file again first. If the state file is missing or damaged, there is no other copy of the released storage, and the sync starts from the beginning. So **do not delete `ethrexdb.dat.bulk` while a sync is not finished**. The next start deletes it if nothing needs it any more.
+
 ### Forkchoice update
 
 Once the entire state trie, all storage tries and contract bytecodes are downloaded, we switch the sync mode from `snap` to `full`, and we do an `apply_forkchoice` to mark the last pivot as the last block.

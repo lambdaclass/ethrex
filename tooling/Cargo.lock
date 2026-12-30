@@ -3947,7 +3947,7 @@ dependencies = [
 [[package]]
 name = "ethrexdb"
 version = "0.5.0"
-source = "git+https://github.com/lambdaclass/ethrexdb.git?rev=78bb1d227f35beb940354d21fc9d7a04a217acbc#78bb1d227f35beb940354d21fc9d7a04a217acbc"
+source = "git+https://github.com/lambdaclass/ethrexdb.git?rev=0f469374306605d949806b0836d9bd9f2f412a9b#0f469374306605d949806b0836d9bd9f2f412a9b"
 dependencies = [
  "arc-swap",
  "bytes",
