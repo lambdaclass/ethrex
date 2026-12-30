@@ -1481,3 +1481,68 @@ fn bench_mainnet_publication() {
         }
     }
 }
+
+/// After a repack all but the newest headers are in one compact file. The node reads the chain,
+/// a second repack keeps the file, and a start can move the head to before all of its blocks.
+#[cfg(feature = "ethrexdb")]
+#[tokio::test]
+async fn a_repacked_chain_has_compact_headers() {
+    use crate::integrity::{IntegrityOptions, check_history_read_only};
+    use crate::repack::{PageFill, repack_datadir};
+
+    fn compact_files(dir: &Path) -> usize {
+        let files = std::fs::read_dir(dir.join(crate::CHAIN_HISTORY_SUBDIR)).unwrap();
+        files
+            .filter(|file| {
+                let bytes = std::fs::read(file.as_ref().unwrap().path()).unwrap();
+                bytes.len() > 80 && bytes[bytes.len() - 80..].starts_with(b"EDBA")
+            })
+            .count()
+    }
+    fn check(store: &Store, headers: &[BlockHeader], canonical: usize) {
+        for (at, header) in headers.iter().enumerate() {
+            let (number, hash) = (header.number, header.hash());
+            let by_hash = store.get_block_header_by_hash(hash).unwrap();
+            assert_eq!(by_hash.as_ref(), Some(header));
+            assert_eq!(store.get_block_number_sync(hash).unwrap(), Some(number));
+            let expected = (at < canonical).then_some(hash);
+            let stored = store.get_canonical_block_hash_sync(number).unwrap();
+            assert_eq!(stored, expected, "block {number}");
+        }
+        assert_eq!(canonical_rows(store), canonical);
+    }
+
+    let headers = header_chain(CRASH_BLOCKS);
+    let dir = tempfile::tempdir().unwrap();
+    let [src, dst, again] = ["src", "dst", "again"].map(|name| dir.path().join(name));
+    datadir_before_publication(&src, &headers).await;
+    let store = open(&src).await;
+    publish_pivot(&store, &headers).await.unwrap();
+    store.shutdown().await.unwrap();
+    drop(store);
+
+    repack_datadir(&src, &dst, PageFill::default()).unwrap();
+    assert_eq!((compact_files(&src), compact_files(&dst)), (0, 1));
+    let report = check_history_read_only(&dst, &IntegrityOptions::default()).unwrap();
+    assert!(report.is_consistent(), "{report}");
+
+    let all = headers.len();
+    repack_datadir(&dst, &again, PageFill::default()).unwrap();
+    assert_eq!(compact_files(&again), 1);
+    check(&open(&again).await, &headers, all);
+    let store = open(&dst).await;
+    check(&store, &headers, all);
+    let mut tx = store.backend_for_test().begin_write().unwrap();
+    crate::store::write_flushed_upto(tx.as_mut(), 0).unwrap();
+    tx.commit().unwrap();
+    drop(tx);
+    store.shutdown().await.unwrap();
+    drop(store);
+    // This start moves the head back to genesis.
+    for _ in 0..2 {
+        let store = open(&dst).await;
+        assert_eq!(store.get_latest_block_number().unwrap(), 0);
+        check(&store, &headers, 0);
+        store.shutdown().await.unwrap();
+    }
+}

@@ -7,6 +7,8 @@ pub mod chain_history;
 /// Hybrid Smart Shortcut backend (ethrexdb Format v2 inline-Merkle / v1 live state + pluggable `ChainHistoryStore` sidecar)
 #[cfg(feature = "ethrexdb")]
 pub mod ethrexdb_hybrid;
+/// Canonical headers of a stretch of blocks in one immutable, compact file for [`pure_rust_history`].
+pub(crate) mod header_archive;
 /// In memory backend - most useful for testing
 pub mod in_memory;
 /// Ira Shared Physical Read Arena for EthrexDB Format v2/v6

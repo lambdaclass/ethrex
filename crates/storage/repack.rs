@@ -1,7 +1,7 @@
 //! Offline rewrite of an EthrexDB datadir into a new, smaller one.
 //!
 //! The state goes into a fresh file with denser pages, the bytecode into a compressed one, and the
-//! chain history is copied. The source is only read. Nothing replaces it: the caller swaps the
+//! chain history is copied, with the headers of old blocks in a compact file. The source is only read. Nothing replaces it: the caller swaps the
 //! directories after checking the result.
 //!
 //! Only the datadir of a node that stopped cleanly is accepted. Whatever a node would finish or
@@ -18,8 +18,12 @@ use std::sync::Arc;
 use ethrexdb::{BulkConfig, CodeSlab, Config, Database, PosixFileStore};
 use tracing::info;
 
+use crate::api::{StorageBackend, tables::CHAIN_DATA};
 use crate::backend::ethrexdb_hybrid::{bind_repacked_code_slab, verify_code_slab_floor_readonly};
+use crate::backend::pure_rust_history::EthrexDbChainHistory;
 use crate::error::StoreError;
+use crate::store::{chain_data_key, decode_block_number};
+use crate::utils::ChainDataIndex;
 use crate::{CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, Store, StoreConfig};
 
 const STATE: &str = "ethrexdb.dat";
@@ -41,6 +45,9 @@ const MIGRATION_MARKER: &str = ".ethrex_migration_in_progress";
 /// The node's `l3hot64m` empty-slot filter.
 const FILTER_BYTES: usize = 64 * 1024 * 1024;
 const FILTER_FINGERPRINT_BITS: u8 = 7;
+/// The newest blocks, whose headers stay in the tables. They are the ones read most, and the
+/// only ones that a reorganisation replaces.
+const RECENT_BLOCKS: u64 = 1024;
 
 /// How full to make the pages of the new state file, from 0 to 1.
 #[derive(Clone, Copy, Debug)]
@@ -150,6 +157,10 @@ pub fn repack_datadir(src: &Path, dst: &Path, fill: PageFill) -> Result<RepackRe
     drop(code);
     bind_repacked_code_slab(dst, &code_path)?;
 
+    info!("Compacting the headers");
+    let headers = archive_headers(dst)?;
+    info!(headers, "Compacted the headers");
+
     info!("Rewriting the state");
     let state_path = dst.join(STATE);
     let state = source.migrate_to_v6(&state_path, bulk).map_err(custom)?;
@@ -162,6 +173,17 @@ pub fn repack_datadir(src: &Path, dst: &Path, fill: PageFill) -> Result<RepackRe
     info!(?report, "Wrote the new datadir");
     drop(mounted);
     Ok(report)
+}
+
+/// Moves the headers of the canonical blocks of `datadir` to a compact file, except the newest ones.
+fn archive_headers(datadir: &Path) -> Result<usize, StoreError> {
+    let history = EthrexDbChainHistory::open(datadir, 0)?;
+    let head = chain_data_key(ChainDataIndex::LatestBlockNumber);
+    let Some(head) = history.begin_read()?.get(CHAIN_DATA, &head)? else {
+        return Ok(0);
+    };
+    let end = decode_block_number(head)?.saturating_sub(RECENT_BLOCKS - 1);
+    history.archive_headers(end)
 }
 
 fn custom(error: impl std::fmt::Display) -> StoreError {
