@@ -11544,6 +11544,21 @@ impl Store {
             .open_inline_merkle_v2_sharded_bulk_session(shard_ranges)
     }
 
+    /// See [`StorageBackend::open_durable_sharded_bulk_session`].
+    pub fn open_durable_sharded_bulk_session(
+        &self,
+        shard_ranges: &[(u8, u8)],
+        records: &[Vec<u8>],
+    ) -> Result<Box<dyn crate::api::ShardedBulkLoadSession>, StoreError> {
+        self.backend
+            .open_durable_sharded_bulk_session(shard_ranges, records)
+    }
+
+    /// See [`StorageBackend::discard_durable_bulk_session`].
+    pub fn discard_durable_bulk_session(&self) -> Result<(), StoreError> {
+        self.backend.discard_durable_bulk_session()
+    }
+
     /// Finalize an incremental sharded bulk-load session into an off-line verified staged pivot
     /// handle ready for [`Self::activate_staged_inline_merkle_v2_pivot`].
     pub fn finish_inline_merkle_v2_sharded_bulk_session(

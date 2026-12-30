@@ -30,13 +30,14 @@ use crate::api::tables::{
     STORAGE_TRIE_NODES,
 };
 use crate::api::{
-    BulkAccountIter, CanonicalCheckpointAdvance, CanonicalCheckpointOutcome,
-    CanonicalCheckpointRequest, ExtendedBlocksSource, ExtendedBlocksVisitor, FlatStateSlotOpener,
-    InlineMerkleV2PrefetchHandle, InlineMerkleV2PreviewBranch, InlineMerkleV2Session,
-    PinnedSliceResult, PrefixResult, PreviewChainBlock, SaveHotPagesOutcome,
-    ShardedBulkLoadSession, ShardedFlatStateSource, SpeculativeBatchResult, SstFilterProbe,
-    StagedInlineMerkleV2Pivot, StorageBackend, StorageLockedView, StorageReadView, StorageStats,
-    StorageWriteBatch, V2BranchGuard, V2BranchLock, V2CommitOutput, V2PreviewBlockRoots,
+    BuiltShardSlotIter, BuiltShardSlots, BulkAccountIter, CanonicalCheckpointAdvance,
+    CanonicalCheckpointOutcome, CanonicalCheckpointRequest, ExtendedBlocksSource,
+    ExtendedBlocksVisitor, FlatStateSlotOpener, InlineMerkleV2PrefetchHandle,
+    InlineMerkleV2PreviewBranch, InlineMerkleV2Session, PinnedSliceResult, PrefixResult,
+    PreviewChainBlock, SaveHotPagesOutcome, ShardedBulkLoadSession, ShardedFlatStateSource,
+    SpeculativeBatchResult, SstFilterProbe, StagedInlineMerkleV2Pivot, StorageBackend,
+    StorageLockedView, StorageReadView, StorageStats, StorageWriteBatch, V2BranchGuard,
+    V2BranchLock, V2CommitOutput, V2PreviewBlockRoots,
 };
 use crate::backend::chain_history::{CHAIN_HISTORY_TABLES, ChainHistoryStore};
 use crate::backend::ira_arena::{
@@ -255,6 +256,28 @@ struct PivotInstallManifest {
     /// recovery pivot targets an already-canonical ancestor and fails before rewinding chain history.
     #[serde(default)]
     pre_install_rocks_head: Option<(u64, [u8; 32])>,
+    /// The new state file was built by a durable bulk session, and may be the only copy of what it has.
+    #[serde(default)]
+    from_bulk_session: bool,
+}
+
+/// Puts the previous state file back in the place of the one that `manifest` has installed.
+///
+/// If a durable bulk session has built that one, it gets back the name it had there, so that the snap
+/// sync can go on with it. A crash between the two steps leaves no live file, and the next recovery ends
+/// up here again.
+fn restore_previous_state_file(
+    dir: &Path,
+    prev_path: &Path,
+    live_path: &Path,
+    manifest: &PivotInstallManifest,
+) -> std::io::Result<()> {
+    if manifest.from_bulk_session && live_path.try_exists()? {
+        std::fs::rename(live_path, dir.join(crate::ETHREXDB_BULK_FILENAME))?;
+        #[cfg(unix)]
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    std::fs::rename(prev_path, live_path)
 }
 
 fn pivot_manifest_path(dir: &Path) -> PathBuf {
@@ -1271,13 +1294,15 @@ fn recover_incomplete_pivot_installation<H: ChainHistoryStore>(
                     safe_remove_prev_state_backup(&prev_path, None)?;
                     fsync_file_and_parent(&live_path, dir)?;
                 } else {
-                    std::fs::rename(&prev_path, &live_path).map_err(|e| {
-                        StoreError::Custom(format!(
-                            "restore previous ethrexdb {} -> {}: {e}",
-                            prev_path.display(),
-                            live_path.display()
-                        ))
-                    })?;
+                    restore_previous_state_file(dir, &prev_path, &live_path, &manifest).map_err(
+                        |e| {
+                            StoreError::Custom(format!(
+                                "restore previous ethrexdb {} -> {}: {e}",
+                                prev_path.display(),
+                                live_path.display()
+                            ))
+                        },
+                    )?;
                     fsync_file_and_parent(&live_path, dir)?;
                 }
             }
@@ -10208,9 +10233,12 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         })
     }
 
+    /// `records` are those of a durable session, see
+    /// [`StorageBackend::open_durable_sharded_bulk_session`].
     fn open_inline_merkle_v2_sharded_bulk_session_inner(
         &self,
         shard_ranges: &[(u8, u8)],
+        records: Option<&[Vec<u8>]>,
     ) -> Result<EthrexDbShardedBulkSession, StoreError> {
         #[cfg(target_os = "linux")]
         if self.follower.is_some() {
@@ -10218,35 +10246,61 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 "cannot replace Instant Boot checkpoint".into(),
             ));
         }
-        let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
-        let staging_path = self.dir.join(format!(
-            "{ETHREXDB_STATE_FILENAME}.staging.{}.{nonce}",
-            std::process::id()
-        ));
+        let staging_path = match records {
+            Some(_) => self.dir.join(crate::ETHREXDB_BULK_FILENAME),
+            None => {
+                let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+                self.dir.join(format!(
+                    "{ETHREXDB_STATE_FILENAME}.staging.{}.{nonce}",
+                    std::process::id()
+                ))
+            }
+        };
         let bulk_io_workers = compute_bulk_io_workers(self.workers);
         let staging_io_mode = self.io_mode.staging_mode();
         let mut staging_guard = StagingFileGuard::new_disarmed(staging_path.clone());
-        let (staging_store, _, initial_staging_id) = create_exclusive_page_store_with_params(
-            &staging_path,
-            staging_io_mode,
-            self.queue_depth,
-            bulk_io_workers,
-        )
-        .map_err(|e| StoreError::Custom(format!("sharded bulk session staging create: {e}")))?;
-        #[cfg(unix)]
-        let initial_staging_id = initial_staging_id.ok_or_else(|| {
-            StoreError::Custom(format!(
-                "missing creation inode identity for newly created sharded staging file {}",
-                staging_path.display()
-            ))
-        })?;
-        #[cfg(unix)]
-        staging_guard.arm_with_id(initial_staging_id);
-        #[cfg(not(unix))]
-        {
-            let _ = initial_staging_id;
-            staging_guard.arm();
-        }
+        let staging_store = if records.is_some_and(|records| !records.is_empty()) {
+            // The guard stays disarmed: only its owner may give up what the records describe.
+            #[cfg(unix)]
+            let _ = open_regular_nofollow_lock_safe(
+                &staging_path,
+                false,
+                true,
+                "state file of a bulk session",
+            )?;
+            open_page_store_with_params(
+                &staging_path,
+                PageStoreOpenMode::OpenExisting,
+                staging_io_mode,
+                self.queue_depth,
+                bulk_io_workers,
+            )?
+            .0
+        } else {
+            if records.is_some() {
+                self.discard_durable_bulk_session()?;
+            }
+            let (staging_store, _, initial_staging_id) = create_exclusive_page_store_with_params(
+                &staging_path,
+                staging_io_mode,
+                self.queue_depth,
+                bulk_io_workers,
+            )
+            .map_err(|e| StoreError::Custom(format!("sharded bulk session staging create: {e}")))?;
+            #[cfg(unix)]
+            staging_guard.arm_with_id(initial_staging_id.ok_or_else(|| {
+                StoreError::Custom(format!(
+                    "missing creation inode identity for newly created sharded staging file {}",
+                    staging_path.display()
+                ))
+            })?);
+            #[cfg(not(unix))]
+            {
+                let _ = initial_staging_id;
+                staging_guard.arm();
+            }
+            staging_store
+        };
 
         let staging_cfg = Config::default()
             .cache_bytes(32 * 1024 * 1024)
@@ -10276,14 +10330,25 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         } else {
             8 * 1024 * 1024
         };
-        let session = V6ShardedBulkSession::create_with_budgets(
-            staging_store,
-            staging_cfg,
-            bulk_cfg,
-            shard_ranges,
-            per_worker_budget,
-            per_worker_budget,
-        )
+        let session = match records {
+            Some(records) if !records.is_empty() => V6ShardedBulkSession::reopen(
+                staging_store,
+                staging_cfg,
+                bulk_cfg,
+                shard_ranges,
+                per_worker_budget,
+                per_worker_budget,
+                records,
+            ),
+            _ => V6ShardedBulkSession::create_with_budgets(
+                staging_store,
+                staging_cfg,
+                bulk_cfg,
+                shard_ranges,
+                per_worker_budget,
+                per_worker_budget,
+            ),
+        }
         .map_err(map_db_err)?;
 
         Ok(EthrexDbShardedBulkSession {
@@ -10291,7 +10356,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             owner_token: Arc::clone(&self.instance_token),
             owner_dir: self.dir.clone(),
             staging_path,
-            staging_guard,
+            staging_guard: Mutex::new(staging_guard),
             max_bulk_workers,
             shard_ranges: shard_ranges.to_vec(),
             _datadir_lock: self._datadir_lock.clone(),
@@ -10321,6 +10386,9 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             staging_guard,
             ..
         } = session_handle;
+        let staging_guard = staging_guard
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         // Pause any background `.sflt` scan across finalization & runtime open so it cannot
         // contend with peak snap-sync RSS/I/O.
@@ -10610,6 +10678,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             *prev_slot = None;
         }
 
+        let from_bulk_session = staged.staging_path.file_name()
+            == Some(std::ffi::OsStr::new(crate::ETHREXDB_BULK_FILENAME));
         let mut prev_is_hard_link = false;
         let mut prev_self_inode_opt: Option<(u64, u64)> = None;
         let mut manifest = if let Some(existing) = pending_manifest {
@@ -10623,6 +10693,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 prev_state_root: existing.prev_state_root,
                 has_prev: existing.has_prev,
                 pre_install_rocks_head: existing.pre_install_rocks_head,
+                from_bulk_session,
             }
         } else {
             // Record the on-disk durable head (NOT in-memory speculative `head_block()`) because
@@ -10863,6 +10934,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 prev_state_root: prev_head.state_root.0,
                 has_prev,
                 pre_install_rocks_head,
+                from_bulk_session,
             }
         };
         if let Err(err) = write_pivot_manifest_atomic(&op_dir, &manifest) {
@@ -10973,13 +11045,14 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             {
                 if prev_is_hard_link {
                     (|| -> Result<(), StoreError> {
-                        std::fs::rename(&prev_path, &live_path).map_err(|e| {
-                            StoreError::Custom(format!(
-                                "restore hard-linked prev {} -> {}: {e}",
-                                prev_path.display(),
-                                live_path.display()
-                            ))
-                        })?;
+                        restore_previous_state_file(&op_dir, &prev_path, &live_path, &manifest)
+                            .map_err(|e| {
+                                StoreError::Custom(format!(
+                                    "restore hard-linked prev {} -> {}: {e}",
+                                    prev_path.display(),
+                                    live_path.display()
+                                ))
+                            })?;
                         fsync_file_and_parent(&live_path, &op_dir)?;
                         remove_file_if_exists(&manifest_path)?;
                         fsync_dir(&op_dir)?;
@@ -11004,13 +11077,14 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                             self.queue_depth,
                             self.workers,
                         )?;
-                        std::fs::rename(&prev_path, &live_path).map_err(|e| {
-                            StoreError::Custom(format!(
-                                "restore copied prev {} -> {}: {e}",
-                                prev_path.display(),
-                                live_path.display()
-                            ))
-                        })?;
+                        restore_previous_state_file(&op_dir, &prev_path, &live_path, &manifest)
+                            .map_err(|e| {
+                                StoreError::Custom(format!(
+                                    "restore copied prev {} -> {}: {e}",
+                                    prev_path.display(),
+                                    live_path.display()
+                                ))
+                            })?;
                         let restored_store = Arc::new(EthrexStateStore::with_shared_code_slab(
                             restored_db,
                             existing_code_slab,
@@ -11238,12 +11312,34 @@ struct EthrexDbShardedBulkSession {
     owner_token: Arc<()>,
     owner_dir: PathBuf,
     staging_path: PathBuf,
-    staging_guard: StagingFileGuard,
+    staging_guard: Mutex<StagingFileGuard>,
     max_bulk_workers: usize,
     shard_ranges: Vec<(u8, u8)>,
     // Declared LAST so `session` and `staging_guard` finish closing and unlinking BEFORE
     // releasing `.ethrex_datadir.lock` (`LOCK_EX`).
     _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+struct EthrexDbShardSlots(ethrexdb::BuiltShardReader);
+
+impl BuiltShardSlots for EthrexDbShardSlots {
+    fn slots_from(
+        &self,
+        account: ethrex_common::H256,
+        slot: ethrex_common::H256,
+    ) -> BuiltShardSlotIter {
+        let slots = self
+            .0
+            .slots_from(AccountHash(H256(account.0)), SlotHash(H256(slot.0)));
+        Box::new(slots.map(|row| {
+            let (account, slot, value) = row.map_err(map_db_err)?;
+            Ok((
+                ethrex_common::H256(account.0.0),
+                ethrex_common::H256(slot.0.0),
+                ethrex_common::U256::from_big_endian(&value.0),
+            ))
+        }))
+    }
 }
 
 impl ShardedBulkLoadSession for EthrexDbShardedBulkSession {
@@ -11317,6 +11413,30 @@ impl ShardedBulkLoadSession for EthrexDbShardedBulkSession {
             return Err(err);
         }
         build_res.map_err(map_db_err)
+    }
+
+    fn sync(&self) -> Result<(), StoreError> {
+        self.session.sync().map_err(map_db_err)
+    }
+
+    fn shard_record(&self, shard_idx: usize) -> Result<Option<Vec<u8>>, StoreError> {
+        let record = self.session.shard_record(shard_idx).map_err(map_db_err)?;
+        if record.is_some() {
+            self.staging_guard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .disarm();
+        }
+        Ok(record)
+    }
+
+    fn release_superseded(&self, shard_idx: usize) {
+        self.session.release_superseded(shard_idx);
+    }
+
+    fn shard_slots(&self, shard_idx: usize) -> Option<Arc<dyn BuiltShardSlots>> {
+        let reader = self.session.shard_reader(shard_idx)?;
+        Some(Arc::new(EthrexDbShardSlots(reader)))
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send + Sync> {
@@ -15409,8 +15529,36 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         shard_ranges: &[(u8, u8)],
     ) -> Result<Box<dyn ShardedBulkLoadSession>, StoreError> {
         self.ensure_writable("open_inline_merkle_v2_sharded_bulk_session")?;
-        let session = self.open_inline_merkle_v2_sharded_bulk_session_inner(shard_ranges)?;
+        let session = self.open_inline_merkle_v2_sharded_bulk_session_inner(shard_ranges, None)?;
         Ok(Box::new(session))
+    }
+
+    fn open_durable_sharded_bulk_session(
+        &self,
+        shard_ranges: &[(u8, u8)],
+        records: &[Vec<u8>],
+    ) -> Result<Box<dyn ShardedBulkLoadSession>, StoreError> {
+        self.ensure_writable("open_durable_sharded_bulk_session")?;
+        let session =
+            self.open_inline_merkle_v2_sharded_bulk_session_inner(shard_ranges, Some(records))?;
+        Ok(Box::new(session))
+    }
+
+    fn discard_durable_bulk_session(&self) -> Result<(), StoreError> {
+        self.ensure_writable("discard_durable_bulk_session")?;
+        let path = self.dir.join(crate::ETHREXDB_BULK_FILENAME);
+        if !path_try_exists(&path, "stat state file of a bulk session")? {
+            return Ok(());
+        }
+        // Does nothing if something still has the file open.
+        safe_unlink_exclusive_regular_file(&path);
+        if path_try_exists(&path, "stat deleted state file of a bulk session")? {
+            return Err(StoreError::Custom(format!(
+                "could not delete {}, which is in use or not a regular file",
+                path.display()
+            )));
+        }
+        fsync_dir(&self.dir)
     }
 
     fn finish_inline_merkle_v2_sharded_bulk_session(
@@ -15702,13 +15850,15 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             }
             let _ = remove_file_if_exists(&default_lidx_path(&live_path));
             let _ = remove_file_if_exists(&default_sflt_path(&live_path));
-            std::fs::rename(&prev_path, &live_path).map_err(|e| {
-                StoreError::Custom(format!(
-                    "rollback rename {} -> {}: {e}",
-                    prev_path.display(),
-                    live_path.display()
-                ))
-            })?;
+            restore_previous_state_file(&op_dir, &prev_path, &live_path, &manifest).map_err(
+                |e| {
+                    StoreError::Custom(format!(
+                        "rollback rename {} -> {}: {e}",
+                        prev_path.display(),
+                        live_path.display()
+                    ))
+                },
+            )?;
             (prev_store, prev_floor)
         } else {
             let (pinned_prev, actual_prev_id) = pin_and_validate_recovery_state_file(
@@ -15763,13 +15913,15 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             drop(pinned_prev);
             let _ = remove_file_if_exists(&default_lidx_path(&live_path));
             let _ = remove_file_if_exists(&default_sflt_path(&live_path));
-            std::fs::rename(&prev_path, &live_path).map_err(|e| {
-                StoreError::Custom(format!(
-                    "rollback rename {} -> {}: {e}",
-                    prev_path.display(),
-                    live_path.display()
-                ))
-            })?;
+            restore_previous_state_file(&op_dir, &prev_path, &live_path, &manifest).map_err(
+                |e| {
+                    StoreError::Custom(format!(
+                        "rollback rename {} -> {}: {e}",
+                        prev_path.display(),
+                        live_path.display()
+                    ))
+                },
+            )?;
             (
                 Arc::new(EthrexStateStore::with_shared_code_slab(
                     restored_db,
@@ -20177,6 +20329,7 @@ mod tests {
         tx.commit().unwrap();
 
         let manifest = PivotInstallManifest {
+            from_bulk_session: false,
             phase: "swapped".to_string(),
             target_block_number: 10,
             target_block_hash: pivot_hash.0,
@@ -23827,6 +23980,204 @@ mod tests {
         release.join().unwrap();
     }
 
+    /// One account with one slot in every byte-shard.
+    struct OneAccountPerByte {
+        ranges: Vec<(u8, u8)>,
+        nonce: u64,
+    }
+
+    impl OneAccountPerByte {
+        fn new(nonce: u64) -> Self {
+            Self {
+                ranges: (0..=255).map(|b| (b, b)).collect(),
+                nonce,
+            }
+        }
+
+        fn slot(byte: u8) -> (ethrex_common::H256, ethrex_common::U256) {
+            (
+                ethrex_common::H256([byte ^ 0x5a; 32]),
+                (u64::from(byte) + 1).into(),
+            )
+        }
+
+        fn account(&self, byte: u8) -> (ethrex_common::H256, ethrex_common::types::AccountState) {
+            let (slot, value) = Self::slot(byte);
+            let account = ethrex_common::types::AccountState {
+                nonce: self.nonce,
+                balance: u64::from(byte).into(),
+                storage_root: Self::root([(slot, value)]),
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            };
+            (ethrex_common::H256([byte; 32]), account)
+        }
+
+        fn root(
+            leaves: impl IntoIterator<Item = (ethrex_common::H256, impl ethrex_rlp::encode::RLPEncode)>,
+        ) -> ethrex_common::H256 {
+            let mut trie = ethrex_trie::Trie::new_temp();
+            for (key, value) in leaves {
+                trie.insert(key.as_bytes().to_vec(), value.encode_to_vec())
+                    .unwrap();
+            }
+            trie.hash_no_commit(&ethrex_crypto::NativeCrypto)
+        }
+
+        fn state_root(&self) -> ethrex_common::H256 {
+            Self::root((0..=255).map(|byte| self.account(byte)))
+        }
+    }
+
+    impl crate::api::ShardedFlatStateSource for OneAccountPerByte {
+        fn shard_ranges(&self) -> &[(u8, u8)] {
+            &self.ranges
+        }
+
+        fn open_shard<'a>(
+            &'a self,
+            _shard_idx: usize,
+            low: u8,
+            high: u8,
+        ) -> Result<
+            (
+                crate::api::BulkAccountIter<'a>,
+                Box<dyn crate::api::ShardedFlatStateSlotOpener<'a> + 'a>,
+            ),
+            StoreError,
+        > {
+            struct Slots;
+            impl<'a> crate::api::ShardedFlatStateSlotOpener<'a> for Slots {
+                fn open_slots(
+                    &mut self,
+                    account: ethrex_common::H256,
+                ) -> Result<crate::api::BulkSlotIter<'a>, StoreError> {
+                    let slot = OneAccountPerByte::slot(account.0[0]);
+                    Ok(Box::new(std::iter::once(Ok(slot))))
+                }
+            }
+            let accounts = (low..=high).map(|byte| Ok(self.account(byte)));
+            Ok((Box::new(accounts), Box::new(Slots)))
+        }
+    }
+
+    /// The state file of a durable session is the only copy of what is in it. So it has to be there
+    /// again after a restart, also if its installation was not completed.
+    #[test]
+    fn a_durable_bulk_session_survives_restarts_and_rollbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            EthrexDbHybridBackend::open_with_code_slab_env(
+                dir.path(),
+                16 * 1024 * 1024,
+                Some("1".to_string()),
+                None,
+            )
+            .expect("open hybrid backend")
+        };
+        let bulk_file = dir.path().join(crate::ETHREXDB_BULK_FILENAME);
+        let source = OneAccountPerByte::new(1);
+        let hash = ethrex_common::H256([0xab; 32]);
+        let first = ethrex_common::H256::zero();
+
+        let backend = open();
+        let session = backend
+            .open_durable_sharded_bulk_session(&source.ranges, &[])
+            .unwrap();
+        assert!(bulk_file.exists());
+        drop(session);
+        assert!(!bulk_file.exists(), "nobody has a record of it");
+
+        let session = backend
+            .open_durable_sharded_bulk_session(&source.ranges, &[])
+            .unwrap();
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        for shard in 0..200 {
+            session.build_and_verify_shard(shard, &source).unwrap();
+            session.sync().unwrap();
+            records.push(session.shard_record(shard).unwrap().unwrap());
+        }
+        session.build_and_verify_shard(200, &source).unwrap();
+        drop(session);
+        drop(backend);
+
+        let mut backend = open();
+        for attempt in ["restart", "rollback", "complete"] {
+            assert!(bulk_file.exists(), "{attempt}");
+            let session = backend
+                .open_durable_sharded_bulk_session(&source.ranges, &records)
+                .unwrap();
+            assert_eq!(session.completed_shards(), records.len());
+            for shard in records.len()..256 {
+                session.build_and_verify_shard(shard, &source).unwrap();
+                session.sync().unwrap();
+                records.push(session.shard_record(shard).unwrap().unwrap());
+            }
+            let slots = session.shard_slots(7).unwrap();
+            let read: Vec<_> = slots.slots_from(first, first).map(Result::unwrap).collect();
+            let (slot, value) = OneAccountPerByte::slot(7);
+            assert_eq!(read, [(ethrex_common::H256([7; 32]), slot, value)]);
+            drop(slots);
+
+            let staged = backend
+                .finish_inline_merkle_v2_sharded_bulk_session(
+                    session,
+                    42,
+                    hash,
+                    Some(source.state_root()),
+                )
+                .unwrap();
+            if attempt == "restart" {
+                drop(staged);
+                assert!(bulk_file.exists(), "finished, but not installed");
+                let session = backend
+                    .open_durable_sharded_bulk_session(&source.ranges, &records)
+                    .unwrap();
+                let staged = backend
+                    .finish_inline_merkle_v2_sharded_bulk_session(session, 42, hash, None)
+                    .unwrap();
+                backend
+                    .activate_staged_inline_merkle_v2_pivot(staged, true)
+                    .unwrap();
+                assert!(!bulk_file.exists());
+                // The chain never gets to the block, so opening it again restores the old state.
+                drop(backend);
+                backend = open();
+            } else {
+                backend
+                    .activate_staged_inline_merkle_v2_pivot(staged, attempt == "rollback")
+                    .unwrap();
+                assert!(!bulk_file.exists());
+                if attempt == "rollback" {
+                    backend.rollback_pending_pivot_installation().unwrap();
+                }
+            }
+        }
+        let view = backend.begin_read().unwrap();
+        for byte in [0, 7, 200, 255] {
+            let (hash, account) = source.account(byte);
+            let read = view.get_flat_account_typed(&hash.0).unwrap().unwrap();
+            assert_eq!(read, Some(account));
+        }
+        drop(view);
+
+        // What nobody needs any more can be deleted, but not from under a session.
+        let session = backend
+            .open_durable_sharded_bulk_session(&source.ranges, &[])
+            .unwrap();
+        session.build_and_verify_shard(0, &source).unwrap();
+        session.shard_record(0).unwrap().unwrap();
+        backend.discard_durable_bulk_session().unwrap_err();
+        drop(session);
+        assert!(bulk_file.exists());
+        backend.discard_durable_bulk_session().unwrap();
+        assert!(!bulk_file.exists());
+        backend.discard_durable_bulk_session().unwrap();
+        backend
+            .open_durable_sharded_bulk_session(&source.ranges, &records)
+            .map(|_| ())
+            .unwrap_err();
+    }
+
     #[test]
     fn sharded_bulk_session_drop_unlinks_staging_and_mismatch_fails_closed() {
         struct EmptySource(Vec<(u8, u8)>);
@@ -24791,6 +25142,7 @@ mod tests {
     /// The manifest of a pivot installation at block 5 of `headers` over block 2.
     fn manifest_at_block_5(headers: &[ethrex_common::types::BlockHeader]) -> PivotInstallManifest {
         PivotInstallManifest {
+            from_bulk_session: false,
             phase: "activated".to_string(),
             target_block_number: 5,
             target_block_hash: headers[5].hash().0,

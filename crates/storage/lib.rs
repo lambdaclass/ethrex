@@ -162,6 +162,8 @@ pub use witness_cache::{
 pub const ETHREXDB_STATE_FILENAME: &str = "ethrexdb.dat";
 /// Prefix used by temporary EthrexDB bulk-load staging files inside a datadir.
 pub const ETHREXDB_STAGING_PREFIX: &str = "ethrexdb.dat.staging.";
+/// The state file that a snap sync builds. It stays when the process ends, as the sync goes on with it.
+pub const ETHREXDB_BULK_FILENAME: &str = "ethrexdb.dat.bulk";
 /// Filename prefix for the pre-pivot backup created during atomic pivot installation.
 pub const ETHREXDB_PREV_STATE_FILENAME: &str = "ethrexdb.dat.prev";
 /// Filename for the atomic pivot installation recovery manifest.
@@ -212,14 +214,18 @@ pub fn is_ethrexdb_staging_or_sidecar_filename(name: &str) -> bool {
         .or_else(|| name.strip_suffix(".sflt"))
         .or_else(|| name.strip_suffix(".sflt.tmp"))
     {
-        return is_ethrexdb_staging_filename(base);
+        return is_unfinished_state_filename(base);
     }
     if let Some(rest) = name.strip_prefix('.')
         && let Some((base, uuid_part)) = rest.split_once(".lidx.tmp.")
     {
-        return is_ethrexdb_staging_filename(base) && is_uuid_str(uuid_part);
+        return is_unfinished_state_filename(base) && is_uuid_str(uuid_part);
     }
     false
+}
+
+fn is_unfinished_state_filename(name: &str) -> bool {
+    is_ethrexdb_staging_filename(name) || name == ETHREXDB_BULK_FILENAME
 }
 
 /// Returns `true` when `name` is an exact temporary pivot-manifest or pre-pivot backup copy file
@@ -251,6 +257,7 @@ pub fn is_ethrexdb_artifact_filename(name: &str) -> bool {
             | "ethrexdb.dat.sflt"
             | "ethrexdb.dat.sflt.tmp"
             | "ethrexdb.dat.hotpages"
+            | ETHREXDB_BULK_FILENAME
             | ETHREXDB_PREV_STATE_FILENAME
             | ETHREXDB_PIVOT_MANIFEST_FILENAME
             | ETHREXDB_CODE_FILENAME
@@ -839,7 +846,7 @@ pub fn is_ethrexdb_presence_filename(name: &str) -> bool {
     name == ETHREXDB_STATE_FILENAME
         || name == ETHREXDB_PIVOT_MANIFEST_FILENAME
         || name == ETHREXDB_PREV_STATE_FILENAME
-        || is_ethrexdb_staging_filename(name)
+        || is_unfinished_state_filename(name)
 }
 
 /// Store Schema Version, must be updated on any breaking change.

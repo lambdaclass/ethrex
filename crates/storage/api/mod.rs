@@ -292,8 +292,56 @@ pub trait ShardedBulkLoadSession: Send + Sync {
         source: &dyn ShardedFlatStateSource,
     ) -> Result<(), StoreError>;
 
+    /// Makes the pages of all shards built so far durable.
+    fn sync(&self) -> Result<(), StoreError> {
+        Err(not_durable())
+    }
+
+    /// Describes a finished shard, if there is one, for
+    /// [`StorageBackend::open_durable_sharded_bulk_session`]. It counts from the next [`Self::sync`] on.
+    ///
+    /// From now on the file stays when the session is dropped.
+    fn shard_record(&self, _shard_idx: usize) -> Result<Option<Vec<u8>>, StoreError> {
+        Err(not_durable())
+    }
+
+    /// Lets later builds use the pages of earlier versions of a shard, of which no record may be left.
+    fn release_superseded(&self, _shard_idx: usize) {}
+
+    /// Reads the slots of a finished shard.
+    fn shard_slots(&self, _shard_idx: usize) -> Option<Arc<dyn BuiltShardSlots>> {
+        None
+    }
+
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send + Sync>;
 }
+
+fn not_durable() -> StoreError {
+    StoreError::Custom("this bulk session does not outlive its process".to_string())
+}
+
+/// The slots of one version of a finished shard. Building the shard again does not change what it reads.
+pub trait BuiltShardSlots: Send + Sync {
+    /// All slots from `(account, slot)` on, in the order of the keys.
+    fn slots_from(
+        &self,
+        account: ethrex_common::H256,
+        slot: ethrex_common::H256,
+    ) -> BuiltShardSlotIter;
+}
+
+pub type BuiltShardSlotIter = Box<
+    dyn Iterator<
+            Item = Result<
+                (
+                    ethrex_common::H256,
+                    ethrex_common::H256,
+                    ethrex_common::U256,
+                ),
+                StoreError,
+            >,
+        > + Send,
+>;
 
 /// Sharded bounded-memory flat-state provider for parallel Format v6 inline-Merkle bulk ingestion.
 ///
@@ -915,6 +963,23 @@ pub trait StorageBackend: Debug + Send + Sync {
         Err(StoreError::Custom(
             "open_inline_merkle_v2_sharded_bulk_session not supported by backend".to_string(),
         ))
+    }
+
+    /// Like [`Self::open_inline_merkle_v2_sharded_bulk_session`], but finished shards of which the caller
+    /// has a record outlive the process. `records` are those of the session to go on with.
+    ///
+    /// Without any, what an earlier session has left is deleted. There can only be one at a time.
+    fn open_durable_sharded_bulk_session(
+        &self,
+        _shard_ranges: &[(u8, u8)],
+        _records: &[Vec<u8>],
+    ) -> Result<Box<dyn ShardedBulkLoadSession>, StoreError> {
+        Err(not_durable())
+    }
+
+    /// Deletes what a durable session has left, if anything.
+    fn discard_durable_bulk_session(&self) -> Result<(), StoreError> {
+        Ok(())
     }
 
     /// Finalize an incremental [`ShardedBulkLoadSession`] into an off-line verified

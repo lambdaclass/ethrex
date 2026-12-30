@@ -738,6 +738,18 @@ impl StorageBackend for ReadOnlyBackend {
         Err(Self::reject("open_inline_merkle_v2_sharded_bulk_session"))
     }
 
+    fn open_durable_sharded_bulk_session(
+        &self,
+        _shard_ranges: &[(u8, u8)],
+        _records: &[Vec<u8>],
+    ) -> Result<Box<dyn ShardedBulkLoadSession>, StoreError> {
+        Err(Self::reject("open_durable_sharded_bulk_session"))
+    }
+
+    fn discard_durable_bulk_session(&self) -> Result<(), StoreError> {
+        Err(Self::reject("discard_durable_bulk_session"))
+    }
+
     fn finish_inline_merkle_v2_sharded_bulk_session(
         &self,
         _session: Box<dyn ShardedBulkLoadSession>,
