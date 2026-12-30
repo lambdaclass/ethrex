@@ -1842,7 +1842,7 @@ impl HealIndexMemory {
     /// A 64th of the memory, within the limits, in the proportion 5 to 3.
     fn for_limit(memory_limit: Option<usize>) -> Self {
         let total = (memory_limit.unwrap_or(0) / 64).clamp(Self::MIN_BYTES, Self::MAX_BYTES);
-        let prefetch = total / 8 * 3;
+        let prefetch = (total / 8).saturating_mul(3);
         Self {
             foreground: total.saturating_sub(prefetch),
             prefetch,
