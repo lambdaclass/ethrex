@@ -1169,18 +1169,21 @@ fn verify_classify_execution_arms(arms: &[MatchArmInfo]) -> Result<(), String> {
         );
     }
 
-    let unverified_arm = &arms[3];
-    check_ordered_top_level_stmts(
-        "crates/networking/rpc/engine/payload.rs::classify_execution [arm unverified state]",
-        &unverified_arm.stmts,
-        &[
-            TopLevelExpectation::Unconditional("storage.require_verified_invalidity()?;"),
-            TopLevelExpectation::Unconditional("Err(RpcErr::Internal(error.to_string()))"),
-        ],
-    )?;
-    // Nothing but the log line may come before: an unverified state records no block as bad.
-    if unverified_arm.stmts.len() != 3
-        || !unverified_arm.stmts.last().is_some_and(|s| {
+    // All of it is locked: an unverified state records no block as bad and never answers INVALID.
+    let unverified_arm = [
+        TopLevelExpectation::DirectStmtExact(
+            "warn!(%block_hash, %block_number, \"Error executing block on an unverified state: {error}\");",
+        ),
+        TopLevelExpectation::Unconditional("storage.require_verified_invalidity()?;"),
+        TopLevelExpectation::Unconditional("Err(RpcErr::Internal(error.to_string()))"),
+    ];
+    let found = &arms[3].stmts;
+    if found.len() != unverified_arm.len()
+        || !unverified_arm
+            .iter()
+            .zip(found)
+            .all(|(expected, stmt)| expected.matches(stmt))
+        || !found.last().is_some_and(|s| {
             s.matches_terminal_expr_anchor("Err(RpcErr::Internal(error.to_string()))")
         })
     {
@@ -3114,7 +3117,7 @@ fn sanitizer_and_tla_parser_self_tests() {
         }"#;
     let arm_unverified = r#"
         Err(error) if error.is_invalid_block() && !storage.can_prove_invalidity() => {
-            warn!("unverified state");
+            warn!(%block_hash, %block_number, "Error executing block on an unverified state: {error}");
             storage.require_verified_invalidity()?;
             Err(RpcErr::Internal(error.to_string()))
         }"#;
@@ -3178,27 +3181,36 @@ fn sanitizer_and_tla_parser_self_tests() {
         "missing guarded canonical-reexecution arm MUST fail shared verify_classify_execution_arms!"
     );
     // Negative 3: the unverified-state arm missing, too late, or recording the block as bad -> rejected!
-    let recording_unverified_arm = arm_unverified.replace(
-        "warn!(\"unverified state\");",
-        "storage.add_bad_block(rebuild_bad_block()?).await?;\nwarn!(\"unverified state\");",
-    );
-    let answering_unverified_arm = arm_unverified.replace(
-        "Err(RpcErr::Internal(error.to_string()))",
-        "Ok(PayloadStatus::invalid_with(latest_valid_hash, error.to_string()))",
-    );
+    let log = r#"warn!(%block_hash, %block_number, "Error executing block on an unverified state: {error}");"#;
+    let record = "storage.add_bad_block(rebuild_bad_block()?).await?;";
+    let answer = "return Ok(PayloadStatus::invalid_with(latest_valid_hash, error.to_string()));";
+    let last = "Err(RpcErr::Internal(error.to_string()))";
+    let mutate = |from: &str, to: &str| {
+        assert_eq!(arm_unverified.matches(from).count(), 1, "{from}");
+        format!(
+            "{}\n{arm_canon_err}\n{arm_invalid}",
+            arm_unverified.replace(from, to)
+        )
+    };
     for (what, middle) in [
         ("missing", format!("{arm_canon_err}\n{arm_invalid}")),
         (
             "below is_invalid_block",
             format!("{arm_canon_err}\n{arm_invalid}\n{arm_unverified}"),
         ),
+        ("also recording", mutate(log, &format!("{log} {record}"))),
+        ("recording instead of logging", mutate(log, record)),
+        ("answering INVALID early", mutate(log, answer)),
         (
-            "recording a bad block",
-            format!("{recording_unverified_arm}\n{arm_canon_err}\n{arm_invalid}"),
+            "answering INVALID last",
+            mutate(
+                last,
+                "Ok(PayloadStatus::invalid_with(latest_valid_hash, error.to_string()))",
+            ),
         ),
         (
-            "answering INVALID",
-            format!("{answering_unverified_arm}\n{arm_canon_err}\n{arm_invalid}"),
+            "without the check",
+            mutate("storage.require_verified_invalidity()?;", log),
         ),
     ] {
         let src = make_classify_fixture(&format!(
@@ -3212,23 +3224,23 @@ fn sanitizer_and_tla_parser_self_tests() {
             &[],
         )
         .unwrap_or_else(|e| panic!("extract failed: {e}"));
+        let err = verify_classify_execution_arms(&arms).err();
         assert!(
-            verify_classify_execution_arms(&arms).is_err(),
+            err.is_some_and(|err| err.contains("unverified-state")
+                || err.contains("exact 9 arms")
+                || err.contains("ARM ORDER")),
             "unverified-state arm {what} MUST fail shared verify_classify_execution_arms!"
         );
     }
-    // Negative 4: `.map(...)` transforming terminal `Ok(PayloadStatus::invalid_with(...))` -> rejected!
-    let mapped_invalid_arm = r#"
-        Err(error) if error.is_invalid_block() => {
-            storage.set_latest_valid_ancestor(block_hash, latest_valid_hash).await?;
-            storage.add_bad_block(rebuild_bad_block()?).await?;
-            let validation_error = match error {
-                ChainError::InvalidBlock(error) => error.to_string(),
-                ChainError::EvmError(error) => error.to_string(),
-                other => other.to_string(),
-            };
-            Ok(PayloadStatus::invalid_with(latest_valid_hash, validation_error)).map(|_| PayloadStatus::syncing())
-        }"#;
+    // Negative 4: `.map(...)` transforming the terminal answer -> rejected!
+    let mapped_invalid_arm = {
+        let answer = "super::fork_choice::invalid_payload_status_with_normalized_ancestor(&storage, latest_valid_hash, validation_error,)";
+        assert_eq!(arm_invalid.matches(answer).count(), 1);
+        arm_invalid.replace(
+            answer,
+            &format!("{answer}.map(|_| PayloadStatus::syncing())"),
+        )
+    };
     let mapped_invalid_src = make_classify_fixture(&format!(
         "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_unverified}\n{arm_canon_err}\n{mapped_invalid_arm}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
     ));
@@ -3241,7 +3253,7 @@ fn sanitizer_and_tla_parser_self_tests() {
     )
     .unwrap_or_else(|e| panic!("extract failed: {e}"));
     let mapped_err = verify_classify_execution_arms(&mapped_invalid_arms)
-        .expect_err("trailing `.map(...)` on `Ok(PayloadStatus::invalid_with(...))` MUST fail!");
+        .expect_err("trailing `.map(...)` on the answer MUST fail!");
     assert!(
         mapped_err.contains("is_invalid_block arm terminal expression"),
         "expected terminal-expression diagnostic, got: {mapped_err}"
@@ -3296,18 +3308,12 @@ fn sanitizer_and_tla_parser_self_tests() {
         verify_classify_execution_arms(&hijacked_classify_arms).is_err(),
         "earlier overlapping guarded arm intercepting canonical failures MUST fail shared verify_classify_execution_arms!"
     );
-    // Negative 7 (P2-5): wrong first argument `block_hash` in `PayloadStatus::invalid_with` MUST fail shared verify_classify_execution_arms!
-    let wrong_lvh_arm = r#"
-        Err(error) if error.is_invalid_block() => {
-            storage.set_latest_valid_ancestor(block_hash, latest_valid_hash).await?;
-            storage.add_bad_block(rebuild_bad_block()?).await?;
-            let validation_error = match error {
-                ChainError::InvalidBlock(error) => error.to_string(),
-                ChainError::EvmError(error) => error.to_string(),
-                other => other.to_string(),
-            };
-            Ok(PayloadStatus::invalid_with(block_hash, validation_error))
-        }"#;
+    // Negative 7 (P2-5): `block_hash` as the latest valid hash of the answer MUST fail shared verify_classify_execution_arms!
+    let wrong_lvh_arm = {
+        let answer = "super::fork_choice::invalid_payload_status_with_normalized_ancestor(&storage, latest_valid_hash, validation_error,)";
+        assert_eq!(arm_invalid.matches(answer).count(), 1);
+        arm_invalid.replace(answer, &answer.replace("latest_valid_hash", "block_hash"))
+    };
     let wrong_lvh_src = make_classify_fixture(&format!(
         "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_unverified}\n{arm_canon_err}\n{wrong_lvh_arm}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
     ));
