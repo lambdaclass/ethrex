@@ -58,11 +58,11 @@ use crate::sync::verified_roots::VerifiedStorageRoots;
 
 mod built_shards;
 
-pub use built_shards::discard_unfinished_state_file;
 use built_shards::{
     AccountDigests, BuiltFrom, KEEP_STAGED_STORAGE_BYTES, NO_RECORD, ParkedSession, RecordHash,
-    ReleaseRecord, StorageBase, load_records,
+    ReleaseRecord, StorageBase, create_released_dir, load_records,
 };
+pub use built_shards::{discard_unfinished_state_file, reclaim_unfinished_space};
 
 /// Number of top-nibble shards (`0x0..=0xF`).
 pub const SHARD_COUNT: usize = 16;
@@ -1802,6 +1802,19 @@ impl SnapFlatStaging {
                         pivot = manifest.progress.pivot_number,
                         "Resuming existing EthrexDB Snap/1 flat staging generation"
                     );
+                    // Its references do not say which byte-shard they belong to, so they could not be
+                    // told from those of a released one later.
+                    if manifest.released.is_empty() {
+                        let progress = &manifest.progress;
+                        staging.commit_manifest(
+                            progress.genesis_hash,
+                            progress.accounts_complete,
+                            progress.pivot_number,
+                            progress.pivot_hash,
+                            progress.pivot_state_root,
+                            &progress.verified_storage_roots,
+                        )?;
+                    }
                     return Ok((staging, Some(manifest.progress)));
                 }
                 None => {
@@ -1868,6 +1881,7 @@ impl SnapFlatStaging {
             account_shards.push(RwLock::new(AccountShard::default()));
             storage_shards.push(RwLock::new(StorageShard::default()));
         }
+        create_released_dir(&root_dir)?;
         // P1-2 + P1-7: Durably sync newly created staging directories AND staging root's parent.
         sync_dir(&root_dir.join("accounts"))?;
         sync_dir(&root_dir.join("storage"))?;
@@ -1917,9 +1931,14 @@ impl SnapFlatStaging {
         manifest: &LoadedManifest,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<Option<Self>, SyncError> {
+        create_released_dir(&root_dir)?;
         let Some(records) = load_records(&root_dir, &manifest.released)? else {
             return Ok(None);
         };
+        // An older manifest is replaced before anything is released.
+        if manifest.released.is_empty() && !records.is_empty() {
+            return Ok(None);
+        }
         // Everything that the manifest has of these is part of what was built.
         let is_superseded = |byte_shard: u8| {
             records
@@ -2032,10 +2051,6 @@ impl SnapFlatStaging {
                     stor_shard.runs.sort_by_key(|r| r.seq);
                     stor_shard.committed_file_ids = active_stor_files.clone();
                     let replaced = split_runs_by_byte_shard(&mut stor_shard, &stor_dir)?;
-                    // Those of an older manifest do not say which byte-shard they have.
-                    stor_shard
-                        .runs
-                        .retain(|run| !is_superseded(run.byte_shard()));
                     for record in &records {
                         if usize::from(record.byte_shard() >> 4) != shard {
                             continue;
@@ -2043,12 +2058,6 @@ impl SnapFlatStaging {
                         let base = record.as_base();
                         stor_shard.next_seq =
                             stor_shard.next_seq.max(base.seq().saturating_add(1));
-                        // Splitting files renumbers them, and all that are left are newer.
-                        for run in &mut stor_shard.runs {
-                            if run.byte_shard() == record.byte_shard() && run.seq <= base.seq() {
-                                return Err(io_err("a staged storage run is older than its base"));
-                            }
-                        }
                         if let Some(slot) = stor_shard.base_mut(record.byte_shard()) {
                             *slot = Some(base);
                         }
@@ -2377,7 +2386,6 @@ impl SnapFlatStaging {
     /// Flushes storage overlays BEFORE account overlays, durably fsyncs every unsynced active
     /// segment and shard directory in parallel, and only then atomically installs `manifest.bin`
     /// so a crash never observes verified roots pointing at unsynced segments.
-    #[cfg(test)]
     pub fn commit_manifest(
         &self,
         genesis_hash: H256,
@@ -4062,14 +4070,7 @@ impl SnapFlatStaging {
             );
             self.write_storage_runs_by_byte(shard, &mut tombstone_iter)?
         };
-        // Descriptors are reserved for one new file only.
-        for meta in new_runs.iter_mut().skip(1) {
-            if let Some(file) = meta.pending_sync_file.take() {
-                file.sync_data()
-                    .map_err(|e| io_err(format!("sync storage tombstones: {e}")))?;
-            }
-        }
-        let Some(first) = new_runs.first_mut() else {
+        let Some(last) = new_runs.last_mut() else {
             return Ok(());
         };
 
@@ -4078,7 +4079,7 @@ impl SnapFlatStaging {
                 .storage_shard(shard)?
                 .write()
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
-            fd_guard.attach_writer_lease(&mut first.pending_sync_file);
+            fd_guard.attach_writer_lease(&mut last.pending_sync_file);
             for run in new_runs {
                 guard.publish_run(run);
             }
@@ -7253,7 +7254,8 @@ impl StreamingV6BulkCoordinator {
         }
         let session = store
             .open_durable_sharded_bulk_session(&shard_ranges_256(), &[])
-            .map_err(SyncError::Store)?;
+            .map_err(SyncError::Store)?
+            .ok_or_else(|| io_err("no new state file"))?;
         let built_from = Arc::new(Mutex::new(vec![None; V6_SHARD_COUNT].into_boxed_slice()));
         Ok((Arc::new(session), built_from))
     }
@@ -7865,7 +7867,8 @@ impl StreamingV6BulkCoordinator {
             None => self
                 .store
                 .open_durable_sharded_bulk_session(&shard_ranges_256(), &[])
-                .map_err(SyncError::Store)?,
+                .map_err(SyncError::Store)?
+                .ok_or_else(|| io_err("no new state file"))?,
         };
 
         // Step 3: Flush overlays, drain retained unsynced FDs, and size the per-shard run limit to
@@ -7927,7 +7930,8 @@ impl StreamingV6BulkCoordinator {
             session = self
                 .store
                 .open_durable_sharded_bulk_session(&shard_ranges_256(), &[])
-                .map_err(SyncError::Store)?;
+                .map_err(SyncError::Store)?
+                .ok_or_else(|| io_err("no new state file"))?;
             clean_pre_built.clear();
             dirty_rebuilt_count = 0;
             remaining_shards = (0..V6_SHARD_COUNT).collect();
@@ -12413,7 +12417,7 @@ fn split_runs_by_byte_shard(
     Ok(replaced)
 }
 
-/// Splits sorted slots into one file per byte-shard.
+/// Splits sorted slots into one file per byte-shard. All but the last are synced and closed.
 fn write_storage_runs_by_byte(
     dir: &Path,
     mut next_ids: impl FnMut() -> Result<(u64, u64), SyncError>,
@@ -12426,6 +12430,15 @@ fn write_storage_runs_by_byte(
             None => return Ok(runs),
             Some(first) => first,
         };
+        // Callers reserve a descriptor for one new file only.
+        if let Some(file) = runs.last_mut().and_then(|run| run.pending_sync_file.take())
+            && let Err(err) = file.sync_data()
+        {
+            for run in runs {
+                let _ = fs::remove_file(&run.path);
+            }
+            return Err(io_err(format!("sync storage run: {err}")));
+        }
         let written = first.and_then(|first| {
             let byte_shard = first.0.0[0];
             let mut part =
@@ -13660,6 +13673,35 @@ mod tests {
         }
     }
 
+    /// Version 3 has neither the byte-shard of a storage run nor the release records.
+    fn write_as_version_3(path: &Path) {
+        let manifest = fs::read(path).unwrap();
+        let mut old = manifest[..117].to_vec();
+        old[8..12].copy_from_slice(&MANIFEST_VERSION_V3.to_le_bytes());
+        let mut rest = &manifest[117..manifest.len() - 32];
+        let mut take = |len: usize| {
+            let (head, tail) = rest.split_at(len);
+            rest = tail;
+            head
+        };
+        for shard in 0..2 * SHARD_COUNT {
+            let count = take(4);
+            old.extend_from_slice(count);
+            for _ in 0..u32::from_le_bytes(count.try_into().unwrap()) {
+                old.extend_from_slice(take(16));
+                if shard >= SHARD_COUNT {
+                    take(1);
+                }
+                old.extend_from_slice(take(32));
+            }
+        }
+        take(V6_SHARD_COUNT * 32);
+        old.extend_from_slice(rest);
+        let digest = Sha256::digest(&old);
+        old.extend_from_slice(&digest);
+        fs::write(path, old).unwrap();
+    }
+
     #[test]
     fn wide_storage_runs_of_the_older_version_are_split_on_resume() {
         let dir = tempfile::tempdir().unwrap();
@@ -13705,12 +13747,17 @@ mod tests {
                 )
                 .unwrap();
         }
-        // A first attempt that ends before its manifest is written changes nothing.
-        for commit in [false, true, true] {
+        write_as_version_3(&root.join("manifest.bin"));
+        // The first one replaces the manifest, and the second one resumes from that.
+        for _ in 0..2 {
             let (staging, resumed) =
                 SnapFlatStaging::open_or_resume(root.clone(), genesis).unwrap();
-            assert!(resumed.is_some());
+            assert_eq!(resumed.unwrap().pivot_number, 1);
             assert_runs_have_one_byte_shard(&staging, 3);
+            let manifest = fs::read(root.join("manifest.bin")).unwrap();
+            assert_eq!(manifest[8..12], MANIFEST_VERSION.to_le_bytes());
+            let files = fs::read_dir(storage_shard_dir(&root, 3)).unwrap().count();
+            assert_eq!(files, 5, "the wide files are gone");
             let opener = StagingSlotOpener::new(&staging);
             for account in [low, high] {
                 let read: Vec<_> = opener
@@ -13724,21 +13771,6 @@ mod tests {
                     .map(|(i, &slot)| (slot, U256::from(if i % 3 == 0 { 3 } else { 1 })))
                     .collect();
                 assert_eq!(read, wanted);
-            }
-            drop(opener);
-            if commit {
-                staging
-                    .commit_manifest(
-                        genesis,
-                        true,
-                        1,
-                        genesis,
-                        genesis,
-                        &VerifiedStorageRoots::default(),
-                    )
-                    .unwrap();
-                let files = fs::read_dir(storage_shard_dir(&root, 3)).unwrap().count();
-                assert_eq!(files, 5, "the wide files are gone");
             }
         }
     }

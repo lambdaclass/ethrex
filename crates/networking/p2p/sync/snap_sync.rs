@@ -4469,6 +4469,7 @@ async fn snap1_ethrexdb_direct_sync(
     let open_store = store.clone();
     let (staging, resumed_progress) = tokio::task::spawn_blocking(move || {
         let _guard = open_guard;
+        super::flat_staging::reclaim_unfinished_space(&open_store, &staging_dir)?;
         let (mut st, mut prog) = SnapFlatStaging::open_or_resume_cancellable(
             staging_dir.clone(),
             genesis_hash,

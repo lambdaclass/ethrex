@@ -48,7 +48,7 @@ ethrex-storage = { workspace = true, features = ["ethrexdb"], optional = true }
 rustix = { version = "1.1", features = ["fs", "process"], optional = true }
 anyhow.workspace = true
 clap.workspace = true
-ethrexdb = { git = "https://github.com/lambdaclass/ethrexdb.git", rev = "0f469374306605d949806b0836d9bd9f2f412a9b" }
+ethrexdb = { git = "https://github.com/lambdaclass/ethrexdb.git", rev = "aa1bea15684ff681308ee172ca24858163bea4d6" }
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

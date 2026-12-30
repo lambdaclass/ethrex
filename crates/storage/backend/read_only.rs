@@ -742,8 +742,12 @@ impl StorageBackend for ReadOnlyBackend {
         &self,
         _shard_ranges: &[(u8, u8)],
         _records: &[Vec<u8>],
-    ) -> Result<Box<dyn ShardedBulkLoadSession>, StoreError> {
+    ) -> Result<Option<Box<dyn ShardedBulkLoadSession>>, StoreError> {
         Err(Self::reject("open_durable_sharded_bulk_session"))
+    }
+
+    fn reclaim_durable_bulk_space(&self, _records: &[Vec<u8>]) -> Result<(), StoreError> {
+        Err(Self::reject("reclaim_durable_bulk_space"))
     }
 
     fn discard_durable_bulk_session(&self) -> Result<(), StoreError> {

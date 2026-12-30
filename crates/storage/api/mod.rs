@@ -978,12 +978,20 @@ pub trait StorageBackend: Debug + Send + Sync {
     /// has a record outlive the process. `records` are those of the session to go on with.
     ///
     /// Without any, what an earlier session has left is deleted. There can only be one at a time.
+    ///
+    /// `None` if what the records describe is missing or damaged. An error says nothing about that.
     fn open_durable_sharded_bulk_session(
         &self,
         _shard_ranges: &[(u8, u8)],
         _records: &[Vec<u8>],
-    ) -> Result<Box<dyn ShardedBulkLoadSession>, StoreError> {
+    ) -> Result<Option<Box<dyn ShardedBulkLoadSession>>, StoreError> {
         Err(not_durable())
+    }
+
+    /// Gives back the disk space of a durable session that none of its `records` describes. While it is
+    /// not open.
+    fn reclaim_durable_bulk_space(&self, _records: &[Vec<u8>]) -> Result<(), StoreError> {
+        Ok(())
     }
 
     /// Deletes what a durable session has left, if anything.

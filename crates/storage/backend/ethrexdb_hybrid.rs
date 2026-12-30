@@ -272,8 +272,10 @@ fn restore_previous_state_file(
     live_path: &Path,
     manifest: &PivotInstallManifest,
 ) -> std::io::Result<()> {
-    if manifest.from_bulk_session && live_path.try_exists()? {
-        std::fs::rename(live_path, dir.join(crate::ETHREXDB_BULK_FILENAME))?;
+    // While that name is taken, the new file was not put in place yet, and the live one is the old one.
+    let bulk_path = dir.join(crate::ETHREXDB_BULK_FILENAME);
+    if manifest.from_bulk_session && live_path.try_exists()? && !bulk_path.try_exists()? {
+        std::fs::rename(live_path, bulk_path)?;
         #[cfg(unix)]
         std::fs::File::open(dir)?.sync_all()?;
     }
@@ -10239,7 +10241,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         &self,
         shard_ranges: &[(u8, u8)],
         records: Option<&[Vec<u8>]>,
-    ) -> Result<EthrexDbShardedBulkSession, StoreError> {
+    ) -> Result<Option<EthrexDbShardedBulkSession>, StoreError> {
         #[cfg(target_os = "linux")]
         if self.follower.is_some() {
             return Err(StoreError::Custom(
@@ -10260,6 +10262,9 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         let staging_io_mode = self.io_mode.staging_mode();
         let mut staging_guard = StagingFileGuard::new_disarmed(staging_path.clone());
         let staging_store = if records.is_some_and(|records| !records.is_empty()) {
+            if !path_try_exists(&staging_path, "stat state file of a bulk session")? {
+                return Ok(None);
+            }
             // The guard stays disarmed: only its owner may give up what the records describe.
             #[cfg(unix)]
             let _ = open_regular_nofollow_lock_safe(
@@ -10348,10 +10353,19 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 per_worker_budget,
                 per_worker_budget,
             ),
-        }
-        .map_err(map_db_err)?;
+        };
+        let session = match session {
+            Err(err)
+                if records.is_some_and(|records| !records.is_empty())
+                    && ethrexdb::is_damage(&err) =>
+            {
+                tracing::error!(%err, "The state file of a bulk session is damaged");
+                return Ok(None);
+            }
+            session => session.map_err(map_db_err)?,
+        };
 
-        Ok(EthrexDbShardedBulkSession {
+        Ok(Some(EthrexDbShardedBulkSession {
             session,
             owner_token: Arc::clone(&self.instance_token),
             owner_dir: self.dir.clone(),
@@ -10360,7 +10374,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             max_bulk_workers,
             shard_ranges: shard_ranges.to_vec(),
             _datadir_lock: self._datadir_lock.clone(),
-        })
+        }))
     }
 
     fn finish_inline_merkle_v2_sharded_bulk_session_inner(
@@ -15542,7 +15556,9 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         shard_ranges: &[(u8, u8)],
     ) -> Result<Box<dyn ShardedBulkLoadSession>, StoreError> {
         self.ensure_writable("open_inline_merkle_v2_sharded_bulk_session")?;
-        let session = self.open_inline_merkle_v2_sharded_bulk_session_inner(shard_ranges, None)?;
+        let session = self
+            .open_inline_merkle_v2_sharded_bulk_session_inner(shard_ranges, None)?
+            .ok_or_else(|| StoreError::Custom("no new bulk session".to_string()))?;
         Ok(Box::new(session))
     }
 
@@ -15550,11 +15566,54 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         &self,
         shard_ranges: &[(u8, u8)],
         records: &[Vec<u8>],
-    ) -> Result<Box<dyn ShardedBulkLoadSession>, StoreError> {
+    ) -> Result<Option<Box<dyn ShardedBulkLoadSession>>, StoreError> {
         self.ensure_writable("open_durable_sharded_bulk_session")?;
         let session =
             self.open_inline_merkle_v2_sharded_bulk_session_inner(shard_ranges, Some(records))?;
-        Ok(Box::new(session))
+        Ok(session.map(|session| Box::new(session) as Box<dyn ShardedBulkLoadSession>))
+    }
+
+    fn reclaim_durable_bulk_space(&self, records: &[Vec<u8>]) -> Result<(), StoreError> {
+        self.ensure_writable("reclaim_durable_bulk_space")?;
+        let path = self.dir.join(crate::ETHREXDB_BULK_FILENAME);
+        if records.is_empty() {
+            return self.discard_durable_bulk_session();
+        }
+        if !path_try_exists(&path, "stat state file of a bulk session")? {
+            return Ok(());
+        }
+        let (unused, end) = match ethrexdb::unused_pages_of_records(records) {
+            Ok(unused) => unused,
+            // Whoever opens the session finds out what is wrong.
+            Err(_) => return Ok(()),
+        };
+        let page_size = ethrexdb::PAGE_SIZE as u64;
+        let reclaim = |file: &std::fs::File| -> std::io::Result<()> {
+            if file.metadata()?.len() > end * page_size {
+                file.set_len(end * page_size)?;
+            }
+            // Only the length counts elsewhere, so other systems keep the holes filled.
+            #[cfg(target_os = "linux")]
+            for (first, count) in unused {
+                use rustix::fs::{FallocateFlags, fallocate};
+                let flags = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
+                match fallocate(file, flags, first * page_size, count * page_size) {
+                    Err(rustix::io::Errno::OPNOTSUPP) => break,
+                    result => result?,
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = unused;
+            file.sync_all()
+        };
+        let (file, _) =
+            open_regular_nofollow_lock_safe(&path, true, true, "state file of a bulk session")?;
+        #[cfg(unix)]
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .map_err(|err| StoreError::Custom(format!("{} is in use: {err}", path.display())))?;
+        reclaim(&file).map_err(|err| {
+            StoreError::Custom(format!("reclaim space of {}: {err}", path.display()))
+        })
     }
 
     fn discard_durable_bulk_session(&self) -> Result<(), StoreError> {
@@ -24095,6 +24154,7 @@ mod tests {
         let backend = open();
         let session = backend
             .open_durable_sharded_bulk_session(&source.ranges, &[])
+            .unwrap()
             .unwrap();
         assert!(bulk_file.exists());
         drop(session);
@@ -24102,6 +24162,7 @@ mod tests {
 
         let session = backend
             .open_durable_sharded_bulk_session(&source.ranges, &[])
+            .unwrap()
             .unwrap();
         let mut records: Vec<Vec<u8>> = Vec::new();
         for shard in 0..200 {
@@ -24118,6 +24179,7 @@ mod tests {
             assert!(bulk_file.exists(), "{attempt}");
             let session = backend
                 .open_durable_sharded_bulk_session(&source.ranges, &records)
+                .unwrap()
                 .unwrap();
             assert_eq!(session.completed_shards(), records.len());
             for shard in records.len()..256 {
@@ -24146,6 +24208,7 @@ mod tests {
                 assert!(bulk_file.exists(), "finished, but not installed");
                 let session = backend
                     .open_durable_sharded_bulk_session(&source.ranges, &records)
+                    .unwrap()
                     .unwrap();
                 let staged = backend
                     .finish_inline_merkle_v2_sharded_bulk_session(session, 42, hash, None)
@@ -24178,6 +24241,7 @@ mod tests {
         // What nobody needs any more can be deleted, but not from under a session.
         let session = backend
             .open_durable_sharded_bulk_session(&source.ranges, &[])
+            .unwrap()
             .unwrap();
         session.build_and_verify_shard(0, &source).unwrap();
         session.shard_record(0).unwrap().unwrap();
@@ -24189,8 +24253,122 @@ mod tests {
         backend.discard_durable_bulk_session().unwrap();
         backend
             .open_durable_sharded_bulk_session(&source.ranges, &records)
-            .map(|_| ())
-            .unwrap_err();
+            .map(|session| assert!(session.is_none(), "the file is missing"))
+            .unwrap();
+    }
+
+    /// Without hard links, the backup of the old state is a copy. If the node dies after that and before
+    /// the new file is put in place, the live file is still the old one.
+    #[test]
+    fn a_rollback_never_replaces_the_state_file_of_a_session_by_the_old_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = |name: &str| dir.path().join(name);
+        let (live, prev) = (
+            name(ETHREXDB_STATE_FILENAME),
+            name(ETHREXDB_PREV_STATE_FILENAME),
+        );
+        let bulk = name(crate::ETHREXDB_BULK_FILENAME);
+        let mut manifest = PivotInstallManifest {
+            phase: "staged".to_string(),
+            target_block_number: 5,
+            target_block_hash: [1; 32],
+            target_state_root: [2; 32],
+            prev_block_number: 0,
+            prev_block_hash: [3; 32],
+            prev_state_root: [4; 32],
+            has_prev: true,
+            pre_install_rocks_head: None,
+            from_bulk_session: true,
+        };
+        let read = |path: &Path| std::fs::read(path).unwrap();
+        // Not in place yet.
+        std::fs::write(&live, b"old").unwrap();
+        std::fs::write(&prev, b"old").unwrap();
+        std::fs::write(&bulk, b"new").unwrap();
+        restore_previous_state_file(dir.path(), &prev, &live, &manifest).unwrap();
+        assert_eq!(
+            (read(&live), read(&bulk)),
+            (b"old".to_vec(), b"new".to_vec())
+        );
+        // In place.
+        std::fs::rename(&bulk, &live).unwrap();
+        std::fs::write(&prev, b"old").unwrap();
+        restore_previous_state_file(dir.path(), &prev, &live, &manifest).unwrap();
+        assert_eq!(
+            (read(&live), read(&bulk)),
+            (b"old".to_vec(), b"new".to_vec())
+        );
+        // The node died after the first step of the case before.
+        std::fs::rename(&live, &prev).unwrap();
+        restore_previous_state_file(dir.path(), &prev, &live, &manifest).unwrap();
+        assert_eq!(
+            (read(&live), read(&bulk)),
+            (b"old".to_vec(), b"new".to_vec())
+        );
+        // Files of other sources are not kept.
+        std::fs::rename(&bulk, &live).unwrap();
+        std::fs::write(&prev, b"old").unwrap();
+        manifest.from_bulk_session = false;
+        restore_previous_state_file(dir.path(), &prev, &live, &manifest).unwrap();
+        assert!(!bulk.exists() && read(&live) == b"old");
+    }
+
+    /// What an interrupted build has written can fill the disk, and has to go before anything else.
+    #[test]
+    fn space_that_no_record_describes_is_given_back() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let backend = EthrexDbHybridBackend::open_with_code_slab_env(
+            dir.path(),
+            16 * 1024 * 1024,
+            Some("1".to_string()),
+            None,
+        )
+        .unwrap();
+        let bulk = dir.path().join(crate::ETHREXDB_BULK_FILENAME);
+        let source = OneAccountPerByte::new(1);
+        let session = backend
+            .open_durable_sharded_bulk_session(&source.ranges, &[])
+            .unwrap()
+            .unwrap();
+        let mut records = Vec::new();
+        for shard in 0..256 {
+            session.build_and_verify_shard(shard, &source).unwrap();
+            if shard % 8 == 3 {
+                records.push(session.shard_record(shard).unwrap().unwrap());
+            }
+        }
+        session.sync().unwrap();
+        backend.reclaim_durable_bulk_space(&records).unwrap_err();
+        drop(session);
+        let before = std::fs::metadata(&bulk).unwrap();
+        backend.reclaim_durable_bulk_space(&records).unwrap();
+        let after = std::fs::metadata(&bulk).unwrap();
+        assert!(after.len() < before.len());
+        if cfg!(target_os = "linux") {
+            assert!(after.blocks() < before.blocks() / 4, "{after:?}");
+        }
+        let session = backend
+            .open_durable_sharded_bulk_session(&source.ranges, &records)
+            .unwrap()
+            .expect("undamaged");
+        assert_eq!(session.completed_shards(), records.len());
+        drop(session);
+
+        // Damage is told from what may be over soon.
+        let mut bytes = std::fs::read(&bulk).unwrap();
+        let last = bytes.len() - 100;
+        bytes[last] ^= 1;
+        std::fs::write(&bulk, &bytes).unwrap();
+        let open = || backend.open_durable_sharded_bulk_session(&source.ranges, &records);
+        assert!(open().unwrap().is_none());
+        bytes[last] ^= 1;
+        std::fs::write(&bulk, &bytes).unwrap();
+        let first = open().unwrap().expect("repaired");
+        assert!(open().is_err(), "in use");
+        drop(first);
+        backend.reclaim_durable_bulk_space(&[]).unwrap();
+        assert!(!bulk.exists());
     }
 
     #[test]

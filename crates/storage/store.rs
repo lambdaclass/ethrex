@@ -11549,9 +11549,14 @@ impl Store {
         &self,
         shard_ranges: &[(u8, u8)],
         records: &[Vec<u8>],
-    ) -> Result<Box<dyn crate::api::ShardedBulkLoadSession>, StoreError> {
+    ) -> Result<Option<Box<dyn crate::api::ShardedBulkLoadSession>>, StoreError> {
         self.backend
             .open_durable_sharded_bulk_session(shard_ranges, records)
+    }
+
+    /// See [`StorageBackend::reclaim_durable_bulk_space`].
+    pub fn reclaim_durable_bulk_space(&self, records: &[Vec<u8>]) -> Result<(), StoreError> {
+        self.backend.reclaim_durable_bulk_space(records)
     }
 
     /// See [`StorageBackend::discard_durable_bulk_session`].

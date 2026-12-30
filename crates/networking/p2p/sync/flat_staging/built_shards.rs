@@ -195,12 +195,41 @@ fn record_path(root: &Path, byte_shard: u8) -> PathBuf {
         .join(format!("{byte_shard:02x}.rec"))
 }
 
+/// Before anything can be released, so that a stored record never depends on another thread that has just
+/// created the directory.
+pub(super) fn create_released_dir(root: &Path) -> Result<(), SyncError> {
+    fs::create_dir_all(root.join(RELEASED_DIR))
+        .map_err(|e| io_err(format!("create directory of release records: {e}")))?;
+    sync_dir(root)
+}
+
+/// Gives back what an interrupted build has left in the state file. It may have filled the disk, and all
+/// that follows needs some space.
+pub fn reclaim_unfinished_space(store: &Store, staging_dir: &Path) -> Result<(), SyncError> {
+    if let Some(records) = load_records(staging_dir, &[])? {
+        let records: Vec<Vec<u8>> = records.into_iter().map(|r| r.session_record).collect();
+        store
+            .reclaim_durable_bulk_space(&records)
+            .map_err(SyncError::Store)?;
+    }
+    Ok(())
+}
+
 /// The release records that go with a manifest, which knows of the hashes `known`. `None` if one is damaged
 /// or missing: nothing else tells what the staging area had then.
 pub(super) fn load_records(
     root: &Path,
     known: &[RecordHash],
 ) -> Result<Option<Vec<ReleaseRecord>>, SyncError> {
+    // The process may have ended between replacing a record and syncing that. Nothing may be done that relies
+    // on the new record while a power cut could still bring back the old one.
+    let dir = root.join(RELEASED_DIR);
+    if dir
+        .try_exists()
+        .map_err(|e| io_err(format!("stat directory of release records: {e}")))?
+    {
+        sync_dir(&dir)?;
+    }
     let mut records = Vec::new();
     for byte_shard in 0..=u8::MAX {
         let known = known.get(usize::from(byte_shard)).unwrap_or(&NO_RECORD);
@@ -391,10 +420,6 @@ impl SnapFlatStaging {
         let tmp = path.with_extension("tmp");
         let dir = self.root_dir.join(RELEASED_DIR);
         let write = || -> std::io::Result<()> {
-            if !dir.try_exists()? {
-                fs::create_dir_all(&dir)?;
-                File::open(&self.root_dir)?.sync_all()?;
-            }
             let mut file = File::create(&tmp)?;
             file.write_all(record)?;
             file.sync_data()?;
@@ -432,11 +457,15 @@ impl SnapFlatStaging {
         let session = match store
             .open_durable_sharded_bulk_session(&shard_ranges_256(), &session_records)
         {
-            Ok(session) => session,
-            Err(err) => {
-                error!(%err, "The state file does not have the storage that was deleted from the staging area");
+            Ok(Some(session)) => session,
+            Ok(None) => {
+                error!(
+                    "The state file does not have the storage that was deleted from the staging area"
+                );
                 return Ok(false);
             }
+            // It may be there, so the records have to stay.
+            Err(err) => return Err(SyncError::Store(err)),
         };
         drop(session_records);
         for record in &records {
@@ -469,8 +498,8 @@ impl SnapFlatStaging {
                 }
                 for (account, root) in roots {
                     match root {
-                        Some(root) => verified.try_insert(account, root),
-                        None => verified.try_remove(&account),
+                        Some(root) => verified.try_insert_no_prev(account, root),
+                        None => verified.try_remove(&account).map(|_| ()),
                     }
                     .map_err(|err| io_err(format!("verified storage roots: {err}")))?;
                 }
@@ -646,6 +675,7 @@ mod tests {
         async fn open(&mut self) -> VerifiedStorageRoots {
             let store = Store::new(self.dir.path().join("db"), EngineType::EthrexDbHybrid).unwrap();
             let path = self.dir.path().join("staging");
+            reclaim_unfinished_space(&store, &path).unwrap();
             let (staging, progress) = SnapFlatStaging::open_or_resume(path, GENESIS).unwrap();
             let mut verified = progress.unwrap_or_default().verified_storage_roots;
             assert!(
