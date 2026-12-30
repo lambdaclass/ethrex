@@ -389,8 +389,9 @@ pub(super) fn download_with(
                                 continue;
                             }
                             match pool.last() {
-                                Some(number) => get(&chunks[number], true).map(|data| {
-                                    pool.replace(number, data.chunk);
+                                Some(number) => get(&chunks[number], true).and_then(|data| {
+                                    let result = pool.replace(number, data.chunk);
+                                    result.map_err(|err| bad(format!("{err:#}")))
                                 }),
                                 None => {
                                     std::thread::sleep(Duration::from_millis(5));

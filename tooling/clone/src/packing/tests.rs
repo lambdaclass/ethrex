@@ -13,6 +13,11 @@ fn hash(kind: &str, number: usize) -> H256 {
 
 /// Contracts of all sizes, whose slots partly have the same hashes, and plain accounts.
 pub(crate) fn database(path: &Path) -> Result<()> {
+    database_of(path, 3_000, 20_000)
+}
+
+/// With so many accounts, and so many slots in the largest contract.
+pub(crate) fn database_of(path: &Path, size: usize, most_slots: usize) -> Result<()> {
     let genesis = BlockId {
         number: 0,
         hash: H256([1; 32]),
@@ -26,7 +31,7 @@ pub(crate) fn database(path: &Path) -> Result<()> {
     let mut parent = genesis;
     for round in 1..=3 {
         let (mut accounts, mut storage) = (Vec::new(), Vec::new());
-        for number in 0..3_000 {
+        for number in 0..size {
             let account = AccountHash(hash("account", number));
             let is_contract = number % 3 == 0;
             accounts.push((
@@ -43,7 +48,7 @@ pub(crate) fn database(path: &Path) -> Result<()> {
             ));
             if is_contract {
                 let slots = match number {
-                    0 => 20_000,
+                    0 => most_slots,
                     _ if number % 30 == 0 => 400,
                     _ => number % 25,
                 };
@@ -74,7 +79,7 @@ pub(crate) fn database(path: &Path) -> Result<()> {
             // Later generations of the storage of some contracts.
             wiped_storages: match round {
                 1 => vec![],
-                _ => (0..3_000)
+                _ => (0..size)
                     .step_by(33)
                     .map(|number| AccountHash(hash("account", number)))
                     .collect(),

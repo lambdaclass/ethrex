@@ -103,13 +103,30 @@ fn prepare(dir: &Path, files: &[Sidecar], has_index: bool) -> Result<()> {
     check_logs(files).map_err(bad)
 }
 
-/// Make the index of the bytecode file, which a snapshot does not have.
+/// Make the index of the bytecode file, which a snapshot does not have. The file itself must stay as it was
+/// signed. Opening it to save an index would cut off what a crash left at its end, so that is refused first.
 fn index_code(dir: &Path) -> Result<()> {
     let path = dir.join(ETHREXDB_CODE_FILENAME);
-    if path.try_exists()? {
-        let slab = CodeSlab::open_or_create(&path, 0).context(UNSURE)?;
-        slab.sync_and_save_index().context(UNSURE)?;
+    let len = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta.len(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    if len == 0 {
+        return Ok(());
     }
+    let found = CodeSlab::open_read_only(&path, 0).context(UNSURE)?.stats();
+    ensure!(
+        found.truncated_tail_bytes == 0 && found.data_bytes == len,
+        "the bytecode file does not end with a whole record. {UNSURE}"
+    );
+    let slab = CodeSlab::open_or_create(&path, 0).context(UNSURE)?;
+    slab.sync_and_save_index().context(UNSURE)?;
+    drop(slab);
+    ensure!(
+        fs::symlink_metadata(&path)?.len() == len,
+        "making its index has changed the bytecode file"
+    );
     Ok(())
 }
 
@@ -417,4 +434,43 @@ pub(super) fn keep_only(dir: &Path, files: &[Sidecar], has_index: bool) -> Resul
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bytes that were signed are the ones that the node gets.
+    #[test]
+    fn an_index_does_not_change_the_bytecode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(ETHREXDB_CODE_FILENAME);
+        let index = CodeSlab::index_path_for(&path);
+        index_code(dir.path())?;
+        fs::write(&path, b"")?;
+        index_code(dir.path())?;
+        assert!(fs::read(&path)?.is_empty() && !index.exists());
+        fs::remove_file(&path)?;
+
+        let codes = [vec![1; 100], vec![2; 5_000]];
+        let slab = CodeSlab::open_or_create(&path, 0)?;
+        slab.bulk_load(
+            codes
+                .iter()
+                .map(|code| Ok::<_, DbError>((ethrexdb::keccak256(code), code.clone()))),
+        )?;
+        drop(slab);
+        fs::remove_file(&index)?;
+        let whole = fs::read(&path)?;
+        index_code(dir.path())?;
+        assert!(index.exists() && fs::read(&path)? == whole);
+
+        // A record that was cut off.
+        fs::remove_file(&index)?;
+        let torn = &whole[..whole.len() - 10];
+        fs::write(&path, torn)?;
+        assert!(index_code(dir.path()).is_err());
+        assert!(!index.exists() && fs::read(&path)? == torn);
+        Ok(())
+    }
 }

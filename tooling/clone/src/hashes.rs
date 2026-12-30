@@ -15,8 +15,8 @@
 use crate::packing::{kind, raw_value, storage_root};
 use anyhow::{Context, Result, anyhow, ensure};
 use ethrexdb::{
-    AccountHash, AccountState, AlignedPage, At, Database, DbKey, EMPTY_KECCAK_HASH,
-    EMPTY_TRIE_HASH, H256, PAGE_SIZE, PageId, PageRef, SlotHash, U256,
+    AccountHash, AccountState, AlignedPage, At, Database, DbKey, EMPTY_KECCAK_HASH, H256,
+    PAGE_SIZE, PageId, PageRef, SlotHash, U256,
     codec::{FlatAccountRow, FlatStorageRow},
     key::{KeyTag, NibblePath},
     merkle_v2::{
@@ -205,7 +205,10 @@ impl Owners {
         };
         for root in [roots.state, roots.upper] {
             if !root.is_null() {
-                owners.claim(root.id, ROOT)?;
+                ensure!(
+                    owners.claim(root.id, ROOT)?,
+                    "both trees have the same root"
+                );
             }
         }
         Ok(owners)
@@ -292,25 +295,24 @@ pub(crate) fn walk(
             let prefix = prefix_from_bucket_index(index, STATE_DEPTH);
             let mut walker = Walker::new(pages);
             let range = Range::new(prefix)?;
-            let mut upper = Vec::new();
-            Leaves::new(pages, &owners, roots.upper, roots.next_id, stop).visit(
-                &range,
-                &mut |entry| {
-                    upper.push(entry);
-                    Ok(())
-                },
-            )?;
-            let mut upper = upper.into_iter().peekable();
-            Leaves::new(pages, &owners, roots.state, roots.next_id, stop).visit(
-                &range,
-                &mut |entry| {
-                    while let Some(entry) = upper.next_if(|upper| upper.key < entry.key) {
-                        walker.entry(entry)?;
-                    }
-                    walker.entry(entry)
-                },
-            )?;
-            upper.try_for_each(|entry| walker.entry(entry))?;
+            let leaves = |root| Leaves::new(pages, &owners, root, roots.next_id, &range, stop);
+            // Few entries of each tree are in memory at a time.
+            let (mut upper, mut lower) = (leaves(roots.upper), leaves(roots.state));
+            let (mut next_upper, mut next_lower) = (upper.next()?, lower.next()?);
+            loop {
+                let from_upper = match (&next_upper, &next_lower) {
+                    (Some(upper), Some(lower)) => upper.key < lower.key,
+                    (upper, None) if upper.is_none() => break,
+                    (upper, _) => upper.is_some(),
+                };
+                let (next, tree) = match from_upper {
+                    true => (&mut next_upper, &mut upper),
+                    false => (&mut next_lower, &mut lower),
+                };
+                if let Some(entry) = std::mem::replace(next, tree.next()?) {
+                    walker.entry(entry)?;
+                }
+            }
             let (summary, walked) = walker.finish()?;
             accounts.fetch_add(walked.accounts, Ordering::Relaxed);
             slots.fetch_add(walked.slots, Ordering::Relaxed);
@@ -342,18 +344,28 @@ pub(crate) fn walk(
 
 /// The keys of one bucket.
 struct Range {
+    /// The first byte of its keys.
+    first: u8,
     low: DbKey,
     high: DbKey,
 }
 
 impl Range {
     fn new(prefix: NibblePath) -> Result<Self> {
+        let first = prefix.get(0) << 4 | prefix.get(1);
         let mut last = [0xff; 32];
-        last[0] = prefix.get(0) << 4 | prefix.get(1);
+        last[0] = first;
         last[1] = prefix.get(2) << 4 | 15;
+        // Shorter keys come before all others that begin like them. None is allowed, so somebody has to
+        // see them.
+        let mut len = prefix.len();
+        while len > 0 && prefix.get(len - 1) == 0 {
+            len -= 1;
+        }
         Ok(Self {
+            first,
             low: DbKey {
-                path: prefix,
+                path: prefix.slice(0, len),
                 tag: KeyTag::StateNode,
             },
             high: DbKey::flat_storage(AccountHash(H256(last)), SlotHash(H256([0xff; 32]))),
@@ -379,13 +391,38 @@ impl Value {
     }
 }
 
-/// Reads the leaves below a page in the order of their keys.
+/// Reads the entries of one bucket in the order of their keys. Holds one leaf, and the references of one path
+/// to it.
 struct Leaves<'a> {
     pages: &'a dyn Pages,
     owners: &'a Owners,
-    root: PageRef,
     next_id: u64,
+    range: &'a Range,
     stop: &'a AtomicBool,
+    /// Pages to read, the next one last.
+    left: Vec<Node>,
+    entries: std::vec::IntoIter<Entry>,
+}
+
+/// A reference to a page, and what the pages above say about it.
+struct Node {
+    page: PageRef,
+    /// None for the root of a tree.
+    level: Option<u8>,
+    /// All keys below are from the first on and before the second.
+    low: Option<DbKey>,
+    high: Option<DbKey>,
+}
+
+impl Node {
+    fn holds(&self, key: &DbKey) -> bool {
+        self.low.is_none_or(|low| low <= *key) && self.high.is_none_or(|high| *key < high)
+    }
+
+    fn overlaps(&self, range: &Range) -> bool {
+        self.low.is_none_or(|low| low <= range.high)
+            && self.high.is_none_or(|high| range.low < high)
+    }
 }
 
 impl<'a> Leaves<'a> {
@@ -394,107 +431,177 @@ impl<'a> Leaves<'a> {
         owners: &'a Owners,
         root: PageRef,
         next_id: u64,
+        range: &'a Range,
         stop: &'a AtomicBool,
     ) -> Self {
+        let root = Node {
+            page: root,
+            level: None,
+            low: None,
+            high: None,
+        };
         Self {
             pages,
             owners,
-            root,
             next_id,
+            range,
             stop,
+            left: match root.page.is_null() {
+                true => Vec::new(),
+                false => vec![root],
+            },
+            entries: Vec::new().into_iter(),
         }
     }
 
-    fn visit(&self, range: &Range, visit: &mut dyn FnMut(Entry) -> Result<()>) -> Result<()> {
-        if self.root.is_null() {
-            return Ok(());
-        }
-        let page = self.pages.page(self.root.id)?;
-        if page_kind_fast(&page) != Some(PageKind::FanOut) {
-            return self.below(self.root, None, range, visit);
-        }
-        let view = FanOutPageView::decode(&page, Some(self.root), Some(self.next_id))
-            .context("damaged page")?;
-        let mut children: Vec<_> = view.iter_non_null().map(|(_, child, _)| child.id).collect();
-        self.owners.visit(self.root.id, &mut children)?;
-        let first = range.low.path.get(0) << 4 | range.low.path.get(1);
-        match view.child(first) {
-            Some((child, level)) => self.below(child, Some(level), range, visit),
-            None => Ok(()),
+    fn next(&mut self) -> Result<Option<Entry>> {
+        loop {
+            if let Some(entry) = self.entries.next() {
+                return Ok(Some(entry));
+            }
+            let Some(node) = self.left.pop() else {
+                return Ok(None);
+            };
+            self.open(node)?;
         }
     }
 
-    fn below(
-        &self,
-        root: PageRef,
-        level: Option<u8>,
-        range: &Range,
-        visit: &mut dyn FnMut(Entry) -> Result<()>,
-    ) -> Result<()> {
+    fn open(&mut self, node: Node) -> Result<()> {
         ensure!(!self.stop.load(Ordering::Relaxed), "the check was stopped");
-        let page = self.pages.page(root.id)?;
-        let view = KvPageView::decode(&page, Some(root), None, Some(self.next_id))
+        let id = node.page.id;
+        let page = self.pages.page(id)?;
+        if node.level.is_none() && page_kind_fast(&page) == Some(PageKind::FanOut) {
+            return self.open_root(node, &page);
+        }
+        let view = KvPageView::decode(&page, Some(node.page), None, Some(self.next_id))
             .context("damaged page")?;
-        let found = view.header.tree_level;
+        let level = view.header.tree_level;
         ensure!(
-            level.is_none_or(|level| level == found) && found < MAX_LEVEL,
+            node.level.is_none_or(|expected| expected == level) && level < MAX_LEVEL,
             "a page is on a wrong level of the tree"
         );
-        if view.is_branch() {
-            let mut all: Vec<_> = (0..view.len())
-                .map(|index| view.child_ref_at(index).id)
-                .chain([view.header.aux_ref.id])
-                .collect();
-            self.owners.visit(root.id, &mut all)?;
-            let children = view.overlapping_children(&range.low, &range.high);
-            if found == 1 {
-                self.pages
-                    .want(&children.iter().map(|child| child.id).collect::<Vec<_>>());
-            }
-            let level = found.checked_sub(1).context("damaged page")?;
-            return children
-                .into_iter()
-                .try_for_each(|child| self.below(child, Some(level), range, visit));
-        }
-        self.owners.visit(root.id, &mut [])?;
+        // Keys in order and between those that the page above gives. So no entry can hide from the bucket that
+        // it belongs to.
+        let mut last = None;
         for index in 0..view.len() {
             let key = view.key_at(index);
-            if key < range.low || key > range.high {
+            ensure!(
+                node.holds(&key) && last.is_none_or(|last| last < key),
+                WrongState("a key is not in its place".into())
+            );
+            last = Some(key);
+        }
+        if view.is_branch() {
+            let level = level.checked_sub(1).context("damaged page")?;
+            let first = [(view.header.aux_ref, node.low)];
+            let others = (0..view.len()).map(|at| (view.child_ref_at(at), Some(view.key_at(at))));
+            let all: Vec<_> = first.into_iter().chain(others).collect();
+            let mut ids: Vec<_> = all.iter().map(|(page, _)| page.id).collect();
+            self.owners.visit(id, &mut ids)?;
+            let ends = all.iter().skip(1).map(|(_, low)| *low).chain([node.high]);
+            let mut children: Vec<_> = all
+                .iter()
+                .zip(ends)
+                .map(|((page, low), high)| Node {
+                    page: *page,
+                    level: Some(level),
+                    low: *low,
+                    high,
+                })
+                .filter(|child| child.overlaps(self.range))
+                .collect();
+            if level == 0 {
+                let ids: Vec<_> = children.iter().map(|child| child.page.id).collect();
+                self.pages.want(&ids);
+            }
+            children.reverse();
+            self.left.append(&mut children);
+            return Ok(());
+        }
+        self.owners.visit(id, &mut [])?;
+        let mut entries = Vec::with_capacity(view.len());
+        for index in 0..view.len() {
+            let key = view.key_at(index);
+            if key < self.range.low || key > self.range.high {
                 continue;
             }
-            let mut value = Value([0; 96], 0);
-            if matches!(key.tag, KeyTag::FlatAccount | KeyTag::FlatStorage) {
-                view.with_value_at(index, |bytes| {
-                    let target = value.0.get_mut(..bytes.len()).context("damaged page")?;
-                    target.copy_from_slice(bytes);
-                    value.1 = bytes.len();
-                    anyhow::Ok(())
-                })?;
-            }
-            visit(Entry {
+            let value = view.with_value_at(index, |bytes| read_value(key.tag, bytes))?;
+            entries.push(Entry {
                 key,
                 value,
                 page: page.clone(),
-                id: root.id,
+                id,
                 index,
-            })?;
+            });
+        }
+        self.entries = entries.into_iter();
+        Ok(())
+    }
+
+    /// A page with a child for each first byte of a key.
+    fn open_root(&mut self, node: Node, page: &AlignedPage) -> Result<()> {
+        let view = FanOutPageView::decode(page, Some(node.page), Some(self.next_id))
+            .context("damaged page")?;
+        let mut children: Vec<_> = view.iter_non_null().map(|(_, child, _)| child.id).collect();
+        self.owners.visit(node.page.id, &mut children)?;
+        let start = |byte: u8| {
+            let path = NibblePath::from_nibbles(&[byte >> 4, byte & 15]).map_err(wrong)?;
+            let tag = KeyTag::StateNode;
+            anyhow::Ok(DbKey { path, tag })
+        };
+        let first = self.range.first;
+        if let Some((child, level)) = view.child(first) {
+            self.left.push(Node {
+                page: child,
+                level: Some(level),
+                low: Some(start(first)?),
+                high: first.checked_add(1).map(start).transpose()?,
+            });
         }
         Ok(())
     }
 }
 
+/// Keep the value of an account or slot. That of an anchor is read from the page later, with the places of
+/// its hashes. Here it has to be one that the engine understands, also if nothing uses it any more.
+fn read_value(tag: KeyTag, bytes: &[u8]) -> Result<Value> {
+    let mut value = Value([0; 96], 0);
+    match tag {
+        KeyTag::FlatAccount | KeyTag::FlatStorage => {
+            let target = value.0.get_mut(..bytes.len()).context("damaged page")?;
+            target.copy_from_slice(bytes);
+            value.1 = bytes.len();
+        }
+        KeyTag::StateMerkleAnchor => {
+            SubtreeSummary::decode_for_format(bytes, true).map_err(wrong)?;
+        }
+        KeyTag::StorageMerkleAnchor => {
+            SubtreeSummary::decode_storage_for_format(bytes, true).map_err(wrong)?;
+        }
+        KeyTag::StateNode | KeyTag::StorageNode => {}
+    }
+    Ok(value)
+}
+
 /// The value of an account or a slot, as far as hashing needs it.
 trait Leaf: Sized {
+    /// Whether an anchor can refer to such an entry on its own page.
+    const HAS_REFERENCES: bool;
+
     fn summary(leaves: &[(NibblePath, Self)]) -> SubtreeSummary;
 }
 
 impl Leaf for AccountState {
+    const HAS_REFERENCES: bool = true;
+
     fn summary(leaves: &[(NibblePath, Self)]) -> SubtreeSummary {
         compute_summary_from_sorted_accounts(leaves)
     }
 }
 
 impl Leaf for U256 {
+    const HAS_REFERENCES: bool = false;
+
     fn summary(leaves: &[(NibblePath, Self)]) -> SubtreeSummary {
         compute_summary_from_sorted_slots(leaves)
     }
@@ -564,6 +671,8 @@ fn is_split(summary: &[u8], (tag, at): (u8, usize)) -> bool {
 
 /// Writes the parts of one summary that are hashes, and compares the others.
 struct Expect<'a> {
+    page: &'a AlignedPage,
+    has_references: bool,
     summary: &'a [u8],
     start: usize,
     parts: Parts,
@@ -634,13 +743,25 @@ impl Expect<'_> {
                 let len = u16::from_le_bytes(*self.summary.get(at..)?.first_chunk()?);
                 self.plain(at + 2, len.into(), computed)
             }
-            // The number of an entry on this page, which the hash of the chunk covers, and its hash.
-            5 => match (computed, computed.to_child_ref(path.len())) {
-                (SubtreeSummary::SingleLeaf { .. }, MptChildRef::Hash(hash)) => {
-                    self.part(at + 2, &hash.0)
+            // The place of the account on this page, and its hash.
+            5 if self.has_references => {
+                let SubtreeSummary::SingleLeaf { key, .. } = computed else {
+                    return None;
+                };
+                let entry = u16::from_le_bytes(*self.summary.get(at..)?.first_chunk()?);
+                let view = KvPageView::from_verified_cached(self.page).ok()?;
+                let account = DbKey {
+                    path: key.to_nibble_path(),
+                    tag: KeyTag::FlatAccount,
+                };
+                if usize::from(entry) >= view.len() || view.key_at(entry.into()) != account {
+                    return None;
                 }
-                _ => None,
-            },
+                match computed.to_child_ref(path.len()) {
+                    MptChildRef::Hash(hash) => self.part(at + 2, &hash.0),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -740,6 +861,8 @@ impl<L: Leaf> Trie<L> {
         };
         let summary = anchor.summary();
         let mut expect = Expect {
+            page: &anchor.page,
+            has_references: L::HAS_REFERENCES,
             summary,
             start: anchor.start,
             parts: Vec::new(),
@@ -983,7 +1106,8 @@ impl<'a> Walker<'a> {
                 self.pages
                     .hashes(&account.page, account.id, account.index, parts)?;
             }
-            None if root == EMPTY_TRIE_HASH => {}
+            // It is what the engine reads from the page, then. No download leaves it out.
+            None if root == account.row.account.storage_root => {}
             None => {
                 return Err(wrong(format!(
                     "the slots of account {:?} do not have its storage root",
@@ -1026,12 +1150,83 @@ mod tests {
         Ok(fs::read(path)?)
     }
 
+    /// Whether the check that this one replaces accepts the hashes of a state file.
+    fn old_check(bytes: &[u8]) -> Result<bool> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state.dat");
+        fs::write(&path, bytes)?;
+        let Ok(db) = crate::open(&path) else {
+            return Ok(false);
+        };
+        let pages = ethrexdb::PosixFileStore::open_read_only(&path)?;
+        let hashes = ethrex_storage::merkle_audit::audit_durable(&db, &pages);
+        Ok(hashes.is_ok() && db.audit_allocator().is_ok())
+    }
+
+    fn random(seed: &mut u64) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed >> 8) as usize
+    }
+
+    /// Change pages at random and make their checksums right again. Whatever the old checks refuse, the walk has to
+    /// refuse as well.
+    #[test]
+    fn nothing_passes_that_the_old_checks_refuse() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state.dat");
+        crate::packing::tests::database_of(&path, 240, 600)?;
+        let good = fs::read(path)?;
+        assert!(old_check(&good)? && check(&good)?.0.is_ok());
+        let used: Vec<_> = (0..=2)
+            .map(|level| on_level(&good, level))
+            .collect::<Result<Vec<_>>>()?
+            .concat();
+        let (mut seed, mut refused, mut stricter) = (11, 0, 0);
+        for round in 0..400 {
+            let mut bytes = good.clone();
+            for _ in 0..1 + round % 2 {
+                let id = used[random(&mut seed) % used.len()].id;
+                let other = used[random(&mut seed) % used.len()].id;
+                let source = good.as_chunks::<PAGE_SIZE>().0[other as usize];
+                let target = page(&mut bytes, id);
+                let at = random(&mut seed) % PAGE_SIZE;
+                match random(&mut seed) % 5 {
+                    0 => target[at] ^= 1 << (random(&mut seed) % 8),
+                    1 => target[at] = random(&mut seed) as u8,
+                    // The start has the directory, the prefix and the tags.
+                    2 => target[at % 200] = random(&mut seed) as u8,
+                    3 => {
+                        let len = (random(&mut seed) % 64).min(PAGE_SIZE - at);
+                        let from = random(&mut seed) % (PAGE_SIZE - len);
+                        target[at..at + len].copy_from_slice(&source[from..from + len]);
+                    }
+                    // The contents of another page, under its own number.
+                    _ => {
+                        let own: [u8; 16] = *target[24..].first_chunk().context("short")?;
+                        *target = source;
+                        target[24..40].copy_from_slice(&own);
+                    }
+                }
+                seal(target);
+            }
+            let (old, new) = (old_check(&bytes)?, check(&bytes)?.0);
+            assert!(old || new.is_err(), "round {round} passes only the walk");
+            refused += usize::from(!old);
+            stricter += usize::from(old && new.is_err());
+        }
+        // Leftovers and empty bytes of a page make no difference to either.
+        assert!(refused > 100 && refused < 400, "{refused}, {stricter}");
+        Ok(())
+    }
+
     /// Whether the walk and the engine's own page audit accept a state file.
     fn check(bytes: &[u8]) -> Result<(Result<()>, bool)> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("state.dat");
         fs::write(&path, bytes)?;
-        let audit = crate::open(&path)?.audit_allocator().is_ok();
+        let audit = crate::open(&path).is_ok_and(|db| db.audit_allocator().is_ok());
         Ok((Known::find(&path).map(drop), audit))
     }
 
@@ -1101,6 +1296,11 @@ mod tests {
         let mut bytes = good.clone();
         change_root(&mut bytes, |root| root.free_list_head = PageRef::NULL)?;
         refused("a lost list of free pages", &bytes)?;
+
+        // One tree in place of both.
+        let mut bytes = good.clone();
+        change_root(&mut bytes, |root| root.merkle_root = root.physical_root)?;
+        refused("one root for two trees", &bytes)?;
 
         // One more page at the end.
         let mut bytes = good.clone();

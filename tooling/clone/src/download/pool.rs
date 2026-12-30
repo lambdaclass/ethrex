@@ -11,12 +11,12 @@ use super::arrivals::Arrivals;
 use crate::{
     CHUNK,
     hashes::{Pages, Parts, WrongState, has},
-    packing::{Entry, seal},
+    packing::{Entry, raw_value, seal},
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use ethrexdb::{AlignedPage, PAGE_SIZE, PageId};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     fs::File,
     os::unix::fs::FileExt,
     path::Path,
@@ -34,9 +34,31 @@ const MOST: u64 = 8 << 30;
 /// A chunk that lacks hashes.
 struct Waiting {
     chunk: Vec<u8>,
-    /// Sorted entries that lack theirs, and how many are left.
+    /// Sorted entries that lacked theirs, and which of them have got them.
     missing: Vec<Entry>,
+    done: Vec<bool>,
     left: usize,
+}
+
+impl Waiting {
+    /// Whether `whole`, the same chunk with its hashes from the publisher, has those that were computed.
+    fn agrees(&self, whole: &[u8]) -> bool {
+        let (own, _) = self.chunk.as_chunks::<PAGE_SIZE>();
+        let (other, _) = whole.as_chunks::<PAGE_SIZE>();
+        let mut entries = self
+            .missing
+            .iter()
+            .zip(&self.done)
+            .filter(|(_, done)| **done);
+        entries.all(|((page, entry), _)| {
+            let place = usize::from(*page);
+            let (Some(own), Some(other)) = (own.get(place), other.get(place)) else {
+                return false;
+            };
+            let value = raw_value(own, usize::from(*entry));
+            value.is_some_and(|value| own[value.clone()] == other[value])
+        })
+    }
 }
 
 pub(super) struct Pool {
@@ -52,8 +74,8 @@ pub(super) struct Pool {
     /// So many chunks at the start of the file are always fetched with their hashes. Everyone needs the root
     /// pages there first, also those who only read what is complete.
     root_chunks: usize,
-    /// What [`Self::last`] has not looked at.
-    end: Mutex<usize>,
+    /// Chunks that wait, and that nobody fetches again.
+    waiting: Mutex<BTreeSet<usize>>,
     arrivals: Arc<Arrivals>,
 }
 
@@ -97,7 +119,7 @@ impl Pool {
             held: AtomicU64::new(0),
             limit,
             root_chunks: 1,
-            end: Mutex::new(count),
+            waiting: Mutex::default(),
             arrivals,
         })
     }
@@ -111,11 +133,14 @@ impl Pool {
     pub(super) fn hold(&self, number: usize, chunk: Vec<u8>, missing: Vec<Entry>) {
         self.held.fetch_add(chunk.len() as u64, Ordering::Relaxed);
         let left = missing.len();
+        let done = vec![false; left];
         *lock(&self.chunks[number - self.first]) = Some(Waiting {
             chunk,
             missing,
+            done,
             left,
         });
+        lock(&self.waiting).insert(number);
         self.arrivals.held(number);
     }
 
@@ -128,13 +153,10 @@ impl Pool {
         ready
     }
 
-    /// The last chunk that still waits, which is the one that waits longest. Each is given once.
+    /// The last chunk that still waits, which is the one that waits longest. The caller has to
+    /// [replace](Self::replace) it: nobody else gets it.
     pub(super) fn last(&self) -> Option<usize> {
-        let mut end = lock(&self.end);
-        let mut chunks = self.chunks[..*end].iter();
-        let found = chunks.rposition(|chunk| lock(chunk).is_some());
-        *end = found.unwrap_or_default();
-        found.map(|index| self.first + index)
+        lock(&self.waiting).pop_last()
     }
 
     /// Bytes of chunks that are neither written nor on their way to the writer.
@@ -146,15 +168,20 @@ impl Pool {
         self.held() == 0
     }
 
-    /// Forget a chunk that was fetched with its hashes meanwhile. False if it got them first.
-    pub(super) fn replace(&self, number: usize, chunk: Vec<u8>) -> bool {
+    /// Use a chunk that was fetched again, with its hashes, unless it has got them meanwhile. Those that were
+    /// computed must be the same: nobody compares them later.
+    pub(super) fn replace(&self, number: usize, chunk: Vec<u8>) -> Result<()> {
         let mut slot = lock(&self.chunks[number - self.first]);
-        if slot.take().is_none() {
-            return false;
-        }
-        // Whoever looks for the chunk finds it here until it is written.
+        let Some(waiting) = slot.take() else {
+            return Ok(());
+        };
+        ensure!(
+            waiting.agrees(&chunk),
+            WrongState::new("a hash that is stored next to the accounts and slots is wrong")
+        );
+        // Whoever looks for the chunk waits until it is written.
         lock(&self.ready).push_back((number, chunk));
-        true
+        Ok(())
     }
 
     fn read(&self, id: PageId) -> Result<Arc<AlignedPage>> {
@@ -212,18 +239,19 @@ impl Pages for Pool {
         let (index, place) = self.place(id)?;
         let mut slot = lock(&self.chunks[index]);
         if let Some(waiting) = slot.as_mut()
-            && waiting
-                .missing
-                .binary_search(&(place as u16, entry as u16))
-                .is_ok()
+            && let Ok(found) = waiting.missing.binary_search(&(place as u16, entry as u16))
         {
+            ensure!(
+                !std::mem::replace(&mut waiting.done[found], true),
+                "an entry of the state was read twice"
+            );
             let pages = waiting.chunk.as_chunks_mut::<PAGE_SIZE>().0;
             let page = pages.get_mut(place).context("short chunk")?;
             for (at, bytes) in &parts {
                 let target = page.get_mut(*at..at + bytes.len());
                 target.context("damaged page")?.copy_from_slice(bytes);
             }
-            waiting.left = waiting.left.saturating_sub(1);
+            waiting.left -= 1;
             if waiting.left > 0 {
                 return Ok(());
             }
@@ -231,6 +259,7 @@ impl Pages for Pool {
                 return Err(anyhow!("a chunk is gone"));
             };
             drop(slot);
+            lock(&self.waiting).remove(&(self.first + index));
             done.missing.dedup_by_key(|(page, _)| *page);
             for (page, _) in &done.missing {
                 seal(&mut done.chunk.as_chunks_mut::<PAGE_SIZE>().0[usize::from(*page)]);
@@ -265,7 +294,7 @@ mod tests {
     use crate::{
         bundle::Sidecar,
         hashes::{Known, Roots, walk},
-        packing::{Format, Packed, PackedFile, Packer},
+        packing::{Format, Packed, PackedFile, Packer, decode},
         read_object,
     };
     use std::{fs, path::PathBuf, sync::atomic::AtomicUsize};
@@ -291,7 +320,7 @@ mod tests {
     /// `apart` says which pages may lack their hashes.
     fn snapshot(apart: impl Fn(&Known, u64, usize) -> bool + Sync) -> Result<Snapshot> {
         let dir = tempfile::tempdir()?;
-        let state = dir.path().join("state.dat");
+        let state = dir.path().join("ethrexdb.dat");
         crate::packing::tests::database(&state)?;
         let objects = dir.path().join("objects");
         fs::create_dir(&objects)?;
@@ -383,6 +412,63 @@ mod tests {
     fn hashes_that_cannot_be_computed_are_fetched() -> Result<()> {
         let snapshot = snapshot(|_, _, _| true)?;
         assert!(download(&snapshot, u64::MAX, true)? > snapshot.packed.objects.len());
+        Ok(())
+    }
+
+    /// Workers look for chunks that wait too long while others still bring some.
+    #[test]
+    fn late_chunks_are_found() -> Result<()> {
+        let snapshot = snapshot(|known, page, entries| known.all_of(page, entries))?;
+        let arrivals = Arc::new(Arrivals::new(&snapshot.files, ""));
+        let bytes = snapshot.files[0].bytes;
+        let pool = Pool::with_limit(&snapshot.state, bytes, arrivals, u64::MAX)?;
+        let hold = |number| pool.hold(number, vec![0; CHUNK], vec![(0, 0)]);
+        hold(1);
+        assert_eq!(pool.last(), Some(1));
+        assert_eq!(pool.last(), None);
+        hold(3);
+        hold(2);
+        assert_eq!([pool.last(), pool.last()], [Some(3), Some(2)]);
+        assert_eq!(pool.last(), None);
+        Ok(())
+    }
+
+    /// Hashes that were computed for a chunk are not lost when the rest of them is fetched.
+    #[test]
+    fn a_replacement_must_have_the_computed_hashes() -> Result<()> {
+        let snapshot = snapshot(|known, page, entries| known.all_of(page, entries))?;
+        let state = fs::read(&snapshot.state)?;
+        let Packed(id, size) = &snapshot.packed.objects[0];
+        let object = read_object(&snapshot.source.0, id, *size)?;
+        let slot = |place: usize| crate::packing::slot_at(&snapshot.slots, place);
+        let decoded = decode(&object, None, 0, CHUNK, &slot).map_err(|err| anyhow!("{err}"))?;
+        let (place, entry) = decoded.missing[0];
+        let whole = &state[..CHUNK];
+        let at = usize::from(place) * PAGE_SIZE;
+        let page: &[u8; PAGE_SIZE] = whole[at..].first_chunk().context("short")?;
+        let value = raw_value(page, entry.into()).context("no value")?;
+        let parts = vec![(value.start, page[value.clone()].to_vec())];
+
+        for is_right in [true, false] {
+            let arrivals = Arc::new(Arrivals::new(&snapshot.files, ""));
+            let bytes = snapshot.files[0].bytes;
+            let pool = Pool::with_limit(&snapshot.state, bytes, arrivals, u64::MAX)?;
+            pool.hold(0, decoded.chunk.clone(), decoded.missing.clone());
+            let old = AlignedPage(*page);
+            pool.hashes(&old, place.into(), entry.into(), parts.clone())?;
+            // The same entry again is a mistake.
+            assert!(
+                pool.hashes(&old, place.into(), entry.into(), parts.clone())
+                    .is_err()
+            );
+            let mut other = whole.to_vec();
+            if !is_right {
+                other[at + value.end - 1] ^= 1;
+            }
+            assert_eq!(pool.last(), Some(0));
+            assert_eq!(pool.replace(0, other).is_ok(), is_right);
+            assert_eq!(pool.ready().is_some(), is_right);
+        }
         Ok(())
     }
 
