@@ -564,14 +564,17 @@ impl HeaderSlot {
         rest
     }
 
-    /// The peer that sent all versions, if there is only one.
-    pub(crate) fn only_sender(&self) -> Option<H256> {
-        let senders = self.senders();
-        let first = senders.first().copied()?;
-        senders
-            .iter()
-            .all(|sender| *sender == first)
-            .then_some(first)
+    /// See [`LinkedHeaders::parent_refuted`].
+    fn refutes(&self, parent: H256) -> bool {
+        let most = |children: bool| {
+            let versions = self.versions.iter();
+            versions
+                .filter(|version| (version.parent() == parent) == children)
+                .map(|version| version.senders.len())
+                .max()
+                .unwrap_or(0)
+        };
+        most(false) >= 2.max(most(true).saturating_add(1))
     }
 
     /// Drops the headers from block `number` on. Returns whether any are left.
@@ -598,13 +601,11 @@ impl HeaderSlot {
 pub(crate) struct LinkedHeaders {
     /// The first headers, as far as it is known which ones are of the chain. They are taken from the slots.
     pub(crate) headers: Vec<BlockHeader>,
-    /// Whether some version of the first slot is linked to the parent.
-    pub(crate) follows_parent: bool,
     /// Whether all slots form a chain, to the end that they have to have.
     pub(crate) complete: bool,
-    /// Whether peers have sent different headers, or others than children of the parent. If not, nothing
-    /// speaks against the parent.
-    pub(crate) disputed: bool,
+    /// Whether at least two peers have the same header after the parent, but another parent, and more of
+    /// them than have a child of the parent.
+    pub(crate) parent_refuted: bool,
 }
 
 /// Picks a version of every slot so that they form a chain from `parent` to `end`, where these are
@@ -1257,7 +1258,12 @@ impl PeerHandler {
                 slots = wanted.len(),
                 "Headers of different peers are not linked, requesting them again"
             );
+            // What the others have after the parent tells whether that is right.
+            let first_too = window >= 8 && wanted.start > 0;
             self.request_slots_again(slots, wanted, peer_loads).await?;
+            for _ in 0..if first_too { 3 } else { 0 } {
+                self.request_slots_again(slots, 0..1, peer_loads).await?;
+            }
             tokio::time::sleep(pause).await;
             pause = pause.saturating_mul(2).min(LONGEST_PAUSE);
             window = window.saturating_mul(2).min(MAX_WINDOW);
@@ -1279,7 +1285,9 @@ impl PeerHandler {
             }
         }
         let proven = complete && end.is_some();
-        let disputed = picks.is_empty() || slots.iter().any(|slot| slot.versions.len() > 1);
+        let parent_refuted = parent
+            .zip(slots.first())
+            .is_some_and(|(parent, slot)| slot.refutes(parent));
         let mut headers = Vec::new();
         let mut wrong: HashMap<H256, u64> = HashMap::new();
         let undecided = slots.split_off(decided.min(slots.len()));
@@ -1301,9 +1309,8 @@ impl PeerHandler {
         }
         Ok(LinkedHeaders {
             headers,
-            follows_parent: !picks.is_empty(),
             complete,
-            disputed,
+            parent_refuted,
         })
     }
 
@@ -2720,6 +2727,18 @@ mod tests {
         assert_eq!(add(&mut last, 3, part(2)), Some(ours[29].hash()));
         assert_eq!(add(&mut last, 4, &fork[10..]), None);
         assert_eq!(last.versions.len(), 2);
+
+        // One wrong answer says nothing against the parent, and neither do two that are outvoted.
+        let mut after = slot(&[(1, &fork[10..])]);
+        let real = ours[19].hash();
+        assert!(!after.refutes(real));
+        after.add(H256::repeat_byte(2), fork[10..].to_vec());
+        assert!(after.refutes(real));
+        assert!(!after.refutes(fork[9].hash()));
+        for peer in 3..5 {
+            after.add(H256::repeat_byte(peer), part(2).to_vec());
+        }
+        assert!(!after.refutes(real));
 
         // Split where an answer ended, between the common part and the rest.
         let mut mixed = part(1)[..4].to_vec();

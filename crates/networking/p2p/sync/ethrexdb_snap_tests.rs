@@ -4298,6 +4298,32 @@ async fn peers_that_agree_on_another_chain_do_not_restart_the_sync() {
     chain.assert_synced(&store).await;
 }
 
+/// With one or two peers nobody can be outvoted. What the only one sends is taken, and if two disagree the
+/// hash of the head decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headers_arrive_from_very_few_peers() {
+    let now = current_unix_time();
+    let (chain, other) = (
+        LongChain::new("", now).await,
+        LongChain::new("other", now).await,
+    );
+    let expected: Vec<_> = chain.hashes.iter().map(|(_, hash)| *hash).collect();
+    for (key, servers) in [
+        (31, vec![(&chain.store, None)]),
+        (41, vec![(&chain.store, None), (&other.store, None)]),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = chain.open_client(dir.path()).await;
+        let mut net = LongChain::connect(&store, key, &servers).await;
+        let download = super::snap_sync::download_history(&mut net.peers, &store, &chain.head);
+        let hashes = tokio::time::timeout(Duration::from_secs(60), download)
+            .await
+            .expect("it ends")
+            .expect("headers");
+        assert_eq!(hashes, expected, "{} peers", servers.len());
+    }
+}
+
 /// A head that nobody has, as after a reorg, says nothing against the headers below it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_head_that_is_gone_does_not_cost_the_other_headers() {

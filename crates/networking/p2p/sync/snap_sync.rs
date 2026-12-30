@@ -211,12 +211,20 @@ impl SnapBlockSyncState {
     async fn step_back(&mut self, kept: usize) -> Result<(H256, u64), SyncError> {
         let kept = kept.min(self.block_hashes.len());
         self.block_hashes.truncate(kept);
-        // First the checkpoint, so that a restart never begins with a header that was dropped.
+        // First the checkpoint, so that a restart never begins with a header that was dropped, see
+        // [`stored_history`].
         if self.store.get_header_download_checkpoint().await?.is_some() {
             let genesis = self.store.get_canonical_block_hash_sync(0)?;
             let checkpoint = self.block_hashes.last().copied().or(genesis);
             let checkpoint = checkpoint.ok_or(SyncError::NoLatestCanonical)?;
             let fcu_guard = self.store.lock_fcu().await;
+            if self.target.as_ref().is_some_and(|target| {
+                target.is_cancelled()
+                    || self.store.fcu_epoch() != target.target_fcu_epoch
+                    || !self.store.is_snap_sync_active()
+            }) {
+                return Err(SyncError::TargetSuperseded);
+            }
             self.store
                 .set_header_download_checkpoint_locked(fcu_guard, checkpoint)
                 .await?;
@@ -1335,6 +1343,21 @@ async fn anchored_history(
     SyncError::worst([result, fetches.close().await])
 }
 
+/// Downloads the chain up to `head` and returns its hashes from block 1 on.
+#[cfg(all(test, feature = "ethrexdb"))]
+pub(super) async fn download_history(
+    peers: &mut PeerHandler,
+    store: &Store,
+    head: &BlockHeader,
+) -> Result<Vec<H256>, SyncError> {
+    store.set_snap_sync_active(true);
+    let target = super::full::SyncTargetGuard::from_epoch(store.fcu_epoch(), head.hash());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    anchored_history(peers, store, head, &Default::default(), &target, tx).await?;
+    let history = rx.await.map_err(|_| SyncError::NoBlockHeaders)?;
+    Ok(history.block_hashes)
+}
+
 /// Missing headers that take long enough to download the state meanwhile, after a restart.
 const MISSING_HEADERS_TO_OVERLAP: u64 = if cfg!(test) { 100 } else { 100_000 };
 
@@ -1343,11 +1366,32 @@ const MISSING_HEADERS_TO_OVERLAP: u64 = if cfg!(test) { 100 } else { 100_000 };
 const RESUMED_HEADERS_OVERLAP: u64 = if cfg!(test) { 4 } else { 128 };
 
 /// The chain from block 1 on that an earlier download checked and stored, up to block `last` at most.
-fn stored_history(store: &Store, last: u64) -> Result<Option<AnchoredHistoryResult>, SyncError> {
+///
+/// The `checkpoint` is written after the rows of its header. If it is below the highest row, either this
+/// was interrupted, or the rows above it turned out to be wrong and were not deleted any more.
+fn stored_history(
+    store: &Store,
+    last: u64,
+    checkpoint: Option<H256>,
+) -> Result<Option<AnchoredHistoryResult>, SyncError> {
     let Some((tip, tip_hash)) = store.staged_canonical_tip() else {
         return Ok(None);
     };
-    let last = last.min(tip).saturating_sub(RESUMED_HEADERS_OVERLAP);
+    let checked = match checkpoint {
+        Some(hash) => match store.get_block_header_by_hash(hash)? {
+            Some(header) => header.number,
+            None => return Ok(None),
+        },
+        None => tip,
+    };
+    if checked == 0 {
+        store.discard_staged_canonical_hashes()?;
+        return Ok(None);
+    }
+    let last = last
+        .min(tip)
+        .min(checked)
+        .saturating_sub(RESUMED_HEADERS_OVERLAP);
     let Some(genesis) = store.get_canonical_block_hash_sync(0)? else {
         return Ok(None);
     };
@@ -1357,6 +1401,14 @@ fn stored_history(store: &Store, last: u64) -> Result<Option<AnchoredHistoryResu
     let Some((1, mut block_hashes)) = store.staged_canonical_hashes(tip, tip_hash)? else {
         return Ok(None);
     };
+    let index = |number: u64| usize::try_from(number).ok()?.checked_sub(1);
+    let row = index(checked).and_then(|index| block_hashes.get(index));
+    if checked <= tip && checkpoint.is_some_and(|hash| row != Some(&hash)) {
+        return Ok(None);
+    }
+    if checked < tip && !store.cut_staged_canonical_hashes(checked, &block_hashes)? {
+        store.discard_staged_canonical_hashes()?;
+    }
     block_hashes.truncate(usize::try_from(last).unwrap_or(usize::MAX));
     let Some(&hash) = block_hashes.last() else {
         return Ok(None);
@@ -1465,8 +1517,9 @@ async fn anchored_history_from(
     const HISTORY_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 12 } else { 600 });
     /// Steps back that count as progress. After them it has to get further than before in time.
     const MAX_FREE_STEPS_BACK: u32 = 8;
-    /// Slots that wait for later headers to decide about them. If there are more, and a single peer has sent
-    /// all of them, there is nobody else to ask.
+    /// Slots that wait for later headers to decide about them. More than that only come together if a single
+    /// peer has sent all that are linked. Then they are taken, as there is nobody else to ask, and if they
+    /// are wrong it shows at the end.
     const MAX_UNDECIDED: usize = if cfg!(test) { 40 } else { 4_096 };
 
     let mut state = SnapBlockSyncState::new(store.clone()).with_target(sync_target.clone());
@@ -1480,8 +1533,9 @@ async fn anchored_history_from(
     let target = head.hash();
     // After a restart, go on from what was checked and stored before.
     let stored = {
+        let checkpoint = store.get_header_download_checkpoint().await?;
         let (store, below) = (store.clone(), head.number.saturating_sub(1));
-        tokio::task::spawn_blocking(move || stored_history(&store, below)).await??
+        tokio::task::spawn_blocking(move || stored_history(&store, below, checkpoint)).await??
     };
     if let Some(stored) = stored
         && let Some((number, hash)) = stored.verified_tip
@@ -1501,6 +1555,8 @@ async fn anchored_history_from(
     let mut undecided: Vec<HeaderSlot> = Vec::new();
     // Whether these have to be linked before others are of use.
     let mut repair = false;
+    // Whether to take all that are linked, see `MAX_UNDECIDED`.
+    let mut take_all = false;
     struct PendingHeaderWrite {
         retained: Vec<BlockHeader>,
         batch_hashes: Vec<H256>,
@@ -1713,12 +1769,7 @@ async fn anchored_history_from(
             }
         }
         let end = is_last.then_some(target);
-        let only_sender = undecided.first().and_then(HeaderSlot::only_sender);
-        let accept_all = undecided.len() > MAX_UNDECIDED
-            && only_sender.is_some()
-            && undecided
-                .iter()
-                .all(|slot| slot.only_sender() == only_sender);
+        let accept_all = std::mem::take(&mut take_all);
         let slots = undecided.len();
         let link = peers.link_headers(
             &mut undecided,
@@ -1771,6 +1822,9 @@ async fn anchored_history_from(
         }
         if linked.headers.is_empty() {
             if linked.complete {
+                // No more of them before these are decided.
+                take_all = undecided.len() > MAX_UNDECIDED;
+                repair = take_all;
                 continue;
             }
             unlinked_rounds = unlinked_rounds.saturating_add(1);
@@ -1796,12 +1850,9 @@ async fn anchored_history_from(
                 }
                 keep = right;
             }
-            // If peers have others in the place of the children of the last header that was stored, that one
-            // must be wrong. If there are children, but they lead nowhere, they may be of the same other
-            // chain as the stored ones. At the end this is no reason, as the head may be gone after a
-            // reorg, and what is wrong can be found by hash.
-            let rounds = if linked.follows_parent { 3 } else { 2 };
-            if !is_last && linked.disputed && unlinked_rounds >= rounds {
+            // In the middle of the chain the other peers have to agree that the last header that was stored
+            // is wrong. At the end what is wrong can be found by hash.
+            if !is_last && linked.parent_refuted && unlinked_rounds >= 2 {
                 let first_step: usize = if cfg!(test) { 8 } else { 256 };
                 let dropped = first_step.saturating_mul(4usize.saturating_pow(steps_back.min(4)));
                 keep = Some(state.block_hashes.len().saturating_sub(dropped));
@@ -1830,7 +1881,7 @@ async fn anchored_history_from(
                     }
                 }
                 loads.forgive();
-                if !linked.follows_parent && steps_back <= MAX_FREE_STEPS_BACK {
+                if steps_back <= MAX_FREE_STEPS_BACK {
                     furthest = next;
                     last_progress = Instant::now();
                 }
@@ -11210,16 +11261,27 @@ mod block_sync_state_tests {
 
             // A restarted download goes on from there, also if the last ones are of another chain.
             let last = count - 1 - RESUMED_HEADERS_OVERLAP;
-            let stored = stored_history(&store, count - 1).unwrap().unwrap();
+            let checkpoint = Some(header.hash());
+            let stored = stored_history(&store, count - 1, checkpoint);
+            let stored = stored.unwrap().unwrap();
             assert_eq!(stored.block_hashes, expected[..last as usize]);
             assert_eq!(stored.verified_tip.unwrap().0, last);
-            assert_eq!(stored_history(&store, 3).unwrap().map(|_| ()), None);
+            assert_eq!(
+                stored_history(&store, 3, checkpoint).unwrap().map(|_| ()),
+                None
+            );
             let (tx, rx) = tokio::sync::oneshot::channel();
             let diagnostics = Default::default();
             anchored_history(&mut peers, &store, &header, &diagnostics, &target, tx)
                 .await
                 .unwrap();
             assert_eq!(rx.await.unwrap().block_hashes, expected);
+
+            // Killed after the checkpoint went back and before the rows were cut.
+            let back = Some(expected[24]);
+            let stored = stored_history(&store, count - 1, back).unwrap().unwrap();
+            assert_eq!(stored.block_hashes, expected[..25 - 4]);
+            assert_eq!(store.staged_canonical_tip(), Some((25, expected[24])));
 
             // What turns out to be wrong is gone for a restart as well, wherever that begins.
             let mut state = SnapBlockSyncState::new(store.clone());
