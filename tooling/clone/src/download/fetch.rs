@@ -439,10 +439,12 @@ pub(super) fn download_with(
                     done.load(Ordering::Relaxed) as f64,
                     fetched.load(Ordering::Relaxed) as f64,
                 );
+                let waiting = pool.map_or(0, Pool::held);
                 eprintln!(
-                    "clone: {:.1} of {:.1} GB ready, {:.0} MB/s",
+                    "clone: {:.1} of {:.1} GB ready, {:.1} GB wait for hashes, {:.0} MB/s",
                     done / 1e9,
                     total as f64 / 1e9,
+                    waiting as f64 / 1e9,
                     fetched / 1e6 / start.elapsed().as_secs_f64()
                 );
             }

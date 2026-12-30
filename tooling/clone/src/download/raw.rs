@@ -289,6 +289,10 @@ fn check_state(
         .build()?;
     std::thread::scope(|scope| {
         let audit = scope.spawn(|| {
+            // With a pool, the walk through the state does this too.
+            if pool.is_some() {
+                return Ok(());
+            }
             timed("audited state pages", || {
                 let audit = threads.install(|| db.audit_allocator()).context(UNSURE)?;
                 check_page_count(&audit).context(UNSURE)
@@ -313,7 +317,7 @@ fn compute_hashes(
     stop: &AtomicBool,
 ) -> Result<HashSet<H256>> {
     let walked = timed("computed state root and all Merkle hashes", || {
-        let roots = hashes::Roots::of(db).context(UNSURE)?;
+        let roots = hashes::Roots::of(db, pool).context(UNSURE)?;
         let root = ethrexdb::H256(target.header.state_root.0);
         hashes::walk(pool, roots, root, stop).map_err(|err| {
             match err.downcast_ref::<WrongState>() {

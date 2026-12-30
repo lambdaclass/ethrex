@@ -137,9 +137,13 @@ impl Pool {
         found.map(|index| self.first + index)
     }
 
-    /// Whether all chunks are written or on their way to the writer.
+    /// Bytes of chunks that are neither written nor on their way to the writer.
+    pub(super) fn held(&self) -> u64 {
+        self.held.load(Ordering::Relaxed)
+    }
+
     pub(super) fn is_empty(&self) -> bool {
-        self.held.load(Ordering::Relaxed) == 0
+        self.held() == 0
     }
 
     /// Forget a chunk that was fetched with its hashes meanwhile. False if it got them first.
@@ -334,7 +338,10 @@ mod tests {
             pool: Some(&pool),
         };
         let db = crate::open(&snapshot.state)?;
-        let (roots, root) = (Roots::of(&db)?, db.durable_head().block.state_root);
+        let (roots, root) = (
+            Roots::of(&db, &Known::find(&snapshot.state)?)?,
+            db.durable_head().block.state_root,
+        );
         snapshot.source.1.store(0, Ordering::Relaxed);
         std::thread::scope(|scope| {
             let _end = arrivals.guard();
