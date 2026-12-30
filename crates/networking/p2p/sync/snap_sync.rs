@@ -53,7 +53,8 @@ use crate::sync::flat_healing::{
 };
 use crate::sync::flat_staging::{
     ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, ReconciledFlatBytecodes, SHARD_COUNT,
-    SnapFlatStaging, StreamingV6BulkCoordinator, VerifiedCodeSet, log_staging_summary, own_threads,
+    SnapFlatStaging, StreamingV6BulkCoordinator, VerifiedCodeSet, discard_unfinished_state_file,
+    log_staging_summary, own_threads,
 };
 use crate::sync::healing::{heal_state_trie_wrap_with_barrier, heal_storage_trie_with_barrier};
 use crate::sync::snap2::{
@@ -2918,6 +2919,7 @@ async fn sequential_snap(
                         "Failed to retire snap1_flat_staging during local-head FullSync fallback"
                     );
                 }
+                discard_unfinished_state_file(&store).await;
             }
             {
                 let _fcu_guard = store.lock_fcu().await;
@@ -4464,10 +4466,24 @@ async fn snap1_ethrexdb_direct_sync(
 
     let open_guard = snap_cycle_barrier(datadir).read_owned().await;
     let open_cancel = target.cancel_token().clone();
+    let open_store = store.clone();
     let (staging, resumed_progress) = tokio::task::spawn_blocking(move || {
         let _guard = open_guard;
-        let (st, prog) =
-            SnapFlatStaging::open_or_resume_cancellable(staging_dir, genesis_hash, &open_cancel)?;
+        let (mut st, mut prog) = SnapFlatStaging::open_or_resume_cancellable(
+            staging_dir.clone(),
+            genesis_hash,
+            &open_cancel,
+        )?;
+        let mut none = super::verified_roots::VerifiedStorageRoots::new();
+        let verified = prog
+            .as_mut()
+            .map_or(&mut none, |p| &mut p.verified_storage_roots);
+        if !st.open_released_storage(&open_store, verified)? {
+            drop(st);
+            st = SnapFlatStaging::open_fresh_cancellable(staging_dir, &open_cancel)?;
+            prog = None;
+            st.open_released_storage(&open_store, &mut none)?;
+        }
         Ok::<_, SyncError>((Arc::new(st), prog))
     })
     .await??;
@@ -6758,6 +6774,7 @@ async fn snap1_ethrexdb_direct_sync(
                 if let Err(err) = res {
                     warn!(error = %err, "Failed to delete snap1_flat_staging during cleanup");
                 }
+                discard_unfinished_state_file(store).await;
             }
             Err(_) => {
                 warn!(

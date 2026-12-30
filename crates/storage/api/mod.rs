@@ -308,8 +308,8 @@ pub trait ShardedBulkLoadSession: Send + Sync {
     /// Lets later builds use the pages of earlier versions of a shard, of which no record may be left.
     fn release_superseded(&self, _shard_idx: usize) {}
 
-    /// Reads the slots of a finished shard.
-    fn shard_slots(&self, _shard_idx: usize) -> Option<Arc<dyn BuiltShardSlots>> {
+    /// Reads a finished shard.
+    fn built_shard(&self, _shard_idx: usize) -> Option<Arc<dyn BuiltShard>> {
         None
     }
 
@@ -320,8 +320,11 @@ fn not_durable() -> StoreError {
     StoreError::Custom("this bulk session does not outlive its process".to_string())
 }
 
-/// The slots of one version of a finished shard. Building the shard again does not change what it reads.
-pub trait BuiltShardSlots: Send + Sync {
+/// One version of a finished shard. Building the shard again does not change what it reads.
+pub trait BuiltShard: Send + Sync {
+    /// All accounts, in the order of their hashes, with the storage roots that belong to the slots.
+    fn accounts(&self) -> BuiltShardAccountIter;
+
     /// All slots from `(account, slot)` on, in the order of the keys.
     fn slots_from(
         &self,
@@ -329,6 +332,12 @@ pub trait BuiltShardSlots: Send + Sync {
         slot: ethrex_common::H256,
     ) -> BuiltShardSlotIter;
 }
+
+pub type BuiltShardAccountIter = Box<
+    dyn Iterator<
+            Item = Result<(ethrex_common::H256, ethrex_common::types::AccountState), StoreError>,
+        > + Send,
+>;
 
 pub type BuiltShardSlotIter = Box<
     dyn Iterator<

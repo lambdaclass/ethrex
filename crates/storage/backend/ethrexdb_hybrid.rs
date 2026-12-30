@@ -30,9 +30,9 @@ use crate::api::tables::{
     STORAGE_TRIE_NODES,
 };
 use crate::api::{
-    BuiltShardSlotIter, BuiltShardSlots, BulkAccountIter, CanonicalCheckpointAdvance,
-    CanonicalCheckpointOutcome, CanonicalCheckpointRequest, ExtendedBlocksSource,
-    ExtendedBlocksVisitor, FlatStateSlotOpener, InlineMerkleV2PrefetchHandle,
+    BuiltShard, BuiltShardAccountIter, BuiltShardSlotIter, BulkAccountIter,
+    CanonicalCheckpointAdvance, CanonicalCheckpointOutcome, CanonicalCheckpointRequest,
+    ExtendedBlocksSource, ExtendedBlocksVisitor, FlatStateSlotOpener, InlineMerkleV2PrefetchHandle,
     InlineMerkleV2PreviewBranch, InlineMerkleV2Session, PinnedSliceResult, PrefixResult,
     PreviewChainBlock, SaveHotPagesOutcome, ShardedBulkLoadSession, ShardedFlatStateSource,
     SpeculativeBatchResult, SstFilterProbe, StagedInlineMerkleV2Pivot, StorageBackend,
@@ -11320,9 +11320,22 @@ struct EthrexDbShardedBulkSession {
     _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
-struct EthrexDbShardSlots(ethrexdb::BuiltShardReader);
+struct EthrexDbBuiltShard(ethrexdb::BuiltShardReader);
 
-impl BuiltShardSlots for EthrexDbShardSlots {
+impl BuiltShard for EthrexDbBuiltShard {
+    fn accounts(&self) -> BuiltShardAccountIter {
+        Box::new(self.0.accounts().map(|row| {
+            let (hash, account) = row.map_err(map_db_err)?;
+            let account = ethrex_common::types::AccountState {
+                nonce: account.nonce,
+                balance: ethrex_common::U256::from_big_endian(&account.balance.0),
+                storage_root: ethrex_common::H256(account.storage_root.0),
+                code_hash: ethrex_common::H256(account.code_hash.0),
+            };
+            Ok((ethrex_common::H256(hash.0.0), account))
+        }))
+    }
+
     fn slots_from(
         &self,
         account: ethrex_common::H256,
@@ -11434,9 +11447,9 @@ impl ShardedBulkLoadSession for EthrexDbShardedBulkSession {
         self.session.release_superseded(shard_idx);
     }
 
-    fn shard_slots(&self, shard_idx: usize) -> Option<Arc<dyn BuiltShardSlots>> {
+    fn built_shard(&self, shard_idx: usize) -> Option<Arc<dyn BuiltShard>> {
         let reader = self.session.shard_reader(shard_idx)?;
-        Some(Arc::new(EthrexDbShardSlots(reader)))
+        Some(Arc::new(EthrexDbBuiltShard(reader)))
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send + Sync> {
@@ -24112,7 +24125,9 @@ mod tests {
                 session.sync().unwrap();
                 records.push(session.shard_record(shard).unwrap().unwrap());
             }
-            let slots = session.shard_slots(7).unwrap();
+            let slots = session.built_shard(7).unwrap();
+            let accounts: Vec<_> = slots.accounts().map(Result::unwrap).collect();
+            assert_eq!(accounts, [source.account(7)]);
             let read: Vec<_> = slots.slots_from(first, first).map(Result::unwrap).collect();
             let (slot, value) = OneAccountPerByte::slot(7);
             assert_eq!(read, [(ethrex_common::H256([7; 32]), slot, value)]);

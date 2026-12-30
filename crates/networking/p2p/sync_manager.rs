@@ -301,6 +301,7 @@ impl SyncManager {
                     "Failed to retire superseded snap/1 flat staging directory on startup"
                 );
             }
+            crate::sync::flat_staging::discard_unfinished_state_file(&store).await;
         }
         // Unconditionally sweep any crash-leftover `snap1_flat_staging.deleting.<pid>.<nanos>.<seq>`
         // trash directories on startup for persistent datadirs in a bounded, shutdown-cancellable
@@ -1102,6 +1103,10 @@ fn spawn_sync_loop(
                                             "Failed to retire flat staging after deferred canonical WAL confirmation"
                                         );
                                     }
+                                    crate::sync::flat_staging::discard_unfinished_state_file(
+                                        &store,
+                                    )
+                                    .await;
                                 }
                                 let cleanup_guard =
                                     crate::sync::snap_cycle_barrier(&datadir).read_owned().await;

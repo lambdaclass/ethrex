@@ -7894,6 +7894,10 @@ async fn streaming_v6_bulk_coordinator_overlaps_rebuilds_dirty_shard_and_verifie
     let store_dir = dir.path().join("ethrexdb_stream_v6");
     let store = Store::new(&store_dir, EngineType::EthrexDbPureRust).expect("open EthrexDB store");
     let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
+    // Everything is built twice here, so the staging area has to keep it.
+    staging
+        .keep_staged_storage_bytes
+        .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
 
     let code_bytes = ethrex_common::Bytes::from_static(&[0x60, 0x2a, 0x60, 0x00, 0x52]);
     let code = ethrex_common::types::Code::from_bytecode(code_bytes, &ethrex_crypto::NativeCrypto);
@@ -8043,6 +8047,8 @@ async fn streaming_v6_bulk_coordinator_overlaps_rebuilds_dirty_shard_and_verifie
         .upsert_account(acct_07, old_state_07)
         .expect("restore pre-heal 0x07");
 
+    coord.abort_async().await.expect("healthy staging");
+    staging.forget_parked_session();
     let cycle_guard2 = Arc::new(snap_cycle_barrier(dir.path()).read_owned().await);
     let mut coord_same_pivot = StreamingV6BulkCoordinator::try_open(
         store.clone(),
@@ -8097,9 +8103,6 @@ async fn streaming_v6_bulk_coordinator_overlaps_rebuilds_dirty_shard_and_verifie
         .upsert_account(acct_07, state_07)
         .expect("apply heal mutation to 0x07");
     assert!(staging.byte_shard_gen(0x07) > gen_07_before);
-
-    // Abort the first coordinator cleanly first so no stray staging files exist.
-    coord.abort_async().await.expect("healthy staging");
 
     let (staged, stats) = tokio::task::spawn_blocking(move || {
         coord_same_pivot.finish_with_stats(100, keccak(b"stream-v6-block-100"), final_root, None)
@@ -8456,6 +8459,9 @@ async fn background_v6_build_reads_uncompacted_runs_of_a_live_shard() {
             )],
         )
         .expect("write account");
+    staging
+        .keep_staged_storage_bytes
+        .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
     // One run per slot, all of them overlapping byte-shard 0x01.
     for &(slot, value) in &slots {
         staging
@@ -9034,6 +9040,9 @@ async fn sigkill_at_snap_sync_boundaries_recovers() {
         "during_code_writes",
         "during_pivot_rotation",
         "during_shard_preparation",
+        "before_release_record",
+        "after_release_record",
+        "after_release",
         "before_activation",
         BEFORE_CANONICAL_COMMIT,
         "after_activation",
@@ -9119,6 +9128,18 @@ async fn sigkill_at_snap_sync_boundaries_recovers() {
         assert_eq!(opened, Some(expected), "{point}: {points}");
         assert!(
             !has_checkpoint || points.lines().any(|line| line == "resumed_from_checkpoint"),
+            "{point}: {points}"
+        );
+        // Its staged copy is deleted, so nothing but the unfinished state file has this storage.
+        let released = matches!(
+            point,
+            "after_release_record"
+                | "after_release"
+                | "before_activation"
+                | BEFORE_CANONICAL_COMMIT
+        );
+        assert!(
+            !released || points.lines().any(|line| line == "released_storage_opened"),
             "{point}: {points}"
         );
         // The storage phase starts after the first checkpoint was written.
@@ -9422,6 +9443,9 @@ async fn interrupted_bulk_round_with_outstanding_request_and_pending_flush_conve
 
         let staging =
             Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("staging"));
+        staging
+            .keep_staged_storage_bytes
+            .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
         if case == Case::FewDescriptors {
             staging.max_runs_by_descriptors.store(16, Ordering::Relaxed);
         }
@@ -10037,19 +10061,19 @@ async fn streaming_v6_bulk_coordinator_abort_cleans_staging_and_rejects_missing_
             .filter(|e| {
                 e.file_name()
                     .to_string_lossy()
-                    .starts_with("ethrexdb.dat.staging.")
+                    .starts_with(ethrex_storage::ETHREXDB_BULK_FILENAME)
             })
             .count()
     };
 
-    // 1. Open and abort cleanly: zero leaked `ethrexdb.dat.staging.*` files.
+    // 1. Open and abort: the next coordinator goes on with the same file.
     let g1 = Arc::new(snap_cycle_barrier(dir.path()).read_owned().await);
     let coord1 = StreamingV6BulkCoordinator::try_open(store.clone(), staging.clone(), root, g1)
         .expect("try_open 1")
         .expect("Some");
     assert!(count_staging_files() >= 1);
     coord1.abort_async().await.expect("healthy staging");
-    assert_eq!(count_staging_files(), 0);
+    assert_eq!(count_staging_files(), 1);
 
     // 2. Pre-build shard 0x01 in background (where verify_codes=false), then finish without a
     //    verified `ReconciledFlatBytecodes` token: MUST fail closed on missing bytecode!
