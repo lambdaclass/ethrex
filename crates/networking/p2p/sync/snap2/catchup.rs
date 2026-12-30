@@ -210,32 +210,39 @@ where
                 };
 
                 // A list that is malformed is as bad as one with the wrong hash:
-                // the peer served data it should not have. Charged the same way,
-                // or the peer would stay best ranked and serve it again after
-                // the restart this error causes.
-                let malformed = bal
+                // the peer served data it should not have. It is charged the same way,
+                // and nothing of the list is applied, so the block is asked for again,
+                // from another peer.
+                let wrong = bal
                     .validate_ordering()
                     .map_err(|err| format!("bad ordering: {err}"))
                     .and_then(|()| {
                         validate_bal_code_sizes(&bal, AMSTERDAM_MAX_CODE_SIZE)
                             .map_err(|err| format!("bad code size: {err}"))
+                    })
+                    .and_then(|()| {
+                        let expected = header
+                            .block_access_list_hash
+                            .unwrap_or(*EMPTY_BLOCK_ACCESS_LIST_HASH);
+                        let actual = bal.compute_hash(&NativeCrypto);
+                        if actual == expected {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "access list hash {actual:?} does not match header {expected:?}"
+                            ))
+                        }
                     });
-                if let Err(reason) = malformed {
+                if let Err(reason) = wrong {
                     let _ = peer_table.record_critical_failure(peer_id);
                     diagnostics.write().await.snap2_validation_failures += 1;
-                    return Err(SyncError::Snap2CatchUpStalled(header.number, reason));
-                }
-                let expected = header
-                    .block_access_list_hash
-                    .unwrap_or(*EMPTY_BLOCK_ACCESS_LIST_HASH);
-                let actual = bal.compute_hash(&NativeCrypto);
-                if actual != expected {
-                    let _ = peer_table.record_critical_failure(peer_id);
-                    diagnostics.write().await.snap2_validation_failures += 1;
-                    return Err(SyncError::Snap2CatchUpStalled(
-                        header.number,
-                        format!("access list hash {actual:?} does not match header {expected:?}"),
-                    ));
+                    tried.push(peer_id);
+                    attempts += 1;
+                    if attempts >= BAL_MAX_RETRIES_PER_BLOCK {
+                        return Err(SyncError::Snap2CatchUpStalled(header.number, reason));
+                    }
+                    warn!(%peer_id, block = header.number, %reason, "Peer sent a wrong block access list, requesting it from another peer");
+                    break;
                 }
 
                 let stats = apply_bal_flat(flat, cursor, store, &bal)?;
@@ -349,6 +356,10 @@ mod tests {
         Serve,
         /// Every requested list, then one entry more than was asked for.
         Oversized,
+        /// This many right lists, then those of other blocks.
+        WrongAfter(usize),
+        /// This many right lists, then ones with their accounts out of order.
+        MalformedAfter(usize),
     }
 
     type Chain = (
@@ -454,6 +465,20 @@ mod tests {
                 .iter()
                 .map(|hash| bals.get(hash).cloned())
                 .chain([None])
+                .collect(),
+            Answer::WrongAfter(right) | Answer::MalformedAfter(right) => pending
+                .iter()
+                .enumerate()
+                .map(|(index, hash)| {
+                    if index < right {
+                        return bals.get(hash).cloned();
+                    }
+                    let account = |address| AccountChanges::new(Address::from_low_u64_be(address));
+                    Some(BlockAccessList::from_accounts(match script[&peer_id] {
+                        Answer::WrongAfter(_) => vec![account(0xbad)],
+                        _ => vec![account(2), account(1)],
+                    }))
+                })
                 .collect(),
         };
         Ok(Some((reply, peer_id)))
@@ -584,6 +609,78 @@ mod tests {
         let diagnostics = diagnostics.read().await;
         assert_eq!(diagnostics.snap2_peer_failures, 1);
         assert_eq!(diagnostics.snap2_blocks_replayed, 3);
+    }
+
+    /// A wrong or malformed list SHALL not end the catch-up, which would discard the whole partial
+    /// state: the lists before it stay applied, its peer is charged, and another peer is asked for
+    /// that block. If all that can be asked send wrong ones it SHALL stop at the retry cap.
+    #[tokio::test]
+    async fn a_wrong_list_is_requested_from_another_peer() {
+        for bad_answer in [
+            Answer::WrongAfter(0),
+            Answer::WrongAfter(2),
+            Answer::MalformedAfter(0),
+            Answer::MalformedAfter(2),
+        ] {
+            for served in [true, false] {
+                let store = Store::new("memory", EngineType::InMemory).expect("in-memory store");
+                let (from, headers, bals) = chain(&store, 3).await;
+                let to = headers.last().expect("chain").clone();
+                let (bad, full) = (node(1), node(2));
+                let mut nodes = vec![bad.clone()];
+                if served {
+                    nodes.push(full.clone());
+                }
+                let table = table_with(&store, &nodes).await;
+                for _ in 0..10 {
+                    table.record_success(bad.node_id()).expect("score");
+                }
+                let script =
+                    HashMap::from([(bad.node_id(), bad_answer), (full.node_id(), Answer::Serve)]);
+                let (_dir, flat) = flat_state();
+                let (cursor, diagnostics) = (DownloadCursor::new(1), diagnostics());
+                let asked = Mutex::new(Vec::new());
+
+                let result = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    catch_up_via(
+                        &store,
+                        &table,
+                        |pending, exclude| {
+                            scripted_request(&table, &script, &bals, &asked, pending, exclude)
+                        },
+                        &flat,
+                        &cursor,
+                        &from,
+                        &to,
+                        &diagnostics,
+                    ),
+                )
+                .await
+                .expect("the catch-up must not loop");
+
+                let asked = asked.into_inner().expect("asked");
+                let diagnostics = diagnostics.read().await;
+                if served {
+                    result.expect("the other peer has the lists");
+                    assert_eq!(asked, vec![bad.node_id(), full.node_id()]);
+                    assert_eq!(diagnostics.snap2_blocks_replayed, 3);
+                    assert_eq!(diagnostics.snap2_validation_failures, 1);
+                    let score = table.get_score(bad.node_id()).await.expect("score");
+                    assert_eq!(score, MIN_SCORE_CRITICAL);
+                } else if matches!(
+                    bad_answer,
+                    Answer::WrongAfter(0) | Answer::MalformedAfter(0)
+                ) {
+                    assert!(
+                        matches!(result, Err(SyncError::Snap2CatchUpStalled(1, _))),
+                        "{result:?}"
+                    );
+                    assert_eq!(asked.len(), BAL_MAX_RETRIES_PER_BLOCK as usize);
+                    assert_eq!(diagnostics.snap2_blocks_replayed, 0);
+                }
+            }
+        }
     }
 
     /// A new pivot that is the old one SHALL need no catch-up. A different
