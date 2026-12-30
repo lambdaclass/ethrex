@@ -15,7 +15,8 @@
 //!
 //! A line of the plan is `{"block": n, "name": "...", "ops": [...]}`, with operations on the positions of the real block:
 //! `{"drop": i}`, `{"data": i, "input": "0x.."}`, or `{"before": i, "from": "0x..", "to": "0x..", "input": "0x..", "gas": n}`.
-//! What is put in needs no signature, pays nothing and does not check its nonce. Nor do later transactions of the same sender.
+//! `{"ask": i, "to": "0x..", "input": "0x.."}` asks a contract something just before position `i`: what it answers is written, what it
+//! changes is taken back. What is put in needs no signature, pays nothing and does not check its nonce. Nor do later transactions of the same sender.
 //!
 //! Each block first runs unchanged and is compared with the receipts of its import. For a variant, only transactions that
 //! end differently from the unchanged run are written.
@@ -56,6 +57,7 @@ enum Step<'a> {
     Real(usize, &'a Transaction, Address),
     Changed(usize, Transaction, Address),
     New(Transaction, Address),
+    Ask(Transaction),
 }
 
 fn hex_bytes(value: &Value) -> eyre::Result<Vec<u8>> {
@@ -90,7 +92,7 @@ fn steps<'a>(
 ) -> eyre::Result<Vec<Step<'a>>> {
     let mut dropped = HashSet::new();
     let mut data = BTreeMap::new();
-    let mut before: BTreeMap<usize, Vec<(Transaction, Address)>> = BTreeMap::new();
+    let mut before: BTreeMap<usize, Vec<(Transaction, Option<Address>)>> = BTreeMap::new();
     let place = |value: &Value| -> eyre::Result<usize> {
         let i = usize::try_from(value.as_u64().ok_or_eyre("a position is a number")?)?;
         ensure!(i < real.len(), "position {i} of {}", real.len());
@@ -104,7 +106,11 @@ fn steps<'a>(
         } else if let Some(i) = op.get("before") {
             let gas = op["gas"].as_u64().unwrap_or(1_000_000);
             let tx = call(address(&op["to"])?, hex_bytes(&op["input"])?, gas, 0, chain_id);
-            before.entry(place(i)?).or_default().push((tx, address(&op["from"])?));
+            before.entry(place(i)?).or_default().push((tx, Some(address(&op["from"])?)));
+        } else if let Some(i) = op.get("ask") {
+            let gas = op["gas"].as_u64().unwrap_or(1_500_000);
+            let tx = call(address(&op["to"])?, hex_bytes(&op["input"])?, gas, 0, chain_id);
+            before.entry(place(i)?).or_default().push((tx, None));
         } else {
             bail!("unknown operation {op}");
         }
@@ -112,7 +118,10 @@ fn steps<'a>(
     let mut out = Vec::new();
     for (i, (tx, sender)) in real.iter().enumerate() {
         for (tx, from) in before.remove(&i).unwrap_or_default() {
-            out.push(Step::New(tx, from));
+            out.push(match from {
+                Some(from) => Step::New(tx, from),
+                None => Step::Ask(tx),
+            });
         }
         if dropped.contains(&i) {
             continue;
@@ -135,7 +144,7 @@ fn run(
     db: impl VmDatabase + 'static,
     header: &BlockHeader,
     steps: &[Step],
-) -> eyre::Result<(BTreeMap<usize, Outcome>, Vec<Outcome>)> {
+) -> eyre::Result<(BTreeMap<usize, Outcome>, Vec<Value>)> {
     let mut evm = Evm::new_for_l1(db, Arc::new(NativeCrypto));
     evm.apply_system_calls(header)?;
     let loose = SimTxConfig {
@@ -147,16 +156,25 @@ fn run(
         .iter()
         .filter_map(|step| match step {
             Step::New(_, from) | Step::Changed(_, _, from) => Some(*from),
-            Step::Real(..) => None,
+            Step::Real(..) | Step::Ask(..) => None,
         })
         .collect();
     let mut gas = 0;
     let (mut old, mut new) = (BTreeMap::new(), Vec::new());
-    let mut last: BTreeMap<Address, u64> = BTreeMap::new();
     for step in steps {
         let (tx, sender) = match step {
             Step::Real(_, tx, sender) => (*tx, *sender),
             Step::Changed(_, tx, sender) | Step::New(tx, sender) => (tx, *sender),
+            Step::Ask(tx) => {
+                let mut none = 0;
+                let answer = evm.execute_tx_simulate(tx, header, &mut none, Address::zero(), &loose);
+                new.push(match answer {
+                    Ok(report) => json!({ "ok": report.is_success(), "output": hex::encode(&report.output) }),
+                    Err(e) => json!({ "error": format!("{e:?}") }),
+                });
+                evm.undo_last_tx()?;
+                continue;
+            }
         };
         if let Step::Real(..) = step
             && !off.contains(&sender)
@@ -164,7 +182,6 @@ fn run(
         {
             off.insert(sender);
         }
-        last.insert(sender, tx.nonce());
         let outcome = if off.contains(&sender) {
             evm.execute_tx_simulate(tx, header, &mut gas, sender, &loose)
                 .map(|report| (report.is_success(), report.gas_spent, report.logs))
@@ -178,7 +195,8 @@ fn run(
             Step::Real(i, ..) | Step::Changed(i, ..) => {
                 old.insert(*i, outcome);
             }
-            Step::New(..) => new.push(outcome),
+            Step::New(..) => new.push(show(&outcome)),
+            Step::Ask(..) => {}
         }
     }
     Ok((old, new))
@@ -229,7 +247,7 @@ fn line(
     name: &str,
     base: &BTreeMap<usize, Outcome>,
     old: &BTreeMap<usize, Outcome>,
-    new: &[Outcome],
+    new: &[Value],
 ) -> Value {
     let differ: BTreeMap<String, Value> = base
         .iter()
@@ -237,7 +255,6 @@ fn line(
         .filter(|(_, before, after)| before != after)
         .map(|(i, before, after)| (i.to_string(), json!([show(before), show(after)])))
         .collect();
-    let new: Vec<Value> = new.iter().map(show).collect();
     json!({ "block": number, "name": name, "new": new, "differ": differ })
 }
 
