@@ -2451,8 +2451,8 @@ pub(crate) async fn request_bytecodes_streaming_with_limits(
     max_no_progress_results: u32,
     no_progress_timeout: Duration,
 ) -> Result<u64, crate::sync::SyncError> {
-    const WIRE_BATCH_SIZE: usize = 100;
-    const MAX_STREAM_INFLIGHT: usize = 128;
+    const WIRE_BATCH_SIZE: usize = BYTECODES_PER_REQUEST;
+    const MAX_STREAM_INFLIGHT: usize = 160;
     const MAX_QUEUED_WIRE_TASKS: usize = 256;
     const MAX_SCANNER_BATCHES_PER_ITER: usize = 8;
     const CODE_WRITE_FLUSH_COUNT: usize = 4_000;
@@ -2557,7 +2557,7 @@ pub(crate) async fn request_bytecodes_streaming_with_limits(
         }
 
         // Promote partial tail hashes immediately when no full wire chunk is queued so peers
-        // never sit idle waiting for the scanner to fill 100 hashes.
+        // never sit idle waiting for the scanner to fill a request.
         if tasks_queue.is_empty() && !pending_hashes.is_empty() {
             tasks_queue.push_back(std::mem::replace(
                 &mut pending_hashes,

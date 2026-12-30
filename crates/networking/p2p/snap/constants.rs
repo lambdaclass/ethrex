@@ -55,6 +55,10 @@ pub const NODE_BATCH_SIZE: usize = 500;
 /// Number of bytecodes to download per batch.
 pub const BYTECODE_CHUNK_SIZE: usize = 50_000;
 
+/// Bytecodes in one request. They have 5 KB on average on Mainnet, so this is about the 2 MiB that a peer
+/// sends at most. Of a shorter answer the rest is requested again. Peers accept up to 1,024.
+pub const BYTECODES_PER_REQUEST: usize = 384;
+
 /// Buffer size for code hash collection before writing.
 pub const CODE_HASH_WRITE_BUFFER_SIZE: usize = 100_000;
 

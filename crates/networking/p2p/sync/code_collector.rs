@@ -2,7 +2,7 @@ use crate::peer_handler::{DumpError, PeerHandler};
 use crate::snap::telemetry::SNAP_TELEMETRY;
 use crate::snap::{
     async_fs,
-    constants::{BYTECODE_CHUNK_SIZE, CODE_HASH_WRITE_BUFFER_SIZE},
+    constants::{BYTECODE_CHUNK_SIZE, BYTECODES_PER_REQUEST, CODE_HASH_WRITE_BUFFER_SIZE},
     request_bytecodes_speculative_streaming, request_bytecodes_streaming,
 };
 use crate::sync::SyncError;
@@ -15,7 +15,7 @@ use rustc_hash::FxHashSet;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
@@ -40,10 +40,7 @@ const BG_SEEN_CAP: usize = 512_000;
 /// batch before slicing into 100-hash wire chunks.
 const BG_FILTER_BATCH_SIZE: usize = 1_024;
 
-/// Wire request chunk size for continuous speculative `GetByteCodes` requests.
-const BG_WIRE_CHUNK_SIZE: usize = 100;
-
-/// Bounded channel between the streaming producer and network workers (`32 × 100 = 3,200` hashes).
+/// Bounded channel between the streaming producer and network workers (32 requests).
 const BG_STREAM_CHUNK_CHANNEL_CAP: usize = 32;
 
 /// Minimum eligible snap peer slots reserved for primary sync traffic (`BulkStorage` / `AccountRange`)
@@ -320,7 +317,7 @@ async fn flush_bg_candidate_batch(
     .await?
     .map_err(SyncError::Store)?;
 
-    for chunk in missing.chunks(BG_WIRE_CHUNK_SIZE) {
+    for chunk in missing.chunks(BYTECODES_PER_REQUEST) {
         if cancel.is_cancelled() {
             return Ok(false);
         }
@@ -352,6 +349,7 @@ pub struct SpeculativeCodeStats {
     persisted_at_anchor: AtomicU64,
     buffered: AtomicU64,
     peak_buffered: AtomicU64,
+    held: AtomicBool,
 }
 
 impl SpeculativeCodeStats {
@@ -381,11 +379,18 @@ impl SpeculativeCodeStats {
         self.persisted.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    /// Waits while more than `budget` bytes were written before the anchor was reached. Returns
-    /// `false` if cancelled.
+    /// Whether to leave the other bytecodes to the end of the sync. The last shards of the state are
+    /// built then, which takes a minute, and there is nothing else to download.
+    pub(crate) fn hold(&self, held: bool) {
+        self.held.store(held, Ordering::Relaxed);
+    }
+
+    /// Waits while the download is held, or while more than `budget` bytes were written before the
+    /// anchor was reached. Returns `false` if cancelled.
     async fn wait_for_budget(&self, budget: u64, cancel: &CancellationToken) -> bool {
-        while self.persisted_at_anchor.load(Ordering::Relaxed) == 0
-            && self.persisted_bytes() >= budget
+        while self.held.load(Ordering::Relaxed)
+            || (self.persisted_at_anchor.load(Ordering::Relaxed) == 0
+                && self.persisted_bytes() >= budget)
         {
             tokio::select! {
                 () = cancel.cancelled() => return false,
@@ -746,6 +751,31 @@ pub(crate) mod tests {
         stats.mark_anchored();
         assert!(anchored.await.unwrap());
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_bytecodes_wait_until_they_are_released_or_cancelled() {
+        let stats = Arc::new(SpeculativeCodeStats::default());
+        stats.mark_anchored();
+        stats.hold(true);
+        for cancelled in [false, true] {
+            let cancel = CancellationToken::new();
+            let (waiting_stats, waiting_cancel) = (stats.clone(), cancel.clone());
+            let waiting =
+                tokio::spawn(
+                    async move { waiting_stats.wait_for_budget(10, &waiting_cancel).await },
+                );
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            assert!(!waiting.is_finished());
+            if cancelled {
+                cancel.cancel();
+            } else {
+                stats.hold(false);
+            }
+            assert_eq!(waiting.await.unwrap(), !cancelled);
+            stats.hold(true);
+        }
+    }
+
     use crate::peer_table::PeerTableServer;
     use crate::snap::client::request_bytecodes_streaming_with_limits;
     use bytes::Bytes;

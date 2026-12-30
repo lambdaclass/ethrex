@@ -246,6 +246,10 @@ pub enum PendingHistoryPoll {
     Failed,
 }
 
+/// Share of the storage after which no more bytecodes are downloaded beside it. On Mainnet about half of
+/// them are left then, which is what the link can carry while the last shards are built.
+const CODES_HELD_FROM: f64 = 0.5;
+
 /// Non-blocking bridge allowing Bulk Storage to run concurrently with `anchored_history`
 /// (`0..pivot` historical headers) while installing the complete [`AnchoredHistoryResult`]
 /// (hashes + verified contiguity metadata, P1-2) once headers arrive — or aborting Bulk Storage if
@@ -2837,6 +2841,12 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
                     break;
                 }
             }
+            if let (Some(bridge), Some(cursor)) = (&pending_history, disk_cursor.as_deref()) {
+                bridge
+                    .block_sync_state
+                    .speculative_codes
+                    .hold(cursor.progress() >= CODES_HELD_FROM);
+            }
             // Continuous sliding-window refill: keep `tasks_queue_not_started` well above
             // `SLIDING_WINDOW_LOW_WATER_TASKS` while strictly enforcing:
             // 1. Active slab `<= SLIDING_WINDOW_MAX_ACCOUNTS` (500k),
@@ -3978,6 +3988,10 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
         Ok(())
     }
     .await;
+
+    if let Some(bridge) = &pending_history {
+        bridge.block_sync_state.speculative_codes.hold(false);
+    }
 
     // P2-9: Immediately abort & join any still-in-flight workers before draining writers so no
     // stale worker retains network sockets or decoded response memory into the next round.
