@@ -1260,5 +1260,13 @@ async fn a_bad_peer_does_not_hide_the_replacement_pivot() {
         );
         let requests = MAX_HEADER_FETCH_ATTEMPTS.min(bad_answers + 1);
         assert_eq!(asked.load(Ordering::SeqCst), requests);
+
+        // The header of the target alone, with which a resumed sync compares its checkpoint. The first
+        // answer above has it, the second and third do not.
+        asked.store(1, Ordering::SeqCst);
+        let found = request_enough_headers_below(peers.clone(), &store, &target, head, 1).await;
+        assert_eq!(found.first().map(BlockHeader::hash), Some(head));
+        let requests = if bad_answers == 0 { 1 } else { 3 };
+        assert_eq!(asked.load(Ordering::SeqCst), 1 + requests);
     }
 }

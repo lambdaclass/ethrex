@@ -2792,7 +2792,7 @@ async fn sequential_snap(
 
     // Handle checkpoints at or above the requested target before entering the forward header loop:
     // 1. Resolve `sync_head`'s header (from the in-memory Full->Snap escalation context, local
-    //    `HEADERS`, `PENDING_BLOCKS`, or via a single P2P hash lookup when `current_head_number > 0`)
+    //    `HEADERS`, `PENDING_BLOCKS`, or via P2P hash lookups when `current_head_number > 0`)
     //    so lower targets are detected without ever leaking unexecuted headers into `HEADERS`.
     // 2. If a retained checkpoint is strictly above `sync_head`, acquire `Store::lock_fcu` and
     //    require the exact original target revision (`target.current_rev() == target.target_rev`)
@@ -2810,15 +2810,14 @@ async fn sequential_snap(
             Some(hdr) => Some(hdr),
             None => match pending_block.as_ref() {
                 Some(b) => Some(b.header.clone()),
-                None if current_head_number > 0 => match peers
-                    .request_block_headers_from_hash(sync_head, BlockRequestOrder::NewToOld)
-                    .await
-                {
-                    Ok(HeaderFetchOutcome::Headers(headers)) => {
-                        headers.into_iter().find(|hdr| hdr.hash() == sync_head)
-                    }
-                    _ => None,
-                },
+                // The forward download below cannot tell that the target is lower than the
+                // checkpoint, so one peer that fails must not skip this check.
+                None if current_head_number > 0 => {
+                    request_enough_headers_below(peers.clone(), &store, &target, sync_head, 1)
+                        .await
+                        .into_iter()
+                        .next()
+                }
                 None => None,
             },
         },
@@ -10794,15 +10793,26 @@ async fn wait_for_next_header_peer(
     }
 }
 
-/// `head` and the headers below it, down to the pivot that would replace a stale one. A peer that fails
-/// or sends fewer proves nothing, so others are asked, up to a limit. Then it returns none.
+/// `head` and the headers below it, down to the pivot that would replace a stale one.
 async fn request_replacement_pivot_headers(
-    mut peers: PeerHandler,
+    peers: PeerHandler,
     store: &Store,
     target: &super::full::SyncTargetGuard,
     head: H256,
 ) -> Vec<BlockHeader> {
     let distance = usize::try_from(replacement_pivot_distance()).unwrap_or(usize::MAX);
+    request_enough_headers_below(peers, store, target, head, distance.saturating_add(1)).await
+}
+
+/// `head` and the headers below it, newest first, at least `count` or down to genesis. A peer that fails
+/// or sends fewer proves nothing, so others are asked, up to a limit. Then it returns none.
+async fn request_enough_headers_below(
+    mut peers: PeerHandler,
+    store: &Store,
+    target: &super::full::SyncTargetGuard,
+    head: H256,
+    count: usize,
+) -> Vec<BlockHeader> {
     for _ in 0..MAX_HEADER_FETCH_ATTEMPTS {
         if target.is_cancelled() || store.fcu_epoch() != target.target_fcu_epoch {
             break;
@@ -10812,14 +10822,14 @@ async fn request_replacement_pivot_headers(
             .await
         {
             Ok(HeaderFetchOutcome::Headers(headers))
-                if headers.len() > distance
+                if headers.len() >= count
                     || headers.last().is_some_and(|header| header.number == 0) =>
             {
                 return headers;
             }
             Ok(outcome) => outcome,
             Err(error) => {
-                warn!(%error, "Could not ask for the headers of a newer snap pivot");
+                warn!(%error, %head, "Could not ask for headers of the sync target");
                 break;
             }
         };
