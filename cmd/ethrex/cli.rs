@@ -50,7 +50,8 @@ use crate::{
 pub enum StorageBackendArg {
     Ethrexdb,
     #[default]
-    #[value(name = "ethrexdb-pure")]
+    // `rocksdb` was a backend of older releases. It is ignored with a warning.
+    #[value(name = "ethrexdb-pure", alias = "rocksdb")]
     EthrexdbPure,
 }
 
@@ -277,6 +278,7 @@ impl CLI {
         matches: &clap::ArgMatches,
     ) -> eyre::Result<(Self, Option<RuntimeConfig>)> {
         let mut cli = Self::from_arg_matches(matches)?;
+        crate::config::note_retired_options(matches);
 
         // For `ethrex doctor`, capture any `--config` validation errors into `DoctorConfigStatus`
         // rather than failing before `doctor` runs, so `ethrex doctor --json` always emits a
@@ -482,7 +484,7 @@ pub struct Options {
         long = "storage-backend",
         value_name = "BACKEND",
         value_enum,
-        help = "Use ethrexdb-pure (default) for EthrexDB v6 and pure-Rust chain history. The ethrexdb alias selects the same format. Legacy datadirs require a fresh sync.",
+        help = "Use ethrexdb-pure (default) for EthrexDB v6 and pure-Rust chain history. The ethrexdb alias selects the same format. Databases of older releases that used RocksDB are replaced with a fresh sync.",
         help_heading = "Storage options",
         env = "ETHREX_STORAGE_BACKEND"
     )]
@@ -495,6 +497,14 @@ pub struct Options {
         env = "ETHREX_HISTORY_CACHE_SIZE"
     )]
     pub history_cache_size: Option<usize>,
+    /// Setting of older releases, ignored with a warning.
+    #[arg(
+        long = "rocksdb.block-cache-size",
+        value_name = "BYTES",
+        hide = true,
+        env = "ETHREX_ROCKSDB_BLOCK_CACHE_SIZE"
+    )]
+    pub retired_rocksdb_block_cache_size: Option<String>,
     #[arg(
         long = "code-cache-size",
         value_name = "BYTES",
@@ -1190,6 +1200,7 @@ impl Default for Options {
             datadir: Default::default(),
             storage_backend: None,
             history_cache_size: None,
+            retired_rocksdb_block_cache_size: None,
             code_cache_size: None,
             syncmode: Default::default(),
             snap_version: Default::default(),

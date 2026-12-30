@@ -1837,6 +1837,94 @@ pub async fn init_l1(
         }
     }
 
+    // Validate ALL startup listener, wildcard conflict, port, IP, address-family, and EthrexDB
+    // I/O configuration BEFORE any destructive datadir transition or wipe so operator
+    // typos/misconfigurations always fail closed with zero data loss.
+    let http_socket = parse_socket_addr(&opts.http_addr, &opts.http_port)?;
+    let authrpc_socket = parse_socket_addr(&opts.authrpc_addr, &opts.authrpc_port)?;
+    let ws_socket = if opts.ws_enabled {
+        let ws_addr = opts.ws_addr.as_deref().unwrap_or(&opts.http_addr);
+        let ws_port = opts.ws_port.as_deref().unwrap_or(&opts.http_port);
+        let resolved = parse_socket_addr(ws_addr, ws_port)?;
+        if !resolved.ip().is_loopback() {
+            warn!(
+                "WebSocket RPC is bound to {resolved}, reachable from all matching interfaces; bind 127.0.0.1 (the default) unless it sits behind a trusted proxy."
+            );
+        }
+        Some(resolved)
+    } else {
+        None
+    };
+    validate_rpc_addrs(http_socket, Some(authrpc_socket), ws_socket)?;
+    validate_dual_stack_rpc_conflicts(http_socket, authrpc_socket, ws_socket)?;
+    let p2p_port: u16 = opts
+        .p2p_port
+        .parse()
+        .map_err(|e| eyre::eyre!("Invalid --p2p.port '{}': {e}", opts.p2p_port))?;
+    let discovery_port: u16 = opts
+        .discovery_port
+        .parse()
+        .map_err(|e| eyre::eyre!("Invalid --discovery.port '{}': {e}", opts.discovery_port))?;
+    let parsed_p2p_ip = if let Some(ref addr) = opts.p2p_addr {
+        Some(
+            addr.parse::<IpAddr>()
+                .map_err(|e| eyre::eyre!("Invalid --p2p.addr '{addr}': {e}"))?,
+        )
+    } else {
+        None
+    };
+    let parsed_nat_ip = if let Some(ref extip) = opts.nat_extip {
+        Some(
+            extip
+                .parse::<IpAddr>()
+                .map_err(|e| eyre::eyre!("Invalid --nat.extip '{extip}': {e}"))?,
+        )
+    } else {
+        None
+    };
+    if let (Some(p2p_ip), Some(nat_ip)) = (parsed_p2p_ip, parsed_nat_ip)
+        && p2p_ip.is_ipv4() != nat_ip.is_ipv4()
+    {
+        return Err(eyre::eyre!(
+            "Address family mismatch between --p2p.addr ({p2p_ip}) and --nat.extip ({nat_ip})"
+        ));
+    }
+    ethrex_storage::validate_ethrexdb_io_config(&opts.ethrexdb_config)?;
+
+    let expected_identity = crate::labs_self_heal::ExpectedDbIdentity {
+        chain_id: genesis.config.chain_id,
+        genesis_hash: genesis.get_block().hash(),
+        sync_mode: if opts.dev {
+            "dev"
+        } else if opts.syncmode == SyncMode::Full {
+            "full"
+        } else {
+            "snap"
+        },
+    };
+
+    // A database that this release cannot read would stop the startup below. Take it out of the way
+    // first, but only once nothing else is known to prevent this start.
+    if cfg!(feature = "ethrexdb") && !is_memory_datadir(&datadir) {
+        let legacy = crate::legacy_datadir::plan(
+            &opts.datadir,
+            &datadir,
+            &expected_identity,
+            opts.no_migrate,
+            crate::legacy_datadir::LegacyDatadirPolicy::resolve(&opts.self_heal_config)?,
+        )?;
+        if !legacy.is_empty() {
+            validate_existing_identity_files(&datadir, &opts.authrpc_jwtsecret)?;
+            validate_existing_identity_files(&opts.datadir, &opts.authrpc_jwtsecret)?;
+            ethrex_rpc::probe_listener_available(ethrex_rpc::RpcRole::Http, http_socket)?;
+            ethrex_rpc::probe_listener_available(ethrex_rpc::RpcRole::AuthRpc, authrpc_socket)?;
+            if let Some(ws_addr) = ws_socket.filter(|addr| *addr != http_socket) {
+                ethrex_rpc::probe_listener_available(ethrex_rpc::RpcRole::Ws, ws_addr)?;
+            }
+            crate::legacy_datadir::recover(&legacy, &datadir)?;
+        }
+    }
+
     // Serialize any base->network datadir migration under an exclusive lock on `opts.datadir`
     // BEFORE creating the network subdirectory `datadir` (creating `datadir` first would make
     // `migrate_datadir_if_needed` skip migrating an existing unsuffixed database).
@@ -1873,60 +1961,7 @@ pub async fn init_l1(
     debug!("Preloading KZG trusted setup");
     ethrex_crypto::kzg::warm_up_trusted_setup();
 
-    // Validate ALL startup listener, wildcard conflict, port, IP, address-family, and EthrexDB
-    // I/O configuration BEFORE any destructive datadir transition or wipe so operator
-    // typos/misconfigurations always fail closed with zero data loss.
-    let http_socket = parse_socket_addr(&opts.http_addr, &opts.http_port)?;
-    let authrpc_socket = parse_socket_addr(&opts.authrpc_addr, &opts.authrpc_port)?;
-    let ws_socket = if opts.ws_enabled {
-        let ws_addr = opts.ws_addr.as_deref().unwrap_or(&opts.http_addr);
-        let ws_port = opts.ws_port.as_deref().unwrap_or(&opts.http_port);
-        let resolved = parse_socket_addr(ws_addr, ws_port)?;
-        if !resolved.ip().is_loopback() {
-            warn!(
-                "WebSocket RPC is bound to {resolved}, reachable from all matching interfaces; bind 127.0.0.1 (the default) unless it sits behind a trusted proxy."
-            );
-        }
-        Some(resolved)
-    } else {
-        None
-    };
-    validate_rpc_addrs(http_socket, Some(authrpc_socket), ws_socket)?;
-    validate_dual_stack_rpc_conflicts(http_socket, authrpc_socket, ws_socket)?;
     validate_existing_identity_files(&datadir, &opts.authrpc_jwtsecret)?;
-    let p2p_port: u16 = opts
-        .p2p_port
-        .parse()
-        .map_err(|e| eyre::eyre!("Invalid --p2p.port '{}': {e}", opts.p2p_port))?;
-    let discovery_port: u16 = opts
-        .discovery_port
-        .parse()
-        .map_err(|e| eyre::eyre!("Invalid --discovery.port '{}': {e}", opts.discovery_port))?;
-    let parsed_p2p_ip = if let Some(ref addr) = opts.p2p_addr {
-        Some(
-            addr.parse::<IpAddr>()
-                .map_err(|e| eyre::eyre!("Invalid --p2p.addr '{addr}': {e}"))?,
-        )
-    } else {
-        None
-    };
-    let parsed_nat_ip = if let Some(ref extip) = opts.nat_extip {
-        Some(
-            extip
-                .parse::<IpAddr>()
-                .map_err(|e| eyre::eyre!("Invalid --nat.extip '{extip}': {e}"))?,
-        )
-    } else {
-        None
-    };
-    if let (Some(p2p_ip), Some(nat_ip)) = (parsed_p2p_ip, parsed_nat_ip)
-        && p2p_ip.is_ipv4() != nat_ip.is_ipv4()
-    {
-        return Err(eyre::eyre!(
-            "Address family mismatch between --p2p.addr ({p2p_ip}) and --nat.extip ({nat_ip})"
-        ));
-    }
-    ethrex_storage::validate_ethrexdb_io_config(&opts.ethrexdb_config)?;
 
     let storage_policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
         &datadir,
@@ -1942,23 +1977,14 @@ pub async fn init_l1(
     let auto_reset_on_mismatch = storage_policy.auto_reset_on_mismatch;
     let auto_reset_on_corrupt = storage_policy.auto_reset_on_corrupt;
     let max_boot_failures = storage_policy.max_boot_failures;
-    let expected_identity = crate::labs_self_heal::ExpectedDbIdentity {
-        chain_id: genesis.config.chain_id,
-        genesis_hash: genesis.get_block().hash(),
-        sync_mode: if opts.dev {
-            "dev"
-        } else if opts.syncmode == SyncMode::Full {
-            "full"
-        } else {
-            "snap"
-        },
-    };
 
     if !is_memory_datadir(&datadir) && requested_backend == "ethrexdb-pure" {
+        // The RocksDB backends could do Snap/2, so a node may still ask for it.
         if opts.snap_version == ethrex_p2p::sync::SnapVersion::V2 {
-            return Err(eyre::eyre!(
-                "storage backend 'ethrexdb-pure' does not yet support --snap-version 2 (Snap/2 staging is memory-only); use --snap-version auto or --snap-version 1"
-            ));
+            warn!(
+                "Ignoring --snap-version 2: storage backend 'ethrexdb-pure' does not support it yet (Snap/2 staging is memory-only); using snap/1"
+            );
+            opts.snap_version = ethrex_p2p::sync::SnapVersion::V1;
         }
         if opts.snap_version == ethrex_p2p::sync::SnapVersion::Auto {
             info!(
@@ -3209,9 +3235,9 @@ pub fn migrate_datadir_if_needed(
     }
 }
 
-const MIGRATION_MARKER_FILENAME: &str = ".ethrex_migration_in_progress";
+pub(crate) const MIGRATION_MARKER_FILENAME: &str = ".ethrex_migration_in_progress";
 
-fn is_network_datadir_suffix_name(name: &str) -> bool {
+pub(crate) fn is_network_datadir_suffix_name(name: &str) -> bool {
     Network::all_datadir_suffixes().contains(&name)
         || name
             .strip_prefix("chain-")

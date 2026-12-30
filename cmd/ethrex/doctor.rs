@@ -364,9 +364,33 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
         None
     };
 
+    // A database that this release cannot read: startup takes it out of the way.
+    let mut legacy_datadir = false;
+    if !clap_fallback_empty_opts
+        && !in_memory
+        && let Some(identity) = expected_identity.as_ref()
+    {
+        match crate::legacy_datadir::LegacyDatadirPolicy::resolve(&effective_opts.self_heal_config)
+            .and_then(|policy| {
+                crate::legacy_datadir::plan(
+                    &base_datadir,
+                    &effective_datadir,
+                    identity,
+                    effective_opts.no_migrate,
+                    policy,
+                )
+            }) {
+            Ok(plans) => {
+                legacy_datadir = !plans.is_empty();
+                config_warnings.extend(plans.iter().map(|plan| plan.describe_plan()));
+            }
+            Err(err) => config_errors.push(format!("legacy datadir check failed: {err}")),
+        }
+    }
+
     // Detect pending legacy unsuffixed datadir migration (strictly read-only, sharing the exact
     // journal, symlink, dynamic `chain-<digits>`, schema, and chain-ID logic with startup).
-    let legacy_migration_pending = if !clap_fallback_empty_opts && !in_memory {
+    let legacy_migration_pending = if !clap_fallback_empty_opts && !in_memory && !legacy_datadir {
         match assess_legacy_datadir_migration_readonly(
             &base_datadir,
             &effective_datadir,
@@ -396,13 +420,14 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
     // Resolve effective L1 storage policy (backend, data_epoch, self-heal flags, and compile-time
     // `ethrexdb` feature enforcement) strictly read-only. Skipped on Clap empty-options fallback
     // so empty `Options::default()` fields never emit fabricated backend/syncmode diagnostics.
-    let mut pending_pre_open_wipe = false;
+    let mut pending_pre_open_wipe = legacy_datadir;
     let effective_backend: Option<&'static str> = if clap_fallback_empty_opts {
         None
     } else {
         let policy_result = resolve_l1_storage_policy_with_config(
             assessment_datadir,
-            in_memory,
+            // Startup sees an empty datadir if it takes a legacy database out of the way.
+            in_memory || legacy_datadir,
             effective_opts
                 .storage_backend
                 .map(StorageBackendArg::as_str),
@@ -425,8 +450,8 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
                     && policy.backend == "ethrexdb-pure"
                     && effective_opts.snap_version == ethrex_p2p::sync::SnapVersion::V2
                 {
-                    config_errors.push(
-                        "storage backend 'ethrexdb-pure' does not yet support --snap-version 2 (Snap/2 flat staging is memory-only); use --snap-version auto or --snap-version 1"
+                    config_warnings.push(
+                        "storage backend 'ethrexdb-pure' does not yet support --snap-version 2 (Snap/2 flat staging is memory-only); startup will use snap/1"
                             .to_string(),
                     );
                 }
@@ -442,7 +467,7 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
                 ));
 
                 // Read-only existing-datadir transition/mismatch/identity/crash-loop assessment:
-                if !in_memory && assessment_datadir.is_dir() {
+                if !in_memory && !legacy_datadir && assessment_datadir.is_dir() {
                     match assess_datadir_transition_readonly(
                         assessment_datadir,
                         policy,
@@ -1671,7 +1696,7 @@ Max open files            1024                 1048576              files     \n
             crate::labs_self_heal::write_storage_meta(
                 &eff,
                 &crate::labs_self_heal::StorageDatadirMeta {
-                    backend: "ethrexdb".to_string(),
+                    backend: "ethrexdb-pure".to_string(),
                     data_epoch: None,
                     chain_id: Some(1),
                     genesis_hash: Some(
@@ -2611,7 +2636,7 @@ Max open files            1024                 1048576              files     \n
             "doctor must not modify corrupt manifest.bin"
         );
         // Restore manifest.bin so the datadir is healthy, then verify explicit `--snap-version 2`
-        // with `ethrexdb-pure` MUST fail doctor with the exact Snap/2 diagnostic (P1 #3 / P2 #14).
+        // with `ethrexdb-pure` is only warned about, as startup falls back to snap/1.
         bad[0] ^= 0xff;
         std::fs::write(&manifest_path, &bad).unwrap();
         let mut snap2_opts = Options {
@@ -2631,8 +2656,8 @@ Max open files            1024                 1048576              files     \n
             json: false,
         });
         assert!(
-            !snap2_report.healthy,
-            "ethrexdb-pure + --snap-version 2 MUST fail doctor"
+            snap2_report.healthy,
+            "--snap-version 2 is ignored, not an error: {snap2_report:?}"
         );
         let snap2_cfg = snap2_report
             .checks
@@ -2645,7 +2670,7 @@ Max open files            1024                 1048576              files     \n
                     .details
                     .iter()
                     .any(|d| d.contains("--snap-version 2")),
-            "expected explicit --snap-version 2 error: {snap2_cfg:?}"
+            "expected a --snap-version 2 warning: {snap2_cfg:?}"
         );
 
         // Now corrupt a compacted cold segment payload IN-PLACE (same byte length) — doctor's

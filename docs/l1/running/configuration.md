@@ -79,11 +79,37 @@ lists. They return empty account ranges, storage ranges and trie node responses 
 
 ### Upgrading from v34
 
-Use a fresh datadir and resync if the old directory contains RocksDB files. This includes older
-hybrid installations that already have an `ethrexdb.dat` file. Switching flags cannot convert
-that history. Keep the original directory for rollback with the matching older binary.
-Preserve the node key and JWT secret when moving to the new directory. Never mix files from
-different checkpoints.
+This release has no RocksDB, so it can neither open nor convert a database that used it. That includes
+older EthrexDB datadirs with the chain history in RocksDB, the default of v35. A node that starts on one
+takes the old database out of the way and syncs again without help:
+
+- **There is room for the old database and a new sync:** it is moved to `ethrex_legacy_db.<unix time>/`
+  inside the datadir. On Mainnet that takes 320 GiB of free space, as a snap sync peaks at about 300 GiB.
+  Other networks need twice the size of the old database plus 20 GiB, at most 320 GiB. Delete the
+  directory once you do not need it.
+- **There is not:** it is deleted. A node that fills its disk stops as well, and a snap sync node
+  can download its data again.
+- **The old database is from a full sync, or the node starts with `--syncmode full`:** it is always moved,
+  never deleted, as peers may not have that history. If space is short, the disk may fill up during the new
+  sync.
+
+The node logs one warning with what it did. It only touches the database files of ethrex. The node key,
+the JWT secret, peers, logs and unknown files stay. If the start is interrupted, the next one finishes the job.
+
+| `ETHREX_LEGACY_DATADIR` | Effect |
+| --- | --- |
+| unset or `auto` | As above. |
+| `move` | Always move the old database. |
+| `delete` | Always delete it, also that of a full sync. |
+| `refuse` | Stop with an error and change nothing. Also the default if `auto_reset_on_mismatch` is `false`. |
+
+To go back to the older release, stop the node, remove the new database (`ethrex removedb`) and move the
+files from the backup directory back. L2 datadirs are refused, not replaced: their data cannot be synced
+from L1 peers.
+
+These settings of older releases are ignored with a warning: `rocksdb_block_cache_size` in `ethrex.toml`,
+`--rocksdb.block-cache-size`, `ETHREX_ROCKSDB_BLOCK_CACHE_SIZE`, the storage backend `rocksdb`, and
+`--snap-version 2`. The cache that replaced the one of RocksDB has its own setting, `history_cache_size`.
 
 ### Optional L2 sequencer journal
 
