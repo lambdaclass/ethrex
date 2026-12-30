@@ -5,7 +5,7 @@
 //! state can be used. Until all checks have passed, the node follows the chain without vouching for
 //! it. The record is a file of its own: it does not travel with a snapshot, so nobody inherits the
 //! word of a publisher.
-use crate::{error::StoreError, store::read_datadir_regular_file_safe};
+use crate::{api::Placement, error::StoreError, store::read_datadir_regular_file_safe};
 use ethrex_common::{H256, types::BlockHeader};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -139,6 +139,17 @@ impl Verification {
     /// Whether this is about the same block as `earlier`, and no reorg was seen in between.
     pub(crate) fn continues(&self, earlier: &Self) -> bool {
         (self.block_hash, self.reorgs) == (earlier.block_hash, earlier.reorgs)
+    }
+
+    /// What a wrong place of an entry says about the state. A signed snapshot is used as its publisher made it, and
+    /// the publisher has to answer for that. Every other state was made by this node, also one from an unsigned
+    /// snapshot, whose accounts and slots it has written into a new database. A mistake in such a rule must not
+    /// cost it that.
+    pub fn placement(&self) -> Placement {
+        match self.method == Method::Clone && self.history_from.is_some() {
+            true => Placement::Required,
+            false => Placement::Reported,
+        }
     }
 
     pub fn has_passed(&self, check: Check) -> bool {

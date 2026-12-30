@@ -682,6 +682,12 @@ fn read_value(key: &DbKey, tree: Option<(Tree, &Places)>, bytes: &[u8]) -> Resul
         }
         None => Ok(()),
     };
+    let has_children = |is_right: bool| match tree {
+        Some((_, places)) => {
+            places.check(is_right, || format!("the anchor {key:?} has no children"))
+        }
+        None => Ok(()),
+    };
     let mut value = Value([0; 128], 0);
     match key.tag {
         KeyTag::FlatAccount | KeyTag::FlatStorage => {
@@ -692,6 +698,9 @@ fn read_value(key: &DbKey, tree: Option<(Tree, &Places)>, bytes: &[u8]) -> Resul
         }
         KeyTag::StateMerkleAnchor => {
             let summary = SubtreeSummary::decode_for_format(bytes, true).map_err(wrong)?;
+            // Only the topmost ones of the account trie are there for few keys as well.
+            let is_top = key.path.len() == STATE_DEPTH;
+            has_children(is_top || summary.inline_children().is_some())?;
             is_in(
                 match summary.is_leaf_split() && key.path.len() > STATE_DEPTH {
                     true => Tree::State,
@@ -702,6 +711,9 @@ fn read_value(key: &DbKey, tree: Option<(Tree, &Places)>, bytes: &[u8]) -> Resul
         KeyTag::StorageMerkleAnchor => {
             let (_, summary) =
                 SubtreeSummary::decode_storage_for_format(bytes, true).map_err(wrong)?;
+            // Also if it is of an earlier contract: the engine would leave it behind when it makes one with
+            // children in the other tree.
+            has_children(summary.inline_children().is_some())?;
             is_in(match summary.is_leaf_split() {
                 true => Tree::State,
                 false => Tree::Upper,
@@ -714,8 +726,7 @@ fn read_value(key: &DbKey, tree: Option<(Tree, &Places)>, bytes: &[u8]) -> Resul
 
 /// The value of an account or a slot, as far as hashing needs it.
 trait Leaf: Sized {
-    /// Whether this is the trie of the accounts. Only an anchor there can refer to an entry on its own page, and only
-    /// a topmost one there can summarize its keys without children.
+    /// Whether this is the trie of the accounts. Only an anchor there can refer to an entry on its own page.
     const IS_STATE: bool;
 
     fn summary(leaves: &[(NibblePath, Self)]) -> SubtreeSummary;
@@ -1058,6 +1069,11 @@ impl<L: Leaf> Trie<L> {
         if let Some(anchor) = self.anchors.last()
             && anchor.children.is_some()
         {
+            // The same prefix again, from the other tree.
+            ensure!(
+                path.len() > anchor.prefix.len(),
+                wrong(format!("the anchor at {path:?} is there twice"))
+            );
             let next = path.get(anchor.prefix.len()).into();
             self.move_to(next)?;
         }
@@ -1138,9 +1154,11 @@ impl<L: Leaf> Trie<L> {
             None => return Err(bad("has no parent")),
             Some(parent) => {
                 let depth = parent.prefix.len();
+                if prefix.len() != depth + 1 {
+                    return Err(bad("is not in its place"));
+                }
                 let child = prefix.get(depth);
                 let expected = parent.children.is_some()
-                    && prefix.len() == depth + 1
                     && !parent.anchored
                     && self.keys.is_empty()
                     && parent.split >> child & 1 == 1;
@@ -1172,10 +1190,8 @@ impl<L: Leaf> Trie<L> {
                 }
                 computed = Some(Box::new([const { SubtreeSummary::Empty }; 16]));
             }
-            // The engine would leave such an anchor behind when it makes one with children in the other tree.
-            Some(0..=2) => places.check(is_top && L::IS_STATE, || {
-                format!("the anchor at {prefix:?} has no children")
-            })?,
+            // `read_value` has looked whether that is allowed there.
+            Some(0..=2) => {}
             _ => return Err(bad("is of an unknown kind")),
         }
         self.anchors.push(Anchor {
@@ -1526,36 +1542,71 @@ mod tests {
     /// Only the topmost anchors of the account trie are there for few keys as well.
     #[test]
     fn other_anchors_have_children() -> Result<()> {
-        fn is_accepted<L: Leaf>(depth: usize, is_top: bool) -> Result<bool> {
+        let keys: Vec<_> = [0x11, 0x1f]
+            .map(|last| {
+                let mut hash = [0x11; 32];
+                hash[31] = last;
+                (NibblePath::from_h256(&H256(hash)), U256::from_u64(9))
+            })
+            .into();
+        let summary = U256::summary(&keys);
+        let is_accepted = |key: &DbKey, value: &[u8]| {
+            let places = Places { wrong: None };
+            let strict = read_value(key, Some((Tree::Upper, &places)), value).is_ok();
+            // Elsewhere it is counted.
+            let places = Places {
+                wrong: Some(AtomicU64::new(0)),
+            };
+            assert!(read_value(key, Some((Tree::Upper, &places)), value).is_ok());
+            assert_eq!(places.wrong.unwrap().into_inner(), u64::from(!strict));
+            strict
+        };
+        let state = |depth| {
             let prefix = NibblePath::from_nibbles(&vec![1; depth]).map_err(wrong)?;
-            let keys: Vec<_> = [0x11, 0x1f]
-                .map(|last| {
-                    let mut hash = [0x11; 32];
-                    hash[31] = last;
-                    (NibblePath::from_h256(&H256(hash)), U256::from_u64(9))
-                })
-                .into();
-            let summary = U256::summary(&keys).encode_v4();
-            assert_eq!(summary[0], 2);
-            let mut page = AlignedPage([0; PAGE_SIZE]);
-            page.0[100..100 + summary.len()].copy_from_slice(&summary);
+            anyhow::Ok(DbKey::state_merkle_anchor(prefix)?)
+        };
+        assert!(is_accepted(&state(3)?, &summary.encode_v4()));
+        assert!(!is_accepted(&state(4)?, &summary.encode_v4()));
+        let account = AccountHash(H256([1; 32]));
+        let storage = DbKey::storage_merkle_anchor(account, NibblePath::empty())?;
+        assert!(!is_accepted(&storage, &summary.encode_storage_v4(7)));
+        Ok(())
+    }
+
+    /// The same anchor from both trees is an error, also where places are only counted.
+    #[test]
+    fn an_anchor_cannot_be_there_twice() -> Result<()> {
+        let prefix = NibblePath::from_nibbles(&[1, 1, 1]).map_err(wrong)?;
+        let mut children = [const { SubtreeSummary::Empty }; 16];
+        for (child, last) in [(2, 0x12), (3, 0x13)] {
+            let mut hash = [0x11; 32];
+            hash[1] = last;
+            let key = (NibblePath::from_h256(&H256(hash)), U256::from_u64(9));
+            children[child] = U256::summary(&[key]);
+        }
+        let summary = combine_children(prefix, &children)
+            .into_split16(&children)
+            .encode_v4();
+        let mut page = AlignedPage([0; PAGE_SIZE]);
+        page.0[100..100 + summary.len()].copy_from_slice(&summary);
+        let page = Arc::new(page);
+        let places = Places {
+            wrong: Some(AtomicU64::new(0)),
+        };
+        let mut trie = Trie::<U256>::default();
+        for is_first in [true, false] {
             let entry = Entry {
-                tree: Tree::Upper,
-                key: DbKey::flat_storage(AccountHash(H256([0; 32])), SlotHash(H256([0; 32]))),
+                tree: Tree::State,
+                key: DbKey::state_merkle_anchor(prefix)?,
                 value: Value([0; 128], 0),
-                page: Arc::new(page),
+                page: page.clone(),
                 id: 2,
                 index: 0,
             };
             let place = 100..100 + summary.len();
-            let places = Places { wrong: None };
-            let mut trie = Trie::<L>::default();
-            Ok(trie
-                .anchor(&Nothing, &places, prefix, entry, place, is_top)
-                .is_ok())
+            let result = trie.anchor(&Nothing, &places, prefix, entry, place, true);
+            assert_eq!(result.is_ok(), is_first);
         }
-        assert!(is_accepted::<AccountState>(3, true)?);
-        assert!(!is_accepted::<U256>(0, true)?);
         Ok(())
     }
 

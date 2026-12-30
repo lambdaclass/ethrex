@@ -303,15 +303,7 @@ fn perform(
     match check {
         Check::Anchor => anchor(store, record),
         Check::Execution => execution(store, number),
-        Check::State => {
-            // Only a publisher has to answer for where entries are. A mistake in that rule must not cost a
-            // node the state that it has made itself.
-            let placement = match record.method {
-                Method::Clone => Placement::Required,
-                _ => Placement::Reported,
-            };
-            pool.install(|| state(store, number, placement, codes))
-        }
+        Check::State => pool.install(|| state(store, number, record.placement(), codes)),
         Check::Structure => {
             pool.install(|| {
                 // The other methods made the history themselves.
@@ -448,7 +440,7 @@ pub fn blame_snapshot(datadir: &Path, store: Option<&Store>, error: &str) {
     }
     warn!("The start failed. Checking the files of the snapshot that it used");
     let checked = check_files(datadir).and_then(|()| {
-        match store.map(|store| store.check_state(Placement::Reported)) {
+        match store.map(|store| store.check_state(record.placement())) {
             Some(Err(err)) => Err(err),
             _ => Ok(()),
         }
