@@ -4362,6 +4362,24 @@ async fn headers_of_a_peer_that_is_gone_do_not_stop_the_next_one() {
     assert_eq!(hashes, expected);
 }
 
+/// One wrong answer about the first blocks does not end the download if the only peer is right after that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrong_start_from_the_only_peer_is_requested_again() {
+    let chain = LongChain::new("", current_unix_time()).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = chain.open_client(dir.path()).await;
+    let servers = [(&chain.store, Some(Lie::WrongStartOnce))];
+    let mut net = LongChain::connect(&store, 58, &servers).await;
+    let download = super::snap_sync::download_history(&mut net.peers, &store, &chain.head);
+    let hashes = tokio::time::timeout(Duration::from_secs(90), download)
+        .await
+        .expect("it ends")
+        .expect("headers");
+    let expected: Vec<_> = chain.hashes.iter().map(|(_, hash)| *hash).collect();
+    assert_eq!(hashes, expected);
+    assert!(net.lies[0].load(std::sync::atomic::Ordering::Relaxed) > 1);
+}
+
 /// A head that nobody has, as after a reorg, says nothing against the headers below it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_head_that_is_gone_does_not_cost_the_other_headers() {
