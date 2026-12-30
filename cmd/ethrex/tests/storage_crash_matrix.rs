@@ -28,11 +28,11 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
-    io::Write as _,
+    io::{Read as _, Write as _},
     os::unix::process::ExitStatusExt as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, OnceLock, PoisonError, RwLock},
     time::Instant,
 };
 
@@ -568,7 +568,7 @@ async fn try_boot_with(
     check: impl FnOnce(&Store),
 ) -> Result<(Store, Arc<Blockchain>), String> {
     // A child that began to start before this datadir was closed.
-    drop(STARTING.read().unwrap());
+    drop(STARTING.read().unwrap_or_else(PoisonError::into_inner));
     let store = init_store(dir, genesis()).await.unwrap();
     check(&store);
     assert!(store.is_inline_merkle_v2());
@@ -765,12 +765,17 @@ fn crash(case: &Case, dir: &Path, phase: &str) -> Report {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // It returns once the new program runs.
     let child = {
-        let _starting = STARTING.write().unwrap();
-        command.spawn().unwrap()
+        let _starting = STARTING.write().unwrap_or_else(PoisonError::into_inner);
+        command.spawn().and_then(|mut child| {
+            // `spawn` can return before the files are closed. The first output comes after that.
+            if let Some(stdout) = &mut child.stdout {
+                let _some_or_end = stdout.read(&mut [0])?;
+            }
+            Ok(child)
+        })
     };
-    let output = child.wait_with_output().unwrap();
+    let output = child.unwrap().wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.signal() == Some(6) && stderr.contains("failpoint: crashing at"),
