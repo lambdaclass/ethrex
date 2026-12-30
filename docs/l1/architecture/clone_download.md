@@ -326,12 +326,13 @@ recently. An old `pack-dir --index` can still replace its entry in a local `inde
 The manifest of Instant Boot has the same field with the same meaning. When it stops, its cache
 directory may be there already, without any pages.
 
-So far there are two names:
+So far there are three names:
 
 | Name | Meaning |
 |---|---|
 | `code-slab-2` | `ethrexdb.code` has version 2 and holds compressed bytecode |
 | `history-5` | `chain_history/` has version 5 and holds old headers in compact files |
+| `sparse-anchors` | `ethrexdb.dat` keeps a Merkle anchor per 64 rows or more, where it was 16 or 20 |
 
 The publisher reads the versions from the files. A snapshot without such files has no field, and the
 same ID as before.

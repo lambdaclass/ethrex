@@ -49,13 +49,13 @@ use crate::utils::ChainDataIndex;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
-use ethrexdb::code_slab::{Encoding as CodeEncoding, MAX_PAYLOAD_LEN};
+use ethrexdb::code_slab::Encoding as CodeEncoding;
 use ethrexdb::codec::{FlatAccountRow, rlp_decode_u256, rlp_encode_u256_stack};
 use ethrexdb::{
-    AccountHash, AccountState, At, BlockId, BranchError, BranchLimits, BulkConfig, BulkError,
-    CodeSlab, Config, Database, EMPTY_TRIE_HASH, EthrexSessionPrefetchHandle, EthrexStateStore,
-    FlatBlockUpdate, H256, IoError, KeyTag, LeafDirStats, NibblePath, NodeKey, PageStore,
-    PathUpdate, PosixFileStore, ReadSnapshot, RingError, SimArenaLimits, SimChainError,
+    AccountHash, AccountState, AnchorDensity, At, BlockId, BranchError, BranchLimits, BulkConfig,
+    BulkError, CodeSlab, Config, Database, EMPTY_TRIE_HASH, EthrexSessionPrefetchHandle,
+    EthrexStateStore, FlatBlockUpdate, H256, IoError, KeyTag, LeafDirStats, NibblePath, NodeKey,
+    PageStore, PathUpdate, PosixFileStore, ReadSnapshot, RingError, SimArenaLimits, SimChainError,
     SimChainStep, SimStepRoots, SimulationMerkleArena, SlotHash, StateBranch, StateDiff,
     StorageFilterStats, TranslatedEthrexKey, U256 as DbU256, V2BlockCommitSession,
     V6ShardedBulkSession, default_lidx_path, hash_address, hash_slot, keccak256,
@@ -3570,7 +3570,6 @@ fn advance_code_slab_digest_from_fd(
 ) -> Result<[u8; 32], StoreError> {
     const CODE_HEADER_LEN: u64 = 64;
     const CODE_REC_HEADER_LEN: u64 = 40;
-    const MAX_LEN: u64 = MAX_PAYLOAD_LEN as u64;
     let mut offset = from_offset.max(CODE_HEADER_LEN);
     if target_bytes < offset {
         return Err(StoreError::Custom(format!(
@@ -3578,14 +3577,7 @@ fn advance_code_slab_digest_from_fd(
             code_path.display()
         )));
     }
-    while offset < target_bytes {
-        let remaining = target_bytes - offset;
-        if remaining < CODE_REC_HEADER_LEN {
-            return Err(StoreError::Custom(format!(
-                "CodeSlab {} truncated record header at offset {offset} while advancing floor digest",
-                code_path.display()
-            )));
-        }
+    let read_forty = |offset: u64| -> Result<[u8; 40], StoreError> {
         let mut rec_hdr = [0u8; 40];
         #[cfg(unix)]
         {
@@ -3619,11 +3611,36 @@ fn advance_code_slab_digest_from_fd(
                 ))
             })?;
         }
+        Ok(rec_hdr)
+    };
+    let mut encoding = None;
+    while offset < target_bytes {
+        let remaining = target_bytes - offset;
+        if remaining < CODE_REC_HEADER_LEN {
+            return Err(StoreError::Custom(format!(
+                "CodeSlab {} truncated record header at offset {offset} while advancing floor digest",
+                code_path.display()
+            )));
+        }
+        let rec_hdr = read_forty(offset)?;
         let mut hash_bytes = [0u8; 32];
         hash_bytes.copy_from_slice(&rec_hdr[0..32]);
         let len = u32::from_le_bytes([rec_hdr[32], rec_hdr[33], rec_hdr[34], rec_hdr[35]]);
         let rec_total = CODE_REC_HEADER_LEN + len as u64;
-        if len == 0 || (len as u64) > MAX_LEN || rec_total > remaining {
+        let encoding = match encoding {
+            Some(encoding) => encoding,
+            None => {
+                let header = read_forty(0)?;
+                let version = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+                *encoding.insert(CodeEncoding::from_version(version).ok_or_else(|| {
+                    StoreError::Custom(format!(
+                        "CodeSlab {} has the unsupported version {version}",
+                        code_path.display()
+                    ))
+                })?)
+            }
+        };
+        if len == 0 || len as usize > encoding.max_payload_len() || rec_total > remaining {
             return Err(StoreError::Custom(format!(
                 "CodeSlab {} invalid record length (len={len}) at offset {offset} while advancing floor digest",
                 code_path.display()
@@ -7885,7 +7902,10 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 hash: H256::ZERO,
                 state_root: EMPTY_TRIE_HASH,
             };
-            let db = Arc::new(Database::create_v6(page_store, cfg, genesis).map_err(map_db_err)?);
+            let db = Arc::new(
+                Database::create_v6_with_anchor_density(page_store, cfg, genesis, STATE_ANCHORS)
+                    .map_err(map_db_err)?,
+            );
             pending_fresh_state_publish = Some((init_staging_path, created_state_id));
             (Arc::new(EthrexStateStore::new(db)), effective_mode)
         };
@@ -9536,7 +9556,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                     block_number,
                     H256(block_hash.0),
                     expected_db_root,
-                    BulkConfig::default(),
+                    state_bulk_config(),
                     accounts_iter,
                     open_slots,
                 );
@@ -9608,7 +9628,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 // `V6ShardedBulkSession` path uses explicit 4+4 MiB/worker budgets up to 32
                 // workers (<= 256 MiB total).
                 let bulk_workers = compute_max_bulk_workers().min(16);
-                let bulk_cfg = BulkConfig::default().with_workers(bulk_workers);
+                let bulk_cfg = state_bulk_config().with_workers(bulk_workers);
                 let shard_ranges = source.shard_ranges();
 
                 let build_res = Database::bulk_load_v6_sharded_parallel(
@@ -10237,7 +10257,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             .auto_checkpoint(false);
 
         let max_bulk_workers = compute_max_bulk_workers();
-        let bulk_cfg = BulkConfig::default().with_workers(max_bulk_workers);
+        let bulk_cfg = state_bulk_config().with_workers(max_bulk_workers);
         let is_confirmed_utility = crate::store::detected_memory_limit_bytes()
             .is_some_and(|limit| limit > 40 * 1024 * 1024 * 1024);
         // Bound EthrexDB anchor + bucket-account scratch explicitly per worker regardless of host
@@ -11179,6 +11199,24 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
     }
 }
 
+/// Merkle anchors of the state files that this node creates. A file keeps the density it was created
+/// with, so older files stay as they are.
+const STATE_ANCHORS: AnchorDensity = AnchorDensity::Sparse;
+
+/// How full a new state file's leaves and branches are: room for about four new rows in a leaf.
+pub(crate) const STATE_PAGE_FILL: (f64, f64) = (0.95, 0.97);
+
+/// How this node writes a whole state at once: in a snap sync, from a snapshot, or in `repack-db`.
+pub(crate) fn state_bulk_config() -> BulkConfig {
+    let (target_leaf_fill, target_branch_fill) = STATE_PAGE_FILL;
+    BulkConfig {
+        target_leaf_fill,
+        target_branch_fill,
+        ..BulkConfig::default()
+    }
+    .with_anchor_density(STATE_ANCHORS)
+}
+
 /// Compute bounded Format v6 bulk-load worker concurrency: up to `32` when available memory is
 /// positively confirmed `> 40 GiB` (UTILITY hosts), and conservatively capped at `8` on `<= 40 GiB`
 /// SIGMA hosts or when memory detection is unavailable.
@@ -12028,7 +12066,7 @@ impl CodeRecords {
                 let crc = u32::from_le_bytes([header[36], header[37], header[38], header[39]]);
                 let bytes = len as usize;
                 if bytes == 0
-                    || bytes > MAX_PAYLOAD_LEN
+                    || bytes > self.encoding.max_payload_len()
                     || REC_HEADER_LEN as u64 + u64::from(len) > remaining
                 {
                     bad_header = Some("corrupt record length");
@@ -12731,7 +12769,7 @@ fn verify_checkpoint_code_slab_matches_live_file(
         let stored_crc = u32::from_le_bytes([rec_hdr[36], rec_hdr[37], rec_hdr[38], rec_hdr[39]]);
         let len_usize = len as usize;
         if len_usize == 0
-            || len_usize > MAX_PAYLOAD_LEN
+            || len_usize > encoding.max_payload_len()
             || (CODE_REC_HEADER_LEN as u64 + len as u64) > remaining
         {
             return Err(StoreError::Custom(format!(

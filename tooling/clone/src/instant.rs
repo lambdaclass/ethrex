@@ -22,10 +22,7 @@ use ethrex_storage::{
     offline_import::{HeaderRecord, HistoryArchive},
     store::BackfilledBlock,
 };
-use ethrexdb::{
-    AlignedPage,
-    code_slab::{Encoding, MAX_PAYLOAD_LEN},
-};
+use ethrexdb::{AlignedPage, code_slab::Encoding};
 use rayon::prelude::*;
 use std::{
     collections::BTreeSet,
@@ -454,7 +451,7 @@ fn pack_bootstrap(source: &Path, dir: &Path, head: &BlockHeader) -> Result<Vec<u
     let slab = File::open(source.join(ETHREXDB_CODE_FILENAME))?;
     let mut header = [0; 12];
     slab.read_exact_at(&mut header, 0)?;
-    encoding(&header)?;
+    let max = encoding(&header)?.max_payload_len();
     let mut offset = 64;
     let mut records = Vec::new();
     let len = slab.metadata()?.len();
@@ -462,10 +459,7 @@ fn pack_bootstrap(source: &Path, dir: &Path, head: &BlockHeader) -> Result<Vec<u
         let mut record = [0; RECORD];
         slab.read_exact_at(&mut record[..36], offset)?;
         let size = u32::from_le_bytes(record[32..36].try_into()?);
-        ensure!(
-            (1..=MAX_PAYLOAD_LEN).contains(&(size as usize)),
-            "invalid slab record"
-        );
+        ensure!((1..=max).contains(&(size as usize)), "invalid slab record");
         record[36..].copy_from_slice(&(offset + 40).to_le_bytes());
         records.push(record);
         offset += 40 + u64::from(size);
@@ -692,10 +686,13 @@ impl Boot {
         for record in index.as_chunks::<RECORD>().0 {
             if &record[..32] == key {
                 let size = u32::from_le_bytes(record[32..36].try_into()?) as usize;
-                ensure!((1..=MAX_PAYLOAD_LEN).contains(&size), "invalid code length");
                 let offset = u64::from_le_bytes(record[36..44].try_into()?);
                 let slab = self.file(ETHREXDB_CODE_FILENAME)?;
                 let encoding = encoding(&slab.range(self, 0, 12)?)?;
+                ensure!(
+                    (1..=encoding.max_payload_len()).contains(&size),
+                    "invalid code length"
+                );
                 let payload = slab.range(self, offset, size)?;
                 let code = encoding.decode(&payload).context("invalid slab record")?;
                 ensure!(&keccak_hash(&code) == key, "code hash mismatch");

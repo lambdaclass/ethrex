@@ -5,11 +5,14 @@
 //! downloads anything. Clients from before this field refuse any manifest that has it, for the same
 //! effect. Files that every client can read need nothing, and their manifests are as before.
 use anyhow::{Context, Result, bail};
-use ethrex_storage::{CHAIN_HISTORY_SUBDIR, ETHREXDB_CODE_FILENAME};
-use ethrexdb::code_slab::Encoding;
+use ethrex_storage::{CHAIN_HISTORY_SUBDIR, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME};
+use ethrexdb::{
+    code_slab::Encoding,
+    page::{PAGE_SIZE, ROOT_FEATURE_V6_SPARSE_ANCHORS},
+};
 use std::{
     fs::File,
-    io::{ErrorKind, Read},
+    io::{ErrorKind, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -17,7 +20,9 @@ use std::{
 const CODE_SLAB_2: &str = "code-slab-2";
 /// The chain history has version 5 and holds old headers in compact files.
 const HISTORY_5: &str = "history-5";
-const KNOWN: &[&str] = &[CODE_SLAB_2, HISTORY_5];
+/// The state file keeps fewer Merkle anchors.
+const SPARSE_ANCHORS: &str = "sparse-anchors";
+const KNOWN: &[&str] = &[CODE_SLAB_2, HISTORY_5, SPARSE_ANCHORS];
 
 /// What the files in a datadir need.
 pub(crate) fn of_files(dir: &Path) -> Result<Vec<String>> {
@@ -38,7 +43,31 @@ pub(crate) fn of_files(dir: &Path) -> Result<Vec<String>> {
             version => bail!("the chain history has the unknown version {version}"),
         }
     }
+    if has_sparse_anchors(&dir.join(ETHREXDB_STATE_FILENAME))? {
+        needs.push(SPARSE_ANCHORS.to_owned());
+    }
     Ok(needs)
+}
+
+/// Whether one of the two root pages says so. A file that was just created may have only the first.
+fn has_sparse_anchors(path: &Path) -> Result<bool> {
+    let mut file = match File::open(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        file => file?,
+    };
+    for page in 0..2 {
+        // The features of a root page follow its checksum.
+        file.seek(SeekFrom::Start(page * PAGE_SIZE as u64 + 20))?;
+        let mut features = [0; 4];
+        match file.read_exact(&mut features) {
+            Err(err) if err.kind() == ErrorKind::UnexpectedEof => break,
+            read => read?,
+        }
+        if u32::from_le_bytes(features) & ROOT_FEATURE_V6_SPARSE_ANCHORS != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The first bytes of a file, if it exists.
@@ -109,6 +138,32 @@ mod tests {
         check(&needs)?;
         assert!(version(&[6, 0, 0, 0]).is_err());
         assert!(version(&[4]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_state_says_what_it_needs() -> Result<()> {
+        use ethrexdb::{AnchorDensity, BlockId, Config, Database, EMPTY_TRIE_HASH, H256};
+        for (density, expected) in [
+            (AnchorDensity::Dense, vec![]),
+            (AnchorDensity::Sparse, vec![SPARSE_ANCHORS]),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join(ETHREXDB_STATE_FILENAME);
+            let store = std::sync::Arc::new(ethrexdb::PosixFileStore::create_new(&path)?);
+            let genesis = BlockId {
+                number: 0,
+                hash: H256([1; 32]),
+                state_root: EMPTY_TRIE_HASH,
+            };
+            let config = Config::default().cache_bytes(1 << 20);
+            drop(Database::create_v6_with_anchor_density(
+                store, config, genesis, density,
+            )?);
+            let needs = of_files(dir.path())?;
+            assert_eq!(needs, expected);
+            check(&needs)?;
+        }
         Ok(())
     }
 
