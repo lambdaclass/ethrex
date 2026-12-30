@@ -33,7 +33,7 @@ use ethrex_common::{
 use ethrex_crypto::NativeCrypto;
 use spawned_concurrency::{error::ActorError, tasks::ActorRef};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant, SystemTime},
 };
@@ -108,6 +108,8 @@ struct HeaderPeerBackoff {
     generation: u64,
     failures: u32,
     cooldown_until: Instant,
+    /// Whether it is only for headers that others do not agree with.
+    disputed: bool,
 }
 
 impl HeaderPeerBackoff {
@@ -116,6 +118,7 @@ impl HeaderPeerBackoff {
             generation: 0,
             failures: 0,
             cooldown_until: now,
+            disputed: false,
         }
     }
 
@@ -132,6 +135,7 @@ impl HeaderPeerBackoff {
         }
         self.generation = self.generation.saturating_add(1);
         self.failures = self.failures.saturating_add(1);
+        self.disputed = false;
         let backoff_secs = match self.failures {
             1 => 5,
             2 => 15,
@@ -149,6 +153,7 @@ impl HeaderPeerBackoff {
     fn record_wrong_headers(&mut self, now: Instant, cooldown: Duration) {
         self.generation = self.generation.saturating_add(1);
         self.failures = self.failures.saturating_add(1);
+        self.disputed = cooldown == DISPUTED_HEADERS_COOLDOWN;
         if let Some(until) = now.checked_add(cooldown) {
             self.cooldown_until = until;
         }
@@ -362,10 +367,10 @@ impl HeaderLoads {
         });
     }
 
-    /// Lets every peer be asked again, after the decision which headers are wrong was a wrong one.
+    /// Lets peers be asked again whose headers were only disputed, as the others may have been wrong.
     pub(crate) fn forgive(&self) {
         self.with(|loads| {
-            for backoff in loads.backoffs.values_mut() {
+            for backoff in loads.backoffs.values_mut().filter(|b| b.disputed) {
                 backoff.failures = 0;
                 backoff.cooldown_until = Instant::now();
             }
@@ -606,6 +611,8 @@ pub(crate) struct LinkedHeaders {
     /// Whether at least two peers have the same header after the parent, but another parent, and more of
     /// them than have a child of the parent.
     pub(crate) parent_refuted: bool,
+    /// Whether some peer has a child of the parent.
+    pub(crate) parent_supported: bool,
 }
 
 /// Picks a version of every slot so that they form a chain from `parent` to `end`, where these are
@@ -1272,7 +1279,7 @@ impl PeerHandler {
         // From the last one back, until one has a successor from a peer that did not send it itself.
         let mut decided = if agreed || accept_all { picks.len() } else { 0 };
         if decided == 0 {
-            let mut after: Vec<H256> = Vec::new();
+            let mut after: HashSet<H256> = HashSet::new();
             for (index, (slot, pick)) in slots.iter().zip(&picks).enumerate().rev() {
                 let Some(version) = slot.versions.get(*pick) else {
                     break;
@@ -1311,6 +1318,7 @@ impl PeerHandler {
             headers,
             complete,
             parent_refuted,
+            parent_supported: !picks.is_empty(),
         })
     }
 

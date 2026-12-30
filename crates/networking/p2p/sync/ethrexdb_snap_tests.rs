@@ -4324,6 +4324,44 @@ async fn headers_arrive_from_very_few_peers() {
     }
 }
 
+/// The only peer was on another chain, its headers were stored, and it is gone. The only one there now
+/// is right, also if nobody confirms it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headers_of_a_peer_that_is_gone_do_not_stop_the_next_one() {
+    let now = current_unix_time();
+    let (chain, other) = (
+        LongChain::new("", now).await,
+        LongChain::new("other", now).await,
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = chain.open_client(dir.path()).await;
+    let stored = || store.staged_canonical_tip().map_or(0, |(number, _)| number);
+    {
+        let mut net = LongChain::connect(&store, 51, &[(&other.store, None)]).await;
+        let download = super::snap_sync::download_history(&mut net.peers, &store, &chain.head);
+        let enough = async {
+            while stored() < 100 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            ended = download => panic!("{ended:?}"),
+            _ = enough => {}
+        }
+    }
+    let wrong = store.staged_canonical_tip().expect("headers");
+    assert_eq!(other.hashes[wrong.0 as usize - 1], wrong);
+
+    let mut net = LongChain::connect(&store, 55, &[(&chain.store, None)]).await;
+    let download = super::snap_sync::download_history(&mut net.peers, &store, &chain.head);
+    let hashes = tokio::time::timeout(Duration::from_secs(90), download)
+        .await
+        .expect("it ends")
+        .expect("headers");
+    let expected: Vec<_> = chain.hashes.iter().map(|(_, hash)| *hash).collect();
+    assert_eq!(hashes, expected);
+}
+
 /// A head that nobody has, as after a reorg, says nothing against the headers below it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_head_that_is_gone_does_not_cost_the_other_headers() {
