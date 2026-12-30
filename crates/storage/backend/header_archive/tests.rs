@@ -11,7 +11,7 @@ use ethrex_rlp::encode::RLPEncode;
 use crate::api::tables::{BLOCK_NUMBERS, CANONICAL_BLOCK_HASHES, HEADERS};
 use crate::api::{StorageBackend, StorageReadView};
 use crate::backend::pure_rust_history::{
-    ArchiveOptions, CHAIN_HISTORY_SUBDIR, EthrexDbChainHistory, HistorySnapshot,
+    ArchiveOptions, ArchiveStage, CHAIN_HISTORY_SUBDIR, EthrexDbChainHistory, HistorySnapshot,
     scrub_pure_rust_history,
 };
 use crate::backend::pure_rust_index::MAX_OPEN_ARCHIVES;
@@ -323,6 +323,15 @@ fn buckets_with_too_many_hashes_that_look_the_same_are_refused() {
     assert!(!super::is_searchable([2, 1].into_iter()));
 }
 
+#[cfg(target_os = "linux")]
+fn open_archives(all: &[PathBuf]) -> usize {
+    let descriptors = std::fs::read_dir("/proc/self/fd").unwrap();
+    descriptors
+        .filter_map(|fd| std::fs::read_link(fd.unwrap().path()).ok())
+        .filter(|path| all.contains(path))
+        .count()
+}
+
 /// More archives than the pool keeps open.
 #[test]
 fn a_scan_over_many_archives_finds_everything() {
@@ -335,6 +344,20 @@ fn a_scan_over_many_archives_finds_everything() {
         fill(&db, &mut model, at * 20..at * 20 + 10);
         assert_eq!(archive(&db, at * 20 + 10), 10);
     }
+    #[cfg(target_os = "linux")]
+    {
+        // A job does not open them all at once either.
+        let path = dir.path().to_owned();
+        db.on_archive(Box::new(move |stage| {
+            if stage == ArchiveStage::Built {
+                let open = open_archives(&archives(&path));
+                assert!(open <= MAX_OPEN_ARCHIVES, "{open}");
+            }
+            Ok(())
+        }));
+        fill(&db, &mut model, count * 20..count * 20 + 10);
+        assert_eq!(archive(&db, count * 20 + 10), 10);
+    }
     model.check(db.begin_read().unwrap().as_ref(), "many archives");
     #[cfg(target_os = "linux")]
     {
@@ -342,12 +365,8 @@ fn a_scan_over_many_archives_finds_everything() {
         let mut scan = view.prefix_iterator(HEADERS, b"").unwrap();
         assert!(scan.next().is_some());
         let all = archives(dir.path());
-        assert_eq!(all.len() as u64, count);
-        let descriptors = std::fs::read_dir("/proc/self/fd").unwrap();
-        let open = descriptors
-            .filter_map(|fd| std::fs::read_link(fd.unwrap().path()).ok())
-            .filter(|path| all.contains(path))
-            .count();
+        assert_eq!(all.len() as u64, count + 1);
+        let open = open_archives(&all);
         assert_eq!(open, MAX_OPEN_ARCHIVES);
     }
 }
@@ -441,40 +460,227 @@ fn blocks_go_on_while_headers_are_archived() {
     let db = open(dir.path());
     let mut model = Model::default();
     let chain = fill(&db, &mut model, 0..3_000);
-    let done = AtomicBool::new(false);
-    let written = std::thread::scope(|scope| {
-        let archiver = scope.spawn(|| {
-            let blocks = archive(&db, 2_900);
-            done.store(true, Ordering::Release);
-            blocks
-        });
+    // The writer starts once the job has its view, and the job publishes once the writer has overtaken
+    // it. A panic on one side drops the channel and ends the other.
+    let (started, wait_for_start) = std::sync::mpsc::sync_channel(1);
+    let (written, wait_for_rows) = std::sync::mpsc::sync_channel::<()>(1);
+    let wait_for_rows = std::sync::Mutex::new(wait_for_rows);
+    db.on_archive(Box::new(move |stage| {
+        match stage {
+            ArchiveStage::ViewTaken => started.send(()).unwrap(),
+            ArchiveStage::Built => wait_for_rows.lock().unwrap().recv().unwrap(),
+            _ => {}
+        }
+        Ok(())
+    }));
+    std::thread::scope(|scope| {
+        let archiver = scope.spawn(|| archive(&db, 2_900));
+        wait_for_start.recv().unwrap();
         // Also flushes, which would merge runs of these tables, and changes of old blocks.
-        let mut at = 3_000;
-        while !done.load(Ordering::Acquire) || at < 4_000 {
+        for at in (3_000..5_000).step_by(10) {
             fill(&db, &mut model, at..at + 10);
             if at % 200 == 0 {
                 db.flush().unwrap();
                 let old = (at % 2_800) as usize;
-                if model.0[HEADERS].contains_key(&chain[old].encode_to_vec()) {
-                    model.delete(&db, HEADERS, &chain[old].encode_to_vec());
-                }
+                model.delete(&db, HEADERS, &chain[old].encode_to_vec());
                 let number = (old as u64 + 1).to_le_bytes().to_vec();
                 let other = H256::repeat_byte(at as u8).encode_to_vec();
                 model.put(&db, vec![(CANONICAL_BLOCK_HASHES, number, other)]);
             }
-            at += 10;
+            if at == 4_000 {
+                model.check(db.begin_read().unwrap().as_ref(), "before the publication");
+                written.send(()).unwrap();
+            }
         }
         assert_eq!(archiver.join().unwrap(), 2_900);
-        at
     });
     model.check(db.begin_read().unwrap().as_ref(), "written meanwhile");
     // The tables merge again.
-    fill(&db, &mut model, written..written + 1_000);
+    fill(&db, &mut model, 5_000..6_000);
     db.flush().unwrap();
     model.check(db.begin_read().unwrap().as_ref(), "merged");
     db.scrub_history_records().unwrap();
     drop(db);
     model.check(open(dir.path()).begin_read().unwrap().as_ref(), "opened");
+}
+
+type Shared = (EthrexDbChainHistory, std::sync::Mutex<Model>);
+
+fn delete_range(
+    db: &EthrexDbChainHistory,
+    model: &mut Model,
+    table: &'static str,
+    from: &[u8],
+    to: &[u8],
+) {
+    let mut tx = db.begin_write().unwrap();
+    tx.delete_range(table, from, to).unwrap();
+    tx.commit().unwrap();
+    let rows = model.0.get_mut(table).unwrap();
+    rows.retain(|key, _| key.as_slice() < from || key.as_slice() >= to);
+}
+
+fn clear(db: &EthrexDbChainHistory, model: &mut Model, table: &'static str) {
+    db.clear_table(table).unwrap();
+    model.0.remove(table);
+}
+
+/// Whatever happens to the tables between the view and the publication holds after it, also after a
+/// restart and after the next job.
+#[test]
+fn a_change_at_any_point_of_a_job_stays() {
+    type Change = fn(&EthrexDbChainHistory, &mut Model, &Path, &[H256]);
+    // Whether the job still publishes.
+    let changes: [(&str, bool, Change); 6] = [
+        ("rows", true, |db, model, _, chain| {
+            fill(db, model, 1_000..1_100);
+            model.delete(db, HEADERS, &chain[40].encode_to_vec());
+            model.delete(db, BLOCK_NUMBERS, &chain[41].encode_to_vec());
+            db.flush().unwrap();
+            model.delete(db, CANONICAL_BLOCK_HASHES, &42u64.to_le_bytes());
+        }),
+        ("a deleted range", true, |db, model, _, chain| {
+            let from = chain[300].min(chain[301]).encode_to_vec();
+            let to = chain[300].max(chain[301]).encode_to_vec();
+            delete_range(db, model, HEADERS, &from, &to);
+            db.flush().unwrap();
+        }),
+        ("one table cleared", false, |db, model, _, _| {
+            clear(db, model, BLOCK_NUMBERS);
+        }),
+        ("all tables cleared", false, |db, model, _, _| {
+            for table in [HEADERS, BLOCK_NUMBERS, CANONICAL_BLOCK_HASHES] {
+                clear(db, model, table);
+            }
+            fill(db, model, 0..100);
+        }),
+        ("a checkpoint", true, |db, model, dir, _| {
+            let copy = dir.join("copy");
+            db.create_checkpoint(&copy).unwrap();
+            model.check(open(&copy).begin_read().unwrap().as_ref(), "checkpoint");
+            std::fs::remove_dir_all(copy).unwrap();
+        }),
+        // The second one would find the merges going on if the first one had ended the pause.
+        ("other jobs", true, |db, _, _, _| {
+            assert_eq!((archive(db, 900), archive(db, 900)), (0, 0));
+        }),
+    ];
+    for (name, publishes, change) in changes {
+        for at in [ArchiveStage::ViewTaken, ArchiveStage::Built] {
+            let context = format!("{name}, {at:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            let db = open(dir.path());
+            let mut model = Model::default();
+            let chain = fill(&db, &mut model, 0..1_000);
+            assert_eq!(archive(&db, 150), 150);
+            let shared: std::sync::Arc<Shared> = std::sync::Arc::new((db, model.into()));
+            let weak = std::sync::Arc::downgrade(&shared);
+            let path = elsewhere.path().to_owned();
+            let done = AtomicBool::new(false);
+            shared.0.on_archive(Box::new(move |stage| {
+                if stage == at && !done.swap(true, Ordering::AcqRel) {
+                    let shared = weak.upgrade().unwrap();
+                    change(&shared.0, &mut shared.1.lock().unwrap(), &path, &chain);
+                }
+                Ok(())
+            }));
+            let (db, model) = &*shared;
+            assert_eq!(archive(db, 900) > 0, publishes, "{context}");
+            let mut model = model.lock().unwrap();
+            model.check(db.begin_read().unwrap().as_ref(), &context);
+            db.flush().unwrap();
+            fill(db, &mut model, 2_000..2_400);
+            archive(db, 2_300);
+            db.flush().unwrap();
+            model.check(db.begin_read().unwrap().as_ref(), &context);
+            db.scrub_history_records().unwrap();
+            let copy = tempfile::tempdir().unwrap();
+            copy_dir(dir.path(), copy.path());
+            model.check(open(copy.path()).begin_read().unwrap().as_ref(), &context);
+        }
+    }
+}
+
+/// An error after the publication, and then changes that the index has and the manifest does not. The
+/// manifest still names the new files, so they have to be there after a crash.
+#[test]
+fn files_that_a_manifest_names_outlive_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut model = Model::default();
+    fill(&db, &mut model, 0..1_000);
+    let shared: std::sync::Arc<Shared> = std::sync::Arc::new((db, model.into()));
+    let weak = std::sync::Arc::downgrade(&shared);
+    shared.0.on_archive(Box::new(move |stage| {
+        match stage {
+            ArchiveStage::Published => return Err(StoreError::Custom("after the manifest".into())),
+            ArchiveStage::Failed => {
+                let shared = weak.upgrade().unwrap();
+                let mut model = shared.1.lock().unwrap();
+                for table in [HEADERS, BLOCK_NUMBERS, CANONICAL_BLOCK_HASHES] {
+                    clear(&shared.0, &mut model, table);
+                }
+                fill(&shared.0, &mut model, 5_000..5_010);
+            }
+            _ => {}
+        }
+        Ok(())
+    }));
+    let (db, model) = &*shared;
+    let error = archive_result(db, 900).unwrap_err().to_string();
+    assert!(error.contains("after the manifest"), "{error}");
+    let model = model.lock().unwrap();
+    // As a crash leaves it, and what a crash during the recovery from it leaves.
+    let image = tempfile::tempdir().unwrap();
+    copy_dir(dir.path(), image.path());
+    for round in ["first", "second", "third"] {
+        let context = format!("{round} start after the crash");
+        let next = tempfile::tempdir().unwrap();
+        let db = open(image.path());
+        model.check(db.begin_read().unwrap().as_ref(), &context);
+        copy_dir(image.path(), next.path());
+        model.check(open(next.path()).begin_read().unwrap().as_ref(), &context);
+        db.flush().unwrap();
+    }
+    db.flush().unwrap();
+    model.check(db.begin_read().unwrap().as_ref(), "the same process");
+}
+
+#[test]
+fn tables_with_different_archives_keep_deleted_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut model = Model::default();
+    let chain = fill(&db, &mut model, 0..100);
+    assert_eq!(archive(&db, 100), 100);
+    clear(&db, &mut model, CANONICAL_BLOCK_HASHES);
+    let from = chain[50].encode_to_vec();
+    let to = [&from[..], &[0]].concat();
+    delete_range(&db, &mut model, HEADERS, &from, &to);
+    fill(&db, &mut model, 100..200);
+    assert_eq!(archive(&db, 200), 0);
+    model.check(db.begin_read().unwrap().as_ref(), "a deleted header");
+    db.flush().unwrap();
+    drop(db);
+    model.check(open(dir.path()).begin_read().unwrap().as_ref(), "opened");
+}
+
+/// A short value is stored in the table itself, as all rows of an archive seem to be.
+#[test]
+fn a_short_value_for_an_archived_header_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut model = Model::default();
+    let chain = fill(&db, &mut model, 0..100);
+    assert_eq!(archive(&db, 100), 100);
+    let key = chain[50].encode_to_vec();
+    model.put(&db, vec![(HEADERS, key, b"short".to_vec())]);
+    fill(&db, &mut model, 100..200);
+    assert_eq!(archive(&db, 200), 100);
+    model.check(db.begin_read().unwrap().as_ref(), "short");
+    db.flush().unwrap();
+    assert_eq!(archives(dir.path()).len(), 2);
 }
 
 fn files(dir: &Path) -> Vec<PathBuf> {

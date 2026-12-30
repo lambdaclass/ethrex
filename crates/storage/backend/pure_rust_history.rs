@@ -73,6 +73,7 @@ use crate::backend::pure_rust_index::{
 };
 use crate::error::StoreError;
 use crate::store::{HistoryLockGuard, acquire_history_lock_guard};
+use ethrex_crypto::keccak::keccak_hash;
 
 /// Subdirectory inside `<datadir>` holding pure-Rust segments, WALs, and manifest.
 pub const CHAIN_HISTORY_SUBDIR: &str = "chain_history";
@@ -2695,6 +2696,8 @@ struct PureRustHistoryInner {
     active_snapshots: AtomicUsize,
     /// Whether header archives are being built. The runs of their tables do not merge meanwhile.
     archiving: AtomicBool,
+    #[cfg(test)]
+    pub(super) archive_hook: std::sync::OnceLock<ArchiveHook>,
     /// Lifetime-scoped exclusive datadir lock guard attached by `Store::open_with_config`, kept
     /// last so `ethrex.lock` is released only after the inner files, writer, and `LOCK` guard drop.
     exclusive_datadir_lock: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
@@ -2704,11 +2707,14 @@ struct PureRustHistoryInner {
 pub(super) const ARCHIVE_IDS: u64 = 1 << 20;
 /// How many rows a build reads between looks at whether it should stop.
 const ROWS_PER_STOP_CHECK: usize = 1 << 14;
+/// Archives that go into the next one at most. Their files stay open meanwhile.
+const MAX_ABSORBED: usize = 16;
 
 /// How [`EthrexDbChainHistory::archive_headers_with`] goes about it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ArchiveOptions {
-    /// Blocks per file at most. Takes up to 100 bytes of memory for each.
+    /// Blocks per file at most. Takes 88 bytes of memory for each, and somewhat more while a file is
+    /// written. The whole chain takes 3 bits per block.
     pub(crate) window: usize,
     pub(crate) threads: usize,
 }
@@ -2734,7 +2740,26 @@ struct HeaderArchives {
     replaced: [(Runs, Runs); 3],
     files: Vec<(SstMeta, SstFileIdentity)>,
     blocks: usize,
+    /// Set before a manifest that names the files may replace the old one. From then on only the
+    /// reclaimer may remove them: whether an error came before or after does not show in the index.
+    may_be_published: AtomicBool,
 }
+
+/// Where a test can act while headers are archived, and make the job fail.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ArchiveStage {
+    /// The view is taken, nothing is written.
+    ViewTaken,
+    /// The files are written, no manifest names them.
+    Built,
+    /// The manifest and the durable mark are written, under the lock for writes.
+    Published,
+    /// The job failed and lets go of the lock.
+    Failed,
+}
+#[cfg(test)]
+pub(super) type ArchiveHook = Box<dyn Fn(ArchiveStage) -> Result<(), StoreError> + Send + Sync>;
 
 impl HeaderArchives {
     /// Puts the archives in the place of the runs that they were built from. Rows that came
@@ -2774,7 +2799,7 @@ impl<'a> Archiving<'a> {
     fn begin(flag: &'a AtomicBool) -> Option<Self> {
         flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
-            .then_some(Self(flag))
+            .then(|| Self(flag))
     }
 }
 
@@ -3464,6 +3489,8 @@ impl EthrexDbChainHistory {
                 index_rows_written: Default::default(),
                 active_snapshots: AtomicUsize::new(0),
                 archiving: AtomicBool::new(false),
+                #[cfg(test)]
+                archive_hook: Default::default(),
                 exclusive_datadir_lock: std::sync::OnceLock::new(),
             }),
         };
@@ -4280,6 +4307,9 @@ impl PureRustHistoryInner {
         //    CRITICAL: on error here, `renameat` may have already succeeded (e.g., if the
         //    post-rename `fsync_dir` or attachment check failed). NEVER unlink `new_wal_name`
         //    or `created_sst_files` because the published `manifest.bin` already references them!
+        if let Some(archives) = archives.filter(|_| archived) {
+            archives.may_be_published.store(true, Ordering::Release);
+        }
         let published_manifest_id = match self.history_dir.publish_verified_temp_file(
             "manifest.bin.tmp",
             "manifest.bin",
@@ -4347,6 +4377,11 @@ impl PureRustHistoryInner {
             }
         };
         writer.last_durable_identity = durable_id;
+        #[cfg(test)]
+        if archived {
+            writer.pending_segment_reclaim = true;
+            self.archive_stage(ArchiveStage::Published)?;
+        }
 
         // 5. Mark `pending_segment_reclaim = true` BEFORE superseded-WAL or dead-segment/SST
         //    cleanup so any transient error retries ALL cleanups on the next clean `flush()`.
@@ -4400,11 +4435,13 @@ impl PureRustHistoryInner {
             let archives = tbl.runs.partition_point(|run| !run.is_archive());
             tbl.runs.split_at(archives)
         });
+        // Only their blocks: an open archive keeps its file open.
         let mut archives = Vec::new();
         for file in runs[2].1.iter().flat_map(|run| &run.files) {
-            archives.push(self.ssts.archive(file)?);
+            let archive = self.ssts.archive(file)?;
+            archives.push((file, archive.first()..archive.end()));
         }
-        let first = archives.iter().map(|archive| archive.end()).max();
+        let first = archives.iter().map(|(_, blocks)| blocks.end).max();
         let first = first.unwrap_or(0);
 
         let number_of = |key: &[u8]| <[u8; 8]>::try_from(key).ok().map(u64::from_le_bytes);
@@ -4428,22 +4465,26 @@ impl PureRustHistoryInner {
             let ids = runs.map(|(_, archives)| archives.get(at).map(|run| run.files[0].sst_id));
             ids[0].is_some() && ids[0] == ids[1] && ids[1] == ids[2]
         };
-        let mut absorbed = 0;
+        let mut absorbed = Vec::new();
         let mut from = blocks.start;
-        while let Some(archive) = archives.get(absorbed)
-            && archive.end() == from
-            && from - archive.first() <= blocks.end - from
-            && blocks.end - archive.first() <= window as u64
-            && is_in_all(absorbed)
+        while let Some((file, archive)) = archives.get(absorbed.len())
+            && absorbed.len() < MAX_ABSORBED
+            && archive.end == from
+            && from - archive.start <= blocks.end - from
+            && blocks.end - archive.start <= window as u64
+            && is_in_all(absorbed.len())
         {
-            from = archive.first();
-            absorbed += 1;
+            from = archive.start;
+            absorbed.push(self.ssts.archive(file)?);
         }
         let deletes_ranges = runs
             .iter()
             .any(|(newer, _)| newer.iter().any(|run| !run.range_deletes.is_empty()));
-        for absorbed in [absorbed, 0] {
-            if absorbed < archives.len() && deletes_ranges {
+        for archives in [&absorbed[..], &[]] {
+            let absorbed = archives.len();
+            // The tables need not have the same archives: one of them can have been cleared.
+            let some_stay = runs.iter().any(|(_, all)| all.len() > absorbed);
+            if some_stay && deletes_ranges {
                 tracing::warn!("Ranges of headers were deleted, the others stay as they are");
                 return Ok(None);
             }
@@ -4455,7 +4496,7 @@ impl PureRustHistoryInner {
             });
             let built = self.write_header_archives(
                 sources,
-                &archives[..absorbed],
+                archives,
                 from..blocks.end,
                 window,
                 stop,
@@ -4584,7 +4625,11 @@ impl PureRustHistoryInner {
                     {
                         Record::Segment(record)
                     }
-                    SstEntry::Inline(_) if archive_of(first + at as u64).is_some() => {
+                    // Short values in the tables look the same. Only the archived header has this hash.
+                    SstEntry::Inline(header)
+                        if archive_of(first + at as u64).is_some()
+                            && keccak_hash(&header) == chain[at].hash.0 =>
+                    {
                         Record::Archived
                     }
                     _ => continue,
@@ -4698,7 +4743,13 @@ impl PureRustHistoryInner {
             replaced,
             files,
             blocks: count,
+            may_be_published: AtomicBool::new(false),
         }))
+    }
+
+    #[cfg(test)]
+    fn archive_stage(&self, stage: ArchiveStage) -> Result<(), StoreError> {
+        self.archive_hook.get().map_or(Ok(()), |hook| hook(stage))
     }
 
     fn reclaim_dead_sealed_segments(
@@ -4820,6 +4871,12 @@ impl PureRustHistoryInner {
 }
 
 impl EthrexDbChainHistory {
+    /// Act while headers are archived. Can be set once.
+    #[cfg(test)]
+    pub(super) fn on_archive(&self, hook: ArchiveHook) {
+        assert!(self.inner.archive_hook.set(hook).is_ok());
+    }
+
     /// The number after the one of the last block in a header archive.
     pub(super) fn headers_archived_to(&self) -> Result<u64, StoreError> {
         let view = self.read_view()?;
@@ -4865,8 +4922,11 @@ impl EthrexDbChainHistory {
                 .ok_or_else(|| StoreError::Custom("SST id overflow".to_string()))?;
             (self.read_view()?, first_id)
         };
+        #[cfg(test)]
+        inner.archive_stage(ArchiveStage::ViewTaken)?;
         let ids = next_id..next_id + ARCHIVE_IDS;
         let mut names = Vec::new();
+        let mut may_be_published = false;
         let archived = (|| {
             let threads = rayon::ThreadPoolBuilder::new()
                 .num_threads(options.threads)
@@ -4884,13 +4944,16 @@ impl EthrexDbChainHistory {
             if next_id > ids.end {
                 return Err(StoreError::Custom("too many files of headers".to_string()));
             }
+            #[cfg(test)]
+            inner.archive_stage(ArchiveStage::Built)?;
             crash_point!(HeaderArchiveBeforePublish, Some(end), || format!(
                 "files={}",
                 names.len()
             ));
             let mut writer = lock()?;
-            let published = inner.compact_manifest_evicting(&mut writer, false, Some(&built))?;
-            Ok(if published { built.blocks } else { 0 })
+            let published = inner.compact_manifest_evicting(&mut writer, false, Some(&built));
+            may_be_published = built.may_be_published.load(Ordering::Acquire);
+            Ok(if published? { built.blocks } else { 0 })
         })();
         if matches!(archived, Ok(blocks) if blocks > 0) {
             crash_point!(HeaderArchiveAfterPublish, Some(end), || format!(
@@ -4898,17 +4961,10 @@ impl EthrexDbChainHistory {
                 names.len()
             ));
         } else {
-            let writer = lock()?;
-            // Only a restart tells what the manifest says if the writer does not know. And an error
-            // after the publication changes nothing about it.
-            let published = inner
-                .index
-                .read()
-                .map(|index| collect_referenced_ssts(&index));
-            if writer.check_not_poisoned().is_ok()
-                && let Ok(published) = published
-                && !published.keys().any(|sst_id| ids.contains(sst_id))
-            {
+            #[cfg(test)]
+            inner.archive_stage(ArchiveStage::Failed)?;
+            // No manifest has ever named the files then. Otherwise the reclaimer takes care of them.
+            if !may_be_published {
                 for sst_id in ids.start..next_id {
                     inner.ssts.evict_sst(sst_id);
                 }
