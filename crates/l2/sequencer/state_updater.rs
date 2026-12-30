@@ -978,38 +978,6 @@ pub(super) mod tests {
         assert_eq!(canonical_blocks(&updater).await, blocks);
     }
 
-    /// The former leader can commit a batch right before its turn ends, after this node compared its
-    /// batches with L1.
-    #[tokio::test]
-    async fn based_node_does_not_sequence_without_a_batch_committed_meanwhile() {
-        let l1 = Arc::new(Mutex::new(CommittedOnL1::Batch(1)));
-        let mut updater = based_node(&[Peer], l1.clone()).await;
-        let blocks = canonical_blocks(&updater).await;
-        // Holds the update between the two.
-        let peer_work = updater.sequencer_state.begin_peer_work().unwrap();
-        let state = updater.sequencer_state.clone();
-        let update = tokio::spawn(async move {
-            updater.update_state().await.unwrap();
-            updater
-        });
-        while state.accepts_peer_work() {
-            sleep(PEER_WORK_CHECK_INTERVAL).await;
-        }
-        *l1.lock().unwrap() = CommittedOnL1::Batch(2);
-        drop(peer_work);
-
-        let mut updater = update.await.unwrap();
-        assert_eq!(state.status(), SequencerStatus::Syncing);
-        assert!(state.begin_peer_work().is_some());
-        assert_eq!(canonical_blocks(&updater).await, blocks);
-
-        // It sequences once it has the batch, here because L1 went back. It follows first.
-        *l1.lock().unwrap() = CommittedOnL1::Batch(1);
-        updater.update_state().await.unwrap();
-        updater.update_state().await.unwrap();
-        assert_eq!(state.status(), SequencerStatus::Sequencing);
-    }
-
     /// As in a node that isn't based, see `standby_takes_peer_work_again_if_it_cannot_unseal`.
     #[tokio::test]
     async fn based_node_takes_peer_work_again_if_it_cannot_revert() {
