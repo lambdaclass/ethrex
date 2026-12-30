@@ -153,6 +153,10 @@ fn audit(path: &Path) -> Result<Checkpoint> {
     timed("checked state pages and root", || Ok(db.scrub_all_pages()?))?;
     #[cfg(all(feature = "datadir", target_os = "linux"))]
     timed("compared stored hashes", || Ok(audit_hashes(path, &db)?))?;
+    #[cfg(not(all(feature = "datadir", target_os = "linux")))]
+    eprintln!(
+        "clone: this build does not compare the hashes stored next to accounts and slots, `ethrex clone` on Linux does"
+    );
     let head = db.durable_head().block;
     Ok(Checkpoint {
         block_number: head.number,

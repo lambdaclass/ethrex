@@ -801,6 +801,9 @@ async fn hostile_snapshots_change_nothing() {
     assert!(!chain.path("from-names").exists());
 }
 
+/// What a download writes into the lock of its staging directory.
+const LOCK_TEXT: &str = "Made by ethrex clone download, version 1. It deletes this directory.\n";
+
 /// Change a hash that is stored next to the accounts, in a page that gets a valid checksum again. The check
 /// of all pages and of the root does not find it.
 fn forge_hash(path: &Path) {
@@ -993,7 +996,7 @@ async fn interrupted_downloads_continue() {
 
     // A crash right after publishing leaves only the archive to remove.
     fs::create_dir_all(&archive).unwrap();
-    fs::write(staging.join("lock"), "").unwrap();
+    fs::write(staging.join("lock"), LOCK_TEXT).unwrap();
     let private = fs::Permissions::from_mode(0o700);
     fs::set_permissions(&staging, private.clone()).unwrap();
     failed(
@@ -1051,7 +1054,7 @@ async fn interrupted_downloads_continue() {
     let prepare = |change: &dyn Fn(&Path)| {
         let _ = fs::remove_dir_all(&staging);
         fs::create_dir(&staging).unwrap();
-        fs::write(staging.join("lock"), "").unwrap();
+        fs::write(staging.join("lock"), LOCK_TEXT).unwrap();
         fs::set_permissions(&staging, private.clone()).unwrap();
         change(&staging);
     };
@@ -1086,20 +1089,29 @@ async fn interrupted_downloads_continue() {
     fs::create_dir(&staging).unwrap();
     fs::set_permissions(&staging, private.clone()).unwrap();
     // Nor may it be someone else's, whether the download gets anywhere or not.
-    for (name, text) in [("precious", "data"), ("lock", "data")] {
-        fs::write(staging.join(name), text).unwrap();
-        for url in ["http://127.0.0.1:1", server.as_str()] {
-            failed(
-                chain.download(url, "copy", &anchor),
-                "is in the way|not the lock",
-            );
-            assert_eq!(fs::read(staging.join(name)).unwrap(), b"data");
+    for lock in [None, Some(""), Some("data"), Some(&LOCK_TEXT[..9])] {
+        fs::write(staging.join("precious"), "data").unwrap();
+        if let Some(text) = lock {
+            fs::write(staging.join("lock"), text).unwrap();
         }
-        fs::remove_file(staging.join(name)).unwrap();
+        let before = tree(&staging);
+        for url in ["http://127.0.0.1:1", server.as_str()] {
+            failed(chain.download(url, "copy", &anchor), "is in the way");
+            assert_eq!(tree(&staging), before);
+        }
+        let _ = fs::remove_file(staging.join("lock"));
     }
+    fs::remove_file(staging.join("precious")).unwrap();
+    // One that was killed while it made the lock is no obstacle.
+    fs::write(staging.join("lock"), &LOCK_TEXT[..9]).unwrap();
+    let nothing = respond(|_| None);
+    failed(chain.download(&nothing, "copy", &anchor), "404");
+    assert!(!staging.exists());
+    fs::create_dir(&staging).unwrap();
+    fs::set_permissions(&staging, private.clone()).unwrap();
 
     // Starting over on request.
-    fs::write(staging.join("lock"), "").unwrap();
+    fs::write(staging.join("lock"), LOCK_TEXT).unwrap();
     fs::create_dir_all(staging.join("archive")).unwrap();
     fs::write(staging.join("manifest"), "ab".repeat(32)).unwrap();
     let args = [&anchor[..], &["--discard-partial"]].concat();
@@ -1394,7 +1406,7 @@ async fn local_faults_do_not_condemn_a_snapshot() {
     let args = [&["download", &server, "local"][..], &common, &anchor].concat();
     fs::create_dir(&staging).unwrap();
     fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::write(staging.join("lock"), "").unwrap();
+    fs::write(staging.join("lock"), LOCK_TEXT).unwrap();
     fs::create_dir(staging.join("build")).unwrap();
     fs::write(staging.join("build/file"), "").unwrap();
     fs::set_permissions(staging.join("build"), fs::Permissions::from_mode(0o500)).unwrap();
@@ -1521,7 +1533,7 @@ async fn signed_snapshots_are_used_as_they_are() {
     let stray = staging.join("archive/chain_history/seg-009999.dat");
     fs::create_dir_all(stray.parent().unwrap()).unwrap();
     fs::write(&stray, b"stray").unwrap();
-    fs::write(staging.join("lock"), "").unwrap();
+    fs::write(staging.join("lock"), LOCK_TEXT).unwrap();
     fs::write(staging.join("archive/ethrex_storage_meta.json"), b"{}").unwrap();
     fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(staging.join("manifest"), manifest.trim()).unwrap();

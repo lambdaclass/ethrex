@@ -40,7 +40,7 @@ use source::{FetchError, HttpSource, Source};
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
@@ -287,6 +287,10 @@ impl Trust {
     }
 }
 
+/// What the lock of a staging directory holds. It tells that a download made the directory, which it may
+/// delete then.
+const LOCK_TEXT: &str = "Made by ethrex clone download, version 1. It deletes this directory.\n";
+
 /// Private working directory next to the destination, held by one process at a time.
 struct Staging {
     path: PathBuf,
@@ -313,7 +317,7 @@ impl Staging {
                     "{} is not a private directory of yours",
                     path.display()
                 );
-                // A download makes the lock before anything else, and later deletes the directory.
+                // A download makes the lock before anything else.
                 ensure!(
                     path.join("lock").symlink_metadata().is_ok()
                         || fs::read_dir(&path)?.next().is_none(),
@@ -324,19 +328,14 @@ impl Staging {
             result => result.with_context(|| format!("create {}", path.display()))?,
         }
         let lock_path = path.join("lock");
-        let lock = OpenOptions::new()
+        let mut lock = OpenOptions::new()
+            .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
             .custom_flags(OFlags::NOFOLLOW.bits() as i32)
             .open(&lock_path)?;
-        // Nothing here writes to it.
-        ensure!(
-            lock.metadata()?.is_file() && lock.metadata()?.len() == 0,
-            "{} is not the lock of a download",
-            lock_path.display()
-        );
         lock.try_lock()
             .map_err(|_| anyhow!("another download into this destination is running"))?;
         // The previous holder may have deleted the directory just before the lock was taken.
@@ -345,6 +344,26 @@ impl Staging {
             (held.dev(), held.ino()) == (on_disk.dev(), on_disk.ino()),
             "another download just finished, try again"
         );
+        let mut text = Vec::new();
+        if held.is_file() {
+            (&lock)
+                .take(LOCK_TEXT.len() as u64 + 1)
+                .read_to_end(&mut text)?;
+        }
+        if text != LOCK_TEXT.as_bytes() {
+            // It is new, or a kill left it when it was. Then there is nothing else yet.
+            let is_new = held.is_file()
+                && LOCK_TEXT.as_bytes().starts_with(&text)
+                && fs::read_dir(&path)?.count() == 1;
+            ensure!(
+                is_new,
+                "{} is in the way. Its lock is not the one of a download",
+                path.display()
+            );
+            lock.write_all(&LOCK_TEXT.as_bytes()[text.len()..])?;
+            lock.sync_all()?;
+            File::open(&path)?.sync_all()?;
+        }
         Ok(Self { path, _lock: lock })
     }
 
@@ -395,11 +414,15 @@ impl Staging {
         Ok(text.lines().map(str::to_owned).collect())
     }
 
-    /// The lock goes last, as it tells the next download that the rest is not someone else's.
+    /// The lock goes last, as it tells the next download that the rest is not someone else's, and before it
+    /// the note that the destination is there already.
     fn delete(self) -> Result<()> {
         for entry in fs::read_dir(&self.path)? {
             let entry = entry?;
-            if entry.file_name() == "lock" {
+            if ["lock", "publishing"]
+                .iter()
+                .any(|name| entry.file_name() == *name)
+            {
                 continue;
             }
             if entry.file_type()?.is_dir() {
@@ -408,6 +431,7 @@ impl Staging {
                 fs::remove_file(entry.path())?;
             }
         }
+        self.remove("publishing")?;
         fs::remove_file(self.join("lock"))?;
         Ok(fs::remove_dir(&self.path)?)
     }

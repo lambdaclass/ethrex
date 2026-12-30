@@ -288,6 +288,10 @@ values from the manifest would only check internal consistency.
 
 - Pack snapshots the durable head with EthrexDB's snapshot API, audits the
   allocator, and recomputes the Ethereum state root from disk before publishing.
+  `ethrex clone` on Linux also compares the hashes that the database stores next
+  to accounts and slots. A wrong one leaves the state root as it is and spoils
+  the roots of later blocks. The standalone build does not look at them, and
+  says so: check its files with `ethrex clone verify` before a node uses them.
 - Version 1 stores ordered 8 MiB chunks with a possibly shorter final chunk.
   Each file is named by its lowercase SHA-256 digest, including the JSON
   manifest. Pack checks existing objects before reusing them. The manifest is
