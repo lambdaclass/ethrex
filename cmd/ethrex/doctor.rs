@@ -1690,6 +1690,7 @@ Max open files            1024                 1048576              files     \n
                             .to_string(),
                     ),
                     sync_mode: Some("snap".to_string()),
+                    genesis_fingerprint: None,
                 },
             )
             .unwrap();
@@ -1970,6 +1971,7 @@ Max open files            1024                 1048576              files     \n
                 chain_id: Some(1),
                 genesis_hash: None,
                 sync_mode: Some("snap".to_string()),
+                genesis_fingerprint: None,
             },
         )
         .unwrap();
@@ -2242,6 +2244,7 @@ Max open files            1024                 1048576              files     \n
                 chain_id: Some(1),
                 genesis_hash: None,
                 sync_mode: Some("snap".to_string()),
+                genesis_fingerprint: None,
             },
         )
         .unwrap();

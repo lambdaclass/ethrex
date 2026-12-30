@@ -57,6 +57,10 @@ pub struct StorageDatadirMeta {
     pub chain_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genesis_hash: Option<String>,
+    /// Fingerprint of the genesis file whose block hash is `genesis_hash`. Only set together with
+    /// that hash, so a file with this fingerprint does not need its block built to get the hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis_fingerprint: Option<String>,
 }
 
 impl StorageDatadirMeta {
@@ -67,6 +71,7 @@ impl StorageDatadirMeta {
             sync_mode: None,
             chain_id: None,
             genesis_hash: None,
+            genesis_fingerprint: None,
         }
     }
 
@@ -81,6 +86,7 @@ impl StorageDatadirMeta {
             sync_mode: identity.map(|id| id.sync_mode.to_string()),
             chain_id: identity.map(|id| id.chain_id),
             genesis_hash: identity.map(|id| format!("{:#x}", id.genesis_hash)),
+            genesis_fingerprint: None,
         }
     }
 }
@@ -3389,17 +3395,59 @@ pub fn stamp_validated_storage_meta(
         (_, mode) => mode,
     }
     .to_string();
+    let genesis_hash = Some(format!("{:#x}", validated_identity.genesis_hash));
+    // The fingerprint belongs to the recorded hash: it is dropped if that changes.
+    let genesis_fingerprint = prev
+        .as_ref()
+        .filter(|meta| meta.genesis_hash == genesis_hash)
+        .and_then(|meta| meta.genesis_fingerprint.clone());
     let desired = StorageDatadirMeta {
         backend: backend.to_string(),
         data_epoch: data_epoch.map(str::to_string),
         sync_mode: Some(effective_sync_mode),
         chain_id: Some(validated_identity.chain_id),
-        genesis_hash: Some(format!("{:#x}", validated_identity.genesis_hash)),
+        genesis_hash,
+        genesis_fingerprint,
     };
     if prev.as_ref() != Some(&desired) {
         write_storage_meta(datadir, &desired)?;
     }
     Ok(())
+}
+
+/// Records that the genesis with `fingerprint` has the block hash `genesis_hash`, for
+/// [`recorded_genesis_hash`] to find on the next startup. Does nothing if the metadata holds
+/// another genesis hash, as it does for a genesis accepted with `--skip-genesis-validation`.
+pub fn record_genesis_fingerprint(
+    lock: &DatadirLock,
+    genesis_hash: ethrex_common::H256,
+    fingerprint: ethrex_common::H256,
+) -> Result<(), StoreError> {
+    let datadir = lock.datadir();
+    let Some(mut meta) = read_storage_meta_checked(datadir)? else {
+        return Ok(());
+    };
+    let fingerprint = Some(format!("{fingerprint:#x}"));
+    if meta.genesis_hash != Some(format!("{genesis_hash:#x}"))
+        || meta.genesis_fingerprint == fingerprint
+    {
+        return Ok(());
+    }
+    meta.genesis_fingerprint = fingerprint;
+    write_storage_meta(datadir, &meta)
+}
+
+/// Block hash of the genesis with `fingerprint`, if an earlier startup recorded it. Unreadable
+/// metadata counts as not recorded: the checks that depend on it report the error.
+pub fn recorded_genesis_hash(
+    datadir: &Path,
+    fingerprint: ethrex_common::H256,
+) -> Option<ethrex_common::H256> {
+    let meta = read_storage_meta(datadir)?;
+    if meta.genesis_fingerprint? != format!("{fingerprint:#x}") {
+        return None;
+    }
+    parse_hex_h256_strict(&meta.genesis_hash?).ok()
 }
 
 /// Checks whether previously recorded post-validation boot failures have reached `max_failures`.
@@ -3951,6 +3999,66 @@ mod tests {
             genesis_hash: genesis.get_block().hash(),
             sync_mode,
         }
+    }
+
+    #[test]
+    fn genesis_hash_is_only_reused_for_the_recorded_fingerprint() {
+        let dir = temp_datadir("genesis_fingerprint");
+        let lock = DatadirLock::try_acquire(&dir).unwrap();
+        let identity = mainnet_identity("full");
+        let fingerprint = ethrex_common::H256::repeat_byte(1);
+        assert_eq!(recorded_genesis_hash(&dir, fingerprint), None);
+
+        stamp_validated_storage_meta(&lock, "rocksdb", None, &identity).unwrap();
+        assert_eq!(recorded_genesis_hash(&dir, fingerprint), None);
+
+        record_genesis_fingerprint(&lock, identity.genesis_hash, fingerprint).unwrap();
+        assert_eq!(
+            recorded_genesis_hash(&dir, fingerprint),
+            Some(identity.genesis_hash)
+        );
+        assert_eq!(
+            recorded_genesis_hash(&dir, ethrex_common::H256::repeat_byte(2)),
+            None
+        );
+
+        // Every startup stamps the metadata again, which keeps the fingerprint...
+        stamp_validated_storage_meta(&lock, "rocksdb", None, &identity).unwrap();
+        assert_eq!(
+            recorded_genesis_hash(&dir, fingerprint),
+            Some(identity.genesis_hash)
+        );
+
+        // ...unless the datadir now holds another genesis.
+        let other_genesis = ExpectedDbIdentity {
+            genesis_hash: ethrex_common::H256::repeat_byte(3),
+            ..identity
+        };
+        stamp_validated_storage_meta(&lock, "rocksdb", None, &other_genesis).unwrap();
+        assert_eq!(recorded_genesis_hash(&dir, fingerprint), None);
+        drop(lock);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// With `--skip-genesis-validation` the stored genesis can differ from the one in the file.
+    /// The file's fingerprint must not be paired with the stored hash, or the next startup would
+    /// take the two for the same genesis.
+    #[test]
+    fn fingerprint_is_not_recorded_next_to_the_hash_of_another_genesis() {
+        let dir = temp_datadir("genesis_fingerprint_out_of_band");
+        let lock = DatadirLock::try_acquire(&dir).unwrap();
+        let stored = mainnet_identity("full");
+        stamp_validated_storage_meta(&lock, "rocksdb", None, &stored).unwrap();
+        let before = read_storage_meta(&dir);
+
+        let file_hash = ethrex_common::H256::repeat_byte(3);
+        let fingerprint = ethrex_common::H256::repeat_byte(1);
+        record_genesis_fingerprint(&lock, file_hash, fingerprint).unwrap();
+
+        assert_eq!(read_storage_meta(&dir), before);
+        assert_eq!(recorded_genesis_hash(&dir, fingerprint), None);
+        drop(lock);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// A real mainnet datadir at genesis, without storage metadata.
