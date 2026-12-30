@@ -6,6 +6,7 @@
 //!    disk without re-syncing, live block execution, invalid-block rollback, and real 1-block reorg.
 
 use super::{SnapBlockSyncState, SyncDiagnostics, SyncError, snap_sync, snap2};
+use crate::snap::test_faults::{Lie, WrongAnswers, make_liar};
 use crate::{
     network::{P2PContext, serve_p2p_requests},
     peer_handler::PeerHandler,
@@ -3992,6 +3993,221 @@ async fn multi_interval_bulk_storage_resets_failure_counters_on_verified_progres
         .build_storage_hash_index(contract_hash, 3)
         .expect("hash index");
     assert_eq!(local_root, storage_root);
+}
+
+/// A chain with some state that takes many batches of headers.
+struct LongChain {
+    genesis: Genesis,
+    store: Store,
+    hashes: Vec<(u64, H256)>,
+    head: BlockHeader,
+}
+
+impl LongChain {
+    const HEAD: u64 = 240;
+    const FORK: u64 = 20;
+
+    /// Chains with the same state, which differ from block [`Self::FORK`] on unless they have the same
+    /// `name`.
+    async fn new(name: &'static str, now: u64) -> Self {
+        let genesis = load_l1_genesis_clean();
+        let code: Bytes = vec![0x60, 0x2a, 0x60, 0x00, 0x55, 0x00].into();
+        let alloc = (1u64..=256)
+            .map(|i| {
+                let account = GenesisAccount {
+                    balance: U256::from(10_000 + i),
+                    nonce: i,
+                    code: code.clone(),
+                    storage: (1u64..=8)
+                        .map(|s| (U256::from(s), U256::from(i * 100 + s)))
+                        .collect(),
+                };
+                (Address::from_low_u64_be(0xc000 + i), account)
+            })
+            .collect();
+        let mut store = Store::new("", EngineType::InMemory).expect("server store");
+        store
+            .add_initial_state(genesis.clone())
+            .await
+            .expect("server genesis");
+        let state_root = store
+            .setup_genesis_state_trie(alloc)
+            .await
+            .expect("server state");
+        let mut parent = genesis.get_block().hash();
+        let mut hashes = Vec::new();
+        let mut blocks = Vec::new();
+        for number in 1..=Self::HEAD {
+            let mut block = genesis.get_block();
+            block.header.parent_hash = parent;
+            block.header.number = number;
+            block.header.timestamp = now - (Self::HEAD - number);
+            block.header.state_root = state_root;
+            if number >= Self::FORK {
+                block.header.extra_data = Bytes::from_static(name.as_bytes());
+            }
+            block.header.hash = Default::default();
+            parent = block.hash();
+            hashes.push((number, parent));
+            blocks.push(block);
+        }
+        let head = blocks.last().expect("a head").header.clone();
+        store.add_blocks(blocks).await.expect("server blocks");
+        store
+            .forkchoice_update(hashes.clone(), Self::HEAD, parent, None, None)
+            .await
+            .expect("server forkchoice");
+        Self {
+            genesis,
+            store,
+            hashes,
+            head,
+        }
+    }
+
+    /// Runs one cycle, which returns an error where a node would start over, with these peers: the
+    /// store that each has, and what it lies about. Returns their wrong answers as well.
+    async fn sync(
+        &self,
+        store: &Store,
+        datadir: &Path,
+        first_key: u8,
+        servers: &[(&Store, Option<Lie>)],
+    ) -> (Result<(), SyncError>, Vec<Arc<WrongAnswers>>) {
+        let mut nodes = Vec::new();
+        let mut tasks = Vec::new();
+        let mut lies = Vec::new();
+        for (key, (provider, lie)) in (first_key..).zip(servers) {
+            let server = p2p_context(key, (*provider).clone());
+            server.blockchain.set_synced();
+            lies.extend(lie.map(|lie| make_liar(&server.blockchain, lie)));
+            nodes.push(server.local_node.clone());
+            tasks.push(tokio::spawn(serve_p2p_requests(server)));
+        }
+        let client = p2p_context(first_key - 1, store.clone());
+        client.blockchain.set_state_sync_needs_trie_nodes(true);
+        let initiator = RLPxInitiator::spawn(client.clone());
+        for node in nodes {
+            while tokio::net::TcpStream::connect(node.tcp_addr())
+                .await
+                .is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            initiator.initiate(node).expect("dial");
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while client.table.peer_count().await.expect("count") < servers.len() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("connect");
+        let mut peers = PeerHandler::new(client.table.clone(), initiator);
+        let diagnostics = Arc::new(RwLock::new(SyncDiagnostics::default()));
+        let sync = Box::pin(super::snap_sync::run_overlapped_snap_cycle(
+            &mut peers,
+            client.blockchain.clone(),
+            self.head.clone(),
+            store,
+            datadir,
+            &diagnostics,
+        ));
+        let result = tokio::time::timeout(Duration::from_secs(120), sync)
+            .await
+            .expect("the cycle ends");
+        for task in tasks {
+            task.abort();
+        }
+        (result, lies)
+    }
+
+    async fn open_client(&self, datadir: &Path) -> Store {
+        let mut store = open_hybrid_store(&datadir.join("db"));
+        store
+            .add_initial_state(self.genesis.clone())
+            .await
+            .expect("client genesis");
+        store
+    }
+
+    async fn assert_synced(&self, store: &Store) {
+        assert_eq!(store.get_latest_block_number().expect("latest"), Self::HEAD);
+        for (number, hash) in &self.hashes {
+            let stored = store.get_canonical_block_hash(*number).await.expect("row");
+            assert_eq!(stored, Some(*hash), "block {number}");
+        }
+        assert_eq!(
+            store.verify_inline_merkle_v2().expect("verify"),
+            Some(self.head.state_root)
+        );
+    }
+}
+
+/// Peers that send wrong headers, accounts and storage do not end the sync, nor start any of it over:
+/// one makes up headers on top of the real ones, one changes accounts and slots, and one follows
+/// another chain with the same history and state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malicious_peers_do_not_restart_the_sync() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = current_unix_time();
+    let (chain, other) = (
+        LongChain::new("", now).await,
+        LongChain::new("other", now).await,
+    );
+    let fork = LongChain::FORK as usize;
+    assert_eq!(chain.hashes[fork - 2], other.hashes[fork - 2]);
+    assert_ne!(chain.hashes[fork - 1], other.hashes[fork - 1]);
+
+    let mut servers = vec![(&chain.store, None); 7];
+    servers.push((&chain.store, Some(Lie::Headers)));
+    servers.push((&chain.store, Some(Lie::AccountsAndStorage)));
+    servers.push((&other.store, None));
+
+    // Which peers are asked is up to chance, so this goes on until each lie was told.
+    let (mut headers, mut state) = (0, 0);
+    let mut runs = 0u8;
+    while headers == 0 || state == 0 {
+        assert!(runs < 10, "{headers} and {state} wrong answers");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = chain.open_client(dir.path()).await;
+        let (result, lies) = chain
+            .sync(&store, dir.path(), 101 + runs * 12, &servers)
+            .await;
+        result.expect("no restart");
+        chain.assert_synced(&store).await;
+        // It is not asked for headers all the time.
+        assert!(lies[0].headers.load(Relaxed) < 100, "{lies:?}");
+        headers += lies[0].headers.load(Relaxed);
+        state += lies[1].accounts.load(Relaxed) + lies[1].storage.load(Relaxed);
+        runs += 1;
+    }
+}
+
+/// If a sync has to start over all the same, it keeps the accounts it has, also if headers are missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_without_the_headers_keeps_the_state() {
+    let chain = LongChain::new("", current_unix_time()).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = chain.open_client(dir.path()).await;
+    let manifest = dir
+        .path()
+        .join(super::flat_staging::FLAT_STAGING_DIR_NAME)
+        .join("manifest.bin");
+
+    // No peer has the right headers.
+    let servers = vec![(&chain.store, Some(Lie::Headers)); 8];
+    let (result, _) = chain.sync(&store, dir.path(), 141, &servers).await;
+    let err = result.expect_err("there are no headers");
+    assert!(err.is_recoverable(), "a node would stop: {err}");
+    assert_eq!(store.get_latest_block_number().expect("latest"), 0);
+    assert!(manifest.exists());
+
+    // And now none has the right accounts.
+    let servers = vec![(&chain.store, Some(Lie::Accounts)); 8];
+    let (result, _) = chain.sync(&store, dir.path(), 161, &servers).await;
+    result.expect("goes on");
+    chain.assert_synced(&store).await;
 }
 
 /// Win #1 regression test:
