@@ -151,12 +151,27 @@ fn audit(path: &Path) -> Result<Checkpoint> {
     // For format v6, which `open` requires, this includes the allocator audit and recomputes
     // the state root and every storage root from the accounts and slots on disk.
     timed("checked state pages and root", || Ok(db.scrub_all_pages()?))?;
+    #[cfg(all(feature = "datadir", target_os = "linux"))]
+    timed("compared stored hashes", || Ok(audit_hashes(path, &db)?))?;
     let head = db.durable_head().block;
     Ok(Checkpoint {
         block_number: head.number,
         block_hash: format!("0x{}", hex::encode(head.hash.0)),
         state_root: format!("0x{}", hex::encode(head.state_root.0)),
     })
+}
+
+/// Compare the hashes that the database keeps next to accounts and slots. They decide the roots of later
+/// blocks, and [`Database::scrub_all_pages`] does not look at them.
+#[cfg(all(feature = "datadir", target_os = "linux"))]
+fn audit_hashes(
+    path: &Path,
+    db: &Database,
+) -> std::result::Result<(), ethrex_storage::error::StoreError> {
+    use ethrex_storage::{error::StoreError, merkle_audit::audit_durable};
+    let pages = PosixFileStore::open_read_only(path)
+        .map_err(|err| StoreError::Custom(format!("cannot read the state file: {err}")))?;
+    audit_durable(db, &pages).map(drop)
 }
 
 fn verify(path: &Path, expected: &Checkpoint) -> Result<()> {

@@ -209,7 +209,7 @@ structure. It takes several minutes more.
 | Headers, bodies and claimed receipts | finalized block | finalized block |
 | Contract code | finalized block | finalized block |
 | Page allocator | built locally | audited |
-| Stored Merkle nodes | built locally | publisher. The database has no check of their hashes, `--deep-verify` checks their structure |
+| Stored Merkle nodes | built locally | publisher, who compares them before signing. `--deep-verify` compares them here too |
 | Transaction lookups, receipts older than claimed, side records | built locally or left out | publisher |
 | Blocks above the snapshot's block (up to 128) | left out | publisher, then executed by the node when it starts |
 

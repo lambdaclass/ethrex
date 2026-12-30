@@ -1,11 +1,15 @@
 //! Use the files of a signed snapshot as they are. The signature says who made them. Everything that
 //! can be checked against the trusted block is checked here again, so that a publisher's mistake,
-//! damage before signing or a stolen key does not go unnoticed. What remains to be trusted are
-//! hashes that the database keeps next to the accounts and slots, see the design document.
+//! damage before signing or a stolen key does not go unnoticed. Without `--deep-verify`, what remains
+//! to be trusted are hashes that the database keeps next to the accounts and slots, see the design
+//! document.
 use super::{Sidecar, Target, bad, check_history, check_logs};
 use crate::{bundle, timed};
 use anyhow::{Context, Result, anyhow};
-use ethrex_storage::{CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_STATE_FILENAME};
+use ethrex_storage::{
+    CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_STATE_FILENAME,
+    merkle_audit::is_wrong_data,
+};
 use ethrexdb::{DbError, DiffError};
 use std::{
     collections::HashSet,
@@ -64,6 +68,12 @@ fn check_state(dir: &Path, target: &Target<'_>, deep: bool) -> Result<()> {
         // Includes the other branch.
         timed("checked state pages and root", || {
             db.scrub_all_pages().map_err(classify)
+        })?;
+        timed("compared stored hashes", || {
+            crate::audit_hashes(&path, &db).map_err(|err| match is_wrong_data(&err) {
+                true => bad(err),
+                false => anyhow::Error::from(err).context(UNSURE),
+            })
         })?;
         head.state_root
     } else {
