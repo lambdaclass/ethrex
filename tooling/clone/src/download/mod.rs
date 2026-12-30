@@ -344,6 +344,12 @@ impl Staging {
             (held.dev(), held.ino()) == (on_disk.dev(), on_disk.ino()),
             "another download just finished, try again"
         );
+        // It would be the lock of another directory too, which a mark in this one says nothing about.
+        ensure!(
+            !held.is_file() || held.nlink() == 1,
+            "{} is in the way. Its lock has another name",
+            path.display()
+        );
         let mut text = Vec::new();
         if held.is_file() {
             (&lock)
@@ -473,8 +479,8 @@ struct Publishing {
 }
 
 /// What the caller asked to be guaranteed about the result.
-fn request(args: &Download, genesis: &Genesis) -> serde_json::Value {
-    serde_json::json!({
+fn request(args: &Download, host: &Host, genesis: &Genesis) -> Result<serde_json::Value> {
+    Ok(serde_json::json!({
         "genesis": format!("{:#x}", genesis.get_block().hash()),
         // Chain ID and later forks are not part of the genesis hash.
         "config": genesis.config,
@@ -486,7 +492,8 @@ fn request(args: &Download, genesis: &Genesis) -> serde_json::Value {
         "trusted_key": args.trusted_key.as_ref().map(ToString::to_string),
         "deep_verify": args.deep_verify,
         "require_history_from": args.require_history_from,
-    })
+        "data_epoch": (host.requested_epoch)()?,
+    }))
 }
 
 fn identity(dir: &Path) -> Result<String> {
@@ -529,7 +536,7 @@ pub(crate) fn run(args: &Download, host: &Host) -> Result<()> {
             .filter(|marker| marker.directory == published)
             .context("destination already exists")?;
         ensure!(
-            marker.request == request(args, &genesis),
+            marker.request == request(args, host, &genesis)?,
             "an earlier download with other options had already created the destination: {}. Repeat it with the same options, or delete {}",
             marker.result,
             staging.path.display()
@@ -667,7 +674,7 @@ fn attempt(
     });
     let marker = Publishing {
         directory: identity(&build)?,
-        request: request(args, genesis),
+        request: request(args, host, genesis)?,
         result: result.clone(),
     };
     staging.write("publishing", &serde_json::to_string(&marker)?)?;

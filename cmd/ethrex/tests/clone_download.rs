@@ -1011,6 +1011,7 @@ async fn interrupted_downloads_continue() {
             "config": chain.genesis.config, "max_age_days": 100_000, "max_size_gb": 1_024,
             "block_hash": trusted, "beacon_urls": [], "manifest": null,
             "trusted_key": null, "deep_verify": false, "require_history_from": null,
+            "data_epoch": null,
         });
         let marker = serde_json::json!({
             "directory": directory, "request": request, "result": {"block_number": SNAPSHOT},
@@ -1024,6 +1025,10 @@ async fn interrupted_downloads_continue() {
     );
     marker(format!("{}:{}", published.dev(), published.ino()));
     // It says nothing about other requirements.
+    let args = ["download", &server, "copy", "--network", "genesis.json"];
+    let args = [&args[..], &["--max-age-days", "100000"], &anchor].concat();
+    let output = chain.run(&args, &[("ETHREX_DATA_EPOCH", "e2")]);
+    failed(output, "with other options");
     let other = format!("{:#x}", chain.blocks[5].hash());
     let refused = |request: &[&str]| {
         let output = chain.download(&server, "copy", request);
@@ -1102,6 +1107,13 @@ async fn interrupted_downloads_continue() {
         let _ = fs::remove_file(staging.join("lock"));
     }
     fs::remove_file(staging.join("precious")).unwrap();
+    // Nor may its lock be the one of another directory.
+    fs::create_dir(chain.path("other")).unwrap();
+    fs::write(chain.path("other/lock"), "").unwrap();
+    fs::hard_link(chain.path("other/lock"), staging.join("lock")).unwrap();
+    failed(chain.download(&server, "copy", &anchor), "is in the way");
+    assert_eq!(fs::read(chain.path("other/lock")).unwrap(), b"");
+    fs::remove_file(staging.join("lock")).unwrap();
     // One that was killed while it made the lock is no obstacle.
     fs::write(staging.join("lock"), &LOCK_TEXT[..9]).unwrap();
     let nothing = respond(|_| None);

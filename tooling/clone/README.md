@@ -86,7 +86,9 @@ export ETHREX_CLONE_S3_ACCESS_KEY_ID=... ETHREX_CLONE_S3_SECRET_ACCESS_KEY=...
 ethrex clone publish ./objects https://<account>.r2.cloudflarestorage.com/<bucket>/mainnet --dry-run
 ```
 
-1. It uploads the chunks and manifests that the bucket does not hold yet, then the signature.
+1. It checks that the signature is complete and about this snapshot, and with `--trusted-key`, which is
+   recommended, also that clients with that key accept it. Then it uploads the chunks and manifests
+   that the bucket does not hold yet, and the signature.
 2. It lists the bucket again and stops if anything of the snapshot is missing.
 3. It replaces `index.json`, which is what clients read to find the latest snapshots. It lists the
    newest `--keep` (default 3).
