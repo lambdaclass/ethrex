@@ -3,7 +3,7 @@
 //! This module contains the logic for snap synchronization mode where state is
 //! fetched via snap p2p requests while blocks and receipts are fetched in parallel.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,10 +19,14 @@ use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::{Store, error::StoreError, store::ValidatedCanonicalChain};
 use rayon::iter::{IntoParallelIterator, ParallelBridge, ParallelIterator};
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::metrics::{CurrentStepValue, METRICS};
-use crate::peer_handler::{BlockRequestOrder, HeaderFetchOutcome, PeerHandler};
+use crate::peer_handler::{
+    BlockRequestOrder, HEADER_LINK_PATIENCE, HeaderFetchOutcome, HeaderLoads, HeaderSlot,
+    PeerHandler, PeerHandlerError,
+};
 use crate::peer_table::PeerTableServerProtocol as _;
 use crate::rlpx::p2p::{Capability, SUPPORTED_ETH_CAPABILITIES};
 use crate::snap::stall_probe::Wait;
@@ -49,7 +53,7 @@ use crate::sync::flat_healing::{
 };
 use crate::sync::flat_staging::{
     ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, ReconciledFlatBytecodes, SHARD_COUNT,
-    SnapFlatStaging, StreamingV6BulkCoordinator, VerifiedCodeSet, log_staging_summary,
+    SnapFlatStaging, StreamingV6BulkCoordinator, VerifiedCodeSet, log_staging_summary, own_threads,
 };
 use crate::sync::healing::{heal_state_trie_wrap_with_barrier, heal_storage_trie_with_barrier};
 use crate::sync::snap2::{
@@ -199,6 +203,83 @@ impl SnapBlockSyncState {
         self.verified_canonical_anchor = history.verified_canonical_anchor;
         self.verified_contiguous = history.verified_contiguous;
         self.speculative_codes.mark_anchored();
+    }
+
+    /// Drops the last headers of a chain that goes back to genesis, after they turned out to be of another
+    /// one, and keeps the first `kept`. Returns the header that is the last one now, and the number after
+    /// it, or `None` if the target has moved on from `approved_rev`, and then does nothing.
+    async fn step_back(
+        &mut self,
+        kept: usize,
+        approved_rev: u64,
+    ) -> Result<Option<(H256, u64)>, SyncError> {
+        let kept = kept.min(self.block_hashes.len());
+        // First the checkpoint, so that a restart never begins with a header that was dropped, see
+        // [`stored_history`].
+        if self.store.get_header_download_checkpoint().await?.is_some() {
+            let genesis = self.store.get_canonical_block_hash_sync(0)?;
+            let last = kept
+                .checked_sub(1)
+                .and_then(|last| self.block_hashes.get(last));
+            let checkpoint = last.copied().or(genesis);
+            let checkpoint = checkpoint.ok_or(SyncError::NoLatestCanonical)?;
+            let fcu_guard = self.store.lock_fcu().await;
+            if self.target.as_ref().is_some_and(|target| {
+                target.is_cancelled()
+                    || !self.store.is_snap_sync_active()
+                    || !target.is_explicit_fcu_under_fcu_lock(&fcu_guard)
+                    || !target.revalidate_under_fcu_lock(&self.store, &fcu_guard, approved_rev)
+            }) {
+                return Ok(None);
+            }
+            self.store
+                .set_header_download_checkpoint_locked(fcu_guard, checkpoint)
+                .await?;
+        }
+        self.block_hashes.truncate(kept);
+        let last = u64::try_from(kept).unwrap_or(u64::MAX);
+        let store = self.store.clone();
+        let hashes = std::mem::take(&mut self.block_hashes);
+        let (hashes, genesis) = tokio::task::spawn_blocking(move || {
+            // Those that stay are the proof for a restart that they were checked.
+            if !store.cut_staged_canonical_hashes(last, &hashes)? {
+                store.discard_staged_canonical_hashes()?;
+                let genesis = store.get_canonical_block_hash_sync(0)?;
+                if let Some(genesis) = genesis.filter(|_| !hashes.is_empty()) {
+                    store.stage_canonical_hashes(1, genesis, &hashes)?;
+                }
+            }
+            Ok::<_, StoreError>((hashes, store.get_canonical_block_hash_sync(0)?))
+        })
+        .await??;
+        self.block_hashes = hashes;
+        let genesis = genesis.ok_or(SyncError::NoLatestCanonical)?;
+        let tip = self.block_hashes.last().copied();
+        self.verified_tip = tip.map(|hash| (last, hash));
+        if tip.is_none() {
+            self.verified_base_parent = None;
+            self.verified_contiguous = false;
+        }
+        Ok(Some((tip.unwrap_or(genesis), last.saturating_add(1))))
+    }
+
+    /// Installs `chain`, checked from above genesis up to `pivot` and given newest first.
+    fn install_checked_chain(
+        &mut self,
+        chain: &[(u64, H256)],
+        pivot: &BlockHeader,
+    ) -> Result<(), StoreError> {
+        if chain.len() <= self.block_hashes.len() {
+            return Ok(());
+        }
+        let Some(genesis) = self.store.get_canonical_block_hash_sync(0)? else {
+            return Ok(());
+        };
+        self.block_hashes = chain.iter().rev().map(|(_, hash)| *hash).collect();
+        self.verified_base_parent = Some((0, genesis));
+        self.verified_tip = Some((pivot.number, pivot.hash()));
+        self.verified_contiguous = true;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -461,6 +542,7 @@ impl SnapBlockSyncState {
         block_headers_vec: Vec<BlockHeader>,
         checkpoint: H256,
         expected_rev: Option<u64>,
+        kind: HeaderBatch,
     ) -> Result<PersistHeadersOutcome, SyncError> {
         if self.persist_checkpoint {
             // Store the headers before the checkpoint that references them: a
@@ -470,7 +552,14 @@ impl SnapBlockSyncState {
             // authorization under `fcu_lock` before committing the checkpoint so a
             // concurrent superseding FCU can never have a stale checkpoint written over it.
             let wait = Wait::HeaderCommit.start();
-            self.store.add_block_headers(block_headers_vec).await?;
+            match kind {
+                HeaderBatch::Download => {
+                    store_downloaded_headers(&self.store, block_headers_vec).await?
+                }
+                HeaderBatch::PivotRefresh => {
+                    self.store.add_block_headers(block_headers_vec).await?
+                }
+            }
             drop(wait);
             let fcu_guard = self.store.lock_fcu().await;
             if let Some(target) = self.target.as_ref() {
@@ -523,7 +612,12 @@ impl SnapBlockSyncState {
             self.plan_header_contiguity(&block_headers_vec);
         let checkpoint = *block_hashes.last().ok_or(SyncError::InvalidRangeReceived)?;
         match self
-            .persist_headers_and_checkpoint_for_rev(block_headers_vec, checkpoint, expected_rev)
+            .persist_headers_and_checkpoint_for_rev(
+                block_headers_vec,
+                checkpoint,
+                expected_rev,
+                HeaderBatch::Download,
+            )
             .await?
         {
             PersistHeadersOutcome::Persisted(staged_tip) => {
@@ -657,7 +751,12 @@ impl SnapBlockSyncState {
                 self.plan_header_contiguity(&block_headers);
             let checkpoint = *block_hashes.last().ok_or(SyncError::InvalidRangeReceived)?;
             return match self
-                .persist_headers_and_checkpoint_for_rev(block_headers, checkpoint, approved_rev)
+                .persist_headers_and_checkpoint_for_rev(
+                    block_headers,
+                    checkpoint,
+                    approved_rev,
+                    HeaderBatch::PivotRefresh,
+                )
                 .await?
             {
                 PersistHeadersOutcome::Persisted(staged_tip) => {
@@ -970,7 +1069,12 @@ impl SnapBlockSyncState {
             );
         let checkpoint = *new_hashes.last().ok_or(SyncError::InvalidRangeReceived)?;
         match self
-            .persist_headers_and_checkpoint_for_rev(bridge_desc, checkpoint, approved_rev)
+            .persist_headers_and_checkpoint_for_rev(
+                bridge_desc,
+                checkpoint,
+                approved_rev,
+                HeaderBatch::PivotRefresh,
+            )
             .await?
         {
             PersistHeadersOutcome::Persisted(staged_tip) => {
@@ -1005,6 +1109,93 @@ impl SnapBlockSyncState {
             }
         }
     }
+}
+
+/// Why headers are stored.
+#[derive(Clone, Copy)]
+enum HeaderBatch {
+    /// The forward download of the chain.
+    Download,
+    /// A newer pivot. The last blocks may still be reorganized, so their canonical rows wait for
+    /// the publication.
+    PivotRefresh,
+}
+
+/// Stores headers of the forward download. On a node without a canonical chain it also writes
+/// their canonical rows ahead, if the headers are linked to each other and to those before. They
+/// tell a sync that resumes after a restart that this part of the chain has been checked.
+async fn store_downloaded_headers(
+    store: &Store,
+    headers: Vec<BlockHeader>,
+) -> Result<(), StoreError> {
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || {
+        let first = headers
+            .first()
+            .map(|header| (header.number, header.parent_hash))
+            .filter(|_| headers_form_contiguous_chain(&headers));
+        let hashes: Vec<H256> = headers.iter().map(BlockHeader::hash).collect();
+        store.add_block_headers_sync(headers)?;
+        if let Some((first, parent)) = first
+            && store.get_latest_block_number()? == 0
+        {
+            store.stage_canonical_hashes(first, parent, &hashes)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| StoreError::Custom(format!("header write join: {e}")))?
+}
+
+/// Blocks below the pivot whose canonical rows are left to the publication, as they may still be
+/// reorganized.
+const UNSTAGED_TAIL: u64 = 64;
+
+/// Writes the canonical rows of `chain`, checked from its first block above genesis up to the pivot
+/// and given newest first, that are not there yet. So the next restart does not check it again,
+/// also if this process found the headers without these rows.
+async fn stage_checked_chain(store: &Store, chain: &[(u64, H256)]) -> Result<(), SyncError> {
+    let Some(&(pivot, _)) = chain.first() else {
+        return Ok(());
+    };
+    let last = pivot.saturating_sub(UNSTAGED_TAIL);
+    // Those up to the highest staged block are there if it is in this chain.
+    let hash_at = |number: u64| {
+        let index = usize::try_from(pivot.checked_sub(number)?).ok()?;
+        chain.get(index).filter(|(n, _)| *n == number).map(|e| e.1)
+    };
+    let (staged, parent) = match store.staged_canonical_tip() {
+        Some((number, hash)) if hash_at(number) == Some(hash) => (number, hash),
+        _ => match store.get_canonical_block_hash_sync(0)? {
+            Some(genesis) => (0, genesis),
+            None => return Ok(()),
+        },
+    };
+    let missing: Vec<H256> = chain
+        .iter()
+        .rev()
+        .filter(|(number, _)| (staged.saturating_add(1)..=last).contains(number))
+        .map(|(_, hash)| *hash)
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        let blocks = missing.len();
+        let written = store.stage_canonical_hashes(staged.saturating_add(1), parent, &missing)?;
+        info!(
+            blocks,
+            written,
+            elapsed_ms = started.elapsed().as_millis(),
+            "Recorded the checked header chain for later restarts"
+        );
+        Ok::<_, StoreError>(())
+    })
+    .await
+    .map_err(|e| StoreError::Custom(format!("canonical row write join: {e}")))??;
+    Ok(())
 }
 
 enum PersistHeadersOutcome {
@@ -1050,7 +1241,317 @@ struct PendingHistory {
     hashes: tokio::sync::oneshot::Receiver<AnchoredHistoryResult>,
 }
 
+/// Batches of headers that are downloaded at the same time, by their first number and in order.
+struct HeaderFetches<T> {
+    /// Headers of a batch.
+    size: u64,
+    at_once: usize,
+    running: VecDeque<(u64, HeaderFetch<T>)>,
+}
+
+type HeaderFetch<T> = AbortOnDropHandle<Result<T, PeerHandlerError>>;
+
+impl<T> HeaderFetches<T> {
+    /// Makes the batch that starts at `next` the first one, and starts those that are missing up to
+    /// `last`. Batches that do not line up with `next` any more are given up.
+    async fn align(
+        &mut self,
+        next: u64,
+        last: u64,
+        start: impl Fn(u64) -> HeaderFetch<T>,
+    ) -> Result<(), SyncError> {
+        let (keep, give_up) =
+            std::mem::take(&mut self.running)
+                .into_iter()
+                .partition(|(first, _)| {
+                    first
+                        .checked_sub(next)
+                        .is_some_and(|ahead| ahead.is_multiple_of(self.size))
+                });
+        self.running = keep;
+        Self::give_up(give_up).await?;
+        if self.running.front().is_none_or(|(first, _)| *first != next) {
+            // The very first one, or this batch has failed.
+            self.running.push_front((next, start(next)));
+        }
+        while self.running.len() < self.at_once
+            && let Some(first) = self
+                .running
+                .back()
+                .and_then(|(first, _)| first.checked_add(self.size))
+            && first <= last
+        {
+            self.running.push_back((first, start(first)));
+        }
+        Ok(())
+    }
+
+    /// Waits for the first batch. Can be cancelled and called again.
+    async fn first(&mut self) -> Result<T, SyncError> {
+        let (_, fetch) = self.running.front_mut().ok_or(SyncError::NoBlockHeaders)?;
+        let result = fetch.await;
+        self.running.pop_front();
+        Ok(result??)
+    }
+
+    async fn give_up_first(&mut self) -> Result<(), SyncError> {
+        Self::give_up(self.running.pop_front().into_iter().collect()).await
+    }
+
+    /// Ends all batches.
+    async fn close(mut self) -> Result<(), SyncError> {
+        Self::give_up(std::mem::take(&mut self.running)).await
+    }
+
+    /// Stops batches whose headers are not needed, and waits until they have ended. One that has failed
+    /// by itself, even while it was stopped, is still reported.
+    async fn give_up(fetches: VecDeque<(u64, HeaderFetch<T>)>) -> Result<(), SyncError> {
+        for (_, fetch) in &fetches {
+            fetch.abort();
+        }
+        let mut results = Vec::new();
+        for (_, fetch) in fetches {
+            results.push(match fetch.await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(err)) => Err(err.into()),
+                Err(err) if err.is_cancelled() => Ok(()),
+                Err(err) => Err(err.into()),
+            });
+        }
+        SyncError::worst(results)
+    }
+}
+
 async fn anchored_history(
+    peers: &mut PeerHandler,
+    store: &Store,
+    head: &BlockHeader,
+    diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+    sync_target: &super::full::SyncTargetGuard,
+    tx: tokio::sync::oneshot::Sender<AnchoredHistoryResult>,
+) -> Result<(), SyncError> {
+    // The last answers of a batch take 10 to 20 seconds on a full link, as long as all others together,
+    // and the next batches use that time.
+    let mut fetches = HeaderFetches {
+        // Small in tests, so that short chains take several.
+        size: if cfg!(test) { 12 } else { 250_000 },
+        at_once: 4,
+        running: VecDeque::new(),
+    };
+    let result = anchored_history_from(
+        &mut fetches,
+        peers,
+        store,
+        head,
+        diagnostics,
+        sync_target,
+        tx,
+    )
+    .await;
+    SyncError::worst([result, fetches.close().await])
+}
+
+/// Downloads the chain up to `head` and returns its hashes from block 1 on.
+#[cfg(all(test, feature = "ethrexdb"))]
+pub(super) async fn download_history(
+    peers: &mut PeerHandler,
+    store: &Store,
+    head: &BlockHeader,
+) -> Result<Vec<H256>, SyncError> {
+    store.set_snap_sync_active(true);
+    let target = super::full::SyncTargetGuard::from_epoch(store.fcu_epoch(), head.hash());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    anchored_history(peers, store, head, &Default::default(), &target, tx).await?;
+    let history = rx.await.map_err(|_| SyncError::NoBlockHeaders)?;
+    Ok(history.block_hashes)
+}
+
+/// Makes `approved_rev` the current revision of the target, if `head` is still on its chain. Returns
+/// `false` if that is not known now, and an error if the target was replaced.
+async fn approve_target(
+    sync_target: &super::full::SyncTargetGuard,
+    store: &Store,
+    peers: &mut PeerHandler,
+    head: &BlockHeader,
+    approved_rev: &mut u64,
+) -> Result<bool, SyncError> {
+    if sync_target.current_rev() == *approved_rev {
+        return Ok(true);
+    }
+    let outcome = sync_target
+        .resolve_eligibility_outside_lock_detailed(
+            store,
+            Some(peers),
+            head.hash(),
+            head.number,
+            false,
+        )
+        .await?;
+    match outcome {
+        super::full::TargetAncestryOutcome::Approved(rev)
+            if sync_target.current_rev() == rev
+                && store.fcu_epoch() == sync_target.target_fcu_epoch =>
+        {
+            *approved_rev = rev;
+            Ok(true)
+        }
+        super::full::TargetAncestryOutcome::CompetingBranch(_) => Err(SyncError::TargetSuperseded),
+        super::full::TargetAncestryOutcome::Approved(_)
+        | super::full::TargetAncestryOutcome::Inconclusive => {
+            if sync_target.is_cancelled()
+                || store.fcu_epoch() != sync_target.target_fcu_epoch
+                || !store.is_snap_sync_active()
+                || sync_target.current_rev_and_head().1.is_zero()
+            {
+                return Err(SyncError::TargetSuperseded);
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// Missing headers that take long enough to download the state meanwhile, after a restart.
+const MISSING_HEADERS_TO_OVERLAP: u64 = if cfg!(test) { 100 } else { 100_000 };
+
+/// Headers that a resumed download requests again below the highest one stored. The last ones may have
+/// been replaced in a reorg.
+const RESUMED_HEADERS_OVERLAP: u64 = if cfg!(test) { 4 } else { 128 };
+
+/// The chain from block 1 on that an earlier download checked and stored, up to block `last` at most.
+///
+/// The `checkpoint` is written after the rows of its header. If it is below the highest row, either this
+/// was interrupted, or the rows above it turned out to be wrong and were not deleted any more.
+fn stored_history(
+    store: &Store,
+    last: u64,
+    checkpoint: Option<H256>,
+) -> Result<Option<AnchoredHistoryResult>, SyncError> {
+    let Some((tip, tip_hash)) = store.staged_canonical_tip() else {
+        return Ok(None);
+    };
+    let checked = match checkpoint {
+        Some(hash) => match store.get_block_header_by_hash(hash)? {
+            Some(header) => header.number,
+            None => return Ok(None),
+        },
+        None => tip,
+    };
+    if checked == 0 {
+        store.discard_staged_canonical_hashes()?;
+        return Ok(None);
+    }
+    let last = last
+        .min(tip)
+        .min(checked)
+        .saturating_sub(RESUMED_HEADERS_OVERLAP);
+    let Some(genesis) = store.get_canonical_block_hash_sync(0)? else {
+        return Ok(None);
+    };
+    if last == 0 {
+        return Ok(None);
+    }
+    let Some((1, mut block_hashes)) = store.staged_canonical_hashes(tip, tip_hash)? else {
+        return Ok(None);
+    };
+    let index = |number: u64| usize::try_from(number).ok()?.checked_sub(1);
+    let row = index(checked).and_then(|index| block_hashes.get(index));
+    if checked <= tip && checkpoint.is_some_and(|hash| row != Some(&hash)) {
+        return Ok(None);
+    }
+    if checked < tip && !store.cut_staged_canonical_hashes(checked, &block_hashes)? {
+        store.discard_staged_canonical_hashes()?;
+    }
+    block_hashes.truncate(usize::try_from(last).unwrap_or(usize::MAX));
+    let Some(&hash) = block_hashes.last() else {
+        return Ok(None);
+    };
+    Ok(Some(AnchoredHistoryResult {
+        block_hashes,
+        verified_base_parent: Some((0, genesis)),
+        verified_tip: Some((last, hash)),
+        verified_canonical_anchor: None,
+        verified_contiguous: true,
+    }))
+}
+
+/// The last headers up to the block `target`, which their hashes prove, if a peer has them.
+async fn request_last_headers(peers: &mut PeerHandler, target: H256) -> Option<Vec<BlockHeader>> {
+    const ATTEMPTS: usize = 8;
+    for _ in 0..ATTEMPTS {
+        let mut headers = request_headers_below(peers.clone(), target).await;
+        if cfg!(test) {
+            // So that short chains have others too.
+            headers.truncate(8);
+        }
+        if !headers.is_empty() {
+            headers.reverse();
+            return Some(headers);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    None
+}
+
+/// Requests the headers below those in `last` by their hashes, some at a time, until they meet the chain
+/// `stored`, which begins with block 1. Returns how many headers of that are right, once this is known,
+/// and whether there are any new ones.
+async fn extend_last_headers(
+    peers: &PeerHandler,
+    last: &mut Vec<BlockHeader>,
+    stored: &[H256],
+) -> (Option<usize>, bool) {
+    const REQUESTS: usize = 32;
+    let index = |number: u64| usize::try_from(number).ok()?.checked_sub(1);
+    let is_stored =
+        |number: u64, hash: H256| index(number).and_then(|index| stored.get(index)) == Some(&hash);
+    let mut extended = false;
+    for _ in 0..REQUESTS {
+        let Some(first) = last.first() else {
+            break;
+        };
+        let below = first.number.saturating_sub(1);
+        if below == 0 || is_stored(below, first.parent_hash) {
+            // The first ones may be stored as well.
+            let known = last
+                .iter()
+                .take_while(|header| is_stored(header.number, header.hash()))
+                .count();
+            let right = usize::try_from(below).unwrap_or(usize::MAX);
+            return (Some(right.saturating_add(known)), extended);
+        }
+        let mut headers = request_headers_below(peers.clone(), first.parent_hash).await;
+        if cfg!(test) {
+            headers.truncate(8);
+        }
+        // Down to block 1, as genesis is not one of them.
+        headers.retain(|header| header.number > 0);
+        if headers.is_empty() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        }
+        extended = true;
+        headers.reverse();
+        last.splice(..0, headers);
+    }
+    (None, extended)
+}
+
+/// Puts the headers of `last` from block `first` on in the place of those in `slots`.
+fn replace_last_headers(slots: &mut Vec<HeaderSlot>, last: &[BlockHeader], first: u64) {
+    let last: Vec<_> = last
+        .iter()
+        .filter(|header| header.number >= first)
+        .cloned()
+        .collect();
+    let Some(from) = last.first().map(|header| header.number) else {
+        return;
+    };
+    slots.retain_mut(|slot| slot.keep_below(from));
+    slots.push(HeaderSlot::new(H256::zero(), last));
+}
+
+async fn anchored_history_from(
+    fetches: &mut HeaderFetches<Option<Vec<HeaderSlot>>>,
     peers: &mut PeerHandler,
     store: &Store,
     head: &BlockHeader,
@@ -1063,17 +1564,51 @@ async fn anchored_history(
     /// on the oneshot barrier, without falsely aborting slow-but-making-progress 500k batches).
     const ANCHORED_HEADER_STALL_TIMEOUT: Duration = Duration::from_secs(90);
     const ANCHORED_HEADER_POLL_INTERVAL: Duration = Duration::from_secs(5);
+    /// Without any new header for this long the cycle ends. A peer that sends wrong headers or none is
+    /// no reason for that, as the state is downloaded meanwhile and would be lost.
+    const HISTORY_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 12 } else { 600 });
+    /// Steps back that count as progress. After them it has to get further than before in time.
+    const MAX_FREE_STEPS_BACK: u32 = 8;
+    /// Slots that wait for later headers to decide about them. More than that only come together if a single
+    /// peer has sent all that are linked. Then they are taken, as there is nobody else to ask, and if they
+    /// are wrong it shows at the end.
+    const MAX_UNDECIDED: usize = if cfg!(test) { 40 } else { 4_096 };
 
     let mut state = SnapBlockSyncState::new(store.clone()).with_target(sync_target.clone());
     let mut approved_rev = sync_target.target_rev;
-    let mut parent = store
+    let genesis = store
         .get_canonical_block_hash(0)
         .await?
         .ok_or(SyncError::NoLatestCanonical)?;
+    let mut parent = genesis;
     let mut next = 1u64;
     let target = head.hash();
+    // After a restart, go on from what was checked and stored before.
+    let stored = {
+        let checkpoint = store.get_header_download_checkpoint().await?;
+        let (store, below) = (store.clone(), head.number.saturating_sub(1));
+        tokio::task::spawn_blocking(move || stored_history(&store, below, checkpoint)).await??
+    };
+    if let Some(stored) = stored
+        && let Some((number, hash)) = stored.verified_tip
+    {
+        info!(number, "Going on from the headers that were stored before");
+        (parent, next) = (hash, number.saturating_add(1));
+        state.install_anchored_history(stored);
+    }
+    // The highest header that was linked.
+    let mut furthest = next.saturating_sub(1);
+    let mut last_progress = Instant::now();
     let mut attempts = 0u64;
-    let mut invalid_batches = 0u64;
+    let mut unlinked_rounds = 0u64;
+    let mut steps_back = 0u32;
+    let mut last_headers: Option<Vec<BlockHeader>> = None;
+    // From `next` on: headers that are not known to be of the chain yet, and not stored.
+    let mut undecided: Vec<HeaderSlot> = Vec::new();
+    // Whether these have to be linked before others are of use.
+    let mut repair = false;
+    // Whether to take all that are linked, see `MAX_UNDECIDED`.
+    let mut take_all = false;
     struct PendingHeaderWrite {
         retained: Vec<BlockHeader>,
         batch_hashes: Vec<H256>,
@@ -1094,14 +1629,25 @@ async fn anchored_history(
     ) -> Result<(), SyncError> {
         let store_bg = store.clone();
         let retained = pw.retained;
+        let first = retained
+            .first()
+            .map(|header| (header.number, header.parent_hash));
+        let batch_hashes = pw.batch_hashes;
+        let checkpoint = batch_hashes.last().copied();
         // Offload the synchronous RLP-encoding + chain history WriteBatch commit to the blocking pool
         // so concurrent header network fetches and account downloads never stall on Tokio workers.
         let wait = Wait::HeaderCommit.start();
-        tokio::task::spawn_blocking(move || store_bg.add_block_headers_sync(retained))
-            .await
-            .map_err(|e| {
-                SyncError::Store(StoreError::Custom(format!("header write join: {e}")))
-            })??;
+        let batch_hashes = tokio::task::spawn_blocking(move || {
+            store_bg.add_block_headers_sync(retained)?;
+            // Writing the canonical rows of the whole chain takes about a minute on Mainnet, which
+            // would otherwise pass at the end of the sync, when nothing else is left to do.
+            if let Some((first, parent)) = first {
+                store_bg.stage_canonical_hashes(first, parent, &batch_hashes)?;
+            }
+            Ok::<_, StoreError>(batch_hashes)
+        })
+        .await
+        .map_err(|e| SyncError::Store(StoreError::Custom(format!("header write join: {e}"))))??;
         drop(wait);
 
         let hard_superseded = || {
@@ -1112,10 +1658,7 @@ async fn anchored_history(
         };
 
         if pw.checkpoint_authorized {
-            let checkpoint = *pw
-                .batch_hashes
-                .last()
-                .ok_or(SyncError::InvalidRangeReceived)?;
+            let checkpoint = checkpoint.ok_or(SyncError::InvalidRangeReceived)?;
             let fcu_guard = store.lock_fcu().await;
             let authorized = !sync_target.is_cancelled()
                 && store.is_snap_sync_active()
@@ -1136,7 +1679,7 @@ async fn anchored_history(
         }
 
         state.apply_header_contiguity(
-            &pw.batch_hashes,
+            &batch_hashes,
             pw.next_base_parent,
             pw.next_tip,
             pw.next_contiguous,
@@ -1150,11 +1693,22 @@ async fn anchored_history(
     }
 
     enum FetchOutcome {
-        Batch(Option<Vec<BlockHeader>>),
+        Batch(Option<Vec<HeaderSlot>>),
         Cancelled,
     }
 
     let mut pending_write: Option<PendingHeaderWrite> = None;
+    let loads = HeaderLoads::default();
+    let size = fetches.size;
+    let start_fetch = |peers: &PeerHandler, start: u64| {
+        let (mut peers, loads, height) = (peers.clone(), loads.clone(), head.number);
+        let task = tokio::spawn(async move {
+            peers
+                .request_headers_at_height(start, target, height, SystemTime::now(), size, &loads)
+                .await
+        });
+        AbortOnDropHandle::new(task)
+    };
 
     while next <= head.number {
         if tx.is_closed() {
@@ -1172,19 +1726,29 @@ async fn anchored_history(
         // with fetching the next 500k-header batch from peers (bounded to 1 in-flight batch via
         // cooperative `tx.closed()` + `tokio::join!`: zero detached blocking writes even when
         // account download fails mid-write, strict sequential checkpoints!).
+        let next_fetch = undecided.last().map_or(next, HeaderSlot::end);
+        if !repair {
+            fetches
+                .align(next_fetch, head.number, |start| start_fetch(peers, start))
+                .await?;
+        }
         let fetch_fut = async {
-            let mut req_fut = Box::pin(peers.request_headers_at_height(
-                next,
-                target,
-                head.number,
-                SystemTime::now(),
-            ));
+            if repair {
+                return Ok(FetchOutcome::Batch(Some(Vec::new())));
+            }
             let mut last_downloaded = METRICS.downloaded_headers.get();
             let mut last_progress = Instant::now();
             loop {
                 tokio::select! {
                     _ = tx.closed() => break Ok(FetchOutcome::Cancelled),
-                    res = &mut req_fut => break res.map(FetchOutcome::Batch).map_err(SyncError::from),
+                    res = fetches.first() => break match res {
+                        // Such as a peer table that is busy.
+                        Err(SyncError::PeerHandler(err)) if err.is_recoverable() => {
+                            debug!(%err, "Requesting headers failed");
+                            Ok(FetchOutcome::Batch(None))
+                        }
+                        res => res.map(FetchOutcome::Batch),
+                    },
                     _ = tokio::time::sleep(ANCHORED_HEADER_POLL_INTERVAL) => {
                         if sync_target.is_cancelled()
                             || store.fcu_epoch() != sync_target.target_fcu_epoch
@@ -1198,12 +1762,12 @@ async fn anchored_history(
                             last_progress = Instant::now();
                         } else if last_progress.elapsed() >= ANCHORED_HEADER_STALL_TIMEOUT {
                             warn!(
-                                next,
+                                next = next_fetch,
                                 target = %target,
                                 stalled_secs = last_progress.elapsed().as_secs(),
                                 "Anchored header download made zero progress; cancelling stalled fetch"
                             );
-                            break Ok(FetchOutcome::Batch(None));
+                            break fetches.give_up_first().await.map(|()| FetchOutcome::Batch(None));
                         }
                     }
                 }
@@ -1218,27 +1782,24 @@ async fn anchored_history(
         // Wait for BOTH branches via `tokio::join!` so neither a fetch error nor consumer
         // cancellation (`tx.closed()`) can drop or detach an already-started blocking header write.
         let (fetch_res, persist_res) = tokio::join!(fetch_fut, persist_fut);
-        persist_res?;
-        let batch_opt = match fetch_res? {
+        let fetched = match (fetch_res, persist_res) {
+            (Ok(fetched), Ok(())) => fetched,
+            (Err(err), Ok(())) | (Ok(_), Err(err)) => return Err(err),
+            (Err(fetch), Err(persist)) => return Err(SyncError::more_severe(persist, fetch)),
+        };
+        let batch_opt = match fetched {
             FetchOutcome::Cancelled => return Ok(()),
             FetchOutcome::Batch(b) => b,
         };
         let Some(batch) = batch_opt else {
             attempts = attempts.saturating_add(1);
-            if attempts >= MAX_HEADER_FETCH_ATTEMPTS {
-                warn!(
-                    next,
-                    target = %target,
-                    attempts,
-                    "Anchored header download failed to fetch headers after {attempts} attempts"
-                );
+            if last_progress.elapsed() >= HISTORY_PATIENCE {
+                warn!(next = next_fetch, target = %target, attempts, "No peer sends the headers");
                 return Err(SyncError::NoBlockHeaders);
             }
             debug!(
-                next,
-                attempts,
-                max_attempts = MAX_HEADER_FETCH_ATTEMPTS,
-                "Anchored header batch returned empty; retrying"
+                next = next_fetch,
+                attempts, "Anchored header batch returned empty; retrying"
             );
             tokio::select! {
                 _ = tx.closed() => return Ok(()),
@@ -1246,33 +1807,160 @@ async fn anchored_history(
             }
             continue;
         };
-        let Some((retained, new_parent, new_next, reached)) =
-            validate_header_batch_toward_target(batch, parent, next, head)
-        else {
-            invalid_batches = invalid_batches.saturating_add(1);
-            if invalid_batches >= MAX_HEADER_FETCH_ATTEMPTS {
-                warn!(
-                    next,
-                    target = %target,
-                    invalid_batches,
-                    "Anchored header download received {invalid_batches} invalid/unlinked batches"
-                );
-                return Err(SyncError::InvalidRangeReceived);
+        let more = !batch.is_empty();
+        undecided.extend(batch);
+        let after = undecided.last().map_or(next, HeaderSlot::end);
+        let is_last = after > head.number;
+        if is_last && (more || last_headers.is_none()) {
+            // By hash, as peers may not serve the head by its number any more after a reorg.
+            if last_headers.is_none() {
+                last_headers = request_last_headers(peers, target).await;
             }
+            if let Some(last) = &last_headers {
+                replace_last_headers(&mut undecided, last, next);
+            }
+        }
+        let end = is_last.then_some(target);
+        let accept_all = std::mem::take(&mut take_all);
+        let slots = undecided.len();
+        let link = peers.link_headers(
+            &mut undecided,
+            Some(parent),
+            end,
+            accept_all,
+            &loads,
+            // The end is certain, and what is before it can be found by hash.
+            if is_last {
+                HEADER_LINK_PATIENCE.mul_f64(0.25)
+            } else {
+                HEADER_LINK_PATIENCE
+            },
+        );
+        let superseded = async {
+            while !sync_target.is_cancelled()
+                && store.fcu_epoch() == sync_target.target_fcu_epoch
+                && store.is_snap_sync_active()
+            {
+                tokio::time::sleep(ANCHORED_HEADER_POLL_INTERVAL).await;
+            }
+        };
+        let linked = tokio::select! {
+            biased;
+            _ = tx.closed() => return Ok(()),
+            linked = link => linked,
+            _ = superseded => return Err(SyncError::TargetSuperseded),
+        };
+        let linked = match linked {
+            Err(err) if err.is_recoverable() && last_progress.elapsed() < HISTORY_PATIENCE => {
+                debug!(%err, "Requesting headers again failed");
+                // They are still there, and the next ones may not exist.
+                repair = !undecided.is_empty();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+            linked => linked?,
+        };
+        repair = !linked.complete;
+        attempts = 0;
+        // Headers that were there before, and had to be dropped, are no progress.
+        let reached_now = linked
+            .headers
+            .last()
+            .map(|header| header.number)
+            .max((linked.complete).then(|| after.saturating_sub(1)));
+        if reached_now.is_some_and(|number| number > furthest) {
+            furthest = reached_now.unwrap_or(furthest);
+            last_progress = Instant::now();
+        }
+        if linked.headers.is_empty() {
+            if linked.complete {
+                // No more of them before these are decided.
+                take_all = undecided.len() > MAX_UNDECIDED;
+                repair = take_all;
+                continue;
+            }
+            unlinked_rounds = unlinked_rounds.saturating_add(1);
+            // Who disagreed before may have been right, and is needed now.
+            loads.forgive();
             warn!(
                 next,
-                expected_parent = %parent,
-                invalid_batches,
-                "Anchored header batch failed contiguous parent-hash validation; retrying"
+                target = %target,
+                slots,
+                unlinked_rounds,
+                "No peer has the headers that belong between those that were downloaded; retrying"
             );
-            tokio::select! {
-                _ = tx.closed() => return Ok(()),
-                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            if last_progress.elapsed() >= HISTORY_PATIENCE {
+                return Err(SyncError::InvalidRangeReceived);
+            }
+            let mut keep = None;
+            if is_last && let Some(last) = &mut last_headers {
+                let (right, extended) = extend_last_headers(peers, last, &state.block_hashes).await;
+                if extended {
+                    last_progress = Instant::now();
+                }
+                if right == Some(state.block_hashes.len()) || (right.is_none() && extended) {
+                    replace_last_headers(&mut undecided, last, next);
+                    continue;
+                }
+                keep = right;
+            }
+            // In the middle of the chain the other peers have to agree that the last header that was stored
+            // is wrong, or nobody who is there may have a child of it for longer, as the one who sent it can
+            // be gone. At the end what is wrong can be found by hash.
+            let unsupported = !linked.parent_supported && unlinked_rounds >= 3;
+            let go_back = unsupported || linked.parent_refuted && unlinked_rounds >= 2;
+            if !is_last && unlinked_rounds >= 3 && (!go_back || next == 1) {
+                // Those that support it may be gone as well. And genesis is never wrong, so what does not
+                // follow it is. A peer is not asked again for what it has sent, so all is dropped.
+                undecided.clear();
+                unlinked_rounds = 0;
+                repair = false;
+                continue;
+            }
+            if !is_last && go_back {
+                let first_step: usize = if cfg!(test) { 8 } else { 256 };
+                let dropped = first_step.saturating_mul(4usize.saturating_pow(steps_back.min(4)));
+                keep = Some(state.block_hashes.len().saturating_sub(dropped));
+            }
+            if let Some(keep) = keep
+                && next > 1
+                && approve_target(sync_target, store, peers, head, &mut approved_rev).await?
+                && let Some(last) = state.step_back(keep, approved_rev).await?
+            {
+                (parent, next) = last;
+                warn!(
+                    next,
+                    "The last headers stored are not of the chain; going back"
+                );
+                steps_back = steps_back.saturating_add(1);
+                let steps = u64::from(steps_back);
+                let progress = &mut diagnostics.write().await.phase_progress;
+                progress.insert("header_steps_back".into(), steps);
+                unlinked_rounds = 0;
+                undecided.clear();
+                repair = false;
+                // Those found by hash are certain and need no other peers.
+                if is_last && let Some(last) = &last_headers {
+                    replace_last_headers(&mut undecided, last, next);
+                    repair = undecided.first().is_some_and(|slot| slot.first() == next);
+                    if !repair {
+                        undecided.clear();
+                    }
+                }
+                loads.forgive();
+                if steps_back <= MAX_FREE_STEPS_BACK {
+                    furthest = next;
+                    last_progress = Instant::now();
+                }
             }
             continue;
+        }
+        unlinked_rounds = 0;
+        let Some((retained, new_parent, new_next, reached)) =
+            validate_header_batch_toward_target(linked.headers, parent, next, head)
+        else {
+            return Err(SyncError::InvalidRangeReceived);
         };
-        attempts = 0;
-        invalid_batches = 0;
         parent = new_parent;
         next = new_next;
         // Revalidate same-epoch target replacement before committing each durable checkpoint so a
@@ -1282,40 +1970,8 @@ async fn anchored_history(
         // without advancing `HeaderDownloadCheckpoint` instead of tearing down overlapped sync.
         let (batch_hashes, next_base_parent, next_tip, next_contiguous) =
             state.plan_header_contiguity(&retained);
-        let mut checkpoint_authorized = true;
-        if sync_target.current_rev() != approved_rev {
-            match sync_target
-                .resolve_eligibility_outside_lock_detailed(
-                    store,
-                    Some(peers),
-                    head.hash(),
-                    head.number,
-                    false,
-                )
-                .await?
-            {
-                super::full::TargetAncestryOutcome::Approved(rev)
-                    if sync_target.current_rev() == rev
-                        && store.fcu_epoch() == sync_target.target_fcu_epoch =>
-                {
-                    approved_rev = rev;
-                }
-                super::full::TargetAncestryOutcome::CompetingBranch(_) => {
-                    return Err(SyncError::TargetSuperseded);
-                }
-                super::full::TargetAncestryOutcome::Approved(_)
-                | super::full::TargetAncestryOutcome::Inconclusive => {
-                    if sync_target.is_cancelled()
-                        || store.fcu_epoch() != sync_target.target_fcu_epoch
-                        || !store.is_snap_sync_active()
-                        || sync_target.current_rev_and_head().1.is_zero()
-                    {
-                        return Err(SyncError::TargetSuperseded);
-                    }
-                    checkpoint_authorized = false;
-                }
-            }
-        }
+        let checkpoint_authorized =
+            approve_target(sync_target, store, peers, head, &mut approved_rev).await?;
         pending_write = Some(PendingHeaderWrite {
             retained,
             batch_hashes,
@@ -1918,15 +2574,14 @@ pub(crate) async fn sync_cycle_snap_with_target(
     }
 
     // Enable concurrent anchored header + flat account download on cold EthrexDB snap sync.
-    // Never overlaps if a persisted header checkpoint, flat staging manifest, or state recovery
-    // already exists so resumes and recoveries always use sequential resume with full preflight
-    // checks.
+    // A restart goes on that way from the headers and the state stored before, as long as many headers
+    // are missing. With most of them there, and in recoveries, the sequential path resumes with full
+    // preflight checks.
     if store.is_inline_merkle_v2()
         && !uncommitted_escalation
         && !snap_recovery_in_progress.load(Ordering::Acquire)
         && !store.is_snap_recovery_in_progress()?
         && store.get_latest_block_number()? == 0
-        && store.get_header_download_checkpoint().await?.is_none()
         && !std::env::var("SKIP_START_SNAP_SYNC").is_ok_and(|v| !v.is_empty())
     {
         let manifest_exists = datadir
@@ -1934,7 +2589,11 @@ pub(crate) async fn sync_cycle_snap_with_target(
             .join("manifest.bin")
             .try_exists()
             .map_err(|e| SyncError::FileSystem(format!("check flat staging manifest: {e}")))?;
-        if !manifest_exists {
+        let checkpoint = store.get_header_download_checkpoint().await?.is_some();
+        let resumed = manifest_exists || checkpoint;
+        let stored_headers = store.staged_canonical_tip().map(|(number, _)| number);
+        // Without rows of its headers, what a checkpoint covers has to be checked first.
+        if !checkpoint || stored_headers.is_some() {
             if matches!(
                 resolve_cold_overlap_probe(
                     &store,
@@ -1952,7 +2611,11 @@ pub(crate) async fn sync_cycle_snap_with_target(
             ) {
                 return Ok(());
             }
-            if let Some(head) = probe.filter(|h| eligible_probe(h, sync_head)) {
+            let many_missing = |head: &BlockHeader| {
+                let missing = head.number.saturating_sub(stored_headers.unwrap_or(0));
+                !resumed || missing >= MISSING_HEADERS_TO_OVERLAP
+            };
+            if let Some(head) = probe.filter(|h| eligible_probe(h, sync_head) && many_missing(h)) {
                 let published = run_overlapped_snap_cycle_with_target(
                     peers,
                     blockchain.clone(),
@@ -2129,7 +2792,7 @@ async fn sequential_snap(
 
     // Handle checkpoints at or above the requested target before entering the forward header loop:
     // 1. Resolve `sync_head`'s header (from the in-memory Full->Snap escalation context, local
-    //    `HEADERS`, `PENDING_BLOCKS`, or via a single P2P hash lookup when `current_head_number > 0`)
+    //    `HEADERS`, `PENDING_BLOCKS`, or via P2P hash lookups when `current_head_number > 0`)
     //    so lower targets are detected without ever leaking unexecuted headers into `HEADERS`.
     // 2. If a retained checkpoint is strictly above `sync_head`, acquire `Store::lock_fcu` and
     //    require the exact original target revision (`target.current_rev() == target.target_rev`)
@@ -2147,15 +2810,14 @@ async fn sequential_snap(
             Some(hdr) => Some(hdr),
             None => match pending_block.as_ref() {
                 Some(b) => Some(b.header.clone()),
-                None if current_head_number > 0 => match peers
-                    .request_block_headers_from_hash(sync_head, BlockRequestOrder::NewToOld)
-                    .await
-                {
-                    Ok(HeaderFetchOutcome::Headers(headers)) => {
-                        headers.into_iter().find(|hdr| hdr.hash() == sync_head)
-                    }
-                    _ => None,
-                },
+                // The forward download below cannot tell that the target is lower than the
+                // checkpoint, so one peer that fails must not skip this check.
+                None if current_head_number > 0 => {
+                    request_enough_headers_below(peers.clone(), &store, &target, sync_head, 1)
+                        .await
+                        .into_iter()
+                        .next()
+                }
                 None => None,
             },
         },
@@ -2791,7 +3453,7 @@ async fn sequential_snap(
                 // contiguity so `ensure_contiguous_pivot_chain` stays O(1) instead of rescanning
                 // 26M+ headers one-by-one from chain history.
                 let wait = Wait::HeaderCommit.start();
-                store.add_block_headers(headers_vec).await?;
+                store_downloaded_headers(&store, headers_vec).await?;
                 drop(wait);
                 block_sync_state.apply_header_contiguity(
                     &batch_hashes,
@@ -2918,6 +3580,12 @@ async fn sequential_snap(
             }
             return Ok(());
         };
+        if !uncommitted_escalation && anchor_height == 0 && store.get_latest_block_number()? == 0 {
+            // A resumed sync only had the headers downloaded since. With all of them the
+            // publication checks the chain in parallel instead of walking back to genesis.
+            block_sync_state.install_checked_chain(&verified_chain, &pivot_header)?;
+            stage_checked_chain(&store, &verified_chain).await?;
+        }
         let approved_rev = match target
             .resolve_eligibility_outside_lock_detailed(
                 &store,
@@ -2991,7 +3659,7 @@ async fn sequential_snap(
             uncommitted_escalation,
             &pivot_header,
             target.current_head(),
-            |head| request_headers_below(peers.clone(), head),
+            |head| request_replacement_pivot_headers(peers.clone(), &store, &target, head),
         )
         .await
         else {
@@ -3107,7 +3775,9 @@ async fn sequential_snap(
                 viability_header: fresh_viability_header,
                 offer,
             },
-            move |head| request_headers_below(viability_peers.clone(), head),
+            |head| {
+                request_replacement_pivot_headers(viability_peers.clone(), &store, &target, head)
+            },
         )
         .await?;
         match reproof {
@@ -3523,6 +4193,7 @@ fn log_snap_sync_complete_telemetry(
         hedges_won = final_report.hedges_won,
         "Snap sync complete separated telemetry summary"
     );
+    crate::snap::telemetry::WIRE_BYTES.log();
 }
 
 async fn cleanup_scratch_dir(dir: &Path, cancel: tokio_util::sync::CancellationToken) {
@@ -3565,7 +4236,16 @@ const MID_BULK_HEAL_MAX_SECONDS: u64 = 60;
 /// `deferred_delta_heal` contracts on a freshly rotated pivot (`< PROACTIVE_STORAGE_PIVOT_MAX_AGE_SECS`)
 /// before entering bulk storage, clearing `healed_accounts` so all 256 byte-shards unblock for
 /// overlapped EthrexDB v6 builds. Any final escalation clear/compaction finishes cleanly afterwards.
+///
 const POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS: u64 = 90;
+
+/// Limit of [`POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS`] plus the time for which storage can be
+/// downloaded meanwhile, so that waiting costs little.
+///
+/// The drain comes to the giant contracts last. On Mainnet it took 90 seconds to all but 13 of 6,233,
+/// and 45 more for those. If it stops before, their byte-shards can only be built at the very end,
+/// which takes one thread up to 6 minutes.
+const POST_ROTATION_DELTA_UNBLOCK_OVERLAPPED_MAX_SECONDS: u64 = 240;
 
 /// Bounded mid-bulk healing drain shared between post-reconciliation saturation / post-rotation
 /// delta-unblock checks (P1-3) and post-round saturation / 3-retry transfer checks (P1-4).
@@ -3782,28 +4462,14 @@ async fn snap1_ethrexdb_direct_sync(
     let telemetry_start = SNAP_TELEMETRY.snapshot();
     let genesis_hash = store.get_canonical_block_hash(0).await?.unwrap_or_default();
     let staging_dir = datadir.join(FLAT_STAGING_DIR_NAME);
-    let has_pending_history = pending.is_some();
 
     let open_guard = snap_cycle_barrier(datadir).read_owned().await;
     let open_cancel = target.cancel_token().clone();
     let (staging, resumed_progress) = tokio::task::spawn_blocking(move || {
         let _guard = open_guard;
-        if has_pending_history {
-            Ok::<_, SyncError>((
-                Arc::new(SnapFlatStaging::open_fresh_cancellable(
-                    staging_dir,
-                    &open_cancel,
-                )?),
-                None,
-            ))
-        } else {
-            let (st, prog) = SnapFlatStaging::open_or_resume_cancellable(
-                staging_dir,
-                genesis_hash,
-                &open_cancel,
-            )?;
-            Ok((Arc::new(st), prog))
-        }
+        let (st, prog) =
+            SnapFlatStaging::open_or_resume_cancellable(staging_dir, genesis_hash, &open_cancel)?;
+        Ok::<_, SyncError>((Arc::new(st), prog))
     })
     .await??;
 
@@ -3815,7 +4481,8 @@ async fn snap1_ethrexdb_direct_sync(
     });
     let mut manifest_saved = has_resumed_manifest;
     let mut destroy_staging_on_exit = false;
-    let body_res: Result<bool, SyncError> = async {
+    // On the heap, as unoptimized builds would copy a future of this size over the stack.
+    let body_res: Result<bool, SyncError> = Box::pin(async {
         let mut storage_accounts = AccountStorageRoots::default();
         storage_accounts.set_spill_dir(staging.verified_roots_spill_dir());
         storage_accounts.set_storage_response_budget(snap_storage_response_budget(datadir));
@@ -4015,7 +4682,7 @@ async fn snap1_ethrexdb_direct_sync(
 
         let account_writers = ParallelFlatAccountWriters::spawn(staging.clone()).await;
         // #1c: Stream verified contract accounts directly into parallel early storage downloads
-        // even during cold sync (`has_pending_history == true`), overlapping storage downloads with
+        // even during cold sync (with headers still missing), overlapping storage downloads with
         // account ranges and historical headers while tracking live pivot updates cleanly.
         // Disabled on any resumed manifest (`has_resumed_manifest`) so stale staged slots from an
         // incomplete manifest can never bypass replacement (P2-6).
@@ -4064,17 +4731,27 @@ async fn snap1_ethrexdb_direct_sync(
         single_pivot = match dl_res {
             Ok(sp) => sp,
             Err(err) => {
-                return Err(match err {
+                let err = match err {
                     crate::snap::SnapError::TargetSuperseded => SyncError::TargetSuperseded,
                     crate::snap::SnapError::PivotUpdate(sync_err) => *sync_err,
                     other => SyncError::Snap(other),
-                });
+                };
+                // A failure to write what was downloaded must not look like one of a peer.
+                let writer_errors = [writers_res.err(), early_res.and_then(|res| res.err())];
+                return Err(writer_errors
+                    .into_iter()
+                    .flatten()
+                    .fold(err, SyncError::more_severe));
             }
         };
-        disk_write_ms = disk_write_ms.saturating_add(writers_res?);
+        let (written_ms, early_res) = match (writers_res, early_res.transpose()) {
+            (Ok(written_ms), Ok(early_res)) => (written_ms, early_res),
+            (Err(err), Err(early_err)) => return Err(SyncError::more_severe(err, early_err)),
+            (Err(err), _) | (_, Err(err)) => return Err(err),
+        };
+        disk_write_ms = disk_write_ms.saturating_add(written_ms);
 
         if let Some(early_out) = early_res {
-            let early_out = early_out?;
             wait_peer_ms = wait_peer_ms.saturating_add(early_out.stats.wait_peer_ms);
             verify_cpu_ms = verify_cpu_ms.saturating_add(early_out.stats.verify_cpu_ms);
             disk_write_ms = disk_write_ms.saturating_add(early_out.stats.disk_write_ms);
@@ -4106,13 +4783,27 @@ async fn snap1_ethrexdb_direct_sync(
             }
         }
 
+        account_download_ms = u64::try_from(acct_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // Also if headers are missing, or their download has failed, for a restart to go on from here.
+        // Nothing is published before they are complete, and its root is checked then.
+        save_flat_staging_progress(
+            &staging,
+            None,
+            datadir,
+            genesis_hash,
+            pivot_header,
+            &mut storage_accounts,
+            true,
+        )
+        .await?;
+        manifest_saved = true;
+
         // Do NOT block Bulk Storage waiting for `anchored_history` (`0..pivot` historical headers):
         // Bulk Storage writes strictly to isolated `snap1_flat_staging` (leaving incremental
         // header persistence to `anchored_history` while keeping state publication strictly gated
         // until headers reach the anchor). We poll `history`
         // non-blockingly during storage/healing and unconditionally `await` `history` before any
-        // `update_pivot`, first durable manifest on late completion, bytecode reconciliation,
-        // pivot body fetch, or pivot activation.
+        // `update_pivot`, bytecode reconciliation, pivot body fetch, or pivot activation.
         if let Some(rx) = history.as_mut() {
             match rx.try_recv() {
                 Ok(hist) => {
@@ -4125,21 +4816,6 @@ async fn snap1_ethrexdb_direct_sync(
                 }
             }
         }
-
-        account_download_ms = u64::try_from(acct_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-        if history.is_none() {
-            save_flat_staging_progress(
-                &staging,
-                None,
-                datadir,
-                genesis_hash,
-                pivot_header,
-                &mut storage_accounts,
-                true,
-            )
-            .await?;
-            manifest_saved = true;
-        }
     }
 
     // Detached speculative background bytecode downloader: bounded, cancellable, and never
@@ -4150,7 +4826,7 @@ async fn snap1_ethrexdb_direct_sync(
     if history.is_none() {
         block_sync_state.speculative_codes.mark_anchored();
     }
-    let bg_codes = code_hash_collector
+    let mut bg_codes = code_hash_collector
         .spawn_background_download(
             peers.clone(),
             store.clone(),
@@ -4175,6 +4851,14 @@ async fn snap1_ethrexdb_direct_sync(
             }
             Err(_) => Err(SyncError::NoBlockHeaders),
         }
+    }
+
+    // The accounts are complete. If the pivot stays, nothing changes them any more, so their root can be
+    // computed during the download of the storage instead of after it.
+    let early_account_root = EarlyAccountRoot::default();
+    if single_pivot {
+        let guard = snap_cycle_barrier(datadir).read_owned().await;
+        bg_codes.accompany(early_account_root.start(staging.clone(), guard));
     }
 
     // P0 #1 + P0 #3 + P1: Pivot-decoupled parallel 16-shard flat storage download loop.
@@ -4352,6 +5036,12 @@ async fn snap1_ethrexdb_direct_sync(
         if !roots_fresh_for_current_pivot && !block_is_stale(pivot_header) {
             let pre_heal_t0 = Instant::now();
             diagnostics.write().await.current_phase = "pre_storage_state_heal".to_string();
+            if let Err(err) = bg_codes.join_companion().await {
+                return Err(bg_codes.fail_with(err).await);
+            }
+            if prebuilt_account_hash_index.is_none() {
+                prebuilt_account_hash_index = early_account_root.take(&staging);
+            }
             // Bulk storage waits for this heal, so download contracts it will reach later. On a
             // resumed manifest, staged slots may exist without a trace in `storage_accounts`.
             let storage_overlap = if has_resumed_manifest {
@@ -4386,22 +5076,25 @@ async fn snap1_ethrexdb_direct_sync(
                 let idx_res = tokio::task::spawn_blocking(move || {
                     let _guard = idx_guard;
                     staging_for_idx.flush_all_overlays()?;
-                    staging_for_idx.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+                    account_hash_index_apart(&staging_for_idx)
                 })
                 .await;
                 let pair = match idx_res {
                     Ok(Ok(pair)) => pair,
                     Ok(Err(err)) => {
-                        if let Some(overlap) = storage_overlap {
-                            overlap.cancel().await;
-                        }
+                        let err = match storage_overlap {
+                            Some(overlap) => overlap.cancel(err).await,
+                            None => err,
+                        };
                         return Err(bg_codes.fail_with(err).await);
                     }
                     Err(join_err) => {
-                        if let Some(overlap) = storage_overlap {
-                            overlap.cancel().await;
-                        }
-                        return Err(bg_codes.fail_with(SyncError::from(join_err)).await);
+                        let err = SyncError::from(join_err);
+                        let err = match storage_overlap {
+                            Some(overlap) => overlap.cancel(err).await,
+                            None => err,
+                        };
+                        return Err(bg_codes.fail_with(err).await);
                     }
                 };
                 let hash_elapsed = hash_t0.elapsed();
@@ -4424,7 +5117,7 @@ async fn snap1_ethrexdb_direct_sync(
                 // discarded during reconciliation.
                 storage_accounts.initial_bulk_cursor =
                     Some((disk_cursor.position(), !has_resumed_manifest));
-                let heal = heal_flat_state_wrap(
+                let heal = Box::pin(heal_flat_state_wrap(
                     pivot_header.state_root,
                     &staging,
                     &mut account_hash_index,
@@ -4434,7 +5127,7 @@ async fn snap1_ethrexdb_direct_sync(
                     &mut storage_accounts,
                     &mut code_hash_collector,
                     &mut heal_timings,
-                );
+                ));
                 let state_res = match &storage_overlap {
                     Some(overlap) => overlap.during_heal(heal).await,
                     None => heal.await,
@@ -4443,9 +5136,10 @@ async fn snap1_ethrexdb_direct_sync(
                 match state_res {
                     Ok(done) => done,
                     Err(err) => {
-                        if let Some(overlap) = storage_overlap {
-                            overlap.cancel().await;
-                        }
+                        let err = match storage_overlap {
+                            Some(overlap) => overlap.cancel(err).await,
+                            None => err,
+                        };
                         return Err(bg_codes.fail_with(err).await);
                     }
                 }
@@ -4793,14 +5487,6 @@ async fn snap1_ethrexdb_direct_sync(
             && storage_accounts.has_pending_healed_accounts()
             && !block_is_stale(pivot_header)
         {
-            let (flush_max_secs, flush_reason) = if pending_post_rotation_delta_unblock {
-                (
-                    POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS,
-                    "post_rotation_delta_unblock",
-                )
-            } else {
-                (MID_BULK_HEAL_MAX_SECONDS, "recovery_set_saturated")
-            };
             // Keep the link busy: the drain only touches contracts in the recovery set, and the
             // overlap only contracts outside of it.
             let storage_overlap = if has_resumed_manifest || !roots_fresh_for_current_pivot {
@@ -4821,7 +5507,18 @@ async fn snap1_ethrexdb_direct_sync(
                     }
                 }
             };
-            let flush = run_mid_bulk_healing_flush(
+            let (flush_max_secs, flush_reason) = if pending_post_rotation_delta_unblock {
+                let overlap_secs = storage_overlap
+                    .as_ref()
+                    .map_or(0, StateHealStorageOverlap::expected_secs);
+                let max_secs = POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS
+                    .saturating_add(overlap_secs)
+                    .min(POST_ROTATION_DELTA_UNBLOCK_OVERLAPPED_MAX_SECONDS);
+                (max_secs, "post_rotation_delta_unblock")
+            } else {
+                (MID_BULK_HEAL_MAX_SECONDS, "recovery_set_saturated")
+            };
+            let flush = Box::pin(run_mid_bulk_healing_flush(
                 pivot_header,
                 &staging,
                 &mut storage_accounts,
@@ -4835,50 +5532,49 @@ async fn snap1_ethrexdb_direct_sync(
                 &mut heal_timings,
                 flush_max_secs,
                 flush_reason,
-            );
+            ));
             let flush_res = match &storage_overlap {
                 Some(overlap) => overlap.during_heal(flush).await,
                 None => flush.await,
             };
-            if let Some(overlap) = storage_overlap {
-                if flush_res.is_err() {
-                    overlap.cancel().await;
-                } else {
-                    match overlap.finish(&staging, &mut storage_accounts).await {
-                        Ok(stats) => {
-                            wait_peer_ms = wait_peer_ms.saturating_add(stats.wait_peer_ms);
-                            verify_cpu_ms = verify_cpu_ms.saturating_add(stats.verify_cpu_ms);
-                            disk_write_ms = disk_write_ms.saturating_add(stats.disk_write_ms);
-                            downloaded_storage_accounts = downloaded_storage_accounts
-                                .saturating_add(stats.accounts_completed);
-                            downloaded_storage_slots =
-                                downloaded_storage_slots.saturating_add(stats.slots_downloaded);
-                        }
-                        Err(err) => {
-                            return Err(bg_codes.fail_with(err).await);
-                        }
-                    }
-                }
-            }
-            match flush_res {
-                Ok((_drained, went_stale)) => {
-                    if went_stale {
-                        last_round_pivot_went_stale = true;
-                        // P1-3: Ensure the next usable pivot dispatches bulk storage FIRST before
-                        // another potentially unsuccessful trie-node recovery attempt.
-                        skip_pre_bulk_recovery_once = true;
-                    }
-                    // P1-6: Always yield back to the bulk feeder after spending up to
-                    // `flush_max_secs` on a fresh pivot so broken trie-node peers can
-                    // never monopolize successive pivot windows (re-arms automatically if bulk
-                    // hits saturation again).
-                    pending_mid_bulk_healing_flush = false;
-                    pending_post_rotation_delta_unblock = false;
-                }
+            let went_stale = match flush_res {
+                Ok((_drained, went_stale)) => went_stale,
                 Err(err) => {
+                    let err = match storage_overlap {
+                        Some(overlap) => overlap.cancel(err).await,
+                        None => err,
+                    };
                     return Err(bg_codes.fail_with(err).await);
                 }
+            };
+            if let Some(overlap) = storage_overlap {
+                match overlap.finish(&staging, &mut storage_accounts).await {
+                    Ok(stats) => {
+                        wait_peer_ms = wait_peer_ms.saturating_add(stats.wait_peer_ms);
+                        verify_cpu_ms = verify_cpu_ms.saturating_add(stats.verify_cpu_ms);
+                        disk_write_ms = disk_write_ms.saturating_add(stats.disk_write_ms);
+                        downloaded_storage_accounts =
+                            downloaded_storage_accounts.saturating_add(stats.accounts_completed);
+                        downloaded_storage_slots =
+                            downloaded_storage_slots.saturating_add(stats.slots_downloaded);
+                    }
+                    Err(err) => {
+                        return Err(bg_codes.fail_with(err).await);
+                    }
+                }
             }
+            if went_stale {
+                last_round_pivot_went_stale = true;
+                // P1-3: Ensure the next usable pivot dispatches bulk storage FIRST before
+                // another potentially unsuccessful trie-node recovery attempt.
+                skip_pre_bulk_recovery_once = true;
+            }
+            // P1-6: Always yield back to the bulk feeder after spending up to
+            // `flush_max_secs` on a fresh pivot so broken trie-node peers can
+            // never monopolize successive pivot windows (re-arms automatically if bulk
+            // hits saturation again).
+            pending_mid_bulk_healing_flush = false;
+            pending_post_rotation_delta_unblock = false;
             if last_round_pivot_went_stale || block_is_stale(pivot_header) {
                 continue;
             }
@@ -4944,14 +5640,9 @@ async fn snap1_ethrexdb_direct_sync(
         } else {
             CleanEmptyScope::None
         };
-        let defer_v6_for_proactive_refresh = history.is_some()
-            && !proactive_refresh_attempted
-            && !pivot_rotated_in_cycle
-            && pivot_needs_proactive_storage_refresh(pivot_header, current_unix_time());
-        if roots_fresh_for_current_pivot
-            && !block_is_stale(pivot_header)
-            && !defer_v6_for_proactive_refresh
-        {
+        // Also when the pivot may be refreshed once the headers are there. Its shards are lost then, but
+        // the CPU has little else to do, and otherwise all of them are left to the end of the sync.
+        if roots_fresh_for_current_pivot && !block_is_stale(pivot_header) {
             if v6_stream
                 .as_ref()
                 .is_some_and(|s| s.pivot_state_root() != pivot_header.state_root)
@@ -5116,6 +5807,9 @@ async fn snap1_ethrexdb_direct_sync(
                         }
                     }
                 }
+                if round_stats.kept_aged_pivot {
+                    proactive_refresh_attempted = true;
+                }
                 if let Some(remaining) = round_stats.projected_pivot_overrun {
                     early_rotation_attempted = true;
                     early_rotation_requested = Some(remaining);
@@ -5211,6 +5905,12 @@ async fn snap1_ethrexdb_direct_sync(
     diagnostics.write().await.current_phase = "healing".to_string();
     *METRICS.heal_start_time.lock().await = Some(SystemTime::now());
 
+    if let Err(err) = bg_codes.join_companion().await {
+        return Err(bg_codes.fail_with(err).await);
+    }
+    if prebuilt_account_hash_index.is_none() {
+        prebuilt_account_hash_index = early_account_root.take(&staging);
+    }
     let (computed_root, mut account_hash_index) =
         if let Some(prebuilt) = prebuilt_account_hash_index.take() {
             prebuilt
@@ -5221,7 +5921,7 @@ async fn snap1_ethrexdb_direct_sync(
             let pair = match tokio::task::spawn_blocking(move || {
                 let _guard = idx_guard;
                 staging_for_idx.flush_all_overlays()?;
-                staging_for_idx.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+                account_hash_index_apart(&staging_for_idx)
             })
             .await
             {
@@ -5574,9 +6274,8 @@ async fn snap1_ethrexdb_direct_sync(
                     }
                 }
 
-                if history.is_none()
-                    && (round_stats.accounts_completed >= 100
-                        || round_stats.slots_downloaded >= 100_000)
+                if round_stats.accounts_completed >= 100
+                    || round_stats.slots_downloaded >= 100_000
                 {
                     if let Err(err) = save_flat_staging_progress(
                         &staging,
@@ -5853,14 +6552,20 @@ async fn snap1_ethrexdb_direct_sync(
         warn!(error = %err, "Failed to clean up speculative code hash spill files (ignored; final reconciliation reads healed state)");
     }
 
-    let reconciled_codes = Box::pin(reconcile_required_flat_bytecodes(
+    // The pivot is final from here on. The headers do not depend on the bytecodes or the build.
+    let validation = ChainValidation::start(store, block_sync_state, pivot_header);
+    let reconciled = Box::pin(reconcile_required_flat_bytecodes(
         peers,
         store,
         &staging,
         diagnostics,
         bg_verified_codes,
     ))
-    .await?;
+    .await;
+    let reconciled_codes = match reconciled {
+        Ok(reconciled_codes) => reconciled_codes,
+        Err(err) => return Err(validation.fail_with(store, datadir, err).await),
+    };
     info!(
         speculative = spec_codes,
         reconciled = reconciled_codes.reconciled(),
@@ -5871,7 +6576,9 @@ async fn snap1_ethrexdb_direct_sync(
         "Reconciled exact required bytecodes for final healed flat state"
     );
     // The build reads `ethrexdb.code` back from disk, so that file has to be complete by now.
-    flush_blocking(store, Store::flush_code_slab).await?;
+    if let Err(err) = flush_blocking(store, Store::flush_code_slab).await {
+        return Err(validation.fail_with(store, datadir, err).await);
+    }
 
     {
         let mut diag = diagnostics.write().await;
@@ -5890,12 +6597,16 @@ async fn snap1_ethrexdb_direct_sync(
     }
 
     diagnostics.write().await.current_phase = "ethrexdb_ingestion".to_string();
-    let staging_mib = staging
+    let summary = staging
         .spawn_blocking_guarded(|st| {
             log_staging_summary(st);
             Ok(st.disk_usage_bytes() / (1024 * 1024))
         })
-        .await?;
+        .await;
+    let staging_mib = match summary {
+        Ok(staging_mib) => staging_mib,
+        Err(err) => return Err(validation.fail_with(store, datadir, err).await),
+    };
 
     let rebuild_t0 = Instant::now();
     let target_store = store.clone();
@@ -5924,22 +6635,29 @@ async fn snap1_ethrexdb_direct_sync(
                 Some(reconciled_codes),
             )
         });
-        // The pivot body, everything it depends on in the chain history and the validated header chain are
+        // The pivot body, everything it depends on in chain history and the validated header chain are
         // only needed for activation, which comes after both, so prepare them meanwhile. The build
         // only writes an off-line file, which is deleted if the pivot can not be activated.
-        let authorized = async {
-            prepare_pivot_body_and_flush(peers, store, pivot_header, Some(target)).await?;
+        // Side by side as well: the flush waits for the scrub of the bytecodes, which the build runs.
+        let mut body_peers = peers.clone();
+        let (body, authorized) = tokio::join!(
+            prepare_pivot_body_and_flush(&mut body_peers, store, pivot_header, Some(target)),
             preauthorize_ethrexdb_snap_pivot(
-            store,
-            peers,
-            target,
-            block_sync_state,
-            pivot_header,
-            blockchain.options.max_reorg_depth,
+                store,
+                peers,
+                target,
+                block_sync_state,
+                pivot_header,
+                blockchain.options.max_reorg_depth,
+                datadir,
+                Some(validation),
             )
-            .await
-        }
-        .await;
+        );
+        let authorized = match (body, authorized) {
+            (Err(body), Err(authorized)) => Err(SyncError::more_severe(body, authorized)),
+            (Err(err), Ok(_)) | (Ok(_), Err(err)) => Err(err),
+            (Ok(_), Ok(authorized)) => Ok(authorized),
+        };
         (build.await?, authorized)
     };
     let rebuild_ms = u64::try_from(rebuild_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -6009,7 +6727,7 @@ async fn snap1_ethrexdb_direct_sync(
         destroy_staging_on_exit = true;
     }
     Ok(published)
-    }
+    })
     .await;
 
     // P2-3: Centralized staging lifecycle cleanup after all local writers, index builders, and
@@ -6071,9 +6789,19 @@ pub(super) async fn save_flat_staging_progress(
     storage_accounts: &mut AccountStorageRoots,
     accounts_complete: bool,
 ) -> Result<(), SyncError> {
-    if let Some(builders) = builders {
-        builders.check_staging()?;
-    }
+    // Builders carry on meanwhile, so look again right before the new manifest replaces the old one.
+    let builder_error = builders.map(StreamingV6BulkCoordinator::staging_error);
+    let usable = move || {
+        let Some(error) = &builder_error else {
+            return Ok(());
+        };
+        let failure = error
+            .lock()
+            .map_err(|_| SyncError::FlatStatePoisoned)?
+            .take();
+        failure.map_or(Ok(()), Err)
+    };
+    usable()?;
     let st = staging.clone();
     let pivot_number = pivot_header.number;
     let pivot_hash = pivot_header.hash();
@@ -6082,13 +6810,14 @@ pub(super) async fn save_flat_staging_progress(
     let guard = snap_cycle_barrier(datadir).read_owned().await;
     let (verified, res) = tokio::task::spawn_blocking(move || {
         let _guard = guard;
-        let res = st.commit_manifest(
+        let res = st.commit_manifest_if(
             genesis_hash,
             accounts_complete,
             pivot_number,
             pivot_hash,
             pivot_state_root,
             &verified,
+            usable,
         );
         (verified, res)
     })
@@ -6139,56 +6868,50 @@ async fn reconcile_required_flat_bytecodes(
         let shard_concurrency =
             compute_storage_prep_concurrency(&staging_codes).clamp(1, MAX_CODE_SCAN_PARALLELISM);
         let shards: Vec<usize> = (0..SHARD_COUNT).collect();
+        let threads = own_threads("code-scan", shard_concurrency);
         for shard_chunk in shards.chunks(shard_concurrency) {
             if cancel_worker.load(Ordering::Acquire) {
                 return Ok(commitments);
             }
-            let results: Vec<Result<(usize, ShardCodeCommitments), SyncError>> = shard_chunk
-                .into_par_iter()
-                .map(
-                    |&shard| -> Result<(usize, ShardCodeCommitments), SyncError> {
-                        let mut sub_hashers: [Sha256; 16] = std::array::from_fn(|_| Sha256::new());
-                        let mut batch = Vec::with_capacity(RECONCILE_SCAN_CHUNK);
-                        let mut batch_seen = rustc_hash::FxHashSet::with_capacity_and_hasher(
-                            RECONCILE_SCAN_CHUNK,
-                            Default::default(),
+            let scan = |&shard: &usize| -> Result<(usize, ShardCodeCommitments), SyncError> {
+                let mut sub_hashers: [Sha256; 16] = std::array::from_fn(|_| Sha256::new());
+                let mut batch = Vec::with_capacity(RECONCILE_SCAN_CHUNK);
+                let mut batch_seen = rustc_hash::FxHashSet::with_capacity_and_hasher(
+                    RECONCILE_SCAN_CHUNK,
+                    Default::default(),
+                );
+                let mut local_present = rustc_hash::FxHashSet::default();
+                for (scanned, entry) in staging_codes.iter_account_shard_all(shard)?.enumerate() {
+                    if scanned.is_multiple_of(4_096) && cancel_worker.load(Ordering::Acquire) {
+                        return Ok((shard, [[0u8; 32]; 16]));
+                    }
+                    let (acct_hash, acct) = entry?;
+                    if acct.code_hash == *EMPTY_KECCAK_HASH {
+                        continue;
+                    }
+                    // P1-5: Hash every non-empty `(acct_hash, code_hash)` pair in ascending
+                    // key order BEFORE duplicate-skip filtering so the per-byte-shard
+                    // commitment matches `SnapStagingShardedSource` bit-for-bit.
+                    let sub_idx = usize::from(acct_hash.0[0] & 0x0f);
+                    if let Some(hasher) = sub_hashers.get_mut(sub_idx) {
+                        crate::sync::flat_staging::update_shard_code_commitment(
+                            hasher,
+                            acct_hash,
+                            acct.code_hash,
                         );
-                        let mut local_present = rustc_hash::FxHashSet::default();
-                        for (scanned, entry) in
-                            staging_codes.iter_account_shard_all(shard)?.enumerate()
-                        {
-                            if scanned.is_multiple_of(4_096)
-                                && cancel_worker.load(Ordering::Acquire)
-                            {
-                                return Ok((shard, [[0u8; 32]; 16]));
-                            }
-                            let (acct_hash, acct) = entry?;
-                            if acct.code_hash == *EMPTY_KECCAK_HASH {
-                                continue;
-                            }
-                            // P1-5: Hash every non-empty `(acct_hash, code_hash)` pair in ascending
-                            // key order BEFORE duplicate-skip filtering so the per-byte-shard
-                            // commitment matches `SnapStagingShardedSource` bit-for-bit.
-                            let sub_idx = usize::from(acct_hash.0[0] & 0x0f);
-                            if let Some(hasher) = sub_hashers.get_mut(sub_idx) {
-                                crate::sync::flat_staging::update_shard_code_commitment(
-                                    hasher,
-                                    acct_hash,
-                                    acct.code_hash,
-                                );
-                            }
-                            if local_present.contains(&acct.code_hash)
-                                || batch_seen.contains(&acct.code_hash)
-                            {
-                                continue;
-                            }
-                            if verified_codes_scan.contains(&acct.code_hash) {
-                                if local_present.len() < LOCAL_PRESENT_CACHE_CAP {
-                                    local_present.insert(acct.code_hash);
-                                }
-                                continue;
-                            }
-                            if store_codes
+                    }
+                    if local_present.contains(&acct.code_hash)
+                        || batch_seen.contains(&acct.code_hash)
+                    {
+                        continue;
+                    }
+                    if verified_codes_scan.contains(&acct.code_hash) {
+                        if local_present.len() < LOCAL_PRESENT_CACHE_CAP {
+                            local_present.insert(acct.code_hash);
+                        }
+                        continue;
+                    }
+                    if store_codes
                                 .verify_account_code_integrity(acct.code_hash)
                                 .map_err(|err| {
                                     SyncError::FileSystem(format!(
@@ -6203,31 +6926,33 @@ async fn reconcile_required_flat_bytecodes(
                                 }
                                 continue;
                             }
-                            // P1-4: Only insert missing code hashes into `batch_seen` so its size is
-                            // strictly bounded by `RECONCILE_SCAN_CHUNK`.
-                            batch_seen.insert(acct.code_hash);
-                            batch.push(acct.code_hash);
-                            if batch.len() >= RECONCILE_SCAN_CHUNK {
-                                let to_send = std::mem::replace(
-                                    &mut batch,
-                                    Vec::with_capacity(RECONCILE_SCAN_CHUNK),
-                                );
-                                batch_seen.clear();
-                                if tx.blocking_send(to_send).is_err() {
-                                    cancel_worker.store(true, Ordering::Release);
-                                    return Ok((shard, [[0u8; 32]; 16]));
-                                }
-                            }
+                    // P1-4: Only insert missing code hashes into `batch_seen` so its size is
+                    // strictly bounded by `RECONCILE_SCAN_CHUNK`.
+                    batch_seen.insert(acct.code_hash);
+                    batch.push(acct.code_hash);
+                    if batch.len() >= RECONCILE_SCAN_CHUNK {
+                        let to_send =
+                            std::mem::replace(&mut batch, Vec::with_capacity(RECONCILE_SCAN_CHUNK));
+                        batch_seen.clear();
+                        if tx.blocking_send(to_send).is_err() {
+                            cancel_worker.store(true, Ordering::Release);
+                            return Ok((shard, [[0u8; 32]; 16]));
                         }
-                        if !batch.is_empty() && !cancel_worker.load(Ordering::Acquire) {
-                            let _ = tx.blocking_send(batch);
-                        }
-                        let digests: ShardCodeCommitments =
-                            sub_hashers.map(|hasher| hasher.finalize().into());
-                        Ok((shard, digests))
-                    },
-                )
-                .collect();
+                    }
+                }
+                if !batch.is_empty() && !cancel_worker.load(Ordering::Acquire) {
+                    let _ = tx.blocking_send(batch);
+                }
+                let digests: ShardCodeCommitments =
+                    sub_hashers.map(|hasher| hasher.finalize().into());
+                Ok((shard, digests))
+            };
+            let results: Vec<Result<(usize, ShardCodeCommitments), SyncError>> = match &threads {
+                Some(threads) => {
+                    threads.install(|| shard_chunk.into_par_iter().map(scan).collect())
+                }
+                None => shard_chunk.iter().map(scan).collect(),
+            };
             for res in results {
                 let (shard, digests) = res?;
                 let base = shard.saturating_mul(16);
@@ -7151,6 +7876,8 @@ async fn snap2_sync(
             block_sync_state,
             &pivot_header,
             blockchain.options.max_reorg_depth,
+            datadir,
+            None,
         )
         .await?
         else {
@@ -7573,7 +8300,10 @@ async fn promote_staged_fullsync_headers(
 ///   `prefix_tip` matches `pivot_header`, and `prefix_base_parent` is already canonical in `store`,
 ///   returns `numbers_and_hashes` immediately with ZERO database header reloads (even for millions
 ///   of headers).
-/// - **Resumed checkpoint / rehydration path:** Walks locally stored headers in bounded
+/// - **Resumed download:** the canonical rows written ahead during the download, also by an earlier
+///   process, stand for headers that are stored and linked down to the canonical head, so once the
+///   chain reaches one of them the rest is read from there ([`Store::staged_canonical_hashes`]).
+/// - **Rehydration path:** Without such rows, walks locally stored headers in bounded
 ///   `spawn_blocking` batches of 4,096 (checking cancellation and `fcu_epoch` between batches,
 ///   with NO arbitrary 65,536 ceiling on locally stored headers so restarts at checkpoint 500,000+
 ///   succeed cleanly). Network P2P fetches are bounded separately (`MAX_REBUILD_P2P_BATCHES = 32`)
@@ -7665,8 +8395,13 @@ async fn ensure_contiguous_pivot_chain(
     let mut p2p_cache: std::collections::HashMap<H256, BlockHeader> =
         std::collections::HashMap::new();
     let mut p2p_batches: usize = 0;
+    let mut failed_requests: u64 = 0;
     const LOCAL_REHYDRATE_BATCH: usize = 4_096;
     const MAX_REBUILD_P2P_BATCHES: usize = 32;
+    const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
+    let started = Instant::now();
+    let first_num = expected_num;
+    let mut last_progress = started;
 
     loop {
         if target.is_cancelled() || store.fcu_epoch() != target.target_fcu_epoch {
@@ -7695,6 +8430,34 @@ async fn ensure_contiguous_pivot_chain(
         }
         if p2p_hit {
             continue;
+        }
+
+        let (rows_store, rows_num, rows_hash) = (store.clone(), expected_num, cursor);
+        let staged = tokio::task::spawn_blocking(move || {
+            rows_store.staged_canonical_hashes(rows_num, rows_hash)
+        })
+        .await
+        .map_err(|e| {
+            SyncError::Store(ethrex_storage::error::StoreError::Custom(e.to_string()))
+        })??;
+        if let Some((first, hashes)) = staged {
+            info!(
+                blocks = hashes.len(),
+                walked = first_num.saturating_sub(expected_num),
+                elapsed_ms = started.elapsed().as_millis(),
+                "Resumed the header chain that was checked while it was downloaded"
+            );
+            rebuilt.extend((first..).zip(hashes).collect::<Vec<_>>().into_iter().rev());
+            return Ok(Some((rebuilt, first.saturating_sub(1))));
+        }
+        if last_progress.elapsed() >= PROGRESS_INTERVAL {
+            last_progress = Instant::now();
+            info!(
+                checked = first_num.saturating_sub(expected_num),
+                remaining = expected_num,
+                elapsed_s = started.elapsed().as_secs(),
+                "Checking the stored header chain below the snap pivot"
+            );
         }
 
         // Walk up to `LOCAL_REHYDRATE_BATCH` locally stored headers on a blocking worker thread
@@ -7807,12 +8570,13 @@ async fn ensure_contiguous_pivot_chain(
                 let Some(peer_handler) = peers.as_deref_mut() else {
                     return Ok(None);
                 };
-                p2p_batches += 1;
                 match peer_handler
                     .request_block_headers_from_hash(cursor, BlockRequestOrder::NewToOld)
                     .await
                 {
                     Ok(HeaderFetchOutcome::Headers(headers)) if !headers.is_empty() => {
+                        p2p_batches += 1;
+                        failed_requests = 0;
                         if stage_in_fullsync {
                             // Uncommitted Full->Snap escalation preflight: persist ancestry
                             // headers into `FULLSYNC_HEADERS` (separate from `HEADERS` /
@@ -7831,7 +8595,26 @@ async fn ensure_contiguous_pivot_chain(
                             return Ok(None);
                         }
                     }
-                    _ => return Ok(None),
+                    // One peer that fails or sends other headers must not end the cycle: the same
+                    // header is asked for again, from another peer.
+                    Ok(outcome) => {
+                        failed_requests += 1;
+                        if failed_requests >= MAX_HEADER_FETCH_ATTEMPTS {
+                            warn!(
+                                number = expected_num,
+                                hash = %format!("{cursor:#x}"),
+                                attempts = failed_requests,
+                                reason = outcome.failure_reason(),
+                                "No peer sent a missing header below the snap pivot"
+                            );
+                            return Ok(None);
+                        }
+                        wait_for_next_header_peer(target, &outcome).await;
+                    }
+                    Err(error) => {
+                        warn!(%error, "Could not ask for a missing header below the snap pivot");
+                        return Ok(None);
+                    }
                 }
             }
             LocalBatchOutcome::Invalid => return Ok(None),
@@ -8259,9 +9042,125 @@ fn exceeds_max_reorg_depth_contiguous(
         .is_some_and(|h| h == hash_at_min_needed))
 }
 
+/// The validation of the whole header chain below a pivot, started before its result is needed.
+struct ChainValidation {
+    pivot_hash: H256,
+    task: tokio::task::JoinHandle<Result<(Option<ValidatedCanonicalChain>, u64), StoreError>>,
+}
+
+impl ChainValidation {
+    /// Takes the hashes of the chain out of `block_sync_state`, so the pivot has to be final.
+    fn start(
+        store: &Store,
+        block_sync_state: &mut SnapBlockSyncState,
+        pivot_header: &BlockHeader,
+    ) -> Self {
+        let hint_hashes = std::mem::take(&mut block_sync_state.block_hashes);
+        let (store, pivot_header) = (store.clone(), pivot_header.clone());
+        Self {
+            pivot_hash: pivot_header.hash(),
+            task: tokio::spawn(async move {
+                let started = Instant::now();
+                let validated = store
+                    .validate_canonical_chain_contiguous(&pivot_header, hint_hashes)
+                    .await?;
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                Ok((validated, elapsed))
+            }),
+        }
+    }
+
+    /// The validated chain and the milliseconds it took, or `None` if the chain is broken.
+    async fn finish(
+        self,
+        store: &Store,
+        datadir: &Path,
+    ) -> Result<Option<(ValidatedCanonicalChain, u64)>, SyncError> {
+        let (validated, elapsed) = self.task.await??;
+        if let Some(validated) = validated {
+            return Ok(Some((validated, elapsed)));
+        }
+        // Otherwise the next cycle would take the same rows for a checked chain, and end here again.
+        // Without them it walks the chain and downloads the headers that are missing.
+        // The guard keeps the next cycle, which stages new rows, waiting if this one is cancelled.
+        let guard = super::snap_cycle_read(datadir).await;
+        let store = store.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            store.discard_staged_canonical_hashes()
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("canonical row deletion join: {e}")))??;
+        Ok(None)
+    }
+
+    /// Ends a cycle that fails with `error` before it needs the result, and returns the error to
+    /// report.
+    async fn fail_with(self, store: &Store, datadir: &Path, error: SyncError) -> SyncError {
+        match self.finish(store, datadir).await {
+            Ok(_) => error,
+            Err(validation) => {
+                error!(%validation, cycle_error = %error, "Validation of the header chain failed");
+                SyncError::more_severe(error, validation)
+            }
+        }
+    }
+}
+
+/// [`SnapFlatStaging::build_account_hash_index`] on own threads.
+fn account_hash_index_apart(staging: &SnapFlatStaging) -> Result<AccountRootIndex, SyncError> {
+    let threads = own_threads("account-root", rayon::current_num_threads());
+    staging.build_account_hash_index_on(ACCOUNT_HASH_CACHE_DEPTH, threads.as_ref())
+}
+
+/// The root of the staged accounts and its hash index, computed before they are needed.
+#[derive(Clone, Default)]
+struct EarlyAccountRoot(Arc<std::sync::Mutex<Option<(u64, AccountRootIndex)>>>);
+
+type AccountRootIndex = (H256, crate::sync::flat_staging::FlatAccountHashIndex);
+
+impl EarlyAccountRoot {
+    /// The task has to be waited for before [`Self::take`], also if the result is not used: it reports
+    /// failures of the staging area.
+    fn start<G: Send + 'static>(
+        &self,
+        staging: Arc<SnapFlatStaging>,
+        cycle_guard: G,
+    ) -> tokio::task::JoinHandle<Result<(), SyncError>> {
+        let result = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || {
+            let _guard = cycle_guard;
+            staging.flush_all_overlays()?;
+            let account_gen = staging.account_gen();
+            let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+            // Otherwise it is computed when it is needed.
+            let Some(threads) = own_threads("early-root", (cores / 4).clamp(1, 4)) else {
+                return Ok(());
+            };
+            let index =
+                staging.build_account_hash_index_on(ACCOUNT_HASH_CACHE_DEPTH, Some(&threads))?;
+            *result.lock().map_err(|_| SyncError::FlatStatePoisoned)? = Some((account_gen, index));
+            Ok(())
+        })
+    }
+
+    /// The result, unless an account has changed since.
+    fn take(
+        &self,
+        staging: &SnapFlatStaging,
+    ) -> Option<(
+        Option<H256>,
+        crate::sync::flat_staging::FlatAccountHashIndex,
+    )> {
+        let (account_gen, (root, index)) = self.0.lock().ok()?.take()?;
+        (account_gen == staging.account_gen()).then_some((Some(root), index))
+    }
+}
+
 /// Validate the contiguous header chain, target ancestry, explicit-FCU authorization, and
 /// `--max-reorg-depth` BEFORE activating live `ethrexdb.dat` state so a superseded or rejected
 /// branch never swaps live state.
+/// `validation` is one that was started earlier. It only counts for the same pivot.
 #[allow(clippy::too_many_arguments)]
 async fn preauthorize_ethrexdb_snap_pivot(
     store: &Store,
@@ -8270,13 +9169,13 @@ async fn preauthorize_ethrexdb_snap_pivot(
     block_sync_state: &mut SnapBlockSyncState,
     pivot_header: &BlockHeader,
     max_reorg_depth: Option<u64>,
+    datadir: &Path,
+    validation: Option<ChainValidation>,
 ) -> Result<Option<(ValidatedCanonicalChain, u64)>, SyncError> {
-    let hint_hashes = std::mem::take(&mut block_sync_state.block_hashes);
-    let val_t0 = Instant::now();
-    let Some(validated) = store
-        .validate_canonical_chain_contiguous(pivot_header, hint_hashes)
-        .await?
-    else {
+    let validation = validation
+        .filter(|started| started.pivot_hash == pivot_header.hash())
+        .unwrap_or_else(|| ChainValidation::start(store, block_sync_state, pivot_header));
+    let Some((validated, validate_ms)) = validation.finish(store, datadir).await? else {
         warn!(
             pivot_number = pivot_header.number,
             pivot_hash = %format!("{:#x}", pivot_header.hash()),
@@ -8284,7 +9183,6 @@ async fn preauthorize_ethrexdb_snap_pivot(
         );
         return Ok(None);
     };
-    let validate_ms = u64::try_from(val_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let (fcu_guard, approved_rev) = match target
         .acquire_fcu_for_snap_pivot(store, Some(peers), pivot_header.hash(), pivot_header.number)
@@ -8595,9 +9493,10 @@ async fn fetch_single_block_body(
     store: &Store,
     target: Option<&super::full::SyncTargetGuard>,
 ) -> Result<BlockBody, SyncError> {
-    const MAX_EMPTY_ATTEMPTS: usize = 16;
+    /// All of the state is there by now, so an outage is waited for.
+    const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 8 } else { 600 });
     let headers = [header.clone()];
-    let mut empty_attempts = 0usize;
+    let started = Instant::now();
     loop {
         if let Some(t) = target
             && (t.is_cancelled() || store.fcu_epoch() != t.target_fcu_epoch)
@@ -8610,8 +9509,7 @@ async fn fetch_single_block_body(
         {
             return Ok(body);
         }
-        empty_attempts += 1;
-        if empty_attempts >= MAX_EMPTY_ATTEMPTS {
+        if started.elapsed() >= PATIENCE {
             return Err(SyncError::NoBlocks);
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -9181,16 +10079,9 @@ pub(crate) fn projected_pivot_overrun(
     elapsed: Duration,
     progress_at_start: f64,
     progress: f64,
+    share: f64,
 ) -> Option<Duration> {
-    const MIN_ELAPSED: Duration = Duration::from_secs(120);
-    const MIN_PROGRESS: f64 = 0.05;
-
-    let done = progress - progress_at_start;
-    if elapsed < MIN_ELAPSED || done < MIN_PROGRESS {
-        return None;
-    }
-    let remaining_work = elapsed.as_secs_f64() * (1.0 - progress).max(0.0) / done;
-    let remaining = Duration::try_from_secs_f64(remaining_work).ok()?;
+    let remaining = projected_storage_time(elapsed, progress_at_start, progress, share)?;
     let expected_age = PIVOT_DISTANCE.saturating_mul(*SECONDS_PER_BLOCK);
     rotation_is_worthwhile(
         pivot_timestamp,
@@ -9201,23 +10092,61 @@ pub(crate) fn projected_pivot_overrun(
     .then_some(remaining)
 }
 
+/// Time the rest of bulk storage takes at the rate of this round, once there is enough of it to tell.
+///
+/// `share` is what storage had of the bytes received in the round. The headers and bytecodes that had
+/// the rest are done early, so the link is free for storage then.
+fn projected_storage_time(
+    elapsed: Duration,
+    progress_at_start: f64,
+    progress: f64,
+    share: f64,
+) -> Option<Duration> {
+    const MIN_ELAPSED: Duration = Duration::from_secs(120);
+    const MIN_PROGRESS: f64 = 0.05;
+
+    let done = progress - progress_at_start;
+    if elapsed < MIN_ELAPSED || done < MIN_PROGRESS {
+        return None;
+    }
+    Duration::try_from_secs_f64(elapsed.as_secs_f64() * (1.0 - progress).max(0.0) / done * share)
+        .ok()
+}
+
+/// Whether bulk storage is projected to finish on its pivot, with a tenth to spare. A refresh would
+/// then only cost time. `false` as long as it cannot be told.
+pub(crate) fn rest_fits_on_pivot(
+    pivot_timestamp: u64,
+    now: u64,
+    elapsed: Duration,
+    progress_at_start: f64,
+    progress: f64,
+    share: f64,
+) -> bool {
+    projected_storage_time(elapsed, progress_at_start, progress, share).is_some_and(|remaining| {
+        remaining.mul_f64(1.1) <= usable_pivot_time(now.saturating_sub(pivot_timestamp))
+    })
+}
+
+/// How long a pivot of this age can still be downloaded from.
+fn usable_pivot_time(age: u64) -> Duration {
+    Duration::from_secs(
+        staleness_window()
+            .saturating_sub(age)
+            .saturating_sub(PIVOT_EXPIRY_MARGIN_SECS),
+    )
+}
+
 // Recheck at discovery time, before mutating the header chain or retiring the v6 session.
 // A lagging forkchoice head may advance by only one block, even after a long bulk round.
 fn rotation_is_worthwhile(old: u64, candidate: u64, now: u64, remaining: Duration) -> bool {
-    let usable = |age: u64| {
-        Duration::from_secs(
-            staleness_window()
-                .saturating_sub(age)
-                .saturating_sub(PIVOT_EXPIRY_MARGIN_SECS),
-        )
-    };
     let age = now.saturating_sub(old);
     let resumed_age = now
         .saturating_sub(candidate)
         .saturating_add(PIVOT_ROTATION_COST_SECS);
     age >= resumed_age.saturating_add(PIVOT_ROTATION_COST_SECS)
-        && remaining > usable(age)
-        && remaining <= usable(resumed_age)
+        && remaining > usable_pivot_time(age)
+        && remaining <= usable_pivot_time(resumed_age)
 }
 
 /// Minimum remaining seconds before pivot staleness required to run the optional bounded
@@ -9848,6 +10777,67 @@ async fn request_headers_below(mut peers: PeerHandler, head: H256) -> Vec<BlockH
     }
 }
 
+/// Waits before headers are asked for again after `failed`. Ends early if the cycle is cancelled.
+async fn wait_for_next_header_peer(
+    target: &super::full::SyncTargetGuard,
+    failed: &HeaderFetchOutcome,
+) {
+    let delay = match failed {
+        HeaderFetchOutcome::NoPeerAvailable => Duration::from_secs(2),
+        _ => Duration::from_millis(250),
+    };
+    tokio::select! {
+        biased;
+        () = target.cancel_token().cancelled() => {}
+        () = tokio::time::sleep(delay) => {}
+    }
+}
+
+/// `head` and the headers below it, down to the pivot that would replace a stale one.
+async fn request_replacement_pivot_headers(
+    peers: PeerHandler,
+    store: &Store,
+    target: &super::full::SyncTargetGuard,
+    head: H256,
+) -> Vec<BlockHeader> {
+    let distance = usize::try_from(replacement_pivot_distance()).unwrap_or(usize::MAX);
+    request_enough_headers_below(peers, store, target, head, distance.saturating_add(1)).await
+}
+
+/// `head` and the headers below it, newest first, at least `count` or down to genesis. A peer that fails
+/// or sends fewer proves nothing, so others are asked, up to a limit. Then it returns none.
+async fn request_enough_headers_below(
+    mut peers: PeerHandler,
+    store: &Store,
+    target: &super::full::SyncTargetGuard,
+    head: H256,
+    count: usize,
+) -> Vec<BlockHeader> {
+    for _ in 0..MAX_HEADER_FETCH_ATTEMPTS {
+        if target.is_cancelled() || store.fcu_epoch() != target.target_fcu_epoch {
+            break;
+        }
+        let outcome = match peers
+            .request_block_headers_from_hash(head, BlockRequestOrder::NewToOld)
+            .await
+        {
+            Ok(HeaderFetchOutcome::Headers(headers))
+                if headers.len() >= count
+                    || headers.last().is_some_and(|header| header.number == 0) =>
+            {
+                return headers;
+            }
+            Ok(outcome) => outcome,
+            Err(error) => {
+                warn!(%error, %head, "Could not ask for headers of the sync target");
+                break;
+            }
+        };
+        wait_for_next_header_peer(target, &outcome).await;
+    }
+    Vec::new()
+}
+
 /// The header whose freshness decides whether a cycle escalating from full sync may drop the
 /// journal and state it follows the chain with, or `None` when the cycle has no usable fresh
 /// pivot.
@@ -10232,6 +11222,214 @@ mod block_sync_state_tests {
         assert!(!eligible_probe(&post_fork, post_fork.hash()));
     }
 
+    #[tokio::test]
+    async fn header_batches_run_side_by_side_and_keep_their_failures() {
+        use std::sync::Mutex as StdMutex;
+        type Finish = tokio::sync::oneshot::Sender<Result<u64, PeerHandlerError>>;
+        // Each batch ends when the test says so.
+        let started: StdMutex<HashMap<u64, Finish>> = Default::default();
+        let start = |first: u64| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            assert!(
+                started
+                    .lock()
+                    .unwrap()
+                    .insert(first, tx)
+                    .is_none_or(|old| old.is_closed())
+            );
+            AbortOnDropHandle::new(tokio::spawn(async move { rx.await.expect("a result") }))
+        };
+        let finish = |first, result| {
+            let tx = started.lock().unwrap().remove(&first).unwrap();
+            assert!(tx.send(result).is_ok());
+        };
+        let new = || HeaderFetches::<u64> {
+            size: 10,
+            at_once: 4,
+            running: VecDeque::new(),
+        };
+        let firsts = |fetches: &HeaderFetches<u64>| -> Vec<u64> {
+            fetches.running.iter().map(|(first, _)| *first).collect()
+        };
+        let settle = || tokio::time::sleep(Duration::from_millis(20));
+
+        // The later ones end earlier, and wait for their turn.
+        let mut fetches = new();
+        fetches.align(1, 45, start).await.unwrap();
+        assert_eq!(firsts(&fetches), [1, 11, 21, 31]);
+        for first in [31, 21, 11] {
+            finish(first, Ok(first));
+        }
+        let early = tokio::time::timeout(Duration::from_millis(20), fetches.first()).await;
+        assert!(early.is_err());
+        finish(1, Ok(1));
+        assert_eq!(fetches.first().await.unwrap(), 1);
+        fetches.align(11, 45, start).await.unwrap();
+        assert_eq!(firsts(&fetches), [11, 21, 31, 41]);
+        // One that has to be repeated leaves the others as they are.
+        assert_eq!(fetches.first().await.unwrap(), 11);
+        fetches.align(11, 45, start).await.unwrap();
+        assert_eq!(firsts(&fetches), [11, 21, 31, 41]);
+        fetches.give_up_first().await.unwrap();
+        settle().await;
+        fetches.align(11, 45, start).await.unwrap();
+        // A batch that was cut short gives up the others, and none is left running.
+        fetches.align(15, 45, start).await.unwrap();
+        assert_eq!(firsts(&fetches), [15, 25, 35, 45]);
+        settle().await;
+        assert!(started.lock().unwrap()[&41].is_closed());
+        // The same, but one has failed by then.
+        finish(35, Err(PeerHandlerError::BlockHeaders));
+        settle().await;
+        assert!(fetches.align(17, 45, start).await.is_err());
+
+        // Or it fails while it is being stopped.
+        let (running, started_running) = std::sync::mpsc::channel();
+        let stopped = Arc::new(std::sync::Barrier::new(4));
+        let stuck = |first: u64| {
+            let (running, stopped) = (running.clone(), Arc::clone(&stopped));
+            AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+                running.send(()).unwrap();
+                stopped.wait();
+                (first != 11)
+                    .then_some(first)
+                    .ok_or(PeerHandlerError::BlockHeaders)
+            }))
+        };
+        let mut fetches = new();
+        fetches.align(1, 25, stuck).await.unwrap();
+        for _ in 0..3 {
+            started_running.recv().unwrap();
+        }
+        let mut close = Box::pin(fetches.close());
+        assert!(futures::poll!(&mut close).is_pending());
+        stopped.wait();
+        assert!(close.await.is_err());
+
+        // At the end as well, also if it panics, which must not be tried again.
+        let mut fetches = new();
+        fetches.align(1, 45, start).await.unwrap();
+        finish(21, Err(PeerHandlerError::BlockHeaders));
+        drop(started.lock().unwrap().remove(&31));
+        settle().await;
+        let reported = fetches.close().await.unwrap_err();
+        assert!(matches!(reported, SyncError::JoinHandle(_)), "{reported}");
+        settle().await;
+        assert!(started.lock().unwrap()[&1].is_closed());
+    }
+
+    /// The batches of the chain are downloaded at the same time, but checked and stored in order.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn history_arrives_complete_in_overlapping_batches() {
+        let mut genesis = ethrex_common::types::Genesis::try_from(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../fixtures/genesis/l1.json"
+        )))
+        .unwrap();
+        genesis.alloc.clear();
+        // Batches have 12 headers in tests. The last one is full, then has one header, then two.
+        for count in [36u64, 37, 38] {
+            let mut provider = Store::new("", EngineType::InMemory).unwrap();
+            let mut store = Store::new("", EngineType::InMemory).unwrap();
+            provider.add_initial_state(genesis.clone()).await.unwrap();
+            store.add_initial_state(genesis.clone()).await.unwrap();
+            let mut header = genesis.get_block().header;
+            let mut chain = Vec::new();
+            for number in 1..=count {
+                header.parent_hash = header.hash();
+                header.number = number;
+                header.timestamp = current_unix_time() - (count - number) * 12;
+                header.hash = Default::default();
+                chain.push(header.clone());
+            }
+            let hashes: Vec<_> = chain.iter().map(|h| (h.number, h.hash())).collect();
+            provider.add_block_headers(chain).await.unwrap();
+            let body = ethrex_common::types::BlockBody::default();
+            provider
+                .add_block(Block::new(header.clone(), body))
+                .await
+                .unwrap();
+            provider
+                .forkchoice_update(hashes.clone(), count, header.hash(), None, None)
+                .await
+                .unwrap();
+            let (mut peers, _) =
+                super::super::snap_bench::connect_peers(&provider, store.clone()).await;
+            store.set_snap_sync_active(true);
+            let target =
+                super::super::full::SyncTargetGuard::from_epoch(store.fcu_epoch(), header.hash());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                anchored_history(
+                    &mut peers,
+                    &store,
+                    &header,
+                    &Default::default(),
+                    &target,
+                    tx,
+                ),
+            )
+            .await
+            .expect("history arrives")
+            .unwrap();
+            let history = rx.await.unwrap();
+            let expected: Vec<_> = hashes.iter().map(|(_, hash)| *hash).collect();
+            assert_eq!(history.block_hashes, expected);
+            assert_eq!(history.verified_tip, Some((count, header.hash())));
+            assert!(history.verified_contiguous);
+            for hash in &expected {
+                assert!(store.get_block_header_by_hash(*hash).unwrap().is_some());
+            }
+
+            // A restarted download goes on from there, also if the last ones are of another chain.
+            let last = count - 1 - RESUMED_HEADERS_OVERLAP;
+            let checkpoint = Some(header.hash());
+            let stored = stored_history(&store, count - 1, checkpoint);
+            let stored = stored.unwrap().unwrap();
+            assert_eq!(stored.block_hashes, expected[..last as usize]);
+            assert_eq!(stored.verified_tip.unwrap().0, last);
+            assert_eq!(
+                stored_history(&store, 3, checkpoint).unwrap().map(|_| ()),
+                None
+            );
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let diagnostics = Default::default();
+            anchored_history(&mut peers, &store, &header, &diagnostics, &target, tx)
+                .await
+                .unwrap();
+            assert_eq!(rx.await.unwrap().block_hashes, expected);
+
+            // Killed after the checkpoint went back and before the rows were cut.
+            let back = Some(expected[24]);
+            let stored = stored_history(&store, count - 1, back).unwrap().unwrap();
+            assert_eq!(stored.block_hashes, expected[..25 - 4]);
+            assert_eq!(store.staged_canonical_tip(), Some((25, expected[24])));
+
+            // What turns out to be wrong is gone for a restart as well, wherever that begins.
+            let mut state = SnapBlockSyncState::new(store.clone());
+            state.install_anchored_history(AnchoredHistoryResult {
+                block_hashes: expected.clone(),
+                verified_base_parent: Some((0, genesis.get_block().hash())),
+                verified_tip: Some((count, header.hash())),
+                verified_canonical_anchor: None,
+                verified_contiguous: true,
+            });
+            for kept in [20usize, 0] {
+                let tip = kept.checked_sub(1).map(|index| expected[index]);
+                let tip = tip.unwrap_or(genesis.get_block().hash());
+                let next = kept as u64 + 1;
+                assert_eq!(state.step_back(kept, 0).await.unwrap(), Some((tip, next)));
+                assert_eq!(state.block_hashes, expected[..kept]);
+                let checkpoint = store.get_header_download_checkpoint().await.unwrap();
+                assert_eq!(checkpoint, Some(tip));
+                let staged = store.staged_canonical_tip();
+                assert_eq!(staged, (kept > 0).then_some((kept as u64, tip)));
+            }
+        }
+    }
+
     #[cfg(feature = "ethrexdb")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn failed_history_never_activates_state() {
@@ -10281,10 +11479,7 @@ mod block_sync_state_tests {
         )
         .await
         .expect("history failure must wake the downloader");
-        assert!(matches!(
-            result,
-            Err(SyncError::Snap(crate::snap::SnapError::ValidationError(_)))
-        ));
+        assert!(matches!(result, Err(SyncError::NoBlockHeaders)));
         assert_eq!(
             store.get_latest_canonical_block_hash().await.unwrap(),
             original
@@ -10328,6 +11523,95 @@ mod block_sync_state_tests {
             result(Err(full_disk()), Err(SyncError::NoLatestCanonical)),
             Err(SyncError::NoLatestCanonical)
         ));
+    }
+
+    #[tokio::test]
+    async fn an_early_account_root_counts_until_an_account_changes() {
+        let account = |nonce| ethrex_common::types::AccountState {
+            nonce,
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).unwrap());
+        let key = H256::repeat_byte(0x25);
+        staging.upsert_account(key, account(1)).unwrap();
+        // Some in every shard, and more than one below the same prefix.
+        for i in 0..2_000u64 {
+            let hash = ethrex_common::utils::keccak(i.to_be_bytes());
+            staging.upsert_account(hash, account(i)).unwrap();
+        }
+        let early = EarlyAccountRoot::default();
+        let start = || early.start(Arc::clone(&staging), ());
+
+        start().await.unwrap().unwrap();
+        staging
+            .upsert_slot(key, key, ethrex_common::U256::one())
+            .unwrap();
+        let (root, _) = early.take(&staging).expect("no account has changed");
+        // One shard after another it comes to the same.
+        assert_eq!(root, Some(staging.build_account_hash_index(2).unwrap().0));
+        assert_eq!(root, Some(account_hash_index_apart(&staging).unwrap().0));
+        assert!(early.take(&staging).is_none(), "taken");
+
+        // It does not wait for the shared pool, nor keep others waiting for it.
+        let all = || Arc::new(std::sync::Barrier::new(rayon::current_num_threads() + 1));
+        let (blocked, released) = (all(), all());
+        let barriers = (Arc::clone(&blocked), Arc::clone(&released));
+        rayon::spawn_broadcast(move |_| {
+            barriers.0.wait();
+            barriers.1.wait();
+        });
+        blocked.wait();
+        let done = tokio::time::timeout(Duration::from_secs(30), start()).await;
+        released.wait();
+        done.expect("independent of the shared pool")
+            .unwrap()
+            .unwrap();
+        staging.upsert_account(key, account(2)).unwrap();
+        assert!(early.take(&staging).is_none(), "outdated");
+
+        // A staging area that can not be read is reported by the task.
+        let broken = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("other")).unwrap());
+        broken.upsert_account(key, account(1)).unwrap();
+        std::fs::remove_dir_all(dir.path().join("other")).unwrap();
+        assert!(early.start(broken.clone(), ()).await.unwrap().is_err());
+        assert!(early.take(&broken).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_validation_that_is_not_needed_any_more_still_reports_its_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let validation = |result| ChainValidation {
+            pivot_hash: H256::zero(),
+            task: tokio::spawn(async { result }),
+        };
+        let full_disk = || StoreError::Custom("No space left on device".into());
+        let reported = validation(Err(full_disk()))
+            .fail_with(&store, dir.path(), SyncError::NoBlockHeaders)
+            .await;
+        assert!(matches!(reported, SyncError::Store(_)), "{reported}");
+        let reported = validation(Ok((None, 1)))
+            .fail_with(&store, dir.path(), SyncError::NoBlockHeaders)
+            .await;
+        assert!(matches!(reported, SyncError::NoBlockHeaders), "{reported}");
+        // A cancelled cycle does not delete rows once another one has the datadir.
+        let next_cycle = snap_cycle_barrier(dir.path()).write_owned().await;
+        let deletion = validation(Ok((None, 1)));
+        let waiting = tokio::time::timeout(
+            Duration::from_millis(50),
+            deletion.finish(&store, dir.path()),
+        );
+        assert!(waiting.await.is_err());
+        drop(next_cycle);
+        // A pivot that is not stored has no chain.
+        let mut state = SnapBlockSyncState::new(store.clone());
+        let pivot = BlockHeader {
+            number: 5,
+            ..Default::default()
+        };
+        let started = ChainValidation::start(&store, &mut state, &pivot);
+        assert!(started.finish(&store, dir.path()).await.unwrap().is_none());
     }
 
     #[test]
@@ -10977,6 +12261,7 @@ mod block_sync_state_tests {
                 Duration::from_secs(elapsed),
                 start,
                 progress,
+                1.0,
             )
             .is_some()
         };
@@ -11003,6 +12288,32 @@ mod block_sync_state_tests {
         assert!(!check(1_400, 119, 0.0, 0.1));
         assert!(!check(1_400, 400, 0.0, 0.04));
         assert!(!check(1_500, 900, 0.0, 1.0));
+
+        let fits = |age: u64, elapsed: u64, start: f64, progress: f64| {
+            rest_fits_on_pivot(
+                now - age,
+                now,
+                Duration::from_secs(elapsed),
+                start,
+                progress,
+                1.0,
+            )
+        };
+        // 40% in 400 s leaves 600 s of work, 660 s with the margin.
+        assert!(fits(800, 400, 0.0, 0.4), "676 s left");
+        assert!(!fits(830, 400, 0.0, 0.4), "646 s left");
+        // Half of what arrived was something else, which is done before: 300 s.
+        assert!(rest_fits_on_pivot(
+            now - 1_100,
+            now,
+            Duration::from_secs(400),
+            0.0,
+            0.4,
+            0.5
+        ));
+        // Never while it cannot be told.
+        assert!(!fits(430, 119, 0.0, 0.5));
+        assert!(!fits(430, 400, 0.0, 0.04));
     }
 
     #[test]
@@ -11656,9 +12967,10 @@ mod block_sync_state_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn resolve_cold_overlap_probe_adopts_fresh_head_falls_back_on_timeout_and_honors_cancel_and_epoch()
      {
+        // The time of the paused clock, which does not depend on how busy the machine is.
         use crate::network::P2PContext;
         use crate::peer_table::PeerTableServer;
         use crate::rlpx::initiator::RLPxInitiator;
@@ -11669,6 +12981,7 @@ mod block_sync_state_tests {
         use bytes::Bytes;
         use ethrex_common::types::Genesis;
         use std::net::Ipv4Addr;
+        use tokio::time::Instant;
         use tokio_util::sync::CancellationToken;
         use tokio_util::task::TaskTracker;
 

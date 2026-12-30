@@ -48,6 +48,7 @@ use crate::snap::peer_scheduler::{
 };
 use crate::snap::stall_probe::{StallProbe, Wait};
 use crate::snap::telemetry::SNAP_TELEMETRY;
+use crate::snap::telemetry::WIRE_BYTES;
 use crate::snap::{SnapError, encodable_to_proof};
 use crate::sync::flat_staging::{
     AccountShardReaderCache, SHARD_COUNT, SnapFlatStaging, StreamingV6BulkCoordinator,
@@ -213,9 +214,23 @@ pub struct StorageIngestStats {
     /// caller can proactively refresh to a fresh `0s`-old pivot before streaming EthrexDB v6
     /// shards.
     pub history_ready_for_proactive_refresh: bool,
+    /// Set to `true` when the pivot had that age, but the rest is projected to finish on it.
+    pub kept_aged_pivot: bool,
     /// Remaining work when the round stopped early because storage was projected to
     /// outlive the current pivot but to fit on a refreshed one.
     pub projected_pivot_overrun: Option<Duration>,
+}
+
+/// Share of contract storage in the bytes received since `start`, see
+/// [`WireBytes::storage_and_all`](crate::snap::telemetry::WireBytes::storage_and_all).
+#[allow(clippy::as_conversions)]
+fn storage_share(start: (u64, u64)) -> f64 {
+    let (storage, all) = WIRE_BYTES.storage_and_all();
+    let all = all.saturating_sub(start.1);
+    if all == 0 {
+        return 1.0;
+    }
+    (storage.saturating_sub(start.0) as f64 / all as f64).clamp(0.1, 1.0)
 }
 
 /// Outcome of polling an overlapped [`PendingHistoryBridge`].
@@ -481,25 +496,11 @@ impl ParallelFlatAccountWriters {
         for slot in &mut self.senders {
             let _ = slot.take();
         }
-        let mut first_err: Option<SyncError> = None;
+        let mut results = Vec::with_capacity(self.handles.len());
         for handle in std::mem::take(&mut self.handles) {
-            match handle.await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-                Err(join_err) => {
-                    if first_err.is_none() {
-                        first_err = Some(SyncError::JoinHandle(join_err));
-                    }
-                }
-            }
+            results.push(handle.await.unwrap_or_else(|err| Err(err.into())));
         }
-        if let Some(err) = first_err {
-            return Err(err);
-        }
+        SyncError::worst(results)?;
         Ok(self.disk_write_us.load(Ordering::Relaxed) / 1_000)
     }
 }
@@ -581,7 +582,7 @@ impl ParallelFlatStorageWriters {
             Default::default();
         let mut handles = Vec::with_capacity(SHARD_COUNT);
         // Bound concurrent replacement scans across all 16 shard writers to at most 4
-        // (<= 4 * 64 = 256 open segment FDs from replacement scans alone; total process FD
+        // (<= 4 * 272 = 1,088 open segment FDs from replacement scans alone; total process FD
         // headroom is coordinated with other staging consumers via `SnapFlatStaging::reserve_fds`).
         let replace_scan_sem = Arc::new(tokio::sync::Semaphore::new(4));
         // Shared byte-budget semaphores (1 KiB permits):
@@ -1126,25 +1127,7 @@ impl ParallelFlatStorageWriters {
         for slot in &mut self.senders {
             let _ = slot.take();
         }
-        let mut first_err: Option<SyncError> = None;
-        for handle in std::mem::take(&mut self.handles) {
-            match handle.await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-                Err(join_err) => {
-                    if first_err.is_none() {
-                        first_err = Some(SyncError::JoinHandle(join_err));
-                    }
-                }
-            }
-        }
-        if let Some(err) = first_err {
-            return Err(err);
-        }
+        self.join_all().await?;
         Ok((
             self.disk_write_us.load(Ordering::Relaxed) / 1_000,
             self.slots_written.load(Ordering::Relaxed),
@@ -1153,14 +1136,21 @@ impl ParallelFlatStorageWriters {
 
     /// Cancel all 16 shard writers immediately (skipping buffered tail flushes) and await every
     /// spawned writer task so all `Arc<SnapFlatStaging>` clones are deterministically released.
-    pub async fn cancel_and_drain(mut self) {
+    /// Returns the worst failure of a writer.
+    pub async fn cancel_and_drain(mut self) -> Result<(), SyncError> {
         self.cancelled.store(true, Ordering::Release);
         for slot in &mut self.senders {
             let _ = slot.take();
         }
+        self.join_all().await
+    }
+
+    async fn join_all(&mut self) -> Result<(), SyncError> {
+        let mut results = Vec::with_capacity(self.handles.len());
         for handle in std::mem::take(&mut self.handles) {
-            let _ = handle.await;
+            results.push(handle.await.unwrap_or_else(|err| Err(err.into())));
         }
+        SyncError::worst(results)
     }
 }
 
@@ -2503,6 +2493,7 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
     let mut last_v6_quiescent_check = Instant::now();
     let mut pending_v6_submissions: Vec<PendingV6Submission> = Vec::new();
     let progress_at_start = disk_cursor.as_deref().map_or(1.0, |c| c.progress());
+    let wire_at_start = WIRE_BYTES.storage_and_all();
     let mut last_overrun_check = Instant::now();
     let mut telemetry_window_start = SNAP_TELEMETRY.snapshot();
     let mut serving_peers: HashSet<H256> = HashSet::new();
@@ -2783,6 +2774,25 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
                                 || !account_storage_roots.accounts_with_storage_root.is_empty()
                                 || slab.active_account_count() > 0)
                         {
+                            let now = current_unix_time();
+                            let progress = disk_cursor.as_deref().map_or(1.0, |c| c.progress());
+                            if crate::sync::snap_sync::rest_fits_on_pivot(
+                                pivot_header.timestamp,
+                                now,
+                                round_start.elapsed(),
+                                progress_at_start,
+                                progress,
+                                storage_share(wire_at_start),
+                            ) {
+                                info!(
+                                    pivot = pivot_header.number,
+                                    pivot_age_s = now.saturating_sub(pivot_header.timestamp),
+                                    progress,
+                                    "Historical headers are complete; keeping the pivot, as bulk storage is projected to finish on it"
+                                );
+                                stats.kept_aged_pivot = true;
+                                continue;
+                            }
                             info!(
                                 pivot = pivot_header.number,
                                 pivot_age_s =
@@ -2814,6 +2824,7 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
                     round_start.elapsed(),
                     progress_at_start,
                     progress,
+                    storage_share(wire_at_start),
                 ) {
                     info!(
                         pivot = pivot_header.number,
@@ -3937,6 +3948,7 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
                 continue;
             }
 
+            let tuning = tuning.hedged_near_the_end(tasks_queue_not_started.len());
             outstanding += 1;
             let worker_peers = peers.clone();
             let task_backup = task.clone();
@@ -5320,12 +5332,24 @@ impl EarlyFlatStoragePipeline {
             while worker_set.join_next().await.is_some() {}
 
             if cancelled_worker.load(Ordering::Acquire) {
-                writers.cancel_and_drain().await;
+                let drained = writers.cancel_and_drain().await;
+                // Peers may well fail once cancelled, but this machine must not.
+                let loop_res =
+                    loop_res.or_else(
+                        |err| match err.is_local_failure() || !err.is_recoverable() {
+                            true => Err(err),
+                            false => Ok(()),
+                        },
+                    );
+                SyncError::worst([loop_res, drained])?;
                 return Ok(result);
             }
-            let finish_res = writers.finish().await;
-            loop_res?;
-            let (disk_ms, _) = finish_res?;
+            // A writer that failed also makes the loop fail, with less to say about the reason.
+            let disk_ms = match (loop_res, writers.finish().await) {
+                (Ok(()), Ok((disk_ms, _))) => disk_ms,
+                (Err(err), Err(write_err)) => return Err(SyncError::more_severe(err, write_err)),
+                (Err(err), _) | (_, Err(err)) => return Err(err),
+            };
             result.stats.disk_write_ms = disk_ms;
             Ok(result)
         });
@@ -5392,8 +5416,9 @@ impl EarlyFlatStoragePipeline {
     }
 }
 
-/// Cap on contracts queued for one overlap (64 bytes each, 192 MiB in total).
-const STATE_HEAL_OVERLAP_MAX_CONTRACTS: usize = 3_000_000;
+/// Cap on contracts queued for one overlap (64 bytes each, 256 MiB in total). Mainnet peers serve
+/// about 25,000 per second.
+const STATE_HEAL_OVERLAP_MAX_CONTRACTS: usize = 4_000_000;
 /// Contracts of a batch that one answer is compared with when roots may be stale.
 const STALE_BATCH_LOOKAHEAD: usize = 3;
 /// Contracts read per account shard between two checks of that cap.
@@ -5462,6 +5487,12 @@ impl StateHealStorageOverlap {
         self.guard.clone()
     }
 
+    /// How long the queued contracts keep the link busy at least, by what Mainnet peers serve.
+    pub(crate) fn expected_secs(&self) -> u64 {
+        const CONTRACTS_PER_SEC: usize = 25_000;
+        u64::try_from(self.queued / CONTRACTS_PER_SEC).unwrap_or(0)
+    }
+
     /// Stop downloading and record every contract whose storage still matches its staged account.
     /// Slots of all other contracts written meanwhile are cleared again.
     pub(crate) async fn finish(
@@ -5487,9 +5518,16 @@ impl StateHealStorageOverlap {
         Ok(stats)
     }
 
-    /// Abandon the overlap and wait until nothing writes to staging any more.
-    pub(crate) async fn cancel(self) {
-        let _ = self.pipeline.cancel_and_finish().await;
+    /// Abandon the overlap because of `error` and wait until nothing writes to staging any more.
+    /// Returns the error to report, which is another one if writing to staging failed as well.
+    pub(crate) async fn cancel(self, error: SyncError) -> SyncError {
+        match self.pipeline.cancel_and_finish().await {
+            Ok(_) => error,
+            Err(storage_error) => {
+                warn!(%error, %storage_error, "Storage downloaded during healing failed as well");
+                SyncError::more_severe(error, storage_error)
+            }
+        }
     }
 }
 
@@ -7699,6 +7737,69 @@ mod tests {
             }
         }
         assert_eq!(seen, expected);
+    }
+
+    fn failed_writers() -> Vec<JoinHandle<Result<(), SyncError>>> {
+        vec![
+            tokio::spawn(async { panic!("a writer panics") }),
+            tokio::spawn(async { Err(SyncError::FileSystem("full disk".into())) }),
+        ]
+    }
+
+    /// Whether the download went on or was cancelled, the full disk must not hide behind an error
+    /// that asks for another attempt.
+    #[tokio::test]
+    async fn the_worst_failure_of_the_writers_is_reported() {
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("s")).unwrap());
+            let mut writers = ParallelFlatStorageWriters::spawn(staging).await;
+            writers.handles.extend(failed_writers());
+            let result = if cancel {
+                writers.cancel_and_drain().await
+            } else {
+                writers.finish().await.map(|_| ())
+            };
+            assert!(
+                matches!(result, Err(SyncError::FileSystem(_))),
+                "{result:?}"
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("s")).unwrap());
+        let mut writers = ParallelFlatAccountWriters::spawn(staging).await;
+        writers.handles.extend(failed_writers());
+        let result = writers.finish().await;
+        assert!(
+            matches!(result, Err(SyncError::FileSystem(_))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_storage_overlap_reports_that_writing_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = crate::sync::snap_cycle_barrier(dir.path());
+        let guard = Arc::new(barrier.read_owned().await);
+        let overlap = |result: Result<EarlyStorageResult, SyncError>| StateHealStorageOverlap {
+            pipeline: EarlyFlatStoragePipeline {
+                tx: None,
+                pivot_tx: watch::channel((0, BlockHeader::default())).0,
+                pivot_epoch: Default::default(),
+                cancelled: Default::default(),
+                handle: Some(tokio::spawn(async { result })),
+            },
+            queued: 0,
+            guard: guard.clone(),
+        };
+        let full_disk = SyncError::FileSystem("full disk".into());
+        let reported = overlap(Err(full_disk))
+            .cancel(SyncError::NoBlockHeaders)
+            .await;
+        assert!(matches!(reported, SyncError::FileSystem(_)), "{reported}");
+        let stopped = overlap(Ok(EarlyStorageResult::default()));
+        let reported = stopped.cancel(SyncError::NoBlockHeaders).await;
+        assert!(matches!(reported, SyncError::NoBlockHeaders), "{reported}");
     }
 
     #[test]
