@@ -22,7 +22,7 @@ samples out of throughput figures. Use a new output directory for each run.
 
 The default is 100 measured Amsterdam blocks, five warmups, 1024 signed transactions
 per block, 16 Rayon threads, seed 2026, mixed-defi, 25% contention and warm senders.
-Set BLOCKS, TXS, THREADS or WORKLOAD to vary the run. For precompile timing choose
+Set BLOCKS, TXS, THREADS or WORKLOAD to vary the run. To load precompiles choose
 `WORKLOAD=sha256` (416 distinct-input bytes per call to address 2). This opt-in case
 is separate from the original `all` suite. Mixed-defi has no precompile traffic.
 Both storage enum names EthrexDbHybrid and EthrexDbPureRust open the same pure
@@ -38,9 +38,9 @@ backend on this branch. The runner requires EthrexDB and rejects RocksDB depende
   in an isolated process. It forces an idle barrier after each measured fork choice
   to attribute the worker's most recent completion. This changes overlap. Use
   `import_drained` for those percentiles and the ordinary build for throughput.
-- VM wall time uses the pipeline's VM bounds (execution window fallback). Read and
-  precompile times sum worker durations at StoreVmDatabase account, slot and code calls
-  and the LEVM precompile dispatcher. Reads include cache hits and locks, exclude trie
+- VM wall time uses the pipeline's VM bounds (execution window fallback). Read
+  times sum worker durations at StoreVmDatabase account, slot and code calls.
+  They include cache hits and locks, exclude trie
   internals, and may exceed wall time. Trie lifetime includes waiting for updates.
   Trie drain is only the portion after execution. Store enqueue, worker time and
   residual wait overlap. Absent worker samples are excluded and counts are reported.
