@@ -92,6 +92,10 @@ const MALLOC_CONF_PROF_STR: &core::ffi::CStr =
 #[unsafe(export_name = "malloc_conf")]
 pub static malloc_conf: MallocConf = MallocConf(MALLOC_CONF_PROF_STR.as_ptr());
 
+/// How long after the signal a node goes on deleting the temporary files of a snap sync that has just
+/// ended. It took up to 13 seconds for the 130 GiB of Mainnet.
+const SYNC_CLEANUP_LIMIT: Duration = Duration::from_secs(15);
+
 #[allow(clippy::too_many_arguments)]
 async fn server_shutdown(
     datadir: &Path,
@@ -107,6 +111,7 @@ async fn server_shutdown(
 ) -> bool {
     info!("Server shut down started...");
     let shutdown_started = std::time::Instant::now();
+    ethrex_p2p::sync::limit_finished_sync_cleanup(shutdown_started + SYNC_CLEANUP_LIMIT);
     // Close warm-start admission and stop accepting new Engine API connections/requests
     // synchronously on SIGTERM BEFORE awaiting payload-builder async mutexes, so in-flight
     // `engine_newPayload` calls drain cleanly while background work unwinds in parallel.
@@ -232,6 +237,12 @@ async fn server_shutdown(
         let config = NodeConfigFile::new(peer_table, &shared_local_node).await;
         store_node_config_file(config, node_config_path);
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    // Last, so that a supervisor that kills the node meanwhile only leaves files for the next start.
+    if let Err(err) =
+        tokio::task::spawn_blocking(ethrex_p2p::sync::wait_for_finished_sync_cleanup).await
+    {
+        error!("Failed to wait for the deletion of the snap sync's temporary files: {err}");
     }
     info!("Server shutting down!");
     store_shutdown_ok

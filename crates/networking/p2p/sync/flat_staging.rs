@@ -29,7 +29,7 @@ use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Wr
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -139,32 +139,13 @@ fn remove_dir_all_cancellable(
     ethrex_storage::remove_dir_all_cancellable_nofollow(root, || cancel.is_cancelled())
 }
 
-/// How long a node that stops goes on with deleting the staging area of a sync that has just ended.
-///
-/// On Mainnet these are 130 GiB, which took 3 to 13 seconds. Stopping at once left all of it in the
-/// data directory until the next start.
-const DELETE_AFTER_STOP: Duration = Duration::from_secs(15);
-
 fn remove_trash_dir_logged(trash_dir: &Path, cancel: &tokio_util::sync::CancellationToken) -> bool {
-    remove_trash_dir_within(trash_dir, cancel, Duration::ZERO)
+    remove_trash_dir_logged_unless(trash_dir, || cancel.is_cancelled())
 }
 
-/// [`remove_trash_dir_logged`], except that it goes on for `after_cancel` once it is cancelled.
-fn remove_trash_dir_within(
-    trash_dir: &Path,
-    cancel: &tokio_util::sync::CancellationToken,
-    after_cancel: Duration,
-) -> bool {
+fn remove_trash_dir_logged_unless(trash_dir: &Path, is_cancelled: impl Fn() -> bool) -> bool {
     let t0 = Instant::now();
-    let cancelled_at = std::cell::Cell::new(None);
-    let give_up = || {
-        cancel.is_cancelled() && {
-            let since = cancelled_at.get().unwrap_or_else(Instant::now);
-            cancelled_at.set(Some(since));
-            since.elapsed() >= after_cancel
-        }
-    };
-    match ethrex_storage::remove_dir_all_cancellable_nofollow(trash_dir, give_up) {
+    match ethrex_storage::remove_dir_all_cancellable_nofollow(trash_dir, &is_cancelled) {
         Ok(true) => {
             info!(
                 path = %trash_dir.display(),
@@ -174,7 +155,7 @@ fn remove_trash_dir_within(
             true
         }
         Ok(false) => {
-            if cancel.is_cancelled() {
+            if is_cancelled() {
                 info!(
                     path = %trash_dir.display(),
                     elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -190,6 +171,110 @@ fn remove_trash_dir_within(
                 "Failed to remove retired snap1_flat_staging directory"
             );
             false
+        }
+    }
+}
+
+/// The deletions of staging areas whose sync has ended well, which a node that stops waits for.
+///
+/// On Mainnet these are 130 GiB, and deleting them took 3 to 13 seconds. The log says by then that the
+/// sync is complete. Giving up at once left all of it in the data directory until the next start.
+pub(crate) struct FinishedSyncCleanup {
+    running: Mutex<usize>,
+    ended: Condvar,
+    /// When to give up, once the node stops.
+    deadline: OnceLock<Instant>,
+}
+
+static FINISHED_SYNC_CLEANUP: FinishedSyncCleanup = FinishedSyncCleanup::new();
+
+/// Gives the deletion of the last sync's temporary files, if one is running, until `deadline`. To be
+/// called as soon as the node stops.
+pub fn limit_finished_sync_cleanup(deadline: Instant) {
+    FINISHED_SYNC_CLEANUP.limit(deadline);
+}
+
+/// Waits for that deletion, which the limit ends. Blocks. The node has to hold the lock on its data
+/// directory meanwhile.
+pub fn wait_for_finished_sync_cleanup() {
+    FINISHED_SYNC_CLEANUP.wait();
+}
+
+impl FinishedSyncCleanup {
+    const fn new() -> Self {
+        Self {
+            running: Mutex::new(0),
+            ended: Condvar::new(),
+            deadline: OnceLock::new(),
+        }
+    }
+
+    fn limit(&self, deadline: Instant) {
+        // The first one counts.
+        let _ = self.deadline.set(deadline);
+    }
+
+    fn give_up(&self) -> bool {
+        self.deadline.get().is_some_and(|at| Instant::now() >= *at)
+    }
+
+    fn running(&self) -> std::sync::MutexGuard<'_, usize> {
+        self.running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Until nothing runs or the limit is over. A file system that does not answer must not hold up a
+    /// stop, so it does not wait for the deletion to notice the limit.
+    fn wait(&self) {
+        let mut running = self.running();
+        while *running > 0 {
+            let left = self.deadline.get().map_or(Duration::ZERO, |at| {
+                at.saturating_duration_since(Instant::now())
+            });
+            if left.is_zero() {
+                return;
+            }
+            running = self
+                .ended
+                .wait_timeout(running, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// Starts on a thread of its own, which no stopping runtime drops. It counts as running when this
+    /// returns. If there is no thread, it deletes here.
+    fn start(&'static self, trash_dir: PathBuf, active_guard: ActiveTrashDeletionGuard) {
+        struct Running(&'static FinishedSyncCleanup);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                let mut running = self.0.running();
+                *running = running.saturating_sub(1);
+                self.0.ended.notify_all();
+            }
+        }
+        {
+            let mut running = self.running();
+            *running = running.saturating_add(1);
+        }
+        let running = Running(self);
+        let work = Arc::new(Mutex::new(Some((trash_dir, active_guard, running))));
+        let delete = |work: &Mutex<Option<(PathBuf, ActiveTrashDeletionGuard, Running)>>| {
+            let taken = work
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some((trash_dir, _active, running)) = taken {
+                let cleanup = running.0;
+                remove_trash_dir_logged_unless(&trash_dir, || cleanup.give_up());
+            }
+        };
+        let for_thread = Arc::clone(&work);
+        let thread = std::thread::Builder::new().name("staging-cleanup".into());
+        if let Err(err) = thread.spawn(move || delete(&for_thread)) {
+            warn!(error = %err, "No thread to delete the temporary files of the snap sync");
+            delete(&work);
         }
     }
 }
@@ -282,20 +367,19 @@ fn spawn_delete_retired_staging_dir_on(
 ) {
     rt.spawn(async move {
         let permit = tokio::select! {
-            // In this order: a node that stops right after the sync deletes the files all the same.
             biased;
+            () = cancel.cancelled() => return,
             res = ASYNC_STAGING_DELETE_SEM.acquire() => {
                 match res {
                     Ok(permit) => permit,
                     Err(_) => return,
                 }
             }
-            () = cancel.cancelled() => return,
         };
         let _ = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _active = active_guard;
-            let _ = remove_trash_dir_within(&trash_dir, &cancel, DELETE_AFTER_STOP);
+            let _ = remove_trash_dir_logged(&trash_dir, &cancel);
         })
         .await;
     });
@@ -5892,23 +5976,32 @@ impl SnapFlatStaging {
     /// from inside the blocking retirement step so external future cancellation can never orphan
     /// a successfully renamed directory and post-activation live FullSync catchup starts
     /// immediately without waiting on multi-minute `remove_dir_all` of 130+ GiB of staging files.
+    ///
+    /// A stopping node waits for the deletion, see [`FinishedSyncCleanup`].
     pub async fn destroy_async(
         self,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<(), SyncError> {
+        self.destroy_async_in(cancel, &FINISHED_SYNC_CLEANUP).await
+    }
+
+    async fn destroy_async_in(
+        self,
+        cancel: tokio_util::sync::CancellationToken,
+        cleanup: &'static FinishedSyncCleanup,
+    ) -> Result<(), SyncError> {
         let dir = self.root_dir.clone();
         let barrier = crate::sync::snap_cycle_barrier(dir.parent().unwrap_or(&dir));
         let destroy_guard = barrier.read_owned().await;
-        let rt = tokio::runtime::Handle::current();
-        info!(
-            staging_mib = self.disk_usage_bytes() / (1024 * 1024),
-            "Deleting the temporary files of the snap sync. The data directory gets smaller by this much"
-        );
         drop(self);
         tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
             let _guard = destroy_guard;
             if let Some((trash_dir, active_guard)) = retire_staging_dir_to_trash(&dir, &cancel)? {
-                spawn_delete_retired_staging_dir_on(&rt, trash_dir, active_guard, cancel);
+                info!(
+                    path = %trash_dir.display(),
+                    "Deleting the temporary files of the snap sync. Until then they add to the size of the data directory"
+                );
+                cleanup.start(trash_dir, active_guard);
             }
             Ok(())
         })
@@ -15733,7 +15826,7 @@ mod tests {
         let datadir = tmp.path();
         let staging_dir = datadir.join(FLAT_STAGING_DIR_NAME);
 
-        // 1. Hold `ASYNC_STAGING_DELETE_SEM` to prove `destroy_async` returns immediately after
+        // 1. Hold `ASYNC_STAGING_DELETE_SEM` to prove that retiring returns immediately after
         //    atomic rename WITHOUT waiting for the background `remove_dir_all` to finish!
         let staging = SnapFlatStaging::open_fresh(staging_dir.clone()).expect("open_fresh");
         let acct = H256::from_low_u64_be(0x1234);
@@ -15749,10 +15842,11 @@ mod tests {
             .acquire()
             .await
             .expect("hold delete sem");
-        staging
-            .destroy_async(tokio_util::sync::CancellationToken::new())
+        drop(staging);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        retire_and_delete_staging_dir_async(staging_dir.clone(), cancel)
             .await
-            .expect("destroy_async");
+            .expect("retire");
         assert!(
             !staging_dir.exists(),
             "snap1_flat_staging must be atomically retired before destroy_async returns"
@@ -15882,38 +15976,54 @@ mod tests {
         assert!(!interrupted_dir.exists());
     }
 
-    /// A node that stops right after a sync does not leave its temporary files behind. A deletion that
-    /// takes too long ends all the same.
-    #[tokio::test]
-    async fn a_stop_right_after_the_sync_still_deletes_the_staging_area() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let trash = |datadir: &Path| {
+    /// A node that stops right after a sync deletes its temporary files all the same, also if its
+    /// runtime is gone, unless the limit is over. Then the next start does.
+    #[test]
+    fn a_stop_right_after_the_sync_still_deletes_the_staging_area() {
+        let staging_left = |datadir: &Path| {
             let entries = fs::read_dir(datadir).unwrap().flatten();
             let names = entries.map(|e| e.file_name().to_string_lossy().into_owned());
             names
                 .filter(|name| name.starts_with(FLAT_STAGING_DIR_NAME))
                 .count()
         };
-        let staging = SnapFlatStaging::open_fresh(tmp.path().join(FLAT_STAGING_DIR_NAME)).unwrap();
-        let cancel = tokio_util::sync::CancellationToken::new();
-        cancel.cancel();
-        staging.destroy_async(cancel.clone()).await.unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while trash(tmp.path()) > 0 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(trash(tmp.path()), 0);
+        let sync_and_stop = |datadir: &Path, limit: Duration| {
+            let cleanup: &'static _ = Box::leak(Box::new(FinishedSyncCleanup::new()));
+            let dir = datadir.join(FLAT_STAGING_DIR_NAME);
+            let staging = SnapFlatStaging::open_fresh(dir).unwrap();
+            let stopped = tokio_util::sync::CancellationToken::new();
+            stopped.cancel();
+            cleanup.limit(Instant::now() + limit);
+            cleanup.limit(Instant::now() + Duration::from_secs(3600));
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let destroyed = runtime.block_on(staging.destroy_async_in(stopped, cleanup));
+            destroyed.unwrap();
+            runtime.shutdown_background();
+            let started = Instant::now();
+            cleanup.wait();
+            assert!(started.elapsed() < Duration::from_secs(30));
+            cleanup
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        sync_and_stop(tmp.path(), Duration::from_secs(60));
+        assert_eq!(staging_left(tmp.path()), 0);
 
-        let slow = tmp.path().join("slow");
-        fs::create_dir_all(slow.join("a")).unwrap();
-        assert!(!remove_trash_dir_within(&slow, &cancel, Duration::ZERO));
-        assert!(slow.exists());
-        assert!(remove_trash_dir_within(
-            &slow,
-            &cancel,
-            Duration::from_secs(60)
-        ));
-        assert!(!slow.exists());
+        let cleanup = sync_and_stop(tmp.path(), Duration::ZERO);
+        while *cleanup.running() > 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(staging_left(tmp.path()), 1);
+        assert_eq!(sweep_stale_deleting_staging_dirs_sync(tmp.path()), 1);
+        assert_eq!(staging_left(tmp.path()), 0);
+
+        // It does not wait longer than the limit for a deletion that hangs.
+        let hangs = FinishedSyncCleanup::new();
+        *hangs.running() = 1;
+        hangs.limit(Instant::now() + Duration::from_millis(50));
+        let started = Instant::now();
+        hangs.wait();
+        assert!((50..30_000).contains(&started.elapsed().as_millis()));
+        assert!(hangs.give_up());
     }
 
     #[test]
