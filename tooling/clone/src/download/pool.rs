@@ -13,7 +13,9 @@ use crate::{
     hashes::{Pages, Parts, WrongState, has, read_again},
     packing::{Entry, raw_value, seal},
 };
-use anyhow::{Context, Result, anyhow, ensure};
+#[cfg(test)]
+use anyhow::anyhow;
+use anyhow::{Context, Result, ensure};
 use ethrexdb::{AlignedPage, PAGE_SIZE, PageId};
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -27,6 +29,9 @@ use std::{
 };
 
 const PAGES: usize = CHUNK / PAGE_SIZE;
+/// Memory that a chunk takes here. Its list of entries is far smaller than the chunk: an entry with hashes
+/// has at least 32 bytes of them, and 5 bytes in the list.
+const ROOM: u64 = (CHUNK + CHUNK / 4) as u64;
 /// Memory for waiting chunks: a part of what is free, within these limits.
 const LEAST: u64 = 256 << 20;
 const MOST: u64 = 8 << 30;
@@ -124,14 +129,27 @@ impl Pool {
         })
     }
 
-    /// Whether the chunk with this number may come without its hashes.
-    pub(super) fn has_room(&self, number: usize) -> bool {
-        number >= self.first + self.root_chunks && self.held.load(Ordering::Relaxed) < self.limit
+    /// Take room for a chunk that may come without its hashes. The caller has to [hold](Self::hold) it or
+    /// [give the room back](Self::release).
+    pub(super) fn reserve(&self, number: usize) -> bool {
+        let add = |held: u64| {
+            held.checked_add(ROOM)
+                .filter(|held| *held <= self.limit.max(ROOM))
+        };
+        number >= self.first + self.root_chunks
+            && self.limit > 0
+            && self
+                .held
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, add)
+                .is_ok()
+    }
+
+    pub(super) fn release(&self) {
+        self.held.fetch_sub(ROOM, Ordering::Relaxed);
     }
 
     /// Keep a chunk until it has its hashes.
     pub(super) fn hold(&self, number: usize, chunk: Vec<u8>, missing: Vec<Entry>) {
-        self.held.fetch_add(chunk.len() as u64, Ordering::Relaxed);
         let left = missing.len();
         let done = vec![false; left];
         *lock(&self.chunks[number - self.first]) = Some(Waiting {
@@ -147,8 +165,8 @@ impl Pool {
     /// A chunk that has all of its hashes now. The caller checks and writes it.
     pub(super) fn ready(&self) -> Option<(usize, Vec<u8>)> {
         let ready = lock(&self.ready).pop_front();
-        if let Some((_, chunk)) = &ready {
-            self.held.fetch_sub(chunk.len() as u64, Ordering::Relaxed);
+        if ready.is_some() {
+            self.release();
         }
         ready
     }
@@ -159,7 +177,7 @@ impl Pool {
         lock(&self.waiting).pop_last()
     }
 
-    /// Bytes of chunks that are neither written nor on their way to the writer.
+    /// Bytes for chunks that are being fetched for the pool, wait in it, or are not taken out yet.
     pub(super) fn held(&self) -> u64 {
         self.held.load(Ordering::Relaxed)
     }
@@ -261,18 +279,17 @@ impl Pages for Pool {
             if waiting.left > 0 {
                 return Ok(());
             }
-            let Some(mut done) = slot.take() else {
-                return Err(anyhow!("a chunk is gone"));
-            };
-            drop(slot);
-            lock(&self.waiting).remove(&(self.first + index));
-            done.missing.dedup_by_key(|(page, _)| *page);
-            for (page, _) in &done.missing {
-                let page = &mut done.chunk.as_chunks_mut::<PAGE_SIZE>().0[usize::from(*page)];
+            // If this fails, the chunk stays. The workers fetch it again and find the same, or another one.
+            for entries in waiting.missing.chunk_by(|a, b| a.0 == b.0) {
+                let pages = waiting.chunk.as_chunks_mut::<PAGE_SIZE>().0;
+                let page = &mut pages[usize::from(entries[0].0)];
                 seal(page);
                 read_again(&AlignedPage(*page))?;
             }
-            lock(&self.ready).push_back((self.first + index, done.chunk));
+            if let Some(done) = slot.take() {
+                lock(&self.waiting).remove(&(self.first + index));
+                lock(&self.ready).push_back((self.first + index, done.chunk));
+            }
             return Ok(());
         }
         drop(slot);
@@ -309,7 +326,10 @@ pub(crate) fn rebuilds(state: &[u8]) -> Result<()> {
         let (bare, missing) = crate::packing::without_hashes(chunk, (number * CHUNK) as u64)?;
         match missing.is_empty() {
             true => arrivals.arrived(number),
-            false => pool.hold(number, bare, missing),
+            false => {
+                ensure!(pool.reserve(number.max(1)), "no room");
+                pool.hold(number, bare, missing);
+            }
         }
     }
     // The file on disk is complete, so whoever waits for a chunk that left the pool can go on.
@@ -491,7 +511,10 @@ mod tests {
         let arrivals = Arc::new(Arrivals::new(&snapshot.files, ""));
         let bytes = snapshot.files[0].bytes;
         let pool = Pool::with_limit(&snapshot.state, bytes, arrivals, u64::MAX)?;
-        let hold = |number| pool.hold(number, vec![0; CHUNK], vec![(0, 0)]);
+        let hold = |number: usize| {
+            assert!(pool.reserve(number.max(1)));
+            pool.hold(number, vec![0; CHUNK], vec![(0, 0)]);
+        };
         hold(1);
         assert_eq!(pool.last(), Some(1));
         assert_eq!(pool.last(), None);
@@ -522,6 +545,7 @@ mod tests {
             let arrivals = Arc::new(Arrivals::new(&snapshot.files, ""));
             let bytes = snapshot.files[0].bytes;
             let pool = Pool::with_limit(&snapshot.state, bytes, arrivals, u64::MAX)?;
+            assert!(pool.reserve(1));
             pool.hold(0, decoded.chunk.clone(), decoded.missing.clone());
             let old = AlignedPage(*page);
             pool.hashes(&old, place.into(), entry.into(), parts.clone())?;
@@ -565,11 +589,22 @@ mod tests {
                 // Only this entry is left, all others have their hashes.
                 let mut chunk = state[..CHUNK].to_vec();
                 chunk[at + value.start + root.start..][..32].fill(0);
-                pool.hold(0, chunk, vec![(place, entry)]);
+                assert!(pool.reserve(1));
+                pool.hold(0, chunk.clone(), vec![(place, entry)]);
                 let parts = vec![(value.start + root.start, root_hash)];
                 let result = pool.hashes(&AlignedPage(*page), place.into(), entry.into(), parts);
                 assert_eq!(result.is_ok(), is_right);
                 assert_eq!(pool.ready().is_some(), is_right);
+                // A chunk that failed is still there for the workers, and fails again.
+                assert_eq!(pool.last(), (!is_right).then_some(0));
+                if !is_right {
+                    chunk[at + value.start + root.start..][..32]
+                        .copy_from_slice(&EMPTY_TRIE_HASH.0);
+                    let page = &mut chunk.as_chunks_mut::<PAGE_SIZE>().0[usize::from(place)];
+                    seal(page);
+                    let err = pool.replace(0, chunk).unwrap_err();
+                    assert!(err.downcast_ref::<WrongState>().is_some(), "{err:#}");
+                }
             }
             tried += 1;
             if tried == 5 {

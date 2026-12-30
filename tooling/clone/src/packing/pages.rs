@@ -796,8 +796,13 @@ impl<'a> Joiner<'a> {
     }
 
     fn generation(&mut self, kind: u8, out: &mut Vec<u8>) -> Option<()> {
-        if kind & OTHER_GENERATION != 0 {
-            out.extend_from_slice(self.columns.raw_varint(Generation as usize)?);
+        match kind & (FIRST_GENERATION | OTHER_GENERATION) {
+            FIRST_GENERATION => {}
+            OTHER_GENERATION => {
+                out.extend_from_slice(self.columns.raw_varint(Generation as usize)?);
+            }
+            // The engine reads the rest in another way then. `split` keeps such pages as they are.
+            _ => return None,
         }
         Some(())
     }
@@ -843,7 +848,7 @@ impl<'a> Joiner<'a> {
                     },
                     false => false,
                 };
-                self.entries(page, place, &layout)?
+                self.entries(page, place, &layout, prefix)?
             }
         };
         self.apart = false;
@@ -896,7 +901,13 @@ impl<'a> Joiner<'a> {
         Some((at + count + (count - 1) / 32 * 2, high))
     }
 
-    fn entries(&mut self, page: &mut [u8], place: u16, layout: &Layout) -> Option<(usize, usize)> {
+    fn entries(
+        &mut self,
+        page: &mut [u8],
+        place: u16,
+        layout: &Layout,
+        prefix: &[u8],
+    ) -> Option<(usize, usize)> {
         let directory = layout.directory();
         let (mut cell, mut last) = (Vec::with_capacity(PAGE_SIZE), 0);
         for _ in 0..layout.owners {
@@ -954,7 +965,16 @@ impl<'a> Joiner<'a> {
                         cell.extend_from_slice(self.take(AnchorFrame, 8)?);
                     }
                     self.begin((place, index as u16));
-                    self.anchor(&mut cell, false)?;
+                    let mut path = Vec::with_capacity(129);
+                    for (bytes, len) in [(prefix, known), (cell.as_slice(), aux.into())] {
+                        for at in 0..len {
+                            path.push(nibble(bytes, at)?);
+                        }
+                    }
+                    if tag == STORAGE_ANCHOR {
+                        path = path.get(ACCOUNT_NIBBLES..)?.to_vec();
+                    }
+                    self.anchor(&mut cell, false, &mut path)?;
                 }
                 _ => return None,
             }
@@ -982,21 +1002,30 @@ impl<'a> Joiner<'a> {
         Some(())
     }
 
-    fn anchor(&mut self, out: &mut Vec<u8>, nested: bool) -> Option<()> {
+    /// `path` is where the summary belongs, in nibbles.
+    fn anchor(&mut self, out: &mut Vec<u8>, nested: bool, path: &mut Vec<u8>) -> Option<()> {
         let tag = self.byte(AnchorFrame)?;
         out.push(tag);
         match tag {
             0 => {}
             1 => {
                 let len = self.take(AnchorFrame, 2)?;
+                let start = out.len();
                 out.extend_from_slice(self.take(AnchorLeaf, 32)?);
+                if self.apart && self.hashes.is_none() {
+                    // The engine only reads a page if the start of this key is right. It is known.
+                    for (at, nibble) in path.iter().enumerate() {
+                        let shift = if at.is_multiple_of(2) { 4 } else { 0 };
+                        *out[start..].first_chunk_mut::<32>()?.get_mut(at / 2)? |= nibble << shift;
+                    }
+                }
                 out.extend_from_slice(len);
                 out.extend_from_slice(self.take(AnchorLeaf, u16_at(len, 0)?)?);
             }
             2 | 3 | 6 => self.node(out)?,
             5 if !nested => {
                 self.node(out)?;
-                for _ in 0..16 {
+                for number in 0..16 {
                     let child = self.byte(AnchorFrame)?;
                     out.push(child);
                     match child {
@@ -1005,7 +1034,9 @@ impl<'a> Joiner<'a> {
                         3 => {
                             let start = out.len();
                             out.extend_from_slice(&[0, 0]);
-                            self.anchor(out, true)?;
+                            path.push(number);
+                            self.anchor(out, true, path)?;
+                            path.pop();
                             let len = u16::try_from(out.len() - start - 2).ok()?;
                             put(out, start, &len.to_le_bytes())?;
                         }
@@ -1065,5 +1096,17 @@ pub(super) fn join(
         }
     }
     let hashes = joiner.hashes.is_none_or(|hashes| hashes.is_empty());
-    (joiner.columns.is_empty() && hashes).then_some((chunk, joiner.missing))
+    // Whoever fills in the hashes looks for them at these places. No other bytes may be missing.
+    let pages = chunk.as_chunks::<PAGE_SIZE>().0;
+    let is_known = |&(page, entry): &Entry| {
+        let page = &pages[usize::from(page)];
+        let known = kind(page, entry.into()).zip(raw_value(page, entry.into()));
+        known.is_some_and(|(kind, value)| match kind & TAG {
+            ACCOUNT => storage_root(&page[value.clone()], kind)
+                .is_some_and(|root| page[value][root] == [0; 32]),
+            tag => matches!(tag, STATE_ANCHOR | STORAGE_ANCHOR),
+        })
+    };
+    let done = joiner.columns.is_empty() && hashes && joiner.missing.iter().all(is_known);
+    done.then_some((chunk, joiner.missing))
 }

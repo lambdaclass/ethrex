@@ -339,7 +339,7 @@ pub(super) fn download_with(
         if is_present(&*open_files.get(chunk.file)?, chunk)? {
             write(chunk, None)?;
         } else {
-            let pool = pool.filter(|pool| chunk.file == 0 && pool.has_room(number));
+            let pool = pool.filter(|pool| chunk.file == 0 && pool.reserve(number));
             let Decoded {
                 chunk: data,
                 missing,
@@ -347,6 +347,9 @@ pub(super) fn download_with(
             if let (Some(pool), false) = (pool, missing.is_empty()) {
                 pool.hold(number, data, missing);
                 return Ok(());
+            }
+            if let Some(pool) = pool {
+                pool.release();
             }
             write(chunk, Some(&data))?;
         }

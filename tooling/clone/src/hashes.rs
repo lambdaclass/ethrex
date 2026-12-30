@@ -750,6 +750,8 @@ impl Expect<'_> {
         path: &NibblePath,
         computed: &SubtreeSummary,
     ) -> Option<()> {
+        // `path` is what the engine takes for the place of a child in short form: below the branch that the
+        // anchor names, which is further down if there is only one child.
         match tag {
             0 => matches!(computed, SubtreeSummary::Empty).then_some(()),
             1 | 2 | 4 => match branch(computed)? {
@@ -765,6 +767,9 @@ impl Expect<'_> {
                 let SubtreeSummary::SingleLeaf { key, .. } = computed else {
                     return None;
                 };
+                if key.to_nibble_path().slice(0, path.len()) != *path {
+                    return None;
+                }
                 let entry = u16::from_le_bytes(*self.summary.get(at..)?.first_chunk()?);
                 let view = KvPageView::from_verified_cached(self.page).ok()?;
                 let account = DbKey {
@@ -781,6 +786,66 @@ impl Expect<'_> {
             }
             _ => None,
         }
+    }
+}
+
+/// Whether the engine reads the summary of an anchor, with these parts in place, as what was computed.
+fn is_read_as(anchor: &Anchor, parts: &Parts, computed: &SubtreeSummary) -> bool {
+    let read = || {
+        let mut summary = anchor.summary().to_vec();
+        for (at, bytes) in parts {
+            let at = at.checked_sub(anchor.start)?;
+            summary
+                .get_mut(at..at + bytes.len())?
+                .copy_from_slice(bytes);
+        }
+        if let Some(children_computed) = &anchor.children {
+            // The engine resolves references to accounts on the page in the same way before it decodes.
+            let mut resolved = summary[..1 + node_len(&summary[1..])?].to_vec();
+            for (child, (tag, at)) in children(&summary)?.into_iter().enumerate() {
+                let len = match tag {
+                    0 => 0,
+                    1 | 2 | 4 => 32,
+                    3 => 2 + usize::from(u16::from_le_bytes(*summary[at..].first_chunk()?)),
+                    _ => {
+                        let leaf = children_computed[child].encode();
+                        resolved.push(3);
+                        resolved.extend_from_slice(&(leaf.len() as u16).to_le_bytes());
+                        resolved.extend_from_slice(&leaf);
+                        continue;
+                    }
+                };
+                resolved.push(tag);
+                resolved.extend_from_slice(&summary[at..at + len]);
+            }
+            summary = resolved;
+        }
+        SubtreeSummary::decode_for_format(&summary, true).ok()
+    };
+    let Some(read) = read() else {
+        return false;
+    };
+    match (&anchor.children, read.inline_children()) {
+        (None, None) => same(&read, computed),
+        (Some(children), Some(read_children)) => {
+            let mut all = read_children
+                .to_summary_array()
+                .into_iter()
+                .zip(&**children);
+            branch(&read) == branch(computed) && all.all(|(read, computed)| same(&read, computed))
+        }
+        _ => false,
+    }
+}
+
+/// Whether two summaries describe the same subtree. Whether a child has an anchor of its own is compared
+/// elsewhere.
+fn same(read: &SubtreeSummary, computed: &SubtreeSummary) -> bool {
+    use SubtreeSummary::{Empty, SingleLeaf};
+    match (read, computed) {
+        (Empty, Empty) => true,
+        (SingleLeaf { .. }, SingleLeaf { .. }) => read == computed,
+        _ => branch(read).is_some() && branch(read) == branch(computed),
     }
 }
 
@@ -903,8 +968,9 @@ impl<L: Leaf> Trie<L> {
                 let own = combine_children(anchor.prefix, computed);
                 let mut all = || {
                     expect.node(1, &own)?;
+                    let (own_path, _) = branch(&own)?;
                     for (child, place) in children(summary)?.into_iter().enumerate() {
-                        let mut path = anchor.prefix;
+                        let mut path = own_path;
                         path.push(child as u8).ok()?;
                         expect.child(place, &path, &computed[child])?;
                     }
@@ -914,7 +980,11 @@ impl<L: Leaf> Trie<L> {
                 own
             }
         };
-        pages.hashes(&anchor.page, anchor.id, anchor.index, expect.parts)?;
+        let parts = expect.parts;
+        if !is_read_as(&anchor, &parts, &computed) {
+            return Err(mismatch());
+        }
+        pages.hashes(&anchor.page, anchor.id, anchor.index, parts)?;
         match self.anchors.last_mut() {
             Some(parent) => {
                 if let Some(children) = &mut parent.children {
@@ -1155,6 +1225,7 @@ impl<'a> Walker<'a> {
 mod tests {
     use super::*;
     use crate::packing::seal;
+    use ethrexdb::{BlockId, Config, FlatBlockUpdate, keccak256};
     use std::fs;
 
     type Page = [u8; PAGE_SIZE];
@@ -1187,6 +1258,79 @@ mod tests {
         (*seed >> 8) as usize
     }
 
+    /// Plain accounts, half of them close together, so that there are anchors far down in the account trie.
+    fn many_accounts(count: u64) -> Result<Vec<u8>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state.dat");
+        let genesis = BlockId {
+            number: 0,
+            hash: H256([1; 32]),
+            state_root: ethrexdb::EMPTY_TRIE_HASH,
+        };
+        let store = Arc::new(ethrexdb::PosixFileStore::create_new(&path)?);
+        let config = Config::default()
+            .cache_bytes(64 << 20)
+            .async_checkpoint(false);
+        let db = Database::create_v6(store, config, genesis)?;
+        let mut accounts: Vec<_> = (0..count)
+            .map(|number| {
+                let state = AccountState {
+                    nonce: number,
+                    balance: U256::from_u64(number * 1_000_003),
+                    storage_root: ethrexdb::EMPTY_TRIE_HASH,
+                    code_hash: EMPTY_KECCAK_HASH,
+                };
+                let mut hash = keccak256(&number.to_le_bytes());
+                if number % 2 == 0 {
+                    hash.0[0] = 0x5a;
+                    hash.0[1] &= 0x1f;
+                }
+                (AccountHash(hash), Some(state))
+            })
+            .collect();
+        accounts.sort_by_key(|(account, _)| *account);
+        let block = H256([2; 32]);
+        db.commit_flat_v2(FlatBlockUpdate {
+            parent: genesis,
+            block_number: 1,
+            block_hash: block,
+            accounts,
+            storage: vec![],
+            wiped_storages: vec![],
+        })?;
+        db.checkpoint_through(block)?;
+        drop(db);
+        Ok(fs::read(&path)?)
+    }
+
+    /// An anchor can name a single account, on its own page or on another one. The engine only reads a page if the
+    /// key of the latter is right as far as it follows from the anchor's place.
+    #[test]
+    fn anchors_can_name_accounts_of_other_pages() -> Result<()> {
+        let bytes = many_accounts(60_000)?;
+        let (mut on_page, mut elsewhere) = (0, 0);
+        let (_, newest, _) = root(&bytes)?;
+        let upper = below(&bytes, newest.merkle_root, 0)?;
+        for leaf in on_level(&bytes, 0)?.into_iter().chain(upper) {
+            let page = AlignedPage(bytes.as_chunks::<PAGE_SIZE>().0[leaf.id as usize]);
+            let view = KvPageView::decode(&page, Some(leaf), None, None)?;
+            for index in 0..view.len() {
+                if view.entry_tag(index) != KeyTag::StateMerkleAnchor {
+                    continue;
+                }
+                let value = raw_value(&page.0, index).context("no value")?;
+                let summary = &page.0[value];
+                for (tag, at) in children(summary).into_iter().flatten() {
+                    on_page += usize::from(tag == 5);
+                    elsewhere += usize::from(tag == 3 && summary[at + 2] == 1);
+                }
+            }
+        }
+        assert!(on_page > 100 && elsewhere > 10, "{on_page} {elsewhere}");
+        assert!(old_check(&bytes)? && check(&bytes)?.0.is_ok());
+        crate::download::rebuilds(&bytes)
+    }
+
     /// Change pages at random and make their checksums right again. Whatever the old checks refuse, the walk has to
     /// refuse as well.
     #[test]
@@ -1194,15 +1338,21 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("state.dat");
         crate::packing::tests::database_of(&path, 240, 600)?;
-        let good = fs::read(path)?;
-        assert!(old_check(&good)? && check(&good)?.0.is_ok());
-        crate::download::rebuilds(&good)?;
-        let used: Vec<_> = (0..=2)
-            .map(|level| on_level(&good, level))
-            .collect::<Result<Vec<_>>>()?
-            .concat();
+        let mut databases = Vec::new();
+        for good in [fs::read(path)?, many_accounts(4_000)?] {
+            assert!(old_check(&good)? && check(&good)?.0.is_ok());
+            crate::download::rebuilds(&good)?;
+            let (_, newest, _) = root(&good)?;
+            let mut used = Vec::new();
+            for level in 0..=2 {
+                used.extend(on_level(&good, level)?);
+                used.extend(below(&good, newest.merkle_root, level)?);
+            }
+            databases.push((good, used));
+        }
         let (mut seed, mut refused, mut stricter) = (11, 0, 0);
         for round in 0..400 {
+            let (good, used) = &databases[round / 2 % 2];
             let mut bytes = good.clone();
             for _ in 0..1 + round % 2 {
                 let id = used[random(&mut seed) % used.len()].id;
@@ -1280,9 +1430,13 @@ mod tests {
 
     /// Pages of the state's tree on this level.
     fn on_level(bytes: &[u8], wanted: u8) -> Result<Vec<PageRef>> {
-        let (_, root, _) = root(bytes)?;
+        let (_, newest, _) = root(bytes)?;
+        below(bytes, newest.physical_root, wanted)
+    }
+
+    fn below(bytes: &[u8], root: PageRef, wanted: u8) -> Result<Vec<PageRef>> {
         let pages = bytes.as_chunks::<PAGE_SIZE>().0;
-        let (mut left, mut found) = (vec![root.physical_root], Vec::new());
+        let (mut left, mut found) = (vec![root], Vec::new());
         while let Some(next) = left.pop() {
             let page = AlignedPage(pages[next.id as usize]);
             if page_kind_fast(&page) == Some(PageKind::FanOut) {
