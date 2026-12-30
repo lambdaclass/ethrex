@@ -938,13 +938,19 @@ async fn open_store_with_block(
         ));
     }
     // Do this before any L1 transaction or rollup deletion. A journal must
-    // never resurrect a block explicitly deleted by the operator.
-    if datadir.join("ethrexdb.journal").try_exists()?
-        && store.get_latest_block_number()? > block_number
-    {
-        return Err(eyre::eyre!(
-            "cannot delete blocks while a sequencer journal is present"
-        ));
+    // never resurrect a block explicitly deleted by the operator. After a crash
+    // it can have a block that the chain doesn't.
+    let journal = datadir.join("ethrexdb.journal");
+    if journal.try_exists()? {
+        let last_block = store
+            .last_block_in_l2_journal(&journal)?
+            .unwrap_or_default()
+            .max(store.get_latest_block_number()?);
+        if last_block > block_number {
+            return Err(eyre::eyre!(
+                "cannot delete blocks while a sequencer journal is present: the blocks up to {last_block} may be in it. Nothing was changed"
+            ));
+        }
     }
     if !store.has_block_state(&header)? {
         if store

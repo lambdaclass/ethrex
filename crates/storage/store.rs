@@ -5831,6 +5831,7 @@ impl Store {
         // of them before the caller, once this returns, records how far the download got.
         let mut txn = self.backend.begin_write()?;
         let (mut rows, mut bytes) = (0, 0);
+        let mut kept = Vec::new();
 
         for header in block_headers {
             if rows >= canonical_staging::batch_rows() || bytes >= canonical_staging::BATCH_BYTES {
@@ -5839,6 +5840,12 @@ impl Store {
             }
             let block_hash = header.hash();
             let block_number = header.number;
+            // One with a damaged number is kept at that height.
+            let recent = self.recent_headers.get(block_number, &block_hash);
+            let by_hash = self.recent_headers.get_by_hash(&block_hash);
+            for header in [recent, by_hash].into_iter().flatten() {
+                kept.push((header.number, block_hash));
+            }
             let hash_key = block_hash.encode_to_vec();
             let header_value = BlockHeaderRLP::from(header).into_vec();
 
@@ -5850,6 +5857,10 @@ impl Store {
             bytes += 2 * hash_key.len() + header_value.len() + number_key.len();
         }
         txn.commit()?;
+        // The header that was in the database before can have been a damaged one.
+        for (number, hash) in kept {
+            self.recent_headers.remove(number, &hash);
+        }
         Ok(())
     }
 
@@ -8547,7 +8558,8 @@ impl Store {
                             .fkv_legacy_storage_reads_allowed
                             .store(false, Ordering::SeqCst);
                         store.fkv_complete.store(false, Ordering::SeqCst);
-                        store.fkv_rebuild_required.store(true, Ordering::SeqCst);
+                        store.fkv_rebuild_required
+                            .store(!store.is_inline_merkle_v2(), Ordering::SeqCst);
                         if let Ok(mut lw) = store.last_computed_flatkeyvalue.write() {
                             *lw = Vec::new();
                         }
@@ -8578,7 +8590,8 @@ impl Store {
                             .fkv_legacy_storage_reads_allowed
                             .store(false, Ordering::SeqCst);
                         store.fkv_complete.store(false, Ordering::SeqCst);
-                        store.fkv_rebuild_required.store(true, Ordering::SeqCst);
+                        store.fkv_rebuild_required
+                            .store(!store.is_inline_merkle_v2(), Ordering::SeqCst);
                         store
                             .deep_reorg_marker_active
                             .store(false, Ordering::SeqCst);
@@ -9076,6 +9089,22 @@ impl Store {
         self.has_invalid_chains.store(true, Ordering::Release);
         self.write_async(INVALID_CHAINS, bad_block.as_bytes().to_vec(), value)
             .await
+    }
+
+    /// [`Self::set_latest_valid_ancestor`] for several blocks that share it, in one write.
+    pub async fn set_latest_valid_ancestors(
+        &self,
+        bad_blocks: impl IntoIterator<Item = BlockHash>,
+        latest_valid: BlockHash,
+    ) -> Result<(), StoreError> {
+        let value = latest_valid.encode_to_vec();
+        let rows = bad_blocks
+            .into_iter()
+            .map(|hash| (hash.as_bytes().to_vec(), value.clone()))
+            .collect();
+        // Before the write, as above.
+        self.has_invalid_chains.store(true, Ordering::Release);
+        self.write_batch_async(INVALID_CHAINS, rows).await
     }
 
     /// Returns the latest valid ancestor hash for a given invalid block hash.
@@ -12417,6 +12446,10 @@ impl Store {
             // Wait for the first Continue to start generation
             loop {
                 match rx.recv() {
+                    // EthrexDB keeps the flat entries itself, and there is nothing to generate. A
+                    // publication sends this without asking.
+                    Ok(FKVGeneratorControlMessage::Continue)
+                        if backend_clone.is_inline_merkle_v2() => {}
                     Ok(FKVGeneratorControlMessage::Continue) => {
                         fkv_active_clone.store(true, Ordering::SeqCst);
                         break;

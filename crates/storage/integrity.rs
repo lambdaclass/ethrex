@@ -38,7 +38,8 @@
 //! re-sent by the consensus client, so gaps there are reported as notes, not
 //! problems. Several canonical blocks can share a state root (empty blocks); the
 //! state is then the same whichever of them it was committed at, so taking the
-//! highest, as startup does, is exact.
+//! highest, as startup does, is exact. EthrexDB stores which block its state belongs to, and
+//! startup goes on from exactly that one, so there the checker does too.
 //!
 //! Some leftovers are by design and are counted, not reported: deleting an account,
 //! or clearing its storage, leaves its storage trie nodes and flat storage rows on
@@ -469,10 +470,12 @@ fn check_backend(
     opts: &IntegrityOptions,
 ) -> Result<IntegrityReport, StoreError> {
     let view = backend.begin_snapshot_read()?;
-    let root = if view.is_inline_merkle_v2() {
-        let (_, _, durable) = backend
+    let mut audited = None;
+    let head = if view.is_inline_merkle_v2() {
+        let head = backend
             .inline_merkle_v2_durable_head_block()
             .ok_or_else(|| StoreError::Custom("missing durable EthrexDB head".into()))?;
+        let durable = head.2;
         // The deep audit recomputes the root itself, and compares it with the durable one.
         if (opts.trie || opts.flat)
             && !opts.deep
@@ -484,14 +487,36 @@ fn check_backend(
         }
         if opts.trie || opts.flat {
             backend.audit_state_pages(opts.deep)?;
+            if opts.deep {
+                let started = Instant::now();
+                audited = backend
+                    .audit_state()?
+                    .map(|state| (state, started.elapsed()));
+                if let Some((state, _)) = &audited
+                    && state.state_root != durable
+                {
+                    return Err(StoreError::Custom(format!(
+                        "the accounts and slots give the state root {:#x} and not {durable:#x}",
+                        state.state_root
+                    )));
+                }
+            }
             backend.scrub_code_slab_on_disk()?;
             backend.verify_live_account_code()?;
         }
-        Some(durable)
+        Some(head)
     } else {
         None
     };
-    check_snapshot(view.as_ref(), opts, root)
+    let mut report = check_snapshot(view.as_ref(), opts, head)?;
+    if let Some((state, took)) = audited {
+        report.notes.push(format!(
+            "state of block {}: recomputed the root from {} accounts and {} slots, and compared {} stored subtree hashes",
+            state.block_number, state.accounts, state.slots, state.anchors
+        ));
+        report.timings.push(("state audit", took));
+    }
+    Ok(report)
 }
 
 /// Runs the checks against one read view. See [`Store::check_integrity`].
@@ -504,26 +529,26 @@ pub fn check_view(
             "use Store::check_integrity for inline Merkle state".into(),
         ));
     }
-    check_snapshot(view, opts, view.pinned_inline_root())
+    check_snapshot(view, opts, view.pinned_inline_head())
 }
 
 fn check_snapshot(
     view: &dyn StorageReadView,
     opts: &IntegrityOptions,
-    native_root: Option<H256>,
+    native_head: Option<NativeHead>,
 ) -> Result<IntegrityReport, StoreError> {
     let sink = Sink::new(opts.max_problems);
     let mut report = IntegrityReport::default();
     let counters = Counters::default();
 
     let started = Instant::now();
-    let head = check_head(view, opts, native_root, &sink, &counters, &mut report.notes)?;
+    let head = check_head(view, opts, native_head, &sink, &counters, &mut report.notes)?;
     if opts.chain {
         check_chain(view, opts, &head, &sink, &counters, &mut report.notes)?;
     }
     report.timings.push(("chain", started.elapsed()));
 
-    if native_root.is_some() {
+    if native_head.is_some() {
         if opts.trie || opts.flat {
             report.notes.push("Verified durable EthrexDB inline Merkle state. Legacy trie, flat-table and code scans do not run on this format.".into());
         }
@@ -868,11 +893,96 @@ fn canonical_header(
     })
 }
 
+/// Number, hash and state root of the block that EthrexDB says its state belongs to.
+type NativeHead = (u64, H256, H256);
+
+/// Checks that the block of the EthrexDB state is stored and is, or can become, canonical, as
+/// `Store::reconcile_v2_head_on_startup` does. If it is canonical and below `durable`, also checks
+/// the blocks after it, which the node executes again. Returns the number of the block.
+///
+/// The state root alone does not tell the block, as an empty one after it has the same.
+fn check_native_head(
+    view: &dyn StorageReadView,
+    opts: &IntegrityOptions,
+    (number, hash, root): NativeHead,
+    durable: u64,
+    sink: &Sink,
+    notes: &mut Vec<String>,
+) -> Result<Option<u64>, StoreError> {
+    /// The most blocks of a fork that the node makes canonical.
+    const MAX_FORK: usize = 4_096;
+    let unavailable = |why: String| {
+        sink.report(
+            ProblemKind::HeadStateUnavailable,
+            Location::Block { number },
+            Some(hash),
+            None,
+            format!("the state on disk is that of block {number} ({hash:#x}), {why}"),
+        );
+        Ok(None)
+    };
+    // A database without any block yet has no hash for genesis.
+    let hash = if number == 0 && hash.is_zero() {
+        match canonical_hash(view, 0)? {
+            Some(genesis) => genesis,
+            None => return unavailable("and there is no genesis block".into()),
+        }
+    } else {
+        hash
+    };
+    let (mut at, mut at_hash) = (number, hash);
+    // The last one is the block that the fork leaves from.
+    for _ in 0..=MAX_FORK {
+        let header = match stored_header(view, at_hash)? {
+            Some(Ok(header)) if header.number == at => header,
+            Some(Ok(header)) => {
+                return unavailable(format!(
+                    "but the header {at_hash:#x} is of block {} and not {at}",
+                    header.number
+                ));
+            }
+            Some(Err(why)) => {
+                return unavailable(format!("but of header {at} ({at_hash:#x}) the {why}"));
+            }
+            None => return unavailable(format!("but header {at} ({at_hash:#x}) is missing")),
+        };
+        if at == number && header.state_root != root {
+            return unavailable(format!(
+                "but its header has the state root {:#x} and not {root:#x}",
+                header.state_root
+            ));
+        }
+        // Rows above the head can be left over, and the node ignores them.
+        if at <= durable && canonical_hash(view, at)? == Some(at_hash) {
+            if at < number {
+                notes.push(format!(
+                    "the state on disk is that of block {number}, whose chain leaves the canonical \
+                     one after block {at}; the node goes back to that block on start"
+                ));
+            } else if number < durable {
+                notes.push(format!(
+                    "the state on disk belongs to block {number}; the node re-executes blocks {}..={durable} on start",
+                    number + 1
+                ));
+                check_replay_range(view, opts, number, durable, sink)?;
+            }
+            return Ok(Some(number));
+        }
+        if at == 0 {
+            return unavailable("which is on a chain with another genesis block".into());
+        }
+        (at, at_hash) = (at - 1, header.parent_hash);
+    }
+    unavailable(format!(
+        "whose chain does not meet the canonical one within {MAX_FORK} blocks"
+    ))
+}
+
 /// Checks the head pointers and finds the block the state on disk belongs to.
 fn check_head(
     view: &dyn StorageReadView,
     opts: &IntegrityOptions,
-    native_root: Option<H256>,
+    native_head: Option<NativeHead>,
     sink: &Sink,
     counters: &Counters,
     notes: &mut Vec<String>,
@@ -887,7 +997,7 @@ fn check_head(
 
     // The root the node itself derives for the state on disk.
     let is_inline_merkle_v2 = view.is_inline_merkle_v2();
-    let disk_state_root = if let Some(root) = native_root {
+    let disk_state_root = if let Some((_, _, root)) = native_head {
         root
     } else {
         let disk_row = view.get(ACCOUNT_TRIE_NODES, &[])?;
@@ -1146,6 +1256,17 @@ fn check_head(
     }
     notes.extend(journal.notes);
 
+    if let Some(native) = native_head {
+        summary.state_block = check_native_head(view, opts, native, durable, sink, notes)?;
+        if summary.state_block.is_none() {
+            summary.expected_state_root = head_header.state_root;
+        }
+        if !opts.chain {
+            notes.push("canonical chain scan skipped".into());
+        }
+        return Ok(summary);
+    }
+
     // Otherwise the state belongs to the head or to an ancestor the node re-executes from.
     // Several blocks can share a state root (empty blocks): the state is then the same,
     // so the highest one, which startup also picks, is the right replay start.
@@ -1164,11 +1285,7 @@ fn check_head(
             CanonicalHeader::Valid(h) => header = *h,
             CanonicalHeader::Missing => break None,
             CanonicalHeader::Corrupt { hash, detail } => {
-                let already_reported_in_journal = if is_inline_merkle_v2 {
-                    false
-                } else {
-                    journal_entry_matches_hash(view, number, hash)?
-                };
+                let already_reported_in_journal = journal_entry_matches_hash(view, number, hash)?;
                 if !chain_will_scan(number)
                     && !reported_corrupt_pointers.contains(&Some((number, hash)))
                     && !already_reported_in_journal
@@ -3046,6 +3163,124 @@ mod tests {
     /// Regression test for VOPR-Finding-1: corrupting the latest canonical header bytes
     /// while `FLUSHED_UPTO_KEY` is set must report `ProblemKind::CorruptHeader` and keep
     /// `durable_head` at the corrupted height instead of silently rewinding by 1.
+    /// The block of an EthrexDB state is known, whatever other blocks have the same state root.
+    #[tokio::test]
+    async fn the_block_of_the_ethrexdb_state_is_checked_by_its_hash() {
+        use crate::{EngineType, Store};
+        use ethrex_common::{
+            constants::DEFAULT_OMMERS_HASH,
+            types::{Block, Genesis, compute_transactions_root},
+        };
+        use ethrex_rlp::encode::RLPEncode as _;
+
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_initial_state(Genesis::default()).await.unwrap();
+        let genesis = store.get_block_header(0).unwrap().unwrap();
+        let child = |parent: &BlockHeader, extra: &'static [u8]| BlockHeader {
+            parent_hash: parent.hash(),
+            number: parent.number + 1,
+            timestamp: parent.timestamp + 12,
+            state_root: parent.state_root,
+            transactions_root: compute_transactions_root(&[], &NativeCrypto),
+            ommers_hash: *DEFAULT_OMMERS_HASH,
+            extra_data: extra.into(),
+            ..Default::default()
+        };
+        let mut chain = vec![genesis.clone()];
+        for number in 0..3 {
+            chain.push(child(&chain[number], b""));
+        }
+        let fork = child(&chain[1], b"fork");
+        let longer = child(&fork, b"fork");
+        for header in chain[1..].iter().chain([&fork, &longer]) {
+            let block = Block::new(header.clone(), BlockBody::default());
+            store.add_block(block).await.unwrap();
+        }
+        let canonical = chain[1..].iter().map(|h| (h.number, h.hash())).collect();
+        store
+            .forkchoice_update(canonical, 3, chain[3].hash(), None, None)
+            .await
+            .unwrap();
+        store.wait_for_persistence_idle().await.unwrap();
+
+        let root = genesis.state_root;
+        let check = |number: u64, hash: H256, root: H256, chain: bool| {
+            let opts = IntegrityOptions {
+                chain,
+                trie: false,
+                flat: false,
+                ..Default::default()
+            };
+            let view = store.backend_for_integrity().begin_snapshot_read().unwrap();
+            check_snapshot(view.as_ref(), &opts, Some((number, hash, root))).unwrap()
+        };
+        for scan in [false, true] {
+            // Also on a fork, from where the node goes on after it has changed the canonical chain.
+            for header in chain.iter().chain([&fork, &longer]) {
+                let report = check(header.number, header.hash(), root, scan);
+                assert!(report.is_consistent(), "{report}");
+                assert_eq!(report.head.state_block, Some(header.number));
+            }
+            assert!(check(0, H256::zero(), root, scan).is_consistent());
+            for (number, hash, root) in [
+                (2, chain[1].hash(), root),
+                (2, chain[2].hash(), H256::repeat_byte(1)),
+                (2, H256::repeat_byte(1), root),
+            ] {
+                let report = check(number, hash, root, scan);
+                assert_eq!(report.problems.len(), 1, "{report}");
+                assert_eq!(report.problems[0].kind, ProblemKind::HeadStateUnavailable);
+            }
+        }
+
+        // What a crash left above the head says nothing. The parent of this one is missing.
+        let mut orphan = child(&chain[3], b"orphan");
+        (orphan.number, orphan.parent_hash) = (5, H256::repeat_byte(1));
+        store.add_block_headers(vec![orphan.clone()]).await.unwrap();
+        let (row, hash) = (5u64.to_le_bytes().to_vec(), orphan.hash().encode_to_vec());
+        store.write(CANONICAL_BLOCK_HASHES, row, hash).unwrap();
+        let report = check(5, orphan.hash(), root, false);
+        assert_eq!(report.problems.len(), 1, "{report}");
+        assert_eq!(report.problems[0].kind, ProblemKind::HeadStateUnavailable);
+
+        // A fork off block 1, as long as the node accepts, and one longer.
+        let mut long = vec![child(&chain[1], b"long")];
+        while long.len() < 4_097 {
+            long.push(child(&long[long.len() - 1], b"long"));
+        }
+        store.add_block_headers(long.clone()).await.unwrap();
+        for (index, accepted) in [(4_095, true), (4_096, false)] {
+            let header = &long[index];
+            let report = check(header.number, header.hash(), root, false);
+            assert_eq!(report.is_consistent(), accepted, "{report}");
+        }
+
+        // The node executes block 2 again if the state is that of a block before it.
+        store
+            .delete(BODIES, block_hash_key(chain[2].hash()).to_vec())
+            .unwrap();
+        for header in &chain {
+            let report = check(header.number, header.hash(), root, false);
+            assert_eq!(report.is_consistent(), header.number >= 2, "{report}");
+        }
+
+        // A header on the way from the fork to the canonical chain.
+        let mut damaged = fork.clone();
+        damaged.gas_used = 1;
+        store
+            .write(
+                HEADERS,
+                block_hash_key(fork.hash()).to_vec(),
+                damaged.encode_to_vec(),
+            )
+            .unwrap();
+        for header in [&fork, &longer] {
+            let report = check(3.min(header.number), header.hash(), root, false);
+            assert_eq!(report.problems.len(), 1, "{report}");
+            assert_eq!(report.problems[0].kind, ProblemKind::HeadStateUnavailable);
+        }
+    }
+
     #[tokio::test]
     async fn corrupt_latest_canonical_header_does_not_silently_rewind_durable_head() {
         use crate::EngineType;
