@@ -28,11 +28,11 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
-    io::Write as _,
+    io::{Read as _, Write as _},
     os::unix::process::ExitStatusExt as _,
     path::{Path, PathBuf},
-    process::Command,
-    sync::{Arc, OnceLock},
+    process::{Command, Stdio},
+    sync::{Arc, OnceLock, PoisonError, RwLock},
     time::Instant,
 };
 
@@ -567,6 +567,8 @@ async fn try_boot_with(
     dir: &Path,
     check: impl FnOnce(&Store),
 ) -> Result<(Store, Arc<Blockchain>), String> {
+    // A child that began to start before this datadir was closed.
+    drop(STARTING.read().unwrap_or_else(PoisonError::into_inner));
     let store = init_store(dir, genesis()).await.unwrap();
     check(&store);
     assert!(store.is_inline_merkle_v2());
@@ -691,6 +693,12 @@ fn crash_matrix_child() {
         let (store, blockchain) = boot(&dir).await;
         run_steps(&store, &blockchain, &chains, case.shape.setup).await;
         store.wait_for_persistence_idle().await.unwrap();
+        // A checkpoint can make the persist worker write block data before it gets to the block itself.
+        // If it stalls there, the forkchoice update waits for that block forever.
+        let _no_checkpoints = match case.stall {
+            Some(_) => Some(store.pause_inline_merkle_v2_checkpoints().await.unwrap()),
+            None => None,
+        };
         arm();
         run_steps(&store, &blockchain, &chains, case.shape.workload).await;
         store.wait_for_persistence_idle().await.unwrap();
@@ -732,11 +740,16 @@ fn hash_from_hex(hex: &str) -> H256 {
     H256::from_slice(&hex::decode(hex.trim_start_matches("0x")).unwrap())
 }
 
+/// Held while a child process starts. Until its program runs it has copies of all open files of this
+/// process, and with them the locks of the datadirs that other tests have open.
+static STARTING: RwLock<()> = RwLock::new(());
+
 /// Runs `phase` of `case` in a child process on `dir`, asserts it crashed at the armed
 /// point, and returns its report.
 fn crash(case: &Case, dir: &Path, phase: &str) -> Report {
     let report_path = dir.with_file_name(format!("report-{phase}"));
-    let output = Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args([
             "crash_matrix_child",
             "--exact",
@@ -749,8 +762,20 @@ fn crash(case: &Case, dir: &Path, phase: &str) -> Report {
         .env(CHILD_CHAINS, fixture_dir())
         .env(CHILD_PHASE, phase)
         .env(failpoint::REPORT_ENV, &report_path)
-        .output()
-        .unwrap();
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = {
+        let _starting = STARTING.write().unwrap_or_else(PoisonError::into_inner);
+        command.spawn().and_then(|mut child| {
+            // `spawn` can return before the files are closed. The first output comes after that.
+            if let Some(stdout) = &mut child.stdout {
+                let _some_or_end = stdout.read(&mut [0])?;
+            }
+            Ok(child)
+        })
+    };
+    let output = child.unwrap().wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.signal() == Some(6) && stderr.contains("failpoint: crashing at"),
