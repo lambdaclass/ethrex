@@ -37,6 +37,8 @@ struct State {
     wanted: VecDeque<usize>,
     taken: Vec<bool>,
     present: Vec<bool>,
+    /// Present, or waiting in the [pool](super::pool).
+    readable: Vec<bool>,
     missing: usize,
     /// No more will arrive.
     ended: bool,
@@ -66,6 +68,7 @@ impl Arrivals {
                 wanted: VecDeque::new(),
                 taken: vec![false; count],
                 present: vec![false; count],
+                readable: vec![false; count],
                 missing: count,
                 ended: false,
             }),
@@ -98,11 +101,46 @@ impl Arrivals {
         if !std::mem::replace(&mut state.present[chunk], true) {
             state.missing -= 1;
         }
+        state.readable[chunk] = true;
         if state.missing == 0 {
             self.complete.store(true, Ordering::Release);
         }
         drop(state);
         self.changed.notify_all();
+    }
+
+    /// A chunk that is not complete yet can be read from the [pool](super::pool).
+    pub(super) fn held(&self, chunk: usize) {
+        self.lock().readable[chunk] = true;
+        self.changed.notify_all();
+    }
+
+    /// Number of the first chunk of a file, and how many it has.
+    pub(super) fn chunks_of(&self, name: &str) -> Option<(usize, usize)> {
+        self.files.get(name).copied()
+    }
+
+    /// Have these fetched next.
+    pub(super) fn want(&self, chunks: &[usize]) {
+        if self.complete.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.lock();
+        for &chunk in chunks {
+            if !state.taken[chunk] {
+                state.wanted.push_back(chunk);
+            }
+        }
+    }
+
+    /// Wait until a chunk is on disk or in the pool, and have it fetched next.
+    pub(super) fn wait_readable(&self, chunk: usize) -> io::Result<()> {
+        self.wait_for(&[chunk], true, |state, chunk| state.readable[chunk])
+    }
+
+    /// Wait until a chunk is on disk.
+    pub(super) fn wait_present(&self, chunk: usize) -> io::Result<()> {
+        self.wait_with(&[chunk], true)
     }
 
     /// Let every check that is still reading fail soon.
@@ -133,6 +171,15 @@ impl Arrivals {
     }
 
     fn wait_with(&self, chunks: &[usize], next: bool) -> io::Result<()> {
+        self.wait_for(chunks, next, |state, chunk| state.present[chunk])
+    }
+
+    fn wait_for(
+        &self,
+        chunks: &[usize],
+        next: bool,
+        is_there: impl Fn(&State, usize) -> bool,
+    ) -> io::Result<()> {
         let stopped = || io::Error::other("the check was stopped");
         if self.stopped.load(Ordering::Acquire) {
             return Err(stopped());
@@ -142,7 +189,7 @@ impl Arrivals {
         }
         let mut state = self.lock();
         for &chunk in chunks {
-            if next && !state.present[chunk] && !state.taken[chunk] {
+            if next && !is_there(&state, chunk) && !state.taken[chunk] {
                 state.wanted.push_back(chunk);
             }
         }
@@ -150,7 +197,7 @@ impl Arrivals {
             if self.stopped.load(Ordering::Acquire) {
                 return Err(stopped());
             }
-            if chunks.iter().all(|&chunk| state.present[chunk]) {
+            if chunks.iter().all(|&chunk| is_there(&state, chunk)) {
                 return Ok(());
             }
             if state.ended {

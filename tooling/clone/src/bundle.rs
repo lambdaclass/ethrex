@@ -3,7 +3,8 @@
 use super::*;
 use crate::{
     download::state::ArchiveState,
-    packing::{Format, Packed, Packer, Packing, Unpacker},
+    hashes::Known,
+    packing::{Format, Packed, PackedFile, Packer, Packing, Unpacker},
     sign::{Signer, Statement},
 };
 use ethrex_common::H256;
@@ -640,9 +641,21 @@ fn pack_smaller(source: &Path, objects: &Path, state: Capture, format: Format) -
     let packer = timed("looked for common slots", || {
         Packer::new(objects, format, &file)
     })?;
-    let (chunks, packed) = timed("packed state", || {
-        packer.file(ETHREXDB_STATE_FILENAME, &file)
+    let known = match format {
+        Format::Columns => Some(timed("compared stored hashes", || {
+            Known::find(&state.path)
+        })?),
+        _ => None,
+    };
+    let can_be_apart = known
+        .as_ref()
+        .map(|known| |page: u64, entries: usize| known.all_of(page, entries));
+    let mut packed = timed("packed state", || {
+        let can_be_apart = can_be_apart.as_ref().map(|known| known as _);
+        packer.file(ETHREXDB_STATE_FILENAME, &file, can_be_apart)
     })?;
+    drop(known);
+    let chunks = std::mem::take(&mut packed.chunks);
     // Free the space before the other files need some.
     drop(file);
     let Capture {
@@ -656,7 +669,9 @@ fn pack_smaller(source: &Path, objects: &Path, state: Capture, format: Format) -
         let pack = |name: String| {
             let file = File::open(source.join(&name))?;
             let bytes = file.metadata()?.len();
-            let (chunks, packed) = packer.file(&name, &file)?;
+            let PackedFile {
+                chunks, objects, ..
+            } = packer.file(&name, &file, None)?;
             let file = Sidecar {
                 name,
                 bytes,
@@ -664,7 +679,7 @@ fn pack_smaller(source: &Path, objects: &Path, state: Capture, format: Format) -
             };
             // The source is stopped, but nothing else has compared the length yet.
             file.check_length()?;
-            Ok((file, packed))
+            Ok((file, objects))
         };
         sidecars(source)?.into_par_iter().map(pack).collect()
     })?;
@@ -673,10 +688,14 @@ fn pack_smaller(source: &Path, objects: &Path, state: Capture, format: Format) -
     packing.check(bytes, &files)?;
     let raw: u64 = bytes + files.iter().map(|file| file.bytes).sum::<u64>();
     let small: u64 = packing.objects().map(|(_, bytes)| bytes).sum();
+    let hashes = packing.state_hashes().iter().map(|Packed(_, bytes)| bytes);
+    let hashes: u64 = hashes.sum();
+    let gb = |bytes| bytes as f64 / 1e9;
     eprintln!(
-        "clone: {:.1} GB of files take {:.1} GB",
-        raw as f64 / 1e9,
-        small as f64 / 1e9
+        "clone: {:.1} GB of files take {:.1} GB, of which clients can compute {:.1} GB",
+        gb(raw),
+        gb(small),
+        gb(hashes)
     );
     let packing = serde_json::to_vec(&packing)?;
     ensure!(packing.len() as u64 <= MAX_MANIFEST, "too many objects");
@@ -734,11 +753,17 @@ pub(super) fn restore_dir(
     let read = |file: Option<usize>| {
         let packed = packed.as_ref().map(|(unpacker, packing)| {
             let list = file.map_or(packing.state(), |file| packing.files()[file].as_slice());
-            (unpacker, list)
+            let hashes = match file {
+                None => packing.state_hashes(),
+                Some(_) => &[],
+            };
+            (unpacker, list, hashes)
         });
         move |index: usize, id: &str, offset: u64, len: usize| match packed {
             None => read_object(objects, id, len as u64),
-            Some((unpacker, list)) => unpacker.chunk(&list[index], id, offset, len),
+            Some((unpacker, list, hashes)) => {
+                unpacker.chunk(&list[index], hashes.get(index), id, offset, len)
+            }
         }
     };
     stage(destination, expected, |dir| {

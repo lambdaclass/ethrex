@@ -5,6 +5,7 @@ mod arrivals;
 pub mod bootstrap;
 mod fetch;
 mod import;
+mod pool;
 pub(crate) mod publish;
 mod raw;
 pub(crate) mod source;
@@ -39,6 +40,7 @@ use ethrex_storage::{
 };
 use ethrexdb::PAGE_SIZE;
 use import::Target;
+use pool::Pool;
 use rayon::prelude::*;
 use rustix::fs::{CWD, OFlags, RenameFlags, renameat_with, statvfs};
 use serde::{Deserialize, Serialize};
@@ -716,17 +718,24 @@ fn fetch_all(
     Contents { files, packed }: &Contents,
     limit: Option<Duration>,
     arrivals: &Arrivals,
+    pool: Option<&Pool>,
 ) -> Result<()> {
     let start = Instant::now();
     let smaller = match packed {
         None => None,
-        Some((slots, objects)) => {
+        Some(Smaller {
+            slots,
+            objects,
+            hashes,
+        }) => {
             // Kept in a file until the end, so that a resumed download has it.
             let table = std::slice::from_ref(slots);
             fetch::download(source, &staging.path, table, None, args.jobs, limit, None)?;
             Some(fetch::Smaller {
                 objects,
+                hashes,
                 slots: fetch::read_back(&staging.path, slots)?,
+                pool,
             })
         }
     };
@@ -772,8 +781,18 @@ fn complete(
         if staging.is_auto()? {
             bootstrap::check_contents(&archive)?;
         }
-        raw::keep_only(&archive, files)?;
+        raw::keep_only(&archive, files, false)?;
     }
+    let pool = match early {
+        true => {
+            fetch::open(&archive, ETHREXDB_STATE_FILENAME)?;
+            let bytes = files[0].bytes;
+            let path = archive.join(ETHREXDB_STATE_FILENAME);
+            Some(Pool::new(&path, bytes, arrivals.clone())?)
+        }
+        false => None,
+    };
+    let pool = pool.as_ref();
     // A node checks the rest while it runs, and vouches for nothing until then. Everyone else gets a
     // checked database.
     let optimistic = early && starts_node;
@@ -782,11 +801,20 @@ fn complete(
         // The scope waits for the checks, also after a panic here.
         let _ended = arrivals.guard();
         let (mounted, store) = std::sync::mpsc::channel();
+        let (index, indexed) = std::sync::mpsc::channel();
         let checks = early.then(|| {
-            scope.spawn(|| raw::check_early(&archive, files, &target, claimed, &arrivals, store))
+            scope.spawn(|| {
+                let beside = raw::Beside {
+                    arrivals: &arrivals,
+                    pool,
+                    indexed: index,
+                    mounted: store,
+                };
+                raw::check_early(&archive, files, &target, claimed, beside)
+            })
         });
         let fetched = timed("downloaded", || {
-            fetch_all(args, source, staging, contents, limit, &arrivals)
+            fetch_all(args, source, staging, contents, limit, &arrivals, pool)
         });
         // Also after a failure, so that no check waits for more.
         arrivals.end();
@@ -794,8 +822,11 @@ fn complete(
             return (fetched, None);
         };
         let ready = fetched.is_ok().then(|| {
+            // Not while the index is being made, which locks the file. This fails if that did, and then the
+            // check says why.
+            let has_index = indexed.recv().is_ok();
             let store = timed("opened", || {
-                raw::adopt_unchecked(&archive, files, &target, claimed)
+                raw::adopt_unchecked(&archive, files, &target, claimed, has_index)
             })?;
             let _ = mounted.send(store);
             timed("sealed and synced", || {
@@ -853,7 +884,7 @@ fn complete(
         Some(Err(err)) if optimistic => {
             eprintln!("clone: the snapshot could not be used, trying once more: {err:#}");
             checked = raw::Checked::default();
-            raw::adopt_unchecked(&archive, files, &target, claimed)
+            raw::adopt_unchecked(&archive, files, &target, claimed, false)
                 .map(drop)
                 .and_then(|()| timed("sealed and synced", || import::seal_opened(&build, &target)))
                 .map(|()| claimed)
@@ -1174,24 +1205,32 @@ fn parse_index(raw: &[u8]) -> Result<Vec<Candidate>> {
 
 struct Contents {
     files: Vec<Sidecar>,
-    /// The table of common slot hashes and the objects for each file, if chunks are stored in a
-    /// smaller form.
-    packed: Option<(Sidecar, Vec<Vec<Packed>>)>,
+    /// How chunks are stored, if not as they are.
+    packed: Option<Smaller>,
+}
+
+struct Smaller {
+    /// The table of common slot hashes.
+    slots: Sidecar,
+    /// Objects for the chunks of each file.
+    objects: Vec<Vec<Packed>>,
+    /// Hashes that the objects of the first file, the state, leave out, if they do.
+    hashes: Vec<Packed>,
 }
 
 impl Contents {
     /// Bytes that the download still adds to the disk.
     fn missing_bytes(&self, staging: &Staging) -> u64 {
         let archive = fetch::missing_bytes(&staging.join("archive"), &self.files);
-        let slots = self.packed.as_ref().map_or(0, |(slots, _)| {
-            fetch::missing_bytes(&staging.path, std::slice::from_ref(slots))
+        let slots = self.packed.as_ref().map_or(0, |packed| {
+            fetch::missing_bytes(&staging.path, std::slice::from_ref(&packed.slots))
         });
         archive + slots
     }
 
-    /// About how many bytes there are still to fetch. Exact if nothing or everything is.
+    /// About how many bytes there are still to fetch, without the hashes that the check computes.
     fn wire_bytes(&self, staging: &Staging) -> u64 {
-        let Some((slots, objects)) = &self.packed else {
+        let Some(Smaller { slots, objects, .. }) = &self.packed else {
             return self.missing_bytes(staging);
         };
         let archive = staging.join("archive");
@@ -1211,7 +1250,7 @@ impl Contents {
                 let chunks = self.files.iter().flat_map(|file| &file.chunks);
                 chunks.map(String::as_str).collect()
             }
-            Some((slots, objects)) => {
+            Some(Smaller { slots, objects, .. }) => {
                 let objects = objects.iter().flatten().map(|Packed(id, _)| id);
                 let all = slots.chunks.iter().chain(objects);
                 all.map(String::as_str).collect()
@@ -1260,9 +1299,11 @@ fn manifests(
             Some(packing.map_err(|err| anyhow!("invalid packing: {}", printable(err)))?)
         }
     };
-    let mut packed = packing
-        .as_ref()
-        .map(|packing| (packing.slots_file(), vec![packing.state().to_vec()]));
+    let mut packed = packing.as_ref().map(|packing| Smaller {
+        slots: packing.slots_file(),
+        objects: vec![packing.state().to_vec()],
+        hashes: packing.state_hashes().to_vec(),
+    });
     let mut files = vec![Sidecar {
         name: ETHREXDB_STATE_FILENAME.into(),
         bytes: state.bytes,
@@ -1279,8 +1320,8 @@ fn manifests(
             continue;
         }
         files.push(file);
-        if let (Some((_, objects)), Some(packing)) = (&mut packed, &packing) {
-            objects.push(packing.files()[index].clone());
+        if let (Some(packed), Some(packing)) = (&mut packed, &packing) {
+            packed.objects.push(packing.files()[index].clone());
         }
     }
     for file in &files {
@@ -1294,10 +1335,16 @@ fn manifests(
             .context("the snapshot is larger than --max-size-gb allows")?;
     }
     check_logs(&files)?;
-    if let Some((slots, objects)) = &packed {
-        let objects = objects.iter().flatten().map(|Packed(_, bytes)| bytes);
-        let wire = objects.sum::<u64>() + slots.bytes;
-        eprintln!("clone: {:.1} GB to fetch", wire as f64 / 1e9);
+    if let Some(packed) = &packed {
+        let objects = packed.objects.iter().flatten();
+        let wire = objects.map(|Packed(_, bytes)| bytes).sum::<u64>() + packed.slots.bytes;
+        let hashes: u64 = packed.hashes.iter().map(|Packed(_, bytes)| bytes).sum();
+        let gb = |bytes| bytes as f64 / 1e9;
+        eprintln!(
+            "clone: {:.1} GB to fetch, and up to {:.1} GB of hashes that can be computed",
+            gb(wire),
+            gb(hashes)
+        );
     }
     Ok(Contents { files, packed })
 }

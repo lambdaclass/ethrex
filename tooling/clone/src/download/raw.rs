@@ -6,8 +6,13 @@ use super::{
     BadSnapshot, Sidecar, Target,
     arrivals::{Arrivals, ArrivingPages},
     bad, check_history_unless, check_logs,
+    pool::Pool,
 };
-use crate::{bundle, timed};
+use crate::{
+    bundle,
+    hashes::{self, WrongState},
+    timed,
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use ethrex_common::H256;
 use ethrex_storage::{
@@ -18,7 +23,7 @@ use ethrex_storage::{
     offline_import::HistoryArchive,
     verify_pure_rust_history_unless,
 };
-use ethrexdb::{Database, DbError, DiffError, PageStore, PosixFileStore};
+use ethrexdb::{CodeSlab, Database, DbError, DiffError, PageStore, PosixFileStore};
 use std::{
     collections::HashSet,
     fs::{self, File, Permissions},
@@ -27,7 +32,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::Receiver,
+        mpsc::{Receiver, Sender},
     },
 };
 
@@ -49,7 +54,7 @@ pub(super) fn adopt(
     history_from: u64,
     deep: bool,
 ) -> Result<()> {
-    prepare(dir, files)?;
+    prepare(dir, files, false)?;
     // Different files, and both take minutes on Mainnet.
     let (state, history) = std::thread::scope(|scope| {
         let state = scope.spawn(|| {
@@ -58,7 +63,7 @@ pub(super) fn adopt(
             }
             let path = dir.join(ETHREXDB_STATE_FILENAME);
             let pages = PosixFileStore::open_read_only_shared_lock(path)?;
-            let state = check_state(Arc::new(pages), target)?;
+            let state = check_state(Arc::new(pages), target, None, &AtomicBool::new(false))?;
             state.pages.and(state.codes.map(drop))
         });
         let history = check_rest(dir, target, history_from);
@@ -68,14 +73,16 @@ pub(super) fn adopt(
     history
 }
 
-/// [`adopt`] without the checks that take long, for files that [`check_early`] is looking at.
+/// [`adopt`] without the checks that take long, for files that [`check_early`] is looking at. `has_index` says
+/// that it has made an index of the bytecode.
 pub(super) fn adopt_unchecked(
     dir: &Path,
     files: &[Sidecar],
     target: &Target<'_>,
     history_from: u64,
+    has_index: bool,
 ) -> Result<Store> {
-    prepare(dir, files)?;
+    prepare(dir, files, has_index)?;
     let (store, anchor) = bundle::mount_unchecked(dir).context(UNSURE)?;
     HistoryArchive::open(dir)
         .and_then(|history| {
@@ -89,11 +96,21 @@ pub(super) fn adopt_unchecked(
     Ok(store)
 }
 
-fn prepare(dir: &Path, files: &[Sidecar]) -> Result<()> {
+fn prepare(dir: &Path, files: &[Sidecar], has_index: bool) -> Result<()> {
     fs::set_permissions(dir, Permissions::from_mode(0o700))?;
-    keep_only(dir, files)?;
+    keep_only(dir, files, has_index)?;
     File::create_new(dir.join(DATADIR_LOCK_FILENAME))?;
     check_logs(files).map_err(bad)
+}
+
+/// Make the index of the bytecode file, which a snapshot does not have.
+fn index_code(dir: &Path) -> Result<()> {
+    let path = dir.join(ETHREXDB_CODE_FILENAME);
+    if path.try_exists()? {
+        let slab = CodeSlab::open_or_create(&path, 0).context(UNSURE)?;
+        slab.sync_and_save_index().context(UNSURE)?;
+    }
+    Ok(())
 }
 
 /// What was checked completely. The same checks as those of a node, see `ethrex_storage::verification`.
@@ -112,6 +129,16 @@ fn finished<T>(result: Result<T>, stopped: impl Fn() -> bool) -> Result<Option<T
     }
 }
 
+/// What connects [`check_early`] with the download beside it.
+pub(super) struct Beside<'a> {
+    pub(super) arrivals: &'a Arc<Arrivals>,
+    pub(super) pool: Option<&'a Pool>,
+    /// Hears when the bytecode has its index.
+    pub(super) indexed: Sender<()>,
+    /// Gives the store on the complete files.
+    pub(super) mounted: Receiver<Store>,
+}
+
 /// Do the long checks while the files are still being downloaded. Everything is read back from disk
 /// after its hash was found right, so this sees the same bytes as a check afterwards.
 ///
@@ -122,8 +149,12 @@ pub(super) fn check_early(
     files: &[Sidecar],
     target: &Target<'_>,
     history_from: u64,
-    arrivals: &Arc<Arrivals>,
-    mounted: Receiver<Store>,
+    Beside {
+        arrivals,
+        pool,
+        indexed,
+        mounted,
+    }: Beside<'_>,
 ) -> Result<Checked> {
     // This thread and all that it starts give way to the download, which the start waits for. On Linux a
     // priority belongs to a thread. Without permission it stays as it is.
@@ -138,10 +169,14 @@ pub(super) fn check_early(
         let state = scope.spawn(|| {
             let path = dir.join(ETHREXDB_STATE_FILENAME);
             let pages = ArrivingPages::open(&path, bytes, arrivals.clone())?;
-            check_state(Arc::new(pages), target)
+            check_state(Arc::new(pages), target, pool, arrivals.stopped())
         });
         let history = scope.spawn(|| {
             arrivals.wait_for_others(ETHREXDB_STATE_FILENAME)?;
+            // Without its index, everyone who opens the bytecode reads all of it first.
+            timed("indexed bytecode", || index_code(dir))?;
+            // Whoever waits for this may have given up.
+            let _ = indexed.send(());
             std::thread::scope(|scope| {
                 let files = scope.spawn(|| {
                     timed("checked history files", || {
@@ -238,7 +273,13 @@ struct State {
     codes: Result<HashSet<H256>>,
 }
 
-fn check_state(pages: Arc<dyn PageStore>, target: &Target<'_>) -> Result<State> {
+/// With a `pool`, this also computes the hashes that its chunks lack.
+fn check_state(
+    pages: Arc<dyn PageStore>,
+    target: &Target<'_>,
+    pool: Option<&Pool>,
+    stop: &AtomicBool,
+) -> Result<State> {
     let db = crate::open_pages(pages.clone()).context(UNSURE)?;
     check_block(&db, target)?;
     // Threads of their own, as they may wait for pages to arrive. The other checks go on meanwhile.
@@ -253,12 +294,39 @@ fn check_state(pages: Arc<dyn PageStore>, target: &Target<'_>) -> Result<State> 
                 check_page_count(&audit).context(UNSURE)
             })
         });
-        let codes = threads.install(|| check_root(&db, pages.as_ref(), target));
+        let codes = threads.install(|| match pool {
+            Some(pool) => compute_hashes(&db, pool, target, stop),
+            None => check_root(&db, pages.as_ref(), target),
+        });
         let pages = audit
             .join()
             .map_err(|_| anyhow!("the page audit crashed"))?;
         Ok(State { pages, codes })
     })
+}
+
+/// Like [`check_root`], from pages that may still lack hashes, which get them here.
+fn compute_hashes(
+    db: &Database,
+    pool: &Pool,
+    target: &Target<'_>,
+    stop: &AtomicBool,
+) -> Result<HashSet<H256>> {
+    let walked = timed("computed state root and all Merkle hashes", || {
+        let roots = hashes::Roots::of(db).context(UNSURE)?;
+        let root = ethrexdb::H256(target.header.state_root.0);
+        hashes::walk(pool, roots, root, stop).map_err(|err| {
+            match err.downcast_ref::<WrongState>() {
+                Some(why) => bad(format!("{WRONG_ROOT}: {why}")),
+                None => err.context(UNSURE),
+            }
+        })
+    })?;
+    eprintln!(
+        "clone: {} accounts, {} slots and {} anchors",
+        walked.accounts, walked.slots, walked.anchors
+    );
+    Ok(walked.codes.into_iter().map(H256).collect())
 }
 
 /// From accounts and slots alone, and then every hash that is stored next to them.
@@ -324,8 +392,11 @@ fn check_claim(
 
 /// Remove what an earlier attempt may have added. The storage engine would read stray history
 /// files.
-pub(super) fn keep_only(dir: &Path, files: &[Sidecar]) -> Result<()> {
-    let known: HashSet<_> = files.iter().map(|file| dir.join(&file.name)).collect();
+pub(super) fn keep_only(dir: &Path, files: &[Sidecar], has_index: bool) -> Result<()> {
+    let mut known: HashSet<_> = files.iter().map(|file| dir.join(&file.name)).collect();
+    if has_index {
+        known.insert(CodeSlab::index_path_for(&dir.join(ETHREXDB_CODE_FILENAME)));
+    }
     let history = dir.join(CHAIN_HISTORY_SUBDIR);
     for parent in [dir, &history] {
         for entry in fs::read_dir(parent)? {

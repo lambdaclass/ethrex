@@ -1,0 +1,392 @@
+//! Chunks of the state file that wait in memory for their Merkle hashes.
+//!
+//! A chunk comes without the hashes that follow from accounts and slots. The check of the state root
+//! computes them anyway, see [`crate::hashes`], and puts them in here. A chunk that got all of its hashes
+//! goes back to the download, which compares it with the hash in the manifest and only then writes it.
+//! So nothing reaches the disk that is not exactly what the publisher had.
+//!
+//! The memory for this is limited. Beyond it, chunks are fetched together with their hashes. That is also
+//! the better choice on a fast link, where the check cannot keep up.
+use super::arrivals::Arrivals;
+use crate::{
+    CHUNK,
+    hashes::{Pages, Parts, WrongState, has},
+    packing::{Entry, seal},
+};
+use anyhow::{Context, Result, anyhow, ensure};
+use ethrexdb::{AlignedPage, PAGE_SIZE, PageId};
+use std::{
+    collections::VecDeque,
+    fs::File,
+    os::unix::fs::FileExt,
+    path::Path,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+const PAGES: usize = CHUNK / PAGE_SIZE;
+/// Memory for waiting chunks: a part of what is free, within these limits.
+const LEAST: u64 = 256 << 20;
+const MOST: u64 = 8 << 30;
+
+/// A chunk that lacks hashes.
+struct Waiting {
+    chunk: Vec<u8>,
+    /// Sorted entries that lack theirs, and how many are left.
+    missing: Vec<Entry>,
+    left: usize,
+}
+
+pub(super) struct Pool {
+    file: File,
+    bytes: u64,
+    /// Number of the state file's first chunk among all.
+    first: usize,
+    chunks: Vec<Mutex<Option<Waiting>>>,
+    /// Complete chunks that are not checked and written yet.
+    ready: Mutex<VecDeque<(usize, Vec<u8>)>>,
+    held: AtomicU64,
+    limit: u64,
+    /// So many chunks at the start of the file are always fetched with their hashes. Everyone needs the root
+    /// pages there first, also those who only read what is complete.
+    root_chunks: usize,
+    /// What [`Self::last`] has not looked at.
+    end: Mutex<usize>,
+    arrivals: Arc<Arrivals>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// What the system can give without swapping.
+fn free_memory() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    Some(kib * 1024)
+}
+
+impl Pool {
+    /// For the state file at `path`, which exists.
+    pub(super) fn new(path: &Path, bytes: u64, arrivals: Arc<Arrivals>) -> Result<Self> {
+        let limit = free_memory().unwrap_or_default() / 4;
+        Self::with_limit(path, bytes, arrivals, limit.clamp(LEAST, MOST))
+    }
+
+    pub(super) fn with_limit(
+        path: &Path,
+        bytes: u64,
+        arrivals: Arc<Arrivals>,
+        limit: u64,
+    ) -> Result<Self> {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let (first, count) = arrivals
+            .chunks_of(&name)
+            .with_context(|| format!("{name} is not downloaded"))?;
+        Ok(Self {
+            file: File::open(path)?,
+            bytes,
+            first,
+            chunks: (0..count).map(|_| Mutex::new(None)).collect(),
+            ready: Mutex::default(),
+            held: AtomicU64::new(0),
+            limit,
+            root_chunks: 1,
+            end: Mutex::new(count),
+            arrivals,
+        })
+    }
+
+    /// Whether the chunk with this number may come without its hashes.
+    pub(super) fn has_room(&self, number: usize) -> bool {
+        number >= self.first + self.root_chunks && self.held.load(Ordering::Relaxed) < self.limit
+    }
+
+    /// Keep a chunk until it has its hashes.
+    pub(super) fn hold(&self, number: usize, chunk: Vec<u8>, missing: Vec<Entry>) {
+        self.held.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        let left = missing.len();
+        *lock(&self.chunks[number - self.first]) = Some(Waiting {
+            chunk,
+            missing,
+            left,
+        });
+        self.arrivals.held(number);
+    }
+
+    /// A chunk that has all of its hashes now. The caller checks and writes it.
+    pub(super) fn ready(&self) -> Option<(usize, Vec<u8>)> {
+        let ready = lock(&self.ready).pop_front();
+        if let Some((_, chunk)) = &ready {
+            self.held.fetch_sub(chunk.len() as u64, Ordering::Relaxed);
+        }
+        ready
+    }
+
+    /// The last chunk that still waits, which is the one that waits longest. Each is given once.
+    pub(super) fn last(&self) -> Option<usize> {
+        let mut end = lock(&self.end);
+        let mut chunks = self.chunks[..*end].iter();
+        let found = chunks.rposition(|chunk| lock(chunk).is_some());
+        *end = found.unwrap_or_default();
+        found.map(|index| self.first + index)
+    }
+
+    /// Whether all chunks are written or on their way to the writer.
+    pub(super) fn is_empty(&self) -> bool {
+        self.held.load(Ordering::Relaxed) == 0
+    }
+
+    /// Forget a chunk that was fetched with its hashes meanwhile. False if it got them first.
+    pub(super) fn replace(&self, number: usize, chunk: Vec<u8>) -> bool {
+        let mut slot = lock(&self.chunks[number - self.first]);
+        if slot.take().is_none() {
+            return false;
+        }
+        // Whoever looks for the chunk finds it here until it is written.
+        lock(&self.ready).push_back((number, chunk));
+        true
+    }
+
+    fn read(&self, id: PageId) -> Result<Arc<AlignedPage>> {
+        let end = id.saturating_add(1).saturating_mul(PAGE_SIZE as u64);
+        ensure!(end <= self.bytes, "page {id} is beyond the end of the file");
+        let mut page = AlignedPage([0; PAGE_SIZE]);
+        self.file
+            .read_exact_at(&mut page.0, end - PAGE_SIZE as u64)?;
+        Ok(Arc::new(page))
+    }
+
+    fn place(&self, id: PageId) -> Result<(usize, usize)> {
+        let (index, page) = (id as usize / PAGES, id as usize % PAGES);
+        ensure!(
+            index < self.chunks.len(),
+            "page {id} is beyond the end of the file"
+        );
+        Ok((index, page))
+    }
+}
+
+impl Pages for Pool {
+    fn want(&self, ids: &[PageId]) {
+        let mut chunks: Vec<_> = ids
+            .iter()
+            .filter_map(|id| Some(self.first + self.place(*id).ok()?.0))
+            .collect();
+        chunks.dedup();
+        self.arrivals.want(&chunks);
+    }
+
+    fn page(&self, id: PageId) -> Result<Arc<AlignedPage>> {
+        let (index, place) = self.place(id)?;
+        self.arrivals.wait_readable(self.first + index)?;
+        if let Some(waiting) = lock(&self.chunks[index]).as_ref() {
+            let page = waiting.chunk.as_chunks::<PAGE_SIZE>().0.get(place);
+            let mut page = AlignedPage(*page.context("short chunk")?);
+            let first = waiting
+                .missing
+                .partition_point(|(page, _)| usize::from(*page) < place);
+            let missing = waiting.missing.get(first);
+            if missing.is_some_and(|(page, _)| usize::from(*page) == place) {
+                // Some of its hashes may be there already. The checksum is made right when all are, and
+                // the hash of the chunk covers everything.
+                seal(&mut page.0);
+            }
+            return Ok(Arc::new(page));
+        }
+        // It left the pool, and is written soon.
+        self.arrivals.wait_present(self.first + index)?;
+        self.read(id)
+    }
+
+    fn hashes(&self, page: &AlignedPage, id: PageId, entry: usize, parts: Parts) -> Result<()> {
+        let (index, place) = self.place(id)?;
+        let mut slot = lock(&self.chunks[index]);
+        if let Some(waiting) = slot.as_mut()
+            && waiting
+                .missing
+                .binary_search(&(place as u16, entry as u16))
+                .is_ok()
+        {
+            let pages = waiting.chunk.as_chunks_mut::<PAGE_SIZE>().0;
+            let page = pages.get_mut(place).context("short chunk")?;
+            for (at, bytes) in &parts {
+                let target = page.get_mut(*at..at + bytes.len());
+                target.context("damaged page")?.copy_from_slice(bytes);
+            }
+            waiting.left = waiting.left.saturating_sub(1);
+            if waiting.left > 0 {
+                return Ok(());
+            }
+            let Some(mut done) = slot.take() else {
+                return Err(anyhow!("a chunk is gone"));
+            };
+            drop(slot);
+            done.missing.dedup_by_key(|(page, _)| *page);
+            for (page, _) in &done.missing {
+                seal(&mut done.chunk.as_chunks_mut::<PAGE_SIZE>().0[usize::from(*page)]);
+            }
+            lock(&self.ready).push_back((self.first + index, done.chunk));
+            return Ok(());
+        }
+        drop(slot);
+        if has(page, &parts) {
+            return Ok(());
+        }
+        // The page may have been read before its chunk was fetched again, with the hashes.
+        self.arrivals.wait_present(self.first + index)?;
+        ensure!(
+            has(self.read(id)?.as_ref(), &parts),
+            WrongState::new("a hash that is stored next to the accounts and slots is wrong")
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::{
+            BadSnapshot,
+            fetch::{self, Smaller},
+            source::{FetchError, Source},
+        },
+        *,
+    };
+    use crate::{
+        bundle::Sidecar,
+        hashes::{Known, Roots, walk},
+        packing::{Format, Packed, PackedFile, Packer},
+        read_object,
+    };
+    use std::{fs, path::PathBuf, sync::atomic::AtomicUsize};
+
+    struct Objects(PathBuf, AtomicUsize);
+
+    impl Source for Objects {
+        fn get(&self, name: &str, limit: u64) -> Result<Vec<u8>, FetchError> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            read_object(&self.0, name, limit).map_err(|err| FetchError::retry(err.to_string()))
+        }
+    }
+
+    struct Snapshot {
+        _dir: tempfile::TempDir,
+        state: PathBuf,
+        source: Objects,
+        files: Vec<Sidecar>,
+        packed: PackedFile,
+        slots: Vec<u8>,
+    }
+
+    /// `apart` says which pages may lack their hashes.
+    fn snapshot(apart: impl Fn(&Known, u64, usize) -> bool + Sync) -> Result<Snapshot> {
+        let dir = tempfile::tempdir()?;
+        let state = dir.path().join("state.dat");
+        crate::packing::tests::database(&state)?;
+        let objects = dir.path().join("objects");
+        fs::create_dir(&objects)?;
+        let file = File::open(&state)?;
+        let packer = Packer::new(&objects, Format::Columns, &file)?;
+        let known = Known::find(&state)?;
+        let can_be_apart = |page: u64, entries: usize| apart(&known, page, entries);
+        let mut packed = packer.file("ethrexdb.dat", &file, Some(&can_be_apart))?;
+        let files = vec![Sidecar {
+            name: "ethrexdb.dat".into(),
+            bytes: file.metadata()?.len(),
+            chunks: std::mem::take(&mut packed.chunks),
+        }];
+        let table = packer.finish()?;
+        let mut slots = Vec::new();
+        for id in &table.chunks {
+            slots.extend(read_object(&objects, id, CHUNK as u64)?);
+        }
+        Ok(Snapshot {
+            _dir: dir,
+            state,
+            source: Objects(objects, AtomicUsize::new(0)),
+            files,
+            packed,
+            slots,
+        })
+    }
+
+    /// Download with a check beside it. Returns how many objects were fetched.
+    fn download(snapshot: &Snapshot, limit: u64, check: bool) -> Result<usize> {
+        let dir = tempfile::tempdir()?;
+        let arrivals = Arc::new(Arrivals::new(&snapshot.files, "ethrexdb.dat"));
+        let path = dir.path().join("ethrexdb.dat");
+        File::create(&path)?;
+        let bytes = snapshot.files[0].bytes;
+        let mut pool = Pool::with_limit(&path, bytes, arrivals.clone(), limit)?;
+        // The database of this test has few chunks, and its roots are known.
+        pool.root_chunks = 0;
+        let objects = [snapshot.packed.objects.clone()];
+        let smaller = Smaller {
+            objects: &objects,
+            hashes: &snapshot.packed.hashes,
+            slots: snapshot.slots.clone(),
+            pool: Some(&pool),
+        };
+        let db = crate::open(&snapshot.state)?;
+        let (roots, root) = (Roots::of(&db)?, db.durable_head().block.state_root);
+        snapshot.source.1.store(0, Ordering::Relaxed);
+        std::thread::scope(|scope| {
+            let _end = arrivals.guard();
+            let walked = scope.spawn(|| match check {
+                true => walk(&pool, roots, root, arrivals.stopped()).map(drop),
+                false => {
+                    arrivals.stop();
+                    Ok(())
+                }
+            });
+            let files = &snapshot.files;
+            let source = &snapshot.source;
+            let smaller = Some(&smaller);
+            fetch::download(source, dir.path(), files, smaller, 4, None, Some(&arrivals))?;
+            arrivals.end();
+            walked.join().map_err(|_| anyhow!("crashed"))?
+        })?;
+        assert!(fs::read(&path)? == fs::read(&snapshot.state)?);
+        assert!(pool.is_empty());
+        Ok(snapshot.source.1.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn a_download_computes_the_hashes_that_it_did_not_fetch() -> Result<()> {
+        let snapshot = snapshot(|known, page, entries| known.all_of(page, entries))?;
+        let chunks = snapshot.packed.objects.len();
+        let hashes: u64 = snapshot.packed.hashes.iter().map(|packed| packed.1).sum();
+        assert!(hashes > 100_000, "{hashes}");
+        // None of them, all without memory for waiting, and all if the check gives up.
+        assert_eq!(download(&snapshot, u64::MAX, true)?, chunks);
+        assert_eq!(download(&snapshot, 0, true)?, 2 * chunks);
+        assert!(download(&snapshot, u64::MAX, false)? > 2 * chunks);
+        Ok(())
+    }
+
+    /// Nothing follows from leftovers of destroyed contracts. If a publisher leaves out their hashes too, they are
+    /// fetched in the end.
+    #[test]
+    fn hashes_that_cannot_be_computed_are_fetched() -> Result<()> {
+        let snapshot = snapshot(|_, _, _| true)?;
+        assert!(download(&snapshot, u64::MAX, true)? > snapshot.packed.objects.len());
+        Ok(())
+    }
+
+    /// The hashes fit the accounts, but the chunk is another one.
+    #[test]
+    fn a_chunk_with_other_hashes_is_refused() -> Result<()> {
+        let mut snapshot = snapshot(|known, page, entries| known.all_of(page, entries))?;
+        let Packed(id, _) = &snapshot.packed.objects[0];
+        snapshot.files[0].chunks[0] = id.clone();
+        let err = download(&snapshot, u64::MAX, true).unwrap_err();
+        assert!(err.downcast_ref::<BadSnapshot>().is_some(), "{err:#}");
+        Ok(())
+    }
+}

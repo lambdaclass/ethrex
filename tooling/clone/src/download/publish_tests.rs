@@ -416,14 +416,19 @@ fn packed_snapshots_are_published_whole() -> Result<()> {
         let mut bundle: Bundle = serde_json::from_slice(&read(&raw)?)?;
         let mut state: Manifest = serde_json::from_slice(&read(&bundle.state_manifest)?)?;
         let packer = Packer::new(dir.path(), Format::Columns, &database)?;
-        let packed_state;
-        (state.chunks, packed_state) = packer.file("ethrexdb.dat", &database)?;
+        let mut packed_state =
+            packer.file("ethrexdb.dat", &database, Some(&|page, _| page % 2 == 0))?;
+        assert!(!packed_state.hashes.is_empty());
+        state.chunks = std::mem::take(&mut packed_state.chunks);
         state.bytes = database.metadata()?.len();
         bundle.state_manifest = put(&serde_json::to_vec(&state)?)?;
         let open = |id: &str| fs::File::open(dir.path().join(id));
         let files = bundle.files.iter();
         let files = files
-            .map(|file| Ok(packer.file(&file.name, &open(&file.chunks[0])?)?.1))
+            .map(|file| {
+                let file = packer.file(&file.name, &open(&file.chunks[0])?, None)?;
+                Ok(file.objects)
+            })
             .collect::<Result<_>>()?;
         let packing = Packing::new(packer.finish()?, packed_state, files);
         bundle.version = 4;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::hashes::Known;
 use anyhow::Context;
 use ethrexdb::{
     AccountHash, AccountState, BlockId, Config, Database, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH,
@@ -170,41 +171,61 @@ fn files() -> Result<Files> {
 
 type Done = (Packing, Vec<Vec<u8>>, Vec<Sidecar>);
 
-fn pack(files: &Files, objects: &Path, format: Format) -> Result<Done> {
+fn pack(files: &Files, objects: &Path, format: Format, known: Option<&Known>) -> Result<Done> {
     let open = |name: &str| File::open(files.dir.path().join(name));
     let packer = Packer::new(objects, format, &open(files.names[0])?)?;
     let (mut contents, mut chunks, mut packed) = (vec![], vec![], vec![]);
+    let mut hashes = vec![];
     for name in &files.names {
-        let done = packer.file(name, &open(name)?)?;
+        let can_be_apart = known.map(|known| |page: u64, count: usize| known.all_of(page, count));
+        let can_be_apart = can_be_apart.as_ref().filter(|_| *name == files.names[0]);
+        let done = packer.file(name, &open(name)?, can_be_apart.map(|known| known as _))?;
+        if can_be_apart.is_some() {
+            hashes = done.hashes;
+        }
         let content = fs::read(files.dir.path().join(name))?;
         chunks.push(Sidecar {
             name: (*name).into(),
             bytes: content.len() as u64,
-            chunks: done.0,
+            chunks: done.chunks,
         });
-        packed.push(done.1);
+        packed.push(done.objects);
         contents.push(content);
     }
-    let packing = Packing::new(packer.finish()?, packed.remove(0), packed);
+    let state = PackedFile {
+        chunks: vec![],
+        objects: packed.remove(0),
+        hashes,
+    };
+    let packing = Packing::new(packer.finish()?, state, packed);
     Ok((packing, contents, chunks))
 }
 
 #[test]
 fn every_format_gives_back_every_file() -> Result<()> {
     let files = files()?;
-    let mut sizes = Vec::new();
-    for format in [Format::Zstd, Format::Columns] {
+    let (mut sizes, mut whole) = (Vec::new(), Vec::new());
+    let known = Known::find(&files.dir.path().join(files.names[0]))?;
+    let formats = [
+        (Format::Zstd, None),
+        (Format::Columns, None),
+        (Format::Columns, Some(&known)),
+    ];
+    for (format, known) in formats {
         let objects = tempfile::tempdir()?;
-        let (packing, contents, chunks) = pack(&files, objects.path(), format)?;
+        let (packing, contents, chunks) = pack(&files, objects.path(), format, known)?;
         packing.check(chunks[0].bytes, &chunks[1..])?;
         let unpacker = Unpacker::new(objects.path(), &packing)?;
         let packed =
             std::iter::once(packing.state()).chain(packing.files().iter().map(Vec::as_slice));
-        for ((content, file), packed) in contents.iter().zip(&chunks).zip(packed) {
+        for (number, ((content, file), packed)) in
+            contents.iter().zip(&chunks).zip(packed).enumerate()
+        {
             for (index, chunk) in content.chunks(CHUNK).enumerate() {
                 let offset = (index * CHUNK) as u64;
-                let back =
-                    unpacker.chunk(&packed[index], &file.chunks[index], offset, chunk.len())?;
+                let hashes = packing.state_hashes().get(index).filter(|_| number == 0);
+                let (packed, id) = (&packed[index], &file.chunks[index]);
+                let back = unpacker.chunk(packed, hashes, id, offset, chunk.len())?;
                 assert!(back == chunk, "{} {index}", file.name);
             }
         }
@@ -212,6 +233,7 @@ fn every_format_gives_back_every_file() -> Result<()> {
         let longer = Packed(id.clone(), size + 1);
         let chunk = unpacker.chunk(
             &longer,
+            packing.state_hashes().first(),
             &chunks[0].chunks[0],
             0,
             contents[0].len().min(CHUNK),
@@ -224,17 +246,22 @@ fn every_format_gives_back_every_file() -> Result<()> {
         listed.dedup();
         assert_eq!(listed.len(), fs::read_dir(objects.path())?.count());
         let state: u64 = packing.state().iter().map(|Packed(_, size)| size).sum();
+        let hashes: u64 = packing.state_hashes().iter().map(|packed| packed.1).sum();
+        assert_eq!(hashes > 0, known.is_some());
         sizes.push(state + packing.slots_file().bytes);
+        whole.push(sizes[sizes.len() - 1] + hashes);
 
         // Packing again gives the same objects.
         let again = tempfile::tempdir()?;
-        let (second, ..) = pack(&files, again.path(), format)?;
+        let (second, ..) = pack(&files, again.path(), format, known)?;
         assert_eq!(
             serde_json::to_string(&packing)?,
             serde_json::to_string(&second)?
         );
     }
     assert!(sizes[1] < sizes[0] * 95 / 100, "{sizes:?}");
+    assert!(sizes[2] < sizes[1] * 90 / 100, "{sizes:?}");
+    assert!(whole[2] < whole[1] * 101 / 100, "{whole:?}");
     Ok(())
 }
 
@@ -246,7 +273,8 @@ fn pages_and_records_are_recognized() -> Result<()> {
     let bytes = fs::read(files.dir.path().join(files.names[0]))?;
     let (mut leaves, mut common) = (0, 0);
     for (index, chunk) in bytes.chunks(CHUNK).enumerate() {
-        let columns = pages::split(chunk, (index * CHUNK / PAGE_SIZE) as u64, &slots);
+        let first = (index * CHUNK / PAGE_SIZE) as u64;
+        let (columns, _) = pages::split(chunk, first, &slots, None);
         // Kinds of page, and whether a slot is a common one.
         leaves += columns[0].iter().filter(|kind| **kind == 2).count();
         common += columns[29].iter().filter(|kind| **kind == 1).count();
@@ -302,13 +330,16 @@ fn damaged_objects_do_no_harm() -> Result<()> {
     let slots = SlotIndex::build(&state)?;
     let bytes = fs::read(files.dir.path().join(files.names[0]))?;
     let chunk = &bytes[..bytes.len().min(300 * PAGE_SIZE)];
-    let pages = pages::split(chunk, 0, &slots);
+    let (pages, _) = pages::split(chunk, 0, &slots, None);
+    let known_hashes = Known::find(&files.dir.path().join(files.names[0]))?;
+    let apart = |page: u64, count: usize| known_hashes.all_of(page, count);
+    let (bare, hashes) = pages::split(chunk, 0, &slots, Some(&apart));
     let records = segment(300_000);
     let (headers, _) = headers::split(&records, 0);
     let mut seed = 7;
     let known = |place: usize| slots.get(place);
     for round in 0..300 {
-        for (columns, is_pages) in [(&pages, true), (&headers, false)] {
+        for (kind, columns) in [&pages, &headers, &bare, &hashes].into_iter().enumerate() {
             let mut columns = columns.clone();
             for _ in 0..1 + round % 3 {
                 let index = random(&mut seed) % columns.len();
@@ -325,9 +356,16 @@ fn damaged_objects_do_no_harm() -> Result<()> {
                     _ => column[at] ^= 1 << (random(&mut seed) % 8),
                 }
             }
-            let (len, back) = match is_pages {
-                true => (chunk.len(), pages::join(&columns, 0, chunk.len(), &known)),
-                false => (records.len(), headers::join(&columns, records.len())),
+            let join = |columns: &[Vec<u8>], hashes| {
+                let joined = pages::join(columns, hashes, 0, chunk.len(), &known);
+                joined.map(|(chunk, _)| chunk)
+            };
+            let (len, back) = match kind {
+                0 => (chunk.len(), join(&columns, None)),
+                1 => (records.len(), headers::join(&columns, records.len())),
+                2 if round % 2 == 0 => (chunk.len(), join(&columns, None)),
+                2 => (chunk.len(), join(&columns, Some(&hashes))),
+                _ => (chunk.len(), join(&bare, Some(&columns))),
             };
             assert!(back.is_none_or(|back| back.len() == len));
         }
@@ -340,9 +378,9 @@ fn damaged_objects_do_no_harm() -> Result<()> {
             PAGES => chunk.len(),
             _ => records.len(),
         };
-        assert!(decode(&object, 0, len, &known).is_ok());
-        assert!(decode(&object, 0, len - 1, &known).is_err());
-        assert!(decode(&object, 0, len + 1, &known).is_err());
+        assert!(decode(&object, None, 0, len, &known).is_ok());
+        assert!(decode(&object, None, 0, len - 1, &known).is_err());
+        assert!(decode(&object, None, 0, len + 1, &known).is_err());
         for _ in 0..200 {
             let mut damaged = object.clone();
             // Lengths matter most.
@@ -352,20 +390,37 @@ fn damaged_objects_do_no_harm() -> Result<()> {
             };
             let at = random(&mut seed) % end;
             damaged[at] ^= 1 << (random(&mut seed) % 8);
-            let _ = decode(&damaged, 0, len, &known);
+            let _ = decode(&damaged, None, 0, len, &known);
             damaged.truncate(random(&mut seed) % object.len());
-            assert!(decode(&damaged, 0, len, &known).is_err());
+            assert!(decode(&damaged, None, 0, len, &known).is_err());
         }
     }
     // References without a table, unknown codings, and a frame that unpacks to too much.
-    assert!(pages::join(&pages, 0, chunk.len(), &|_| None).is_none());
-    assert!(decode(&[], 0, 0, &known).is_err());
-    assert_eq!(
-        decode(&[99, 1], 0, 1, &known),
-        Err(DecodeError::UnknownCoding(99))
+    assert!(pages::join(&pages, None, 0, chunk.len(), &|_| None).is_none());
+    assert!(decode(&[], None, 0, 0, &known).is_err());
+    let unknown = |object: &[u8], hashes| {
+        let result = decode(object, hashes, 0, chunk.len(), &known);
+        matches!(result, Err(DecodeError::UnknownCoding(99)))
+    };
+    assert!(unknown(&[99, 1], None));
+    // The object with the hashes.
+    let frame = |coding, columns: &[Vec<u8>]| -> Result<Vec<u8>> {
+        let mut object = vec![coding];
+        columns::join(&mut object, columns, |_| 1)?;
+        Ok(object)
+    };
+    let (bare, hashes) = (
+        frame(PAGES_WITHOUT_HASHES, &bare)?,
+        frame(PAGE_HASHES, &hashes)?,
     );
+    let get = |hashes: Option<&[u8]>| decode(&bare, hashes, 0, chunk.len(), &known);
+    assert!(get(Some(&hashes)).is_ok_and(|whole| whole.chunk == chunk && whole.missing.is_empty()));
+    assert!(get(None).is_ok_and(|part| part.chunk != chunk && !part.missing.is_empty()));
+    assert!(unknown(&bare, Some(&[99])));
+    assert!(get(Some(&[])).is_err() && get(Some(&hashes[..hashes.len() - 1])).is_err());
+    assert!(decode(&hashes, None, 0, chunk.len(), &known).is_err());
     let bomb = [&[ZSTD], zip(&vec![0; 1 << 26], 3)?.as_slice()].concat();
-    assert!(decode(&bomb, 0, 1_000, &known).is_err());
+    assert!(decode(&bomb, None, 0, 1_000, &known).is_err());
     Ok(())
 }
 
@@ -386,14 +441,18 @@ fn packings_are_checked() -> Result<()> {
     let good = || {
         Packing::new(
             slots(64, vec![id.clone()]),
-            vec![packed(100)],
+            PackedFile {
+                chunks: vec![],
+                objects: vec![packed(100)],
+                hashes: vec![packed(100)],
+            },
             vec![vec![packed(CHUNK as u64 + 1), packed(6)]],
         )
     };
     let state = 2 * PAGE_SIZE as u64;
     let files = [file];
     good().check(state, &files)?;
-    let changes: [fn(&mut Packing); 9] = [
+    let changes: [fn(&mut Packing); 12] = [
         |packing| packing.version = 2,
         |packing| packing.slots_bytes = 63,
         |packing| packing.slots_bytes = MAX_SLOTS_BYTES + 32,
@@ -403,6 +462,9 @@ fn packings_are_checked() -> Result<()> {
         |packing| packing.state[0].0 = "A".repeat(64),
         |packing| packing.files[0][1].1 = 7,
         |packing| packing.files.push(vec![]),
+        |packing| packing.state_hashes.push(packing.state[0].clone()),
+        |packing| packing.state_hashes[0].0 = "x".into(),
+        |packing| packing.state_hashes[0].1 = 3 * PAGE_SIZE as u64,
     ];
     for (index, change) in changes.into_iter().enumerate() {
         let mut packing = good();

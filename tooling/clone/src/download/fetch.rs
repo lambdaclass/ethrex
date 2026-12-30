@@ -2,13 +2,14 @@
 use super::{
     arrivals::{Arrivals, is_numbered},
     bad,
+    pool::Pool,
     source::{FetchError, Source},
 };
 use crate::{
     CHUNK,
     bundle::Sidecar,
     digest,
-    packing::{DecodeError, Packed, decode, slot_at},
+    packing::{DecodeError, Decoded, Packed, decode, slot_at},
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
@@ -182,9 +183,17 @@ pub(super) struct Chunk<'a> {
 pub(super) struct Smaller<'a> {
     /// Objects for the chunks of each file.
     pub(super) objects: &'a [Vec<Packed>],
+    /// For the chunks of the first file, the objects with hashes that the others leave out, if they do.
+    pub(super) hashes: &'a [Packed],
     /// The table of common slot hashes, one after the other.
     pub(super) slots: Vec<u8>,
+    /// Where chunks get their hashes from the check that runs beside the download. Without it, all
+    /// hashes are fetched.
+    pub(super) pool: Option<&'a Pool>,
 }
+
+/// How long the last chunks may wait for the check to compute their hashes before these are fetched.
+const PATIENCE: Duration = Duration::from_secs(2);
 
 /// Time that all workers together spent on each step, in nanoseconds.
 #[derive(Default)]
@@ -227,7 +236,7 @@ fn is_present(file: &File, chunk: &Chunk<'_>) -> Result<bool> {
     Ok(digest(&data) == chunk.id)
 }
 
-fn open(dir: &Path, name: &str) -> Result<File> {
+pub(super) fn open(dir: &Path, name: &str) -> Result<File> {
     OpenOptions::new()
         .read(true)
         .write(true)
@@ -307,17 +316,52 @@ pub(super) fn download_with(
         sync,
         open: Mutex::default(),
     };
-    let work = |chunk: &Chunk<'_>| -> Result<()> {
+    let pool = smaller.and_then(|smaller| smaller.pool);
+    let write = |chunk: &Chunk<'_>, data: Option<&[u8]>| -> Result<()> {
         let file = open_files.get(chunk.file)?;
-        if !is_present(&file, chunk)? {
-            let (data, bytes) = get_chunk(source, chunk, smaller, &stop, &spent)?;
-            count(&spent.writing, || file.write_all_at(&data, chunk.offset))
+        if let Some(data) = data {
+            count(&spent.writing, || file.write_all_at(data, chunk.offset))
                 .with_context(|| format!("write {}", files[chunk.file].name))?;
-            fetched.fetch_add(bytes, Ordering::Relaxed);
         }
         drop(file);
         open_files.finish(chunk.file)?;
         done.fetch_add(chunk.len, Ordering::Relaxed);
+        Ok(())
+    };
+    let get = |chunk: &Chunk<'_>, complete| {
+        let (data, bytes) = get_chunk(source, chunk, smaller, complete, &stop, &spent)?;
+        fetched.fetch_add(bytes, Ordering::Relaxed);
+        anyhow::Ok(data)
+    };
+    // Bring a chunk to the disk, or into the pool.
+    let work = |number: usize| -> Result<()> {
+        let chunk = &chunks[number];
+        if is_present(&*open_files.get(chunk.file)?, chunk)? {
+            write(chunk, None)?;
+        } else {
+            let pool = pool.filter(|pool| chunk.file == 0 && pool.has_room(number));
+            let Decoded {
+                chunk: data,
+                missing,
+            } = get(chunk, pool.is_none())?;
+            if let (Some(pool), false) = (pool, missing.is_empty()) {
+                pool.hold(number, data, missing);
+                return Ok(());
+            }
+            write(chunk, Some(&data))?;
+        }
+        arrivals.arrived(number);
+        Ok(())
+    };
+    // Write a chunk that has got its hashes.
+    let complete = |number: usize, data: Vec<u8>| -> Result<()> {
+        let chunk = &chunks[number];
+        if count(&spent.decoding, || digest(&data)) != chunk.id {
+            // Its objects are what the manifest names, so the publisher's hashes do not fit the accounts.
+            return Err(bad("the Merkle hashes of the state do not follow from it"));
+        }
+        write(chunk, Some(&data))?;
+        arrivals.arrived(number);
         Ok(())
     };
     let fail = |err| {
@@ -331,14 +375,35 @@ pub(super) fn download_with(
         let workers: Vec<_> = (0..jobs.min(chunks.len()))
             .map(|_| {
                 scope.spawn(|| {
+                    let mut idle = Instant::now();
                     while !stop.load(Ordering::Relaxed) {
-                        let Some(number) = arrivals.next() else {
+                        let result = if let Some((number, data)) = pool.and_then(Pool::ready) {
+                            complete(number, data)
+                        } else if let Some(number) = arrivals.next() {
+                            work(number)
+                        } else if let Some(pool) = pool.filter(|pool| !pool.is_empty()) {
+                            // Only the check still has something to do. It may also have given up.
+                            let patient = !arrivals.stopped().load(Ordering::Acquire);
+                            if patient && idle.elapsed() < PATIENCE {
+                                std::thread::sleep(Duration::from_millis(5));
+                                continue;
+                            }
+                            match pool.last() {
+                                Some(number) => get(&chunks[number], true).map(|data| {
+                                    pool.replace(number, data.chunk);
+                                }),
+                                None => {
+                                    std::thread::sleep(Duration::from_millis(5));
+                                    continue;
+                                }
+                            }
+                        } else {
                             break;
                         };
-                        match work(&chunks[number]) {
-                            Ok(()) => arrivals.arrived(number),
-                            Err(err) => fail(err),
+                        if let Err(err) = result {
+                            fail(err);
                         }
+                        idle = Instant::now();
                     }
                 })
             })
@@ -411,28 +476,50 @@ pub(super) fn download_with(
     Ok(())
 }
 
-/// The checked contents of a chunk, and how many bytes were fetched for it.
+/// The checked contents of a chunk, and how many bytes were fetched for it. If it need not be
+/// `complete`, it can lack Merkle hashes. Then it is not checked yet.
 fn get_chunk(
     source: &dyn Source,
     chunk: &Chunk<'_>,
     smaller: Option<&Smaller<'_>>,
+    complete: bool,
     stop: &AtomicBool,
     spent: &Spent,
-) -> Result<(Vec<u8>, u64)> {
+) -> Result<(Decoded, u64)> {
+    let get = |id: &str, bytes: u64| {
+        count(&spent.fetching, || {
+            get_hashed(source, id, bytes, Some(bytes), stop)
+        })
+    };
     let Some(smaller) = smaller else {
-        let get = || get_hashed(source, chunk.id, chunk.len, Some(chunk.len), stop);
-        return Ok((count(&spent.fetching, get)?, chunk.len));
+        let whole = Decoded {
+            chunk: get(chunk.id, chunk.len)?,
+            missing: Vec::new(),
+        };
+        return Ok((whole, chunk.len));
     };
     let Packed(id, bytes) = &smaller.objects[chunk.file][chunk.index];
-    let object = count(&spent.fetching, || {
-        get_hashed(source, id, *bytes, Some(*bytes), stop)
-    })?;
+    let object = get(id, *bytes)?;
+    let hashes = match chunk.file {
+        0 if complete => smaller.hashes.get(chunk.index),
+        _ => None,
+    };
+    let bytes = bytes + hashes.map_or(0, |Packed(_, bytes)| *bytes);
+    let hashes = hashes
+        .map(|Packed(id, bytes)| get(id, *bytes))
+        .transpose()?;
     let data = count(&spent.decoding, || {
         let slot = |place: usize| slot_at(&smaller.slots, place);
-        decode(&object, chunk.offset, chunk.len as usize, &slot)
+        let len = chunk.len as usize;
+        let decoded = decode(&object, hashes.as_deref(), chunk.offset, len, &slot)?;
+        let is_right = match decoded.missing.is_empty() {
+            true => digest(&decoded.chunk) == chunk.id,
+            false => !complete,
+        };
+        is_right.then_some(decoded).ok_or(DecodeError::Invalid)
     });
     match data {
-        Ok(data) if digest(&data) == chunk.id => Ok((data, *bytes)),
+        Ok(data) => Ok((data, bytes)),
         // Not the snapshot's fault. Another version of this program can go on with it.
         Err(err @ DecodeError::UnknownCoding(_)) => Err(anyhow!("object {id}: {err}")),
         // The object is what the manifest names, so fetching it again would not help.

@@ -20,6 +20,7 @@ use crate::{CHUNK, bundle::Sidecar, digest, object, publish, read_object};
 use anyhow::{Result, anyhow, ensure};
 use ethrex_storage::{CHAIN_HISTORY_SUBDIR, ETHREXDB_STATE_FILENAME};
 use ethrexdb::PAGE_SIZE;
+pub(crate) use pages::{CanBeApart, Entry, kind, raw_value, seal, storage_root};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 pub(crate) use slots::{SlotHash, SlotIndex};
@@ -50,6 +51,10 @@ pub(crate) struct Packing {
     slots: Vec<String>,
     state: Vec<Packed>,
     files: Vec<Vec<Packed>>,
+    /// For each object in `state`, the one with the Merkle hashes that it leaves out. A client gets them
+    /// here or computes them from the accounts and slots. Empty if `state` has everything.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    state_hashes: Vec<Packed>,
 }
 
 /// ID and size of an object.
@@ -62,13 +67,14 @@ pub(crate) const SLOTS_FILENAME: &str = "slots";
 const MAX_SLOTS_BYTES: u64 = 4 << 30;
 
 impl Packing {
-    pub(crate) fn new(slots: Sidecar, state: Vec<Packed>, files: Vec<Vec<Packed>>) -> Self {
+    pub(crate) fn new(slots: Sidecar, state: PackedFile, files: Vec<Vec<Packed>>) -> Self {
         Self {
             version: VERSION,
             slots_bytes: slots.bytes,
             slots: slots.chunks,
-            state,
+            state: state.objects,
             files,
+            state_hashes: state.hashes,
         }
     }
 
@@ -100,6 +106,17 @@ impl Packing {
                 );
             }
         }
+        ensure!(
+            self.state_hashes.is_empty() || self.state_hashes.len() == self.state.len(),
+            "wrong number of objects with hashes"
+        );
+        for (index, Packed(id, size)) in self.state_hashes.iter().enumerate() {
+            object(Path::new(""), id)?;
+            ensure!(
+                *size > 0 && *size <= hashes_limit(chunk_len(state_bytes, index)) as u64,
+                "invalid object size"
+            );
+        }
         self.slots.iter().try_for_each(|id| {
             object(Path::new(""), id)?;
             Ok(())
@@ -118,6 +135,11 @@ impl Packing {
         &self.state
     }
 
+    /// The objects with the hashes that those of the state leave out, if they do.
+    pub(crate) fn state_hashes(&self) -> &[Packed] {
+        &self.state_hashes
+    }
+
     pub(crate) fn files(&self) -> &[Vec<Packed>] {
         &self.files
     }
@@ -129,7 +151,8 @@ impl Packing {
             .iter()
             .enumerate()
             .map(|(index, id)| (id.as_str(), chunk_len(self.slots_bytes, index) as u64));
-        let packed = self.state.iter().chain(self.files.iter().flatten());
+        let state = self.state.iter().chain(&self.state_hashes);
+        let packed = state.chain(self.files.iter().flatten());
         slots.chain(packed.map(|Packed(id, size)| (id.as_str(), *size)))
     }
 }
@@ -168,6 +191,9 @@ const STORED: u8 = 0;
 const ZSTD: u8 = 1;
 const PAGES: u8 = 2;
 const HEADERS: u8 = 3;
+const PAGES_WITHOUT_HASHES: u8 = 4;
+/// Only for the object with the hashes.
+const PAGE_HASHES: u8 = 5;
 
 /// Level of [`Format::Zstd`].
 const FAST: i32 = 3;
@@ -177,6 +203,11 @@ const SMALL: i32 = 9;
 /// Columns of a chunk take at most this. More would mean that something is wrong with them.
 const fn columns_limit(len: usize) -> usize {
     2 * len + PAGE_SIZE
+}
+
+/// An object with hashes is at most the lengths of its columns and what they hold.
+const fn hashes_limit(len: usize) -> usize {
+    len + 1 + pages::HASH_COLUMNS * 8
 }
 
 fn zip(data: &[u8], level: i32) -> Result<Vec<u8>> {
@@ -197,25 +228,64 @@ fn simple(chunk: &[u8], level: i32) -> Result<Vec<u8>> {
     Ok([&[coding], body].concat())
 }
 
-/// Get the chunk of `len` bytes at `offset` of its file back from an object. The object may come
-/// from anyone.
+/// What an object gives back.
+pub(crate) struct Decoded {
+    pub(crate) chunk: Vec<u8>,
+    /// Entries of leaf pages that lack their Merkle hashes. They are zero in the chunk.
+    pub(crate) missing: Vec<Entry>,
+}
+
+/// Get the chunk of `len` bytes at `offset` of its file back from an object, and the one with its
+/// hashes if there is one and it was fetched. The objects may come from anyone.
 pub(crate) fn decode(
     object: &[u8],
+    hashes: Option<&[u8]>,
     offset: u64,
     len: usize,
     slots: &dyn Fn(usize) -> Option<SlotHash>,
-) -> Result<Vec<u8>, DecodeError> {
+) -> Result<Decoded, DecodeError> {
     let (coding, body) = object.split_first().ok_or(DecodeError::Invalid)?;
     let columns = |count| columns::split(body, count, columns_limit(len));
-    let chunk = match *coding {
-        STORED => (body.len() == len).then(|| body.to_vec()),
-        ZSTD => unzip(body, len),
+    let complete = |chunk| Decoded {
+        chunk,
+        missing: Vec::new(),
+    };
+    let first = offset / PAGE_SIZE as u64;
+    let decoded = match *coding {
+        STORED => (body.len() == len).then(|| complete(body.to_vec())),
+        ZSTD => unzip(body, len).map(complete),
         PAGES => columns(pages::COLUMNS)
-            .and_then(|columns| pages::join(&columns, offset / PAGE_SIZE as u64, len, slots)),
-        HEADERS => columns(headers::COLUMNS).and_then(|columns| headers::join(&columns, len)),
+            .and_then(|columns| pages::join(&columns, None, first, len, slots))
+            .map(|(chunk, _)| complete(chunk)),
+        HEADERS => columns(headers::COLUMNS)
+            .and_then(|columns| headers::join(&columns, len))
+            .map(complete),
+        PAGES_WITHOUT_HASHES => {
+            let hashes = match hashes {
+                None => None,
+                Some([PAGE_HASHES, body @ ..]) => {
+                    let columns = columns::split(body, pages::HASH_COLUMNS, columns_limit(len));
+                    Some(columns.ok_or(DecodeError::Invalid)?)
+                }
+                Some([coding, ..]) => return Err(DecodeError::UnknownCoding(*coding)),
+                Some([]) => return Err(DecodeError::Invalid),
+            };
+            columns(pages::COLUMNS_WITHOUT_HASHES)
+                .and_then(|columns| pages::join(&columns, hashes.as_deref(), first, len, slots))
+                .map(|(chunk, missing)| Decoded { chunk, missing })
+        }
         unknown => return Err(DecodeError::UnknownCoding(unknown)),
     };
-    chunk.ok_or(DecodeError::Invalid)
+    decoded.ok_or(DecodeError::Invalid)
+}
+
+/// Hashes of the chunks of a file, and the objects for them.
+#[derive(Default)]
+pub(crate) struct PackedFile {
+    pub(crate) chunks: Vec<String>,
+    pub(crate) objects: Vec<Packed>,
+    /// The objects with the Merkle hashes that the others leave out.
+    pub(crate) hashes: Vec<Packed>,
 }
 
 /// Packs the files of one snapshot into `objects`.
@@ -239,8 +309,14 @@ impl<'a> Packer<'a> {
         })
     }
 
-    /// Pack a file. Returns the hash of each chunk and the object for it.
-    pub(crate) fn file(&self, name: &str, file: &File) -> Result<(Vec<String>, Vec<Packed>)> {
+    /// Pack a file. The Merkle hashes of entries of the state that `can_be_apart` names get objects
+    /// of their own.
+    pub(crate) fn file(
+        &self,
+        name: &str,
+        file: &File,
+        can_be_apart: Option<CanBeApart<'_>>,
+    ) -> Result<PackedFile> {
         let bytes = file.metadata()?.len();
         let count = bytes.div_ceil(CHUNK as u64) as usize;
         let segments = format!("{CHAIN_HISTORY_SUBDIR}/seg-");
@@ -252,7 +328,7 @@ impl<'a> Packer<'a> {
                     let chunk = read_chunk(file, bytes, index)?;
                     let (columns, next) = headers::split(&chunk, skip);
                     skip = next;
-                    self.add(&chunk, index, Some((HEADERS, columns)))
+                    self.add(&chunk, index, Some((HEADERS, columns)), None)
                 })
                 .collect::<Result<_>>()?
         } else {
@@ -262,14 +338,28 @@ impl<'a> Packer<'a> {
                 .with_max_len(1)
                 .map(|index| {
                     let chunk = read_chunk(file, bytes, index)?;
+                    if !is_state {
+                        return self.add(&chunk, index, None, None);
+                    }
                     let first = (index * (CHUNK / PAGE_SIZE)) as u64;
-                    let columns =
-                        is_state.then(|| (PAGES, pages::split(&chunk, first, &self.slots)));
-                    self.add(&chunk, index, columns)
+                    let (columns, hashes) = pages::split(&chunk, first, &self.slots, can_be_apart);
+                    match can_be_apart {
+                        None => self.add(&chunk, index, Some((PAGES, columns)), None),
+                        Some(_) => {
+                            let columns = Some((PAGES_WITHOUT_HASHES, columns));
+                            self.add(&chunk, index, columns, Some(hashes))
+                        }
+                    }
                 })
                 .collect::<Result<_>>()?
         };
-        Ok(done.into_iter().unzip())
+        let mut packed = PackedFile::default();
+        for (chunk, object, hashes) in done {
+            packed.chunks.push(chunk);
+            packed.objects.push(object);
+            packed.hashes.extend(hashes);
+        }
+        Ok(packed)
     }
 
     fn add(
@@ -277,7 +367,8 @@ impl<'a> Packer<'a> {
         chunk: &[u8],
         index: usize,
         columns: Option<(u8, Vec<Vec<u8>>)>,
-    ) -> Result<(String, Packed)> {
+        hashes: Option<Vec<Vec<u8>>>,
+    ) -> Result<(String, Packed, Option<Packed>)> {
         let level = match self.format {
             Format::Columns => SMALL,
             _ => FAST,
@@ -289,8 +380,8 @@ impl<'a> Packer<'a> {
             Some((coding, columns)) => {
                 let mut object = vec![coding];
                 columns::join(&mut object, &columns, |column| match coding {
-                    PAGES => pages::level(column, level),
-                    _ => headers::level(column, level),
+                    HEADERS => headers::level(column, level),
+                    _ => pages::level(column, level),
                 })?;
                 match object.len() <= chunk.len() {
                     true => object,
@@ -299,15 +390,28 @@ impl<'a> Packer<'a> {
             }
             None => simple(chunk, level)?,
         };
+        let hashes = match hashes {
+            None => None,
+            Some(columns) => {
+                let mut hashes = vec![PAGE_HASHES];
+                columns::join(&mut hashes, &columns, |_| level)?;
+                Some(hashes)
+            }
+        };
         // A mistake must not reach clients.
         let offset = index as u64 * CHUNK as u64;
-        let decoded = decode(&object, offset, chunk.len(), &|place| self.slots.get(place));
+        let slot = |place: usize| self.slots.get(place);
+        let decoded = decode(&object, hashes.as_deref(), offset, chunk.len(), &slot);
         ensure!(
-            decoded.is_ok_and(|decoded| decoded == chunk),
+            decoded.is_ok_and(|decoded| decoded.chunk == chunk && decoded.missing.is_empty()),
             "an object does not give back its chunk"
         );
-        let packed = Packed(publish(self.objects, &object)?, object.len() as u64);
-        Ok((digest(chunk), packed))
+        let store = |object: &[u8]| {
+            let id = publish(self.objects, object)?;
+            anyhow::Ok(Packed(id, object.len() as u64))
+        };
+        let hashes = hashes.as_deref().map(store).transpose()?;
+        Ok((digest(chunk), store(&object)?, hashes))
     }
 
     /// Add the table of slot hashes, after all files.
@@ -351,26 +455,31 @@ impl<'a> Unpacker<'a> {
         })
     }
 
-    /// The chunk with hash `id` from the object `packed`.
+    /// The chunk with hash `id` from the object `packed` and the one with its hashes.
     pub(crate) fn chunk(
         &self,
         packed: &Packed,
+        hashes: Option<&Packed>,
         id: &str,
         offset: u64,
         len: usize,
     ) -> Result<Vec<u8>> {
-        let Packed(object, size) = packed;
-        let data = read_object(self.objects, object, *size)?;
-        ensure!(
-            data.len() as u64 == *size,
-            "object {object} has a wrong size"
-        );
-        let chunk = decode(&data, offset, len, &|place| slot_at(&self.slots, place))
+        let read = |Packed(object, size): &Packed| {
+            let data = read_object(self.objects, object, *size)?;
+            ensure!(
+                data.len() as u64 == *size,
+                "object {object} has a wrong size"
+            );
+            Ok(data)
+        };
+        let (object, hashes) = (&packed.0, hashes.map(read).transpose()?);
+        let slot = |place: usize| slot_at(&self.slots, place);
+        let decoded = decode(&read(packed)?, hashes.as_deref(), offset, len, &slot)
             .map_err(|err| anyhow!("object {object}: {err}"))?;
         ensure!(
-            digest(&chunk) == id,
+            digest(&decoded.chunk) == id,
             "object {object} does not hold its chunk"
         );
-        Ok(chunk)
+        Ok(decoded.chunk)
     }
 }

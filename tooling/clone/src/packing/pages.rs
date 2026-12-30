@@ -28,10 +28,29 @@ columns! {
     AnchorKey AccountHead Nonce BalanceLen Balance StorageRoot CodeHash Generation ValueLen
     TrailingZeros Value8 Value19 Value20 Value31 Value32 AnchorFrame AnchorHash AnchorLeaf RawPage
     IsCommonSlot CommonSlot0 CommonSlot1 CommonSlot2 CommonSlot3
+    IsApart
 }
 use Column::*;
 
-pub(super) const COLUMNS: usize = NAMES.len();
+/// Columns of a chunk with everything in one object.
+pub(super) const COLUMNS: usize = IsApart as usize;
+/// Columns of a chunk whose Merkle hashes are in an object of their own.
+pub(super) const COLUMNS_WITHOUT_HASHES: usize = NAMES.len();
+/// Columns of that other object: [`AnchorHash`], [`AnchorLeaf`] and [`StorageRoot`].
+pub(super) const HASH_COLUMNS: usize = 3;
+
+/// Place of a column that follows from accounts and slots among the [`HASH_COLUMNS`].
+fn hash_column(column: Column) -> Option<usize> {
+    match column {
+        AnchorHash => Some(0),
+        AnchorLeaf => Some(1),
+        StorageRoot => Some(2),
+        _ => None,
+    }
+}
+
+/// An entry of a leaf: the page's place in its chunk, and the entry's place on the page.
+pub(crate) type Entry = (u16, u16);
 
 /// Hashes do not compress, so the fastest level is enough for columns full of them.
 pub(super) fn level(column: usize, level: i32) -> i32 {
@@ -151,6 +170,61 @@ fn push_slot_key(out: &mut Vec<u8>, known: usize, len: usize, hash: &SlotHash) -
     Some(())
 }
 
+/// The part of an entry of a leaf after its key, as it is on the page. `None` for a page of slots in
+/// columns, and for a damaged one.
+pub(crate) fn raw_value(page: &[u8; PAGE_SIZE], entry: usize) -> Option<std::ops::Range<usize>> {
+    let (layout, directory) = directory(page)?;
+    let at = directory + entry * 4;
+    let start = u16_at(page, at)?;
+    let end = match entry {
+        0 => PAGE_SIZE,
+        _ => u16_at(page, at - 4)?,
+    };
+    let (_, key_len) = layout.key(*page.get(at + 3)?, *page.get(at + 2)?)?;
+    let value = start + key_len..end;
+    (entry < layout.entries && page.get(value.clone()).is_some()).then_some(value)
+}
+
+fn directory(page: &[u8; PAGE_SIZE]) -> Option<(Layout, usize)> {
+    let mut layout = Layout {
+        prefix_nibbles: page[7].into(),
+        entries: u16_at(page, 12)?,
+        owners: 0,
+    };
+    layout.owners = (*page.get(layout.prefix_end())?).into();
+    if page[4] != LEAF_KIND || layout.is_columnar() || layout.prefix_nibbles > 128 {
+        return None;
+    }
+    let directory = layout.directory();
+    Some((layout, directory))
+}
+
+/// Where the storage root is in the value of an account as [`raw_value`] gives it, if it has one.
+pub(crate) fn storage_root(value: &[u8], kind: u8) -> Option<std::ops::Range<usize>> {
+    let skip = match kind & (FIRST_GENERATION | OTHER_GENERATION) {
+        FIRST_GENERATION => 0,
+        OTHER_GENERATION => varint_len(value)?,
+        // As a number of fixed length. `split` keeps such pages as they are.
+        0 => 8,
+        _ => return None,
+    };
+    let &[flags, nonce, balance] = value.get(skip..)?.first_chunk()?;
+    let start = skip + 3 + usize::from(nonce) + usize::from(balance);
+    (flags & 1 == 1 && value.len() >= start + 32).then(|| start..start + 32)
+}
+
+/// The kind byte of an entry.
+pub(crate) fn kind(page: &[u8; PAGE_SIZE], entry: usize) -> Option<u8> {
+    let (_, directory) = directory(page)?;
+    page.get(directory + entry * 4 + 3).copied()
+}
+
+/// Make the checksum of a page right again.
+pub(crate) fn seal(page: &mut [u8; PAGE_SIZE]) {
+    let sum = page_crc32c(page, 8).to_le_bytes();
+    page[8..12].copy_from_slice(&sum);
+}
+
 /// What both directions know about a leaf from its first bytes.
 struct Layout {
     prefix_nibbles: usize,
@@ -207,14 +281,45 @@ impl Layout {
 
 // ------------------------------------------------------------------------------- page to columns
 
+/// Says of the page with this number, which has this many entries with hashes, whether all of them
+/// follow from accounts and slots, so that they can be in an object of their own.
+pub(crate) type CanBeApart<'a> = &'a (dyn Fn(u64, usize) -> bool + Sync);
+
 struct Splitter<'a> {
     columns: Vec<Vec<u8>>,
     slots: &'a SlotIndex,
+    /// The hashes that are not among the columns.
+    hashes: Vec<Vec<u8>>,
+    can_be_apart: Option<CanBeApart<'a>>,
+    /// Whether the hashes of the current page are kept apart.
+    apart: bool,
+}
+
+/// Number of the anchors on a page, and of the accounts with a storage root.
+fn entries_with_hashes(page: &[u8]) -> Option<usize> {
+    let page = page.try_into().ok()?;
+    let (layout, directory) = directory(page)?;
+    let entries = page.get(directory..directory + layout.entries * 4)?;
+    let mut count = 0;
+    for (index, entry) in entries.as_chunks::<4>().0.iter().enumerate() {
+        count += match entry[3] & TAG {
+            ACCOUNT => {
+                let value = raw_value(page, index)?;
+                usize::from(storage_root(&page[value], entry[3]).is_some())
+            }
+            SLOT => 0,
+            _ => 1,
+        };
+    }
+    Some(count)
 }
 
 impl Splitter<'_> {
     fn add(&mut self, column: Column, bytes: &[u8]) {
-        self.columns[column as usize].extend_from_slice(bytes);
+        match hash_column(column) {
+            Some(index) if self.apart => self.hashes[index].extend_from_slice(bytes),
+            _ => self.columns[column as usize].extend_from_slice(bytes),
+        }
     }
 
     /// Sorted keys differ little in their first byte. Store its distance to the one before.
@@ -299,7 +404,15 @@ impl Splitter<'_> {
         *last_prefix = prefix.to_vec();
         match layout.is_columnar() {
             true => self.columnar(page, &layout, low, high),
-            false => self.entries(page, &layout, low, high),
+            false => {
+                if let Some(can_be_apart) = self.can_be_apart {
+                    self.apart = can_be_apart(number, entries_with_hashes(page)?);
+                    self.add(IsApart, &[self.apart as u8]);
+                }
+                let done = self.entries(page, &layout, low, high);
+                self.apart = false;
+                done
+            }
         }
     }
 
@@ -505,11 +618,24 @@ fn node_kind(kind: u8) -> (Column, usize) {
     }
 }
 
-/// Split a chunk of a state file whose first page has number `first`.
-pub(super) fn split(chunk: &[u8], first: u64, slots: &SlotIndex) -> Vec<Vec<u8>> {
+/// Split a chunk of a state file whose first page has number `first`. The second part are the hashes
+/// that `can_be_apart` allows to take out of the first.
+pub(super) fn split(
+    chunk: &[u8],
+    first: u64,
+    slots: &SlotIndex,
+    can_be_apart: Option<CanBeApart<'_>>,
+) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let count = match can_be_apart {
+        Some(_) => COLUMNS_WITHOUT_HASHES,
+        None => COLUMNS,
+    };
     let mut out = Splitter {
-        columns: vec![Vec::new(); COLUMNS],
+        columns: vec![Vec::new(); count],
         slots,
+        hashes: vec![Vec::new(); HASH_COLUMNS],
+        can_be_apart,
+        apart: false,
     };
     let mut prefix = Vec::new();
     for (index, page) in chunk.chunks(PAGE_SIZE).enumerate() {
@@ -517,11 +643,19 @@ pub(super) fn split(chunk: &[u8], first: u64, slots: &SlotIndex) -> Vec<Vec<u8>>
             out.add(PageKind, &[ZERO]);
             continue;
         }
-        let lengths: Vec<_> = out.columns.iter().map(Vec::len).collect();
+        let all = |out: &Splitter<'_>| -> Vec<_> {
+            out.columns
+                .iter()
+                .chain(&out.hashes)
+                .map(Vec::len)
+                .collect()
+        };
+        let lengths = all(&out);
         let before = prefix.clone();
         out.add(PageKind, &[LEAF]);
         if out.leaf(page, first + index as u64, &mut prefix).is_none() {
-            for (column, len) in out.columns.iter_mut().zip(lengths) {
+            let columns = out.columns.iter_mut().chain(&mut out.hashes);
+            for (column, len) in columns.zip(lengths) {
                 column.truncate(len);
             }
             prefix = before;
@@ -529,7 +663,7 @@ pub(super) fn split(chunk: &[u8], first: u64, slots: &SlotIndex) -> Vec<Vec<u8>>
             out.add(RawPage, page);
         }
     }
-    out.columns
+    (out.columns, out.hashes)
 }
 
 /// Call `f` with the slot hashes of a page that [`split`] could replace. Pages are not checked: a
@@ -583,7 +717,17 @@ pub(super) fn for_each_slot(page: &[u8], mut f: impl FnMut(&SlotHash)) {
 struct Joiner<'a> {
     columns: Reader<'a>,
     slots: &'a dyn Fn(usize) -> Option<SlotHash>,
+    /// Whether some hashes are not among the columns.
+    without_hashes: bool,
+    /// Those hashes.
+    hashes: Option<Reader<'a>>,
+    apart: bool,
+    /// Entries whose hashes are not known. They are zero on the page.
+    missing: Vec<Entry>,
 }
+
+/// Longer than any part of an entry.
+const ZEROS: &[u8] = &[0; PAGE_SIZE];
 
 fn put(page: &mut [u8], at: usize, bytes: &[u8]) -> Option<()> {
     let end = at.checked_add(bytes.len())?;
@@ -593,7 +737,18 @@ fn put(page: &mut [u8], at: usize, bytes: &[u8]) -> Option<()> {
 
 impl<'a> Joiner<'a> {
     fn take(&mut self, column: Column, len: usize) -> Option<&'a [u8]> {
-        self.columns.take(column as usize, len)
+        match (hash_column(column), &mut self.hashes) {
+            (Some(index), Some(hashes)) if self.apart => hashes.take(index, len),
+            (Some(_), None) if self.apart => ZEROS.get(..len),
+            _ => self.columns.take(column as usize, len),
+        }
+    }
+
+    /// Before an entry that has hashes.
+    fn begin(&mut self, entry: Entry) {
+        if self.apart && self.hashes.is_none() {
+            self.missing.push(entry);
+        }
     }
 
     fn byte(&mut self, column: Column) -> Option<u8> {
@@ -647,8 +802,14 @@ impl<'a> Joiner<'a> {
         Some(())
     }
 
-    /// Fill `page`, which is all zeros.
-    fn leaf(&mut self, page: &mut [u8], number: u64, prefix: &mut Vec<u8>) -> Option<()> {
+    /// Fill `page`, which is all zeros and has this place in the chunk.
+    fn leaf(
+        &mut self,
+        page: &mut [u8],
+        place: u16,
+        number: u64,
+        prefix: &mut Vec<u8>,
+    ) -> Option<()> {
         let nibbles = self.byte(PageHead)?;
         let entries = u16::try_from(self.columns.varint(PageHead as usize)?).ok()?;
         let owners = self.byte(PageHead)?;
@@ -673,8 +834,19 @@ impl<'a> Joiner<'a> {
         put(page, end, &[owners])?;
         let (low, high) = match layout.is_columnar() {
             true => self.columnar(page, &layout)?,
-            false => self.entries(page, &layout)?,
+            false => {
+                self.apart = match self.without_hashes {
+                    true => match self.byte(IsApart)? {
+                        0 => false,
+                        1 => true,
+                        _ => return None,
+                    },
+                    false => false,
+                };
+                self.entries(page, place, &layout)?
+            }
         };
+        self.apart = false;
         put(page, 14, &u16::try_from(low).ok()?.to_le_bytes())?;
         put(page, 16, &u16::try_from(high).ok()?.to_le_bytes())?;
         put(page, 8, &checksum(page)?)
@@ -724,7 +896,7 @@ impl<'a> Joiner<'a> {
         Some((at + count + (count - 1) / 32 * 2, high))
     }
 
-    fn entries(&mut self, page: &mut [u8], layout: &Layout) -> Option<(usize, usize)> {
+    fn entries(&mut self, page: &mut [u8], place: u16, layout: &Layout) -> Option<(usize, usize)> {
         let directory = layout.directory();
         let (mut cell, mut last) = (Vec::with_capacity(PAGE_SIZE), 0);
         for _ in 0..layout.owners {
@@ -765,7 +937,7 @@ impl<'a> Joiner<'a> {
                         &mut cell,
                     )?;
                     self.generation(kind, &mut cell)?;
-                    self.account(&mut cell)?;
+                    self.account((place, index as u16), &mut cell)?;
                 }
                 SLOT => {
                     self.slot_key(known, key_len, &mut last_slot, &mut cell)?;
@@ -781,6 +953,7 @@ impl<'a> Joiner<'a> {
                     if tag == STORAGE_ANCHOR {
                         cell.extend_from_slice(self.take(AnchorFrame, 8)?);
                     }
+                    self.begin((place, index as u16));
                     self.anchor(&mut cell, false)?;
                 }
                 _ => return None,
@@ -794,8 +967,11 @@ impl<'a> Joiner<'a> {
         Some((directory + layout.entries * 4, high))
     }
 
-    fn account(&mut self, out: &mut Vec<u8>) -> Option<()> {
+    fn account(&mut self, entry: Entry, out: &mut Vec<u8>) -> Option<()> {
         let head = self.take(AccountHead, 2)?;
+        if head[0] & 1 == 1 {
+            self.begin(entry);
+        }
         let balance = self.byte(BalanceLen)?;
         out.extend_from_slice(head);
         out.push(balance);
@@ -859,16 +1035,22 @@ impl<'a> Joiner<'a> {
 }
 
 /// The opposite of [`split`] for a chunk of `len` bytes. Whoever made the columns, this ends and
-/// uses little more memory than they do.
+/// uses little more memory than they do. The last part are the entries that lack their hashes, because
+/// they are apart and `hashes` is not given. The pages are complete except for them.
 pub(super) fn join(
     columns: &[Vec<u8>],
+    hashes: Option<&[Vec<u8>]>,
     first: u64,
     len: usize,
     slots: &dyn Fn(usize) -> Option<SlotHash>,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Vec<Entry>)> {
     let mut joiner = Joiner {
         columns: Reader::new(columns),
         slots,
+        without_hashes: columns.len() == COLUMNS_WITHOUT_HASHES,
+        hashes: hashes.map(Reader::new),
+        apart: false,
+        missing: Vec::new(),
     };
     let (mut chunk, mut prefix) = (vec![0; len], Vec::new());
     for (index, page) in chunk.chunks_mut(PAGE_SIZE).enumerate() {
@@ -876,10 +1058,12 @@ pub(super) fn join(
             ZERO => {}
             RAW => page.copy_from_slice(joiner.take(RawPage, page.len())?),
             LEAF if page.len() == PAGE_SIZE => {
-                joiner.leaf(page, first.checked_add(index as u64)?, &mut prefix)?;
+                let place = u16::try_from(index).ok()?;
+                joiner.leaf(page, place, first.checked_add(index as u64)?, &mut prefix)?;
             }
             _ => return None,
         }
     }
-    joiner.columns.is_empty().then_some(chunk)
+    let hashes = joiner.hashes.is_none_or(|hashes| hashes.is_empty());
+    (joiner.columns.is_empty() && hashes).then_some((chunk, joiner.missing))
 }

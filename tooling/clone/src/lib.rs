@@ -420,6 +420,8 @@ mod bundle;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
 mod download;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
+mod hashes;
+#[cfg(all(feature = "datadir", target_os = "linux"))]
 pub mod instant;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
 mod packing;
