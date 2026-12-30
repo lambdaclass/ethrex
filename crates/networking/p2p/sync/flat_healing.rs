@@ -1823,13 +1823,40 @@ fn pop_storage_prep_slot_batches(
     slot_batches
 }
 
-/// Maximum aggregate lifetime estimated memory (bytes) held across all retained foreground and
-/// prefetched `FlatStorageHashIndex` structures during storage healing (`256 MiB`: `160 MiB`
-/// foreground + `96 MiB` background prefetch, with worst-case dense depth-4 index size ~28.6 MiB
-/// including fixed 16.5 KiB dirty bitsets). Pre-build atomic reservations (`32 MiB`/builder)
-/// guarantee retained + in-flight construction stay strictly within the 256 MiB combined ceiling.
-const MAX_STORAGE_HEAL_FG_INDEX_BYTES: usize = 160 * 1024 * 1024;
-const MAX_STORAGE_HEAL_PREFETCH_INDEX_BYTES: usize = 96 * 1024 * 1024;
+/// Estimated memory (bytes) that the `FlatStorageHashIndex` structures of the wave in progress and of the
+/// prefetched one can take, those under construction included. Each of these is counted with
+/// `WORST_CASE_SINGLE_STORAGE_INDEX_BYTES` (a dense depth-4 index has ~28.6 MiB with its fixed 16.5 KiB dirty
+/// bitsets), so this also sets how many contracts are indexed at the same time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HealIndexMemory {
+    foreground: usize,
+    prefetch: usize,
+}
+
+impl HealIndexMemory {
+    /// Enough for four contracts at a time, and two of the next wave.
+    const MIN_BYTES: usize = 256 * 1024 * 1024;
+    /// Enough for one contract of each of the 16 shards, in both waves, with room for finished ones.
+    const MAX_BYTES: usize = 1_536 * 1024 * 1024;
+
+    /// A 64th of the memory, within the limits, in the proportion 5 to 3.
+    fn for_limit(memory_limit: Option<usize>) -> Self {
+        let total = (memory_limit.unwrap_or(0) / 64).clamp(Self::MIN_BYTES, Self::MAX_BYTES);
+        let prefetch = total / 8 * 3;
+        Self {
+            foreground: total.saturating_sub(prefetch),
+            prefetch,
+        }
+    }
+
+    fn of_host() -> Self {
+        static MEMORY: std::sync::OnceLock<HealIndexMemory> = std::sync::OnceLock::new();
+        *MEMORY.get_or_init(|| {
+            Self::for_limit(ethrex_storage::host_memory_info().effective_limit_bytes)
+        })
+    }
+}
+
 const WORST_CASE_SINGLE_STORAGE_INDEX_BYTES: usize = 32 * 1024 * 1024;
 
 /// Compute `(outer_wave_width, heavy_nibble_budget)` for storage-healing index prep.
@@ -2265,6 +2292,7 @@ pub async fn heal_flat_storage(
         return Ok(FlatStorageHealOutcome::Complete);
     }
 
+    let index_memory = HealIndexMemory::of_host();
     let prep_concurrency = compute_storage_prep_concurrency(staging);
     let group_count = SHARD_COUNT.div_ceil(prep_concurrency);
     let mut any_mismatched = false;
@@ -2625,7 +2653,7 @@ pub async fn heal_flat_storage(
                     .map(FlatStorageHashIndex::approx_memory_bytes)
                     .fold(0usize, usize::saturating_add);
                 let remaining_fg_index_bytes =
-                    MAX_STORAGE_HEAL_FG_INDEX_BYTES.saturating_sub(fg_used_bytes);
+                    index_memory.foreground.saturating_sub(fg_used_bytes);
                 if !target_roots.is_empty() && remaining_fg_index_bytes == 0 {
                     break;
                 }
@@ -2831,7 +2859,7 @@ pub async fn heal_flat_storage(
                             prefetch_batches,
                             caches_in,
                             STORAGE_HEAL_WAVE_SIZE,
-                            MAX_STORAGE_HEAL_PREFETCH_INDEX_BYTES,
+                            index_memory.prefetch,
                             prefetch_rotation,
                             staleness_timestamp,
                             prep_deadline,
@@ -4219,47 +4247,130 @@ mod tests {
 
     #[test]
     fn storage_prep_wave_plan_gives_full_parallel_nibbles_to_heavy_contracts() {
+        let small = HealIndexMemory::for_limit(None);
         // Heavy drain mode (`use_parallel_heavy = true`) MUST serialize outer shards to 1 so
         // every mega-contract gets the full parallel nibble fan-out instead of dividing by
         // active shards down to 1!
         assert_eq!(
-            storage_prep_wave_plan(true, false, 16, 16, 17, MAX_STORAGE_HEAL_FG_INDEX_BYTES),
+            storage_prep_wave_plan(true, false, 16, 16, 17, small.foreground),
             (1, 16)
         );
         assert_eq!(
-            storage_prep_wave_plan(true, false, 16, 32, 12, MAX_STORAGE_HEAL_FG_INDEX_BYTES),
+            storage_prep_wave_plan(true, false, 16, 32, 12, small.foreground),
             (1, 12)
         );
         assert_eq!(
-            storage_prep_wave_plan(true, false, 10, 16, 16, MAX_STORAGE_HEAL_FG_INDEX_BYTES),
+            storage_prep_wave_plan(true, false, 10, 16, 16, small.foreground),
             (1, 16)
         );
         // Tight FD mode keeps single-threaded nibble scan and outer width 1.
         assert_eq!(
-            storage_prep_wave_plan(true, true, 1, 16, 0, MAX_STORAGE_HEAL_FG_INDEX_BYTES),
+            storage_prep_wave_plan(true, true, 1, 16, 0, small.foreground),
             (1, 1)
         );
         // Regular (non-heavy) prep caps outer concurrency by `(remaining_budget / 32 MiB) - 1`
         // (min 1) so concurrent dense-index builds cannot overshoot the aggregate ceiling while
         // leaving 32 MiB slack for tiny retained contracts.
         assert_eq!(
-            storage_prep_wave_plan(false, false, 16, 16, 17, MAX_STORAGE_HEAL_FG_INDEX_BYTES),
+            storage_prep_wave_plan(false, false, 16, 16, 17, small.foreground),
             (4, 1)
         );
         assert_eq!(
-            storage_prep_wave_plan(
-                false,
-                false,
-                16,
-                16,
-                17,
-                MAX_STORAGE_HEAL_PREFETCH_INDEX_BYTES
-            ),
+            storage_prep_wave_plan(false, false, 16, 16, 17, small.prefetch),
             (2, 1)
         );
         assert_eq!(
             storage_prep_wave_plan(false, false, 8, 16, 8, 10 * 1024 * 1024),
             (1, 1)
         );
+        // With enough memory every shard has a contract in work, in both waves.
+        for gib in [1, 8, 16, 32, 64, 128, 1024] {
+            let memory = HealIndexMemory::for_limit(Some(gib << 30));
+            let width = |bytes| storage_prep_wave_plan(false, false, 16, 32, 17, bytes).0;
+            let expected = match gib {
+                ..=16 => (4, 2),
+                32 => (9, 5),
+                64 => (16, 11),
+                _ => (16, 16),
+            };
+            assert_eq!((width(memory.foreground), width(memory.prefetch)), expected);
+            assert!(memory.foreground + memory.prefetch <= HealIndexMemory::MAX_BYTES);
+        }
+    }
+
+    /// How long the preparation of contracts takes with the memory of a small host and of this one.
+    /// `HEAL_BENCH=<contracts>x<slots>`.
+    #[test]
+    #[ignore = "a measurement"]
+    #[allow(clippy::print_stdout)]
+    fn bench_storage_heal_preparation() {
+        let size = std::env::var("HEAL_BENCH").unwrap_or_else(|_| "320x20000".into());
+        let (contracts, slots) = size.split_once('x').unwrap();
+        let (contracts, slots): (usize, usize) =
+            (contracts.parse().unwrap(), slots.parse().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let staging = SnapFlatStaging::open_fresh(dir.path().join("staging")).unwrap();
+        let hash = |n: usize| H256(ethrex_common::utils::keccak(n.to_be_bytes()).0);
+        let accounts: Vec<H256> = (0..contracts).map(hash).collect();
+        let mut by_shard: Vec<Vec<(H256, H256)>> = vec![Vec::new(); SHARD_COUNT];
+        for account in accounts {
+            by_shard[shard_for_account(account)].push((account, H256::zero()));
+        }
+        by_shard
+            .par_iter()
+            .enumerate()
+            .for_each(|(shard, accounts)| {
+                for (account, _) in accounts {
+                    let mut entries: Vec<_> = (0..slots)
+                        .map(|slot| (*account, hash(slot), U256::from(slot + 1)))
+                        .collect();
+                    entries.sort_unstable_by_key(|entry| entry.1);
+                    staging.write_storage_batch(shard, entries).unwrap();
+                }
+            });
+        let small = HealIndexMemory::for_limit(None);
+        for memory in [
+            small,
+            HealIndexMemory::of_host(),
+            small,
+            HealIndexMemory::of_host(),
+        ] {
+            for (name, bytes) in [
+                ("foreground", memory.foreground),
+                ("prefetch", memory.prefetch),
+            ] {
+                let start = Instant::now();
+                let (mut left, mut waves, mut ready) = (by_shard.clone(), 0, 0);
+                while left.iter().any(|shard| !shard.is_empty()) {
+                    let out = run_storage_prep_batch_blocking(
+                        &staging,
+                        std::mem::take(&mut left),
+                        Vec::new(),
+                        STORAGE_HEAL_WAVE_SIZE,
+                        bytes,
+                        waves,
+                        u64::MAX,
+                        Instant::now().checked_add(STORAGE_HEAL_PREP_BUDGET),
+                        Arc::new(AtomicBool::new(false)),
+                        None,
+                        None,
+                        healing_reader_cache_total_slots(&staging),
+                    )
+                    .unwrap();
+                    ready += out.actions.len();
+                    waves += 1;
+                    left = vec![Vec::new(); SHARD_COUNT];
+                    for (slot, rest) in out.unprocessed.into_iter().chain(out.deferred_heavy) {
+                        left[slot].extend(rest);
+                    }
+                }
+                assert_eq!(ready, contracts);
+                println!(
+                    "{name} {} MiB: {ready} contracts of {slots} slots in {waves} waves, {:.1} s",
+                    bytes >> 20,
+                    start.elapsed().as_secs_f64()
+                );
+            }
+        }
     }
 }
