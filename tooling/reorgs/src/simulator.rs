@@ -35,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 use url::Url;
 
-/// CI runners take up to 4.6 s to start the first node, so this only catches one that hangs.
+/// Some CI runners need around 5 s to start the first node. One that hangs or exits still fails the test.
 const NODE_START_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct Simulator {
