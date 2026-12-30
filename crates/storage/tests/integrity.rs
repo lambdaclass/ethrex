@@ -24,8 +24,9 @@ use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::{
     EngineType, Store,
     api::tables::{
-        ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES, BLOCK_NUMBERS, BODIES, CHAIN_DATA,
-        HEADERS, MISC_VALUES, STATE_HISTORY, STORAGE_FLATKEYVALUE, STORAGE_TRIE_NODES,
+        ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES, BLOCK_NUMBERS, BODIES,
+        CANONICAL_BLOCK_HASHES, CHAIN_DATA, HEADERS, MISC_VALUES, STATE_HISTORY,
+        STORAGE_FLATKEYVALUE, STORAGE_TRIE_NODES,
     },
     apply_prefix, hash_address, hash_key,
     integrity::{IntegrityOptions, IntegrityReport, Location, ProblemKind},
@@ -109,7 +110,9 @@ async fn build_store_with(engine: EngineType, path: &str, blocks: u64, stale_sta
     let mut store = Store::new(path, engine).unwrap();
     let genesis = genesis();
     store.add_initial_state(genesis.clone()).await.unwrap();
-    wait_for_flat_tables(&store).await;
+    if !store.is_inline_merkle_v2() {
+        wait_for_flat_tables(&store).await;
+    }
 
     let genesis_header = store.get_block_header(0).unwrap().unwrap();
     let mut parent = genesis_header.clone();
@@ -134,7 +137,25 @@ async fn build_store_with(engine: EngineType, path: &str, blocks: u64, stale_sta
         canonical.push((number, header.hash()));
         parent = header;
     }
-    if blocks > 0 {
+    if blocks > 0 && store.is_inline_merkle_v2() {
+        // As after a crash: the blocks are stored, and the state is still that of genesis.
+        for (number, hash) in canonical {
+            store
+                .write(
+                    CANONICAL_BLOCK_HASHES,
+                    number.to_le_bytes().to_vec(),
+                    hash.encode_to_vec(),
+                )
+                .unwrap();
+        }
+        store
+            .write(
+                CHAIN_DATA,
+                vec![ChainDataIndexByte::LATEST],
+                blocks.to_le_bytes().to_vec(),
+            )
+            .unwrap();
+    } else if blocks > 0 {
         store
             .forkchoice_update(canonical, blocks, parent.hash(), None, None)
             .await
@@ -204,6 +225,7 @@ fn code_row(code: &Bytes, bitmap: &[u8]) -> Vec<u8> {
 struct ChainDataIndexByte;
 impl ChainDataIndexByte {
     const EARLIEST: u8 = 1;
+    const LATEST: u8 = 4;
     const SAFE: u8 = 3;
 }
 
@@ -969,7 +991,7 @@ async fn non_canonical_header_on_canonical_number_is_caught() {
         .unwrap();
     store
         .write(
-            ethrex_storage::api::tables::CANONICAL_BLOCK_HASHES,
+            CANONICAL_BLOCK_HASHES,
             2u64.to_le_bytes().to_vec(),
             stray.hash().encode_to_vec(),
         )
@@ -998,6 +1020,55 @@ async fn replay_gap_needs_bodies() {
             .any(|p| p.kind == ProblemKind::MissingBody
                 && p.location == Location::Block { number: 2 })
     );
+}
+
+/// The state is that of genesis, so block 1 is executed again on start, also if it changes nothing. Its
+/// state root is the same, and does not hide a wrong body.
+#[cfg(feature = "ethrexdb")]
+#[tokio::test]
+async fn a_wrong_body_of_an_empty_block_after_the_durable_one_is_found() {
+    use ethrex_common::types::{EIP1559Transaction, Transaction};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let hash = {
+        let store = build_store_with(EngineType::EthrexDbPureRust, path, 3, false).await;
+        let durable = store.inline_merkle_v2_durable_head_block().unwrap();
+        assert_eq!(durable.0, 0);
+        let hash = store.get_block_header(1).unwrap().unwrap().hash();
+        store.shutdown().await.unwrap();
+        hash
+    };
+    let check = |deep| {
+        let opts = IntegrityOptions { deep, ..opts() };
+        ethrex_storage::integrity::check_history_read_only(dir.path(), &opts).unwrap()
+    };
+    for deep in [false, true] {
+        let report = check(deep);
+        assert_clean(&report);
+        assert_eq!(report.head.state_block, Some(0));
+    }
+    let body = BlockBody {
+        transactions: vec![Transaction::EIP1559Transaction(
+            EIP1559Transaction::default(),
+        )],
+        ..Default::default()
+    };
+    {
+        let store = Store::new(path, EngineType::EthrexDbPureRust).unwrap();
+        store
+            .write(BODIES, hash.encode_to_vec(), body.encode_to_vec())
+            .unwrap();
+        store.shutdown().await.unwrap();
+    }
+    for deep in [false, true] {
+        let report = check(deep);
+        assert!(
+            report.problems.iter().any(|p| {
+                p.kind == ProblemKind::CorruptBody && p.location == Location::Block { number: 1 }
+            }),
+            "{report}"
+        );
+    }
 }
 
 #[cfg(feature = "ethrexdb")]

@@ -12519,9 +12519,15 @@ impl StorageReadView for EthrexDbHybridReadView {
         self.is_inline_merkle_v2
     }
 
-    fn pinned_inline_root(&self) -> Option<ethrex_common::H256> {
-        self.is_inline_merkle_v2
-            .then(|| ethrex_common::H256(self.state_snap.state_root().0))
+    fn pinned_inline_head(&self) -> Option<(u64, ethrex_common::H256, ethrex_common::H256)> {
+        self.is_inline_merkle_v2.then(|| {
+            let block = self.state_snap.block();
+            (
+                block.number,
+                ethrex_common::H256(block.hash.0),
+                ethrex_common::H256(block.state_root.0),
+            )
+        })
     }
 
     #[inline]

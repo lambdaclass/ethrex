@@ -1363,8 +1363,9 @@ pub trait StorageReadView: Send + Sync {
         false
     }
 
-    /// Root of this particular inline state pin, for chain-only integrity checks.
-    fn pinned_inline_root(&self) -> Option<ethrex_common::H256> {
+    /// Number, hash and state root of the block of this particular inline state pin, for chain-only
+    /// integrity checks.
+    fn pinned_inline_head(&self) -> Option<(u64, ethrex_common::H256, ethrex_common::H256)> {
         None
     }
 
