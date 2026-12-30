@@ -120,6 +120,11 @@ rpc ethrex_branchList
 echo "==> Exact state diff: ${BRANCH_A} -> ${BRANCH_B} (balances, bytecode upgrade, storage slots)"
 rpc ethrex_branchDiff "[\"${BRANCH_A}\", \"${BRANCH_B}\"]"
 
+if [[ -n "${FORK_ANALYTICS_DB:-}" ]]; then
+  python3 "$(dirname "$0")/../streams/duckdb/fork_diff.py" "$BRANCH_A" "$BRANCH_B" \
+    --rpc "$FORK_URL" --db "$FORK_ANALYTICS_DB" --backend sqlite
+fi
+
 echo "==> Single-arg diff: ${BASE_BRANCH} -> active branch '${BRANCH_B}'"
 rpc ethrex_branchDiff "[\"${BASE_BRANCH}\"]"
 

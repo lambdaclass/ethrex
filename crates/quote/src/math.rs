@@ -35,6 +35,77 @@ pub fn div_up(a: U256, d: U256) -> Option<U256> {
     }
 }
 
+/// `a * b`, faster than the general way for numbers of up to 128 bits. `None` if it does not fit.
+#[inline]
+pub(crate) fn mul(a: U256, b: U256) -> Option<U256> {
+    let ([a0, a1, a2, a3], [b0, b1, b2, b3]) = (*a.as_limbs(), *b.as_limbs());
+    if a2 | a3 | b2 | b3 != 0 {
+        return long_mul([a0, a1, a2, a3], [b0, b1, b2, b3]);
+    }
+    let part = |a: u64, b: u64| u128::from(a) * u128::from(b);
+    let (low, high) = (part(a0, b0), part(a1, b1));
+    let (cross, other) = (part(a0, b1), part(a1, b0));
+    let digit = |n: u128| u128::from(n as u64);
+    // Three digits at most in each sum, so none overflows.
+    let second = (low >> 64) + digit(cross) + digit(other);
+    let rest = high + (cross >> 64) + (other >> 64) + (second >> 64);
+    Some(U256::from_limbs([
+        low as u64,
+        second as u64,
+        rest as u64,
+        (rest >> 64) as u64,
+    ]))
+}
+
+/// Digit by digit, as on paper.
+fn long_mul(a: [u64; 4], b: [u64; 4]) -> Option<U256> {
+    let mut digits = [0u64; 8];
+    for (i, a) in a.into_iter().enumerate().filter(|(_, a)| *a != 0) {
+        let mut carry = 0;
+        for (j, b) in b.into_iter().enumerate() {
+            // At most (2^64 - 1)^2 + 2 * (2^64 - 1), which is 2^128 - 1.
+            let sum = u128::from(a) * u128::from(b) + u128::from(digits[i + j]) + carry;
+            digits[i + j] = sum as u64;
+            carry = sum >> 64;
+        }
+        digits[i + 4] = carry as u64;
+    }
+    let [a, b, c, d, over @ ..] = digits;
+    (over == [0; 4]).then(|| U256::from_limbs([a, b, c, d]))
+}
+
+/// `a * b / 2^bits` and whether there is a rest. As [`mul_div`], without dividing.
+#[inline]
+pub(crate) fn mul_shift(a: U256, b: U256, bits: usize) -> Option<(U256, bool)> {
+    let Some(product) = mul(a, b) else {
+        return mul_div(a, b, U256::ONE << bits);
+    };
+    let whole: U256 = product >> bits;
+    Some((whole, whole << bits != product))
+}
+
+/// `floor(a / d)`, faster than the general way where the processor divides numbers this small.
+/// `None` if `d` is zero.
+pub(crate) fn div(a: U256, d: U256) -> Option<U256> {
+    let ([a0, a1, a2, a3], [d0, d1, d2, d3]) = (*a.as_limbs(), *d.as_limbs());
+    let wide = |high: u64, low: u64| u128::from(high) << 64 | u128::from(low);
+    if a2 | a3 | d2 | d3 == 0 {
+        return wide(a1, a0).checked_div(wide(d1, d0)).map(U256::from);
+    }
+    if d1 | d2 | d3 != 0 || d0 == 0 {
+        return a.checked_div(d);
+    }
+    // Digit by digit, each of 64 bits. What is left is below `d`, so each digit fits.
+    let mut left = 0;
+    let digits = [a3, a2, a1, a0].map(|digit| {
+        let part = wide(left, digit);
+        left = (part % u128::from(d0)) as u64;
+        (part / u128::from(d0)) as u64
+    });
+    let [q3, q2, q1, q0] = digits;
+    Some(U256::from_limbs([q0, q1, q2, q3]))
+}
+
 /// `round(2^128 / sqrt(1.0001)^(2^i))`.
 const INV_SQRT_POWERS: [u128; 20] = [
     0xfffcb933bd6fad37aa2d162d1a594001,
@@ -74,7 +145,8 @@ pub const MAX_TICK: i32 = 887_272;
 
 /// `sqrt(1.0001^tick)` as Q64.96, rounded the way Uniswap V3 pools round it.
 pub fn sqrt_price_at_tick(tick: i32) -> Option<U256> {
-    if tick.abs() > MAX_TICK {
+    // The lowest number has no opposite, so `abs` would let it through.
+    if tick.unsigned_abs() > MAX_TICK.unsigned_abs() {
         return None;
     }
     let mut ratio = U256::ONE << 128;
@@ -129,7 +201,45 @@ mod tests {
                 .parse::<U256>()
                 .unwrap()
         );
-        assert!(sqrt_price_at_tick(MAX_TICK + 1).is_none());
+        for tick in [
+            MAX_TICK + 1,
+            -MAX_TICK - 1,
+            i32::MAX,
+            i32::MIN,
+            i32::MIN + 1,
+        ] {
+            assert_eq!(sqrt_price_at_tick(tick), None, "{tick}");
+        }
+    }
+
+    #[test]
+    fn short_ways_give_the_same() {
+        let mut seed = 3u64;
+        let mut number = |i: u32| {
+            let limbs = [0; 4].map(|_: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                // All ones and none are where digits go wrong.
+                match seed % 5 {
+                    0 => 0,
+                    1 => u64::MAX,
+                    _ => seed,
+                }
+            });
+            U256::from_limbs(limbs) >> (64 * (i as usize % 4) + seed as usize % 64)
+        };
+        for i in 0..200_000 {
+            let (a, d) = (number(i / 4), number(i));
+            assert_eq!(div(a, d), a.checked_div(d), "{a} / {d}");
+            assert_eq!(mul(a, d), a.checked_mul(d), "{a} * {d}");
+            for bits in [96, 128] {
+                let slow = mul_div(a, d, U256::ONE << bits);
+                assert_eq!(mul_shift(a, d, bits), slow, "{a} * {d} >> {bits}");
+            }
+        }
+        assert_eq!(div(U256::MAX, U256::ZERO), None);
+        assert_eq!(div(U256::ONE, U256::ZERO), None);
     }
 
     #[test]

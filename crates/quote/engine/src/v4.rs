@@ -4,7 +4,7 @@ use crate::{
     Kind, Pool, QuoteError, State, TIERS, V4_MANAGER, WETH, asked::Pairs, hex, load, load::View,
 };
 use ethrex_common::{Address, H160, H256, U256, types::Log, utils::keccak};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 /// `keccak("Initialize(bytes32,address,address,uint24,int24,address,uint160,int24)")`
 const INITIALIZE: H256 = H256(hex(
@@ -37,15 +37,32 @@ pub(crate) struct Key {
 pub(crate) struct Known {
     /// The settings of every pool seen, whatever its tokens.
     pub keys: BTreeMap<H256, Key>,
-    /// Every id looked up, ours or not.
-    pub seen: HashSet<H256>,
+    /// How often each other id was looked up.
+    looked: HashMap<H256, u8>,
+}
+
+/// Looks for the settings of an id. The position manager can get to know a pool later.
+const MOST_LOOKS: u8 = 5;
+/// Ids to count that for.
+const MOST_LOOKED: usize = 200_000;
+
+/// The pool id in a log, if it is about a V4 pool.
+pub(crate) fn pool_in(log: &Log) -> Option<H256> {
+    log.topics
+        .get(1)
+        .filter(|_| log.address == V4_MANAGER)
+        .copied()
 }
 
 impl Known {
-    /// The pool id in a log, if it is a V4 pool never seen before.
-    pub fn new_id(&mut self, log: &Log) -> Option<H256> {
-        let id = log.topics.get(1).filter(|_| log.address == V4_MANAGER)?;
-        self.seen.insert(*id).then_some(*id)
+    /// Whether it is worth asking the position manager for a pool that a log does not describe.
+    pub fn worth_a_look(&mut self, id: H256) -> bool {
+        if self.looked.len() >= MOST_LOOKED && !self.looked.contains_key(&id) {
+            self.looked.clear();
+        }
+        let looked = self.looked.entry(id).or_default();
+        *looked = looked.saturating_add(1);
+        *looked <= MOST_LOOKS
     }
 }
 

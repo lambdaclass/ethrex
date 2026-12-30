@@ -4,7 +4,7 @@ use ruint::aliases::U256;
 /// What [`V2Pool::keep`] is a part of.
 const WHOLE: u32 = 10_000;
 /// A pair keeps its reserves in 112 bits, and reverts rather than hold more.
-const MAX_RESERVE: u128 = (1 << 112) - 1;
+pub(crate) const MAX_RESERVE: u128 = (1 << 112) - 1;
 
 /// Constant-product pool: Uniswap V2 and those like it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

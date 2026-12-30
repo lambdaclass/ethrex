@@ -32,6 +32,7 @@ k256 = { workspace = true }
 path = "./lib.rs"
 
 [features]
+bench-profile = ["ethrex-levm/bench-profile"]
 default = ["secp256k1", "rayon", "nightly-tco"]
 
 rayon = ["dep:rayon", "ethrex-levm/rayon", "ethrex-common/rayon"]

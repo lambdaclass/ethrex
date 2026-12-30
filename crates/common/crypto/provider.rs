@@ -480,13 +480,10 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
 
     /// KZG point evaluation. Used by POINT_EVALUATION precompile (0x0a, Cancun).
     ///
-    /// Prefer direct `blst` verification whenever `blst` is enabled: it uses the exact same
-    /// BLS12-381 pairing library as `c-kzg` and achieves full acceptance parity across all
-    /// EIP-4844 test vectors (returning typed `InvalidInput`/`InvalidPoint` errors rather than
-    /// `Other`, which precompile `0x0a` maps uniformly to `ParsingInputError`), while needing only
-    /// the single `[τ]₂` G2 setup point (`< 0.1 ms`) instead of blocking the first
-    /// `engine_newPayload` for ~2 seconds on `c_kzg::ethereum_kzg_settings(8)`'s 4096-point MSM
-    /// precompute table (which is only needed for full blob/cell verification).
+    /// The direct blst verifier uses the ceremony's [τ]₂ point and small
+    /// fixed-base and pairing tables. It does not require the FK20 tables
+    /// used by cell proof producers. The precompile maps the typed input
+    /// and point errors to the same parsing error as the c-kzg backend.
     #[cfg(feature = "blst")]
     fn verify_kzg_proof(
         &self,
@@ -506,7 +503,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
         commitment: &[u8; 48],
         proof: &[u8; 48],
     ) -> Result<(), CryptoError> {
-        let c_kzg_settings = c_kzg::ethereum_kzg_settings(crate::kzg::KZG_PRECOMPUTE);
+        let c_kzg_settings = crate::kzg::verification_settings();
         c_kzg_settings
             .verify_kzg_proof(
                 &(*commitment).into(),
@@ -558,7 +555,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
             .try_into()
             .map_err(|_| CryptoError::InvalidInput("blob must be 131072 bytes"))?;
 
-        let c_kzg_settings = c_kzg::ethereum_kzg_settings(crate::kzg::KZG_PRECOMPUTE);
+        let c_kzg_settings = crate::kzg::verification_settings();
         c_kzg_settings
             .verify_blob_kzg_proof(&blob_arr.into(), &(*commitment).into(), &(*proof).into())
             .map_err(|e| CryptoError::Other(e.to_string()))

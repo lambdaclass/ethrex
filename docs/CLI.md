@@ -90,6 +90,11 @@ Node options:
           
           [env: ETHREX_SKIP_GENESIS_VALIDATION=]
 
+      --verify-database
+          Verify a database that was synced before ethrex did this by itself: the state root from accounts and slots alone, all stored hashes, history and bytecode, 64 more blocks, and finality. Until that is done, once, the node answers SYNCING, so a validator on it does not attest. Nothing is deleted: if a check fails, the node stops and does not use the database again. Downloaded databases are always verified.
+          
+          [env: ETHREX_VERIFY_DATABASE=]
+
       --no-precompile-cache
           Disable the per-block precompile result cache (benchmarking only).
           
@@ -173,10 +178,10 @@ P2P options:
           [env: ETHREX_BOOTNODES=]
 
       --syncmode <SYNC_MODE>
-          Can be "full", "snap", or "witness" (Instant Sync: stateless witness validation + background snap sync) with "snap" as default value.
+          Can be "auto", "full", "snap", or "witness" (Instant Sync: stateless witness validation + background snap sync), with "auto" as default value. "auto" starts a fresh node from a signed snapshot if --snapshot.url and --snapshot.key are set and that is clearly faster, and is "snap" otherwise.
 
           [env: ETHREX_SYNCMODE=]
-          [default: snap]
+          [default: auto]
 
       --snap-version <SNAP_VERSION>
           One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise (on `ethrexdb-pure`, "auto" constrains to snap/1 and explicit "2" is rejected). "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Applies to sync negotiation with --syncmode snap and --syncmode witness (except explicit "2" rejection on `ethrexdb-pure`).
@@ -277,6 +282,38 @@ Storage options:
           Byte budget of the in-memory bytecode cache. Defaults to 2 GiB, which holds ~29k max-size contracts, or 1.25 GiB when the memory available to the process is 8 to 32 GiB; the cache only grows with code that blocks actually load. Lower it on memory-constrained hosts, or raise it for workloads that keep reusing more distinct contracts than that.
 
           [env: ETHREX_CODE_CACHE_SIZE=]
+
+Snapshot options:
+      --snapshot.url <URL>
+          Address of signed snapshots, as `ethrex clone publish` makes them. A fresh node with `--syncmode auto` starts from one if that is clearly faster than snap sync. Needs `--snapshot.key`
+          
+          [env: ETHREX_SNAPSHOT_URL=]
+
+      --snapshot.key <KEY>
+          Ed25519 public key of the snapshots' publisher, 64 hexadecimal digits. The publisher is trusted for what the node cannot check itself
+          
+          [env: ETHREX_SNAPSHOT_KEY=]
+
+      --snapshot.beacon-url <URL>
+          Synced beacon node that has to confirm the snapshot's block as final. Can be repeated. Without any, the publisher's signed word counts
+          
+          [env: ETHREX_SNAPSHOT_BEACON_URL=]
+
+      --snapshot.max-age <HOURS>
+          Oldest snapshot to use, in hours [default: 24]
+          
+          [env: ETHREX_SNAPSHOT_MAX_AGE=]
+
+      --snapshot.snap-sync-seconds <SECONDS>
+          Seconds that a snap sync takes on this machine and network, if you know it better than the built-in estimate
+          
+          [env: ETHREX_SNAPSHOT_SNAP_SYNC_SECONDS=]
+
+      --trustless [<snapshot_trustless>]
+          Never start from a snapshot
+          
+          [env: ETHREX_TRUSTLESS=]
+          [possible values: true, false]
 
 Stream options:
       --stream.enabled
@@ -506,10 +543,10 @@ P2P options:
           [env: ETHREX_BOOTNODES=]
 
       --syncmode <SYNC_MODE>
-          Can be "full", "snap", or "witness" (Instant Sync: stateless witness validation + background snap sync) with "snap" as default value.
+          Can be "auto", "full", "snap", or "witness" (Instant Sync: stateless witness validation + background snap sync), with "auto" as default value. "auto" starts a fresh node from a signed snapshot if --snapshot.url and --snapshot.key are set and that is clearly faster, and is "snap" otherwise.
 
           [env: ETHREX_SYNCMODE=]
-          [default: snap]
+          [default: auto]
 
       --snap-version <SNAP_VERSION>
           One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise (on `ethrexdb-pure`, "auto" constrains to snap/1 and explicit "2" is rejected). "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Applies to sync negotiation with --syncmode snap and --syncmode witness (except explicit "2" rejection on `ethrexdb-pure`).
@@ -554,6 +591,38 @@ P2P options:
 
           [env: ETHREX_P2P_TARGET_PEERS=]
           [default: 100]
+
+Snapshot options:
+      --snapshot.url <URL>
+          Address of signed snapshots, as `ethrex clone publish` makes them. A fresh node with `--syncmode auto` starts from one if that is clearly faster than snap sync. Needs `--snapshot.key`
+          
+          [env: ETHREX_SNAPSHOT_URL=]
+
+      --snapshot.key <KEY>
+          Ed25519 public key of the snapshots' publisher, 64 hexadecimal digits. The publisher is trusted for what the node cannot check itself
+          
+          [env: ETHREX_SNAPSHOT_KEY=]
+
+      --snapshot.beacon-url <URL>
+          Synced beacon node that has to confirm the snapshot's block as final. Can be repeated. Without any, the publisher's signed word counts
+          
+          [env: ETHREX_SNAPSHOT_BEACON_URL=]
+
+      --snapshot.max-age <HOURS>
+          Oldest snapshot to use, in hours [default: 24]
+          
+          [env: ETHREX_SNAPSHOT_MAX_AGE=]
+
+      --snapshot.snap-sync-seconds <SECONDS>
+          Seconds that a snap sync takes on this machine and network, if you know it better than the built-in estimate
+          
+          [env: ETHREX_SNAPSHOT_SNAP_SYNC_SECONDS=]
+
+      --trustless [<snapshot_trustless>]
+          Never start from a snapshot
+          
+          [env: ETHREX_TRUSTLESS=]
+          [possible values: true, false]
 
 RPC options:
       --http.addr <ADDRESS>

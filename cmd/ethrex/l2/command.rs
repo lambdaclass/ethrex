@@ -70,6 +70,11 @@ impl L2Command {
             return cmd.run(root_backend).await;
         }
         let mut l2_options = self.opts.unwrap_or_default();
+        // Dev mode deletes databases below, and that must not be the one to verify.
+        eyre::ensure!(
+            !l2_options.node_opts.verify_database,
+            "--verify-database is for L1 nodes"
+        );
         crate::config::validate_effective_options(&l2_options.node_opts)?;
         // `CLI::parse_with_config` already resolved nested-CLI > root-CLI > env precedence into
         // `l2_options.node_opts.storage_backend`; fall back to `root_backend` for direct callers.
@@ -136,6 +141,7 @@ impl L2Command {
                     && ethrex_storage::verify_dir_path_no_symlink(target_dir)?
                 {
                     let lock = crate::labs_self_heal::DatadirLock::try_acquire(target_dir)?;
+                    crate::initializers::refuse_database_under_verification(target_dir)?;
                     crate::l2::initializers::validate_l2_storage_backend_and_datadir(
                         effective_cli_backend,
                         Some(target_dir),
@@ -529,6 +535,7 @@ impl Command {
                     None
                 };
 
+                crate::initializers::refuse_database_under_verification(&store_path)?;
                 // Init stores
                 let store = Store::new_from_genesis(
                     &store_path,
@@ -695,6 +702,7 @@ impl Command {
                     } else {
                         None
                     };
+                crate::initializers::refuse_database_under_verification(&datadir)?;
                 if Store::has_pending_l2_rewind_on_disk(&datadir)? {
                     return Err(eyre::eyre!(
                         "unfinished L2 rewind: restart the node to complete recovery before revert-batch"

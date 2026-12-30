@@ -1,7 +1,10 @@
 //! `eth_callBundle` (Flashbots), compatible with reth's implementation and alloy's types.
 
 use std::fmt;
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -50,6 +53,10 @@ const MAX_CALL_BUNDLE_TIMEOUT: Duration = Duration::from_millis(10_000);
 const PARALLEL_DECODE_MIN_TXS: usize = 4;
 
 const CALL_BUNDLE_TIMEOUT_MESSAGE: &str = "eth_callBundle timeout";
+
+/// How soon a bundle that waits to check its blobs notices that nobody waits for it.
+#[cfg(feature = "c-kzg")]
+const CANCEL_POLL: Duration = Duration::from_millis(20);
 
 /// reth's fallback before Cancun.
 const PRE_CANCUN_MAX_BLOBS: u64 = 6;
@@ -443,6 +450,10 @@ impl CallBundleRequest {
         bundle: impl FnOnce() -> (Vec<Bytes>, Option<StateOverrideSet>),
         finish: fn(CallBundleResponse) -> Result<T, RpcErr>,
     ) -> Result<T, RpcErr> {
+        context
+            .storage
+            .require_block_production()
+            .map_err(|e| RpcErr::Internal(e.to_string()))?;
         // One deadline for the whole request: reading the chain, waiting for an execution
         // slot, decoding and running the bundle.
         let started = Instant::now();
@@ -520,7 +531,7 @@ impl CallBundleRequest {
                     })
                     .transpose()?;
                 let decoded = decode_bundle_txs(&raw_txs)?;
-                validate_blobs(&decoded, &header, &chain_config)?;
+                validate_blobs(&decoded, &header, &chain_config, &cancelled)?;
                 let state_overrides = match state_overrides.filter(|set| !set.is_empty()) {
                     Some(set) => Some(Arc::new(set.into_overrides(
                         chain_config.fork(header.timestamp),
@@ -761,6 +772,7 @@ fn validate_blobs(
     txs: &[BundleTx],
     header: &BlockHeader,
     chain_config: &ChainConfig,
+    cancelled: &AtomicBool,
 ) -> Result<(), RpcErr> {
     let blob_gas_used: u64 = txs
         .iter()
@@ -784,21 +796,46 @@ fn validate_blobs(
         if let (Transaction::EIP4844Transaction(blob_tx), Some(blobs_bundle)) =
             (&bundle_tx.tx, &bundle_tx.blobs_bundle)
         {
-            validate_sidecar(blob_tx, blobs_bundle, fork)?;
+            validate_sidecar(blob_tx, blobs_bundle, fork, cancelled)?;
         }
     }
     Ok(())
 }
 
+/// Checks a transaction's blobs. The proofs take a slot of the node's KZG limiter like those of
+/// the pool, so that bundles neither verify more at once than the node allows nor get in the way
+/// of `engine_newPayload`. Runs on a blocking thread, and waits there.
 #[cfg(feature = "c-kzg")]
 fn validate_sidecar(
     tx: &ethrex_common::types::EIP4844Transaction,
     blobs_bundle: &BlobsBundle,
     fork: ethrex_common::types::Fork,
+    cancelled: &AtomicBool,
 ) -> Result<(), RpcErr> {
-    blobs_bundle
-        .validate(tx, fork)
-        .map_err(|error| RpcErr::InvalidParams(error.to_string()))
+    let invalid =
+        |error: ethrex_common::types::BlobsBundleError| RpcErr::InvalidParams(error.to_string());
+    blobs_bundle.validate_cheap(tx, fork).map_err(invalid)?;
+    let abandoned = async {
+        while !cancelled.load(Ordering::Acquire) {
+            tokio::time::sleep(CANCEL_POLL).await;
+        }
+    };
+    let permit = tokio::runtime::Handle::current().block_on(async {
+        tokio::select! {
+            biased;
+            () = abandoned => Err(RpcErr::Internal(CALL_BUNDLE_TIMEOUT_MESSAGE.to_string())),
+            permit = ethrex_blockchain::kzg_verify_limiter().acquire() => {
+                permit.map_err(|error| RpcErr::ServerError(error.to_string()))
+            }
+        }
+    })?;
+    // The request can have been given up just as the slot came.
+    if cancelled.load(Ordering::Acquire) {
+        return Err(RpcErr::Internal(CALL_BUNDLE_TIMEOUT_MESSAGE.to_string()));
+    }
+    let verified = blobs_bundle.verify_kzg_proofs().map_err(invalid);
+    drop(permit);
+    verified
 }
 
 #[cfg(not(feature = "c-kzg"))]
@@ -806,6 +843,7 @@ fn validate_sidecar(
     _tx: &ethrex_common::types::EIP4844Transaction,
     _blobs_bundle: &BlobsBundle,
     _fork: ethrex_common::types::Fork,
+    _cancelled: &AtomicBool,
 ) -> Result<(), RpcErr> {
     Err(RpcErr::InvalidParams(
         "blob transactions need KZG support, which this build lacks".to_string(),
@@ -2737,5 +2775,57 @@ mod tests {
         }
         assert_eq!(read(json!({"narrow": "0x10"})).unwrap().narrow, Some(16));
         assert!(read(json!({"narrow": format!("0x1{}", "0".repeat(32))})).is_err());
+    }
+
+    /// Checking a bundle's blobs SHALL take a slot of the node's KZG limiter, and SHALL not start
+    /// once nobody waits for the answer.
+    #[cfg(feature = "c-kzg")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blobs_are_checked_within_the_limits_of_the_node() {
+        use ethrex_common::types::{BYTES_PER_BLOB, EIP4844Transaction, Fork};
+        let blobs = vec![[0; BYTES_PER_BLOB]];
+        let bundle = Arc::new(BlobsBundle::create_from_blobs(&blobs, None).unwrap());
+        let tx = Arc::new(EIP4844Transaction {
+            blob_versioned_hashes: bundle.generate_versioned_hashes(),
+            ..Default::default()
+        });
+        let check = |cancelled: &Arc<AtomicBool>| {
+            let (tx, bundle) = (Arc::clone(&tx), Arc::clone(&bundle));
+            let cancelled = Arc::clone(cancelled);
+            tokio::task::spawn_blocking(move || {
+                validate_sidecar(&tx, &bundle, Fork::Cancun, &cancelled)
+            })
+        };
+        let [wanted, given_up] = [false, true].map(|up| Arc::new(AtomicBool::new(up)));
+        check(&wanted).await.unwrap().unwrap();
+        let abandoned = check(&given_up).await.unwrap().unwrap_err();
+        assert!(
+            abandoned.to_string().contains(CALL_BUNDLE_TIMEOUT_MESSAGE),
+            "{abandoned}"
+        );
+        // With all slots taken it waits, until it is told to stop.
+        let limiter = ethrex_blockchain::kzg_verify_limiter();
+        let mut held = Vec::new();
+        while let Ok(Ok(permit)) =
+            tokio::time::timeout(Duration::from_millis(500), limiter.acquire()).await
+        {
+            held.push(permit);
+        }
+        assert!(!held.is_empty());
+        let later = Arc::new(AtomicBool::new(false));
+        let told = check(&later);
+        let mut waiting = check(&wanted);
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut waiting).await;
+        assert!(early.is_err(), "checked without a slot");
+        later.store(true, Ordering::Release);
+        let told = tokio::time::timeout(Duration::from_secs(5), told).await;
+        let told = told.expect("still waits though told to stop").unwrap();
+        assert!(
+            told.unwrap_err()
+                .to_string()
+                .contains(CALL_BUNDLE_TIMEOUT_MESSAGE)
+        );
+        drop(held);
+        waiting.await.unwrap().unwrap();
     }
 }

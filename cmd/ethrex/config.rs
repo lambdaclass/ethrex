@@ -68,6 +68,8 @@ pub struct NodeConfig {
     pub no_migrate: Option<bool>,
     /// Skip recomputing the genesis state root on an existing datadir.
     pub skip_genesis_validation: Option<bool>,
+    /// Verify a database that was synced before ethrex did this by itself.
+    pub verify_database: Option<bool>,
     /// Precompute execution witnesses upon `engine_newPayload`.
     pub precompute_witnesses: Option<bool>,
     /// Optional cap on maximum reorg depth (`0` disables deep reorgs).
@@ -183,11 +185,26 @@ impl HistoryChainValue {
     }
 }
 
+/// Typed `[sync.snapshot]` configuration section in `ethrex.toml`. See `--snapshot.*`.
+#[derive(Debug, Default, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SnapshotConfig {
+    pub url: Option<String>,
+    pub key: Option<String>,
+    pub beacon_urls: Option<Vec<String>>,
+    pub max_age_hours: Option<u64>,
+    pub snap_sync_seconds: Option<u64>,
+    /// Never start from a snapshot (`--trustless`).
+    pub trustless: Option<bool>,
+}
+
 #[derive(Debug, Default, Clone, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct SyncConfig {
-    /// Sync mode (`"snap"` or `"full"`).
+    /// Sync mode (`"auto"`, `"snap"`, `"full"` or `"witness"`).
     pub mode: Option<String>,
+    /// Trusted source of snapshots for `auto` (`[sync.snapshot]`).
+    pub snapshot: SnapshotConfig,
     /// Snap protocol version a snap sync uses for state (`"auto"`, `"1"`, or `"2"`).
     pub snap_version: Option<String>,
     /// Historical chain backfill policy (`"off"`, `"postmerge"`, `"all"`, or block number).
@@ -558,6 +575,8 @@ impl EthrexConfig {
             );
         }
         let ethrexdb = ethrex_storage::EthrexDbConfig {
+            #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+            follower: None,
             cache_bytes: edb.cache_bytes,
             workers: edb.workers,
             io_backend: ethrexdb_io_backend,
@@ -607,6 +626,10 @@ impl EthrexConfig {
             ),
             None => None,
         };
+
+        if self.sync.snapshot.max_age_hours == Some(0) {
+            bail!("invalid config value for `sync.snapshot.max_age_hours`: must be >= 1, got 0");
+        }
 
         let snap_version =
             match self.sync.snap_version.as_deref() {
@@ -828,6 +851,11 @@ impl EthrexConfig {
         {
             opts.skip_genesis_validation = skip;
         }
+        if let Some(verify) = self.node.verify_database
+            && !is_explicitly_set(matches, "verify_database")
+        {
+            opts.verify_database = verify;
+        }
         if let Some(precompute) = self.node.precompute_witnesses
             && !is_explicitly_set(matches, "precompute_witnesses")
         {
@@ -920,6 +948,30 @@ impl EthrexConfig {
             && !is_explicitly_set(matches, "syncmode")
         {
             opts.syncmode = mode;
+        }
+        let (snapshot, target) = (&self.sync.snapshot, &mut opts.snapshot);
+        if snapshot.url.is_some() && !is_explicitly_set(matches, "snapshot_url") {
+            target.url.clone_from(&snapshot.url);
+        }
+        if snapshot.key.is_some() && !is_explicitly_set(matches, "snapshot_key") {
+            target.key.clone_from(&snapshot.key);
+        }
+        if let Some(urls) = &snapshot.beacon_urls
+            && !is_explicitly_set(matches, "snapshot_beacon_urls")
+        {
+            target.beacon_urls.clone_from(urls);
+        }
+        if snapshot.max_age_hours.is_some() && !is_explicitly_set(matches, "snapshot_max_age_hours")
+        {
+            target.max_age_hours = snapshot.max_age_hours;
+        }
+        if snapshot.snap_sync_seconds.is_some()
+            && !is_explicitly_set(matches, "snapshot_snap_sync_seconds")
+        {
+            target.snap_sync_seconds = snapshot.snap_sync_seconds;
+        }
+        if snapshot.trustless.is_some() && !is_explicitly_set(matches, "snapshot_trustless") {
+            target.trustless = snapshot.trustless;
         }
         if let Some(snap_version) = validated.snap_version
             && !is_explicitly_set(matches, "snap_version")
@@ -1927,6 +1979,7 @@ mod tests {
         "log_dir",
         "no_migrate",
         "skip_genesis_validation",
+        "verify_database",
         "precompute_witnesses",
         "max_reorg_depth",
         "no_precompile_cache",
@@ -1944,6 +1997,12 @@ mod tests {
         "history_cache_size",
         "code_cache_size",
         "syncmode",
+        "snapshot_url",
+        "snapshot_key",
+        "snapshot_beacon_urls",
+        "snapshot_max_age_hours",
+        "snapshot_snap_sync_seconds",
+        "snapshot_trustless",
         "snap_version",
         "history_chain",
         "history_transactions",
@@ -2098,6 +2157,7 @@ log_color = "never"
 log_dir = "/var/log/ethrex"
 no_migrate = true
 skip_genesis_validation = true
+verify_database = true
 precompute_witnesses = true
 max_reorg_depth = 64
 no_precompile_cache = true
@@ -2190,6 +2250,7 @@ tokio_threads = 4
         assert_eq!(o.log_dir, Some(PathBuf::from("/var/log/ethrex")));
         assert!(o.no_migrate);
         assert!(o.skip_genesis_validation);
+        assert!(o.verify_database);
         assert!(o.precompute_witnesses);
         assert_eq!(o.max_reorg_depth, Some(64));
         assert!(o.no_precompile_cache);
@@ -3308,6 +3369,61 @@ data_epoch = "v2-2026"
                 assert_eq!(datadir, PathBuf::from("/tmp/subcommand-removedb-override"));
             }
             _ => panic!("expected RemoveDB subcommand"),
+        }
+    }
+
+    #[test]
+    fn auto_is_the_default_and_its_snapshot_source_comes_from_both() {
+        let (cli, _) = CLI::try_parse_from_with_config(["ethrex"]).unwrap();
+        assert_eq!(cli.opts.syncmode, SyncMode::Auto);
+        assert_eq!(cli.opts.snapshot, Default::default());
+        let file = write_temp_config(
+            r#"[sync]
+mode = "auto"
+[sync.snapshot]
+url = "https://file.example"
+key = "file"
+beacon_urls = ["https://one.example", "https://two.example"]
+max_age_hours = 6
+snap_sync_seconds = 900
+trustless = true
+"#,
+        );
+        let path = file.path().to_str().unwrap();
+        let (cli, _) = CLI::try_parse_from_with_config(["ethrex", "--config", path]).unwrap();
+        let found = cli.opts.snapshot;
+        assert_eq!(found.url.as_deref(), Some("https://file.example"));
+        assert_eq!(found.key.as_deref(), Some("file"));
+        assert_eq!(found.beacon_urls.len(), 2);
+        assert_eq!(found.max_age_hours, Some(6));
+        assert_eq!(found.snap_sync_seconds, Some(900));
+        assert_eq!(found.trustless, Some(true));
+        let (cli, _) = CLI::try_parse_from_with_config([
+            "ethrex",
+            "--config",
+            path,
+            "--snapshot.url=https://flag.example",
+            "--snapshot.key=flag",
+            "--snapshot.beacon-url=https://three.example",
+            "--snapshot.max-age=12",
+            "--snapshot.snap-sync-seconds=1000",
+            "--trustless=false",
+        ])
+        .unwrap();
+        let found = cli.opts.snapshot;
+        assert_eq!(found.url.as_deref(), Some("https://flag.example"));
+        assert_eq!(found.key.as_deref(), Some("flag"));
+        assert_eq!(found.beacon_urls, ["https://three.example"]);
+        assert_eq!(found.max_age_hours, Some(12));
+        assert_eq!(found.snap_sync_seconds, Some(1_000));
+        assert_eq!(found.trustless, Some(false));
+        let (cli, _) = CLI::try_parse_from_with_config(["ethrex", "--trustless"]).unwrap();
+        assert_eq!(cli.opts.snapshot.trustless, Some(true));
+        assert!(CLI::try_parse_from_with_config(["ethrex", "--snapshot.max-age=0"]).is_err());
+        for wrong in ["max_age_hours = 0", "unknown = 1"] {
+            let file = write_temp_config(&format!("[sync.snapshot]\n{wrong}\n"));
+            let path = file.path().to_str().unwrap();
+            assert!(CLI::try_parse_from_with_config(["ethrex", "--config", path]).is_err());
         }
     }
 

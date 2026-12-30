@@ -33,7 +33,7 @@ the following features can be enabled with `--features <features>`
 |**metrics**|Enables metrics gathering for use with a monitoring stack|
 |**c-kzg**|Enables the c-kzg crate instead of kzg-rs|
 |**ethrexdb**|Enables EthrexDB, the database of the Ethereum state and the chain history|
-|**rollup_storage_sql**|Enables sql as the database for the L2 batch data|
+|l2-sql|Enables sql as the database for the L2 batch data|
 |sp1|Enables the sp1 backend for the L2 prover|
 |risc0|Enables the risc0 backend for the L2 prover|
 |gpu|Enables CUDA support for the zk backends risc0 and sp1|
@@ -41,6 +41,22 @@ the following features can be enabled with `--features <features>`
 **Bolded** are features enabled by default
 
 Additionally the environment variable `COMPILE_CONTRACTS` can be set to `true` to enable embedding the solidity contracts used by the rollup, into the binary to enable the [L2 dev mode](../developers/l2/dev-mode.md).
+
+## Using the Nix dev shell
+
+As an alternative to installing the prerequisites by hand, you can use the dev shell in `flake.nix`. With [Nix](https://nixos.org/download/) installed and [flakes](https://wiki.nixos.org/wiki/Flakes) enabled, run this from the repository root:
+
+```
+nix develop
+```
+
+The shell provides the toolchain from `rust-toolchain.toml`, the native build dependencies and `solc`. It is available on `x86_64-linux`, `aarch64-linux` and `aarch64-darwin`.
+
+`nix develop .#perf` adds `llvm-tools` (for `llvm-profdata`) and, on `x86_64-linux`, LLVM 20 BOLT.
+
+The shell turns off Nix's `fortify` hardening, because it breaks the `jemalloc` build in unoptimized profiles. This also applies to release builds made inside the shell.
+
+The shell does not include Docker or the zkVM prover toolchains.
 
 ## Building the docker image
 

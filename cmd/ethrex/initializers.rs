@@ -187,6 +187,9 @@ pub(crate) fn spawn_history_metrics_collector(
 
     tracker.spawn(async move {
         loop {
+            if let Some(status) = store.instant_boot_status() {
+                METRICS_DB.set_instant_boot(&status);
+            }
             if let Some(stats) = store.storage_stats() {
                 METRICS_DB.set_history_cache(
                     stats.block_cache_usage_bytes,
@@ -322,7 +325,17 @@ pub fn open_store_with_backend(
                     .filter(|v| !v.is_empty())
             });
         crate::labs_self_heal::normalize_storage_backend_name(requested_raw)?;
-        Store::new_with_config(datadir, EngineType::EthrexDbPureRust, config)
+        #[cfg(not(feature = "ethrexdb"))]
+        return Err(StoreError::Custom(format!(
+            "this binary was built without the `ethrexdb` feature, so it can only use an in-memory database, not {}",
+            datadir.display()
+        )));
+        #[cfg(feature = "ethrexdb")]
+        {
+            // Whatever wants to use it: a node, an L2 or an import.
+            crate::verification::refuse_failed(datadir)?;
+            Store::new_with_config(datadir, EngineType::EthrexDbPureRust, config)
+        }
     }
 }
 
@@ -435,7 +448,8 @@ async fn init_rpc_api_with_prebound(
         init_datadir(datadir);
     }
 
-    let syncmode = if opts.dev {
+    // Snap sync may not replace a database under verification, which needs blocks to go on.
+    let syncmode = if opts.dev || store.verification_gate().protects_database() {
         &SyncMode::Full
     } else {
         &opts.syncmode
@@ -475,7 +489,14 @@ async fn init_rpc_api_with_prebound(
     #[cfg(not(feature = "quote"))]
     let quotes = Default::default();
     #[cfg(feature = "quote")]
-    let quotes = (opts.quote_any || !opts.quote_pairs.is_empty()).then(|| {
+    // Keep subscriptions, maker requests and quotes for blocks being built
+    // off for the entire lifetime of an Instant Boot follower.
+    let quotes = if !opts.quote_any && opts.quote_pairs.is_empty() {
+        None
+    } else if store.follower_stop_signal().is_some() {
+        warn!("An Instant Boot follower has no quotes");
+        None
+    } else {
         let new = if opts.quote_any {
             ethrex_quote_engine::QuoteEngine::for_any_token
         } else {
@@ -483,12 +504,23 @@ async fn init_rpc_api_with_prebound(
         };
         let engine = Arc::new(new(store.clone(), &opts.quote_pairs));
         tracker.spawn(Arc::clone(&engine).run(cancel_token.clone()));
+        // Never hand these to the RPC server: they tell what is in a block before it is proposed.
+        if let Some(blocks) = blockchain.follow_built_blocks() {
+            let building = ethrex_quote_engine::BuildingQuotes::new(Arc::clone(&engine));
+            tracker.spawn(Arc::new(building).run(blocks, cancel_token.clone()));
+        }
+        if let Some(url) = opts.quote_euclid.clone() {
+            match ethrex_rpc::Euclid::new(url, tokio::runtime::Handle::current()) {
+                Ok(euclid) => engine.ask_maker(Box::new(euclid)),
+                Err(error) => warn!(%error, "Euclid is off"),
+            }
+        }
         if let Some(url) = opts.quote_makers.clone() {
             let engine = Arc::clone(&engine);
             tracker.spawn(ethrex_rpc::follow_makers(engine, url, cancel_token.clone()));
         }
-        engine
-    });
+        Some(engine)
+    };
 
     let (http_addr, authrpc_addr, ws_addr) = match prebound.as_ref() {
         Some(p) => (p.http_addr, p.authrpc_addr, p.ws_addr),
@@ -1772,17 +1804,77 @@ pub async fn init_l1(
     P2PContext,
     &'static str,
 )> {
+    eyre::ensure!(
+        !(opts.dev && opts.verify_database),
+        "--verify-database cannot be used with --dev: that chain only goes on when this node builds, which an unverified node does not"
+    );
     let network = get_network(&opts);
     // Validate genesis ONCE up front and derive `datadir` strictly from that validated genesis so
     // a transient read/decode failure on a custom `--network <path>` can never collapse
     // `datadir_suffix()` to `None`.
     let genesis = network.get_genesis()?;
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    if let Some(settings) = opts.instant_boot.clone() {
+        eyre::ensure!(
+            !opts.dev
+                && !opts.skip_genesis_validation
+                && opts.ethrexdb_config.code_slab != Some(false)
+                && std::env::var_os("ETHREXDB_CODE_SLAB").is_none_or(|v| v.to_str().is_some_and(
+                    |s| matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "" | "1" | "true" | "on"
+                    )
+                ))
+                && opts.ethrexdb_config.code_slab_path.is_none()
+                && std::env::var_os("ETHREXDB_CODE_SLAB_PATH").is_none(),
+            "Instant Boot requires validated L1 genesis and a managed slab"
+        );
+        let suffix = crate::cli::compute_effective_datadir_with_genesis(
+            Path::new(""),
+            &network,
+            &genesis,
+            false,
+        );
+        let epoch =
+            crate::labs_self_heal::requested_data_epoch_from_env_or_config(&opts.self_heal_config)?;
+        let initial = genesis.clone();
+        let (base, follower) = tokio::task::spawn_blocking(move || {
+            ethrex_clone::instant::prepare(&settings, initial, epoch, &suffix)
+        })
+        .await?
+        .map_err(|e| eyre::eyre!("{e:#}"))?;
+        opts.datadir = base;
+        opts.ethrexdb_config.follower = Some(follower);
+        opts.syncmode = SyncMode::Full;
+    }
+    // From here on it is a node with snap sync, that may find its datadir filled below.
+    #[cfg_attr(
+        not(all(feature = "ethrexdb", target_os = "linux")),
+        allow(unused_variables)
+    )]
+    let mut auto_sync = opts.syncmode == SyncMode::Auto;
+    if auto_sync {
+        opts.syncmode = SyncMode::Snap;
+    }
     let datadir = crate::cli::compute_effective_datadir_with_genesis(
         &opts.datadir,
         &network,
         &genesis,
         opts.dev,
     );
+
+    // First of all, so that no error loses it. An old datadir that is moved here is looked at below.
+    #[cfg(feature = "ethrexdb")]
+    if opts.verify_database && !is_memory_datadir(&datadir) {
+        crate::verification::request_with_lock(&datadir)?;
+    }
+    #[cfg(feature = "ethrexdb")]
+    if !opts.dev && !is_memory_datadir(&datadir) && crate::verification::needs_snap_sync(&datadir)?
+    {
+        // Whatever the settings say: no other state is here, and no snapshot is tried again.
+        opts.syncmode = SyncMode::Snap;
+        auto_sync = false;
+    }
 
     raise_fd_limit()?;
 
@@ -1842,6 +1934,19 @@ pub async fn init_l1(
     // `migrate_datadir_if_needed` skip migrating an existing unsuffixed database).
     if !is_memory_datadir(&datadir) && opts.datadir != datadir && opts.datadir.exists() {
         let _base_migration_lock = crate::labs_self_heal::DatadirLock::try_acquire(&opts.datadir)?;
+        // The migration moves everything, so the request goes along. A database that stays is not the one of
+        // this start.
+        #[cfg(feature = "ethrexdb")]
+        if opts.verify_database
+            && assess_legacy_datadir_migration_readonly(
+                &opts.datadir,
+                &datadir,
+                Some(genesis.config.chain_id),
+                opts.no_migrate,
+            )?
+        {
+            crate::verification::request_if_needed(&opts.datadir)?;
+        }
         migrate_datadir_if_needed_with_chain_id(
             &opts.datadir,
             &datadir,
@@ -1868,6 +1973,29 @@ pub async fn init_l1(
     } else {
         None
     };
+
+    // Again, as another process may have held the lock until now.
+    if !is_memory_datadir(&datadir) {
+        refuse_half_a_database(&datadir)?;
+    }
+
+    // A start that was asked for it and failed before the record was there counts like the option.
+    #[cfg(feature = "ethrexdb")]
+    if !is_memory_datadir(&datadir)
+        && ethrex_storage::verification::Verification::is_requested(&datadir)?
+    {
+        eyre::ensure!(
+            !opts.dev,
+            "the database in {} waits for its verification, which --dev cannot do",
+            datadir.display()
+        );
+        opts.verify_database = true;
+    }
+    // Before anything else can fail or change.
+    #[cfg(feature = "ethrexdb")]
+    let had_blocks = opts.verify_database
+        && !is_memory_datadir(&datadir)
+        && crate::verification::request_if_needed(&datadir)?;
 
     display_chain_initialization(&genesis);
     debug!("Preloading KZG trusted setup");
@@ -1928,7 +2056,8 @@ pub async fn init_l1(
     }
     ethrex_storage::validate_ethrexdb_io_config(&opts.ethrexdb_config)?;
 
-    let storage_policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
+    #[cfg_attr(not(feature = "ethrexdb"), allow(unused_mut))]
+    let mut storage_policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
         &datadir,
         is_memory_datadir(&datadir),
         opts.storage_backend
@@ -1937,6 +2066,27 @@ pub async fn init_l1(
         opts.dev,
         &opts.self_heal_config,
     )?;
+    // A healthy start clears the count of failed ones, also if this one may not reset anything.
+    let counts_boot_failures = storage_policy.auto_reset_on_corrupt;
+    // Not even the start that asks for the verification may delete the database, before that is on
+    // record.
+    #[cfg(feature = "ethrexdb")]
+    if opts.verify_database
+        && !is_memory_datadir(&datadir)
+        && ethrex_storage::verification::Verification::read(&datadir)?.is_none()
+    {
+        storage_policy.auto_reset_on_corrupt = false;
+        storage_policy.auto_reset_on_mismatch = false;
+    }
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    if opts.instant_boot.is_some() {
+        eyre::ensure!(
+            storage_policy.backend == "ethrexdb-pure"
+                && !storage_policy.auto_reset_on_corrupt
+                && !storage_policy.auto_reset_on_mismatch,
+            "Instant Boot requires ethrexdb-pure without automatic resets"
+        );
+    }
     let requested_backend = storage_policy.backend;
     let requested_epoch = storage_policy.data_epoch.clone();
     let auto_reset_on_mismatch = storage_policy.auto_reset_on_mismatch;
@@ -1977,22 +2127,25 @@ pub async fn init_l1(
     // history metadata lookups when a wipe is pending, while ALWAYS validating configured I/O
     // capabilities, external CodeSlab headers/locks, `.cidx`/`.cidx.tmp` index paths, and
     // identity collisions BEFORE any destructive deletion occurs.
-    let pending_pre_open_wipe = if !is_memory_datadir(&datadir) {
-        matches!(
-            crate::labs_self_heal::assess_datadir_transition_readonly(
-                &datadir,
-                &storage_policy,
-                Some(&expected_identity),
-                opts.skip_genesis_validation,
-            )?,
+    let assessment = if is_memory_datadir(&datadir) {
+        None
+    } else {
+        Some(crate::labs_self_heal::assess_datadir_transition_readonly(
+            &datadir,
+            &storage_policy,
+            Some(&expected_identity),
+            opts.skip_genesis_validation,
+        )?)
+    };
+    let pending_pre_open_wipe = matches!(
+        assessment,
+        Some(
             crate::labs_self_heal::DatadirTransitionAssessment::PendingReset {
                 pre_open_wipe: true,
                 ..
             }
         )
-    } else {
-        false
-    };
+    );
     if crate::labs_self_heal::is_ethrexdb_backend(requested_backend) && !is_memory_datadir(&datadir)
     {
         ethrex_storage::probe_ethrexdb_io_capabilities_with_config_opts(
@@ -2186,6 +2339,43 @@ pub async fn init_l1(
         drop((udp_probe, tcp_probe));
     }
 
+    // All settings are valid and the ports are free, so nothing silly can fail after a download.
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    let (storage_policy, requested_epoch) = if crate::auto_sync::bootstrap(
+        auto_sync,
+        &opts,
+        &datadir,
+        &genesis,
+        assessment.as_ref(),
+        datadir_lock.as_ref(),
+    )
+    .await?
+    {
+        // What the datadir holds now decides over the data epoch.
+        let policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
+            &datadir,
+            false,
+            opts.storage_backend
+                .map(crate::cli::StorageBackendArg::as_str),
+            &opts.syncmode,
+            opts.dev,
+            &opts.self_heal_config,
+        )?;
+        let epoch = policy.data_epoch.clone();
+        (policy, epoch)
+    } else {
+        (storage_policy, requested_epoch)
+    };
+
+    #[cfg(feature = "ethrexdb")]
+    if let Some(ref lock) = datadir_lock {
+        crate::verification::discard_failed(
+            lock,
+            requested_backend,
+            requested_epoch.as_deref(),
+            &expected_identity,
+        )?;
+    }
     let prepare_outcome = if let Some(ref lock) = datadir_lock {
         crate::labs_self_heal::prepare_datadir_for_l1_policy_checked(
             lock,
@@ -2316,7 +2506,13 @@ pub async fn init_l1(
                 "{err}. The database may be in an inconsistent state. Please erase your DB by running `ethrex removedb` and restart node to resync."
             ));
         }
-        Err(error) => return Err(eyre::eyre!("Failed to create Store: {error}")),
+        Err(error) => {
+            #[cfg(feature = "ethrexdb")]
+            if !matches!(error, StoreError::IncompatibleChainConfig) {
+                crate::verification::blame_snapshot(&datadir, None, &error.to_string());
+            }
+            return Err(eyre::eyre!("Failed to create Store: {error}"));
+        }
     };
 
     // Validate cross-DB genesis compatibility BEFORE stamping validated metadata or evaluating
@@ -2426,6 +2622,12 @@ pub async fn init_l1(
             })?;
     }
 
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    eyre::ensure!(
+        opts.instant_boot.is_none() || store.follower_stop_signal().is_some(),
+        "Instant Boot requires the gated page reader"
+    );
+
     // Complete non-DB configuration/resource initialization (`set_sync_block`, `Blockchain::new`,
     // thread-pool & mempool allocation) BEFORE arming `record_in_flight_boot` so invalid test
     // env vars or resource/config panics can never increment the crash-loop counter.
@@ -2459,7 +2661,20 @@ pub async fn init_l1(
 
     blockchain.warm_up_for_execution();
 
-    let effective_syncmode = if opts.dev {
+    // Before the recovery, which can go back to genesis and hide that there were blocks. And before the
+    // start counts as one that may fail: trouble with the record is no reason to reset the database.
+    if opts.verify_database {
+        #[cfg(feature = "ethrexdb")]
+        // An Instant Boot follower downloads its state, and has it verified like any other download.
+        if !is_memory_datadir(&datadir) && store.follower_stop_signal().is_none() {
+            crate::verification::verify_existing(&store, &datadir, had_blocks).await?;
+        }
+        #[cfg(not(feature = "ethrexdb"))]
+        eyre::bail!("--verify-database needs a binary built with the `ethrexdb` feature");
+    }
+
+    // As in `init_rpc_api`.
+    let effective_syncmode = if opts.dev || store.verification_gate().protects_database() {
         SyncMode::Full
     } else {
         opts.syncmode.clone()
@@ -2484,6 +2699,7 @@ pub async fn init_l1(
     // operational DB read error here (in either Full or Snap mode) can never increment the
     // crash-loop counter without protected restoration, and reuse the result during regeneration.
     let snap_recovery_in_progress = store.is_snap_recovery_in_progress()?;
+
     let should_generate_fkv = effective_syncmode == SyncMode::Full && !snap_recovery_in_progress;
 
     // Record this validated boot in flight strictly right before genuine DB recovery work
@@ -2525,6 +2741,8 @@ pub async fn init_l1(
         {
             crate::labs_self_heal::restore_boot_failure_state(lock, &prior_boot_state);
         }
+        #[cfg(feature = "ethrexdb")]
+        crate::verification::blame_snapshot(&datadir, Some(&store), &format!("{err:#}"));
         return Err(err);
     }
     let reconcile_duration_ms = reconcile_started.elapsed().as_millis() as u64;
@@ -2634,6 +2852,31 @@ pub async fn init_l1(
     let tracker = TaskTracker::new();
 
     let cancel_token = tokio_util::sync::CancellationToken::new();
+    if let Some(stop) = store.follower_stop_signal() {
+        let shutdown = cancel_token.clone();
+        spawn_fatal(
+            &tracker,
+            cancel_token.clone(),
+            "Instant Boot follower",
+            async move {
+                tokio::select! {
+                    _ = stop.notified() => Err("validation failed on unverified state"),
+                    _ = shutdown.cancelled() => Ok(()),
+                }
+            },
+        );
+    }
+
+    #[cfg(feature = "ethrexdb")]
+    if !is_memory_datadir(&datadir) {
+        let check = crate::verification::run(store.clone(), cancel_token.clone());
+        spawn_fatal(
+            &tracker,
+            cancel_token.clone(),
+            "Verification of the database",
+            check,
+        );
+    }
 
     let p2p_context = P2PContext::new(
         local_p2p_node.clone(),
@@ -2739,7 +2982,7 @@ pub async fn init_l1(
     // Clear the boot-failure crash-loop counter once the node stays healthy for 60s OR completes
     // a real canonical FCU commit (strictly observing committed canonical epoch advancement
     // captured before RPC/P2P startup, never sync-request or diagnostic notifications).
-    if !is_memory_datadir(&datadir) && auto_reset_on_corrupt {
+    if !is_memory_datadir(&datadir) && counts_boot_failures {
         let health_datadir = datadir.clone();
         let health_cancel = cancel_token.clone();
         tracker.spawn(async move {
@@ -3042,21 +3285,10 @@ pub(crate) fn assess_legacy_datadir_migration_prelock(
 ) -> Result<bool, StoreError> {
     use ethrex_storage::MigratingDbState;
 
+    refuse_half_a_database(base_datadir)?;
+    refuse_half_a_database(network_datadir)?;
     if base_datadir == network_datadir {
         return Ok(false);
-    }
-    let migration_marker = base_datadir.join(MIGRATION_MARKER_FILENAME);
-    if migration_marker.try_exists().map_err(|e| {
-        StoreError::Custom(format!(
-            "failed to stat migration marker {}: {e}",
-            migration_marker.display()
-        ))
-    })? {
-        return Err(StoreError::Custom(format!(
-            "interrupted datadir migration marker {} exists; resolve or finish moving database files into {} before restarting",
-            migration_marker.display(),
-            network_datadir.display()
-        )));
     }
     let Some(network_dir_name) = network_datadir.file_name().and_then(|n| n.to_str()) else {
         return Err(StoreError::Custom(format!(
@@ -3209,7 +3441,54 @@ pub fn migrate_datadir_if_needed(
     }
 }
 
-const MIGRATION_MARKER_FILENAME: &str = ".ethrex_migration_in_progress";
+pub(crate) const MIGRATION_MARKER_FILENAME: &str = ".ethrex_migration_in_progress";
+
+/// Files that belong to a database, such as the request for its verification, can still be in the other
+/// directory if its migration was interrupted. So neither half is used.
+fn refuse_half_a_database(datadir: &Path) -> Result<(), StoreError> {
+    let marker = interrupted_migration(datadir).map_err(|err| {
+        StoreError::Custom(format!(
+            "failed to look for the marker of a migration of {}: {err}",
+            datadir.display()
+        ))
+    })?;
+    match marker {
+        Some(marker) => Err(StoreError::Custom(format!(
+            "interrupted datadir migration marker {} exists; resolve it or finish moving the database files next to it into the directory that it names before restarting",
+            marker.display()
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// An L2 does not do the checks that a downloaded state needs, or that `--verify-database` asks for. So it
+/// leaves such a database alone until an L1 node has done them.
+pub(crate) fn refuse_database_under_verification(datadir: &Path) -> Result<(), StoreError> {
+    if ethrex_storage::verification::Verification::is_unverified(datadir)? {
+        return Err(StoreError::Custom(format!(
+            "the database in {} is not verified yet, or failed that. An L2 neither uses nor deletes it. `ethrex removedb` deletes it",
+            datadir.display()
+        )));
+    }
+    refuse_half_a_database(datadir)
+}
+
+/// The marker of an interrupted migration out of this datadir, or into it from the directory above.
+pub(crate) fn interrupted_migration(datadir: &Path) -> std::io::Result<Option<PathBuf>> {
+    let own = datadir.join(MIGRATION_MARKER_FILENAME);
+    if own.try_exists()? {
+        return Ok(Some(own));
+    }
+    // A relative path need not name the directory above. One that does not exist yet has one too.
+    let datadir = datadir
+        .canonicalize()
+        .or_else(|_| std::path::absolute(datadir))?;
+    let Some(above) = datadir.parent() else {
+        return Ok(None);
+    };
+    let marker = above.join(MIGRATION_MARKER_FILENAME);
+    Ok(marker.try_exists()?.then_some(marker))
+}
 
 fn is_network_datadir_suffix_name(name: &str) -> bool {
     Network::all_datadir_suffixes().contains(&name)
@@ -3796,6 +4075,9 @@ async fn regenerate_head_state_inner(
                     "EthrexDB startup replay failed; rewinding chain history canonical pointers to EthrexDB durable head so the CL can replay cleanly"
                 );
                 store.reconcile_v2_head_on_startup(true)?;
+                // If the replay failed in an unclear way, the databases agree again on disk, but
+                // this store would refuse to work with them.
+                store.check_writes_determinate()?;
                 return Ok(());
             }
             return Err(err.into());
@@ -4695,6 +4977,34 @@ async fn initialized_destination_takes_precedence_over_a_legacy_base() {
     drop(store);
     std::fs::write(base.path().join("CURRENT"), b"MANIFEST-000001\n").unwrap();
     assert!(!assess_legacy_datadir_migration_prelock(base.path(), &dest, false).unwrap());
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn half_a_migrated_database_is_not_used_from_either_side() {
+    let base = tempfile::tempdir().unwrap();
+    let half = base.path().join("mainnet");
+    std::fs::create_dir(&half).unwrap();
+    let assess = |base: &Path| {
+        assess_legacy_datadir_migration_prelock(base, &base.join("mainnet"), true)
+            .map_err(|err| err.to_string())
+    };
+    assert!(!assess(&half).unwrap());
+    std::fs::write(
+        base.path().join(MIGRATION_MARKER_FILENAME),
+        "target=mainnet\n",
+    )
+    .unwrap();
+    for base in [base.path(), &half, &half.join(".")] {
+        assert!(assess(base).unwrap_err().contains("interrupted"));
+    }
+    // Two levels below, it is another database.
+    assert!(!assess(&half.join("deeper")).unwrap());
+    // The other way round: the database that this would use was being moved further down.
+    let marker = base.path().join(MIGRATION_MARKER_FILENAME);
+    std::fs::rename(marker, half.join(MIGRATION_MARKER_FILENAME)).unwrap();
+    assert!(assess(base.path()).unwrap_err().contains("interrupted"));
 }
 
 #[cfg(test)]

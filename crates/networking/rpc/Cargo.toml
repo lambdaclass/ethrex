@@ -91,7 +91,11 @@ redundant_clone = "warn"
 # Serves `quote_*`: swap quotes from the node's own pools.
 quote = ["dep:ethrex-quote-engine"]
 jemalloc_profiling = ["dep:jemalloc_pprof"]
-c-kzg = ["ethrex-common/c-kzg", "ethrex-crypto/c-kzg"]
+c-kzg = [
+  "ethrex-blockchain/c-kzg",
+  "ethrex-common/c-kzg",
+  "ethrex-crypto/c-kzg",
+]
 # Exposes the `test_utils` module (test scaffolding) to other crates' test
 # builds. Off by default so it is excluded from the published library.
 test-utils = []

@@ -89,28 +89,37 @@ pub mod error;
 pub mod failpoint;
 #[cfg(all(test, feature = "ethrexdb"))]
 mod history_scale_tests;
+#[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+pub mod instant;
 pub mod integrity;
 pub mod journal;
 mod layering;
 #[cfg(feature = "ethrexdb")]
 pub mod merkle_audit;
 pub mod migrations;
+pub mod offline_import;
 mod recent_headers;
 pub mod reorg_marker;
+#[cfg(feature = "ethrexdb")]
+pub mod repack;
 pub mod rlp;
+pub mod slot_hashes;
 pub mod speculative_block;
 pub mod store;
 pub mod trie;
 pub mod trie_handoff;
 pub mod utils;
+pub mod verification;
 pub mod witness_cache;
 
 pub use api::{SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe, StorageStats};
 pub use backend::pure_rust_history::{
-    CHAIN_HISTORY_SUBDIR, PureRustHistoryHealth, TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR,
-    inspect_pure_rust_history_readonly, is_pure_rust_history_init_dirname,
+    CHAIN_HISTORY_SUBDIR, PureRustHistoryHealth, TAINT_FILENAME as HISTORY_TAINT_FILENAME,
+    TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR, inspect_pure_rust_history_readonly,
+    is_pure_rust_history_init_dirname, is_pure_rust_history_snapshot_file,
     validate_pure_rust_history_dir_for_wipe, validate_pure_rust_history_dir_readonly,
-    validate_pure_rust_init_staging_readonly,
+    validate_pure_rust_init_staging_readonly, verify_pure_rust_history_readonly,
+    verify_pure_rust_history_unless,
 };
 pub use backend::read_only::ReadOnlyBackend;
 #[cfg(feature = "ethrexdb")]
@@ -126,19 +135,20 @@ pub use store::{
     EngineType, EthrexDbConfig, EthrexDbIoBackend, FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES,
     FLAT_STATE_CACHE_MIN_MEMORY_BYTES, FlatStateCacheBudget, HistoryLockGuard, HostMemoryInfo,
     InlineMerkleV2CapacityRelief, LockedManagedSlab, MAX_TRIE_NODE_RLP_BYTES, MigratingDbState,
-    PersistStats, PersistStatsSnapshot, PersistTelemetryHooks, SpeculativeCodeWarm,
-    SpeculativeCodeWarmOutcome, StateView, Store, StoreConfig, TrieReadContext,
-    TryStateViewOutcome, UpdateBatch, V2StartupReconcileOutcome, VerifiedAccountBatchItem,
-    VerifiedAccountLookup, VerifiedBatchOutcome, VerifiedNodeCache, VerifiedSlotBatchItem,
-    VerifiedSlotLookup, VerifiedStorageOwner, acquire_history_lock_guard, code_cache_size_for,
-    detected_memory_limit_bytes, encode_code, ethrexdb_flat_state_cache_budget_for,
-    flat_state_cache_budget_for, has_canonical_block_1_body_read_only, has_valid_db, hash_address,
-    hash_key, host_memory_info, inspect_datadir_layout, inspect_db_identity_read_only,
-    inspect_db_schema_version_read_only, inspect_history_identity_components_read_only,
-    inspect_history_identity_ignoring_schema_file, inspect_migrating_db_state,
-    is_rocksdb_artifact_filename, is_rocksdb_structural_remnant_error, mentions_exact_lock_path,
-    mentions_lock_status_text, read_chain_id_from_db, read_datadir_regular_file_safe,
-    thread_trie_root_wait_us, try_read_chain_id_from_db, validate_history_genesis_header_read_only,
+    PersistStats, PersistStatsSnapshot, PersistTelemetryHooks, REPLACEMENT_BEGUN,
+    STORAGE_META_FILENAME, SpeculativeCodeWarm, SpeculativeCodeWarmOutcome, StateView, Store,
+    StoreConfig, TrieReadContext, TryStateViewOutcome, UpdateBatch, V2StartupReconcileOutcome,
+    VerifiedAccountBatchItem, VerifiedAccountLookup, VerifiedBatchOutcome, VerifiedNodeCache,
+    VerifiedSlotBatchItem, VerifiedSlotLookup, VerifiedStorageOwner, acquire_history_lock_guard,
+    code_cache_size_for, detected_memory_limit_bytes, encode_code,
+    ethrexdb_flat_state_cache_budget_for, flat_state_cache_budget_for,
+    has_canonical_block_1_body_read_only, has_valid_db, hash_address, hash_key, host_memory_info,
+    inspect_datadir_layout, inspect_db_identity_read_only, inspect_db_schema_version_read_only,
+    inspect_history_identity_components_read_only, inspect_history_identity_ignoring_schema_file,
+    inspect_migrating_db_state, is_rocksdb_artifact_filename, is_rocksdb_structural_remnant_error,
+    mentions_exact_lock_path, mentions_local_failure, mentions_lock_status_text,
+    read_chain_id_from_db, read_datadir_regular_file_safe, thread_trie_root_wait_us,
+    try_read_chain_id_from_db, validate_history_genesis_header_read_only,
     validate_v2_reconcile_head_read_only, verify_datadir_child_no_symlink,
     verify_dir_path_no_symlink, verify_ethrexdb_head_ancestry_at_latest_read_only,
     verify_ethrexdb_head_ancestry_read_only, verify_pgo_seed_db_read_only,
@@ -452,6 +462,12 @@ pub fn configured_external_code_slab_paths_with_config_opts(
         let _ = (datadir, cfg, skip_persisted);
         Ok(Vec::new())
     }
+}
+
+/// Whether the environment or the config file turns the bytecode file off.
+#[cfg(feature = "ethrexdb")]
+pub fn is_code_slab_disabled(config: &EthrexDbConfig) -> Result<bool, error::StoreError> {
+    backend::ethrexdb_hybrid::is_code_slab_disabled(config)
 }
 
 /// Returns configured external CodeSlab paths (`ETHREXDB_CODE_SLAB_PATH` / `[storage.ethrexdb]`)

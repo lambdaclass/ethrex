@@ -67,6 +67,8 @@ mod connection;
 pub mod debug;
 pub mod engine;
 mod eth;
+#[cfg(feature = "quote")]
+mod euclid;
 #[cfg(unix)]
 pub mod ipc;
 #[cfg(not(unix))]
@@ -92,6 +94,8 @@ pub mod types;
 pub mod utils;
 pub use cache::RpcResultCache;
 pub use clients::{EngineClient, EthClient};
+#[cfg(feature = "quote")]
+pub use euclid::Euclid;
 #[cfg(feature = "quote")]
 pub use makers::follow_makers;
 

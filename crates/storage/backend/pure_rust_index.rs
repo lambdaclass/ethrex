@@ -1428,9 +1428,22 @@ pub(super) struct SstReaderPool {
     fds: Mutex<LruCache<u64, Arc<File>>>,
     loaded: RwLock<LoadedSsts>,
     blocks: Mutex<SstBlockCache>,
+    /// The files are not trusted: insist on the order and sizes that the writer produces, so
+    /// that reading a file costs no more than its length suggests.
+    strict: bool,
 }
 
+/// Largest data block in a strict pool. The writer starts a new block after 16 KiB, and keys and
+/// inline values are short.
+const MAX_STRICT_BLOCK_BYTES: u32 = 1024 * 1024;
+
 impl SstReaderPool {
+    /// Refuse files whose blocks or rows repeat, overlap, are out of order or are oversized.
+    pub(super) fn strict(mut self) -> Self {
+        self.strict = true;
+        self
+    }
+
     pub(super) fn new(history_dir: HistoryDirHandle, block_cache_bytes: usize) -> Self {
         Self {
             history_dir,
@@ -1439,6 +1452,7 @@ impl SstReaderPool {
             )),
             loaded: RwLock::new(LoadedSsts::default()),
             blocks: Mutex::new(SstBlockCache::new(block_cache_bytes)),
+            strict: false,
         }
     }
 
@@ -1544,6 +1558,17 @@ impl SstReaderPool {
                     meta.sst_id, footer.data_end_offset
                 )));
             }
+            if self.strict
+                && (len > MAX_STRICT_BLOCK_BYTES
+                    || blocks.last().is_some_and(|last: &BlockIndexEntry| {
+                        offset < last.offset + u64::from(last.len) || first_key <= last.first_key
+                    }))
+            {
+                return Err(StoreError::Custom(format!(
+                    "sparse index in idx-{:06}.sst is repeated, out of order or oversized",
+                    meta.sst_id
+                )));
+            }
             blocks.push(BlockIndexEntry {
                 first_key,
                 offset,
@@ -1598,6 +1623,12 @@ impl SstReaderPool {
             ))
         })?;
         let decoded = decode_data_block(&raw, meta.sst_id)?;
+        if self.strict && !decoded.is_sorted_by(|(left, _), (right, _)| left < right) {
+            return Err(StoreError::Custom(format!(
+                "rows in idx-{:06}.sst are repeated or out of order",
+                meta.sst_id
+            )));
+        }
         let approx = block_approx_bytes(&decoded);
         let arc = Arc::new(decoded);
         if fill_cache {

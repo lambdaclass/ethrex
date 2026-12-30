@@ -90,6 +90,9 @@ pub enum SyncMode {
     #[default]
     Full,
     Snap,
+    /// Decided when a node starts: a signed snapshot for a fresh datadir, or snap sync. Whatever
+    /// still sees this value treats it as [`Self::Snap`].
+    Auto,
     /// Instant Sync: validate live tip statelessly from verified execution witnesses while
     /// background Snap Sync builds full local storage and hands off atomically.
     Witness,
@@ -2091,6 +2094,18 @@ impl SyncError {
             second
         } else {
             first
+        }
+    }
+
+    /// The most severe error of `results`, if any. See [`Self::more_severe`].
+    pub(crate) fn worst(results: impl IntoIterator<Item = Result<(), Self>>) -> Result<(), Self> {
+        match results
+            .into_iter()
+            .filter_map(Result::err)
+            .reduce(Self::more_severe)
+        {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 

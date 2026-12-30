@@ -240,6 +240,8 @@ pub struct IntegrityOptions {
     pub workers: usize,
     /// How often to log progress. `None` disables progress output.
     pub progress_interval: Option<Duration>,
+    /// Ends the scan of the chain with an error once it is set.
+    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Default for IntegrityOptions {
@@ -258,6 +260,7 @@ impl Default for IntegrityOptions {
                 .unwrap_or(4)
                 .min(16),
             progress_interval: Some(Duration::from_secs(10)),
+            stop: None,
         }
     }
 }
@@ -516,6 +519,21 @@ fn check_backend(
         ));
         report.timings.push(("state audit", took));
     }
+    Ok(report)
+}
+
+/// Checks the chain and reads every history record while blocks go on. Each record has a checksum.
+pub(crate) fn check_live(
+    backend: &dyn crate::api::StorageBackend,
+    opts: &IntegrityOptions,
+) -> Result<IntegrityReport, StoreError> {
+    // The state on disk is behind the executed one. Its block is in the history before it is on disk,
+    // so a view that is taken afterwards has it.
+    let durable = backend.inline_merkle_v2_durable_head_block();
+    let view = backend.begin_snapshot_read()?;
+    let report = check_snapshot(view.as_ref(), opts, durable)?;
+    drop(view);
+    backend.scrub_history_records()?;
     Ok(report)
 }
 
@@ -1681,6 +1699,11 @@ fn scan_chain(
     let started = Instant::now();
     let mut last_log = Instant::now();
     for number in from..=to {
+        if let Some(stop) = &opts.stop
+            && stop.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(StoreError::Custom("the check was stopped".into()));
+        }
         bump(&counters.blocks_checked);
         if let Some(interval) = opts.progress_interval
             && last_log.elapsed() >= interval

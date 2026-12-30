@@ -3714,6 +3714,7 @@ dependencies = [
  "clap",
  "directories 5.0.1",
  "ethrex-blockchain",
+ "ethrex-clone",
  "ethrex-common",
  "ethrex-config",
  "ethrex-crypto",
@@ -3738,15 +3739,18 @@ dependencies = [
  "eyre",
  "hex",
  "itertools 0.14.0",
+ "jsonwebtoken",
  "lazy_static",
  "local-ip-address",
  "pprof",
  "rand 0.8.8",
  "rayon",
  "reqwest 0.12.28",
+ "ring",
  "secp256k1 0.30.0",
  "serde",
  "serde_json",
+ "sha2",
  "spawned-concurrency",
  "spawned-rt",
  "tempfile",
@@ -3840,6 +3844,37 @@ dependencies = [
  "ethrex-crypto",
  "ethrex-levm",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "ethrex-clone"
+version = "35.0.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "crc32c",
+ "ethrex-common",
+ "ethrex-crypto",
+ "ethrex-rlp",
+ "ethrex-storage",
+ "ethrexdb",
+ "hex",
+ "hmac",
+ "pem",
+ "quick-xml",
+ "rayon",
+ "reqwest 0.12.28",
+ "ring",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2",
+ "snap",
+ "tempfile",
+ "tokio",
+ "url",
+ "zstd",
 ]
 
 [[package]]
@@ -3979,11 +4014,13 @@ dependencies = [
  "ethrex-crypto",
  "ethrex-storage",
  "ethrex-vm",
+ "pprof",
  "rayon",
  "secp256k1 0.30.0",
  "serde",
  "serde_json",
  "tempfile",
+ "tikv-jemallocator",
  "tokio",
 ]
 
@@ -4340,12 +4377,14 @@ name = "ethrex-quote-engine"
 version = "35.0.0"
 dependencies = [
  "arc-swap",
+ "axum 0.8.9",
  "bytes",
  "ethrex-blockchain",
  "ethrex-common",
  "ethrex-crypto",
  "ethrex-levm",
  "ethrex-quote",
+ "ethrex-rpc",
  "ethrex-storage",
  "ethrex-vm",
  "hex",
@@ -4728,7 +4767,7 @@ dependencies = [
 [[package]]
 name = "ethrexdb"
 version = "0.5.0"
-source = "git+https://github.com/lambdaclass/ethrexdb.git?rev=8ed775f72875b65114c98729aea863f6992a3936#8ed775f72875b65114c98729aea863f6992a3936"
+source = "git+https://github.com/lambdaclass/ethrexdb.git?rev=638c29c68da839c751a332bd169a87edd9342d7e#638c29c68da839c751a332bd169a87edd9342d7e"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -4741,6 +4780,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tiny-keccak",
  "uuid 1.23.0",
+ "zstd",
 ]
 
 [[package]]
@@ -9576,6 +9616,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "958f21e8e7ceb5a1aa7fa87fab28e7c75976e0bfe7e23ff069e0a260f894067d"
 dependencies = [
  "memchr",
+ "serde",
 ]
 
 [[package]]
@@ -15480,4 +15521,32 @@ dependencies = [
  "crc32fast",
  "log",
  "simd-adler32",
+]
+
+[[package]]
+name = "zstd"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "7.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.1+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2942abde77c8e89708627091e1001f664c8f50e4979ca99d0d30a4ee5f40127"
+dependencies = [
+ "cc",
+ "pkg-config",
 ]

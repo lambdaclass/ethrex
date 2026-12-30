@@ -2352,7 +2352,7 @@ async fn handle_new_payload_v1_v2(
 
     // Check for invalid ancestors
     if let Some(status) = validate_ancestors(&block, &context, &mut receiving).await? {
-        return Ok(status);
+        return Ok(status.unless_unverified(&context.storage));
     }
 
     // We have validated ancestors, the parent is correct
@@ -2377,7 +2377,7 @@ async fn handle_new_payload_v1_v2(
         ingress_at,
     )
     .await?;
-    Ok(payload_status)
+    Ok(payload_status.unless_unverified(&context.storage))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3271,6 +3271,12 @@ async fn classify_execution(
             warn!(%block_hash, %block_number, "Database error executing block: {error}");
             Err(RpcErr::Internal(error))
         }
+        // On a state that is not verified, the state may be what is wrong.
+        Err(error) if error.is_invalid_block() && !storage.can_prove_invalidity() => {
+            warn!(%block_hash, %block_number, "Error executing block on an unverified state: {error}");
+            storage.require_verified_invalidity()?;
+            Err(RpcErr::Internal(error.to_string()))
+        }
         // A block already on our canonical chain was validated when it joined it, so a
         // failed re-execution means the parent state we rebuilt for it is wrong, not that
         // the block is. Recording it as bad would make us reject our own canonical chain
@@ -3530,6 +3536,10 @@ fn validate_fork(timestamp: u64, fork: Fork, context: &RpcApiContext) -> Result<
 }
 
 async fn get_payload(payload_id: u64, context: &RpcApiContext) -> Result<PayloadBundle, RpcErr> {
+    context
+        .storage
+        .require_block_production()
+        .map_err(|e| RpcErr::Internal(e.to_string()))?;
     info!(
         id = %format!("{:#018x}", payload_id),
         "Requested payload with"

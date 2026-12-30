@@ -797,14 +797,35 @@ async fn handle_forkchoice(
     version: usize,
     has_payload_attributes: bool,
 ) -> Result<(Option<NewHead>, ForkChoiceResponse), RpcErr> {
-    handle_forkchoice_with_wait_timeout(
+    // On a state that is not verified, the head is applied, but nothing is built on it, also when
+    // the consensus client asks for a payload in every slot.
+    let storage = context.storage.clone();
+    let gate = storage.verification_gate();
+    if gate.is_closed() {
+        // The only word on finality that counts for the gate.
+        gate.set_finalized(fork_choice_state.finalized_block_hash);
+    }
+    let unverified = gate.is_closed();
+    let result = handle_forkchoice_with_wait_timeout(
         fork_choice_state,
         context,
         version,
-        has_payload_attributes,
+        has_payload_attributes && !unverified,
         FORKCHOICE_WAIT_TIMEOUT,
     )
-    .await
+    .await?;
+    // The update may have waited until a snap sync had replaced the state and closed the gate.
+    if unverified || gate.is_closed() {
+        let (_, response) = result;
+        return Ok((
+            None,
+            ForkChoiceResponse {
+                payload_status: response.payload_status.unless_unverified(&storage),
+                ..response
+            },
+        ));
+    }
+    Ok(result)
 }
 
 /// [`handle_forkchoice`] waiting at most `wait_timeout`, instead of
@@ -1233,9 +1254,13 @@ fn classify_forkchoice_error(
             error!("Fork choice update failed due to local storage error: {store_err}");
             Err(RpcErr::Internal(store_err.to_string()))
         }
-        InvalidForkChoice::InvalidAncestor(last_valid_hash) => Ok(ForkChoiceErrorAction::Respond(
-            invalid_ancestor_response(storage, last_valid_hash)?,
-        )),
+        InvalidForkChoice::InvalidAncestor(last_valid_hash) => {
+            storage.require_verified_invalidity()?;
+            Ok(ForkChoiceErrorAction::Respond(invalid_ancestor_response(
+                storage,
+                last_valid_hash,
+            )?))
+        }
         // Engine API (paris.md): validation failure on a PoW / pre-merge block MUST set
         // `latestValidHash` to `0x00..00`.
         InvalidForkChoice::PreMergeBlock => {

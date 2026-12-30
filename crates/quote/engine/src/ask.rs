@@ -3,14 +3,15 @@
 //!
 //! Slipstream pools ask their factory for the fee on every swap, and the factory asks a contract
 //! that the exchange can replace. The usual one follows how far the price has moved lately, so
-//! the fee changes with every block even if nobody trades. Fluid pools move with the interest on
+//! the fee changes with every block even if nobody trades. It can also add a tax for transactions
+//! that tip the builder, through a module that is not set on Ethereum (checked on 28 December
+//! 2026). The questions here come without a tip, so quotes would leave such a tax out. Fluid pools move with the interest on
 //! what they lend and borrow, and with a price range that can shift over time.
 
-use crate::QuoteError;
+use crate::{QuoteError, pinned};
 use bytes::Bytes;
-use ethrex_blockchain::vm::StoreVmDatabase;
 use ethrex_common::{
-    Address, U256,
+    Address, H256, U256,
     types::{BlockHeader, GenericTransaction, TxKind},
 };
 use ethrex_crypto::NativeCrypto;
@@ -37,16 +38,26 @@ pub(crate) fn next_header(head: &BlockHeader) -> BlockHeader {
     }
 }
 
+/// Makes more of the same [`NextBlock`], for threads of their own.
+pub(crate) type More<'a> = &'a (dyn Fn() -> Result<NextBlock, QuoteError> + Sync);
+
+/// What contracts read: accounts, and storage slots of theirs. `None` if it cannot be told.
+pub(crate) type Heard = Option<Vec<Read>>;
+/// An account, or a slot of its storage.
+pub(crate) type Read = (Address, Option<H256>);
+
 pub(crate) struct NextBlock {
     vm: Evm,
     header: BlockHeader,
+    /// It comes a slot after its parent.
+    on_time: bool,
+    /// What contracts read, once somebody wants to know. An error if a call did not tell.
+    heard: Option<Result<Vec<Read>, ()>>,
 }
 
 impl NextBlock {
     pub fn after(store: &Store, head: &BlockHeader) -> Result<Self, QuoteError> {
-        let db = StoreVmDatabase::new(store.clone(), head.clone())
-            .map_err(|_| QuoteError::StateUnavailable(head.number))?;
-        Ok(Self::over(db, head))
+        Ok(Self::over(pinned(store, head)?, head))
     }
 
     /// As [`Self::after`], on a state of the block's that may have changes on top.
@@ -54,11 +65,35 @@ impl NextBlock {
         Self {
             vm: Evm::new_for_l1(state, Arc::new(NativeCrypto)),
             header: next_header(head),
+            on_time: true,
+            heard: None,
         }
+    }
+
+    /// The same as in a block that has been built already.
+    pub fn in_block(mut self, header: &BlockHeader) -> Self {
+        self.on_time = self.header.timestamp == header.timestamp;
+        self.header = header.clone();
+        self
+    }
+
+    /// Whether its time is the one that pools were sampled for.
+    pub fn on_time(&self) -> bool {
+        self.on_time
     }
 
     pub fn time(&self) -> u64 {
         self.header.timestamp
+    }
+
+    /// Notes from now on which slots contracts read. It takes a few runs of each call.
+    pub fn listen(&mut self) {
+        self.heard = Some(Ok(Vec::new()));
+    }
+
+    /// The slots read since [`Self::listen`].
+    pub fn heard(&mut self) -> Heard {
+        self.heard.take()?.ok()
     }
 
     /// What a contract answers, or else what it reverts with. `None` if it does neither.
@@ -69,6 +104,17 @@ impl NextBlock {
             gas: Some(GAS),
             ..Default::default()
         };
+        if let Some(heard) = &mut self.heard {
+            match (self.vm.create_access_list(&call, &self.header), &mut *heard) {
+                (Ok((_, list, _)), Ok(heard)) => {
+                    for (account, slots) in list {
+                        heard.push((account, None));
+                        heard.extend(slots.into_iter().map(|slot| (account, Some(slot))));
+                    }
+                }
+                _ => *heard = Err(()),
+            }
+        }
         let done = self
             .vm
             .simulate_tx_from_generic(&call, &self.header, ExecutionGasCap::Lifted);

@@ -423,6 +423,8 @@ impl CLI {
         match &cli.command {
             #[cfg(feature = "fork")]
             Some(Subcommand::Fork(_)) => {}
+            #[cfg(feature = "ethrexdb")]
+            Some(Subcommand::Clone(_)) => {}
             #[cfg(feature = "partial")]
             Some(Subcommand::PartialStatefulNode(psn_cmd)) => {
                 validate_effective_options(&psn_cmd.opts)?;
@@ -448,6 +450,10 @@ impl CLI {
     command(group(clap::ArgGroup::new("quotes").multiple(true).args(["quote_pairs", "quote_any"])))
 )]
 pub struct Options {
+    /// Follow from a signed snapshot without enabling payload production (Linux).
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    #[arg(long, value_name = "SETTINGS_JSON")]
+    pub instant_boot: Option<PathBuf>,
     #[arg(
         long = "network",
         value_name = "GENESIS_FILE_PATH",
@@ -506,8 +512,10 @@ pub struct Options {
         env = "ETHREX_CODE_CACHE_SIZE"
     )]
     pub code_cache_size: Option<u64>,
-    #[arg(long = "syncmode", default_value = "snap", value_name = "SYNC_MODE", value_parser = utils::parse_sync_mode, help = "The way in which the node will sync its state.", long_help = "Can be \"full\", \"snap\", or \"witness\" (Instant Sync: stateless witness validation + background snap sync) with \"snap\" as default value.", help_heading = "P2P options", env = "ETHREX_SYNCMODE")]
+    #[arg(long = "syncmode", default_value = "auto", value_name = "SYNC_MODE", value_parser = utils::parse_sync_mode, help = "The way in which the node will sync its state.", long_help = "Can be \"auto\", \"full\", \"snap\", or \"witness\" (Instant Sync: stateless witness validation + background snap sync), with \"auto\" as default value. \"auto\" starts a fresh node from a signed snapshot if --snapshot.url and --snapshot.key are set and that is clearly faster, and is \"snap\" otherwise.", help_heading = "P2P options", env = "ETHREX_SYNCMODE")]
     pub syncmode: SyncMode,
+    #[command(flatten)]
+    pub snapshot: crate::auto_sync::SnapshotOptions,
     #[arg(
         long = "snap-version",
         default_value = "auto",
@@ -660,6 +668,15 @@ pub struct Options {
         env = "ETHREX_SKIP_GENESIS_VALIDATION"
     )]
     pub skip_genesis_validation: bool,
+    #[arg(
+        long = "verify-database",
+        action = ArgAction::SetTrue,
+        help = "Verify a database that was synced before ethrex did this by itself.",
+        long_help = "Verify a database that was synced before ethrex did this by itself: the state root from accounts and slots alone, all stored hashes, history and bytecode, 64 more blocks, and finality. Until that is done, once, the node answers SYNCING, so a validator on it does not attest. Nothing is deleted: if a check fails, the node stops and does not use the database again. Downloaded databases are always verified.",
+        help_heading = "Node options",
+        env = "ETHREX_VERIFY_DATABASE"
+    )]
+    pub verify_database: bool,
     #[arg(
         long = "no-precompile-cache",
         action = ArgAction::SetTrue,
@@ -828,6 +845,17 @@ pub struct Options {
         env = "ETHREX_QUOTE_MAKERS"
     )]
     pub quote_makers: Option<String>,
+    #[cfg(feature = "quote")]
+    #[arg(
+        long = "quote.euclid",
+        value_name = "URL",
+        requires = "quotes",
+        help = "Where to ask the market maker Euclid for signed orders, for swaps that ask for it. Off unless set.",
+        long_help = "Address of Euclid's service, https://rfq.liquideuclid.com/tycho. For `quote_swap` requests with `requests: true` and a sender, the node looks at the prices there. If they beat the best route, it asks for a signed order, which tells Euclid of the trade, the sender and the recipient, and answers with that if it gives more when tried. Off unless set.",
+        help_heading = "RPC options",
+        env = "ETHREX_QUOTE_EUCLID"
+    )]
+    pub quote_euclid: Option<String>,
     #[arg(
         long = "rpc.gascap",
         default_value_t = ethrex_rpc::DEFAULT_RPC_GAS_CAP,
@@ -1161,6 +1189,8 @@ impl Default for Options {
             quote_any: false,
             #[cfg(feature = "quote")]
             quote_makers: None,
+            #[cfg(feature = "quote")]
+            quote_euclid: None,
             rpc_gas_cap: ethrex_rpc::DEFAULT_RPC_GAS_CAP,
             ws_enabled: false,
             ws_addr: Default::default(),
@@ -1188,10 +1218,13 @@ impl Default for Options {
             network: Default::default(),
             bootnodes: Default::default(),
             datadir: Default::default(),
+            #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+            instant_boot: None,
             storage_backend: None,
             history_cache_size: None,
             code_cache_size: None,
             syncmode: Default::default(),
+            snapshot: Default::default(),
             snap_version: Default::default(),
             history_chain: Default::default(),
             history_transactions: Default::default(),
@@ -1221,6 +1254,7 @@ impl Default for Options {
             precompute_witnesses: false,
             no_migrate: false,
             skip_genesis_validation: false,
+            verify_database: false,
             no_precompile_cache: false,
             no_bal_parallel_exec: false,
             no_bal_prefetch: false,
@@ -1292,6 +1326,7 @@ If a block of a file fails, the head usually stays where it was. A file that ext
         )]
         with_bal: Option<String>,
     },
+    #[cfg(feature = "ethrexdb")]
     #[command(
         name = "pgo-train",
         hide = true,
@@ -1419,6 +1454,28 @@ If a block of a file fails, the head usually stays where it was. A file that ext
         )]
         workers: Option<usize>,
     },
+    #[command(
+        name = "repack-db",
+        about = "Write a smaller copy of the database to a new directory",
+        long_about = "Write a smaller copy of the database to a new directory: denser state pages and \
+                      compressed bytecode. The database is only read. Its node must have stopped \
+                      cleanly. Check the copy with `check-db`, then use it as the datadir. L2 nodes \
+                      are not supported."
+    )]
+    RepackDb {
+        #[arg(
+            value_name = "NEW_DATADIR",
+            help = "Base directory for the copy. The network's folder in it must not exist"
+        )]
+        output: PathBuf,
+        #[arg(
+            long = "leaf-fill",
+            value_name = "FRACTION",
+            default_value_t = 0.95,
+            help = "How full to make state pages. Fuller pages save space and split sooner"
+        )]
+        leaf_fill: f64,
+    },
     #[command(name = "repl", about = "Interactive REPL for Ethereum JSON-RPC")]
     Repl {
         /// JSON-RPC endpoint URL
@@ -1477,6 +1534,9 @@ If a block of a file fails, the head usually stays where it was. A file that ext
         about = "Zero-copy, cryptographically verified Ethereum fork & local simulator (drop-in Anvil replacement)"
     )]
     Fork(crate::fork::ForkCommand),
+    /// Pack, verify or restore an offline EthrexDB snapshot.
+    #[cfg(feature = "ethrexdb")]
+    Clone(ethrex_clone::CloneCommand),
     #[cfg(feature = "partial")]
     #[command(
         name = "partial-stateful-node",
@@ -1486,8 +1546,56 @@ If a block of a file fails, the head usually stays where it was. A file that ext
     PartialStatefulNode(crate::partial::PartialCommand),
 }
 
+/// Run `ethrex clone` with this binary's networks and the data epoch that a new node with these
+/// settings would get.
+#[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+pub fn run_clone(
+    command: ethrex_clone::CloneCommand,
+    self_heal: &crate::config::SelfHealConfig,
+) -> eyre::Result<()> {
+    use crate::labs_self_heal::{
+        requested_data_epoch_from_env_or_config, resolve_l1_storage_policy_with_config,
+    };
+    let (policy_config, epoch_config) = (self_heal.clone(), self_heal.clone());
+    let host = ethrex_clone::Host {
+        network: |name| {
+            let network = Network::from(name);
+            Ok((network.get_genesis()?, network.datadir_suffix()))
+        },
+        data_epoch: Box::new(move |datadir| {
+            let mode = SyncMode::Snap;
+            let policy = resolve_l1_storage_policy_with_config(
+                datadir,
+                false,
+                None,
+                &mode,
+                false,
+                &policy_config,
+            )?;
+            Ok(policy.data_epoch)
+        }),
+        requested_epoch: Box::new(move || {
+            Ok(requested_data_epoch_from_env_or_config(&epoch_config)?)
+        }),
+    };
+    command.run_with(host).map_err(|err| eyre::eyre!("{err:#}"))
+}
+
+/// Other systems have only the commands that need neither.
+#[cfg(all(feature = "ethrexdb", not(target_os = "linux")))]
+pub fn run_clone(
+    command: ethrex_clone::CloneCommand,
+    _self_heal: &crate::config::SelfHealConfig,
+) -> eyre::Result<()> {
+    command.run().map_err(|err| eyre::eyre!("{err:#}"))
+}
+
 impl Subcommand {
     pub async fn run(self, opts: &Options) -> eyre::Result<()> {
+        #[cfg(feature = "ethrexdb")]
+        if let Self::Clone(command) = self {
+            return run_clone(command, &opts.self_heal_config);
+        }
         let network = get_network(opts);
         // For subcommands that touch a network-suffixed datadir, parse and validate `genesis`
         // ONCE up front and derive `effective_datadir` strictly from that validated object BEFORE
@@ -1498,7 +1606,8 @@ impl Subcommand {
             | Subcommand::Import { .. }
             | Subcommand::ImportBench { .. }
             | Subcommand::Export { .. }
-            | Subcommand::CheckDb { .. } => Some(network.get_genesis()?),
+            | Subcommand::CheckDb { .. }
+            | Subcommand::RepackDb { .. } => Some(network.get_genesis()?),
             _ => None,
         };
         let effective_datadir = match validated_genesis.as_ref() {
@@ -1935,6 +2044,7 @@ impl Subcommand {
                 )
                 .await?;
             }
+            #[cfg(feature = "ethrexdb")]
             Subcommand::PgoTrain { dir, chain, phase } => {
                 let genesis = network.get_genesis()?;
                 crate::pgo_train::run_pgo_train(&dir, &chain, genesis, phase).await?;
@@ -2001,6 +2111,14 @@ impl Subcommand {
                 };
                 check_db(&effective_datadir, check_opts).await?;
             }
+            Subcommand::RepackDb { output, leaf_fill } => {
+                // The copy keeps the network's folder, so that `output` works as `--datadir`.
+                let output = match effective_datadir.strip_prefix(&opts.datadir) {
+                    Ok(network_dir) => output.join(network_dir),
+                    Err(_) => output,
+                };
+                repack_db(&effective_datadir, output, leaf_fill).await?;
+            }
             Subcommand::ComputeStateRoot { genesis_path } => {
                 let genesis = Network::from(genesis_path).get_genesis()?;
                 let state_root = genesis.compute_state_root();
@@ -2024,9 +2142,15 @@ impl Subcommand {
             }
             Subcommand::Doctor { .. } => unreachable!("handled before tracing/datadir init"),
             #[cfg(feature = "l2")]
-            Subcommand::L2(command) => command.run(opts.storage_backend).await?,
+            Subcommand::L2(command) => {
+                // Options before the subcommand are not the ones of the L2 node.
+                eyre::ensure!(!opts.verify_database, "--verify-database is for L1 nodes");
+                command.run(opts.storage_backend).await?
+            }
             #[cfg(feature = "fork")]
             Subcommand::Fork(command) => command.run().await?,
+            #[cfg(feature = "ethrexdb")]
+            Subcommand::Clone(_) => unreachable!("handled before tracing/datadir init"),
             #[cfg(feature = "partial")]
             Subcommand::PartialStatefulNode(command) => command.run().await?,
         }
@@ -2675,6 +2799,14 @@ pub async fn check_db(
     if is_memory_datadir(datadir) || !has_valid_db(datadir) {
         return Err(eyre::eyre!("no ethrex database found at {datadir:?}"));
     }
+    #[cfg(not(feature = "ethrexdb"))]
+    {
+        let _ = opts;
+        Err(eyre::eyre!(
+            "check-db needs a binary built with the `ethrexdb` feature"
+        ))
+    }
+    #[cfg(feature = "ethrexdb")]
     {
         info!("Checking database at {datadir:?} (read-only)");
         let path = datadir.to_path_buf();
@@ -2691,6 +2823,33 @@ pub async fn check_db(
                 report.total_problems
             ))
         }
+    }
+}
+
+async fn repack_db(datadir: &Path, output: PathBuf, leaf_fill: f64) -> eyre::Result<()> {
+    if is_memory_datadir(datadir) || !has_valid_db(datadir) {
+        return Err(eyre::eyre!("no ethrex database found at {datadir:?}"));
+    }
+    #[cfg(not(feature = "ethrexdb"))]
+    {
+        let _ = (output, leaf_fill);
+        Err(eyre::eyre!(
+            "repack-db needs a binary built with the `ethrexdb` feature"
+        ))
+    }
+    #[cfg(feature = "ethrexdb")]
+    {
+        let source = datadir.to_path_buf();
+        let fill = ethrex_storage::repack::PageFill {
+            leaf: leaf_fill,
+            ..Default::default()
+        };
+        let report = tokio::task::spawn_blocking(move || {
+            ethrex_storage::repack::repack_datadir(&source, &output, fill)
+        })
+        .await??;
+        println!("{report:?}");
+        Ok(())
     }
 }
 
@@ -2789,6 +2948,9 @@ async fn import_blocks_with_backend_and_lock(
     } else {
         None
     };
+    if !is_l1 && !is_memory_datadir(datadir) {
+        crate::initializers::refuse_database_under_verification(datadir)?;
+    }
     let (existing_backend, existing_epoch) = if !is_memory_datadir(datadir)
         && !datadir
             .join(crate::labs_self_heal::TRANSITION_MARKER_FILENAME)
@@ -3856,6 +4018,9 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
     } else {
         None
     };
+    if !is_l1 && !is_memory_datadir(datadir) {
+        crate::initializers::refuse_database_under_verification(datadir)?;
+    }
     let (existing_backend, existing_epoch) = if !is_memory_datadir(datadir)
         && !datadir
             .join(crate::labs_self_heal::TRANSITION_MARKER_FILENAME)
@@ -5231,18 +5396,6 @@ mod tests {
     #[cfg(feature = "l2")]
     #[test]
     fn l2_nested_and_root_cli_options_survive_from_matches_with_config() {
-        let required_l2_args = [
-            "--l1.bridge-address",
-            "0x0000000000000000000000000000000000000001",
-            "--l1.on-chain-proposer-address",
-            "0x0000000000000000000000000000000000000002",
-            "--block-producer.coinbase-address",
-            "0x0000000000000000000000000000000000000003",
-            "--committer.l1-private-key",
-            "0x0000000000000000000000000000000000000000000000000000000000000001",
-            "--proof-coordinator.l1-private-key",
-            "0x0000000000000000000000000000000000000000000000000000000000000002",
-        ];
         let mut nested_args = vec![
             "ethrex",
             "l2",
@@ -5253,7 +5406,7 @@ mod tests {
             "--storage-backend",
             "ethrexdb-pure",
         ];
-        nested_args.extend_from_slice(&required_l2_args);
+        nested_args.extend_from_slice(REQUIRED_L2_ARGS);
         let matches = CLI::command().try_get_matches_from(nested_args).unwrap();
         let (cli, _) = CLI::from_matches_with_config(&matches).unwrap();
         let Some(Subcommand::L2(l2_cmd)) = cli.command else {
@@ -5282,7 +5435,7 @@ mod tests {
             "--http.port",
             "18546",
         ];
-        root_args.extend_from_slice(&required_l2_args);
+        root_args.extend_from_slice(REQUIRED_L2_ARGS);
         let root_override_matches = CLI::command().try_get_matches_from(root_args).unwrap();
         let (root_cli, _) = CLI::from_matches_with_config(&root_override_matches).unwrap();
         let Some(Subcommand::L2(root_l2)) = root_cli.command else {
@@ -5298,5 +5451,37 @@ mod tests {
             root_l2_opts.node_opts.storage_backend,
             Some(StorageBackendArg::EthrexdbPure)
         );
+    }
+
+    /// What the CLI wants to be told for an L2.
+    #[cfg(feature = "l2")]
+    const REQUIRED_L2_ARGS: &[&str] = &[
+        "--l1.bridge-address",
+        "0x0000000000000000000000000000000000000001",
+        "--l1.on-chain-proposer-address",
+        "0x0000000000000000000000000000000000000002",
+        "--block-producer.coinbase-address",
+        "0x0000000000000000000000000000000000000003",
+        "--committer.l1-private-key",
+        "0x0000000000000000000000000000000000000000000000000000000000000001",
+        "--proof-coordinator.l1-private-key",
+        "0x0000000000000000000000000000000000000000000000000000000000000002",
+    ];
+
+    /// Dev mode of an L2 deletes databases, so this has to fail before, wherever the option stands.
+    #[cfg(feature = "l2")]
+    #[tokio::test]
+    async fn an_l2_refuses_to_verify_a_database() {
+        for args in [
+            ["ethrex", "--verify-database", "l2"],
+            ["ethrex", "l2", "--verify-database"],
+        ] {
+            let args = args.iter().chain(REQUIRED_L2_ARGS);
+            let matches = CLI::command().try_get_matches_from(args).unwrap();
+            let (cli, _) = CLI::from_matches_with_config(&matches).unwrap();
+            let result = cli.command.unwrap().run(&cli.opts).await;
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("--verify-database is for L1"), "{error}");
+        }
     }
 }

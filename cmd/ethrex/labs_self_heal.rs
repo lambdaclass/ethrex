@@ -18,6 +18,7 @@
 
 use ethrex_p2p::sync::SyncMode;
 use ethrex_storage::error::StoreError;
+use ethrex_storage::verification::Verification;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -27,9 +28,8 @@ use std::{
 };
 use tracing::{error, info, warn};
 
-pub const STORAGE_META_FILENAME: &str = "ethrex_storage_meta.json";
 pub const BOOT_FAILURES_FILENAME: &str = "ethrex_boot_failures.json";
-pub use ethrex_storage::{DATADIR_LOCK_FILENAME, DatadirLock};
+pub use ethrex_storage::{DATADIR_LOCK_FILENAME, DatadirLock, STORAGE_META_FILENAME};
 /// Crash-atomic transition marker written & fsynced before any DB state file is deleted, and
 /// removed only after the wipe + fresh `ethrex_storage_meta.json` write complete and are fsynced.
 pub const TRANSITION_MARKER_FILENAME: &str = ".ethrex_transition_in_progress";
@@ -1135,8 +1135,7 @@ pub fn resolve_l1_storage_policy_with_inputs(
 ) -> Result<L1StoragePolicy, StoreError> {
     let explicit_trimmed = explicit_backend.map(str::trim).filter(|s| !s.is_empty());
     let is_default_backend = explicit_trimmed.is_none();
-    let is_l1_snap_production =
-        !is_memory && matches!(syncmode, SyncMode::Snap | SyncMode::Witness) && !dev;
+    let is_l1_snap_production = !is_memory && *syncmode != SyncMode::Full && !dev;
     let mut auto_detected_existing_backend = false;
     let mut preserved_existing_epoch = None;
 
@@ -1642,11 +1641,15 @@ pub fn detect_existing_datadir_state(
             _ => "rocksdb".to_string(),
         })
     } else if layout.has_schema_metadata {
-        Some(
-            meta.as_ref()
-                .map(|m| m.backend.clone())
-                .unwrap_or_else(|| "rocksdb".to_string()),
-        )
+        // The schema file is the first one of a new database. A process that ended right after it
+        // has left nothing else, and only EthrexDB writes this version.
+        let version = ethrex_storage::store::read_store_schema_version(datadir)?;
+        let backend = if version == Some(ethrex_storage::ETHREXDB_STORE_SCHEMA_VERSION) {
+            "ethrexdb-pure"
+        } else {
+            "rocksdb"
+        };
+        Some(meta.as_ref().map_or(backend, |m| &m.backend).to_owned())
     } else {
         meta.as_ref().map(|m| m.backend.clone())
     };
@@ -1742,7 +1745,7 @@ fn is_warm_start_temp_filename(name: &str) -> bool {
         && seq.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn is_protected_operator_filename(name: &str) -> bool {
+pub(crate) fn is_protected_operator_filename(name: &str) -> bool {
     matches!(
         name,
         DATADIR_LOCK_FILENAME
@@ -2177,7 +2180,8 @@ fn wipe_db_state_preserving_identity_with_slabs(
         slab.unlink(native_rocks_lock, datadir)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     }
-    Ok(())
+    // Last, so that no part of the database is ever without it.
+    ethrex_storage::verification::Verification::forget(datadir)
 }
 
 /// Pre-acquired native lock + exclusive managed CodeSlab guards for explicit `removedb` / L2 dev
@@ -2262,12 +2266,15 @@ pub fn wipe_db_state_for_explicit_removedb_with_guards(
                     path.display()
                 ))
             })?;
-            if name == TRANSITION_MARKER_FILENAME {
+            if name == TRANSITION_MARKER_FILENAME
+                || name == ethrex_storage::verification::VERIFICATION_FILENAME
+                || name == ethrex_storage::verification::VERIFICATION_REQUEST_FILENAME
+            {
                 if let Err(err) = fs::remove_file(&path)
                     && err.kind() != io::ErrorKind::NotFound
                 {
                     return Err(StoreError::Custom(format!(
-                        "failed to remove transition marker {}: {err}",
+                        "failed to remove {}: {err}",
                         path.display()
                     )));
                 }
@@ -2380,7 +2387,7 @@ pub fn is_corrupt_reset_eligible_for_datadir(
     datadir: &Path,
     expected_sync_mode: &str,
 ) -> Result<bool, StoreError> {
-    if expected_sync_mode != "snap" {
+    if expected_sync_mode != "snap" || Verification::protects(datadir)? {
         return Ok(false);
     }
     if let Some(meta) = read_storage_meta_checked(datadir)?
@@ -2431,6 +2438,12 @@ pub fn is_reserved_datadir_artifact_name(name: &str) -> bool {
         || is_wipeable_db_file(name)
         || is_wipeable_db_dir(name)
         || ethrex_storage::is_ethrexdb_artifact_filename(name)
+        || matches!(
+            name,
+            ethrex_storage::verification::VERIFICATION_FILENAME
+                | ethrex_storage::verification::VERIFICATION_TEMPORARY_FILENAME
+                | ethrex_storage::verification::VERIFICATION_REQUEST_FILENAME
+        )
 }
 
 /// Returns `true` when `name` is a reserved storage, lock, marker, L2, or node-key path inside
@@ -2669,6 +2682,13 @@ fn atomic_transition_wipe_and_write_meta(
     reason: &str,
 ) -> Result<(), StoreError> {
     let datadir = lock.datadir();
+    // Every automatic deletion comes through here. `ethrex removedb` does not.
+    if Verification::protects(datadir)? {
+        return Err(StoreError::Custom(format!(
+            "not deleting the database in {}, whose operator asked for its verification: {reason}. Delete it with `ethrex removedb` if it is no longer needed",
+            datadir.display()
+        )));
+    }
     // Validate identity symlink safety AND reserved pure-Rust history/trash/staging ownership
     // BEFORE durably publishing `.ethrex_transition_in_progress`, so a refused wipe can NEVER
     // leave an armed transition marker behind on disk.
@@ -3372,6 +3392,36 @@ fn execute_crash_loop_reset_internal(
         requested_epoch,
         expected_identity,
         &reason,
+    )
+}
+
+/// Deletes a downloaded database that failed a check, in the same crash-safe way as other resets.
+/// Unlike them it does not ask for the sync mode: nothing in there may be used.
+pub fn discard_unverified_state(
+    lock: &DatadirLock,
+    requested_backend: &str,
+    requested_epoch: Option<&str>,
+    expected_identity: &ExpectedDbIdentity,
+    reason: &str,
+) -> Result<(), StoreError> {
+    let datadir = lock.datadir();
+    let native_lock = ethrex_storage::acquire_history_lock_guard(datadir)?;
+    if has_l2_datadir_artifacts(datadir)? {
+        return Err(StoreError::Custom(format!(
+            "refusing to delete the L2 database in {}",
+            datadir.display()
+        )));
+    }
+    let (existing_backend, _, _) = detect_existing_datadir_state(datadir)?;
+    atomic_transition_wipe_and_write_meta(
+        lock,
+        &native_lock,
+        TransitionKind::Corrupt,
+        existing_backend.as_deref().or(Some(requested_backend)),
+        requested_backend,
+        requested_epoch,
+        Some(expected_identity),
+        reason,
     )
 }
 
@@ -4165,6 +4215,34 @@ mod tests {
                 expected: 5,
             }
         ));
+    }
+
+    /// Starts that fail while an operator's own database is verified say nothing about it.
+    #[test]
+    fn a_database_under_verification_is_never_reset() {
+        use ethrex_storage::verification::{Check, Method};
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("ethrexdb.dat");
+        fs::write(&state, "state").unwrap();
+        let hash = ethrex_common::H256::repeat_byte(1);
+        let mut record = Verification::new(Method::Existing, &Default::default(), hash);
+        let lock = DatadirLock::try_acquire(tmp.path()).unwrap();
+        for failed in [None, Some("wrong root".to_owned())] {
+            record.failed = failed;
+            record.write(tmp.path()).unwrap();
+            assert!(!is_corrupt_reset_eligible_for_datadir(tmp.path(), "snap").unwrap());
+            let result = execute_crash_loop_reset(&lock, "ethrexdb-pure", None, 9, 3);
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("asked for its verification"), "{error}");
+            assert_eq!(fs::read(&state).unwrap(), b"state");
+        }
+        // Afterwards it is a database like any other.
+        record.failed = None;
+        for check in Check::ALL {
+            record.pass(check, 0, hash);
+        }
+        record.write(tmp.path()).unwrap();
+        assert!(is_corrupt_reset_eligible_for_datadir(tmp.path(), "snap").unwrap());
     }
 
     #[test]

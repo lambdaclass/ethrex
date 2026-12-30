@@ -108,6 +108,10 @@ struct HeaderPeerBackoff {
     generation: u64,
     failures: u32,
     cooldown_until: Instant,
+    /// Whether it is only for headers that others do not agree with.
+    disputed: bool,
+    /// The end of the cooldown for headers that were proven to be wrong. Nothing ends it early.
+    proven_until: Instant,
 }
 
 impl HeaderPeerBackoff {
@@ -116,6 +120,8 @@ impl HeaderPeerBackoff {
             generation: 0,
             failures: 0,
             cooldown_until: now,
+            disputed: false,
+            proven_until: now,
         }
     }
 
@@ -136,12 +142,35 @@ impl HeaderPeerBackoff {
             1 => 5,
             2 => 15,
             3 => 45,
-            _ => 120,
+            // Less than a batch waits for progress, so that it can still use the peer.
+            _ => 60,
         };
+        self.disputed = false;
         if let Some(until) = now.checked_add(Duration::from_secs(backoff_secs)) {
-            self.cooldown_until = until;
+            self.cooldown_until = until.max(self.proven_until);
         }
         true
+    }
+
+    /// Keeps requests from a peer whose headers were wrong.
+    fn record_wrong_headers(&mut self, now: Instant, cooldown: Duration) {
+        self.generation = self.generation.saturating_add(1);
+        self.failures = self.failures.saturating_add(1);
+        self.disputed = cooldown == DISPUTED_HEADERS_COOLDOWN;
+        if let Some(until) = now.checked_add(cooldown) {
+            if !self.disputed {
+                self.proven_until = until;
+            }
+            self.cooldown_until = until.max(self.proven_until);
+        }
+    }
+
+    /// See [`HeaderLoads::forgive`].
+    fn forgive(&mut self, now: Instant) {
+        if self.disputed {
+            self.failures = 0;
+            self.cooldown_until = now.max(self.proven_until);
+        }
     }
 
     /// Record a non-empty response for `dispatch_gen`. Resets failure count and cooldown ONLY for
@@ -150,7 +179,7 @@ impl HeaderPeerBackoff {
     fn record_success_chunk(&mut self, dispatch_gen: u64, now: Instant) {
         if dispatch_gen >= self.generation {
             self.failures = 0;
-            self.cooldown_until = now;
+            self.cooldown_until = now.max(self.proven_until);
         }
     }
 }
@@ -199,11 +228,11 @@ async fn ask_peer_head_number(
             id: _,
             block_headers,
         })) => {
-            if !block_headers.is_empty() {
-                let sync_head_number = block_headers
-                    .last()
-                    .ok_or(PeerHandlerError::BlockHeaders)?
-                    .number;
+            if let Some(header) = block_headers.last() {
+                if header.hash() != sync_head {
+                    return Err(PeerHandlerError::InvalidHeaders);
+                }
+                let sync_head_number = header.number;
                 trace!(
                     "Sync Log 12: Received sync head block headers from peer {peer_id}, sync head number {sync_head_number}"
                 );
@@ -218,6 +247,442 @@ async fn ask_peer_head_number(
         }
         Err(_other_err) => Err(PeerHandlerError::ReceiveMessageFromPeer(peer_id)),
     }
+}
+
+/// Chunks of headers requested from a peer. A peer that takes long already has more to do than it can,
+/// and further requests there would only hold up the state requests, while a close and fast one can
+/// take many.
+#[derive(Default)]
+struct HeaderPeerLoad {
+    inflight: usize,
+    /// Moving average, once it has answered.
+    answer_time: Option<Duration>,
+}
+
+impl HeaderPeerLoad {
+    fn started(&mut self) {
+        self.inflight = self.inflight.saturating_add(1);
+    }
+
+    fn finished(&mut self) {
+        self.inflight = self.inflight.saturating_sub(1);
+    }
+
+    /// Not for a request without headers in the answer, which says nothing about the speed.
+    fn answered(&mut self, took: Duration) {
+        self.answer_time = Some(self.answer_time.map_or(took, |average| {
+            average.mul_f64(0.75).saturating_add(took.mul_f64(0.25))
+        }));
+    }
+
+    fn is_full(&self) -> bool {
+        let limit = match self.answer_time.map(|time| time.as_millis()) {
+            None => 4,
+            Some(0..=300) => 64,
+            Some(301..=1_000) => 16,
+            Some(1_001..=3_000) => 8,
+            Some(_) => 4,
+        };
+        self.inflight >= limit
+    }
+}
+
+/// The load and the failures of all peers, shared by downloads of headers that run at the same time or one
+/// after another.
+#[derive(Clone, Default)]
+pub(crate) struct HeaderLoads(Arc<std::sync::Mutex<SharedHeaderLoads>>);
+
+#[derive(Default)]
+struct SharedHeaderLoads {
+    peers: HashMap<H256, HeaderPeerLoad>,
+    /// Exponential cooldown of peers that answer without headers, like those without old history.
+    /// The generations only go up, so answers that arrive in any order count as one failure.
+    backoffs: HashMap<H256, HeaderPeerBackoff>,
+    /// Requests to all peers.
+    inflight: usize,
+}
+
+/// Which peers can not get a request now.
+struct UnavailableHeaderPeers {
+    peers: Vec<H256>,
+    /// Some peer, or all together, have as many requests as they may.
+    at_limit: bool,
+    next_cooldown_ready: Option<Instant>,
+}
+
+impl HeaderLoads {
+    /// Chunks requested at once from all peers. See also [`HeaderPeerLoad`].
+    const MAX_INFLIGHT_CHUNKS: usize = 1_024;
+
+    fn with<T>(&self, f: impl FnOnce(&mut SharedHeaderLoads) -> T) -> T {
+        f(&mut self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+
+    /// Counts a request to `peer_id` until the result is dropped, also if nobody waits for the answer
+    /// any more. `None` if the peer, or all together, have no room for it, or the
+    /// peer has failed since it was selected. Also returns the generation
+    /// for [`Self::answered`] and [`Self::failed`].
+    fn try_start(&self, peer_id: H256) -> Option<(HeaderRequestGuard, u64)> {
+        let generation = self.with(|loads| {
+            let backoff = loads.backoffs.get(&peer_id);
+            if loads.inflight >= Self::MAX_INFLIGHT_CHUNKS
+                || backoff.is_some_and(|b| b.is_cooling_down(Instant::now()))
+            {
+                return None;
+            }
+            let generation = backoff.map_or(0, |b| b.generation);
+            let load = loads.peers.entry(peer_id).or_default();
+            if load.is_full() {
+                return None;
+            }
+            load.started();
+            loads.inflight = loads.inflight.saturating_add(1);
+            Some(generation)
+        })?;
+        let guard = HeaderRequestGuard {
+            loads: self.clone(),
+            peer_id,
+        };
+        Some((guard, generation))
+    }
+
+    fn answered(&self, peer_id: H256, took: Duration, generation: u64) {
+        self.with(|loads| {
+            loads.peers.entry(peer_id).or_default().answered(took);
+            if let Some(backoff) = loads.backoffs.get_mut(&peer_id) {
+                backoff.record_success_chunk(generation, Instant::now());
+            }
+        });
+    }
+
+    /// Whether this is a new failure, see [`HeaderPeerBackoff::record_empty_chunk`].
+    fn failed(&self, peer_id: H256, generation: u64) -> bool {
+        let now = Instant::now();
+        self.with(|loads| {
+            loads
+                .backoffs
+                .entry(peer_id)
+                .or_insert_with(|| HeaderPeerBackoff::new(now))
+                .record_empty_chunk(generation, now)
+        })
+    }
+
+    fn sent_wrong_headers(&self, peer_id: H256, cooldown: Duration) {
+        let now = Instant::now();
+        self.with(|loads| {
+            loads
+                .backoffs
+                .entry(peer_id)
+                .or_insert_with(|| HeaderPeerBackoff::new(now))
+                .record_wrong_headers(now, cooldown);
+        });
+    }
+
+    /// Lets peers be asked again whose headers were only disputed, as the others may have been wrong.
+    pub(crate) fn forgive(&self) {
+        self.with(|loads| {
+            let now = Instant::now();
+            for backoff in loads.backoffs.values_mut() {
+                backoff.forgive(now);
+            }
+        });
+    }
+
+    fn unavailable(&self, now: Instant) -> UnavailableHeaderPeers {
+        self.with(|loads| {
+            let mut peers: Vec<H256> = loads
+                .peers
+                .iter()
+                .filter_map(|(&id, load)| load.is_full().then_some(id))
+                .collect();
+            let at_limit = !peers.is_empty() || loads.inflight >= Self::MAX_INFLIGHT_CHUNKS;
+            let cooling = || {
+                loads
+                    .backoffs
+                    .iter()
+                    .filter(|(_, b)| b.is_cooling_down(now))
+            };
+            peers.extend(cooling().map(|(&id, _)| id));
+            UnavailableHeaderPeers {
+                peers,
+                at_limit,
+                next_cooldown_ready: cooling().map(|(_, b)| b.cooldown_until).min(),
+            }
+        })
+    }
+}
+
+struct HeaderRequestGuard {
+    loads: HeaderLoads,
+    peer_id: H256,
+}
+
+impl Drop for HeaderRequestGuard {
+    fn drop(&mut self) {
+        self.loads.with(|loads| {
+            loads.inflight = loads.inflight.saturating_sub(1);
+            if let Some(load) = loads.peers.get_mut(&self.peer_id) {
+                load.finished();
+            }
+        });
+    }
+}
+
+/// Timeouts of a chunk of headers in the download of the whole chain. An answer that comes later is
+/// thrown away and downloaded again, and on a full link many take more than [`PEER_REPLY_TIMEOUT`]. The
+/// last chunks of a batch get less time, because the whole batch waits for them.
+const HEADER_CHUNK_TIMEOUT: Duration = Duration::from_secs(20);
+const LAST_HEADER_CHUNKS_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// How long a peer gets no requests for headers after it sent wrong ones, like those of another chain.
+const WRONG_HEADERS_COOLDOWN: Duration = Duration::from_secs(600);
+/// The same if they only are not those that other peers agree on.
+const DISPUTED_HEADERS_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// How long headers that are not linked are requested from other peers without any change.
+pub(crate) const HEADER_LINK_PATIENCE: Duration =
+    Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+
+/// What came of a request for a chunk of headers.
+enum HeaderAnswer {
+    /// At least one, with the numbers requested, and linked to each other.
+    Headers(Vec<BlockHeader>),
+    /// The peer did not answer, or does not have them.
+    Nothing,
+    /// Others than those requested, or not linked.
+    Invalid,
+}
+
+impl From<Result<Vec<BlockHeader>, PeerHandlerError>> for HeaderAnswer {
+    fn from(answer: Result<Vec<BlockHeader>, PeerHandlerError>) -> Self {
+        match answer {
+            Ok(headers) if !headers.is_empty() => Self::Headers(headers),
+            Err(PeerHandlerError::InvalidHeaders) => Self::Invalid,
+            Ok(_) | Err(_) => Self::Nothing,
+        }
+    }
+}
+
+/// Headers of a [`HeaderSlot`] as sent by at least one peer, linked to each other.
+#[derive(Debug)]
+struct HeaderVersion {
+    headers: Vec<BlockHeader>,
+    senders: Vec<H256>,
+}
+
+impl HeaderVersion {
+    fn parent(&self) -> H256 {
+        self.headers
+            .first()
+            .map(|header| header.parent_hash)
+            .unwrap_or_default()
+    }
+
+    fn tip(&self) -> H256 {
+        self.headers
+            .last()
+            .map(|header| header.hash())
+            .unwrap_or_default()
+    }
+}
+
+/// Consecutive headers of a chain, requested together, in every version that peers have sent. All of
+/// these have the same numbers.
+#[derive(Debug)]
+pub(crate) struct HeaderSlot {
+    versions: Vec<HeaderVersion>,
+    /// Peers that need not be asked again for now.
+    asked: Vec<H256>,
+}
+
+impl HeaderSlot {
+    /// Peers that send ever new versions must not fill the memory.
+    const MAX_VERSIONS: usize = 8;
+
+    pub(crate) fn new(peer_id: H256, headers: Vec<BlockHeader>) -> Self {
+        Self {
+            versions: vec![HeaderVersion {
+                headers,
+                senders: vec![peer_id],
+            }],
+            asked: vec![peer_id],
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.versions
+            .first()
+            .map_or(0, |version| version.headers.len())
+    }
+
+    /// The number of the first header.
+    pub(crate) fn first(&self) -> u64 {
+        self.versions
+            .first()
+            .and_then(|version| version.headers.first())
+            .map_or(0, |header| header.number)
+    }
+
+    /// The number after the last header.
+    pub(crate) fn end(&self) -> u64 {
+        self.first()
+            .saturating_add(u64::try_from(self.len()).unwrap_or(u64::MAX))
+    }
+
+    fn senders(&self) -> Vec<H256> {
+        let senders = self.versions.iter().flat_map(|version| &version.senders);
+        senders.copied().collect()
+    }
+
+    /// Adds what a peer has sent. A peer has one vote, whatever it sends later.
+    fn add(&mut self, peer_id: H256, headers: Vec<BlockHeader>) {
+        if headers.len() != self.len() || self.senders().contains(&peer_id) {
+            return;
+        }
+        let version = HeaderVersion {
+            headers,
+            senders: vec![peer_id],
+        };
+        let tip = version.tip();
+        if let Some(same) = self.versions.iter_mut().find(|other| other.tip() == tip) {
+            same.senders.push(peer_id);
+            return;
+        }
+        if self.versions.len() >= Self::MAX_VERSIONS {
+            let Some(oldest) = self.versions.iter().position(|v| v.senders.len() == 1) else {
+                return;
+            };
+            self.versions.remove(oldest);
+        }
+        self.versions.push(version);
+    }
+
+    /// Leaves the first `len` headers here and returns the others.
+    fn split_off(&mut self, len: usize) -> Self {
+        let mut rest = Self {
+            versions: Vec::new(),
+            asked: self.asked.clone(),
+        };
+        let mut firsts: Vec<HeaderVersion> = Vec::new();
+        for mut version in std::mem::take(&mut self.versions) {
+            rest.versions.push(HeaderVersion {
+                headers: version.headers.split_off(len.min(version.headers.len())),
+                senders: version.senders.clone(),
+            });
+            // They may differ in the others only.
+            let tip = version.tip();
+            match firsts.iter_mut().find(|other| other.tip() == tip) {
+                Some(same) => same.senders.extend(version.senders),
+                None => firsts.push(version),
+            }
+        }
+        self.versions = firsts;
+        rest
+    }
+
+    /// See [`LinkedHeaders::parent_refuted`].
+    fn refutes(&self, parent: H256) -> bool {
+        let most = |children: bool| {
+            let versions = self.versions.iter();
+            versions
+                .filter(|version| (version.parent() == parent) == children)
+                .map(|version| version.senders.len())
+                .max()
+                .unwrap_or(0)
+        };
+        most(false) >= 2.max(most(true).saturating_add(1))
+    }
+
+    /// Drops the headers from block `number` on. Returns whether any are left.
+    pub(crate) fn keep_below(&mut self, number: u64) -> bool {
+        let len = number.saturating_sub(self.first());
+        let len = usize::try_from(len).unwrap_or(usize::MAX);
+        if len < self.len() {
+            drop(self.split_off(len));
+        }
+        len > 0
+    }
+
+    /// The last header if at least two peers have sent it, and more than any other.
+    fn agreed_tip(&self) -> Option<H256> {
+        let most = self.versions.iter().map(|v| v.senders.len()).max()?;
+        let mut agreed = self.versions.iter().filter(|v| v.senders.len() == most);
+        let tip = agreed.next()?.tip();
+        (most >= 2 && agreed.next().is_none()).then_some(tip)
+    }
+}
+
+/// What [`PeerHandler::link_headers`] has found out.
+#[derive(Debug)]
+pub(crate) struct LinkedHeaders {
+    /// The first headers, as far as it is known which ones are of the chain. They are taken from the slots.
+    pub(crate) headers: Vec<BlockHeader>,
+    /// Whether all slots form a chain, to the end that they have to have.
+    pub(crate) complete: bool,
+    /// Whether at least two peers have the same header after the parent, but another parent, and more of
+    /// them than have a child of the parent.
+    pub(crate) parent_refuted: bool,
+    /// Whether some peer has a child of the parent.
+    pub(crate) parent_supported: bool,
+}
+
+/// Picks a version of every slot so that they form a chain from `parent` to `end`, where these are
+/// known. Otherwise the picks up to the first slot that does not fit, which may be one past the last.
+fn pick_chain(
+    slots: &[HeaderSlot],
+    parent: Option<H256>,
+    end: Option<H256>,
+) -> Result<Vec<usize>, Vec<usize>> {
+    // For every version that is linked to `parent`, the version before it.
+    let mut before: Vec<Vec<Option<usize>>> = Vec::with_capacity(slots.len());
+    let mut tips: Vec<Option<H256>> = Vec::new();
+    let mut complete = true;
+    for (index, slot) in slots.iter().enumerate() {
+        let links: Vec<Option<usize>> = slot
+            .versions
+            .iter()
+            .map(|version| {
+                if index == 0 {
+                    parent
+                        .is_none_or(|parent| parent == version.parent())
+                        .then_some(0)
+                } else {
+                    let wanted = Some(version.parent());
+                    tips.iter().position(|tip| *tip == wanted)
+                }
+            })
+            .collect();
+        if links.iter().all(Option::is_none) {
+            complete = false;
+            break;
+        }
+        tips = slot
+            .versions
+            .iter()
+            .zip(&links)
+            .map(|(version, link)| link.map(|_| version.tip()))
+            .collect();
+        before.push(links);
+    }
+    let last = if complete && let Some(end) = end {
+        let found = tips.iter().position(|tip| *tip == Some(end));
+        complete = found.is_some();
+        found
+    } else {
+        None
+    };
+    let mut pick = last.or_else(|| tips.iter().position(Option::is_some));
+    let mut picks: Vec<usize> = Vec::with_capacity(before.len());
+    for links in before.iter().rev() {
+        let Some(version) = pick else { break };
+        picks.push(version);
+        pick = links.get(version).copied().flatten();
+    }
+    picks.reverse();
+    if complete { Ok(picks) } else { Err(picks) }
 }
 
 impl PeerHandler {
@@ -380,24 +845,64 @@ impl PeerHandler {
 
         *METRICS.time_to_retrieve_sync_head_block.lock().await =
             Some(sync_head_number_retrieval_elapsed);
-        self.request_headers_at_height(start, sync_head, sync_head_number, start_time)
-            .await
+        let loads = HeaderLoads::default();
+        let count = MAX_HEADER_CHUNK.saturating_add(1);
+        let Some(mut slots) = self
+            .request_headers_at_height(
+                start,
+                sync_head,
+                sync_head_number,
+                start_time,
+                count,
+                &loads,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        // Reaching the sync head's height, the batch must end at the sync head itself.
+        let reaches_head = slots
+            .last()
+            .is_some_and(|slot| slot.end() > sync_head_number);
+        let end = reaches_head.then_some(sync_head);
+        let linked = self
+            .link_headers(&mut slots, None, end, true, &loads, HEADER_LINK_PATIENCE)
+            .await?;
+        if let Some(last) = linked.headers.last()
+            && last.number == sync_head_number
+            && last.hash() != sync_head
+        {
+            warn!(
+                number = last.number,
+                got = %last.hash(),
+                %sync_head,
+                "Downloaded headers reach the sync head's height on another chain, discarding them"
+            );
+            return Ok(None);
+        }
+        Ok(Some(linked.headers))
     }
 
-    /// A hash-checked probe already fixes the height for every historical batch.
+    /// Downloads up to `count` headers. A hash-checked probe already fixes the height for every
+    /// historical batch.
+    ///
+    /// The slots come in order and without gaps, but from different peers, so whether they are linked to
+    /// each other is not known, see [`Self::link_headers`].
     pub(crate) async fn request_headers_at_height(
         &mut self,
         start: u64,
         sync_head: H256,
         resolved_sync_head_number: u64,
         start_time: SystemTime,
-    ) -> Result<Option<Vec<BlockHeader>>, PeerHandlerError> {
-        let mut ret = Vec::<BlockHeader>::new();
+        count: u64,
+        peer_loads: &HeaderLoads,
+    ) -> Result<Option<Vec<HeaderSlot>>, PeerHandlerError> {
+        let mut ret = Vec::<HeaderSlot>::new();
         METRICS
             .sync_head_block
             .store(resolved_sync_head_number, Ordering::Relaxed);
         let sync_head_number =
-            resolved_sync_head_number.min(start.saturating_add(MAX_HEADER_CHUNK));
+            resolved_sync_head_number.min(start.saturating_add(count.saturating_sub(1)));
         *METRICS.sync_head_hash.lock().await = sync_head;
 
         // A start past the sync head means the headers we already stored are not on the
@@ -420,7 +925,7 @@ impl PeerHandler {
         // 2) Partition into standard 192-header chunks (matching Geth/Reth/Nethermind/Besu
         //    `GetBlockHeaders` soft limits so post-Pectra/Fusaka headers never trigger peer
         //    response truncation or timeouts) instead of oversized 625-header requests.
-        const MAX_HEADERS_PER_REQUEST: u64 = 192;
+        const MAX_HEADERS_PER_REQUEST: u64 = if cfg!(test) { 3 } else { 192 };
         let chunk_limit = block_count.min(MAX_HEADERS_PER_REQUEST);
         let full_chunks = block_count.checked_div(chunk_limit).unwrap_or(0);
 
@@ -449,7 +954,7 @@ impl PeerHandler {
 
         // channel to send the tasks to the peers: (headers, peer_id, startblock, limit, dispatch_gen)
         let (task_sender, mut task_receiver) =
-            tokio::sync::mpsc::channel::<(Vec<BlockHeader>, H256, u64, u64, u64)>(1000);
+            tokio::sync::mpsc::channel::<(HeaderAnswer, H256, u64, u64, u64, Duration)>(1000);
 
         let mut current_show = 0;
 
@@ -461,6 +966,8 @@ impl PeerHandler {
 
         const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 512;
         const MAX_NO_FREE_PEERS_WAIT: Duration = Duration::from_secs(30);
+        /// Chunks at the end of a batch that get less time, see [`LAST_HEADER_CHUNKS_TIMEOUT`].
+        const LAST_CHUNKS: usize = 192;
         const MAX_HEADER_BATCH_STALL_DURATION: Duration = Duration::from_secs(90);
         let mut consecutive_empty_chunks = 0usize;
         let mut no_free_peers_since: Option<Instant> = None;
@@ -469,12 +976,6 @@ impl PeerHandler {
             .unwrap_or_else(tokio::time::Instant::now);
         let mut peers_busy = false;
         let mut inflight_tasks = 0usize;
-        // Per-batch monotonically-generationed backoff for peers returning empty/failed header
-        // chunks (e.g. EIP-4444 history-pruned peers returning empty pre-Merge headers):
-        // - `generation` is NEVER removed or reset within a batch so mixed-order completions
-        //   (fail -> succeed -> delayed fail, or delayed old-gen success after new-gen failure)
-        //   cannot double-penalize or erase an active cooldown (P1-3).
-        let mut peer_cooldowns: HashMap<H256, HeaderPeerBackoff> = HashMap::new();
         while downloaded_count < block_count || !tasks_queue_not_started.is_empty() {
             if tokio::time::Instant::now() >= stall_deadline {
                 warn!(
@@ -498,7 +999,7 @@ impl PeerHandler {
                 }
                 msg = next_response(
                     &mut task_receiver,
-                    tasks_queue_not_started.is_empty(),
+                    tasks_queue_not_started.is_empty() || inflight_tasks >= HeaderLoads::MAX_INFLIGHT_CHUNKS,
                     peers_busy,
                 ) => msg,
             };
@@ -510,19 +1011,24 @@ impl PeerHandler {
                 );
                 return Ok(None);
             }
-            if let Some((headers, peer_id, startblock, previous_chunk_limit, dispatch_gen)) =
+            if let Some((answer, peer_id, startblock, previous_chunk_limit, dispatch_gen, took)) =
                 recv_opt
             {
                 inflight_tasks = inflight_tasks.saturating_sub(1);
                 trace!("We received a download chunk from peer");
+                let headers = match answer {
+                    HeaderAnswer::Headers(headers) => headers,
+                    HeaderAnswer::Nothing => Vec::new(),
+                    HeaderAnswer::Invalid => {
+                        self.blame_for_headers(peer_loads, peer_id, startblock, true)?;
+                        tasks_queue_not_started.push_back((startblock, previous_chunk_limit));
+                        continue;
+                    }
+                };
                 if headers.is_empty() {
-                    let now = Instant::now();
-                    let entry = peer_cooldowns
-                        .entry(peer_id)
-                        .or_insert_with(|| HeaderPeerBackoff::new(now));
                     // Only penalize once per dispatch generation so N concurrent in-flight chunks
                     // (or delayed siblings after a mixed success) count as ONE failure (P1-3).
-                    if entry.record_empty_chunk(dispatch_gen, now) {
+                    if peer_loads.failed(peer_id, dispatch_gen) {
                         self.peer_table.record_failure(peer_id)?;
                         consecutive_empty_chunks = consecutive_empty_chunks.saturating_add(1);
                         if consecutive_empty_chunks >= MAX_CONSECUTIVE_EMPTY_CHUNKS {
@@ -543,10 +1049,7 @@ impl PeerHandler {
 
                     continue; // Retry with the next peer
                 }
-                let now = Instant::now();
-                if let Some(entry) = peer_cooldowns.get_mut(&peer_id) {
-                    entry.record_success_chunk(dispatch_gen, now);
-                }
+                peer_loads.answered(peer_id, took, dispatch_gen);
                 consecutive_empty_chunks = 0;
                 no_free_peers_since = None;
                 stall_deadline = tokio::time::Instant::now()
@@ -568,7 +1071,7 @@ impl PeerHandler {
                     );
                     current_show = current_show.saturating_add(1);
                 }
-                ret.extend(headers);
+                ret.push(HeaderSlot::new(peer_id, headers));
 
                 // reinsert the task to the queue if it was not completed
                 if downloaded_headers < previous_chunk_limit {
@@ -589,13 +1092,15 @@ impl PeerHandler {
             let Some(&(startblock, chunk_limit)) = tasks_queue_not_started.front() else {
                 continue;
             };
+            if inflight_tasks >= HeaderLoads::MAX_INFLIGHT_CHUNKS {
+                continue;
+            }
             let now = Instant::now();
-            // Exclude only peers whose cooldown has not elapsed while keeping all entries to
-            // preserve monotonic dispatch generations and escalating failure counts.
-            let excluded: Vec<H256> = peer_cooldowns
-                .iter()
-                .filter_map(|(&id, st)| st.is_cooling_down(now).then_some(id))
-                .collect();
+            let UnavailableHeaderPeers {
+                peers: excluded,
+                at_limit,
+                next_cooldown_ready,
+            } = peer_loads.unavailable(now);
             let selected = tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(stall_deadline) => {
@@ -610,14 +1115,13 @@ impl PeerHandler {
                 return Ok(None);
             }
             let Some((peer_id, mut connection, permit)) = selected else {
-                if inflight_tasks == 0 {
+                if at_limit {
+                    // Not for a lack of peers: other batches have the room, and it gets free soon.
+                    no_free_peers_since = None;
+                } else if inflight_tasks == 0 {
                     let wait_start = *no_free_peers_since.get_or_insert(now);
                     let remaining_stall =
                         stall_deadline.saturating_duration_since(tokio::time::Instant::now());
-                    let next_cooldown_ready = peer_cooldowns
-                        .values()
-                        .filter_map(|st| st.is_cooling_down(now).then_some(st.cooldown_until))
-                        .min();
                     // If peers are cooling down and one will wake well within the remaining stall
                     // window, sleep up to that wakeup (capped at 250ms so newly connected peers are
                     // picked up promptly) instead of discarding the accumulated 500k batch at 30s.
@@ -649,10 +1153,19 @@ impl PeerHandler {
                 continue;
             };
             no_free_peers_since = None;
+            // Another batch may have taken the room since the peer was selected.
+            let Some((load_guard, dispatch_gen)) = peer_loads.try_start(peer_id) else {
+                peers_busy = true;
+                continue;
+            };
             peers_busy = false;
             inflight_tasks = inflight_tasks.saturating_add(1);
-            let dispatch_gen = peer_cooldowns.get(&peer_id).map_or(0, |st| st.generation);
             tasks_queue_not_started.pop_front();
+            let timeout = if tasks_queue_not_started.len() < LAST_CHUNKS {
+                LAST_HEADER_CHUNKS_TIMEOUT
+            } else {
+                HEADER_CHUNK_TIMEOUT
+            };
             let tx = task_sender.clone();
             debug!("Downloader {peer_id} is now busy");
 
@@ -660,72 +1173,270 @@ impl PeerHandler {
                 trace!(
                     "Sync Log 5: Requesting block headers from peer {peer_id}, chunk_limit: {chunk_limit}"
                 );
-                let headers = Self::download_chunk_from_peer(
+                let requested = Instant::now();
+                let download = Self::download_chunk_from_peer(
                     peer_id,
                     &mut connection,
                     permit,
                     startblock,
                     chunk_limit,
-                )
-                .await
-                .inspect_err(|err| trace!("Sync Log 6: {peer_id} failed to download chunk: {err}"))
-                .unwrap_or_default();
+                    timeout,
+                );
+                let headers = tokio::select! {
+                    // The batch was given up. This also frees the peer.
+                    _ = tx.closed() => return Ok(()),
+                    headers = download => HeaderAnswer::from(headers),
+                };
+                drop(load_guard);
 
-                tx.send((headers, peer_id, startblock, chunk_limit, dispatch_gen))
-                    .await
-                    .inspect_err(|err| {
-                        debug!("Header chunk receiver closed before reply arrived: {err}")
-                    })
+                tx.send((
+                    headers,
+                    peer_id,
+                    startblock,
+                    chunk_limit,
+                    dispatch_gen,
+                    requested.elapsed(),
+                ))
+                .await
+                .inspect_err(|err| {
+                    debug!("Header chunk receiver closed before reply arrived: {err}")
+                })
             });
         }
 
-        let elapsed = start_time.elapsed().unwrap_or_default();
-
+        ret.sort_by_key(HeaderSlot::first);
         debug!(
-            "Downloaded all headers ({}) in {} seconds",
-            ret.len(),
-            format_duration(elapsed)
+            chunks = ret.len(),
+            "Downloaded all headers of a batch in {} seconds",
+            format_duration(start_time.elapsed().unwrap_or_default())
         );
-
-        // Uniqueness is diagnostic only. Chain and head checks below
-        // always run, independent of the tracing level.
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            let unique = ret.iter().map(|h| h.hash()).collect::<HashSet<_>>().len();
-            debug!(
-                downloaded = ret.len(),
-                unique,
-                duplicates = ret.len().saturating_sub(unique),
-                "Downloaded block headers"
-            );
-        }
-
-        ret.sort_by_key(|x| x.number);
-
-        // Chunks are requested by number from different peers. A peer following another
-        // chain with the same history (a shadowfork's parent network, a deep reorg) answers
-        // with its own headers past the fork point, and each chunk is still internally
-        // chained. Keep only the prefix that forms a single chain.
-        let dropped = truncate_to_single_chain(&mut ret);
-        if dropped > 0 {
-            warn!(
-                kept = ret.len(),
-                dropped, "Downloaded headers do not form a single chain, dropping the tail"
-            );
-        }
-        // Reaching the sync head's height, the batch must end at the sync head itself.
-        if let Some(last) = ret.last()
-            && last.number == resolved_sync_head_number
-            && last.hash() != sync_head
-        {
-            warn!(
-                number = last.number,
-                got = %last.hash(),
-                %sync_head,
-                "Downloaded headers reach the sync head's height on another chain, discarding them"
-            );
-            return Ok(None);
-        }
         Ok(Some(ret))
+    }
+
+    /// Finds out which of the headers in `slots`, which come from different peers, form a chain. Any of
+    /// them can be of another one: a peer that follows a chain with the same history, like the parent
+    /// network of a shadowfork, answers with its own headers, and a malicious one can make up some.
+    ///
+    /// The first header has to be a child of `parent` and the last one has to be `end`, where these are
+    /// known. If two slots are not linked it can be the fault of either, so both are requested again from
+    /// other peers, and if that does not help the ones around them, until nothing more was linked for
+    /// `patience`.
+    ///
+    /// Headers that a peer made up on top of the real ones are linked as well. So headers only count if a
+    /// later one, or the same, comes from another peer, or if the chain ends at `end`. Others stay in
+    /// `slots`, in all versions, until later headers decide, unless `accept_all` is set.
+    pub(crate) async fn link_headers(
+        &mut self,
+        slots: &mut Vec<HeaderSlot>,
+        parent: Option<H256>,
+        end: Option<H256>,
+        accept_all: bool,
+        peer_loads: &HeaderLoads,
+        patience: Duration,
+    ) -> Result<LinkedHeaders, PeerHandlerError> {
+        /// Slots requested again at once, on either side of a break.
+        const MAX_WINDOW: usize = 64;
+        /// Between rounds that do not help. Peers disconnect who asks too often.
+        const SHORTEST_PAUSE: Duration = Duration::from_millis(50);
+        const LONGEST_PAUSE: Duration = Duration::from_secs(2);
+        /// Requests for the last slot to have two peers that agree.
+        const MAX_CONFIRMATIONS: usize = 6;
+
+        let mut window = 1usize;
+        let mut pause = SHORTEST_PAUSE;
+        let mut linked_before = 0usize;
+        let mut last_progress = Instant::now();
+        let mut confirmations = 0usize;
+        let (picks, complete, agreed) = loop {
+            let goal = end.or_else(|| slots.last().and_then(HeaderSlot::agreed_tip));
+            let linked = match pick_chain(slots, parent, goal) {
+                Ok(picks) if goal.is_some() || confirmations >= MAX_CONFIRMATIONS => {
+                    break (picks, true, goal.is_some());
+                }
+                Ok(_) => {
+                    confirmations = confirmations.saturating_add(1);
+                    let last = slots.len().saturating_sub(1)..slots.len();
+                    if !self.request_slots_again(slots, last, peer_loads).await? {
+                        tokio::time::sleep(SHORTEST_PAUSE).await;
+                    }
+                    continue;
+                }
+                Err(picks) => picks,
+            };
+            if linked.len() > linked_before {
+                linked_before = linked.len();
+                last_progress = Instant::now();
+                pause = SHORTEST_PAUSE;
+                window = (window / 2).max(1);
+            }
+            if last_progress.elapsed() >= patience {
+                break (linked, false, false);
+            }
+            let wanted = linked.len().saturating_sub(window)
+                ..linked.len().saturating_add(window).min(slots.len());
+            debug!(
+                at = linked.len(),
+                slots = wanted.len(),
+                "Headers of different peers are not linked, requesting them again"
+            );
+            // What the others have after the parent tells whether that is right.
+            let first_too = window >= 8 && wanted.start > 0;
+            self.request_slots_again(slots, wanted, peer_loads).await?;
+            for _ in 0..if first_too { 3 } else { 0 } {
+                self.request_slots_again(slots, 0..1, peer_loads).await?;
+            }
+            tokio::time::sleep(pause).await;
+            pause = pause.saturating_mul(2).min(LONGEST_PAUSE);
+            window = window.saturating_mul(2).min(MAX_WINDOW);
+        };
+
+        // From the last one back, until one has a successor from a peer that did not send it itself.
+        let mut decided = if agreed || accept_all { picks.len() } else { 0 };
+        if decided == 0 {
+            let mut after: HashSet<H256> = HashSet::new();
+            for (index, (slot, pick)) in slots.iter().zip(&picks).enumerate().rev() {
+                let Some(version) = slot.versions.get(*pick) else {
+                    break;
+                };
+                if after.iter().any(|peer| !version.senders.contains(peer)) {
+                    decided = index.saturating_add(1);
+                    break;
+                }
+                after.extend(&version.senders);
+            }
+        }
+        let proven = complete && end.is_some();
+        let parent_refuted = parent
+            .zip(slots.first())
+            .is_some_and(|(parent, slot)| slot.refutes(parent));
+        let mut headers = Vec::new();
+        let mut wrong: HashMap<H256, u64> = HashMap::new();
+        let undecided = slots.split_off(decided.min(slots.len()));
+        for (mut slot, pick) in std::mem::replace(slots, undecided).into_iter().zip(&picks) {
+            let first = slot.first();
+            if *pick >= slot.versions.len() {
+                break;
+            }
+            headers.extend(slot.versions.swap_remove(*pick).headers);
+            for peer_id in slot.senders() {
+                wrong.entry(peer_id).or_insert(first);
+            }
+        }
+        for (peer_id, number) in wrong {
+            self.blame_for_headers(peer_loads, peer_id, number, proven)?;
+        }
+        for slot in slots.iter_mut() {
+            slot.asked = slot.senders();
+        }
+        Ok(LinkedHeaders {
+            headers,
+            complete,
+            parent_refuted,
+            parent_supported: !picks.is_empty(),
+        })
+    }
+
+    /// Requests the headers of the slots in `wanted` from peers that have not been asked for them, and adds
+    /// what they send. An answer with fewer headers splits the slot. Returns whether any peer has answered.
+    async fn request_slots_again(
+        &mut self,
+        slots: &mut Vec<HeaderSlot>,
+        wanted: std::ops::Range<usize>,
+        peer_loads: &HeaderLoads,
+    ) -> Result<bool, PeerHandlerError> {
+        let mut requests = tokio::task::JoinSet::new();
+        for index in wanted {
+            let Some(slot) = slots.get_mut(index) else {
+                continue;
+            };
+            let start = slot.first();
+            let limit = u64::try_from(slot.len()).unwrap_or(u64::MAX);
+            let mut excluded = peer_loads.unavailable(Instant::now()).peers;
+            excluded.extend(&slot.asked);
+            let selected = self
+                .peer_table
+                .get_best_peer_excluding(SUPPORTED_ETH_CAPABILITIES.to_vec(), excluded)
+                .await?;
+            let Some((peer_id, mut connection, permit)) = selected else {
+                // Everybody was asked or is busy. Those that sent a version need not be asked twice.
+                slot.asked = slot.senders();
+                continue;
+            };
+            let Some((load, generation)) = peer_loads.try_start(peer_id) else {
+                continue;
+            };
+            slot.asked.push(peer_id);
+            requests.spawn(async move {
+                let answer = Self::download_chunk_from_peer(
+                    peer_id,
+                    &mut connection,
+                    permit,
+                    start,
+                    limit,
+                    LAST_HEADER_CHUNKS_TIMEOUT,
+                )
+                .await;
+                drop(load);
+                (
+                    index,
+                    peer_id,
+                    generation,
+                    start,
+                    HeaderAnswer::from(answer),
+                )
+            });
+        }
+        let mut answers = Vec::new();
+        while let Some(answer) = requests.join_next().await {
+            let Ok((index, peer_id, generation, start, answer)) = answer else {
+                continue;
+            };
+            match answer {
+                HeaderAnswer::Headers(headers) => answers.push((index, peer_id, headers)),
+                HeaderAnswer::Invalid => {
+                    self.blame_for_headers(peer_loads, peer_id, start, true)?;
+                }
+                HeaderAnswer::Nothing => {
+                    if peer_loads.failed(peer_id, generation) {
+                        self.peer_table.record_failure(peer_id)?;
+                    }
+                }
+            }
+        }
+        // From the last one on, as a split moves those after it.
+        answers.sort_by_key(|(index, _, _)| std::cmp::Reverse(*index));
+        let answered = !answers.is_empty();
+        for (index, peer_id, headers) in answers {
+            let Some(slot) = slots.get_mut(index) else {
+                continue;
+            };
+            let rest = (headers.len() < slot.len()).then(|| slot.split_off(headers.len()));
+            slot.add(peer_id, headers);
+            if let Some(rest) = rest {
+                slots.insert(index.saturating_add(1), rest);
+            }
+        }
+        Ok(answered)
+    }
+
+    /// Notes that a peer sent headers that are not of the chain. If that is not `proven` it is only what
+    /// other peers agree on, and the peer may be right.
+    fn blame_for_headers(
+        &self,
+        peer_loads: &HeaderLoads,
+        peer_id: H256,
+        number: u64,
+        proven: bool,
+    ) -> Result<(), PeerHandlerError> {
+        warn!(%peer_id, number, proven, "Peer sent wrong headers, requesting them from other peers");
+        if proven {
+            peer_loads.sent_wrong_headers(peer_id, WRONG_HEADERS_COOLDOWN);
+            self.peer_table.record_critical_failure(peer_id)?;
+        } else {
+            peer_loads.sent_wrong_headers(peer_id, DISPUTED_HEADERS_COOLDOWN);
+            self.peer_table.record_failure(peer_id)?;
+        }
+        Ok(())
     }
 
     /// Requests block headers from any suitable peer, starting from the `start` block hash towards either older or newer blocks depending on the order
@@ -815,6 +1526,7 @@ impl PeerHandler {
         permit: RequestPermit,
         startblock: u64,
         chunk_limit: u64,
+        timeout: Duration,
     ) -> Result<Vec<BlockHeader>, PeerHandlerError> {
         debug!("Requesting block headers from peer {peer_id}");
         let request_id = rand::random();
@@ -825,9 +1537,7 @@ impl PeerHandler {
             skip: 0,
             reverse: false,
         });
-        let response = connection
-            .outgoing_request(request, PEER_REPLY_TIMEOUT)
-            .await;
+        let response = connection.outgoing_request(request, timeout).await;
         drop(permit);
         if let Ok(RLPxMessage::BlockHeaders(BlockHeaders {
             id: _,
@@ -1421,21 +2131,6 @@ fn header_behind(headers: &[BlockHeader], head: H256, distance: u64) -> Option<B
     .then(|| last.clone())
 }
 
-/// Truncates headers sorted old to new to their longest prefix that forms a single chain,
-/// returning how many were dropped.
-#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn truncate_to_single_chain(block_headers: &mut Vec<BlockHeader>) -> usize {
-    let Some(break_at) = block_headers
-        .windows(2)
-        .position(|pair| pair[1].parent_hash != pair[0].hash())
-    else {
-        return 0;
-    };
-    let dropped = block_headers.len() - break_at - 1;
-    block_headers.truncate(break_at + 1);
-    dropped
-}
-
 /// One `GetBlockAccessLists` request and its answer.
 trait BlockAccessListRequests {
     /// Sends `request`, which names the hashes of `block_headers`, and returns the lists
@@ -1861,6 +2556,110 @@ async fn complete_block_receipts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dispute_does_not_end_the_cooldown_for_wrong_headers() {
+        let now = Instant::now();
+        let mut backoff = HeaderPeerBackoff::new(now);
+        backoff.record_wrong_headers(now, DISPUTED_HEADERS_COOLDOWN);
+        backoff.forgive(now);
+        assert!(!backoff.is_cooling_down(now));
+
+        backoff.record_wrong_headers(now, WRONG_HEADERS_COOLDOWN);
+        let until = now + WRONG_HEADERS_COOLDOWN;
+        let end = until - Duration::from_secs(1);
+        for at in [now, end] {
+            backoff.record_wrong_headers(at, DISPUTED_HEADERS_COOLDOWN);
+            backoff.forgive(at);
+            assert_eq!(backoff.cooldown_until, until);
+            backoff.record_empty_chunk(backoff.generation, at);
+            backoff.record_success_chunk(backoff.generation, at);
+            assert_eq!(backoff.cooldown_until, until);
+        }
+        assert!(!backoff.is_cooling_down(until));
+    }
+
+    #[test]
+    fn header_requests_follow_the_speed_of_a_peer() {
+        let room = |load: &HeaderPeerLoad| {
+            let mut load = HeaderPeerLoad {
+                inflight: 0,
+                answer_time: load.answer_time,
+            };
+            while !load.is_full() {
+                load.started();
+            }
+            load.inflight
+        };
+        let mut load = HeaderPeerLoad::default();
+        assert_eq!(room(&load), 4);
+        load.answered(Duration::from_millis(100));
+        assert_eq!(room(&load), 64);
+        for expected in [16, 8] {
+            load.answered(Duration::from_millis(2_500));
+            assert_eq!(room(&load), expected);
+        }
+        for _ in 0..20 {
+            load.answered(Duration::from_secs(8));
+        }
+        assert_eq!(room(&load), 4);
+    }
+
+    #[test]
+    fn header_downloads_share_the_load_of_a_peer() {
+        let peer = H256::repeat_byte(1);
+        let loads = HeaderLoads::default();
+        let inflight =
+            |loads: &HeaderLoads| loads.with(|all| (all.inflight, all.peers[&peer].inflight));
+        // However many batches ask at once, the peer gets no more than it may.
+        let ask = |threads: usize| -> Vec<_> {
+            let together = std::sync::Barrier::new(threads);
+            std::thread::scope(|scope| {
+                let asking: Vec<_> = (0..threads)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            together.wait();
+                            loads.clone().try_start(peer)
+                        })
+                    })
+                    .collect();
+                asking
+                    .into_iter()
+                    .filter_map(|t| t.join().unwrap())
+                    .collect()
+            })
+        };
+        let mut requests = ask(32);
+        assert_eq!((requests.len(), inflight(&loads)), (4, (4, 4)));
+        let now = Instant::now();
+        assert_eq!(loads.unavailable(now).peers, [peer]);
+        // A request that ends without an answer, or that nobody waits for, does not count any more.
+        requests.pop();
+        assert!(loads.unavailable(now).peers.is_empty());
+        loads.answered(peer, Duration::from_millis(100), 0);
+        requests.extend(ask(100));
+        assert_eq!(inflight(&loads), (64, 64));
+        // Failures of requests that were on their way together count once, for all batches.
+        assert!(loads.failed(peer, 0));
+        assert!(!loads.clone().failed(peer, 0));
+        drop(requests);
+        // It was selected before that, but does not get another request now.
+        assert!(loads.try_start(peer).is_none());
+        assert_eq!(inflight(&loads), (0, 0));
+        let unavailable = loads.unavailable(Instant::now());
+        assert_eq!(
+            (unavailable.peers, unavailable.at_limit),
+            (vec![peer], false)
+        );
+        assert!(unavailable.next_cooldown_ready.is_some());
+
+        // All peers together.
+        let requests: Vec<_> = (0..2_000)
+            .filter_map(|i| loads.try_start(H256::from_low_u64_be(i)))
+            .collect();
+        assert_eq!(requests.len(), HeaderLoads::MAX_INFLIGHT_CHUNKS);
+        assert!(loads.unavailable(Instant::now()).at_limit);
+    }
     use crate::{
         network::P2PContext,
         peer_table::PeerTableServer,
@@ -1895,13 +2694,6 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn single_chain_is_kept() {
-        let mut headers = chain(H256::zero(), 10, 5, 0);
-        assert_eq!(truncate_to_single_chain(&mut headers), 0);
-        assert_eq!(headers.len(), 5);
-    }
-
     /// An answer walking back from the head SHALL yield the header `distance` below it, and
     /// only when it is the full chain from the head down to that header.
     #[test]
@@ -1922,16 +2714,92 @@ mod tests {
         assert_eq!(header_behind(&broken, head, 25), None);
     }
 
+    /// Every way in which one chunk, a run of them, or the last ones can be of another chain.
     #[test]
-    fn foreign_tail_is_dropped() {
-        // Ours: 10..=14. A peer on another chain with the same history served 15..=19,
-        // forked off at 12: its 15 does not link to our 14.
-        let mut headers = chain(H256::zero(), 10, 5, 0);
-        let fork_parent = headers[2].hash();
-        let foreign = chain(fork_parent, 13, 7, 1);
-        headers.extend(foreign.into_iter().skip(2));
-        assert_eq!(truncate_to_single_chain(&mut headers), 5);
-        assert_eq!(headers.last().map(|h| h.number), Some(14));
+    fn a_chain_is_picked_from_what_peers_sent() {
+        let ours = chain(H256::zero(), 1, 40, 0);
+        let slot = |versions: &[(u8, &[BlockHeader])]| {
+            let sent = |(peer, headers): &(u8, &[BlockHeader])| {
+                (H256::repeat_byte(*peer), headers.to_vec())
+            };
+            let mut versions = versions.iter().map(sent);
+            let (peer, headers) = versions.next().unwrap();
+            let mut slot = HeaderSlot::new(peer, headers);
+            for (peer, headers) in versions {
+                slot.add(peer, headers);
+            }
+            slot
+        };
+        let part = |index: usize| &ours[index * 10..(index + 1) * 10];
+        let end = ours[39].hash();
+        let honest: Vec<_> = (0..4).map(|index| slot(&[(1, part(index))])).collect();
+        let pick = |slots: &[HeaderSlot], end| pick_chain(slots, Some(H256::zero()), end);
+        assert_eq!(pick(&honest, Some(end)), Ok(vec![0; 4]));
+        assert_eq!(pick(&honest, None), Ok(vec![0; 4]));
+        assert_eq!(pick(&honest, Some(H256::repeat_byte(9))), Err(vec![0; 4]));
+        assert_eq!(pick_chain(&honest, Some(end), None), Err(vec![]));
+        assert_eq!(pick_chain(&honest[1..], None, None), Ok(vec![0; 3]));
+
+        // Two chunks on top of the first one: only the one after them shows it.
+        let fork = chain(ours[9].hash(), 11, 20, 7);
+        let wrong = |honest_too: usize| {
+            let mut slots: Vec<_> = (0..4).map(|index| slot(&[(1, part(index))])).collect();
+            for (index, headers) in [(1, &fork[..10]), (2, &fork[10..])] {
+                slots[index] = if index > 2 - honest_too {
+                    slot(&[(2, headers), (1, part(index))])
+                } else {
+                    slot(&[(2, headers)])
+                };
+            }
+            pick(&slots, Some(end))
+        };
+        assert_eq!(wrong(0), Err(vec![0; 3]));
+        // The real one of the second is not a child of the wrong first one.
+        assert!(wrong(1).is_err());
+        assert_eq!(wrong(2), Ok(vec![0, 1, 1, 0]));
+
+        // Two peers have to agree on the last one, and more than on any other. Each has one vote.
+        let mut last = slot(&[(2, &fork[10..])]);
+        let add = |last: &mut HeaderSlot, peer, headers: &[BlockHeader]| {
+            last.add(H256::repeat_byte(peer), headers.to_vec());
+            last.agreed_tip()
+        };
+        assert_eq!(last.agreed_tip(), None);
+        assert_eq!(add(&mut last, 1, part(2)), None);
+        assert_eq!(add(&mut last, 1, part(2)), None);
+        assert_eq!(add(&mut last, 2, part(2)), None);
+        assert_eq!(add(&mut last, 3, part(2)), Some(ours[29].hash()));
+        assert_eq!(add(&mut last, 4, &fork[10..]), None);
+        assert_eq!(last.versions.len(), 2);
+
+        // One wrong answer says nothing against the parent, and neither do two that are outvoted.
+        let mut after = slot(&[(1, &fork[10..])]);
+        let real = ours[19].hash();
+        assert!(!after.refutes(real));
+        after.add(H256::repeat_byte(2), fork[10..].to_vec());
+        assert!(after.refutes(real));
+        assert!(!after.refutes(fork[9].hash()));
+        for peer in 3..5 {
+            after.add(H256::repeat_byte(peer), part(2).to_vec());
+        }
+        assert!(!after.refutes(real));
+
+        // Split where an answer ended, between the common part and the rest.
+        let mut mixed = part(1)[..4].to_vec();
+        mixed.extend(chain(mixed[3].hash(), 15, 6, 8));
+        let mut first = slot(&[(1, part(1)), (2, &mixed)]);
+        let rest = first.split_off(4);
+        assert_eq!((first.first(), first.end()), (11, 15));
+        assert_eq!((rest.first(), rest.end()), (15, 21));
+        assert_eq!((first.versions.len(), rest.versions.len()), (1, 2));
+        assert_eq!(first.agreed_tip(), Some(ours[13].hash()));
+
+        // Peers that send ever new versions do not push out one that several have sent.
+        for peer in 10..40 {
+            last.add(H256::repeat_byte(peer), chain(H256::zero(), 21, 10, peer));
+        }
+        assert_eq!(last.versions.len(), HeaderSlot::MAX_VERSIONS);
+        assert!(last.versions.iter().any(|v| v.tip() == ours[29].hash()));
     }
 
     fn bal(balance: u64) -> BlockAccessList {

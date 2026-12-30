@@ -499,6 +499,8 @@ pub struct AuditedState {
     pub block_number: u64,
     pub block_hash: ethrex_common::H256,
     pub state_root: ethrex_common::H256,
+    /// The hashes of all bytecode that its accounts have.
+    pub codes: std::collections::HashSet<ethrex_common::H256>,
     pub accounts: u64,
     pub slots: u64,
     /// Stored summaries of subtrees whose hashes were compared.
@@ -509,6 +511,10 @@ pub struct AuditedState {
 /// Implementations should focus on providing efficient access to the underlying storage
 /// without implementing business logic.
 pub trait StorageBackend: Debug + Send + Sync {
+    fn instant_boot_status(&self) -> Option<serde_json::Value> {
+        None
+    }
+
     /// Removes all data from the specified table.
     fn clear_table(&self, table: &'static str) -> Result<(), StoreError>;
 
@@ -574,6 +580,11 @@ pub trait StorageBackend: Debug + Send + Sync {
 
     /// Optional O(1) native raw-bytecode existence check (e.g. `ethrexdb::CodeSlab::contains`).
     fn contains_raw_code_typed(&self, _code_hash: &[u8; 32]) -> Option<bool> {
+        None
+    }
+
+    /// Shared pure storage-key digests, when the backend uses them.
+    fn slot_hashes(&self) -> Option<&Arc<crate::slot_hashes::SlotHashes>> {
         None
     }
 
@@ -1261,10 +1272,31 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(())
     }
 
-    /// Recomputes the state root of the durable state from accounts and slots alone, and compares every
-    /// Merkle hash stored next to them. `None` on backends without such a file.
+    /// Read every index block and record of the chain history from disk, past all caches, and compare
+    /// the checksums. Blocks can go on meanwhile.
+    fn scrub_history_records(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Recompute the state root of the durable state from accounts and slots, and compare every
+    /// stored Merkle hash. Blocks can go on meanwhile.
     fn audit_state(&self) -> Result<Option<AuditedState>, StoreError> {
         Ok(None)
+    }
+
+    /// The hashes of all bytecode that is stored outside of the bytecode file. `stop` ends it with an error.
+    fn codes_in_history(
+        &self,
+        _stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<std::collections::HashSet<ethrex_common::H256>, StoreError> {
+        Ok(Default::default())
+    }
+
+    /// The hashes of all bytecode that accounts of the newest state have.
+    fn live_account_codes(
+        &self,
+    ) -> Result<std::collections::HashSet<ethrex_common::H256>, StoreError> {
+        Ok(Default::default())
     }
 
     /// Offline-only scan for contracts referring to unavailable bytecode.
@@ -1717,6 +1749,12 @@ pub trait StorageWriteBatch: Send {
     /// Currently used for `TRANSACTION_LOCATIONS`. Calling on a table without
     /// a registered merge function is an error.
     fn merge(&mut self, table: &'static str, key: &[u8], operand: &[u8]) -> Result<(), StoreError>;
+
+    /// Lets the backend put off making the bytecodes of this batch durable, if it holds nothing else. They
+    /// can be read after `commit`, but a crash may lose them until
+    /// [`StorageBackend::flush_code_slab`], so nothing durable may rely on them before. For bulk loads
+    /// such as snap sync, as each flush also writes the index of all stored bytecodes.
+    fn defer_code_flush(&mut self) {}
 
     /// Commits all changes made in this transaction.
     fn commit(&mut self) -> Result<(), StoreError>;

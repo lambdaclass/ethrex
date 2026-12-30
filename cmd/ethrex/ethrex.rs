@@ -148,11 +148,17 @@ async fn server_shutdown(
     // closures, plus all admitted blocking snap serving jobs, to exit before flushing
     // storage. Enforce Auth-RPC, payload-builder, and snap-serving drain results at the
     // flush boundary so `store.shutdown()` does not overlap those drained subsystems.
-    let (payload_drained, snap_drained, warm_start_drained) = tokio::join!(
+    let (payload_drained, snap_drained, warm_start_drained, follower_drained) = tokio::join!(
         blockchain.cancel_and_drain_payload_builds(Duration::from_secs(5)),
         p2p_context.drain_snap_serving(Duration::from_secs(5)),
         blockchain.drain_warm_start_db_reads(Duration::from_secs(5)),
+        blockchain.drain_built_block_follower(Duration::from_secs(5)),
     );
+    if !follower_drained {
+        tracing::warn!(
+            "Read-only quoting did not finish within shutdown drain budget; proceeding with database durability flush"
+        );
+    }
     if !payload_drained {
         tracing::error!(
             "Active payload-building blocking work did not finish within shutdown drain budget; skipping database flush to avoid overlapping live storage access"
@@ -338,6 +344,12 @@ fn main() -> eyre::Result<()> {
     let _ = ethrex_metrics::init_boot_instant();
     let (CLI { opts, command, .. }, runtime_config) = CLI::parse_with_config()?;
 
+    // Offline snapshots must never start networking, migrate a datadir or load node keys.
+    #[cfg(feature = "ethrexdb")]
+    if let Some(ethrex::cli::Subcommand::Clone(command)) = command {
+        return ethrex::cli::run_clone(command, &opts.self_heal_config);
+    }
+
     // Dispatch synchronous read-only `ethrex doctor` BEFORE Rayon/Tokio threadpool setup so
     // invalid runtime env vars (`TOKIO_WORKER_THREADS=0`, excessive `RAYON_NUM_THREADS`, etc.)
     // are reported cleanly inside `doctor`'s structured report (including `--json`).
@@ -440,7 +452,15 @@ async fn async_main(
         blockchain,
         p2p_context,
         resolved_backend,
-    ) = init_l1(opts, Some(log_filter_handler)).await?;
+    ) = match init_l1(opts, Some(log_filter_handler)).await {
+        Ok(node) => node,
+        #[cfg(feature = "ethrexdb")]
+        Err(err) if ethrex::verification::start_failed_on_a_snapshot() => {
+            error!("The node could not start from the snapshot: {err:#}");
+            return start_again();
+        }
+        Err(err) => return Err(err),
+    };
 
     log_global_allocator();
 
@@ -462,6 +482,15 @@ async fn async_main(
         tracing::error!("Failed to write CPU profile: {e}");
     }
 
+    // The next start deletes the state that failed a check and uses snap sync. Do not wait for
+    // somebody to start the node. Locks and ports end with this program.
+    let failed = store.verification_gate().record();
+    if failed.is_some_and(|record| record.is_failed_download() && !record.discarded)
+        && ethrex::initializers::fatal_shutdown_cause().is_some()
+    {
+        return start_again();
+    }
+
     // A shutdown initiated by a failing subsystem exits non-zero so orchestrators
     // (systemd `Restart=on-failure`, Docker restart policies) can tell a crashed node
     // from a clean signal-triggered stop.
@@ -478,6 +507,17 @@ async fn async_main(
     }
 
     Ok(())
+}
+
+/// Replace this program by a new start of it. Returns only if that fails.
+fn start_again() -> eyre::Result<()> {
+    use std::os::unix::process::CommandExt;
+    error!("Starting again without the downloaded state");
+    let program = std::env::current_exe()?;
+    Err(std::process::Command::new(program)
+        .args(std::env::args_os().skip(1))
+        .exec()
+        .into())
 }
 
 #[cfg(test)]

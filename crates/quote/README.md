@@ -20,7 +20,7 @@ ethrex --http.api eth,quote --ws.enabled --quote.any
 With `--quote.any` the node quotes any token, with nothing to set up. It always follows WETH, USDC, USDT, WBTC and DAI. The first request that names another token looks up its pools with those five, and with the other token of the request, in the node's own state. From then on they are followed block by block like the rest.
 
 - A route goes through those five tokens and the two of the request, never through a token that somebody else asked for.
-- The node follows the 1,000 tokens asked for last, counting two tokens outside the five that are asked for together as one more. A token asked for again after an hour gets its new pools looked up too.
+- The node follows the 1,000 tokens asked for last, counting two tokens outside the five that are asked for together as one more. A token asked for again after an hour gets its new pools looked up too. What had no pool is looked up again after ten blocks.
 - The five are looked up against each other and followed always. To have routes go through more tokens, add them with `--quote.pairs`.
 - On mainnet (Ryzen 9 7950X3D, 26 December 2026) the first request for a token took 40 to 90 ms soon after the node started, and 8 to 40 ms later. After that a route takes about 1 ms over HTTP.
 - V4 pools with unusual settings are known by their events. They are only found if they had one in the last 300 blocks before the node started, or since.
@@ -47,8 +47,9 @@ With `--quote.pairs 0xa0b8…eb48/0xc02a…6cc2,0xa0b8…eb48/0xdac1…1ec7` alo
 ```
 
 - `gasPrice` (wei) or `legCost` (what 120,000 gas cost, in `tokenOut`) leaves out pools that do not earn their gas. Each kind of pool counts with the gas it was measured to take, and a V3 swap with each tick it passes. `gas` in the answer is the estimate for the whole transaction.
-- `after` quotes for the state after transactions in the mempool: `"pending"` for all that fit in the next block, or a list of hashes.
+- `after` quotes for the state after transactions in the mempool: `"pending"` for all that fit in the next block, or a list of at most 64 hashes.
 - `makers: true` counts market makers in. See below.
+- `priorityFee` (wei, only `quote_swap`) has the test run pay that tip. Some contracts charge those who tip more: V4 hooks can, and Slipstream has a tax for it that is not switched on on Ethereum (28 December 2026: `mevTaxModule()` of its fee contract is zero, and pools ask the same fee at any tip). Routes are searched with the fees for no tip, so if that changes, `quote_route` and `quote_exactInput` are too high for transactions that tip a lot, while `quote_swap` with `priorityFee` gives what comes out.
 - `minChangeBps`, for subscriptions, skips changes smaller than that.
 
 ## Streams
@@ -67,7 +68,7 @@ With `--quote.pairs 0xa0b8…eb48/0xc02a…6cc2,0xa0b8…eb48/0xdac1…1ec7` alo
 ```
 
 - `added` pools come with their protocol, address, tokens and state, and get a number for the rest of the subscription. `changed` ones come with their new state, and `removed` is a list of numbers.
-- The state is one of `v2`, `v3` (V4 too), `curve`, `fluid` and `sampled`. A `v3` state without `ticks` has the ones it had before. Its fields are documented in `ethrex_quote::stream`.
+- The state is one of `v2`, `v3` (V4 too), `ekubo`, `curve`, `fluid` and `sampled`. A `v3` or `ekubo` state without `ticks` has the ones it had before. Its fields are documented in `ethrex_quote::stream`.
 - A message holds the difference to the last one sent, whatever happened in between. After a reorg, or when the client was too slow for some blocks, there is nothing to undo and nothing to ask again.
 - `complete` marks the last message of a block. Until then, pools that the node knows by trying swaps in them can be missing.
 - Market makers are left out, as their prices are for one block.
@@ -86,13 +87,30 @@ ethrex ... --quote.makers https://eu.data.titanbuilder.xyz/data
 
 The node then runs swaps in those contracts with the new prices in place, as for other pools with rules of their own. Tests compare the quotes with mainnet's answers for six makers: at most 0.01% off.
 
+- 13 makers are known by name and tried for every pair. Any other maker of the feed is taken in too, for the pairs that the feed lists, if one of its contracts fills a swap through the same call as the 13. On 28 December 2026 that added Efficient (wstETH and ETH). Kaliber and Kipseli's new contract refuse that call, so they stay out. A route uses only one contract of a maker, as they may share their money, and none that fills its swaps from pools followed here. What does not trade is tried again after 300 blocks.
 - Off by default, and each request has to ask with `makers: true`. If the node has no prices for the next block, it quotes without them.
 - `makerPrices: true` in the answer means the route needs those prices. Titan built 51% of blocks on 25 December 2026, and other blocks can lack them. So `quote_swap` puts a second route without makers in the same transaction. The router runs it when the first one fails, or gives less than the second was to give. `fallback` in the answer has that route, and what the transaction gave when tried without the prices.
 - The second route can split over pools and tokens like any other. A maker that uses up its gas does not stop it. What failed costs its gas all the same, so makers are only used where what they add is worth more than the gas lost in a block without them, taking both kinds of block as equally likely.
 - `minAmountOut` holds for both routes. Send `gasLimit` along: an estimate on the head's state only sees the second. If no other pool fills the swap, there is no `fallback`, and it reverts in blocks without the prices.
 - What they add, on three blocks of that day, over the best route through 145 pools. Mean over eight pairs of WETH, WBTC, USDC and USDT, after gas at the block's price: 2.0 bps for $1,000, 2.4 for $10,000, 5.7 for $100,000 and 25 for $1,000,000. Next to nothing between USDC and USDT. The 145 pools leave out Curve's pools for unequal tokens, Balancer, Maverick and V4 pools with swap hooks.
 - Makers trade in some blocks of other builders too: of 600 blocks in a row, 58% of Titan's had such a trade, 55% of BuilderNet's and 10% of the rest. Which prices those blocks had is not known ahead.
-- The feed can only change the makers' own contracts here. Changes to tokens, pools or the router are ignored.
+- Changes of the feed to tokens, to the pools followed and their hooks, and to the router are ignored. It can change any other contract, also ones that pools ask for a fee or a rate. That only shows in answers for `makers: true`, so use a feed you trust.
+
+## A market maker by request
+
+Euclid signs an order for one trade by one sender, good for about half a minute. It asks for no account. With
+
+```
+ethrex ... --quote.euclid https://rfq.liquideuclid.com/tycho
+```
+
+a `quote_swap` with `requests: true` and a `sender` looks at the prices that Euclid shows. If they beat the best route, the node asks for a signed order, checks that it is for this trade, runs it on the head's state, and answers with it if it gives more after gas.
+
+- The answer has `order` with the maker and the Unix time `until` which it is good, and `legs` is empty. `to` is 1inch's fifth router, which the sender has to approve instead of ours. The order pays `amountOut` or fails: it has no second route. It never lasts longer than `deadline`. A token that takes a fee on transfers delivers less.
+- **Asking tells Euclid of the trade, the sender and the recipient.** So it is off by default, each request has to ask for it, and only trades that its prices would win are told.
+- The node asks for one order at a time and at most five a second. Swaps that come meanwhile get their route.
+- It is for whole swaps between tokens, on the head's state: not with `after`. Routes do not split over it, `quote_route` leaves it out, and ETH has to be wrapped first.
+- On 28 December 2026 it had one pair, WETH and USDC, with 10 dollars to be had one way and 4 the other. The prices were 1.3% apart and did not move for an hour. So it hardly ever wins now.
 
 ## The router
 
@@ -102,7 +120,7 @@ The node then runs swaps in those contracts with the new prices in place, as for
 
 | Exact, to the last unit | By trying swaps |
 |---|---|
-| Uniswap V2, V3, V4; SushiSwap V2, V3; PancakeSwap V2, V3; Lista; Ring Swap; Slipstream; Curve StableSwap; Fluid | V4 pools whose hooks change swaps; ERC-4626 vaults; Curve pools for tokens of unequal value, or with rates that other contracts set; Balancer V2; Maverick V2; staking with Lido (wstETH), ether.fi (weETH) and Rocket Pool (rETH); Sky's DAI, USDS and USDC at par; market makers |
+| Uniswap V2, V3, V4; SushiSwap V2, V3; PancakeSwap V2, V3; Lista; Ring Swap; Slipstream; Curve StableSwap; Fluid; Ekubo V2 and V3 with liquidity in ranges or over all prices, without an extension that runs at swaps other than the oracle of V3 | V4 pools whose hooks change swaps; ERC-4626 vaults; Curve pools for tokens of unequal value, or with rates that other contracts set; Balancer V2; Maverick V2; staking with Lido (wstETH), ether.fi (weETH) and Rocket Pool (rETH); Sky's DAI, USDS and USDC at par; market makers |
 
 For the second kind the node runs swaps in the pool and joins the results with lines. It watches the storage those swaps read and tries again when some of it changes. In the tests such quotes are at most 0.01% under what the pool gives. `quote_pools` marks them as `sampled`.
 
@@ -110,6 +128,6 @@ Ring's pools count wrapped tokens and quote deeper than they can pay. Their quot
 
 Lido and ether.fi only go from ETH to their token, as the way back takes days. Rocket Pool pays ETH back while it has some at hand. For stETH and eETH themselves, use their wrapped forms: their balances change by themselves, so swaps of them cannot be tried.
 
-Curve's and Maverick's pools are found by asking their registries on chain for each pair, and the six largest of each are followed. Balancer V2 has no such registry, so its busiest pools are named in the code. Tests compare 109 quotes with mainnet's answers: at most 0.03% under, and 0.0001% over.
+Curve's and Maverick's pools are found by asking their registries on chain for each pair, and the six largest of each are followed. Balancer V2 has no such registry: ten of its pools are named in the code, and others are found when they trade. Tests compare 109 quotes with mainnet's answers: at most 0.03% under, and 0.0001% over.
 
 A vault is found when one token of a pair is the vault's own share, so give the pair of the token and its share.

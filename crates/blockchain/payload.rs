@@ -630,6 +630,7 @@ pub fn create_payload(
     storage: &Store,
     extra_data: Bytes,
 ) -> Result<Block, ChainError> {
+    storage.require_block_production()?;
     let parent_block = storage
         .get_block_header_by_hash(args.parent)?
         .ok_or_else(|| ChainError::ParentNotFound)?;
@@ -856,6 +857,9 @@ impl PayloadBuildContext {
         blockchain_type: &BlockchainType,
         block_hash_cache: BTreeMap<BlockNumber, BlockHash>,
     ) -> Result<Self, EvmError> {
+        storage
+            .require_block_production()
+            .map_err(|e| EvmError::DB(e.to_string()))?;
         let config = storage.get_chain_config();
         let base_fee_per_blob_gas = blob_base_fee(&payload.header, &config);
 
@@ -863,7 +867,7 @@ impl PayloadBuildContext {
             .get_block_header_by_hash(payload.header.parent_hash)
             .map_err(|e| EvmError::DB(e.to_string()))?
             .ok_or_else(|| EvmError::DB("parent header not found".to_string()))?;
-        let vm_db = StoreVmDatabase::new_with_block_hash_cache(
+        let vm_db = StoreVmDatabase::new_with_unshared_state_view_and_block_hash_cache(
             storage.clone(),
             parent_header,
             block_hash_cache,
@@ -1073,6 +1077,7 @@ impl Blockchain {
     /// immediately without awaiting speculative work. Concurrent callers receive
     /// the exact same frozen candidate.
     pub async fn get_payload(&self, payload_id: u64) -> Result<PayloadBuildResult, ChainError> {
+        self.storage.require_block_production()?;
         let shared = {
             let mut guard = self.payloads.lock().await;
             let idx = guard
@@ -1357,6 +1362,7 @@ impl Blockchain {
         runtime: PayloadBuildRuntime,
         baseline_deadline: tokio::time::Instant,
     ) -> Result<PendingPayloadBuild, ChainError> {
+        self.storage.require_block_production()?;
         // EIP-8070: a node that builds payloads SHOULD permanently act as an eager
         // provider, so it holds complete blob data for every blob tx it may include.
         // Inert unless blob sampling is enabled.
@@ -1977,7 +1983,7 @@ impl Blockchain {
                     // AND hold `state_task` through eviction, registry insertion, speculative
                     // spawn, and `tx.send(Some(Ok(())))` (all synchronous O(1) ops, zero
                     // `.await`s) so publication is 100% linearizable with `BaselineWaiterGuard::drop`.
-                    let evicted = {
+                    let (evicted, missed) = {
                         let mut tracker_guard = worker_tracker_task.lock().await;
                         let mut payloads = self_task.payloads.lock().await;
                         let owns_reservation = tracker_guard
@@ -2035,6 +2041,7 @@ impl Blockchain {
                         let cancel_token = CancellationToken::new();
                         let already_superseded =
                             is_parent_superseded(&self_task.storage, parent_hash);
+                        let build = cancel_token.clone();
 
                         if already_superseded {
                             // Canonical head already moved off `parent_hash` while baseline built:
@@ -2082,16 +2089,26 @@ impl Blockchain {
                                     arrival_seq: baseline_entry_id,
                                     parent_hash,
                                     cancel: cancel_token,
-                                    latest: empty_arc,
+                                    latest: Arc::clone(&empty_arc),
                                     frozen: false,
                                 }),
                             ),
                         );
                         let _ = tx.send(Some(Ok(())));
                         drop(st);
-                        evicted
+                        // Under the `payloads` lock, so that a better block of the worker above
+                        // cannot come before this one.
+                        let missed = if already_superseded {
+                            None
+                        } else {
+                            self_task
+                                .built_blocks
+                                .publish(&empty_arc, &build, slot_deadline)
+                        };
+                        (evicted, missed)
                     };
                     drop(evicted);
+                    drop(missed);
                 });
 
                 tracker_guard
@@ -2282,6 +2299,7 @@ impl Blockchain {
                     // replace it when the new candidate achieves `block_value >= existing`.
                     // Keep the rebuild loop running when a lower-value candidate is skipped so
                     // a later, higher-value rebuild can still upgrade the payload.
+                    let mut missed = None;
                     let (keep_running, discarded) = {
                         let mut guard = self.payloads.lock().await;
                         if let Some((_, PayloadOrTask::Task(task))) =
@@ -2296,6 +2314,11 @@ impl Blockchain {
                                 && !is_parent_superseded(&self.storage, task.parent_hash)
                             {
                                 if should_replace_candidate(&task.latest, &built_arc) {
+                                    missed = self.built_blocks.publish(
+                                        &built_arc,
+                                        &task.cancel,
+                                        slot_deadline,
+                                    );
                                     let prev = std::mem::replace(&mut task.latest, built_arc);
                                     (true, Some(prev))
                                 } else {
@@ -2315,6 +2338,7 @@ impl Blockchain {
                         }
                     };
                     drop(discarded);
+                    drop(missed);
                     if !keep_running {
                         break;
                     }
@@ -2345,6 +2369,7 @@ impl Blockchain {
         payload: Block,
         cancel_token: CancellationToken,
     ) -> Result<PayloadBuildResult, ChainError> {
+        self.storage.require_block_production()?;
         let runtime = PayloadBuildRuntime::production();
         let now_mono = runtime.clock.now_monotonic();
         let now_wall = runtime.clock.now_wall();
@@ -2720,6 +2745,7 @@ impl Blockchain {
         ),
         ChainError,
     > {
+        self.storage.require_block_production()?;
         let mut context = PayloadBuildContext::new_with_block_hash_cache(
             payload,
             &self.storage,
@@ -2871,6 +2897,7 @@ impl Blockchain {
         soft_fill_deadline: Option<(&dyn PayloadClock, tokio::time::Instant)>,
         evict_from_mempool: bool,
     ) -> Result<(SpeculativeBuildOutcome, bool), ChainError> {
+        self.storage.require_block_production()?;
         let should_stop = || {
             cancel.is_some_and(CancellationToken::is_cancelled)
                 || deadline.is_some_and(|(clock, limit)| clock.now_monotonic() >= limit)
@@ -3036,6 +3063,7 @@ impl Blockchain {
     /// Fills the payload with transactions taken from the mempool
     /// Returns the block value
     pub fn fill_transactions(&self, context: &mut PayloadBuildContext) -> Result<(), ChainError> {
+        self.storage.require_block_production()?;
         let _ = self.fill_transactions_inner(context, None, None, None, true)?;
         Ok(())
     }
@@ -3379,6 +3407,7 @@ impl Blockchain {
         context: &mut PayloadBuildContext,
         evict_from_mempool: bool,
     ) -> Result<(), ChainError> {
+        self.storage.require_block_production()?;
         if context.vm_poisoned {
             return Err(EvmError::Custom(
                 "cannot apply transaction: payload VM state is poisoned after failed rollback"
@@ -3650,6 +3679,7 @@ impl Blockchain {
     }
 
     pub fn finalize_payload(&self, context: &mut PayloadBuildContext) -> Result<(), ChainError> {
+        self.storage.require_block_production()?;
         if context.vm_poisoned {
             return Err(EvmError::Custom(
                 "cannot finalize payload: VM state is poisoned after failed tx rollback"
@@ -6751,6 +6781,28 @@ mod payload_lifecycle_tests {
                 assert!(empty_res.block_access_list.is_some());
                 assert!(empty_res.payload.header.block_access_list_hash.is_some());
             }
+            // Empty transaction lists still change state. A bad root must
+            // fail before storage and leave the parent usable for the valid block.
+            let mut invalid = empty_res.payload.clone();
+            invalid.header.state_root = genesis_header.state_root;
+            invalid.header.hash.take();
+            let invalid_hash = invalid.hash();
+            assert_ne!(invalid_hash, empty_res.payload.hash());
+            assert!(
+                blockchain
+                    .add_block_pipeline(invalid, empty_res.block_access_list.clone().map(Arc::new))
+                    .is_err()
+            );
+            assert!(
+                store
+                    .get_block_header_by_hash(invalid_hash)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                store.get_latest_block_header().hash(),
+                genesis_header.hash()
+            );
             blockchain
                 .add_block_pipeline(
                     empty_res.payload.clone(),

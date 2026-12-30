@@ -34,12 +34,12 @@ When `--config` is omitted, existing valid CLI and environment-variable invocati
 
 | Section | Key Fields | Notes |
 | --- | --- | --- |
-| `[node]` | `network`, `datadir`, `dev`, `log_level`, `log_color`, `log_dir`, `no_migrate`, `skip_genesis_validation`, `precompute_witnesses`, `max_reorg_depth` | Also includes benchmarking/debug toggles (`no_precompile_cache`, `no_bal_*`). |
+| `[node]` | `network`, `datadir`, `dev`, `log_level`, `log_color`, `log_dir`, `no_migrate`, `skip_genesis_validation`, `verify_database`, `precompute_witnesses`, `max_reorg_depth` | Also includes benchmarking/debug toggles (`no_precompile_cache`, `no_bal_*`). |
 | `[mempool]` | `max_size`, `min_tip`, `private`, `price_bump`, `blob_price_bump`, `gap_admit_occupancy_threshold`, `max_queued_txs_per_account` | `gap_admit_occupancy_threshold` must be in `0..=100`. |
 | `[storage]` | `backend`, `history_cache_size`, `code_cache_size` | Persistent storage defaults to `"ethrexdb-pure"`. See [Storage backend](#storage-backend). |
 | `[storage.ethrexdb]` | `cache_bytes`, `workers`, `io_backend`, `direct_io`, `code_slab`, `code_slab_path`, `lidx`, `auto_sflt`, `sflt_path`, `pin_base_snapshot`, `flat_cache_mib`, `tight_stream`, `ira_arena` | Overridden by explicit `ETHREXDB_*` / `ETHREX_IRA_ARENA` env vars; `io_backend` accepts `"posix"`, `"uring-buffered"`, or `"uring-direct"`. |
 | `[storage.self_heal]` | `auto_reset_on_mismatch`, `auto_reset_on_corrupt`, `max_boot_failures`, `data_epoch` | Overridden by explicit `ETHREX_AUTO_RESET_*` / `ETHREX_MAX_BOOT_FAILURES` / `ETHREX_DATA_EPOCH` env vars; `max_boot_failures >= 1`. |
-| `[sync]` | `mode`, `snap_version`, `history_chain`, `history_transactions` | `snap_version` accepts `"auto"` (default), `"1"`, or `"2"`, and is overridden by `--snap-version` / `ETHREX_SNAP_VERSION`; `history_chain` accepts `"off"`, `"postmerge"`, `"all"`, or a block number. |
+| `[sync]` | `mode`, `snap_version`, `history_chain`, `history_transactions`, `[sync.snapshot]` | `mode` accepts `"auto"` (default), `"snap"`, `"full"` or `"witness"`; `snap_version` accepts `"auto"` (default), `"1"`, or `"2"`, and is overridden by `--snap-version` / `ETHREX_SNAP_VERSION`; `history_chain` accepts `"off"`, `"postmerge"`, `"all"`, or a block number. |
 | `[p2p]` | `disabled`, `addr`, `nat_extip`, `port`, `discovery_port`, `discv4`, `discv5`, `bootnodes`, `target_peers`, `tx_broadcasting_interval_ms`, `lookup_interval_ms`, `blob_sampling`, `blob_eager_provider` | Ports are validated as `u16`; intervals must be `> 0`. |
 | `[rpc]` | `http_addr`, `http_port`, `http_api`, `gas_cap`, `ws_enabled`, `ws_addr`, `ws_port`, `ipc_path`, `max_blocks_per_filter`, `max_logs_per_response`, `max_log_query_work`, `log_query_work_budget`, `authrpc_addr`, `authrpc_port`, `authrpc_jwtsecret`, `authrpc_max_inflight_body_size` | `http_api` rejects `"engine"`; `authrpc_max_inflight_body_size >= 134217728` (128 MiB). |
 | `[stream]` | `enabled`, `socket`, `buffer_blocks`, `max_subscribers` | Out-of-process NDJSON Unix domain socket stream (`buffer_blocks` in `1..=4096`, `max_subscribers` in `1..=1024`; no stream allocations or locks when disabled). |
@@ -51,7 +51,8 @@ When `--config` is omitted, existing valid CLI and environment-variable invocati
 
 Ethrex supports different sync modes for node operation:
 
-- **snap** (default): Fast sync using state snapshots (recommended for most users).
+- **auto** (default): Snap sync, or a signed snapshot for a fresh node if a trusted source is configured and clearly faster (`--snapshot.*`, `[sync.snapshot]`; see [How a node chooses its first sync](../architecture/sync_auto.md)).
+- **snap**: Fast sync of the state from peers.
 - **full**: Downloads and verifies the entire chain.
 - **witness**: Instant Sync (Stage 1) — enables the stateless witness validation coordinator alongside background Snap Sync and verified handoff to local storage (requires an in-process witness producer in Stage 1; otherwise operates through background Snap Sync; see [Instant Sync](./instant_sync.md)).
 
@@ -90,7 +91,9 @@ different checkpoints.
 For a persistent standard L2 sequencer with SQL rollup storage, set
 `ETHREX_L2_BLOCK_JOURNAL=create` to initialize `ethrexdb.journal`. On subsequent starts,
 use `existing` to require the file. When unset, the node opens a journal if present and runs
-without one otherwise. The journal can be created on a chain that already has blocks: the node
+without one otherwise. If the start that creates the journal is killed, start again with
+`create`, which completes the creation. An empty journal is refused otherwise, as it may have lost its
+blocks: restore it from a backup if it was in use before. The journal can be created on a chain that already has blocks: the node
 seals its canonical head first. Back up the journal and rollup database along with the chain.
 
 The sequencer saves the fee configuration and rollup data, syncs the signed block to the

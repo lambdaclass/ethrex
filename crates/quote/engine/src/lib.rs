@@ -12,6 +12,9 @@
 //! settings. So the engine tries the usual settings, and then learns ids from the events of
 //! recent and new blocks. The V4 position manager remembers the settings behind an id.
 //!
+//! Ekubo is found the same way. Nobody remembers its settings, but the transactions that swap
+//! tell them.
+//!
 //! Curve pools come from the list its factory keeps for each token pair, which is read again
 //! now and then, and from a short list of older pools. Fluid's factory numbers its pools.
 //!
@@ -20,42 +23,51 @@
 
 mod ask;
 mod asked;
+mod building;
 mod convert;
 mod curve;
+mod ekubo;
 mod feed;
 mod find;
 mod fluid;
 mod load;
 mod makers;
+mod many;
 mod pending;
 mod probe;
+mod request;
+mod still;
 mod swap;
 mod v4;
 
 use arc_swap::ArcSwapOption;
-use ask::{NextBlock, next_header};
+use ask::{More, NextBlock, next_header};
 pub use asked::CORE;
 use asked::{Asked, Pairs};
+pub use building::{Building, BuildingQuotes};
 use bytes::Bytes;
 pub use convert::Converter;
+use ethrex_blockchain::vm::StoreVmDatabase;
 use ethrex_common::{
     Address, Bloom, BloomInput, H256,
-    types::{AccountUpdate, BlockHeader, Log},
+    types::{AccountUpdate, BlockHeader, Log, Receipt},
 };
+pub use ethrex_quote::{AnyPool, Leg, Route, stream};
 use ethrex_quote::{
-    AnyPool, Edge, FluidPool, SampledPool, StablePool, V2Pool, V3Pool, rate, resting_prices,
+    Edge, EkuboPool, FluidPool, SampledPool, StablePool, V2Pool, V3Pool, rate, resting_prices,
     route_that_fits,
 };
-pub use ethrex_quote::{Leg, Route, stream};
 use ethrex_storage::{Store, error::StoreError};
 pub use feed::Feed;
 use load::View;
-pub use makers::{MAKERS, MakerPrices};
+pub use makers::{MAKERS, MakerPrices, Venue};
+use many::each;
 pub use pending::{Ahead, AheadError};
+pub use request::{Filled, MakerByRequest, Request, Signed};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -82,6 +94,11 @@ const MINT: H256 = H256(hex(
 /// `keccak("Burn(address,int24,int24,uint128,uint256,uint256)")`
 const BURN: H256 = H256(hex(
     b"0c396cd989a39f4459b5fa1aed6a9a8dcdbc45908acfd67e028cd568da98982c",
+));
+
+/// `keccak("Transfer(address,address,uint256)")`
+const TRANSFER: H256 = H256(hex(
+    b"ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
 ));
 
 /// V4 uses address zero for ETH itself. Quotes count it as WETH, one for one.
@@ -281,6 +298,13 @@ pub enum Kind {
         spacing: i32,
         hooks: Address,
     },
+    /// `fee` in parts of 2^64. A spacing of zero means that the liquidity is over all prices.
+    Ekubo {
+        id: H256,
+        fee: u64,
+        spacing: i32,
+        extension: Address,
+    },
     /// A Curve pool of tokens of about equal value, seen through two of its tokens. `tokens`
     /// says which, as its `exchange` counts them.
     Curve {
@@ -312,6 +336,7 @@ pub enum State {
     V2(V2Pool),
     /// V3 or V4: without hooks they swap the same way.
     V3(V3Pool),
+    Ekubo(EkuboPool),
     /// Shared by every pair of the pool.
     Stable(Arc<StablePool>),
     Fluid(Arc<FluidPool>),
@@ -323,7 +348,7 @@ pub enum State {
 
 #[derive(Clone, Debug)]
 pub struct Pool {
-    /// For V4 this is the pool manager, which all its pools share.
+    /// For V4 and Ekubo this is the contract that all their pools share.
     pub address: Address,
     pub token0: Address,
     pub token1: Address,
@@ -350,6 +375,8 @@ impl Pool {
                 Exchange::Ring => "ring_swap",
             },
             Kind::V4 { .. } => "uniswap_v4",
+            Kind::Ekubo { .. } if self.address == ekubo::CORE_V2 => "ekubo_v2",
+            Kind::Ekubo { .. } => "ekubo_v3",
             Kind::Curve { .. } => "curve_stableswap",
             Kind::Fluid { .. } => "fluid_dex",
             Kind::Vault => "erc4626",
@@ -370,15 +397,6 @@ impl Pool {
         }
     }
 
-    /// Whether a log is about this pool.
-    fn wrote(&self, log: &Log) -> bool {
-        log.address == self.address
-            && match self.kind {
-                Kind::V4 { id, .. } => log.topics.get(1) == Some(&id),
-                _ => true,
-            }
-    }
-
     /// What the smallest swap takes in the router, measured on the exchanges' own contracts.
     /// Pools with rules of their own tell theirs with each sample.
     fn gas(&self) -> u32 {
@@ -396,6 +414,7 @@ impl Pool {
             } => 220_000,
             Kind::V3 { .. } => 75_000,
             Kind::V4 { .. } => 85_000,
+            Kind::Ekubo { .. } => 75_000,
             Kind::Curve { .. }
             | Kind::Vault
             | Kind::CurveTried { .. }
@@ -407,11 +426,33 @@ impl Pool {
         }
     }
 
+    /// The pool without where it is, which answers more: its price, the most it takes, and how
+    /// much can go in before a price is no longer good.
+    pub fn any(&self) -> Option<AnyPool<'_>> {
+        Some(match &self.state {
+            State::V2(pool) => AnyPool::V2(pool),
+            State::V3(pool) => AnyPool::V3(pool),
+            State::Ekubo(pool) => AnyPool::Ekubo(pool),
+            State::Fluid(pool) => AnyPool::Fluid(pool),
+            State::Sampled(pool) => AnyPool::Sampled(pool),
+            State::Stable(pool) => {
+                let (token0, token1) = self.turned(true)?;
+                AnyPool::Stable {
+                    pool,
+                    token0,
+                    token1,
+                }
+            }
+            State::Unknown => return None,
+        })
+    }
+
     /// Output for an exact input. `None` if the pool cannot fill it from the loaded ticks.
     pub fn quote(&self, amount_in: u128, zero_for_one: bool) -> Option<u128> {
         match &self.state {
             State::V2(pool) => pool.quote(amount_in, zero_for_one),
             State::V3(pool) => pool.quote(amount_in, zero_for_one),
+            State::Ekubo(pool) => pool.quote(amount_in, zero_for_one),
             State::Fluid(pool) => pool.quote(amount_in, zero_for_one),
             State::Sampled(pool) => pool.quote(amount_in, zero_for_one),
             State::Unknown => None,
@@ -443,6 +484,10 @@ impl Pool {
             State::V3(pool) => {
                 let (out, pool) = pool.swap(amount_in, zero_for_one)?;
                 (out, State::V3(pool))
+            }
+            State::Ekubo(pool) => {
+                let (out, pool) = pool.swap(amount_in, zero_for_one)?;
+                (out, State::Ekubo(pool))
             }
             State::Stable(pool) => {
                 let (from, to) = self.turned(zero_for_one)?;
@@ -649,23 +694,8 @@ impl Snapshot {
 
 /// A pool as the route search takes it, with the numbers of its tokens.
 fn edge(pool: &Pool, [token0, token1]: [usize; 2]) -> Option<Edge<'_>> {
-    let any = match &pool.state {
-        State::V2(pool) => AnyPool::V2(pool),
-        State::V3(pool) => AnyPool::V3(pool),
-        State::Fluid(pool) => AnyPool::Fluid(pool),
-        State::Sampled(pool) => AnyPool::Sampled(pool),
-        State::Unknown => return None,
-        State::Stable(stable) => {
-            let (token0, token1) = pool.turned(true)?;
-            AnyPool::Stable {
-                pool: stable,
-                token0,
-                token1,
-            }
-        }
-    };
     Some(Edge {
-        pool: any,
+        pool: pool.any()?,
         token0,
         token1,
         gas: pool.gas(),
@@ -694,6 +724,8 @@ pub struct QuoteEngine {
     /// Whether other tokens are followed when asked for, and how many at a time.
     any: bool,
     max_asked: usize,
+    /// How many settings of pools to keep that are not followed.
+    max_keys: usize,
     asked: Mutex<Asked>,
     current: ArcSwapOption<Snapshot>,
     changes: watch::Sender<()>,
@@ -703,8 +735,16 @@ pub struct QuoteEngine {
     slots: Mutex<HashMap<(Address, Bytes), H256>>,
     /// The pools with the makers priced last.
     makers: ArcSwapOption<Ahead>,
+    /// Which contracts of the makers' feed traded when tried.
+    traded: Mutex<makers::Traded>,
+    /// The maker to ask for signed orders.
+    requested: OnceLock<Box<dyn MakerByRequest>>,
     /// The last look at the mempool.
     ahead: Mutex<Option<Look>>,
+    /// Whether blocks that the node builds are followed.
+    followed: AtomicBool,
+    /// What it takes to follow them from the snapshot next to it, while `known` is in use.
+    trial: ArcSwapOption<(Arc<Snapshot>, Known)>,
 }
 
 /// The mempool as of a moment, on top of a snapshot.
@@ -719,20 +759,39 @@ struct Known {
     /// Every pair followed, those asked for too.
     pairs: Pairs,
     v4: v4::Known,
+    ekubo: ekubo::Known,
     curve: curve::Known,
     fluid: fluid::Known,
     probed: probe::Known,
+    traded: find::Traded,
     /// Block of the last look at the factories of Curve and Fluid.
     searched: Option<u64>,
+    learned: still::Learned,
 }
 
 impl Known {
+    /// A copy to follow pools through blocks that may never land, without what that does not
+    /// need. What it learns on the way is not known of the chain, so it must not come back.
+    fn for_trial(&self) -> Self {
+        Self {
+            pairs: self.pairs.clone(),
+            v4: v4::Known::default(),
+            ekubo: ekubo::Known::default(),
+            curve: self.curve.clone(),
+            fluid: self.fluid.clone(),
+            probed: self.probed.clone(),
+            traded: find::Traded::default(),
+            searched: self.searched,
+            learned: self.learned.clone(),
+        }
+    }
+
     /// Looks for the pools of some pairs that have rules of their own.
     fn find_probed(&mut self, next: &mut NextBlock, pairs: &[(Address, Address)]) {
         self.probed.find_vaults(next, pairs);
         self.probed.find_converters(pairs);
         let followed = |pool| self.curve.sources.iter().any(|s| s.address == pool);
-        self.probed.find_pools(next, pairs, followed);
+        self.probed.find_pools(next, pairs, followed, &self.traded);
     }
 }
 
@@ -761,6 +820,12 @@ impl QuoteEngine {
         self
     }
 
+    /// Keeps the settings of at most this many Ekubo pools that it does not follow.
+    pub fn with_keys(mut self, keys: usize) -> Self {
+        self.max_keys = keys;
+        self
+    }
+
     /// An engine for the pools of each token pair. It has no snapshot until the first
     /// successful [`Self::update`].
     pub fn new(store: Store, pairs: &[(Address, Address)]) -> Self {
@@ -784,13 +849,18 @@ impl QuoteEngine {
             core,
             any: false,
             max_asked: asked::most(),
+            max_keys: MAX_KEYS,
             asked: Mutex::default(),
             current: ArcSwapOption::empty(),
             makers: ArcSwapOption::empty(),
+            traded: Mutex::default(),
+            requested: OnceLock::new(),
             changes: watch::Sender::default(),
             known: Mutex::new(known),
             slots: Mutex::default(),
             ahead: Mutex::default(),
+            followed: AtomicBool::new(false),
+            trial: ArcSwapOption::empty(),
         }
     }
 
@@ -822,6 +892,33 @@ impl QuoteEngine {
     /// names the block it belongs to.
     pub fn update(&self) -> Result<Update, QuoteError> {
         let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        let done = self.bring_up(&mut known)?;
+        if let Some(snapshot) = self.snapshot() {
+            self.ready_for_builder(&snapshot, &mut known)?;
+        }
+        Ok(done)
+    }
+
+    /// Has ready what a block built on a snapshot will need: now, and not when it comes.
+    fn ready_for_builder(
+        &self,
+        snapshot: &Arc<Snapshot>,
+        known: &mut Known,
+    ) -> Result<(), QuoteError> {
+        if !self.followed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let header = self.header(snapshot)?;
+        self.learn(&header, snapshot, known)?;
+        let mut trial = known.for_trial();
+        // The curves of the others are of an earlier block until they have been tried again.
+        trial.probed.keep_only(&snapshot.pools);
+        self.trial
+            .store(Some(Arc::new((Arc::clone(snapshot), trial))));
+        Ok(())
+    }
+
+    fn bring_up(&self, known: &mut Known) -> Result<Update, QuoteError> {
         let old = self.current.load_full();
         let (_, head) = self.store.canonical_head_snapshot();
         let hash = head.hash();
@@ -833,7 +930,13 @@ impl QuoteEngine {
             None => None,
         };
         let Some((old, blocks)) = recent else {
-            let snapshot = load_all(&self.store, &self.core, &head, &mut known)?;
+            let curve = known.curve.clone();
+            let loaded = load_all(&self.store, &self.core, &head, known);
+            if loaded.is_err() {
+                // As in `follow`.
+                known.curve = curve;
+            }
+            let snapshot = loaded?;
             let loaded = snapshot.pools.len();
             let snapshot = Arc::new(snapshot);
             self.publish(&snapshot);
@@ -843,7 +946,7 @@ impl QuoteEngine {
                 MAX_CATCH_UP
             };
             let (found, sampled) =
-                self.discover(&snapshot, &self.last_blocks(&head, depth)?, &mut known)?;
+                self.discover(&snapshot, &self.last_blocks(&head, depth)?, known)?;
             return Ok(Update {
                 loaded,
                 found,
@@ -853,29 +956,61 @@ impl QuoteEngine {
         };
         let view = view_at(&self.store, &head)?;
         let mut next = NextBlock::after(&self.store, &head)?;
-        let (pools, mut done) = self.follow(&old.pools, &blocks, &view, &mut next, &mut known)?;
+        let more = || NextBlock::after(&self.store, &head);
+        let (pools, mut done) =
+            self.follow(&old.pools, &blocks, &view, &mut next, Some(&more), known)?;
         let snapshot = Arc::new(Snapshot::new(head.number, hash, pools, &self.core));
         self.publish(&snapshot);
+        self.ready_for_builder(&snapshot, known)?;
         // Only now, so that looking for new pools never holds back the known ones.
-        (done.found, done.sampled) = self.discover(&snapshot, &blocks, &mut known)?;
+        (done.found, done.sampled) = self.discover(&snapshot, &blocks, known)?;
         Ok(done)
     }
 
     /// The pools after some blocks, or some transactions, from what they were before. `view` is
-    /// the state then, and `next` answers on top of it.
+    /// the state then, and `next` answers on top of it. `more` lets it ask on several threads.
     fn follow(
         &self,
         old: &[Pool],
         blocks: &[Block],
         view: &View,
         next: &mut NextBlock,
+        more: Option<More>,
+        known: &mut Known,
+    ) -> Result<(Vec<Pool>, Update), QuoteError> {
+        // What is noted of Curve's pools belongs to the pools that come out. Without those, the next
+        // try starts from the old ones.
+        let curve = known.curve.clone();
+        let followed = self.follow_on(old, blocks, view, next, more, known);
+        if followed.is_err() {
+            known.curve = curve;
+        }
+        followed
+    }
+
+    fn follow_on(
+        &self,
+        old: &[Pool],
+        blocks: &[Block],
+        view: &View,
+        next: &mut NextBlock,
+        more: Option<More>,
         known: &mut Known,
     ) -> Result<(Vec<Pool>, Update), QuoteError> {
         let mut done = Update::default();
         let mut pools = old.to_vec();
-        let resized = self.resized(blocks, &pools)?;
+        // The bloom of a full block has most pools in it. Receipts tell which it is about.
+        let told = self.told(blocks)?;
+        let touched = |on_bloom: &dyn Fn(&Bloom) -> bool, on_told: &dyn Fn(&Told) -> bool| {
+            let mut all = blocks.iter().zip(&told);
+            all.any(|(block, told)| match told {
+                Some(told) => on_told(told),
+                None => on_bloom(&block.bloom),
+            })
+        };
+        let resized = Self::resized(blocks, &told, &pools);
         for (i, pool) in pools.iter_mut().enumerate() {
-            if !blocks.iter().any(|block| pool.named_in(&block.bloom)) {
+            if !touched(&|bloom| pool.named_in(bloom), &|told| told.names(pool)) {
                 continue;
             }
             pool.state = match &pool.state {
@@ -898,6 +1033,30 @@ impl QuoteEngine {
                         None => usable(load::v3(view, &place))?.map_or(State::Unknown, State::V3),
                     }
                 }
+                State::Ekubo(old) => {
+                    let Kind::Ekubo {
+                        id,
+                        fee,
+                        spacing,
+                        extension,
+                    } = pool.kind
+                    else {
+                        continue;
+                    };
+                    let (price, tick, liquidity) = ekubo::price(view, pool.address, id)?;
+                    let moved = (!resized.contains(&i))
+                        .then(|| old.moved_to(price, tick, liquidity))
+                        .flatten();
+                    if let Some(moved) = moved {
+                        // Its contract logs for all its pools, so most did not move.
+                        done.moved += usize::from(moved.sqrt_price() != old.sqrt_price());
+                        State::Ekubo(moved)
+                    } else {
+                        done.loaded += 1;
+                        let pool = ekubo::load(view, pool.address, id, (extension, fee, spacing));
+                        usable(pool)?.flatten().map_or(State::Unknown, State::Ekubo)
+                    }
+                }
                 State::V2(_) => {
                     done.moved += 1;
                     let Kind::V2 { exchange } = pool.kind else {
@@ -908,8 +1067,11 @@ impl QuoteEngine {
             };
         }
         for source in &mut known.curve.sources {
-            let named = |block: &Block| names(&block.bloom, source.address.as_bytes());
-            if !source.restless() && !blocks.iter().any(named) {
+            let address = source.address;
+            let named = touched(&|bloom| names(bloom, address.as_bytes()), &|told| {
+                told.accounts.contains(&address)
+            });
+            if !source.restless() && !named {
                 continue;
             }
             let stable = usable(source.load(view, next.time()))?.flatten();
@@ -927,7 +1089,7 @@ impl QuoteEngine {
                 pools.extend(source.pools(known.pairs.list(), &stable));
             }
         }
-        set_fees(next, &mut pools);
+        set_fees(next, &mut pools, more)?;
         set_limits(next, view, &mut pools)?;
         // Fluid and sampled pools come back below. Unknown now are those that cannot be used.
         pools.retain(|pool| {
@@ -936,9 +1098,12 @@ impl QuoteEngine {
                 State::Fluid(_) | State::Sampled(_) | State::Unknown
             )
         });
-        let same_block = blocks.iter().all(|block| block.logs.is_some());
-        pools.extend(known.probed.settled(view, same_block)?);
-        let fluid = known.fluid.load(next, view)?;
+        let same_block = blocks.iter().all(|block| block.logs.is_some()) && next.on_time();
+        // Blocks with logs of their own are not on the chain.
+        let block = blocks.first().filter(|block| block.logs.is_none());
+        let at = block.map(|block| block.hash);
+        pools.extend(known.probed.settled(view, same_block, at)?);
+        let fluid = known.fluid.load(next, view, more)?;
         done.moved += fluid.len();
         pools.extend(fluid);
         Ok((pools, done))
@@ -968,36 +1133,40 @@ impl QuoteEngine {
         Ok(Some(blocks))
     }
 
-    /// Pools whose liquidity changed in `blocks`. The bloom rules most blocks out; receipts
-    /// settle the rest. Without receipts, every pool the block touched counts.
-    fn resized(&self, blocks: &[Block], pools: &[Pool]) -> Result<HashSet<usize>, QuoteError> {
+    /// Pools whose liquidity changed in `blocks`. Without receipts, every pool the block touched
+    /// counts, if anybody's liquidity did.
+    fn resized(blocks: &[Block], told: &[Option<Told>], pools: &[Pool]) -> HashSet<usize> {
         let mut resized = HashSet::new();
-        for block in blocks {
-            let kinds = [MINT, BURN, v4::MODIFY_LIQUIDITY];
-            let touched: Vec<usize> = (0..pools.len())
-                .filter(|i| pools[*i].named_in(&block.bloom))
-                .collect();
-            if touched.is_empty() || !kinds.iter().any(|kind| names(&block.bloom, &kind.0)) {
-                continue;
-            }
-            let receipts = match block.logs {
-                Some(_) => Vec::new(),
-                None => self.store.get_receipts_for_block_sync(&block.hash)?,
+        for (block, told) in blocks.iter().zip(told) {
+            let told = match (told, &block.logs) {
+                (Some(told), _) => told,
+                (None, Some(logs)) => &Told::new(logs),
+                (None, None) => {
+                    let any = SIZE_EVENTS.iter().any(|kind| names(&block.bloom, &kind.0));
+                    let touched = |i: &usize| any && pools[*i].named_in(&block.bloom);
+                    resized.extend((0..pools.len()).filter(touched));
+                    continue;
+                }
             };
-            let unknown = receipts.is_empty() && block.logs.is_none();
-            let changes: Vec<&Log> = receipts
-                .iter()
-                .flat_map(|receipt| &receipt.logs)
-                .chain(block.logs.iter().flatten())
-                .filter(|log| log.topics.first().is_some_and(|t| kinds.contains(t)))
-                .collect();
-            resized.extend(
-                touched
-                    .into_iter()
-                    .filter(|i| unknown || changes.iter().any(|log| pools[*i].wrote(log))),
-            );
+            if !told.resized.is_empty() {
+                resized.extend((0..pools.len()).filter(|i| told.resizes(&pools[*i])));
+            }
         }
-        Ok(resized)
+        resized
+    }
+
+    /// What blocks of the chain say. `None` for those without receipts, and for those with logs of
+    /// their own: what changed in them is known better already.
+    fn told(&self, blocks: &[Block]) -> Result<Vec<Option<Told>>, QuoteError> {
+        let told = |block: &Block| {
+            if block.logs.is_some() {
+                return Ok(None);
+            }
+            let receipts = self.store.get_receipts_for_block_sync(&block.hash)?;
+            let logs = receipts.iter().flat_map(|receipt| &receipt.logs);
+            Ok((!receipts.is_empty()).then(|| Told::new(logs)))
+        };
+        blocks.iter().map(told).collect()
     }
 
     /// Up to `depth` blocks ending at `head`.
@@ -1022,7 +1191,13 @@ impl QuoteEngine {
         blocks: &[Block],
         known: &mut Known,
     ) -> Result<(usize, usize), QuoteError> {
-        let mut found = Vec::new();
+        let mut found: Vec<Pool> = Vec::new();
+        let mut dropped = HashSet::new();
+        let ids = snapshot.pools.iter().filter_map(|pool| match pool.kind {
+            Kind::V4 { id, .. } | Kind::Ekubo { id, .. } => Some(id),
+            _ => None,
+        });
+        let mut present: HashSet<H256> = ids.collect();
         let mut view = None;
         let since = |searched: u64| snapshot.number.abs_diff(searched);
         if known.searched.is_none_or(|n| since(n) >= NEXT_SEARCH) {
@@ -1038,14 +1213,39 @@ impl QuoteEngine {
             known.searched = Some(snapshot.number);
         }
         for block in blocks {
-            if !names(&block.bloom, V4_MANAGER.as_bytes()) {
+            let singletons = [V4_MANAGER, ekubo::CORE, ekubo::CORE_V2, find::BALANCER];
+            if !singletons.iter().any(|a| names(&block.bloom, a.as_bytes())) {
                 continue;
             }
             let receipts = self.store.get_receipts_for_block_sync(&block.hash)?;
-            for log in receipts.iter().flat_map(|receipt| &receipt.logs) {
-                let Some(id) = known.v4.new_id(log) else {
+            let mut keys = self.new_ekubo(block, &receipts, &mut known.ekubo)?;
+            // Pools that a reorg took away and a later block brought back, and those that had to make
+            // room and may be worth it now.
+            for id in receipts
+                .iter()
+                .flat_map(|r| &r.logs)
+                .filter_map(ekubo::pool_in)
+            {
+                if !present.contains(&id)
+                    && let Some(key) = known.ekubo.keys.get(&id)
+                    && key.wanted(&known.pairs)
+                {
+                    keys.insert(id, *key);
+                }
+            }
+            for (id, key) in keys {
+                if !present.insert(id) {
                     continue;
-                };
+                }
+                // Keys of pools that are not taken are only kept while there is room. The others
+                // have to be: a pool without one could be taken twice, and counts nowhere.
+                let room = known.ekubo.keys.len() < self.max_keys;
+                if !key.wanted(&known.pairs) {
+                    if self.any && room {
+                        known.ekubo.keys.insert(id, key);
+                    }
+                    continue;
+                }
                 let view = match &view {
                     Some(view) => view,
                     None => {
@@ -1053,7 +1253,64 @@ impl QuoteEngine {
                         view.insert(view_at(&self.store, &header)?)
                     }
                 };
-                let key = match v4::Key::from_initialize(log) {
+                // With too many of a pair, it takes the place of a lesser one or none.
+                let rank = key.rank(view)?;
+                let same = |pool: &&Pool| {
+                    let gone = matches!(pool.kind, Kind::Ekubo { id, .. } if dropped.contains(&id));
+                    !gone && (pool.token0, pool.token1) == key.tokens()
+                };
+                let mut there = Vec::new();
+                for pool in snapshot.pools.iter().chain(&found).filter(same) {
+                    if let Kind::Ekubo { id, .. } = pool.kind
+                        && let Some(key) = known.ekubo.keys.get(&id)
+                    {
+                        there.push((key.rank(view)?, id));
+                    }
+                }
+                let full = there.len() >= ekubo::MOST_OF_A_PAIR;
+                let least = there.into_iter().min().filter(|_| full);
+                let taken = if least.is_some_and(|(least, _)| least >= rank) {
+                    None
+                } else {
+                    usable(key.load(view))?.flatten()
+                };
+                let Some(pool) = taken else {
+                    if room {
+                        known.ekubo.keys.insert(id, key);
+                    }
+                    continue;
+                };
+                // Only for one that can be used.
+                dropped.extend(least.map(|(_, id)| id));
+                known.ekubo.keys.insert(id, key);
+                found.push(pool);
+            }
+            for log in receipts.iter().flat_map(|receipt| &receipt.logs) {
+                if let Some((pool, tokens, kind)) = known.traded.note(log)
+                    && known.pairs.has(tokens[0], tokens[1])
+                {
+                    known.probed.add(pool, tokens, kind);
+                }
+                let Some(id) = v4::pool_in(log).filter(|id| !present.contains(id)) else {
+                    continue;
+                };
+                let old = known.v4.keys.get(&id).copied();
+                if old.is_some_and(|key| !key.wanted(&known.pairs) || !key.plain()) {
+                    continue;
+                }
+                let told = v4::Key::from_initialize(log);
+                if old.is_none() && told.is_none() && !known.v4.worth_a_look(id) {
+                    continue;
+                }
+                let view = match &view {
+                    Some(view) => view,
+                    None => {
+                        let header = self.header(snapshot)?;
+                        view.insert(view_at(&self.store, &header)?)
+                    }
+                };
+                // Blocks come newest first, so the log that describes a pool can come last.
+                let key = match old.or(told) {
                     Some(key) => Some(key),
                     None => v4::Key::from_position_manager(view, id)?,
                 };
@@ -1072,6 +1329,7 @@ impl QuoteEngine {
                     let (address, tokens, kind) = key.describe();
                     known.probed.add(address, tokens, kind);
                 } else if let Some(pool) = usable(key.load(view))?.flatten() {
+                    present.insert(id);
                     found.push(pool);
                 }
             }
@@ -1097,11 +1355,55 @@ impl QuoteEngine {
         } else {
             let mut pools = snapshot.pools.clone();
             pools.extend(found);
+            // Pools that made room.
+            pools.retain(
+                |pool| !matches!(pool.kind, Kind::Ekubo { id, .. } if dropped.contains(&id)),
+            );
             let snapshot = Snapshot::new(snapshot.number, snapshot.hash, pools, &self.core);
             snapshot.complete.store(true, Ordering::Release);
             self.publish(&Arc::new(snapshot));
         }
         Ok((count, sampled))
+    }
+
+    /// The Ekubo pools in a block that are not known yet and whose settings show.
+    fn new_ekubo(
+        &self,
+        block: &Block,
+        receipts: &[Receipt],
+        known: &mut ekubo::Known,
+    ) -> Result<BTreeMap<H256, ekubo::Key>, QuoteError> {
+        let mut keys = BTreeMap::new();
+        let mut body = None;
+        let mut hashes = ekubo::MOST_HASHES;
+        for (i, receipt) in receipts.iter().enumerate() {
+            let mut told = None;
+            for log in &receipt.logs {
+                let Some(id) = known.new_id(log).filter(|id| !keys.contains_key(id)) else {
+                    continue;
+                };
+                if let Some(key) = ekubo::Key::from_initialized(log) {
+                    keys.insert(id, key);
+                    continue;
+                }
+                if told.is_none() {
+                    let body = match &body {
+                        Some(body) => body,
+                        None => body.insert(self.store.get_block_body_by_hash_sync(block.hash)?),
+                    };
+                    let transaction = body.as_ref().and_then(|body| body.transactions.get(i));
+                    let moved = receipt.logs.iter().filter(|log| {
+                        log.topics.first() == Some(&TRANSFER) && log.topics.len() == 3
+                    });
+                    let tokens: Vec<_> = moved.map(|log| log.address).collect();
+                    let data = transaction.map(|t| t.data().as_ref()).unwrap_or_default();
+                    told = Some(ekubo::Told::new(data, &tokens, &mut hashes));
+                }
+                let key = told.as_ref().and_then(|told| told.get(log.address, id));
+                keys.extend(key.map(|key| (id, key)));
+            }
+        }
+        Ok(keys)
     }
 
     /// Follows the canonical head until cancelled.
@@ -1132,6 +1434,63 @@ struct Block {
     bloom: Bloom,
     /// For transactions not in a block yet. A block has them in its receipts.
     logs: Option<Vec<Log>>,
+}
+
+/// Events of liquidity that came or went.
+const SIZE_EVENTS: [H256; 5] = [
+    MINT,
+    BURN,
+    v4::MODIFY_LIQUIDITY,
+    ekubo::POSITION_UPDATED,
+    ekubo::POSITION_UPDATED_V2,
+];
+
+/// What logs are about.
+#[derive(Default)]
+struct Told {
+    accounts: HashSet<Address>,
+    /// Pools that share a contract.
+    ids: HashSet<H256>,
+    /// Pools whose liquidity changed: their contract, and their id or zero.
+    resized: HashSet<(Address, H256)>,
+}
+
+impl Told {
+    fn new<'a>(logs: impl IntoIterator<Item = &'a Log>) -> Self {
+        let mut told = Self::default();
+        for log in logs {
+            told.accounts.insert(log.address);
+            let id = if log.address == V4_MANAGER {
+                log.topics.get(1).copied()
+            } else {
+                ekubo::pool_in(log)
+            };
+            told.ids.extend(id);
+            if log
+                .topics
+                .first()
+                .is_some_and(|kind| SIZE_EVENTS.contains(kind))
+            {
+                told.resized.insert((log.address, id.unwrap_or_default()));
+            }
+        }
+        told
+    }
+
+    fn names(&self, pool: &Pool) -> bool {
+        match pool.kind {
+            Kind::V4 { id, .. } | Kind::Ekubo { id, .. } => self.ids.contains(&id),
+            _ => self.accounts.contains(&pool.address),
+        }
+    }
+
+    fn resizes(&self, pool: &Pool) -> bool {
+        let id = match pool.kind {
+            Kind::V4 { id, .. } | Kind::Ekubo { id, .. } => id,
+            _ => H256::zero(),
+        };
+        self.resized.contains(&(pool.address, id))
+    }
 }
 
 impl From<&BlockHeader> for Block {
@@ -1165,6 +1524,33 @@ fn names(bloom: &Bloom, item: &[u8]) -> bool {
     bloom.contains_input(BloomInput::Raw(item))
 }
 
+/// The state of a block for running contracts, all read from one database snapshot. For a recent
+/// head it is the one that `eth_call` and the other quotes read through, with what they have read
+/// so far. A block that lands meanwhile cannot take the state away.
+fn pinned(store: &Store, header: &BlockHeader) -> Result<StoreVmDatabase, QuoteError> {
+    let view = store
+        .state_view(header.state_root)?
+        .ok_or(QuoteError::StateUnavailable(header.number))?;
+    Ok(StoreVmDatabase::from_state_view(
+        store.clone(),
+        header.clone(),
+        Arc::new(view),
+    ))
+}
+
+/// As [`pinned`], but not shared with anybody. What is read through the shared one stays in
+/// memory for the RPC methods too, and what a block nobody has proposed reads is not for them.
+fn pinned_apart(store: &Store, header: &BlockHeader) -> Result<StoreVmDatabase, QuoteError> {
+    let view = store
+        .unshared_state_view(header.state_root)?
+        .ok_or(QuoteError::StateUnavailable(header.number))?;
+    Ok(StoreVmDatabase::from_state_view(
+        store.clone(),
+        header.clone(),
+        Arc::new(view),
+    ))
+}
+
 fn view_at(store: &Store, header: &BlockHeader) -> Result<View, QuoteError> {
     view_with(store, header, &[])
 }
@@ -1183,7 +1569,11 @@ fn view_with(
 
 /// Gives the pools with moving fees the ones of the next block. A pool that does not tell its
 /// fee cannot be quoted, and is dropped.
-fn set_fees(next: &mut NextBlock, pools: &mut Vec<Pool>) {
+fn set_fees(
+    next: &mut NextBlock,
+    pools: &mut Vec<Pool>,
+    more: Option<More>,
+) -> Result<(), QuoteError> {
     let moving = |pool: &Pool| {
         matches!(
             pool.kind,
@@ -1193,12 +1583,19 @@ fn set_fees(next: &mut NextBlock, pools: &mut Vec<Pool>) {
             }
         )
     };
+    let asked = pools.iter().filter(|pool| moving(pool));
+    let asked: Vec<_> = asked.map(|pool| pool.address).collect();
+    let fees = match more {
+        Some(more) => each(asked, more, |next, pool| Ok(next.fee(pool)))?,
+        None => asked.into_iter().map(|pool| next.fee(pool)).collect(),
+    };
+    let mut fees = fees.into_iter();
     pools.retain_mut(|pool| {
         if !moving(pool) {
             return true;
         }
         let (Some(now), Kind::V3 { fee, .. }, State::V3(v3)) =
-            (next.fee(pool.address), &mut pool.kind, &mut pool.state)
+            (fees.next().flatten(), &mut pool.kind, &mut pool.state)
         else {
             warn!(pool = ?pool.address, "Pool left out: it does not tell its fee");
             return false;
@@ -1212,6 +1609,7 @@ fn set_fees(next: &mut NextBlock, pools: &mut Vec<Pool>) {
         }
         true
     });
+    Ok(())
 }
 
 /// Ring's wrapped form of a token, or zero.
@@ -1225,22 +1623,29 @@ fn wrapper(view: &View, token: Address) -> Result<Address, QuoteError> {
 /// share a wrapper: a route through both can ask for more than there is, and fails its test run.
 fn set_limits(next: &mut NextBlock, view: &View, pools: &mut [Pool]) -> Result<(), QuoteError> {
     for pool in pools {
-        let (
-            Kind::V2 {
-                exchange: Exchange::Ring,
-            },
-            State::V2(v2),
-        ) = (pool.kind, &mut pool.state)
-        else {
+        let Some(most) = limits(next, view, pool)? else {
             continue;
         };
-        for (i, token) in [pool.token0, pool.token1].into_iter().enumerate() {
-            let slot = load::index(PAIR_TOKENS + i as u64);
-            let holder = Address::from(H256(load::read(view, pool.address, slot)?.to_big_endian()));
-            v2.most[i] = next.balance(token, holder).unwrap_or(0);
+        if let State::V2(v2) = &mut pool.state {
+            v2.most = most;
         }
     }
     Ok(())
+}
+
+/// What the wrappers of a pool of Ring's have of each token. `None` for other pools.
+fn limits(next: &mut NextBlock, view: &View, pool: &Pool) -> Result<Option<[u128; 2]>, QuoteError> {
+    let ring = Exchange::Ring;
+    if !matches!(pool.kind, Kind::V2 { exchange } if exchange == ring) {
+        return Ok(None);
+    }
+    let mut most = [0; 2];
+    for (i, token) in [pool.token0, pool.token1].into_iter().enumerate() {
+        let slot = load::index(PAIR_TOKENS + i as u64);
+        let holder = Address::from(H256(load::read(view, pool.address, slot)?.to_big_endian()));
+        most[i] = next.balance(token, holder).unwrap_or(0);
+    }
+    Ok(Some(most))
 }
 
 fn load_all(
@@ -1251,6 +1656,7 @@ fn load_all(
 ) -> Result<Snapshot, QuoteError> {
     let view = view_at(store, head)?;
     let mut next = NextBlock::after(store, head)?;
+    let more = || NextBlock::after(store, head);
     let pairs = known.pairs.list().to_vec();
     let mut pools = uniswap(&view, &mut next, &pairs, known)?;
     for source in &mut known.curve.sources {
@@ -1259,8 +1665,8 @@ fn load_all(
             pools.extend(source.pools(&pairs, &Arc::new(pool)));
         }
     }
-    pools.extend(known.fluid.load(&mut next, &view)?);
-    pools.extend(known.probed.settled(&view, false)?);
+    pools.extend(known.fluid.load(&mut next, &view, Some(&more))?);
+    pools.extend(known.probed.settled(&view, false, Some(head.hash()))?);
     Ok(Snapshot::new(head.number, head.hash(), pools, core))
 }
 
@@ -1318,7 +1724,7 @@ fn uniswap(
             }
         }
     }
-    set_fees(next, &mut pools);
+    set_fees(next, &mut pools, None)?;
     set_limits(next, view, &mut pools)?;
     let usual = pairs.iter().flat_map(v4::Key::usual);
     let mut keys: BTreeMap<H256, v4::Key> = usual.map(|key| (key.id(), key)).collect();
@@ -1331,8 +1737,29 @@ fn uniswap(
             known.probed.add(address, tokens, kind);
         } else if let Some(pool) = usable(key.load(view))?.flatten() {
             pools.push(pool);
-            known.v4.seen.insert(id);
             known.v4.keys.insert(id, key);
+        }
+    }
+    let usual = pairs.iter().flat_map(ekubo::Key::usual);
+    let mut keys: BTreeMap<H256, ekubo::Key> = usual.map(|key| (key.id(), key)).collect();
+    let seen = known.ekubo.keys.iter();
+    let seen = seen.filter(|(_, key)| key.wanted(&wanted));
+    keys.extend(seen.map(|(id, key)| (*id, *key)));
+    // Anybody can make pools, so the best of each pair come first.
+    let mut ranked = Vec::with_capacity(keys.len());
+    for (id, key) in keys {
+        ranked.push((key.rank(view)?, id, key));
+    }
+    ranked.sort_unstable_by_key(|(rank, id, _)| std::cmp::Reverse((*rank, *id)));
+    let mut there: HashMap<(Address, Address), usize> = HashMap::new();
+    for (_, id, key) in ranked {
+        let there = there.entry(key.tokens()).or_default();
+        if *there < ekubo::MOST_OF_A_PAIR
+            && let Some(pool) = usable(key.load(view))?.flatten()
+        {
+            *there += 1;
+            pools.push(pool);
+            known.ekubo.keys.insert(id, key);
         }
     }
     Ok(pools)

@@ -11,6 +11,10 @@ use ethrex_gigagas_bench::{
 };
 use serde::Serialize;
 
+#[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliWorkload {
     #[value(name = "eth-transfers")]
@@ -19,6 +23,19 @@ enum CliWorkload {
     Erc20Transfers,
     #[value(name = "mixed-defi")]
     MixedDefi,
+    #[value(name = "sha256")]
+    Sha256,
+    OsakaMixed,
+    OsakaCold,
+    OsakaChurn,
+    OsakaJumpStatic,
+    OsakaJumpComputed,
+    OsakaDirty,
+    OsakaDelegateOnce,
+    OsakaDelegated,
+    OsakaCalls,
+    OsakaNested,
+
     #[value(name = "all")]
     All,
 }
@@ -29,12 +46,23 @@ impl CliWorkload {
             CliWorkload::EthTransfers => vec![WorkloadKind::EthTransfers],
             CliWorkload::Erc20Transfers => vec![WorkloadKind::Erc20Transfers],
             CliWorkload::MixedDefi => vec![WorkloadKind::MixedDefi],
+            CliWorkload::Sha256 => vec![WorkloadKind::Sha256],
+            CliWorkload::OsakaMixed => vec![WorkloadKind::OsakaMixed],
+            CliWorkload::OsakaChurn => vec![WorkloadKind::OsakaChurn],
+            CliWorkload::OsakaCold => vec![WorkloadKind::OsakaCold],
+            CliWorkload::OsakaJumpStatic => vec![WorkloadKind::OsakaJumpStatic],
+            CliWorkload::OsakaJumpComputed => vec![WorkloadKind::OsakaJumpComputed],
+            CliWorkload::OsakaDirty => vec![WorkloadKind::OsakaDirty],
+            CliWorkload::OsakaDelegateOnce => vec![WorkloadKind::OsakaDelegateOnce],
+            CliWorkload::OsakaDelegated => vec![WorkloadKind::OsakaDelegated],
+            CliWorkload::OsakaCalls => vec![WorkloadKind::OsakaCalls],
+            CliWorkload::OsakaNested => vec![WorkloadKind::OsakaNested],
             CliWorkload::All => WorkloadKind::ALL.to_vec(),
         }
     }
 }
 
-/// Reproducible multi-core EIP-7928 BAL Gigagas/s benchmark for ethrex + EthrexDB v6.
+/// Reproducible Osaka and Amsterdam Gigagas/s benchmark for ethrex + EthrexDB v6.
 #[derive(Debug, Parser)]
 #[command(name = "ethrex-gigagas-bench", version, about)]
 struct Cli {
@@ -50,7 +78,7 @@ struct Cli {
     #[arg(long, default_value_t = 1)]
     warmup_blocks: usize,
 
-    /// Number of signed EIP-1559 transactions per Amsterdam block.
+    /// Number of signed EIP-1559 transactions per block.
     #[arg(long, default_value_t = 4_000)]
     txs_per_block: usize,
 
@@ -66,7 +94,7 @@ struct Cli {
     #[arg(long)]
     threads: Option<usize>,
 
-    /// Also run a forced-sequential baseline and verify bit-identical state roots + report speedup.
+    /// Amsterdam only. Also run a forced-sequential baseline and verify bit-identical state roots + report speedup.
     #[arg(long, default_value_t = false)]
     compare_sequential: bool,
 
@@ -99,7 +127,7 @@ struct JsonOutput {
 fn fmt_speedup(speedup: Option<f64>) -> String {
     match speedup {
         Some(s) => format!("{s:.2}x speedup"),
-        None => "n/a (no-rayon)".to_string(),
+        None => "n/a (sequential)".to_string(),
     }
 }
 
@@ -108,7 +136,7 @@ fn print_report(report: &WorkloadReport) {
     let mode_prefix = if hw.parallel_bal_enabled {
         "BAL Parallel"
     } else {
-        "Seq (no-rayon)"
+        "Sequential"
     };
     println!();
     println!(
