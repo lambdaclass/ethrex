@@ -46,7 +46,7 @@ use source::{FetchError, HttpSource, Source};
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
@@ -302,6 +302,10 @@ impl Trust {
 /// How the names of unfinished files in a staging directory start.
 const TEMPORARY: &str = ".ethrex-clone-tmp-";
 
+/// What the lock of a staging directory holds. It tells that a download made the directory, which it may
+/// delete then.
+const LOCK_TEXT: &str = "Made by ethrex clone download, version 1. It deletes this directory.\n";
+
 /// Private working directory next to the destination, held by one process at a time.
 struct Staging {
     path: PathBuf,
@@ -328,11 +332,19 @@ impl Staging {
                     "{} is not a private directory of yours",
                     path.display()
                 );
+                // A download makes the lock before anything else.
+                ensure!(
+                    path.join("lock").symlink_metadata().is_ok()
+                        || fs::read_dir(&path)?.next().is_none(),
+                    "{} is in the way. It has files, but none of a download",
+                    path.display()
+                );
             }
             result => result.with_context(|| format!("create {}", path.display()))?,
         }
         let lock_path = path.join("lock");
-        let lock = OpenOptions::new()
+        let mut lock = OpenOptions::new()
+            .read(true)
             .write(true)
             .create(true)
             .truncate(false)
@@ -346,12 +358,6 @@ impl Staging {
             "{} is not a file",
             lock_path.display()
         );
-        // Nothing here writes to it, and the directory may be deleted.
-        ensure!(
-            lock.metadata()?.len() == 0,
-            "{} is not a lock of ethrex, as it has contents",
-            lock_path.display()
-        );
         lock.try_lock()
             .map_err(|_| anyhow!("another download into this destination is running"))?;
         // The previous holder may have deleted the directory just before the lock was taken.
@@ -360,6 +366,32 @@ impl Staging {
             (held.dev(), held.ino()) == (on_disk.dev(), on_disk.ino()),
             "another download just finished, try again"
         );
+        // It would be the lock of another directory too, which a mark in this one says nothing about.
+        ensure!(
+            !held.is_file() || held.nlink() == 1,
+            "{} is in the way. Its lock has another name",
+            path.display()
+        );
+        let mut text = Vec::new();
+        if held.is_file() {
+            (&lock)
+                .take(LOCK_TEXT.len() as u64 + 1)
+                .read_to_end(&mut text)?;
+        }
+        if text != LOCK_TEXT.as_bytes() {
+            // It is new, or a kill left it when it was. Then there is nothing else yet.
+            let is_new = held.is_file()
+                && LOCK_TEXT.as_bytes().starts_with(&text)
+                && fs::read_dir(&path)?.count() == 1;
+            ensure!(
+                is_new,
+                "{} is in the way. Its lock is not the one of a download",
+                path.display()
+            );
+            lock.write_all(&LOCK_TEXT.as_bytes()[text.len()..])?;
+            lock.sync_all()?;
+            File::open(&path)?.sync_all()?;
+        }
         Ok(Self { path, _lock: lock })
     }
 
@@ -421,8 +453,26 @@ impl Staging {
         Ok(text.lines().map(str::to_owned).collect())
     }
 
+    /// The lock goes last, as it tells the next download that the rest is not someone else's, and before it
+    /// the note that the destination is there already.
     fn delete(self) -> Result<()> {
-        Ok(fs::remove_dir_all(&self.path)?)
+        for entry in fs::read_dir(&self.path)? {
+            let entry = entry?;
+            if ["lock", "publishing"]
+                .iter()
+                .any(|name| entry.file_name() == *name)
+            {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        self.remove("publishing")?;
+        fs::remove_file(self.join("lock"))?;
+        Ok(fs::remove_dir(&self.path)?)
     }
 }
 
@@ -462,7 +512,7 @@ struct Publishing {
 }
 
 /// What the caller asked to be guaranteed about the result.
-fn request(args: &Download, genesis: &Genesis) -> serde_json::Value {
+fn request(args: &Download, genesis: &Genesis, epoch: Option<&str>) -> serde_json::Value {
     serde_json::json!({
         "genesis": format!("{:#x}", genesis.get_block().hash()),
         // Chain ID and later forks are not part of the genesis hash.
@@ -475,6 +525,7 @@ fn request(args: &Download, genesis: &Genesis) -> serde_json::Value {
         "trusted_key": args.trusted_key.as_ref().map(ToString::to_string),
         "deep_verify": args.deep_verify,
         "require_history_from": args.require_history_from,
+        "data_epoch": epoch,
     })
 }
 
@@ -518,7 +569,7 @@ pub(crate) fn run(args: &Download, host: &Host) -> Result<()> {
             .filter(|marker| marker.directory == published)
             .context("destination already exists")?;
         ensure!(
-            marker.request == request(args, &genesis),
+            marker.request == request(args, &genesis, (host.requested_epoch)()?.as_deref()),
             "an earlier download with other options had already created the destination: {}. Repeat it with the same options, or delete {}",
             marker.result,
             staging.path.display()
@@ -534,7 +585,7 @@ pub(crate) fn run(args: &Download, host: &Host) -> Result<()> {
     let node = Node {
         genesis: &genesis,
         data_epoch: (host.data_epoch)(&args.destination)?,
-        epoch_requested: (host.requested_epoch)()?.is_some(),
+        requested_epoch: (host.requested_epoch)()?,
     };
     let result = prepare(args, &trust, &source, &node, &staging).and_then(|ready| {
         complete(
@@ -580,7 +631,8 @@ struct Node<'a> {
     genesis: &'a Genesis,
     /// The data epoch that a new datadir would get.
     data_epoch: Option<String>,
-    epoch_requested: bool,
+    /// The one that the operator asks for, if any.
+    requested_epoch: Option<String>,
 }
 
 impl Node<'_> {
@@ -617,7 +669,7 @@ fn prepare(
     let own = Own {
         config: &node.genesis.config,
         data_epoch: node.data_epoch.as_deref(),
-        epoch_requested: node.epoch_requested,
+        epoch_requested: node.requested_epoch.is_some(),
     };
     let chosen = choose(args, trust, source, staging, &own)?;
     let contents = manifests(
@@ -860,7 +912,7 @@ fn complete(
     });
     let marker = Publishing {
         directory: identity(&build)?,
-        request: request(args, genesis),
+        request: request(args, genesis, node.requested_epoch.as_deref()),
         result: result.clone(),
     };
     staging.write("publishing", &serde_json::to_string(&marker)?)?;
