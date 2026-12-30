@@ -1836,8 +1836,8 @@ struct HealIndexMemory {
 impl HealIndexMemory {
     /// Enough for four contracts at a time, and two of the next wave.
     const MIN_BYTES: usize = 256 * 1024 * 1024;
-    /// Enough for one contract of each of the 16 shards, and of the 8 that the next wave can use at most,
-    /// with room for finished ones.
+    /// Enough for one contract of each of the 16 shards, and of the 8 that the next wave has with
+    /// the usual 16 threads, with room for finished ones.
     const MAX_BYTES: usize = 1_536 * 1024 * 1024;
 
     /// A 64th of the memory, within the limits, in the proportion 5 to 3.
@@ -4314,7 +4314,7 @@ mod tests {
             storage_prep_wave_plan(false, false, 8, 16, 8, 10 * 1024 * 1024),
             (1, 1)
         );
-        // With enough memory every shard has a contract in work, in both waves.
+        // With enough memory it is not what limits the shards that are in work, in both waves.
         for gib in [1, 8, 16, 32, 64, 128, 1024] {
             let memory = HealIndexMemory::for_limit(Some(gib << 30));
             let width = |bytes| storage_prep_wave_plan(false, false, 16, 32, 17, bytes).0;
@@ -4329,8 +4329,13 @@ mod tests {
         }
     }
 
-    /// Ten contracts, each the first one of its shard.
-    fn contracts_in_ten_shards(staging: &SnapFlatStaging, slots: u64) -> Vec<Vec<(H256, H256)>> {
+    /// Ten contracts, each the first one of its shard, that take well over 50 ms to scan.
+    fn contracts_in_ten_shards(staging: &SnapFlatStaging) -> Vec<Vec<(H256, H256)>> {
+        let slots = if cfg!(debug_assertions) {
+            40_000
+        } else {
+            400_000u64
+        };
         let mut by_shard = vec![Vec::new(); SHARD_COUNT];
         for (shard, contracts) in by_shard.iter_mut().enumerate().take(10) {
             let account = H256::repeat_byte((shard as u8) << 4);
@@ -4354,7 +4359,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let staging = SnapFlatStaging::open_fresh(dir.path().join("staging")).unwrap();
-        let batches = contracts_in_ten_shards(&staging, 20_000);
+        let batches = contracts_in_ten_shards(&staging);
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(4)
             .build()
@@ -4379,7 +4384,7 @@ mod tests {
                     )
                 })
             });
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(20));
             pool.install(|| (0..2).into_par_iter().for_each(|_| ()));
             let ready_meanwhile = ready.load(Ordering::Acquire);
             let out = next_wave.join().unwrap().unwrap();
@@ -4393,7 +4398,7 @@ mod tests {
     fn a_cancelled_scan_is_not_deferred_as_heavy() {
         let dir = tempfile::tempdir().unwrap();
         let staging = SnapFlatStaging::open_fresh(dir.path().join("staging")).unwrap();
-        let batches = contracts_in_ten_shards(&staging, 20_000);
+        let batches = contracts_in_ten_shards(&staging);
         let cancel = Arc::new(AtomicBool::new(false));
         let out = std::thread::scope(|scope| {
             let next_wave = scope.spawn(|| {
@@ -4412,7 +4417,7 @@ mod tests {
                     17,
                 )
             });
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(20));
             cancel.store(true, Ordering::Release);
             next_wave.join().unwrap().unwrap()
         });
