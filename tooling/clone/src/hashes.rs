@@ -562,6 +562,23 @@ impl<'a> Leaves<'a> {
     }
 }
 
+/// Read a page again that has got computed hashes. Before that, some of its bytes were zero, and the engine can
+/// have rules for what is there now. A page that it does not understand must not get into a database.
+pub(crate) fn read_again(page: &AlignedPage) -> Result<()> {
+    let view = KvPageView::decode(page, None, None, None).map_err(wrong)?;
+    for index in 0..view.len() {
+        let tag = view.key_at(index).tag;
+        view.with_value_at(index, |bytes| {
+            read_value(tag, bytes)?;
+            if tag == KeyTag::FlatAccount {
+                FlatAccountRow::decode_for_format(bytes, true).map_err(wrong)?;
+            }
+            anyhow::Ok(())
+        })?;
+    }
+    view.verify_local_singleton_hashes().map_err(wrong)
+}
+
 /// Keep the value of an account or slot. That of an anchor is read from the page later, with the places of
 /// its hashes. Here it has to be one that the engine understands, also if nothing uses it any more.
 fn read_value(tag: KeyTag, bytes: &[u8]) -> Result<Value> {
@@ -1179,6 +1196,7 @@ mod tests {
         crate::packing::tests::database_of(&path, 240, 600)?;
         let good = fs::read(path)?;
         assert!(old_check(&good)? && check(&good)?.0.is_ok());
+        crate::download::rebuilds(&good)?;
         let used: Vec<_> = (0..=2)
             .map(|level| on_level(&good, level))
             .collect::<Result<Vec<_>>>()?
@@ -1213,6 +1231,12 @@ mod tests {
             }
             let (old, new) = (old_check(&bytes)?, check(&bytes)?.0);
             assert!(old || new.is_err(), "round {round} passes only the walk");
+            // The same for a client that gets the pages without any hashes.
+            let rebuilt = crate::download::rebuilds(&bytes);
+            assert!(
+                old || rebuilt.is_err(),
+                "round {round} passes only a download"
+            );
             refused += usize::from(!old);
             stricter += usize::from(old && new.is_err());
         }

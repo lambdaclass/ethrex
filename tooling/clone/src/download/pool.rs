@@ -10,7 +10,7 @@
 use super::arrivals::Arrivals;
 use crate::{
     CHUNK,
-    hashes::{Pages, Parts, WrongState, has},
+    hashes::{Pages, Parts, WrongState, has, read_again},
     packing::{Entry, raw_value, seal},
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -179,6 +179,12 @@ impl Pool {
             waiting.agrees(&chunk),
             WrongState::new("a hash that is stored next to the accounts and slots is wrong")
         );
+        // The check may have read these pages before they had their hashes.
+        for page in waiting.missing.chunk_by(|a, b| a.0 == b.0) {
+            let pages = chunk.as_chunks::<PAGE_SIZE>().0;
+            let page = pages.get(usize::from(page[0].0)).context("short chunk")?;
+            read_again(&AlignedPage(*page))?;
+        }
         // Whoever looks for the chunk waits until it is written.
         lock(&self.ready).push_back((number, chunk));
         Ok(())
@@ -262,7 +268,9 @@ impl Pages for Pool {
             lock(&self.waiting).remove(&(self.first + index));
             done.missing.dedup_by_key(|(page, _)| *page);
             for (page, _) in &done.missing {
-                seal(&mut done.chunk.as_chunks_mut::<PAGE_SIZE>().0[usize::from(*page)]);
+                let page = &mut done.chunk.as_chunks_mut::<PAGE_SIZE>().0[usize::from(*page)];
+                seal(page);
+                read_again(&AlignedPage(*page))?;
             }
             lock(&self.ready).push_back((self.first + index, done.chunk));
             return Ok(());
@@ -281,6 +289,66 @@ impl Pages for Pool {
     }
 }
 
+/// Take all hashes out of a state file that can be taken out, and compute them again, as a download does. Fails
+/// if the result is refused or differs.
+#[cfg(test)]
+pub(crate) fn rebuilds(state: &[u8]) -> Result<()> {
+    use crate::{bundle::Sidecar, hashes};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ethrexdb.dat");
+    std::fs::write(&path, state)?;
+    let chunks: Vec<_> = state.chunks(CHUNK).collect();
+    let files = [Sidecar {
+        name: "ethrexdb.dat".into(),
+        bytes: state.len() as u64,
+        chunks: vec![String::new(); chunks.len()],
+    }];
+    let arrivals = Arc::new(Arrivals::new(&files, ""));
+    let pool = Pool::with_limit(&path, state.len() as u64, arrivals.clone(), u64::MAX)?;
+    for (number, chunk) in chunks.iter().enumerate() {
+        let (bare, missing) = crate::packing::without_hashes(chunk, (number * CHUNK) as u64)?;
+        match missing.is_empty() {
+            true => arrivals.arrived(number),
+            false => pool.hold(number, bare, missing),
+        }
+    }
+    // The file on disk is complete, so whoever waits for a chunk that left the pool can go on.
+    let db = crate::open(&path)?;
+    let (roots, root) = (
+        hashes::Roots::of(&db, &pool)?,
+        db.durable_head().block.state_root,
+    );
+    let done = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        let checked = scope.spawn(|| {
+            let result = hashes::walk(&pool, roots, root, arrivals.stopped());
+            done.store(1, Ordering::Release);
+            result
+        });
+        let mut result = Ok(());
+        loop {
+            // In this order: nothing gets ready after the walk.
+            let ended = done.load(Ordering::Acquire) == 1;
+            while let Some((number, chunk)) = pool.ready() {
+                if chunk != chunks[number] {
+                    result = Err(anyhow!("chunk {number} is another one"));
+                }
+                arrivals.arrived(number);
+            }
+            if ended {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        checked.join().map_err(|_| anyhow!("crashed"))??;
+        // Leftovers of destroyed contracts.
+        while let Some(number) = pool.last() {
+            pool.replace(number, chunks[number].to_vec())?;
+        }
+        result
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -294,9 +362,10 @@ mod tests {
     use crate::{
         bundle::Sidecar,
         hashes::{Known, Roots, walk},
-        packing::{Format, Packed, PackedFile, Packer, decode},
+        packing::{Format, Packed, PackedFile, Packer, decode, storage_root},
         read_object,
     };
+    use ethrexdb::EMPTY_TRIE_HASH;
     use std::{fs, path::PathBuf, sync::atomic::AtomicUsize};
 
     struct Objects(PathBuf, AtomicUsize);
@@ -470,6 +539,44 @@ mod tests {
             assert_eq!(pool.ready().is_some(), is_right);
         }
         Ok(())
+    }
+
+    /// The engine refuses an account that has the root of an empty storage in its place.
+    #[test]
+    fn a_page_is_read_again_with_its_hashes() -> Result<()> {
+        let snapshot = snapshot(|known, page, entries| known.all_of(page, entries))?;
+        let state = fs::read(&snapshot.state)?;
+        let (bare, missing) = crate::packing::without_hashes(&state[..CHUNK], 0)?;
+        let mut tried = 0;
+        for (place, entry) in missing {
+            let at = usize::from(place) * PAGE_SIZE;
+            let page: &[u8; PAGE_SIZE] = bare[at..].first_chunk().context("short")?;
+            let value = raw_value(page, entry.into()).context("no value")?;
+            let kind = crate::packing::kind(page, entry.into()).context("no entry")?;
+            let root = match kind & 7 {
+                1 => storage_root(&page[value.clone()], kind).context("no root")?,
+                _ => continue,
+            };
+            let whole = state[at..][value.start + root.start..][..32].to_vec();
+            for (root_hash, is_right) in [(whole, true), (EMPTY_TRIE_HASH.0.to_vec(), false)] {
+                let arrivals = Arc::new(Arrivals::new(&snapshot.files, ""));
+                let bytes = snapshot.files[0].bytes;
+                let pool = Pool::with_limit(&snapshot.state, bytes, arrivals, u64::MAX)?;
+                // Only this entry is left, all others have their hashes.
+                let mut chunk = state[..CHUNK].to_vec();
+                chunk[at + value.start + root.start..][..32].fill(0);
+                pool.hold(0, chunk, vec![(place, entry)]);
+                let parts = vec![(value.start + root.start, root_hash)];
+                let result = pool.hashes(&AlignedPage(*page), place.into(), entry.into(), parts);
+                assert_eq!(result.is_ok(), is_right);
+                assert_eq!(pool.ready().is_some(), is_right);
+            }
+            tried += 1;
+            if tried == 5 {
+                return Ok(());
+            }
+        }
+        Err(anyhow!("only {tried} accounts with storage"))
     }
 
     /// The hashes fit the accounts, but the chunk is another one.

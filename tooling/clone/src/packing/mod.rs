@@ -279,6 +279,16 @@ pub(crate) fn decode(
     decoded.ok_or(DecodeError::Invalid)
 }
 
+/// A chunk of a state file as a client has it that did not fetch any hashes.
+#[cfg(test)]
+pub(crate) fn without_hashes(chunk: &[u8], offset: u64) -> Result<(Vec<u8>, Vec<Entry>)> {
+    let slots = SlotIndex::empty();
+    let first = offset / PAGE_SIZE as u64;
+    let (columns, _) = pages::split(chunk, first, &slots, Some(&|_, _| true));
+    pages::join(&columns, None, first, chunk.len(), &|_| None)
+        .ok_or_else(|| anyhow!("a chunk cannot be put together"))
+}
+
 /// Hashes of the chunks of a file, and the objects for them.
 #[derive(Default)]
 pub(crate) struct PackedFile {
