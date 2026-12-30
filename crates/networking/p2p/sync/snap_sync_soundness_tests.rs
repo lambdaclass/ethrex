@@ -919,10 +919,40 @@ async fn a_restarted_download_does_not_check_its_headers_again() {
     store.add_block_headers(vec![header]).await.unwrap();
     let checked = store.validate_canonical_chain_contiguous(pivot, hashes.clone());
     assert_eq!(checked.await.unwrap().unwrap().hashes(), hashes);
+}
 
-    // Nor does the walk take a stored header that is not the one its key says. It asks a peer for
-    // it, and here there is none.
-    let walk = async || {
+/// The walk down the stored chain does not take a header that is not the one its key says. It asks a
+/// peer for it, and here there is none. Before, the publication refused such a chain every time.
+#[tokio::test]
+async fn a_damaged_stored_header_is_asked_for_again() {
+    use crate::sync::full::SyncTargetGuard;
+    use crate::sync_manager::SyncTargetState;
+    use ethrex_common::types::Genesis;
+    use ethrex_rlp::encode::RLPEncode as _;
+
+    let mut store = Store::new("", EngineType::InMemory).expect("in-memory store");
+    store
+        .add_initial_state(Genesis::default())
+        .await
+        .expect("genesis");
+    let mut parent = store.get_block_header(0).unwrap().unwrap();
+    let mut headers = Vec::new();
+    // So many that the store does not keep the damaged one in memory.
+    for number in 1..=10_000 {
+        let header = BlockHeader {
+            parent_hash: parent.hash(),
+            number,
+            timestamp: parent.timestamp + 12,
+            state_root: parent.state_root,
+            ..Default::default()
+        };
+        headers.push(header.clone());
+        parent = header;
+    }
+    store.add_block_headers(headers.clone()).await.unwrap();
+    store.set_snap_sync_active(true);
+    let pivot = headers.last().unwrap();
+    let walk = async |staged| {
         let epoch = store.fcu_epoch();
         let shared = Arc::new(arc_swap::ArcSwap::from_pointee(SyncTargetState {
             rev: 1,
@@ -930,37 +960,78 @@ async fn a_restarted_download_does_not_check_its_headers_again() {
             head: pivot.hash(),
             is_explicit_fcu: true,
         }));
-        let guard = SyncTargetGuard::with_shared_target(epoch, 1, pivot.hash(), true, shared);
-        let state = {
-            let mut state = SnapBlockSyncState::new(store.clone());
-            state.seed_single_pivot(pivot);
-            state
-        };
+        let target = SyncTargetGuard::with_shared_target(epoch, 1, pivot.hash(), true, shared);
         ensure_contiguous_pivot_chain(
             &store,
             None,
-            &guard,
+            &target,
             pivot,
-            state.numbers_and_hashes_for_pivot(pivot),
-            state.verified_contiguous,
-            state.verified_tip,
-            state.verified_base_parent,
+            vec![(pivot.number, pivot.hash())],
             false,
+            None,
+            None,
+            staged,
         )
         .await
         .unwrap()
     };
-    assert_eq!(walk().await.expect("the whole chain").0.len(), 10_000);
-    let mut damaged = headers[4_999].clone();
-    damaged.gas_used = 1;
-    damaged.hash = Default::default();
-    use ethrex_rlp::encode::RLPEncode as _;
+    assert_eq!(walk(false).await.expect("the whole chain").0.len(), 10_000);
+
+    let damage = |index: usize, number: u64| {
+        let mut damaged = headers[index].clone();
+        let key = damaged.hash();
+        damaged.gas_used = 1;
+        damaged.number = number;
+        damaged.hash = Default::default();
+        store
+            .write(
+                ethrex_storage::api::tables::HEADERS,
+                key.encode_to_vec(),
+                damaged.encode_to_vec(),
+            )
+            .unwrap();
+        // Also in memory, if the store keeps it there.
+        let stored = store.get_block_header_by_hash(key).unwrap().unwrap();
+        assert_eq!((stored.gas_used, stored.hash()), (1, key));
+    };
+    damage(4_999, 5_000);
+    assert!(walk(false).await.is_none());
+
+    // On the way from full to snap sync what a peer sent is kept elsewhere until the switch is made.
+    // Then it takes the place of the damaged ones, also of one that the store has in memory.
+    damage(9_990, 9_991);
+    damage(9_980, 20_000);
+    let repaired = [4_999, 9_990, 9_980];
     store
-        .write(
-            ethrex_storage::api::tables::HEADERS,
-            hashes[4_999].encode_to_vec(),
-            damaged.encode_to_vec(),
-        )
+        .add_fullsync_batch(repaired.map(|index| headers[index].clone()).to_vec())
+        .await
         .unwrap();
-    assert!(walk().await.is_none());
+    let (chain, _) = walk(true).await.expect("the whole chain");
+    assert_eq!(chain.len(), 10_000);
+    promote_staged_fullsync_headers(&store, &chain)
+        .await
+        .unwrap();
+    store.clear_fullsync_headers().await.unwrap();
+    for header in repaired.map(|index| &headers[index]) {
+        let stored = store
+            .get_block_header_by_hash(header.hash())
+            .unwrap()
+            .unwrap();
+        assert_eq!((stored.number, stored.gas_used), (header.number, 0));
+    }
+    assert_eq!(walk(false).await.expect("the whole chain").0.len(), 10_000);
+
+    // The store does not give the damaged one from memory any more, at whatever height it keeps it.
+    for number in [9_991, 20_000] {
+        let right = &headers[9_990];
+        // So that the right one is not in memory.
+        store.add_block_headers(vec![right.clone()]).await.unwrap();
+        damage(9_990, number);
+        store.add_block_headers(vec![right.clone()]).await.unwrap();
+        let stored = store
+            .get_block_header_by_hash(right.hash())
+            .unwrap()
+            .unwrap();
+        assert_eq!((stored.number, stored.gas_used), (right.number, 0));
+    }
 }
