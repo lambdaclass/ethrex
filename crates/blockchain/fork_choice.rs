@@ -2753,6 +2753,8 @@ mod tests {
 
         // Positive control: intact header + normalized legacy empty withdrawals passes cleanly.
         let mut valid_hdr = hdr;
+        // It remembers the hash that it had with the other transactions.
+        valid_hdr.hash = Default::default();
         valid_hdr.transactions_root = *ethrex_common::constants::EMPTY_TRIE_HASH;
         let mut valid_body = ethrex_common::types::BlockBody {
             transactions: vec![],
