@@ -110,6 +110,8 @@ struct HeaderPeerBackoff {
     cooldown_until: Instant,
     /// Whether it is only for headers that others do not agree with.
     disputed: bool,
+    /// The end of the cooldown for headers that were proven to be wrong. Nothing ends it early.
+    proven_until: Instant,
 }
 
 impl HeaderPeerBackoff {
@@ -119,6 +121,7 @@ impl HeaderPeerBackoff {
             failures: 0,
             cooldown_until: now,
             disputed: false,
+            proven_until: now,
         }
     }
 
@@ -142,26 +145,32 @@ impl HeaderPeerBackoff {
             // Less than a batch waits for progress, so that it can still use the peer.
             _ => 60,
         };
-        self.cool_down(now, Duration::from_secs(backoff_secs), false);
-        true
-    }
-
-    /// Does not end a longer cooldown early, unless that was only for disputed headers.
-    fn cool_down(&mut self, now: Instant, cooldown: Duration, disputed: bool) {
-        let Some(until) = now.checked_add(cooldown) else {
-            return;
-        };
-        if self.disputed || until >= self.cooldown_until {
-            self.cooldown_until = until;
-            self.disputed = disputed;
+        self.disputed = false;
+        if let Some(until) = now.checked_add(Duration::from_secs(backoff_secs)) {
+            self.cooldown_until = until.max(self.proven_until);
         }
+        true
     }
 
     /// Keeps requests from a peer whose headers were wrong.
     fn record_wrong_headers(&mut self, now: Instant, cooldown: Duration) {
         self.generation = self.generation.saturating_add(1);
         self.failures = self.failures.saturating_add(1);
-        self.cool_down(now, cooldown, cooldown == DISPUTED_HEADERS_COOLDOWN);
+        self.disputed = cooldown == DISPUTED_HEADERS_COOLDOWN;
+        if let Some(until) = now.checked_add(cooldown) {
+            if !self.disputed {
+                self.proven_until = until;
+            }
+            self.cooldown_until = until.max(self.proven_until);
+        }
+    }
+
+    /// See [`HeaderLoads::forgive`].
+    fn forgive(&mut self, now: Instant) {
+        if self.disputed {
+            self.failures = 0;
+            self.cooldown_until = now.max(self.proven_until);
+        }
     }
 
     /// Record a non-empty response for `dispatch_gen`. Resets failure count and cooldown ONLY for
@@ -170,7 +179,7 @@ impl HeaderPeerBackoff {
     fn record_success_chunk(&mut self, dispatch_gen: u64, now: Instant) {
         if dispatch_gen >= self.generation {
             self.failures = 0;
-            self.cooldown_until = now;
+            self.cooldown_until = now.max(self.proven_until);
         }
     }
 }
@@ -375,9 +384,9 @@ impl HeaderLoads {
     /// Lets peers be asked again whose headers were only disputed, as the others may have been wrong.
     pub(crate) fn forgive(&self) {
         self.with(|loads| {
-            for backoff in loads.backoffs.values_mut().filter(|b| b.disputed) {
-                backoff.failures = 0;
-                backoff.cooldown_until = Instant::now();
+            let now = Instant::now();
+            for backoff in loads.backoffs.values_mut() {
+                backoff.forgive(now);
             }
         });
     }
@@ -2553,15 +2562,21 @@ mod tests {
         let now = Instant::now();
         let mut backoff = HeaderPeerBackoff::new(now);
         backoff.record_wrong_headers(now, DISPUTED_HEADERS_COOLDOWN);
-        assert!(backoff.disputed);
+        backoff.forgive(now);
+        assert!(!backoff.is_cooling_down(now));
+
         backoff.record_wrong_headers(now, WRONG_HEADERS_COOLDOWN);
         let until = now + WRONG_HEADERS_COOLDOWN;
-        for _ in 0..2 {
-            assert!(!backoff.disputed);
+        let end = until - Duration::from_secs(1);
+        for at in [now, end] {
+            backoff.record_wrong_headers(at, DISPUTED_HEADERS_COOLDOWN);
+            backoff.forgive(at);
             assert_eq!(backoff.cooldown_until, until);
-            backoff.record_wrong_headers(now, DISPUTED_HEADERS_COOLDOWN);
-            backoff.record_empty_chunk(backoff.generation, now);
+            backoff.record_empty_chunk(backoff.generation, at);
+            backoff.record_success_chunk(backoff.generation, at);
+            assert_eq!(backoff.cooldown_until, until);
         }
+        assert!(!backoff.is_cooling_down(until));
     }
 
     #[test]
