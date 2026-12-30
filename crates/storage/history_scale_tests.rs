@@ -784,7 +784,7 @@ async fn rows_staged_for_another_chain_are_replaced() {
 /// process.
 #[tokio::test]
 async fn the_last_rows_staged_during_a_download_can_be_cut() {
-    let headers = header_chain_at(8, CRASH_BLOCKS);
+    let headers = header_chain_at(23, CRASH_BLOCKS);
     let hashes: Vec<_> = headers.iter().map(|header| header.hash()).collect();
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path()).await;

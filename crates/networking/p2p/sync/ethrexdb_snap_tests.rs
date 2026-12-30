@@ -4119,12 +4119,24 @@ impl LongChain {
         first_key: u8,
         servers: &[(&Store, Option<Lie>)],
     ) -> (Result<(), SyncError>, Vec<usize>, u64) {
+        self.sync_to(&self.head, store, datadir, first_key, servers)
+            .await
+    }
+
+    async fn sync_to(
+        &self,
+        head: &BlockHeader,
+        store: &Store,
+        datadir: &Path,
+        first_key: u8,
+        servers: &[(&Store, Option<Lie>)],
+    ) -> (Result<(), SyncError>, Vec<usize>, u64) {
         let mut net = Self::connect(store, first_key, servers).await;
         let diagnostics = Arc::new(RwLock::new(SyncDiagnostics::default()));
         let sync = Box::pin(super::snap_sync::run_overlapped_snap_cycle(
             &mut net.peers,
             net.blockchain.clone(),
-            self.head.clone(),
+            head.clone(),
             store,
             datadir,
             &diagnostics,
@@ -4283,6 +4295,30 @@ async fn peers_that_agree_on_another_chain_do_not_restart_the_sync() {
     let store = chain.open_client(dir.path()).await;
     let (result, _, _) = chain.sync(&store, dir.path(), 61, &servers).await;
     result.expect("no restart");
+    chain.assert_synced(&store).await;
+}
+
+/// A head that nobody has, as after a reorg, says nothing against the headers below it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_head_that_is_gone_does_not_cost_the_other_headers() {
+    let chain = LongChain::new("", current_unix_time()).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = chain.open_client(dir.path()).await;
+    let mut gone = chain.head.clone();
+    gone.extra_data = Bytes::from_static(b"gone");
+    gone.hash = Default::default();
+    let servers = vec![(&chain.store, None); 8];
+    let (result, _, steps_back) = chain.sync_to(&gone, &store, dir.path(), 81, &servers).await;
+    let err = result.expect_err("nobody has the head");
+    assert!(err.is_recoverable(), "a node would stop: {err}");
+    assert_eq!(steps_back, 0);
+    let (number, hash) = store.staged_canonical_tip().expect("headers");
+    assert!(number > LongChain::HEAD - 20, "{number}");
+    assert_eq!(chain.hashes[number as usize - 1], (number, hash));
+
+    // The next cycle, to a head that is there, goes on from them.
+    let (result, _, _) = chain.sync(&store, dir.path(), 91, &servers).await;
+    result.expect("the right head");
     chain.assert_synced(&store).await;
 }
 
