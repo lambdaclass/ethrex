@@ -35,6 +35,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 use url::Url;
 
+/// CI runners take up to 4.6 s to start the first node, so this only catches one that hangs.
+const NODE_START_TIMEOUT: Duration = Duration::from_secs(60);
+
 pub struct Simulator {
     cmd_path: PathBuf,
     test_name: String,
@@ -140,10 +143,9 @@ impl Simulator {
         let child = cmd.spawn().expect("Failed to start ethrex process");
 
         let logs_file = File::open(&logs_file_path).expect("Failed to open logs file");
-        let enode =
-            tokio::time::timeout(Duration::from_secs(5), wait_for_initialization(logs_file))
-                .await
-                .expect("node initialization timed out");
+        let enode = tokio::time::timeout(NODE_START_TIMEOUT, wait_for_initialization(logs_file))
+            .await
+            .expect("node initialization timed out");
         self.enodes.push(enode);
 
         let waiter = tokio::spawn({
