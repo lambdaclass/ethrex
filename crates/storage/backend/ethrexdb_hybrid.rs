@@ -15323,6 +15323,19 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         }))
     }
 
+    fn archived_headers_end(&self) -> Result<u64, StoreError> {
+        self.history.archived_headers_end()
+    }
+
+    fn archive_headers(
+        &self,
+        end: u64,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<usize, StoreError> {
+        self.ensure_writable("archive_headers")?;
+        self.history.archive_headers(end, stop)
+    }
+
     fn verify_live_account_code(&self) -> Result<(), StoreError> {
         let existing_store = self.state_store();
         let mut seen = std::collections::HashSet::new();
@@ -24227,7 +24240,7 @@ mod tests {
         let state_path = dir.path().join(ETHREXDB_STATE_FILENAME);
         let hints_path = ethrexdb::default_hot_pages_path(&state_path);
 
-        // Populate enough storage slots across 16 accounts (16 × 600 = 9,600 slots) so the
+        // Populate enough storage slots across 16 accounts (16 × 900 = 14,400 slots) so the
         // persisted `.hotpages` file genuinely spans > 128 pages (> 1 `WARM_BATCH_PAGES` batch).
         let saved_hints = {
             let backend =
@@ -24239,8 +24252,8 @@ mod tests {
             for i in 1u8..=16 {
                 let addr = Address::from_slice(&[i; 20]);
                 let acct_hash = ethrex_common::H256::from(hash_address(&addr.0).0.0);
-                let mut acct_slots = Vec::with_capacity(600);
-                for s in 0u32..600 {
+                let mut acct_slots = Vec::with_capacity(900);
+                for s in 0u32..900 {
                     let mut raw = [0u8; 32];
                     raw[0] = i;
                     raw[28..32].copy_from_slice(&s.to_be_bytes());

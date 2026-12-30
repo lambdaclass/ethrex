@@ -64,8 +64,8 @@ use ethrex_storage::{
     api::{
         StorageBackend as _,
         tables::{
-            BODIES, CANONICAL_BLOCK_HASHES, CHAIN_DATA, HEADERS, MISC_VALUES, RECEIPTS_V2, TABLES,
-            TRANSACTION_LOCATIONS,
+            BLOCK_NUMBERS, BODIES, CANONICAL_BLOCK_HASHES, CHAIN_DATA, HEADERS, MISC_VALUES,
+            RECEIPTS_V2, TABLES, TRANSACTION_LOCATIONS,
         },
     },
     backend::pure_rust_history::HistorySnapshot,
@@ -122,6 +122,8 @@ enum Step {
     /// Store the side chain's blocks without executing them, as payloads received
     /// while their parent state is unknown.
     StoreSideChain,
+    /// Move the headers below `end` to a compact file, as the node does with old finalized ones.
+    ArchiveHeaders { end: BlockNumber },
     /// `forkchoiceUpdated` to the side chain's block `to`, which is a deep reorg.
     DeepReorg { to: BlockNumber },
 }
@@ -169,6 +171,22 @@ const SHORT: Shape = Shape {
 const LONG: Shape = Shape {
     setup: &[live(Branch::A, 1, 200, true)],
     workload: &[live(Branch::A, 201, 210, true)],
+    finalizes: true,
+    finalize_after: true,
+};
+
+/// Finalized headers move to a compact file between live blocks, the second time together with the
+/// ones of the first.
+const ARCHIVE: Shape = Shape {
+    setup: &[
+        live(Branch::A, 1, 200, true),
+        Step::ArchiveHeaders { end: 50 },
+    ],
+    workload: &[
+        live(Branch::A, 201, 202, true),
+        Step::ArchiveHeaders { end: 104 },
+        live(Branch::A, 203, 210, true),
+    ],
     finalizes: true,
     finalize_after: true,
 };
@@ -311,6 +329,11 @@ const CASES: &[Case] = &[
         stall: Some(BlockDataBeforeWrite),
         ..case("long/canonical-before-block-data", &LONG_STALLED, ForkchoiceAfterWrite, Nth(1), Head::At(A, 200))
     },
+    // Headers move to a compact file. That changes no block, wherever it stops, and blocks go on after.
+    case("archive/before-publish", &ARCHIVE, HeaderArchiveBeforePublish, Nth(1), Head::At(A, 202)),
+    case("archive/after-publish", &ARCHIVE, HeaderArchiveAfterPublish, Nth(1), Head::At(A, 202)),
+    case("archive/block-data-after-write", &ARCHIVE, BlockDataAfterWrite, AtBlock(205), Head::At(A, 204)),
+    case("archive/forkchoice-after-write", &ARCHIVE, ForkchoiceAfterWrite, AtBlock(205), Head::At(A, 205)),
     // Deep reorg in flight.
     case("reorg/forkchoice-before-write", &REORG_SHORT, ForkchoiceBeforeWrite, AtBlock(15), Head::At(A, 120)),
     // The replayed side-chain blocks are below the flushed marker, so their flushes are
@@ -645,6 +668,10 @@ async fn run_step(store: &Store, blockchain: &Arc<Blockchain>, chains: &Chains, 
                     .unwrap();
             }
         }
+        Step::ArchiveHeaders { end } => {
+            let moved = store.archive_headers(end, &Default::default()).unwrap();
+            assert!(moved > 0, "no header below {end} moved");
+        }
         Step::StoreSideChain => store.add_blocks(chains.b.clone()).await.unwrap(),
         Step::DeepReorg { to } => {
             let hash = chains.block(Branch::B, to).hash();
@@ -925,6 +952,17 @@ impl Snapshot {
                 }
             }
             CheckpointBeforeWrite | CheckpointAfterWrite => assert_eq!(self.latest(), 300),
+            HeaderArchiveBeforePublish | HeaderArchiveAfterPublish => {
+                for number in 0..=self.latest() {
+                    let block = chains.block(A, number);
+                    assert_eq!(self.canonical(number), Some(block.hash()), "{what}");
+                    let key = block.hash().encode_to_vec();
+                    let header = self.get(HEADERS, &key);
+                    assert_eq!(header, Some(block.header.encode_to_vec()), "{what}");
+                    let found = self.get(BLOCK_NUMBERS, &key).map(Self::number);
+                    assert_eq!(found, Some(number), "{what}");
+                }
+            }
             CanonicalStageBeforeWrite
             | CanonicalStageAfterWrite
             | CanonicalDiscardBeforeWrite
@@ -1183,6 +1221,11 @@ async fn crash_matrix_short_chain() {
 #[tokio::test(flavor = "multi_thread")]
 async fn crash_matrix_long_chain() {
     run_rows("long/").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_matrix_header_archive() {
+    run_rows("archive/").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

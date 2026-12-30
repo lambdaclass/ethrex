@@ -89,6 +89,11 @@ use tracing::{debug, error, info, warn};
 
 /// Maximum number of execution witnesses to keep in the database
 pub const MAX_WITNESSES: u64 = 128;
+/// The newest blocks, whose headers stay in the tables. They are the ones read most, and the only ones
+/// that a reorganisation replaces.
+pub(crate) const RECENT_HEADERS: u64 = 1024;
+/// So many old headers, a good day of them, are worth a new compact file.
+pub const HEADERS_PER_ARCHIVE: u64 = 8192;
 
 // We use one constant for in-memory and another for on-disk backends.
 // This is due to tests requiring state older than 128 blocks.
@@ -5655,6 +5660,36 @@ pub fn tx_locations_merge(
 }
 
 impl Store {
+    /// The end of the finalized headers that are old enough for [`Self::archive_headers`], if there are
+    /// enough of them that no compact file has.
+    pub fn old_headers_end(&self) -> Result<Option<BlockNumber>, StoreError> {
+        // A sync replaces the chain, and says itself when it is done.
+        if self.is_snap_sync_active()
+            || self.is_fcu_state_indeterminate()
+            || self.trie_commits.is_indeterminate()
+            || self.is_snap_recovery_in_progress()?
+        {
+            return Ok(None);
+        }
+        let Some(finalized) = self.get_finalized_block_number_sync()? else {
+            return Ok(None);
+        };
+        let recent = (self.get_latest_block_number()? + 1).saturating_sub(RECENT_HEADERS);
+        let end = recent.min(finalized + 1);
+        let archived = self.backend.archived_headers_end()?;
+        Ok((end >= archived.saturating_add(HEADERS_PER_ARCHIVE)).then_some(end))
+    }
+
+    /// Move the headers of canonical blocks below `end` to compact files, while blocks go on. Returns
+    /// how many blocks went into new files. `stop` ends it early, without a change.
+    pub fn archive_headers(
+        &self,
+        end: BlockNumber,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<usize, StoreError> {
+        self.backend.archive_headers(end, stop)
+    }
+
     /// Block until the persist worker has fully processed all previously-sent
     /// `Block` messages (staged, trie-layer built, flushed, evicted).
     ///

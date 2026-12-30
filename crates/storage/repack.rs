@@ -22,9 +22,9 @@ use crate::api::{StorageBackend, tables::CHAIN_DATA};
 use crate::backend::ethrexdb_hybrid::{
     STATE_PAGE_FILL, bind_repacked_code_slab, state_bulk_config, verify_code_slab_floor_readonly,
 };
-use crate::backend::pure_rust_history::EthrexDbChainHistory;
+use crate::backend::pure_rust_history::{ArchiveOptions, EthrexDbChainHistory};
 use crate::error::StoreError;
-use crate::store::{chain_data_key, decode_block_number};
+use crate::store::{RECENT_HEADERS, chain_data_key, decode_block_number};
 use crate::utils::ChainDataIndex;
 use crate::{CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, Store, StoreConfig};
 
@@ -47,9 +47,6 @@ const MIGRATION_MARKER: &str = ".ethrex_migration_in_progress";
 /// The node's `l3hot64m` empty-slot filter.
 const FILTER_BYTES: usize = 64 * 1024 * 1024;
 const FILTER_FINGERPRINT_BITS: u8 = 7;
-/// The newest blocks, whose headers stay in the tables. They are the ones read most, and the
-/// only ones that a reorganisation replaces.
-const RECENT_BLOCKS: u64 = 1024;
 
 /// How full to make the pages of the new state file, from 0 to 1.
 #[derive(Clone, Copy, Debug)]
@@ -177,8 +174,13 @@ fn archive_headers(datadir: &Path) -> Result<usize, StoreError> {
     let Some(head) = history.begin_read()?.get(CHAIN_DATA, &head)? else {
         return Ok(0);
     };
-    let end = decode_block_number(head)?.saturating_sub(RECENT_BLOCKS - 1);
-    history.archive_headers(end)
+    let end = decode_block_number(head)?.saturating_sub(RECENT_HEADERS - 1);
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let options = ArchiveOptions {
+        threads,
+        ..ArchiveOptions::default()
+    };
+    history.archive_headers_with(end, options, &Default::default())
 }
 
 fn custom(error: impl std::fmt::Display) -> StoreError {

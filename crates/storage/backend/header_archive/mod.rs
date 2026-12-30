@@ -374,6 +374,22 @@ impl HeaderArchive {
         self.footer.first + u64::from(at)
     }
 
+    /// The number of the first block.
+    pub(super) fn first(&self) -> u64 {
+        self.footer.first
+    }
+
+    /// The hash of a block, if it is here.
+    pub(super) fn hash_of(&self, number: u64) -> Result<Option<H256>, StoreError> {
+        self.position(number).map(|at| self.hash(at)).transpose()
+    }
+
+    /// The RLP of a block's header, if it is here.
+    pub(super) fn header_of(&self, number: u64) -> Result<Option<Vec<u8>>, StoreError> {
+        let at = self.position(number);
+        at.map(|at| self.header(at, &self.hash(at)?)).transpose()
+    }
+
     /// The number after the one of the last block.
     pub(super) fn end(&self) -> u64 {
         self.number(self.footer.count)

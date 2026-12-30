@@ -126,7 +126,7 @@ pub use store::{
     CONSTRAINED_MEMORY_MAX_BYTES, CapacityReliefOutcome, DATADIR_LOCK_FILENAME,
     DB_COMMIT_THRESHOLD, DEFAULT_HISTORY_CACHE_BYTES, DatadirLayout, DatadirLock, DbIdentity,
     EngineType, EthrexDbConfig, EthrexDbIoBackend, FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES,
-    FLAT_STATE_CACHE_MIN_MEMORY_BYTES, FlatStateCacheBudget, HistoryLockGuard, HostMemoryInfo,
+    FLAT_STATE_CACHE_MIN_MEMORY_BYTES, FlatStateCacheBudget, HEADERS_PER_ARCHIVE, HistoryLockGuard, HostMemoryInfo,
     InlineMerkleV2CapacityRelief, LockedManagedSlab, MAX_TRIE_NODE_RLP_BYTES, MigratingDbState,
     PersistStats, PersistStatsSnapshot, PersistTelemetryHooks, SpeculativeCodeWarm,
     SpeculativeCodeWarmOutcome, StateView, Store, StoreConfig, TrieReadContext,
