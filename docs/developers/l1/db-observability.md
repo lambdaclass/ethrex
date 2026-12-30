@@ -1,6 +1,6 @@
 # DB observability
 
-With metrics on, the node exports three gauges about its database. They are published to the same Prometheus endpoint as the rest of ethrex's metrics. A task updates them once a minute.
+With metrics on, the node exports three `ethrex_db_*` gauges about its database. They are published to the same Prometheus endpoint as the rest of ethrex's metrics. A task updates them once a minute.
 
 | Metric | Meaning |
 | --- | --- |
