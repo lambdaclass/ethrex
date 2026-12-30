@@ -1836,7 +1836,8 @@ struct HealIndexMemory {
 impl HealIndexMemory {
     /// Enough for four contracts at a time, and two of the next wave.
     const MIN_BYTES: usize = 256 * 1024 * 1024;
-    /// Enough for one contract of each of the 16 shards, in both waves, with room for finished ones.
+    /// Enough for one contract of each of the 16 shards, and of the 8 that the next wave can use at most,
+    /// with room for finished ones.
     const MAX_BYTES: usize = 1_536 * 1024 * 1024;
 
     /// A 64th of the memory, within the limits, in the proportion 5 to 3.
@@ -1895,6 +1896,24 @@ fn storage_prep_wave_plan(
     }
 }
 
+/// How many shards the preparation of a wave works on at the same time. That of the next one leaves half of
+/// the `threads` free. The answers for the wave in progress are decoded and applied on them as well, and
+/// must not wait for the scan of a large contract.
+fn storage_prep_width(
+    concurrency: usize,
+    cache_slots: usize,
+    is_prefetch: bool,
+    threads: usize,
+) -> usize {
+    let width = concurrency.min(cache_slots);
+    let width = if is_prefetch {
+        width.min(threads / 2)
+    } else {
+        width
+    };
+    width.max(1)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_storage_prep_batch_blocking(
     st: &SnapFlatStaging,
@@ -1931,9 +1950,12 @@ fn run_storage_prep_batch_blocking(
     let wave_width = if tight_fd_mode {
         1
     } else {
-        compute_storage_prep_concurrency(st)
-            .min(total_cache_slots)
-            .max(1)
+        storage_prep_width(
+            compute_storage_prep_concurrency(st),
+            total_cache_slots,
+            cancel_flag.is_some(),
+            rayon::current_num_threads(),
+        )
     };
     let non_empty_slots = slot_batches.iter().filter(|b| !b.is_empty()).count();
     let retain_caches = !use_parallel_heavy
@@ -2109,7 +2131,16 @@ fn run_storage_prep_batch_blocking(
                             StorageIndexBuildOutcome::PrepBudgetExceeded => {
                                 drop(build_guard);
                                 budget_flag.store(true, Ordering::Release);
-                                deferred_heavy.push((account_hash, storage_root));
+                                // The wave in progress was faster, which says nothing about the size.
+                                let cancelled = cancel_flag
+                                    .as_deref()
+                                    .is_some_and(|c| c.load(Ordering::Acquire))
+                                    && prep_deadline.is_none_or(|at| Instant::now() < at);
+                                if cancelled {
+                                    unprocessed.push((account_hash, storage_root));
+                                } else {
+                                    deferred_heavy.push((account_hash, storage_root));
+                                }
                                 unprocessed.extend(idx_iter);
                                 break;
                             }
@@ -4298,7 +4329,101 @@ mod tests {
         }
     }
 
-    /// How long the preparation of contracts takes with the memory of a small host and of this one.
+    /// Ten contracts, each the first one of its shard.
+    fn contracts_in_ten_shards(staging: &SnapFlatStaging, slots: u64) -> Vec<Vec<(H256, H256)>> {
+        let mut by_shard = vec![Vec::new(); SHARD_COUNT];
+        for (shard, contracts) in by_shard.iter_mut().enumerate().take(10) {
+            let account = H256::repeat_byte((shard as u8) << 4);
+            let entries = (1..=slots)
+                .map(|slot| (account, H256::from_low_u64_be(slot), U256::from(slot)))
+                .collect();
+            staging.write_storage_batch(shard, entries).unwrap();
+            contracts.push((account, H256::zero()));
+        }
+        by_shard
+    }
+
+    /// While the next wave scans large contracts there are threads for the answers of this one.
+    #[test]
+    fn the_preparation_of_the_next_wave_leaves_threads_free() {
+        assert_eq!(storage_prep_width(16, 17, false, 16), 16);
+        assert_eq!(storage_prep_width(16, 17, true, 16), 8);
+        assert_eq!(storage_prep_width(8, 8, true, 8), 4);
+        assert_eq!(storage_prep_width(16, 3, true, 16), 3);
+        assert_eq!(storage_prep_width(1, 1, true, 1), 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let staging = SnapFlatStaging::open_fresh(dir.path().join("staging")).unwrap();
+        let batches = contracts_in_ten_shards(&staging, 20_000);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let ready = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            let next_wave = scope.spawn(|| {
+                pool.install(|| {
+                    run_storage_prep_batch_blocking(
+                        &staging,
+                        batches,
+                        Vec::new(),
+                        STORAGE_HEAL_WAVE_SIZE,
+                        HealIndexMemory::MAX_BYTES,
+                        0,
+                        u64::MAX,
+                        None,
+                        Arc::default(),
+                        Some(Arc::clone(&ready)),
+                        Some(Arc::default()),
+                        17,
+                    )
+                })
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            pool.install(|| (0..2).into_par_iter().for_each(|_| ()));
+            let ready_meanwhile = ready.load(Ordering::Acquire);
+            let out = next_wave.join().unwrap().unwrap();
+            assert_eq!(out.actions.len(), 10);
+            assert_eq!(ready_meanwhile, 0, "it waited for a contract");
+        });
+    }
+
+    /// A contract whose scan was cancelled is not taken for a large one.
+    #[test]
+    fn a_cancelled_scan_is_not_deferred_as_heavy() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = SnapFlatStaging::open_fresh(dir.path().join("staging")).unwrap();
+        let batches = contracts_in_ten_shards(&staging, 20_000);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let out = std::thread::scope(|scope| {
+            let next_wave = scope.spawn(|| {
+                run_storage_prep_batch_blocking(
+                    &staging,
+                    batches,
+                    Vec::new(),
+                    STORAGE_HEAL_WAVE_SIZE,
+                    HealIndexMemory::MAX_BYTES,
+                    0,
+                    u64::MAX,
+                    Instant::now().checked_add(Duration::from_secs(600)),
+                    Arc::default(),
+                    None,
+                    Some(Arc::clone(&cancel)),
+                    17,
+                )
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            cancel.store(true, Ordering::Release);
+            next_wave.join().unwrap().unwrap()
+        });
+        assert!(out.actions.is_empty(), "it was too late");
+        assert!(out.deferred_heavy.is_empty());
+        let left: usize = out.unprocessed.iter().map(|(_, rest)| rest.len()).sum();
+        assert_eq!(left, 10);
+    }
+
+    /// How long the preparation of contracts takes with the memory of a small host and of this one, without
+    /// anything else at the same time.
     /// `HEAL_BENCH=<contracts>x<slots>`.
     #[test]
     #[ignore = "a measurement"]
@@ -4328,6 +4453,8 @@ mod tests {
                     staging.write_storage_batch(shard, entries).unwrap();
                 }
             });
+        let slots_total = healing_reader_cache_total_slots(&staging);
+        let (slots_prefetch, _) = partition_healing_cache_slots(slots_total, SHARD_COUNT);
         let small = HealIndexMemory::for_limit(None);
         for memory in [
             small,
@@ -4335,9 +4462,14 @@ mod tests {
             small,
             HealIndexMemory::of_host(),
         ] {
-            for (name, bytes) in [
-                ("foreground", memory.foreground),
-                ("prefetch", memory.prefetch),
+            for (name, bytes, cache_slots, cancel) in [
+                ("foreground", memory.foreground, slots_total, None),
+                (
+                    "prefetch",
+                    memory.prefetch,
+                    slots_prefetch,
+                    Some(Arc::default()),
+                ),
             ] {
                 let start = Instant::now();
                 let (mut left, mut waves, mut ready) = (by_shard.clone(), 0, 0);
@@ -4353,8 +4485,8 @@ mod tests {
                         Instant::now().checked_add(STORAGE_HEAL_PREP_BUDGET),
                         Arc::new(AtomicBool::new(false)),
                         None,
-                        None,
-                        healing_reader_cache_total_slots(&staging),
+                        cancel.clone(),
+                        cache_slots,
                     )
                     .unwrap();
                     ready += out.actions.len();
