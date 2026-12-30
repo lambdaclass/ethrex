@@ -167,12 +167,12 @@ fn run(
             Step::Changed(_, tx, sender) | Step::New(tx, sender) => (tx, *sender),
             Step::Ask(tx) => {
                 let mut none = 0;
-                let answer = evm.execute_tx_simulate(tx, header, &mut none, Address::zero(), &loose);
+                // on a copy, which takes back whatever it changes
+                let answer = evm.clone().execute_tx_simulate(tx, header, &mut none, Address::zero(), &loose);
                 new.push(match answer {
                     Ok(report) => json!({ "ok": report.is_success(), "output": hex::encode(&report.output) }),
                     Err(e) => json!({ "error": format!("{e:?}") }),
                 });
-                evm.undo_last_tx()?;
                 continue;
             }
         };
