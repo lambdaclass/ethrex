@@ -41,7 +41,7 @@ pub fn check_page_count(audit: &ethrexdb::AuditReport) -> Result<(), StoreError>
 /// go on. The caller has to compare the block with the chain. The last part is the hashes of all bytecode that
 /// accounts have.
 ///
-/// Entries in a wrong place prove that a snapshot is bad, which its publisher has checked. In any other database
+/// Anchors in a wrong place prove that a snapshot is bad, which its publisher has checked. In any other database
 /// they are only reported: its contents are right.
 #[allow(clippy::type_complexity)]
 pub fn audit_durable(

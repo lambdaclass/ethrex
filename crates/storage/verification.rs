@@ -141,7 +141,7 @@ impl Verification {
         (self.block_hash, self.reorgs) == (earlier.block_hash, earlier.reorgs)
     }
 
-    /// What a wrong place of an entry says about the state. A signed snapshot is used as its publisher made it, and
+    /// What a wrong place of a stored hash says about the state. A signed snapshot is used as its publisher made it, and
     /// the publisher has to answer for that. Every other state was made by this node, also one from an unsigned
     /// snapshot, whose accounts and slots it has written into a new database. A mistake in such a rule must not
     /// cost it that.

@@ -33,9 +33,10 @@ All checks refer to one block `B`, the snapshot block or the pivot.
    background, for the newest state on disk, which was executed on that of `B`. That says as much about
    the state in use: its root is the one in the header of its own canonical block.
    The code is `ethrex_storage::state_walk`, the same as in a clone. The storage engine also has rules for where
-   an entry has to be: in which of its two trees, and how far down. In a signed snapshot, whose files are used as
-   they are, a wrong place is a wrong state, as the publisher has checked it. In any other database it is counted
-   and logged, because the contents are right and the node has made it itself.
+   an entry has to be: in which of its two trees, and how far down. An account or slot in the wrong tree is a wrong
+   state, as the engine does not find it. In a signed snapshot, whose files are used as they are, so is a stored
+   hash in a wrong place, as the publisher has checked it. In any other database that is counted
+   and logged, because all accounts and slots are right and the node has made it itself.
    Slots of destroyed contracts can stay in the file, with an earlier storage generation than any later contract
    gets. The check makes sure of that: a slot whose generation is still to come is a wrong state in every database.
 3. **Structure.** Page allocation, the bytecode of all accounts and all other that is stored, all headers, and every record of the

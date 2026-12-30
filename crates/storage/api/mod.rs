@@ -494,7 +494,8 @@ pub trait InlineMerkleV2ProofReader: Send + Sync {
     ) -> Result<InlineMerkleV2Proof, StoreError>;
 }
 
-/// What it means if an entry of the state is where the storage engine does not look for it.
+/// What it means if a stored hash of the state is where the storage engine does not look for it. An account or slot
+/// in such a place always is a wrong state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
     /// The state is wrong.

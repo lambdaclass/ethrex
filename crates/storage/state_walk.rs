@@ -84,8 +84,9 @@ fn wrong(what: impl std::fmt::Display) -> anyhow::Error {
 }
 
 /// The engine looks for an entry only in one of its two trees, for an anchor only as far down as it makes them,
-/// and for a contract's topmost anchor where the account says. A database that breaks one of these rules has the
-/// right contents, but the engine would not find all of them.
+/// and for a contract's topmost anchor where the account says. If such a rule is broken for an anchor, all accounts
+/// and slots are still right. The engine only finds no hashes there, and could refuse a block for that. An
+/// account or slot that the engine does not find is as good as lost, so that is never only counted.
 struct Places {
     /// How many were wrong, if that is no failure.
     wrong: Option<AtomicU64>,
@@ -338,7 +339,7 @@ impl Owners {
 
 /// Go through the state below `roots`, and give each of its hashes to `pages`. The accounts must have
 /// this state root, and every page of the file one use, unless the database is in use. With
-/// [`Placement::Reported`], entries in a wrong place are only counted.
+/// [`Placement::Reported`], anchors in a wrong place are only counted.
 pub fn walk(
     pages: &dyn Pages,
     roots: Roots,
@@ -695,7 +696,11 @@ fn read_value(key: &DbKey, tree: Option<(Tree, &Places)>, bytes: &[u8]) -> Resul
     let mut value = Value([0; 128], 0);
     match key.tag {
         KeyTag::FlatAccount | KeyTag::FlatStorage => {
-            is_in(Tree::State)?;
+            if matches!(tree, Some((Tree::Upper, _))) {
+                return Err(wrong(format!(
+                    "{key:?} is where the engine does not find it"
+                )));
+            }
             let target = value.0.get_mut(..bytes.len()).context("damaged page")?;
             target.copy_from_slice(bytes);
             value.1 = bytes.len();
@@ -1762,7 +1767,13 @@ mod tests {
         let key = DbKey::flat_account(AccountHash(H256([3; 32])));
         let strict = Places { wrong: None };
         let value = read_value(&key, Some((Tree::State, &strict)), &bytes)?;
-        assert!(read_value(&key, Some((Tree::Upper, &strict)), &bytes).is_err());
+        // The engine would not find the account there, so it does not matter whose database it is.
+        let counted = Places {
+            wrong: Some(AtomicU64::new(0)),
+        };
+        for places in [&strict, &counted] {
+            assert!(read_value(&key, Some((Tree::Upper, places)), &bytes).is_err());
+        }
         assert_eq!(FlatAccountRow::decode(value.bytes())?, row);
         Ok(())
     }
@@ -1827,6 +1838,18 @@ mod tests {
         })?;
         let err = check(&bytes)?.0.unwrap_err();
         assert!(err.downcast_ref::<WrongState>().is_some(), "{err:#}");
+        // The engine finds no account then, so the node that made it must not use it either.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state.dat");
+        let account = AccountHash(hash("account", 1));
+        for (bytes, is_right) in [(&good, true), (&bytes, false)] {
+            fs::write(&path, bytes)?;
+            let (db, file) = (open(&path)?, PosixFileStore::open_read_only(&path)?);
+            let found = db.begin_read(At::Head)?.account(account);
+            assert_eq!(found.is_ok_and(|account| account.is_some()), is_right);
+            let result = audit_durable(&db, &file, Placement::Reported);
+            assert_eq!(result.is_ok(), is_right);
+        }
 
         // One more page at the end.
         let mut bytes = good.clone();

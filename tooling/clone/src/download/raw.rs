@@ -151,7 +151,8 @@ pub(super) struct Beside<'a> {
 }
 
 /// Do the long checks while the files are still being downloaded. Everything is read back from disk
-/// after its hash was found right, so this sees the same bytes as a check afterwards.
+/// after its hash was found right, except chunks that wait in memory for computed hashes. These are written only
+/// if they then have the signed hash. So this sees the same bytes as a check afterwards.
 ///
 /// The last ones need `mounted`, the store on the complete files, which [`adopt_unchecked`] returns.
 /// [`Arrivals::stop`] ends this soon. What was not done then is left out of the result.
