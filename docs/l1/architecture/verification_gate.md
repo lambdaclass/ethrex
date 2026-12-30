@@ -36,6 +36,8 @@ All checks refer to one block `B`, the snapshot block or the pivot.
    an entry has to be: in which of its two trees, and how far down. In a signed snapshot, whose files are used as
    they are, a wrong place is a wrong state, as the publisher has checked it. In any other database it is counted
    and logged, because the contents are right and the node has made it itself.
+   Slots of destroyed contracts can stay in the file, with an earlier storage generation than any later contract
+   gets. The check makes sure of that: a slot whose generation is still to come is a wrong state in every database.
 3. **Structure.** Page allocation, the bytecode of all accounts and all other that is stored, all headers, and every record of the
    history with its checksum, read from disk past all caches. For a clone also that all headers from genesis
    lead to `B`, and that the stored bodies are the ones of their headers. It runs in the background, unless

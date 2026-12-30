@@ -111,6 +111,8 @@ pub struct Roots {
     /// Anchors of large subtrees.
     pub upper: PageRef,
     pub next_id: u64,
+    /// The block of this state.
+    block: u64,
     /// The list of free pages. None if the database is in use: then only a part of its pages belongs to this state.
     free: Option<PageRef>,
 }
@@ -119,7 +121,7 @@ impl Roots {
     /// Of the newest state on disk, in a file that nobody writes to.
     pub fn of(db: &Database, pages: &dyn Pages) -> Result<Self> {
         let snapshot = db.begin_read(At::Head)?;
-        let (generation, _, state, upper, next_id, _, _) = snapshot.ring_snapshot_info();
+        let (generation, block, state, upper, next_id, _, _) = snapshot.ring_snapshot_info();
         // The two root pages take turns.
         let slot = generation & 1;
         let page = pages.page(slot)?;
@@ -137,6 +139,7 @@ impl Roots {
             state,
             upper,
             next_id,
+            block: block.number,
             free: Some(root.free_list_head),
         })
     }
@@ -144,11 +147,12 @@ impl Roots {
     /// Of the durable state that `snapshot` keeps from being changed, while blocks go on. The free pages are not
     /// checked then.
     pub fn in_use(snapshot: &ReadSnapshot) -> Self {
-        let (_, _, state, upper, next_id, _, _) = snapshot.ring_snapshot_info();
+        let (_, block, state, upper, next_id, _, _) = snapshot.ring_snapshot_info();
         Self {
             state,
             upper,
             next_id,
+            block: block.number,
             free: None,
         }
     }
@@ -357,7 +361,7 @@ pub fn walk(
         .with_max_len(1)
         .map(|index| {
             let prefix = prefix_from_bucket_index(index, STATE_DEPTH);
-            let mut walker = Walker::new(pages, &places);
+            let mut walker = Walker::new(pages, &places, roots.block);
             let range = Range::new(prefix)?;
             let leaves = |tree| Leaves::new(pages, &owners, &places, roots, tree, &range, stop);
             // Few entries of each tree are in memory at a time.
@@ -1243,6 +1247,8 @@ struct Walker<'a> {
     places: &'a Places,
     state: Trie<AccountState>,
     account: Option<Account>,
+    /// No storage can have a later generation yet.
+    newest: u64,
     walked: Walked,
 }
 
@@ -1261,14 +1267,29 @@ struct Account {
 }
 
 impl<'a> Walker<'a> {
-    fn new(pages: &'a dyn Pages, places: &'a Places) -> Self {
+    fn new(pages: &'a dyn Pages, places: &'a Places, block: u64) -> Self {
         Self {
             pages,
             places,
             state: Trie::default(),
             account: None,
+            newest: block.saturating_add(1),
             walked: Walked::default(),
         }
+    }
+
+    /// A contract that block `N` creates, or whose storage it clears, gets the generation `N + 1`. In a
+    /// database that was loaded as a whole, all have 1. That is what separates it from the leftovers of
+    /// an earlier contract at the same address. Slots and anchors of a later generation than this state can have
+    /// would become part of a contract that a later block creates, so they are wrong also without an account.
+    fn generation(&self, key: &DbKey, generation: u64) -> Result<u64> {
+        if generation > self.newest {
+            return Err(wrong(format!(
+                "{key:?} has the storage generation {generation}, but the newest is {}",
+                self.newest
+            )));
+        }
+        Ok(generation)
     }
 
     fn entry(&mut self, entry: Entry) -> Result<()> {
@@ -1288,6 +1309,7 @@ impl<'a> Walker<'a> {
                 self.walked.accounts += 1;
                 let (row, says) =
                     FlatAccountRow::decode_for_format(entry.value.bytes(), true).map_err(wrong)?;
+                self.generation(&key, row.storage_generation)?;
                 if row.account.code_hash != EMPTY_KECCAK_HASH {
                     self.walked.codes.insert(row.account.code_hash.0);
                 }
@@ -1305,6 +1327,18 @@ impl<'a> Walker<'a> {
                 Ok(())
             }
             KeyTag::StorageMerkleAnchor | KeyTag::FlatStorage => {
+                let value = raw_value(&entry.page.0, entry.index);
+                let (row, generation) = match key.tag {
+                    KeyTag::FlatStorage => {
+                        let row = FlatStorageRow::decode(entry.value.bytes()).map_err(wrong)?;
+                        (Some(row), row.storage_generation)
+                    }
+                    _ => {
+                        let bytes = value.clone().and_then(|at| entry.page.0[at].first_chunk());
+                        (None, u64::from_le_bytes(*bytes.ok_or_else(damaged)?))
+                    }
+                };
+                self.generation(&key, generation)?;
                 // Rows of a destroyed contract can stay behind, also without an account.
                 let Some(account) = &mut self.account else {
                     return Ok(());
@@ -1312,21 +1346,15 @@ impl<'a> Walker<'a> {
                 if key.path.prefix_h256() != Some(account.hash) {
                     return Ok(());
                 }
-                let path = key.path.slice(64, key.path.len());
-                if key.tag == KeyTag::FlatStorage {
-                    let row = FlatStorageRow::decode(entry.value.bytes()).map_err(wrong)?;
-                    if row.storage_generation != account.row.storage_generation {
-                        return Ok(());
-                    }
-                    self.walked.slots += 1;
-                    return account.storage.key(self.pages, path, row.value);
-                }
-                let mut value = raw_value(&entry.page.0, entry.index).ok_or_else(damaged)?;
-                let generation = entry.page.0[value.clone()].first_chunk();
-                let generation = u64::from_le_bytes(*generation.ok_or_else(damaged)?);
                 if generation != account.row.storage_generation {
                     return Ok(());
                 }
+                let path = key.path.slice(64, key.path.len());
+                if let Some(row) = row {
+                    self.walked.slots += 1;
+                    return account.storage.key(self.pages, path, row.value);
+                }
+                let mut value = value.ok_or_else(damaged)?;
                 value.start += 8;
                 self.walked.anchors += 1;
                 let is_top = path.is_empty();
@@ -1840,6 +1868,65 @@ mod tests {
         target[at..at + first.len()].copy_from_slice(first);
         seal(target);
         refused("a leaf with two parents", &bytes)?;
+        Ok(())
+    }
+
+    /// Slots of a generation that is still to come would belong to a contract that is created later.
+    #[test]
+    fn no_generation_is_still_to_come() -> Result<()> {
+        // Three blocks, so the last ones are of generation 4.
+        let mut bytes = database()?;
+        for (block, is_accepted) in [(4, true), (3, true), (2, false), (0, false)] {
+            change_root(&mut bytes, |root| root.block_number = block)?;
+            let result = check(&bytes)?.0;
+            assert_eq!(result.is_ok(), is_accepted, "{block} {result:?}");
+            if let Err(err) = result {
+                let text = err.downcast_ref::<WrongState>().context("another error")?;
+                assert!(text.to_string().contains("generation"), "{text}");
+            }
+        }
+
+        // The same for slots and anchors without an account, which are not part of the state. All here count as such,
+        // as the walker has not seen an account.
+        let places = Places {
+            wrong: Some(AtomicU64::new(0)),
+        };
+        let (mut slots, mut anchors) = (0, 0);
+        let (_, newest, _) = root(&bytes)?;
+        let upper = below(&bytes, newest.merkle_root, 0)?;
+        for leaf in on_level(&bytes, 0)?.into_iter().chain(upper).step_by(7) {
+            let page = AlignedPage(bytes.as_chunks::<PAGE_SIZE>().0[leaf.id as usize]);
+            let view = KvPageView::decode(&page, Some(leaf), None, None)?;
+            for index in 0..view.len() {
+                let key = view.key_at(index);
+                let (value, generation) = view.with_value_at(index, |bytes| {
+                    let generation = bytes.first_chunk().context("too short")?;
+                    anyhow::Ok((
+                        read_value(&key, None, bytes)?,
+                        u64::from_le_bytes(*generation),
+                    ))
+                })?;
+                match key.tag {
+                    KeyTag::FlatStorage => slots += 1,
+                    KeyTag::StorageMerkleAnchor => anchors += 1,
+                    _ => continue,
+                }
+                assert!((2..=4).contains(&generation), "{generation}");
+                for (block, is_accepted) in [(generation - 1, true), (generation - 2, false)] {
+                    let entry = Entry {
+                        tree: Tree::State,
+                        key,
+                        value: Value(value.0, value.1),
+                        page: Arc::new(AlignedPage(page.0)),
+                        id: leaf.id,
+                        index,
+                    };
+                    let result = Walker::new(&Nothing, &places, block).entry(entry);
+                    assert_eq!(result.is_ok(), is_accepted, "{key:?} {block} {result:?}");
+                }
+            }
+        }
+        assert!(slots > 100 && anchors > 10, "{slots} {anchors}");
         Ok(())
     }
 
