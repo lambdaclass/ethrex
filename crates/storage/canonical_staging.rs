@@ -383,6 +383,59 @@ impl EarlyRows {
         self.lock().as_ref().map(|run| (run.rows.last, run.tip))
     }
 
+    /// Deletes the highest rows, so that the one of block `last` is the highest. `chain` are the hashes of
+    /// the blocks from the first row on. Returns `false`, and does nothing, if these are not the rows, or
+    /// if there are too many to delete them in one batch.
+    pub(crate) fn cut(
+        &self,
+        backend: &dyn StorageBackend,
+        last: BlockNumber,
+        chain: &[BlockHash],
+    ) -> Result<bool, StoreError> {
+        let mut run = self.lock();
+        let Some(rows) = run.as_ref().map(|run| run.rows) else {
+            return Ok(false);
+        };
+        let kept = usize::try_from(last.saturating_sub(rows.first).saturating_add(1));
+        let Some(chain) = kept.ok().and_then(|kept| chain.get(..kept)) else {
+            return Ok(false);
+        };
+        let Some(&tip) = chain.last() else {
+            return Ok(false);
+        };
+        let view = backend.begin_read()?;
+        let head = read_head(view.as_ref())?;
+        if !(rows.first..rows.last).contains(&last)
+            || rows.last - last > batch_rows() as u64
+            || head.and_then(|head| head.checked_add(1)) != Some(rows.first)
+            || StagingMarker::read(view.as_ref())? != Some(rows)
+            || read_row(view.as_ref(), last)? != Some(tip)
+        {
+            return Ok(false);
+        }
+        drop(view);
+        let next = EarlyRun {
+            rows: StagingMarker {
+                first: rows.first,
+                last,
+            },
+            digest: chain.iter().fold(0, add_to_digest),
+            tip,
+            checked: true,
+        };
+        // If this fails, it is not known what was written, but the marker says what may be there.
+        *run = None;
+        let mut tx = backend.begin_write()?;
+        for number in last.saturating_add(1)..=rows.last {
+            tx.delete(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())?;
+        }
+        next.rows.write(tx.as_mut())?;
+        tx.put(MISC_VALUES, EARLY_ROWS_KEY, &next.encode())?;
+        tx.commit()?;
+        *run = Some(next);
+        Ok(true)
+    }
+
     /// Stages the rows of `hashes`, the blocks from `first` on, the first one a child of `parent`.
     /// They must be linked to each other, and their headers stored. They have to follow the head or
     /// rows staged before, some of which they may repeat. Otherwise this returns `false`, and the

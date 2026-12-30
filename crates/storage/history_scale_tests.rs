@@ -836,6 +836,49 @@ async fn rows_staged_for_another_chain_are_replaced() {
     }
 }
 
+/// The last rows can be taken back, if they turn out to be of another chain, and replaced, also by the next
+/// process.
+#[tokio::test]
+async fn the_last_rows_staged_during_a_download_can_be_cut() {
+    let headers = header_chain_at(8, CRASH_BLOCKS);
+    let hashes: Vec<_> = headers.iter().map(|header| header.hash()).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    store.add_block_headers_sync(headers.clone()).unwrap();
+    let cut = |store: &Store, last: u64, chain: &[H256]| {
+        store.cut_staged_canonical_hashes(last, chain).unwrap()
+    };
+    assert!(!cut(&store, 5, &hashes), "there are none");
+
+    assert!(stage(&store, &headers[..3_000]));
+    let mut other = hashes.clone();
+    other[1_999] = H256::repeat_byte(1);
+    assert!(!cut(&store, 2_000, &other), "another chain");
+    assert!(!cut(&store, 2_000, &hashes[..1_999]), "too short");
+    assert!(!cut(&store, 3_000, &hashes), "nothing to delete");
+    assert!(!cut(&store, 0, &hashes), "all of them");
+    assert_eq!(canonical_rows(&store), 3_000);
+
+    assert!(cut(&store, 2_000, &hashes[..2_500]));
+    assert_eq!(store.staged_canonical_tip(), Some((2_000, hashes[1_999])));
+    assert_eq!(canonical_rows(&store), 2_000);
+    assert_hidden(&store, &headers).await;
+    store.shutdown().await.unwrap();
+    drop(store);
+
+    let store = open(dir.path()).await;
+    assert_eq!(store.staged_canonical_tip(), Some((2_000, hashes[1_999])));
+    let (first, staged) = store
+        .staged_canonical_hashes(2_000, hashes[1_999])
+        .unwrap()
+        .unwrap();
+    assert_eq!((first, &staged[..]), (1, &hashes[..2_000]));
+    assert!(stage(&store, &headers[2_000..6_000]));
+    publish_with_pivot(&store, &headers).await.unwrap();
+    assert_eq!(marker(&store), None);
+    assert_eq!(canonical_rows(&store), CRASH_BLOCKS as usize);
+}
+
 /// A restart keeps the rows of a download, and the next process goes on from them.
 #[tokio::test]
 async fn a_restart_keeps_rows_staged_during_a_download() {

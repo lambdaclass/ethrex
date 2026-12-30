@@ -1057,8 +1057,9 @@ async fn full_sync_download_hint_cannot_replace_canonical_head() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn acquire_fcu_for_snap_pivot_retries_transient_inconclusive_and_honors_cancel_and_epoch() {
+    // The time of the paused clock, which does not depend on how busy the machine is.
     use crate::network::P2PContext;
     use crate::peer_table::PeerTableServer;
     use crate::rlpx::initiator::RLPxInitiator;
@@ -1069,6 +1070,7 @@ async fn acquire_fcu_for_snap_pivot_retries_transient_inconclusive_and_honors_ca
     use ethrex_common::types::Genesis;
     use ethrex_storage::EngineType;
     use std::net::Ipv4Addr;
+    use tokio::time::Instant;
     use tokio_util::task::TaskTracker;
 
     let mut store = Store::new("", EngineType::InMemory).expect("in-memory store");

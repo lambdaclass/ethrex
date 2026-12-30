@@ -11,80 +11,74 @@ use ethrex_common::{U256, types::BlockHeader};
 
 use crate::rlpx::snap::{AccountRange, StorageRanges};
 
-/// What a peer lies about.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What a peer does wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lie {
-    #[default]
-    Headers,
+    /// Makes up headers from this block on.
+    HeadersFrom(u64),
+    /// Sends no more than this many headers, which is allowed.
+    FewHeaders(usize),
     Accounts,
-    AccountsAndStorage,
+    Storage,
 }
 
-/// Wrong answers that a peer has sent.
-#[derive(Debug, Default)]
-pub(crate) struct WrongAnswers {
-    about: Lie,
-    pub(crate) headers: AtomicUsize,
-    pub(crate) accounts: AtomicUsize,
-    pub(crate) storage: AtomicUsize,
-}
+/// How many wrong answers a peer has sent.
+type WrongAnswers = Arc<AtomicUsize>;
 
-static LIARS: Mutex<Vec<(Weak<Blockchain>, Arc<WrongAnswers>)>> = Mutex::new(Vec::new());
+static LIARS: Mutex<Vec<(Weak<Blockchain>, Lie, WrongAnswers)>> = Mutex::new(Vec::new());
 
-/// Makes the peer with this `blockchain` answer every request for what it lies about with wrong data.
-pub(crate) fn make_liar(blockchain: &Arc<Blockchain>, about: Lie) -> Arc<WrongAnswers> {
-    let answers = Arc::new(WrongAnswers {
-        about,
-        ..Default::default()
-    });
-    LIARS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push((Arc::downgrade(blockchain), Arc::clone(&answers)));
+/// Makes the peer with this `blockchain` do that from now on.
+pub(crate) fn make_liar(blockchain: &Arc<Blockchain>, lie: Lie) -> WrongAnswers {
+    let answers = WrongAnswers::default();
+    LIARS.lock().unwrap_or_else(PoisonError::into_inner).push((
+        Arc::downgrade(blockchain),
+        lie,
+        Arc::clone(&answers),
+    ));
     answers
 }
 
-fn answers_of(blockchain: &Arc<Blockchain>, about: &[Lie]) -> Option<Arc<WrongAnswers>> {
+fn lie_of(blockchain: &Arc<Blockchain>) -> Option<(Lie, WrongAnswers)> {
     let liars = LIARS.lock().unwrap_or_else(PoisonError::into_inner);
     liars
         .iter()
-        .find(|(liar, answers)| {
-            about.contains(&answers.about) && std::ptr::eq(liar.as_ptr(), Arc::as_ptr(blockchain))
-        })
-        .map(|(_, answers)| Arc::clone(answers))
+        .find(|(liar, _, _)| std::ptr::eq(liar.as_ptr(), Arc::as_ptr(blockchain)))
+        .map(|(_, lie, answers)| (*lie, Arc::clone(answers)))
 }
 
-/// Made up headers, which are linked to each other and to the real parent of the first one.
-pub(crate) fn spoil_headers(blockchain: &Arc<Blockchain>, headers: &mut [BlockHeader]) {
-    let Some(answers) = answers_of(blockchain, &[Lie::Headers]) else {
-        return;
+/// Made up headers are linked to each other and to the real parent of the first one.
+pub(crate) fn spoil_headers(blockchain: &Arc<Blockchain>, headers: &mut Vec<BlockHeader>) {
+    let from = match lie_of(blockchain) {
+        Some((Lie::HeadersFrom(from), answers)) => {
+            answers.fetch_add(1, Ordering::Relaxed);
+            from
+        }
+        Some((Lie::FewHeaders(few), _)) => return headers.truncate(few),
+        _ => return,
     };
     let mut parent = None;
-    for header in headers.iter_mut() {
+    for header in headers.iter_mut().filter(|header| header.number >= from) {
         header.extra_data = Bytes::from_static(b"made up");
         header.parent_hash = parent.unwrap_or(header.parent_hash);
         header.hash = Default::default();
         parent = Some(header.hash());
     }
-    if parent.is_some() {
-        answers.headers.fetch_add(1, Ordering::Relaxed);
-    }
 }
 
 pub(crate) fn spoil_accounts(blockchain: &Arc<Blockchain>, range: &mut AccountRange) {
-    if let Some(answers) = answers_of(blockchain, &[Lie::Accounts, Lie::AccountsAndStorage])
+    if let Some((Lie::Accounts, answers)) = lie_of(blockchain)
         && let Some(unit) = range.accounts.first_mut()
     {
         unit.account.balance += U256::one();
-        answers.accounts.fetch_add(1, Ordering::Relaxed);
+        answers.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 pub(crate) fn spoil_storage(blockchain: &Arc<Blockchain>, ranges: &mut StorageRanges) {
-    if let Some(answers) = answers_of(blockchain, &[Lie::AccountsAndStorage])
+    if let Some((Lie::Storage, answers)) = lie_of(blockchain)
         && let Some(slot) = ranges.slots.iter_mut().flatten().next()
     {
         slot.data += U256::one();
-        answers.storage.fetch_add(1, Ordering::Relaxed);
+        answers.fetch_add(1, Ordering::Relaxed);
     }
 }

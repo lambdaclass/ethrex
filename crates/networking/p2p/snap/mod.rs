@@ -21,6 +21,7 @@ mod server;
 pub(crate) mod stall_probe;
 pub mod telemetry;
 #[cfg(test)]
+#[cfg_attr(not(feature = "ethrexdb"), allow(dead_code))]
 pub(crate) mod test_faults;
 
 use bytes::Bytes;

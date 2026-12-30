@@ -6335,6 +6335,23 @@ impl Store {
         self.check_canonical_rows_deleted()
     }
 
+    /// Deletes the highest of these rows, so that block `last` is the highest one passed. `chain` are the
+    /// hashes from the first one on. Returns `false`, and does nothing, if these are not the rows, or if
+    /// there are too many to delete.
+    pub fn cut_staged_canonical_hashes(
+        &self,
+        last: BlockNumber,
+        chain: &[BlockHash],
+    ) -> Result<bool, StoreError> {
+        self.check_fcu_state_determinate()?;
+        let ctx = &self.fcu_commit_ctx;
+        let cut = ctx.early_rows.cut(self.backend.as_ref(), last, chain)?;
+        if cut {
+            ctx.canonical.clear_hashes();
+        }
+        Ok(cut)
+    }
+
     /// The highest block passed to [`Self::stage_canonical_hashes`], also by an earlier process.
     pub fn staged_canonical_tip(&self) -> Option<(BlockNumber, BlockHash)> {
         self.fcu_commit_ctx.early_rows.tip()
