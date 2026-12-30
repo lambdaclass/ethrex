@@ -288,7 +288,10 @@ async fn directory_import_stops_on_a_database_failure() {
         .await
         .expect_err("a missing parent state fails the import");
     assert!(
-        err.to_string().contains("state root missing for block 4"),
+        matches!(
+            err,
+            ethrex_blockchain::error::ChainError::ParentStateNotFound
+        ) || err.to_string().contains("state root missing for block 4"),
         "unexpected error: {err}"
     );
 

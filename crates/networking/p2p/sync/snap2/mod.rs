@@ -12,6 +12,8 @@ pub mod cursor;
 pub mod download;
 pub mod flat;
 pub mod generate;
+#[cfg(test)]
+mod test_peer;
 pub mod worker;
 
 pub use apply::{FlatApplyStats, apply_bal_flat};

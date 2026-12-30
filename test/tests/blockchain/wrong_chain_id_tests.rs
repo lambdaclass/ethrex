@@ -45,8 +45,8 @@ fn foreign_chain_tx(recipient: Address) -> (Transaction, Address) {
     let mut tx = EIP1559Transaction {
         chain_id: FOREIGN_CHAIN_ID,
         nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit: 21_000,
         to: TxKind::Call(recipient),
         value: U256::one(),
@@ -105,7 +105,7 @@ async fn rejects_block_with_wrong_chain_id_transaction() {
             berlin_block: Some(0),
             london_block: Some(0),
             merge_netsplit_block: Some(0),
-            terminal_total_difficulty: Some(0),
+            terminal_total_difficulty: Some(U256::zero()),
             terminal_total_difficulty_passed: true,
             ..Default::default()
         },

@@ -79,22 +79,54 @@ contract NativeRollup {
     uint256 constant SENT_MESSAGES_SLOT = 3;
 
     // Fixed gas the L2 block producer reserves around each L1 message, on top of
-    // the 63/64 call-gas rule, when it builds the relayer tx (must match
-    // `build_relayer_transactions` in block_producer.rs). A message whose
-    // gasLimit leaves no room for this within one L2 block would be un-includable,
-    // so `sendL1Message` rejects it up front (see the cap there).
-    uint256 constant RELAYER_GAS_BODY_ALLOWANCE = 300_000;
+    // the relayer tx's calldata and the 63/64 call-gas rule, when it builds the
+    // relayer tx (must match `relayer_tx_gas_limit` in block_producer.rs). A message
+    // whose gasLimit and data leave no room for this within one L2 block would be
+    // un-includable, so `sendL1Message` rejects it up front (see the cap there).
+    uint256 constant RELAYER_GAS_BODY_ALLOWANCE = 350_000;
 
-    // Upper bound on l2GasLimit. advance() re-executes the entire L2 block inside a
-    // single L1 transaction (the EXECUTE precompile), so the block's gas can never
-    // exceed the L1 per-transaction gas cap (EIP-7825, Amsterdam:
-    // TX_MAX_GAS_LIMIT_AMSTERDAM = 1 << 24 = 16_777_216). A larger l2GasLimit makes
-    // every advance() run out of gas, and since l2GasLimit is baked in immutably
-    // that bricks the rollup for good. Deployments should leave headroom for the
-    // precompile's witness-decode/bookkeeping cost (the Makefile/docs use
-    // 15_000_000). Kept in sync with the Rust constant by
-    // test/tests/l2/native_rollup_sol_offsets.rs.
-    uint256 constant MAX_L2_GAS_LIMIT = 16_777_216;
+    // What the relayer tx pays before it runs: the intrinsic gas of a call without
+    // value (EIP-2780: 12_000 for the sender and 3_000 for the L2 bridge), and the
+    // EIP-7976 floor for each byte of its calldata. Without the message's data, that
+    // is a selector, 8 arguments, the lengths of the data and of the Merkle proof,
+    // and the proof, of at most 16 hashes because advance() takes the number of
+    // messages of a block as a uint16: 4 + 32 * (8 + 2 + 16) bytes. Kept in sync
+    // with the producer by test/tests/l2/native_rollup_sol_offsets.rs.
+    uint256 constant RELAYER_TX_BASE_GAS = 15_000;
+    uint256 constant RELAYER_CALLDATA_GAS_PER_BYTE = 64;
+    uint256 constant RELAYER_CALLDATA_FIXED_BYTES = 836;
+
+    // The regular gas an L1 transaction can use from Amsterdam on, whatever its gas
+    // limit (EIP-7825, EIP-8037: TX_MAX_GAS_LIMIT_AMSTERDAM = 1 << 24). advance()
+    // re-executes an L2 block inside one, so l2GasLimit has to leave room under it for
+    // the rest of what settling a block costs (see `_canSettle`). l2GasLimit never
+    // changes: with one that does not, no advance() would ever succeed.
+    uint256 constant L1_TX_REGULAR_GAS_CAP = 16_777_216;
+
+    // What settling a block costs in regular gas besides the block's own gas limit.
+    // The EXECUTE precompile charges for each byte of its input, and advance() pays for
+    // it too: 16 gas as calldata, and less than 1 to copy it to memory. The base covers
+    // the rest of advance() with its transaction, and each L1 message is a read from
+    // storage and its part of the Merkle root. Kept in sync with
+    // crates/l2/sequencer/native_rollup/settlement.rs, by which the block producer
+    // decides what fits in a block, by test/tests/l2/native_rollup_sol_offsets.rs.
+    uint256 constant ADVANCE_BASE_GAS = 100_000;
+    uint256 constant ADVANCE_GAS_PER_INPUT_BYTE = 17;
+    uint256 constant ADVANCE_GAS_PER_L1_MESSAGE = 5_000;
+    uint256 constant EXECUTE_GAS_PER_INPUT_BYTE = 16;
+
+    // The most bytes an L1 transaction can have, encoded and signed: L1 nodes take no
+    // larger one in their mempools. The one that calls advance() has, besides its input
+    // padded to 32 bytes, at most 144 bytes of a signed EIP-1559 transaction, and 100 of
+    // the selector, the arguments and the length of the input. Kept in sync with
+    // settlement.rs by the same test.
+    uint256 constant L1_TX_MAX_SIZE = 131_072;
+    uint256 constant ADVANCE_TX_OVERHEAD_BYTES = 244;
+
+    // Input kept for what every block has in it, whatever its transactions: its header,
+    // its access list, and the witness of the system contracts, the L2 bridge and the
+    // relayer, whose Merkle proofs grow with the L2 state.
+    uint256 constant BLOCK_INPUT_RESERVE = 32_768;
 
     // SSZ `StatelessValidationResult` is entirely fixed-size since execution-specs
     // #3278 removed `ChainConfig` from the wire:
@@ -128,7 +160,7 @@ contract NativeRollup {
 
     // ===== Events =====
     event StateAdvanced(uint256 indexed newBlockNumber, bytes32 indexed newStateRoot);
-    event L1MessageRecorded(address indexed sender, address indexed to, uint256 value, uint256 gasLimit, bytes data, uint256 indexed nonce);
+    event L1MessageRecorded(address indexed sender, address indexed to, address refundTo, uint256 value, uint256 gasLimit, bytes data, uint256 indexed nonce);
     event WithdrawalClaimed(address indexed receiver, uint256 amount, uint256 blockNumber, uint256 messageId);
     event AdvancerTransferStarted(address indexed currentAdvancer, address indexed pendingAdvancer);
     event AdvancerChanged(address indexed oldAdvancer, address indexed newAdvancer);
@@ -154,23 +186,23 @@ contract NativeRollup {
         uint256 _finalityDelay
     ) {
         require(_advancer != address(0), "NativeRollup: advancer is zero");
-        // l2GasLimit is immutable in practice (advance() enforces provenGasLimit ==
-        // l2GasLimit). sendL1Message's cap computes (l2GasLimit -
-        // RELAYER_GAS_BODY_ALLOWANCE); a block gas limit at or below that allowance
-        // would underflow-revert every sendL1Message, permanently bricking the
-        // L1->L2 bridge. Reject it at construction (cheap defence for a value baked
-        // in for the contract's lifetime).
+        // Upper bound: one L1 tx must be able to settle a block (see
+        // L1_TX_REGULAR_GAS_CAP). Rejecting a too-large value here stops a deploy —
+        // e.g. the CLI's 30M default — from baking in an l2GasLimit whose blocks can
+        // never be advanced. A value over the cap itself is out before the sums below,
+        // which it could overflow.
         require(
-            _blockGasLimit > RELAYER_GAS_BODY_ALLOWANCE,
-            "NativeRollup: l2GasLimit too small"
-        );
-        // Upper bound: the block must be re-executable within one L1 tx (see
-        // MAX_L2_GAS_LIMIT). Rejecting a too-large value here stops a deploy — e.g.
-        // the CLI's 30M default — from baking in an l2GasLimit whose blocks can
-        // never be advanced.
-        require(
-            _blockGasLimit <= MAX_L2_GAS_LIMIT,
+            _blockGasLimit <= L1_TX_REGULAR_GAS_CAP && _canSettle(_blockGasLimit, 0),
             "NativeRollup: l2GasLimit exceeds single-tx re-execution cap"
+        );
+        // Lower bound: sendL1Message only accepts messages whose relayer tx fits in
+        // l2GasLimit, which is immutable in practice (advance() enforces
+        // provenGasLimit == l2GasLimit). One that leaves no gas to forward to a
+        // message without data would revert every sendL1Message, permanently bricking
+        // the L1->L2 bridge.
+        require(
+            _maxForwardedGas(_blockGasLimit, 0) > 0,
+            "NativeRollup: l2GasLimit too small"
         );
         stateRoot = _initialStateRoot;
         blockHash = _initialBlockHash;
@@ -212,26 +244,69 @@ contract NativeRollup {
     /// consume. Permissionless. Burns `_gasLimit` gas on L1 to price the L2
     /// execution the message will trigger.
     /// @param _to L2 recipient of the message.
+    /// @param _refundTo Who can reclaim the ETH on L2, with `L2Bridge.claimRecoverable()`,
+    ///        if the call to `_to` fails or is not made. It has to be able to call that on
+    ///        L2: an account with a key, or a contract that exists there. `msg.sender` is
+    ///        no default for it, as a contract on L1 may not exist on L2.
     /// @param _gasLimit Gas the message may consume on L2. Capped below
     ///        `l2GasLimit` so the producer's relayer tx (which adds the 63/64
-    ///        call-gas overhead plus `RELAYER_GAS_BODY_ALLOWANCE`) still fits in
-    ///        one L2 block.
-    /// @param _data Calldata delivered to `_to` on L2.
-    function sendL1Message(address _to, uint256 _gasLimit, bytes calldata _data) external payable {
+    ///        call-gas overhead, the cost of `_data` as calldata and
+    ///        `RELAYER_GAS_BODY_ALLOWANCE`) still fits in one L2 block.
+    /// @param _data Calldata delivered to `_to` on L2. Its size is capped so that
+    ///        `advance()` can settle the block that delivers it.
+    function sendL1Message(
+        address _to,
+        address _refundTo,
+        uint256 _gasLimit,
+        bytes calldata _data
+    ) external payable {
+        require(_refundTo != address(0), "NativeRollup: refundTo is zero");
         require(_gasLimit > 0, "NativeRollup: gasLimit must be > 0");
         // Reject messages that can never fit in a single L2 block: the producer
-        // builds a relayer tx of `_gasLimit * 64/63 + RELAYER_GAS_BODY_ALLOWANCE`
-        // (block_producer.rs::build_relayer_transactions). Requiring that to be
+        // builds a relayer tx of `_gasLimit * 64/63 + _relayerTxOverhead(_data.length)`
+        // (block_producer.rs::relayer_tx_gas_limit). Requiring that to be
         // <= l2GasLimit means every accepted message is includable, so a valid
         // deposit can never get permanently stuck.
+        uint256 maxGasLimit = _maxForwardedGas(l2GasLimit, _data.length);
         require(
-            _gasLimit <= ((l2GasLimit - RELAYER_GAS_BODY_ALLOWANCE) * 63) / 64,
-            "NativeRollup: gasLimit exceeds includable limit"
+            maxGasLimit > 0 && _canSettle(l2GasLimit, _data.length),
+            "NativeRollup: data exceeds includable limit"
         );
+        require(_gasLimit <= maxGasLimit, "NativeRollup: gasLimit exceeds includable limit");
         _burnGas(_gasLimit);
         // I7: account bridged-in ETH so claims can never exceed deposits.
         totalDeposited += msg.value;
-        _recordL1Message(msg.sender, _to, msg.value, _gasLimit, _data);
+        _recordL1Message(msg.sender, _to, _refundTo, msg.value, _gasLimit, _data);
+    }
+
+    /// @dev Gas limit of the relayer tx that delivers a message with `_dataLength` bytes of
+    ///      data, without the gas it forwards.
+    function _relayerTxOverhead(uint256 _dataLength) internal pure returns (uint256) {
+        uint256 paddedLength = ((_dataLength + 31) / 32) * 32;
+        return RELAYER_GAS_BODY_ALLOWANCE + RELAYER_TX_BASE_GAS
+            + RELAYER_CALLDATA_GAS_PER_BYTE * (RELAYER_CALLDATA_FIXED_BYTES + paddedLength);
+    }
+
+    /// @dev The most gas a message with `_dataLength` bytes of data can ask for on an L2 whose
+    ///      blocks have a gas limit of `_blockGasLimit`: 0 if no block can deliver it.
+    function _maxForwardedGas(uint256 _blockGasLimit, uint256 _dataLength) internal pure returns (uint256) {
+        uint256 overhead = _relayerTxOverhead(_dataLength);
+        if (overhead >= _blockGasLimit) return 0;
+        return ((_blockGasLimit - overhead) * 63) / 64;
+    }
+
+    /// @dev Whether `advance()` can settle a block with a gas limit of `_blockGasLimit` that
+    ///      delivers a message with `_dataLength` bytes of data: its transaction can have the
+    ///      input, and the gas for it. EXECUTE has to get what it charges out of the 63/64 of
+    ///      the remaining gas that a call can have.
+    function _canSettle(uint256 _blockGasLimit, uint256 _dataLength) internal pure returns (bool) {
+        uint256 inputLength = BLOCK_INPUT_RESERVE + _dataLength;
+        uint256 paddedInputLength = ((inputLength + 31) / 32) * 32;
+        if (ADVANCE_TX_OVERHEAD_BYTES + paddedInputLength > L1_TX_MAX_SIZE) return false;
+        uint256 executeGas = _blockGasLimit + EXECUTE_GAS_PER_INPUT_BYTE * inputLength;
+        uint256 advanceGas = ADVANCE_BASE_GAS + ADVANCE_GAS_PER_INPUT_BYTE * inputLength
+            + ADVANCE_GAS_PER_L1_MESSAGE;
+        return advanceGas + executeGas + (executeGas + 62) / 63 <= L1_TX_REGULAR_GAS_CAP;
     }
 
     /// @notice Reject plain ETH transfers. All value must enter via
@@ -244,15 +319,17 @@ contract NativeRollup {
     function _recordL1Message(
         address _from,
         address _to,
+        address _refundTo,
         uint256 _value,
         uint256 _gasLimit,
         bytes memory _data
     ) internal {
         uint256 nonce = pendingL1Messages.length;
         bytes32 dataHash = keccak256(_data);
-        bytes32 messageHash = keccak256(abi.encodePacked(_from, _to, _value, _gasLimit, dataHash, nonce));
+        bytes32 messageHash =
+            keccak256(abi.encodePacked(_from, _to, _refundTo, _value, _gasLimit, dataHash, nonce));
         pendingL1Messages.push(messageHash);
-        emit L1MessageRecorded(_from, _to, _value, _gasLimit, _data, nonce);
+        emit L1MessageRecorded(_from, _to, _refundTo, _value, _gasLimit, _data, nonce);
     }
 
     function _burnGas(uint256 amount) private view {

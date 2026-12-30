@@ -14,7 +14,7 @@ ethrex-blockchain.workspace = true
 ethrex-rpc.workspace = true
 ethrex-l2-common.workspace = true
 ethrex-l2-rpc.workspace = true
-ethrex-sdk-contract-utils = { path = "contract_utils", version = "31.0.0" }
+ethrex-sdk-contract-utils = { path = "contract_utils", version = "35.0.0" }
 
 ethereum-types.workspace = true
 tokio.workspace = true
@@ -29,12 +29,16 @@ bytes.workspace = true
 reqwest.workspace = true
 lazy_static.workspace = true
 
+[dev-dependencies]
+ethrex-rpc = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
+
 [lib]
 name = "ethrex_l2_sdk"
 path = "src/sdk.rs"
 
 [build-dependencies]
-ethrex-sdk-contract-utils = { path = "contract_utils", version = "31.0.0" }
+ethrex-sdk-contract-utils = { path = "contract_utils", version = "35.0.0" }
 hex.workspace = true
 
 [lints.clippy]

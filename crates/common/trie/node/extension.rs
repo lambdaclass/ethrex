@@ -1,6 +1,7 @@
 #[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, string::ToString, vec::Vec};
 use ethrex_crypto::{Crypto, NativeCrypto};
+use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
 
 use crate::ValueRLP;
@@ -31,10 +32,162 @@ pub struct ExtensionNode {
     pub child: NodeRef,
 }
 
+/// An external hash at the path of the child would replace it, and one above it would hold the
+/// child as well.
+fn external_hash_over_child() -> TrieError {
+    TrieError::Verify("attempt to override proof node with external hash".to_string())
+}
+
 impl ExtensionNode {
     /// Creates a new extension node given its child hash and prefix
     pub const fn new(prefix: Nibbles, child: NodeRef) -> Self {
         Self { prefix, child }
+    }
+
+    /// Zero-allocation slice-cursor variant of [`get`](Self::get).
+    #[inline]
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub(crate) fn get_slice(
+        &self,
+        db: &dyn TrieDB,
+        full_path: &[u8],
+        pos: usize,
+    ) -> Result<Option<ValueRLP>, TrieError> {
+        let pref = self.prefix.as_ref();
+        if full_path[pos..].starts_with(pref) {
+            let next_pos = pos + pref.len();
+            match &self.child {
+                NodeRef::Node(node, _) => node.get_slice(db, full_path, next_pos),
+                NodeRef::Hash(hash @ NodeHash::Inline(_)) => {
+                    Node::decode(hash.as_ref())?.get_slice(db, full_path, next_pos)
+                }
+                NodeRef::Hash(_) => {
+                    let Some(child) = db.get_decoded(&full_path[..next_pos])? else {
+                        let cur = Nibbles::from_slice(&full_path[..next_pos]);
+                        return Err(TrieError::InconsistentTree(Box::new(
+                            InconsistentTreeError::ExtensionNodeChildNotFound(
+                                ExtensionNodeErrorData {
+                                    node_hash: self
+                                        .child
+                                        .compute_hash(&NativeCrypto)
+                                        .finalize(&NativeCrypto),
+                                    extension_node_hash: self
+                                        .compute_hash(&NativeCrypto)
+                                        .finalize(&NativeCrypto),
+                                    extension_node_prefix: self.prefix.clone(),
+                                    node_path: cur,
+                                },
+                            ),
+                        )));
+                    };
+                    child.get_slice(db, full_path, next_pos)
+                }
+            }
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Zero-allocation slice-cursor variant of [`insert`](Self::insert).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub(crate) fn insert_slice(
+        &mut self,
+        db: &dyn TrieDB,
+        full_path: &[u8],
+        pos: usize,
+        value: ValueOrHash,
+    ) -> Result<Option<Node>, TrieError> {
+        let remaining = &full_path[pos..];
+        let match_index = Nibbles::count_common_prefix_slices(remaining, self.prefix.as_ref());
+        if match_index == remaining.len() && matches!(value, ValueOrHash::Hash(_)) {
+            return Err(external_hash_over_child());
+        }
+        if match_index == self.prefix.len() {
+            let next_pos = pos + match_index;
+            let Some(child_node) = self.child.get_node_mut_slice(db, &full_path[..next_pos])?
+            else {
+                return Err(TrieError::InconsistentTree(Box::new(
+                    InconsistentTreeError::ExtensionNodeChildNotFound(ExtensionNodeErrorData {
+                        node_hash: self
+                            .child
+                            .compute_hash(&NativeCrypto)
+                            .finalize(&NativeCrypto),
+                        extension_node_hash: self
+                            .compute_hash(&NativeCrypto)
+                            .finalize(&NativeCrypto),
+                        extension_node_prefix: self.prefix.clone(),
+                        node_path: Nibbles::from_slice(&full_path[..next_pos]),
+                    }),
+                )));
+            };
+            child_node.insert_slice(db, full_path, next_pos, value)?;
+            self.child.clear_hash();
+            Ok(None)
+        } else if match_index == 0 {
+            let mut new_node = if self.prefix.len() == 1 {
+                self.child.clone()
+            } else {
+                Node::from(ExtensionNode::new(
+                    self.prefix.offset(1),
+                    self.child.clone(),
+                ))
+                .into()
+            };
+            let mut choices = BranchNode::EMPTY_CHOICES;
+            let mut branch_node = if self.prefix.at(0) == 16 {
+                match new_node.get_node_mut_slice(db, &full_path[..pos])? {
+                    Some(Node::Leaf(leaf)) => {
+                        BranchNode::new_with_value(choices, leaf.value.clone())
+                    }
+                    Some(_) => {
+                        return Err(TrieError::InconsistentTree(Box::new(
+                            InconsistentTreeError::ExtensionNodeChildDiffers(
+                                ExtensionNodeErrorData {
+                                    node_hash: new_node
+                                        .compute_hash(&NativeCrypto)
+                                        .finalize(&NativeCrypto),
+                                    extension_node_hash: self
+                                        .compute_hash(&NativeCrypto)
+                                        .finalize(&NativeCrypto),
+                                    extension_node_prefix: self.prefix.clone(),
+                                    node_path: Nibbles::from_slice(&full_path[..pos]),
+                                },
+                            ),
+                        )));
+                    }
+                    None => {
+                        return Err(TrieError::InconsistentTree(Box::new(
+                            InconsistentTreeError::ExtensionNodeChildNotFound(
+                                ExtensionNodeErrorData {
+                                    node_hash: new_node
+                                        .compute_hash(&NativeCrypto)
+                                        .finalize(&NativeCrypto),
+                                    extension_node_hash: self
+                                        .compute_hash(&NativeCrypto)
+                                        .finalize(&NativeCrypto),
+                                    extension_node_prefix: self.prefix.clone(),
+                                    node_path: Nibbles::from_slice(&full_path[..pos]),
+                                },
+                            ),
+                        )));
+                    }
+                }
+            } else {
+                choices[self.prefix.at(0)] = new_node;
+                BranchNode::new(choices)
+            };
+            branch_node.insert_slice(db, full_path, pos, value)?;
+            Ok(Some(branch_node.into()))
+        } else {
+            let mut new_extension =
+                ExtensionNode::new(self.prefix.offset(match_index), self.child.clone());
+            let new_node = new_extension
+                .insert_slice(db, full_path, pos + match_index, value)?
+                .unwrap_or(new_extension.into());
+            self.prefix = self.prefix.slice(0, match_index);
+            self.child = new_node.into();
+            Ok(None)
+        }
     }
 
     /// Retrieves a value from the subtrie originating from this node given its path
@@ -66,6 +219,7 @@ impl ExtensionNode {
 
     /// Inserts a value into the subtrie originating from this node and returns the new root of the subtrie.
     /// If the new root happens to be `self` (potentially mutated), returns None. Otherwise, returns Some(node).
+    #[allow(clippy::indexing_slicing)]
     pub fn insert(
         &mut self,
         db: &dyn TrieDB,
@@ -83,6 +237,9 @@ impl ExtensionNode {
             Extension { prefix, child } -> Extension { prefix[..match], Extension { path[match..] child } } (insert into new extension node)
         */
         let match_index = path.count_prefix(&self.prefix);
+        if match_index == path.len() && matches!(value, ValueOrHash::Hash(_)) {
+            return Err(external_hash_over_child());
+        }
         if match_index == self.prefix.len() {
             let path = path.offset(match_index);
             // Insert into child node
@@ -208,11 +365,8 @@ impl ExtensionNode {
                 Ok((None, old_value))
             } else {
                 let node = match child_node {
-                    // If it is a branch node set it as self's child
-                    branch_node @ Node::Branch(_) => {
-                        self.child = (*branch_node).clone().into();
-                        NodeRemoveResult::Mutated
-                    }
+                    // Already a branch node in-place inside self.child
+                    Node::Branch(_) => NodeRemoveResult::Mutated,
                     // If it is an extension replace self with it after updating its prefix
                     Node::Extension(extension_node) => {
                         let mut extension_node = extension_node.take();
@@ -240,14 +394,18 @@ impl ExtensionNode {
     }
 
     /// Computes the node's hash
-    pub fn compute_hash(&self, crypto: &dyn Crypto) -> NodeHash {
+    pub fn compute_hash(&self, crypto: &(impl Crypto + ?Sized)) -> NodeHash {
         self.compute_hash_no_alloc(&mut vec![], crypto)
     }
 
     /// Computes the node's hash, using the provided buffer
-    pub fn compute_hash_no_alloc(&self, buf: &mut Vec<u8>, crypto: &dyn Crypto) -> NodeHash {
+    pub fn compute_hash_no_alloc(
+        &self,
+        buf: &mut Vec<u8>,
+        crypto: &(impl Crypto + ?Sized),
+    ) -> NodeHash {
         buf.clear();
-        self.encode(buf);
+        self.encode_into_vec(buf);
         let hash = NodeHash::from_encoded(buf, crypto);
         buf.clear();
         hash
@@ -302,11 +460,40 @@ impl ExtensionNode {
 
 #[cfg(test)]
 mod test {
+    use ethereum_types::H256;
     use ethrex_crypto::NativeCrypto;
     use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 
     use super::*;
     use crate::{Trie, node::LeafNode, pmt_node};
+
+    /// At the path of the child, a hash would replace it. Above it, the node that the hash names
+    /// would hold the child as well.
+    #[test]
+    fn insert_hash_at_or_above_the_child_is_an_error() {
+        let trie = Trie::new_temp();
+        let child = NodeHash::Hashed(H256([0x11; 32]));
+        let extension = ExtensionNode::new(Nibbles::from_slice(&[0, 1]), child.into());
+        let hash = || ValueOrHash::Hash(NodeHash::Hashed(H256([0xcd; 32])));
+        for path in [&[][..], &[0], &[0, 1]] {
+            let mut node = extension.clone();
+            assert!(
+                matches!(
+                    node.insert(trie.db.as_ref(), Nibbles::from_slice(path), hash()),
+                    Err(TrieError::Verify(_))
+                ),
+                "path {path:?}"
+            );
+            assert!(
+                matches!(
+                    node.insert_slice(trie.db.as_ref(), path, 0, hash()),
+                    Err(TrieError::Verify(_))
+                ),
+                "path {path:?}"
+            );
+            assert_eq!(node, extension, "path {path:?}");
+        }
+    }
 
     #[test]
     fn new() {

@@ -187,6 +187,42 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
         crate::keccak::keccak_hash(input)
     }
 
+    /// Whether `keccak256_batch` accelerates multi-input hashing (e.g. AVX-512/AVX2 SIMD).
+    /// Scalar providers (including zkVM guests) return `false` so callers keep zero-allocation
+    /// scalar traversal paths instead of allocating batch buffers.
+    fn supports_keccak256_batch(&self) -> bool {
+        false
+    }
+
+    /// Whether this provider is [`crate::NativeCrypto`] (or 100% semantically identical across
+    /// every `Crypto` primitive, including hashing, signature recovery, and all precompiles) on
+    /// both host and zkVM targets. Defaults to `false` so custom or mock providers neither reuse
+    /// per-transaction memoization cells across providers nor capture/replay speculative `WarmedTx`
+    /// execution results produced under a different crypto provider.
+    fn is_native_crypto(&self) -> bool {
+        false
+    }
+
+    /// Whether this provider guarantees `NativeCrypto`-equivalent `keccak256` AND `recover_signer`
+    /// (including equivalent deterministic error results) on non-zkVM host builds, so it may safely
+    /// share the process-level transaction hash, sender, and EIP-7702 authority caches. Defaults to
+    /// `false` so custom, mock, or zkVM providers neither bypass their own crypto nor poison cached
+    /// entries for `NativeCrypto`.
+    fn uses_global_recovery_cache(&self) -> bool {
+        false
+    }
+
+    /// Batched Keccak-256 hash for multiple independent inputs.
+    ///
+    /// Computes `outputs[i] = keccak256(inputs[i])` for every `i`. Callers must pass
+    /// equal-length slices (`inputs.len() == outputs.len()`). Native x86_64 hosts override
+    /// this with 8-way AVX-512 / 4-way AVX2 lockstep hashing.
+    fn keccak256_batch(&self, inputs: &[&[u8]], outputs: &mut [[u8; 32]]) {
+        for (input, output) in inputs.iter().zip(outputs.iter_mut()) {
+            *output = self.keccak256(input);
+        }
+    }
+
     /// SHA-256 hash. Used by SHA2-256 precompile (0x02) and KZG point evaluation.
     fn sha256(&self, input: &[u8]) -> [u8; 32] {
         sha2::Sha256::digest(input).into()
@@ -443,7 +479,26 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
     // ── KZG ────────────────────────────────────────────────────────────
 
     /// KZG point evaluation. Used by POINT_EVALUATION precompile (0x0a, Cancun).
-    #[cfg(feature = "c-kzg")]
+    ///
+    /// Prefer direct `blst` verification whenever `blst` is enabled: it uses the exact same
+    /// BLS12-381 pairing library as `c-kzg` and achieves full acceptance parity across all
+    /// EIP-4844 test vectors (returning typed `InvalidInput`/`InvalidPoint` errors rather than
+    /// `Other`, which precompile `0x0a` maps uniformly to `ParsingInputError`), while needing only
+    /// the single `[τ]₂` G2 setup point (`< 0.1 ms`) instead of blocking the first
+    /// `engine_newPayload` for ~2 seconds on `c_kzg::ethereum_kzg_settings(8)`'s 4096-point MSM
+    /// precompute table (which is only needed for full blob/cell verification).
+    #[cfg(feature = "blst")]
+    fn verify_kzg_proof(
+        &self,
+        z: &[u8; 32],
+        y: &[u8; 32],
+        commitment: &[u8; 48],
+        proof: &[u8; 48],
+    ) -> Result<(), CryptoError> {
+        crate::bls_blst::verify_kzg_proof(z, y, commitment, proof)
+    }
+
+    #[cfg(all(not(feature = "blst"), feature = "c-kzg"))]
     fn verify_kzg_proof(
         &self,
         z: &[u8; 32],
@@ -469,7 +524,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
             })
     }
 
-    #[cfg(not(feature = "c-kzg"))]
+    #[cfg(all(not(feature = "blst"), not(feature = "c-kzg")))]
     fn verify_kzg_proof(
         &self,
         z: &[u8; 32],
@@ -490,6 +545,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
 
     /// Verify blob KZG proof. Used by blob transaction validation.
     #[cfg(feature = "c-kzg")]
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     fn verify_blob_kzg_proof(
         &self,
         blob: &[u8],
@@ -509,6 +565,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
     }
 
     #[cfg(not(feature = "c-kzg"))]
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     fn verify_blob_kzg_proof(
         &self,
         blob: &[u8],
@@ -647,6 +704,22 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
             let _ = fp2;
             Err(CryptoError::Unsupported(BLS_UNSUPPORTED))
         }
+    }
+}
+
+impl dyn Crypto + '_ {
+    /// Returns `true` iff this trait object refers to one of the process-wide native singletons
+    /// returned by [`crate::native_crypto`] (on targets with 8-bit atomics) or (with `std`)
+    /// `native_crypto_arc`. On `no_std` targets without 8-bit atomics this conservatively returns
+    /// `false`.
+    ///
+    /// Compares only the thin data pointer against private, non-zero-sized, interior-mutable
+    /// singleton allocations, so this check runs no user code, does not require `Crypto: 'static`
+    /// (borrowed providers remain supported), does not depend on vtable pointer identity, and
+    /// cannot be forged or forwarded by wrapper providers in safe Rust.
+    #[inline]
+    pub fn is_native_keccak256(&self) -> bool {
+        crate::native::is_native_crypto_ref(self)
     }
 }
 

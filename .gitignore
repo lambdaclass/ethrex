@@ -115,6 +115,14 @@ store-test-db-*/
 # Patch files
 *.patch
 *.diff
+# ...except the planted bugs the fuzz targets must find (see fuzz/planted).
+!fuzz/planted/*.patch
+# The differential fuzzer's planted-bug patches are kept (crates/guest-program-v2/fuzz-diff/README.md).
+!crates/guest-program-v2/fuzz-diff/planted/*.patch
+# The planted-bug patches for the differential fuzzers are versioned (test/difffuzz/planted).
+!test/difffuzz/planted/*.patch
+# Applied to the QPL tool when it is built.
+!crates/l2/tee/contracts/patches/*.diff
 
 # Editor/merge temporary files
 *.swp

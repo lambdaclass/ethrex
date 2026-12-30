@@ -1,6 +1,6 @@
 # Snap Sync
 
-API reference: https://github.com/ethereum/devp2p/blob/master/caps/snap.md
+API reference: https://github.com/ethereum/network-specs/blob/master/execution/snap.md
 
 Terminology: 
  - Peers: Other Ethereum execution clients we are connected to, and which can respond to snap requests.
@@ -159,7 +159,7 @@ The first step is downloading all the headers, through the `request_block_header
 
 #### API
 
-When downloading the account values, we use the snap function [`GetAccountRange`](https://github.com/ethereum/devp2p/blob/master/caps/snap.md#getaccountrange-0x00). This request receives:
+When downloading the account values, we use the snap function [`GetAccountRange`](https://github.com/ethereum/network-specs/blob/master/execution/snap.md#getaccountrange-0x00). This request receives:
 
 - rootHash: state_root of the block we're trying to download
 - startingHash: Account hash[^4] of the first to retrieve
@@ -210,7 +210,7 @@ The sst files in the `"account_state_snapshots"` subfolder are ingested into a R
 
 ### Downloading Storage Slots
 
-The download of the storage slots is conceptually similar to the download of accounts, but very different in implementation. The method uses the snap function [`GetStorageRanges`](https://github.com/ethereum/devp2p/blob/master/caps/snap.md#getstorageranges-0x02). This request has the following parameters:
+The download of the storage slots is conceptually similar to the download of accounts, but very different in implementation. The method uses the snap function [`GetStorageRanges`](https://github.com/ethereum/network-specs/blob/master/execution/snap.md#getstorageranges-0x02). This request has the following parameters:
 
 - rootHash: state_root of the block we're trying to download
 - accountHashes: List of all the account address hashes of the storage tries to serve

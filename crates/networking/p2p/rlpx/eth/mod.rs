@@ -1,6 +1,7 @@
 pub mod block_access_lists;
 pub mod blocks;
 pub mod cells;
+pub mod decoded_memory;
 pub mod eth68;
 mod eth69;
 mod eth70;

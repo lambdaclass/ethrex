@@ -1,0 +1,202 @@
+//! Reads the prices that market makers have given a block builder (`--quote.makers`).
+//!
+//! Titan serves them as the storage it would write at the front of its next block.
+
+use ethrex_common::{Address, H256, U256, types::AccountUpdate};
+use ethrex_quote_engine::{AheadError, MakerPrices, QuoteEngine};
+use serde::{Deserialize, Deserializer, de::Error};
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
+
+/// Between two looks. Makers change their prices more often than anybody can trade on them.
+const PAUSE: Duration = Duration::from_millis(1_000);
+const TIMEOUT: Duration = Duration::from_secs(3);
+/// Some hundred kilobytes are usual.
+const MAX_ANSWER: usize = 16 << 20;
+/// Mainnet's first slot, and the seconds each takes.
+const FIRST_SLOT: u64 = 1_606_824_023;
+const SLOT: u64 = 12;
+
+#[derive(Debug, Deserialize)]
+struct Answer {
+    result: Venues,
+}
+
+#[derive(Debug, Deserialize)]
+struct Venues {
+    venues: Vec<Venue>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Venue {
+    slot: u64,
+    block_number: u64,
+    #[serde(default)]
+    timestamp: u64,
+    state_override: HashMap<Address, Change>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Change {
+    #[serde(default)]
+    state_diff: HashMap<H256, Word>,
+}
+
+/// With or without leading zeros.
+#[derive(Debug)]
+struct Word(U256);
+
+impl<'de> Deserialize<'de> for Word {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let digits = text.strip_prefix("0x").unwrap_or(&text);
+        U256::from_str_radix(digits, 16)
+            .map(Self)
+            .map_err(D::Error::custom)
+    }
+}
+
+/// The prices for the latest block in the answer. Makers can share a contract, so the newest
+/// price for a slot counts.
+fn read(answer: &[u8]) -> Result<Option<MakerPrices>, serde_json::Error> {
+    let mut venues = serde_json::from_slice::<Answer>(answer)?.result.venues;
+    let Some((slot, number)) = venues.iter().map(|v| (v.slot, v.block_number)).max() else {
+        return Ok(None);
+    };
+    venues.retain(|venue| (venue.slot, venue.block_number) == (slot, number));
+    venues.sort_by_key(|venue| venue.timestamp);
+    let mut changes: BTreeMap<Address, AccountUpdate> = BTreeMap::new();
+    for venue in venues {
+        for (address, change) in venue.state_override {
+            let update = changes
+                .entry(address)
+                .or_insert_with(|| AccountUpdate::new(address));
+            let slots = change.state_diff.into_iter();
+            update
+                .added_storage
+                .extend(slots.map(|(slot, word)| (slot, word.0)));
+        }
+    }
+    let time = slot
+        .checked_mul(SLOT)
+        .and_then(|time| time.checked_add(FIRST_SLOT));
+    Ok(time.map(|time| MakerPrices {
+        number,
+        time,
+        changes: changes.into_values().collect(),
+    }))
+}
+
+async fn fetch(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, reqwest::Error> {
+    let question = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "titan_getPammVenues", "params": [],
+    });
+    let mut response = client
+        .post(url)
+        .json(&question)
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut answer = Vec::new();
+    while let Some(part) = response.chunk().await? {
+        answer.extend_from_slice(&part);
+        if answer.len() > MAX_ANSWER {
+            // Cut short, so that it does not parse.
+            break;
+        }
+    }
+    Ok(answer)
+}
+
+/// Keeps the engine's makers at the prices served at `url`, until cancelled.
+pub async fn follow_makers(engine: Arc<QuoteEngine>, url: String, cancel: CancellationToken) {
+    let client = match reqwest::Client::builder().timeout(TIMEOUT).build() {
+        Ok(client) => client,
+        Err(error) => {
+            warn!(%error, "Market makers are off");
+            return;
+        }
+    };
+    let mut last = Vec::new();
+    // Tell of trouble once, not every second.
+    let mut trouble = false;
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            () = tokio::time::sleep(PAUSE) => {}
+        }
+        let answer = match fetch(&client, &url).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                if !std::mem::replace(&mut trouble, true) {
+                    warn!(%error, "No prices from the market makers");
+                }
+                continue;
+            }
+        };
+        if answer == last {
+            continue;
+        }
+        let prices = match read(&answer) {
+            Ok(Some(prices)) => prices,
+            Ok(None) => continue,
+            Err(error) => {
+                if !std::mem::replace(&mut trouble, true) {
+                    warn!(%error, "Cannot read the prices of the market makers");
+                }
+                continue;
+            }
+        };
+        trouble = false;
+        let engine = Arc::clone(&engine);
+        match tokio::task::spawn_blocking(move || engine.price_makers(&prices)).await {
+            Ok(Ok(_)) => last = answer,
+            // The node or the builder is a block behind. The next look settles it.
+            Ok(Err(AheadError::OtherBlock(_) | AheadError::NotReady)) => {}
+            Ok(Err(error)) => debug!(%error, "Market makers not priced"),
+            Err(error) => warn!(%error, "Pricing the market makers failed"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_newest_prices_of_the_latest_block() {
+        let shared = Address::repeat_byte(7);
+        let venue = |slot: u64, timestamp: u64, value: &str| {
+            json!({
+                "maker": "someone", "slot": slot, "blockNumber": slot + 100, "timestamp": timestamp,
+                "stateOverride": { format!("{shared:#x}"): {
+                    "nonce": "0x1", "stateDiff": { format!("{:#x}", H256::zero()): value },
+                }},
+            })
+        };
+        let answer =
+            |venues: Vec<serde_json::Value>| json!({ "result": { "venues": venues } }).to_string();
+        let all = answer(vec![
+            venue(5, 30, "0x0b"),
+            venue(5, 20, "0x0a"),
+            venue(4, 90, "0x0c"),
+        ]);
+        let prices = read(all.as_bytes()).unwrap().unwrap();
+        assert_eq!((prices.number, prices.time), (105, FIRST_SLOT + 60));
+        let [change] = &prices.changes[..] else {
+            panic!("{prices:?}")
+        };
+        assert_eq!(change.address, shared);
+        assert_eq!(change.added_storage[&H256::zero()], U256::from(0x0b));
+        assert!(read(answer(vec![]).as_bytes()).unwrap().is_none());
+        assert!(read(&all.as_bytes()[..all.len() - 5]).is_err());
+    }
+}

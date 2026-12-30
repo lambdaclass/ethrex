@@ -23,7 +23,8 @@
 //!
 //! ```text
 //! DIFFFUZZ_SECS=3600 DIFFFUZZ_THREADS=16 \
-//!     cargo test --release -p ethrex-test --test ethrex_tests difffuzz_ -- --ignored
+//!     cargo test --release -p ethrex-test --test ethrex_tests difffuzz_ -- --ignored \
+//!         --skip modexp_eip198_byzantium_model
 //! ```
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -226,9 +227,9 @@ impl Pools {
 /// Adds p to the 48-byte value inside a 64-byte padded field element (same residue, out of range).
 fn add_p(field: &mut [u8]) {
     let mut v = BigInt::<6>::zero();
-    for i in 0..6 {
+    for (i, limb) in v.0.iter_mut().enumerate() {
         let end = 64 - 8 * i;
-        v.0[i] = u64::from_be_bytes(field[end - 8..end].try_into().unwrap());
+        *limb = u64::from_be_bytes(field[end - 8..end].try_into().unwrap());
     }
     if !v.add_with_carry(&Fq::MODULUS) {
         field[16..].copy_from_slice(&v.to_bytes_be());

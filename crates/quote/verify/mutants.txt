@@ -1,0 +1,53 @@
+# name | file | proof that must reject it | text | replacement. The last place with the text changes.
+from | Router.sol | check_swap | 0x23b872dd, msg.sender, | 0x23b872dd, to,
+minout | Router.sol | check_swap | if (out < minOut) revert TooLittle(out); |
+late | Router.sol | check_swap | if (block.timestamp > deadline) revert Late(); |
+value | Router.sol | check_swap | if (msg.value != amountIn) revert NotAllowed(); |
+value2 | Router.sol | check_swap | if (msg.value != 0) revert NotAllowed(); |
+nested | Router.sol | check_swap | if (load(BUSY) != 0) revert Busy(); |
+stuck | Router.sol | check_swap | store(BUSY, 0); |
+deaf | Router.sol | check_swap | if (!ok || (answer.length != 0 && !abi.decode(answer, (bool)))) revert TokenFailed(token); |
+half | Router.sol | check_swap | pay(tokenOut, to, out); | pay(tokenOut, to, out / 2);
+anyone | Router.sol | check_swap | if (msg.sender != address(V4) || load(BUSY) == 0) | if (load(BUSY) == 0)
+idle | Router.sol | check_idle | if (msg.sender != address(V4) || load(BUSY) == 0) | if (msg.sender != address(V4))
+payee | Router.sol | check_idle | if (load(PAYEE) != uint160(msg.sender)) revert NotAllowed(); |
+spent | Router.sol | check_callback | if (load(PAYEE) != uint160(msg.sender)) revert NotAllowed(); | if (load(PAYEE) != uint160(msg.sender)) revert NotAllowed(); store(PAYEE, 0);
+wrongpool | Router.sol | check_leg1 | store(PAYEE, uint160(pool)); | store(PAYEE, uint160(sold));
+uncleared | Router.sol | check_leg1 | store(PAYEE, 0); |
+owner | Router.sol | check_leg5 | redeem(amount, address(this), address(this)) | redeem(amount, address(this), msg.sender)
+unpaid | Router.sol | check_leg0 | store(uint160(token), 0); |
+kinds | Router.sol | check_unknown | } else if (kind == 11) { | } else if (kind >= 11) {
+convert | Router.sol | check_leg8 | IRETH(sold).burn(amount); | IVault(sold).redeem(amount, address(this), msg.sender);
+maker | Router.sol | check_leg7 | IMaker(pool).swap(sold, bought, amount, 0, address(this), block.timestamp); | IVault(pool).redeem(amount, bought, msg.sender);
+vaultfrom | Router.sol | check_leg9 | Funds(address(this), false, | Funds(msg.sender, false,
+vaultto | Router.sol | check_leg9 | Funds(address(this), false, address(this), | Funds(address(this), false, msg.sender,
+internalfrom | Router.sol | check_leg9 | Funds(address(this), false, | Funds(address(this), true,
+internalto | Router.sol | check_leg9 | Funds(address(this), false, address(this), false) | Funds(address(this), false, address(this), true)
+vault | Router.sol | check_leg9 | IBalancerVault(BALANCER) | IBalancerVault(pool)
+maverickto | Router.sol | check_leg10 | swap(address(this), MaverickSwap( | swap(msg.sender, MaverickSwap(
+maverickdata | Router.sol | check_leg10 | MaverickSwap(amount, forward, false, limit), "" | MaverickSwap(amount, forward, false, limit), abi.encodePacked(sold)
+maverickpay | Router.sol | check_leg10 | pay(sold, pool, amount); |
+maverickout | Router.sol | check_leg10 | MaverickSwap(amount, forward, false, | MaverickSwap(amount, forward, true,
+unequal | Router.sol | check_leg11 | ICurveUnequal(pool).exchange(i, j, amount, 0); | IVault(pool).redeem(amount, address(this), msg.sender);
+slot | Router.sol | check_leg0 | uint256 constant PAYEE = 1 << 161; | uint256 constant PAYEE = 1;
+ring | Router.sol | check_leg6 | amount = IWrapper(wrapped).wrapTo(amount, pool); | IVault(wrapped).redeem(amount, pool, msg.sender);
+outsider | Router.sol | check_idle | if (msg.sender != address(this)) revert NotAllowed(); |
+guard | Router.sol | check_loan | if (msg.sender != address(V4)) revert NotAllowed(); |
+rounded | math.rs | float_below_is_the_floor | near.next_down() | near
+saturated | math.rs | float_below_is_the_floor | near >= u128::MAX as f64 || near as u128 > n | near as u128 > n
+rest | math.rs | mul_div_is_exact | Some((U256::checked_from_limbs_slice(q.as_limbs())?, !r.is_zero())) | Some((U256::checked_from_limbs_slice(q.as_limbs())?, r.is_zero()))
+cut | math.rs | mul_div_is_exact | U256::checked_from_limbs_slice(q.as_limbs())? | U256::wrapping_from_limbs_slice(q.as_limbs())
+down | math.rs | mul_div_up_is_exact | if inexact { | if false {
+whole | math.rs | div_up_is_exact | if r.is_zero() { | if q.is_zero() {
+nofee | v2.rs | small | .and_then(|r| r.checked_add(with_fee)) |
+ceil | v2.rs | small | return Some(num / den); | return Some(num.div_ceil(den));
+wide | v2.rs | v2_quote_in_128_bits | amount_in.checked_mul(self.keep.into()) | amount_in.checked_mul(9_970)
+twice | v2.rs | v2_quote_in_128_bits | with_fee.checked_mul(rout) | with_fee.checked_mul(rin)
+fee | v2.rs | v2_quote_in_256_bits | U256::from(self.keep) | U256::from(9_970u32)
+slow | v2.rs | v2_quote_in_256_bits | U256::from(WHOLE) + with_fee | U256::from(WHOLE)
+uncapped | v2.rs | v2_quote_in_256_bits | out > 0 && out <= self.most[usize::from(zero_for_one)] | out > 0
+othercap | v2.rs | v2_quote_in_256_bits | out <= self.most[usize::from(zero_for_one)] | out <= self.most[usize::from(!zero_for_one)]
+nothing | v2.rs | v2_quote_in_128_bits | out > 0 && |
+nothing2 | v2.rs | v2_quote_in_256_bits | out > 0 && |
+overfull | v2.rs | v2_quote_in_256_bits | .filter(|r| *r <= MAX_RESERVE)? | ?
+full | v2.rs | v2_quote_in_256_bits | *r <= MAX_RESERVE | *r < MAX_RESERVE

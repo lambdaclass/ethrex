@@ -26,10 +26,15 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4.2.2
 
+      - name: Read workspace Rust toolchain
+        id: toolchain
+        run: |
+          echo "channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
       - name: Set up Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1.10.1
         with:
-          toolchain: stable
+          toolchain: ${{ steps.toolchain.outputs.channel }}
           # This action defaults RUSTFLAGS to "-D warnings", which (a) makes the
           # cargo-publish verify build fail on lints and (b) overrides the
           # `[target.*].rustflags` target-features in .cargo/config.toml. Publishing

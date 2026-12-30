@@ -13,9 +13,13 @@
 pub mod codec;
 mod discv4_handlers;
 mod discv5_handlers;
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing;
 pub mod ip_predictor;
 pub mod lookup;
 pub mod server;
+#[cfg(feature = "ethrexdb")]
+pub(crate) mod snap_dns;
 
 pub use ip_predictor::IpPredictor;
 pub use server::{DiscoveryServer, DiscoveryServerError, is_discv4_packet};
@@ -41,6 +45,7 @@ pub const LOOKUP_INTERVAL_MS: f64 = 600.0; // 100 per minute
 /// Smooth easing curve for lookup intervals based on peer completion progress.
 ///
 /// Shared by the discovery server and the RLPx initiator.
+#[allow(clippy::as_conversions)]
 pub fn lookup_interval_function(progress: f64, lower_limit: f64, upper_limit: f64) -> Duration {
     // Smooth progression curve
     // See https://easings.net/#easeInOutCubic

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"eth_simulateV1","params":[{"blockStateCalls":[{"calls":[{"from":"0x4417092b70a3e5f10dc504d0947dd256b965fc62","to":"0x000000000000000000000000000000000000beef","gas":"0x5208","value":"0x1","input":"0x"}]}],"validation":false},"latest"]}

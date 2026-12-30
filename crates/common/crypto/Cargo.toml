@@ -56,16 +56,19 @@ aws-lc-rs = ["dep:aws-lc-rs", "std"]
 # BLS defaults then return an error and the guest `Crypto` providers override
 # them with the portable `bls12_381` implementation that lives in
 # `ethrex-guest-program`, so this crate carries no `bls12_381` git dependency.
-blst = ["dep:blst", "std"]
+# Enable `portable` so blst emits both ADX/MULX and MULQ x86-64 assembly with
+# runtime CPUID dispatch instead of dropping ADX entirely when `.cargo/config.toml`
+# sets `target-cpu=x86-64-v3` (which includes SSSE3/BMI2 but not ADX).
+blst = ["dep:blst", "blst/portable", "std"]
 secp256k1 = ["dep:secp256k1", "std"]
-c-kzg = ["dep:c-kzg", "c-kzg/std", "c-kzg/ethereum_kzg_settings", "std"]
+c-kzg = ["dep:c-kzg", "c-kzg/std", "c-kzg/ethereum_kzg_settings", "c-kzg/portable", "std"]
 kzg-rs = ["dep:kzg-rs"]
 
 risc0 = ["c-kzg/std", "c-kzg/ethereum_kzg_settings", "c-kzg/portable", "std"]
 
 [dev-dependencies]
 criterion = { version = "0.7.0", features = ["html_reports"] }
-blst = "0.3.16"
+blst = { version = "0.3.16", features = ["portable"] }
 
 [[bench]]
 name = "bls_single_op"

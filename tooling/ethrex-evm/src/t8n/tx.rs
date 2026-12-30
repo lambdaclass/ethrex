@@ -151,17 +151,14 @@ pub fn to_ethrex_transaction(tx: &TxJson) -> Result<Transaction, String> {
         tx.gas_price
             .ok_or_else(|| "transaction is missing gasPrice".to_string())
     };
-    let max_fees = || -> Result<(u64, u64), String> {
+    let max_fees = || -> Result<(U256, U256), String> {
         let max_priority = tx
             .max_priority_fee_per_gas
             .ok_or_else(|| "transaction is missing maxPriorityFeePerGas".to_string())?;
         let max_fee = tx
             .max_fee_per_gas
             .ok_or_else(|| "transaction is missing maxFeePerGas".to_string())?;
-        Ok((
-            to_u64(max_priority, "max priority fee per gas")?,
-            to_u64(max_fee, "max fee per gas")?,
-        ))
+        Ok((max_priority, max_fee))
     };
 
     match tx_type {

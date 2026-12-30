@@ -14,7 +14,7 @@ Maintain a living document for each benchmarking session:
 ## Baseline
 - Metric: 12.68 ms/block, 669 Mgas/s
 - Commit: abc123
-- Machine: ethrex-office-2
+- Machine: bench-host-1
 
 ## Experiments Tested
 

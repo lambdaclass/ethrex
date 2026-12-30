@@ -10,12 +10,13 @@ use crate::{
     types::{AccountState, AccountUpdate, BlockHeader, ChainConfig},
 };
 use ethereum_types::{Address, H256, U256};
-use ethrex_crypto::Crypto;
+use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_rlp::error::RLPDecodeError;
 use ethrex_rlp::structs::{Decoder, Encoder};
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
-use ethrex_trie::{EMPTY_TRIE_HASH, FxHashMap, Nibbles, Node, NodeRef, Trie, TrieError};
+use ethrex_trie::{EMPTY_TRIE_HASH, FxHashMap, Nibbles, Node, NodeHash, NodeRef, Trie, TrieError};
 use rkyv::with::{Identity, MapKV};
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
 /// State produced by the guest program execution inside the zkVM. It is
@@ -118,31 +119,24 @@ impl TryFrom<ExecutionWitness> for RpcExecutionWitness {
 
     fn try_from(value: ExecutionWitness) -> Result<Self, Self::Error> {
         let mut nodes = Vec::new();
-        if let Some(state_trie_root) = value.state_trie_root {
-            state_trie_root.encode_subtrie(&mut nodes)?;
+        // Accounts sharing a storage root, and tries sharing a subtrie, embed the same nodes:
+        // each subtrie is encoded once.
+        let mut encoded = FxHashSet::default();
+        for root in value
+            .state_trie_root
+            .iter()
+            .chain(value.storage_trie_roots.values())
+        {
+            encode_subtrie_once(
+                root,
+                root.compute_hash(&NativeCrypto),
+                &mut encoded,
+                &mut nodes,
+            );
         }
-        for node in value.storage_trie_roots.values() {
-            node.encode_subtrie(&mut nodes)?;
-        }
-        // Canonical witness ordering (EIP-8025, geth `ExtWitness`): state nodes
-        // and codes sorted lexicographically and deduplicated (identical
-        // storage subtries would otherwise emit identical nodes twice); headers
-        // ascending by block number and deduplicated (the same ancestor header
-        // can be referenced by more than one block).
-        nodes.sort();
-        nodes.dedup();
         let mut codes = value.codes;
-        codes.sort();
-        codes.dedup();
         let mut headers = value.block_headers_bytes;
-        headers.sort_by_cached_key(|bytes| {
-            // Undecodable headers sort last; consumers reject them on decode anyway.
-            BlockHeader::decode(bytes)
-                .map(|header| header.number)
-                .unwrap_or(u64::MAX)
-        });
-        // Identical headers share a block number, so they are now adjacent.
-        headers.dedup();
+        sort_witness_lists(&mut nodes, &mut codes, &mut headers);
         Ok(Self {
             state: nodes.into_iter().map(Bytes::from).collect(),
             keys: Vec::new(),
@@ -150,6 +144,124 @@ impl TryFrom<ExecutionWitness> for RpcExecutionWitness {
             headers: headers.into_iter().map(Bytes::from).collect(),
         })
     }
+}
+
+/// Pushes the encoding of `node`, whose hash is `hash`, and of every node embedded beneath it,
+/// as `Node::encode_subtrie` does, unless `encoded` holds `hash`: that subtrie was pushed
+/// already. Embedding builds every subtrie from one set of nodes by hash
+/// (`Trie::get_embedded_root`), so subtries of equal hash embed the same nodes.
+fn encode_subtrie_once(
+    node: &Node,
+    hash: NodeHash,
+    encoded: &mut FxHashSet<NodeHash>,
+    nodes: &mut Vec<Vec<u8>>,
+) {
+    if !encoded.insert(hash) {
+        return;
+    }
+    let children: &[NodeRef] = match node {
+        Node::Branch(branch) => &branch.choices,
+        Node::Extension(extension) => std::slice::from_ref(&extension.child),
+        Node::Leaf(_) => &[],
+    };
+    for child in children {
+        if let NodeRef::Node(child_node, _) = child {
+            encode_subtrie_once(
+                child_node,
+                child.compute_hash(&NativeCrypto),
+                encoded,
+                nodes,
+            );
+        }
+    }
+    nodes.push(node.encode_to_vec());
+}
+
+/// Puts a witness's lists in canonical order (EIP-8025, `ExtWitness`): state nodes and
+/// codes sorted lexicographically and deduplicated (identical storage subtries would otherwise
+/// emit identical nodes twice); headers ascending by block number and deduplicated (the same
+/// ancestor header can be referenced by more than one block).
+pub fn sort_witness_lists(
+    nodes: &mut Vec<Vec<u8>>,
+    codes: &mut Vec<Vec<u8>>,
+    headers: &mut Vec<Vec<u8>>,
+) {
+    nodes.sort();
+    nodes.dedup();
+    codes.sort();
+    codes.dedup();
+    sort_witness_headers(headers);
+}
+
+/// Puts a witness's headers in canonical order, as [`sort_witness_lists`] does: ascending by
+/// block number and deduplicated.
+pub fn sort_witness_headers(headers: &mut Vec<Vec<u8>>) {
+    headers.sort_by_cached_key(|bytes| {
+        // Undecodable headers sort last; consumers reject them on decode anyway.
+        BlockHeader::decode(bytes)
+            .map(|header| header.number)
+            .unwrap_or(u64::MAX)
+    });
+    // Identical headers share a block number, so they are now adjacent.
+    headers.dedup();
+}
+
+impl RpcExecutionWitness {
+    /// The witness as JSON, byte for byte what `serde_json::to_vec` writes, built in one
+    /// buffer sized up front with each item's hex written straight into it.
+    pub fn to_json_bytes(&self) -> Vec<u8> {
+        write_witness_json(&self.state, &self.keys, &self.codes, &self.headers)
+    }
+}
+
+/// Writes `{"state":[..],"keys":[..],"codes":[..],"headers":[..]}`, each item a `0x`-prefixed
+/// lowercase hex string: an [`RpcExecutionWitness`] of these lists, serialized exactly as
+/// `serde_json::to_vec` does, without building one.
+pub fn write_witness_json<S, K, C, H>(
+    state: &[S],
+    keys: &[K],
+    codes: &[C],
+    headers: &[H],
+) -> Vec<u8>
+where
+    S: AsRef<[u8]>,
+    K: AsRef<[u8]>,
+    C: AsRef<[u8]>,
+    H: AsRef<[u8]>,
+{
+    // Each item takes its hex, the `0x` prefix, two quotes and a comma.
+    fn list_len<T: AsRef<[u8]>>(items: &[T]) -> usize {
+        2 + items
+            .iter()
+            .map(|item| 2 * item.as_ref().len() + 5)
+            .sum::<usize>()
+    }
+    fn write_list<T: AsRef<[u8]>>(out: &mut Vec<u8>, items: &[T]) {
+        out.push(b'[');
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                out.push(b',');
+            }
+            out.push(b'"');
+            serde_utils::push_hex_prefixed(out, item.as_ref());
+            out.push(b'"');
+        }
+        out.push(b']');
+    }
+
+    let mut out = Vec::with_capacity(
+        40 + list_len(state) + list_len(keys) + list_len(codes) + list_len(headers),
+    );
+    out.extend_from_slice(b"{\"state\":");
+    write_list(&mut out, state);
+    out.extend_from_slice(b",\"keys\":");
+    write_list(&mut out, keys);
+    out.extend_from_slice(b",\"codes\":");
+    write_list(&mut out, codes);
+    out.extend_from_slice(b",\"headers\":");
+    write_list(&mut out, headers);
+    out.push(b'}');
+    out
 }
 
 /// Geth's `ExtWitness` wire shape, returned by
@@ -459,7 +571,8 @@ fn find_parent_state_root(
 /// intentionally unanchored here; the parent end is bound by the post-execution
 /// state-root check in `execute_blocks`.
 ///
-/// Call before any sort/dedup, since reordering hides violations.
+/// Call before any dedup, and before any sort where the order is part of the format, since
+/// they hide violations.
 pub fn validate_witness_headers_chain(
     headers: &[BlockHeader],
     crypto: &dyn Crypto,
@@ -582,14 +695,13 @@ impl GuestProgramState {
         value: ExecutionWitness,
         crypto: &dyn Crypto,
     ) -> Result<Self, GuestProgramStateError> {
-        let block_headers: BTreeMap<u64, BlockHeader> = value
-            .block_headers_bytes
-            .into_iter()
-            .map(|bytes| BlockHeader::decode(bytes.as_ref()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| {
-                GuestProgramStateError::Custom(format!("Failed to decode block headers: {}", e))
-            })?
+        let mut block_headers = decode_witness_headers(&value.block_headers_bytes)?;
+        // An `ExecutionWitness` lists its headers in no set order: the host collects them newest
+        // first. Sorted, two headers of one height are next to each other and break the chain,
+        // where the map below would keep one of them unseen.
+        block_headers.sort_by_key(|header| header.number);
+        validate_witness_headers_chain(&block_headers, crypto)?;
+        let block_headers: BTreeMap<u64, BlockHeader> = block_headers
             .into_iter()
             .map(|header| (header.number, header))
             .collect();
@@ -661,15 +773,176 @@ impl GuestProgramState {
         // nodes the witness must hold; the list comes from a seeded map, so it is not sorted.
         let mut ordered: Vec<&AccountUpdate> = account_updates.iter().collect();
         ordered.sort_unstable_by_key(|update| update.address);
-        for update in ordered {
-            let hashed_address = *self
-                .account_hashes_by_address
-                .entry(update.address)
-                .or_insert_with(|| hash_address(&update.address, crypto));
 
+        // Pre-resolve hashed addresses once for all ordered updates, batching uncached
+        // addresses via SIMD keccak256_batch.
+        let mut hashed_addresses: Vec<H256> = vec![H256::zero(); ordered.len()];
+        let mut missing_addr_indices: Vec<usize> = Vec::new();
+        for (idx, update) in ordered.iter().enumerate() {
+            if let Some(&cached) = self.account_hashes_by_address.get(&update.address) {
+                hashed_addresses[idx] = cached;
+            } else {
+                missing_addr_indices.push(idx);
+            }
+        }
+        if !missing_addr_indices.is_empty() {
+            let mut raw_addrs: Vec<[u8; 20]> = Vec::with_capacity(missing_addr_indices.len());
+            for &idx in &missing_addr_indices {
+                raw_addrs.push(ordered[idx].address.to_fixed_bytes());
+            }
+            let mut digests = vec![[0u8; 32]; raw_addrs.len()];
+            let slices: Vec<&[u8]> = raw_addrs.iter().map(|a| a.as_slice()).collect();
+            crypto.keccak256_batch(&slices, &mut digests);
+            for (&idx, digest) in missing_addr_indices.iter().zip(digests) {
+                let h = H256(digest);
+                self.account_hashes_by_address
+                    .insert(ordered[idx].address, h);
+                hashed_addresses[idx] = h;
+            }
+        }
+
+        // Under native rayon execution, update and hash independent per-account storage
+        // tries in parallel before applying state_trie mutations. Require unique account
+        // addresses so multiple updates targeting the same account are serialized in order.
+        #[cfg(feature = "rayon")]
+        let all_unique_addrs = {
+            let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(
+                hashed_addresses.len(),
+                Default::default(),
+            );
+            hashed_addresses.iter().all(|h| seen.insert(*h))
+        };
+
+        #[cfg(feature = "rayon")]
+        let parallel_storage_roots: Option<rustc_hash::FxHashMap<H256, H256>> = if all_unique_addrs
+        {
+            use rayon::prelude::*;
+            let mut tasks: Vec<(H256, Trie, &AccountUpdate)> = Vec::new();
+            for (update, &hashed_address) in ordered.iter().zip(&hashed_addresses) {
+                if !update.removed && !update.added_storage.is_empty() {
+                    let trie = if update.removed_storage {
+                        Trie::default()
+                    } else {
+                        self.storage_tries
+                            .remove(&hashed_address)
+                            .unwrap_or_default()
+                    };
+                    tasks.push((hashed_address, trie, *update));
+                }
+            }
+            if tasks.len() >= 2 {
+                let results: Result<Vec<(H256, Trie, H256)>, GuestProgramStateError> = tasks
+                    .into_par_iter()
+                    .map(|(hashed_address, mut storage_trie, update)| {
+                        apply_storage_updates(&mut storage_trie, &update.added_storage, crypto)?;
+                        let storage_root = storage_trie.hash_no_commit(crypto);
+                        Ok((hashed_address, storage_trie, storage_root))
+                    })
+                    .collect();
+                let results = results?;
+                let mut roots = rustc_hash::FxHashMap::with_capacity_and_hasher(
+                    results.len(),
+                    Default::default(),
+                );
+                for (hashed_address, storage_trie, storage_root) in results {
+                    self.storage_tries.insert(hashed_address, storage_trie);
+                    roots.insert(hashed_address, storage_root);
+                }
+                Some(roots)
+            } else {
+                for (hashed_address, trie, update) in tasks {
+                    if !update.removed_storage {
+                        self.storage_tries.insert(hashed_address, trie);
+                    }
+                }
+                None
+            }
+        } else {
+            None
+        };
+
+        // Fast path under std+rayon: when all addresses are unique, no accounts are removed,
+        // and the state trie root is a branch node, update all 16 top-level state-trie subtrees
+        // in parallel. Check eligibility before precomputing single-storage roots to avoid
+        // repeating work if the serial fallback is needed.
+        #[cfg(feature = "rayon")]
+        if all_unique_addrs
+            && ordered.len() >= 16
+            && !ordered.iter().any(|u| u.removed)
+            && self.state_trie.can_update_branch_buckets_parallel()?
+        {
+            let mut precomputed_storage_roots: Vec<Option<H256>> =
+                Vec::with_capacity(ordered.len());
+            for (update, &hashed_address) in ordered.iter().zip(&hashed_addresses) {
+                if let Some(info) = &update.info
+                    && let Some(code) = &update.code
+                {
+                    self.codes_hashed.insert(info.code_hash, code.clone());
+                }
+                if update.removed_storage {
+                    self.verified_storage_roots.remove(&hashed_address);
+                    if update.added_storage.is_empty() {
+                        self.storage_tries.remove(&hashed_address);
+                    }
+                }
+                if update.added_storage.is_empty() {
+                    precomputed_storage_roots.push(None);
+                } else if let Some(storage_root) = parallel_storage_roots
+                    .as_ref()
+                    .and_then(|roots| roots.get(&hashed_address).copied())
+                {
+                    precomputed_storage_roots.push(Some(storage_root));
+                } else {
+                    if update.removed_storage {
+                        self.storage_tries.remove(&hashed_address);
+                    }
+                    let storage_trie = self.storage_tries.entry(hashed_address).or_default();
+                    apply_storage_updates(storage_trie, &update.added_storage, crypto)?;
+                    precomputed_storage_roots.push(Some(storage_trie.hash_no_commit(crypto)));
+                }
+            }
+            let entries: Vec<_> = ordered
+                .iter()
+                .zip(&hashed_addresses)
+                .zip(precomputed_storage_roots)
+                .map(|((&update, &hashed_address), storage_root)| {
+                    (hashed_address.0, (update, storage_root))
+                })
+                .collect();
+            let applied = self.state_trie.try_update_branch_buckets_parallel(
+                &entries,
+                crypto,
+                |existing, &(update, storage_root)| -> Result<Vec<u8>, GuestProgramStateError> {
+                    let mut account_state = match existing {
+                        Some(encoded_state) => AccountState::decode(&encoded_state)?,
+                        None => AccountState::default(),
+                    };
+                    if update.removed_storage {
+                        account_state.storage_root = EMPTY_TRIE_HASH;
+                    }
+                    if let Some(info) = &update.info {
+                        account_state.nonce = info.nonce;
+                        account_state.balance = info.balance;
+                        account_state.code_hash = info.code_hash;
+                    }
+                    if let Some(root) = storage_root {
+                        account_state.storage_root = root;
+                    }
+                    Ok(account_state.encode_to_vec())
+                },
+            )?;
+            if applied {
+                return Ok(());
+            }
+        }
+
+        for (update, hashed_address) in ordered.into_iter().zip(hashed_addresses) {
             if update.removed {
-                // Remove account from trie
+                // Remove account from trie and invalidate any cached/verified storage trie so
+                // post-execution reads never observe stale pre-deletion storage.
                 self.state_trie.remove(hashed_address.as_bytes())?;
+                self.storage_tries.remove(&hashed_address);
+                self.verified_storage_roots.remove(&hashed_address);
             } else {
                 // Add or update AccountState in the trie
                 // Fetch current state or create a new state to be inserted
@@ -679,6 +952,10 @@ impl GuestProgramState {
                 };
                 if update.removed_storage {
                     account_state.storage_root = EMPTY_TRIE_HASH;
+                    self.verified_storage_roots.remove(&hashed_address);
+                    if update.added_storage.is_empty() {
+                        self.storage_tries.remove(&hashed_address);
+                    }
                 }
                 if let Some(info) = &update.info {
                     account_state.nonce = info.nonce;
@@ -691,28 +968,30 @@ impl GuestProgramState {
                 }
                 // Store the added storage in the account's storage trie and compute its new root
                 if !update.added_storage.is_empty() {
-                    let storage_trie = self.storage_tries.entry(hashed_address).or_default();
-
-                    // Inserts must come before deletes, otherwise deletes might require extra nodes
-                    // Example:
-                    // If I have a branch node [A, B] and want to delete A and insert C
-                    // I will need to have B only if the deletion happens first
-                    let (deletes, inserts): (Vec<_>, Vec<_>) = update
-                        .added_storage
-                        .iter()
-                        .map(|(k, v)| (hash_key(k, crypto), v))
-                        .partition(|(_k, v)| v.is_zero());
-
-                    for (hashed_key, storage_value) in inserts {
-                        storage_trie.insert(hashed_key, storage_value.encode_to_vec())?;
+                    #[cfg(feature = "rayon")]
+                    if let Some(storage_root) = parallel_storage_roots
+                        .as_ref()
+                        .and_then(|roots| roots.get(&hashed_address).copied())
+                    {
+                        account_state.storage_root = storage_root;
+                    } else {
+                        if update.removed_storage {
+                            self.storage_tries.remove(&hashed_address);
+                        }
+                        let storage_trie = self.storage_tries.entry(hashed_address).or_default();
+                        apply_storage_updates(storage_trie, &update.added_storage, crypto)?;
+                        account_state.storage_root = storage_trie.hash_no_commit(crypto);
                     }
 
-                    for (hashed_key, _) in deletes {
-                        storage_trie.remove(&hashed_key)?;
+                    #[cfg(not(feature = "rayon"))]
+                    {
+                        if update.removed_storage {
+                            self.storage_tries.remove(&hashed_address);
+                        }
+                        let storage_trie = self.storage_tries.entry(hashed_address).or_default();
+                        apply_storage_updates(storage_trie, &update.added_storage, crypto)?;
+                        account_state.storage_root = storage_trie.hash_no_commit(crypto);
                     }
-
-                    let storage_root = storage_trie.hash_no_commit(crypto);
-                    account_state.storage_root = storage_root;
                 }
 
                 self.state_trie.insert(
@@ -779,6 +1058,127 @@ impl GuestProgramState {
         self.block_headers
             .get(&block_number.saturating_sub(1))
             .ok_or(GuestProgramStateError::MissingParentHeaderOf(block_number))
+    }
+
+    /// Read-only account state lookup for concurrent readers (e.g. `RwLock`-backed witness DB).
+    ///
+    /// Uses `account_hashes_by_address` if already populated, otherwise hashes `address` on the
+    /// fly without requiring `&mut self`.
+    pub fn get_account_state_readonly(
+        &self,
+        address: Address,
+        crypto: &dyn Crypto,
+    ) -> Result<Option<AccountState>, GuestProgramStateError> {
+        let hashed_address = self
+            .account_hashes_by_address
+            .get(&address)
+            .copied()
+            .unwrap_or_else(|| hash_address(&address, crypto));
+
+        let encoded_state = match self.state_trie.get(hashed_address.as_bytes()) {
+            Ok(None) => return Ok(None),
+            Ok(Some(encoded_state)) => encoded_state,
+            Err(e) => return Err(GuestProgramStateError::Database(e.to_string())),
+        };
+        let state = AccountState::decode(&encoded_state).map_err(|_| {
+            GuestProgramStateError::Database("Failed to get decode account from trie".to_string())
+        })?;
+
+        Ok(Some(state))
+    }
+
+    /// Read-only storage slot lookup for concurrent readers when `address`'s storage trie root
+    /// has already been verified. Returns `Ok(None)` if the caller must take a write lock once
+    /// to verify and record `verified_storage_roots[hashed_address]`.
+    pub fn try_get_storage_slot_readonly(
+        &self,
+        address: Address,
+        key: H256,
+        crypto: &dyn Crypto,
+    ) -> Result<Option<Option<U256>>, GuestProgramStateError> {
+        let hashed_address = self
+            .account_hashes_by_address
+            .get(&address)
+            .copied()
+            .unwrap_or_else(|| hash_address(&address, crypto));
+
+        if !self
+            .verified_storage_roots
+            .get(&hashed_address)
+            .copied()
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+
+        let Some(storage_trie) = self.storage_tries.get(&hashed_address) else {
+            return Ok(Some(None));
+        };
+        let hashed_key = hash_key(&key, crypto);
+        if let Some(encoded_key) = storage_trie
+            .get(&hashed_key)
+            .map_err(|e| GuestProgramStateError::Database(e.to_string()))?
+        {
+            let val = U256::decode(&encoded_key).map_err(|_| {
+                GuestProgramStateError::Database("failed to read storage from trie".to_string())
+            })?;
+            Ok(Some(Some(val)))
+        } else {
+            Ok(Some(None))
+        }
+    }
+
+    /// Strictly read-only, cache-neutral storage slot lookup for post-execution snapshots.
+    ///
+    /// Always checks current account existence in `state_trie` first (so deleted or non-existent
+    /// accounts immediately return `Ok(None)` without consulting any cached storage trie), verifies
+    /// the storage trie root against `account.storage_root` without mutating internal caches, and
+    /// fails closed on missing or inconsistent trie branches.
+    pub fn get_storage_slot_readonly(
+        &self,
+        address: Address,
+        key: H256,
+        crypto: &dyn Crypto,
+    ) -> Result<Option<U256>, GuestProgramStateError> {
+        let Some(account_state) = self.get_account_state_readonly(address, crypto)? else {
+            return Ok(None);
+        };
+        if account_state.storage_root == EMPTY_TRIE_HASH {
+            return Ok(None);
+        }
+        let hashed_address = self
+            .account_hashes_by_address
+            .get(&address)
+            .copied()
+            .unwrap_or_else(|| hash_address(&address, crypto));
+        let Some(storage_trie) = self.storage_tries.get(&hashed_address) else {
+            return Err(GuestProgramStateError::Custom(format!(
+                "missing storage trie for account {address}"
+            )));
+        };
+        let root_verified = self
+            .verified_storage_roots
+            .get(&hashed_address)
+            .copied()
+            .unwrap_or(false)
+            || storage_trie.hash_no_commit(crypto) == account_state.storage_root;
+        if !root_verified {
+            return Err(GuestProgramStateError::Custom(format!(
+                "invalid storage trie for account {address}"
+            )));
+        }
+        let hashed_key = hash_key(&key, crypto);
+        if let Some(encoded_val) = storage_trie
+            .get(&hashed_key)
+            .map_err(|e| GuestProgramStateError::Database(e.to_string()))?
+        {
+            let val = U256::decode(&encoded_val).map_err(|_| {
+                GuestProgramStateError::Database("failed to read storage from trie".to_string())
+            })?;
+            Ok(Some(val))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Retrieves the account state from the state trie.
@@ -898,6 +1298,8 @@ impl GuestProgramState {
 
     /// When executing multiple blocks in the L2 it happens that the headers in block_headers correspond to the same block headers that we have in the blocks array. The main goal is to hash these only once and set them in both places.
     /// We also initialize the remaining block headers hashes. If they are set, we check their validity.
+    ///
+    /// Fails if a header in `block_headers` isn't the one of the block with its number: the hash of the block would be taken for the one of a header that nobody hashed.
     pub fn initialize_block_header_hashes(
         &self,
         blocks: &[Block],
@@ -910,6 +1312,12 @@ impl GuestProgramState {
 
             let number = block.header.number;
             if let Some(header) = self.block_headers.get(&number) {
+                // This looks at every field but the hash.
+                if *header != block.header {
+                    return Err(GuestProgramStateError::Custom(format!(
+                        "The witness has another header for block {number}"
+                    )));
+                }
                 block_numbers_in_common.insert(number);
                 set_hash_or_validate(header, hash)?;
             }
@@ -1052,6 +1460,45 @@ fn collect_accounts_from_node(
     }
 }
 
+fn apply_storage_updates(
+    storage_trie: &mut Trie,
+    added_storage: &crate::seeded_hash::SeededHashMap<H256, U256>,
+    crypto: &dyn Crypto,
+) -> Result<(), GuestProgramStateError> {
+    if added_storage.len() >= 2 {
+        let mut keys: Vec<&H256> = Vec::with_capacity(added_storage.len());
+        let mut vals: Vec<&U256> = Vec::with_capacity(added_storage.len());
+        for (k, v) in added_storage {
+            keys.push(k);
+            vals.push(v);
+        }
+        let slices: Vec<&[u8]> = keys.iter().map(|k| k.as_bytes()).collect();
+        let mut digests = vec![[0u8; 32]; keys.len()];
+        crypto.keccak256_batch(&slices, &mut digests);
+        let mut deletes: Vec<[u8; 32]> = Vec::new();
+        for (digest, &val) in digests.into_iter().zip(&vals) {
+            if val.is_zero() {
+                deletes.push(digest);
+            } else {
+                storage_trie.insert(digest.to_vec(), val.encode_to_vec())?;
+            }
+        }
+        for digest in deletes {
+            storage_trie.remove(&digest)?;
+        }
+    } else {
+        for (k, v) in added_storage {
+            let hashed_key = hash_key(k, crypto);
+            if v.is_zero() {
+                storage_trie.remove(&hashed_key)?;
+            } else {
+                storage_trie.insert(hashed_key, v.encode_to_vec())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn hash_address(address: &Address, crypto: &dyn Crypto) -> H256 {
     H256(crypto.keccak256(&address.to_fixed_bytes()))
 }
@@ -1063,10 +1510,8 @@ pub fn hash_key(key: &H256, crypto: &dyn Crypto) -> Vec<u8> {
 /// Initializes hash of header or validates the hash is correct in case it's already set
 /// Note that header doesn't need to be mutable because the hash is a OnceCell
 fn set_hash_or_validate(header: &BlockHeader, hash: H256) -> Result<(), GuestProgramStateError> {
-    // If it's already set the .set() method will return the current value
-    if let Err(prev_hash) = header.hash.set(hash)
-        && prev_hash != hash
-    {
+    // `set` wouldn't do: if there is a hash already, it gives back the new one.
+    if *header.hash.get_or_init(|| hash) != hash {
         return Err(GuestProgramStateError::Custom(format!(
             "Block header hash was previously set for {} with the wrong value. It should be set correctly or left unset.",
             header.number
@@ -1106,7 +1551,7 @@ pub fn amsterdam_chain_config(chain_id: u64) -> ChainConfig {
         istanbul_block: Some(0),
         berlin_block: Some(0),
         london_block: Some(0),
-        terminal_total_difficulty: Some(0),
+        terminal_total_difficulty: Some(U256::zero()),
         terminal_total_difficulty_passed: true,
         shanghai_time: Some(0),
         cancun_time: Some(0),
@@ -1573,5 +2018,282 @@ mod block_hash_tests {
             assert_eq!(state.get_block_hash(7, &crypto).unwrap(), expected);
         }
         assert_eq!(crypto.0.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[cfg(test)]
+mod witness_header_tests {
+    use super::*;
+    use crate::types::BlockBody;
+    use ethrex_crypto::NativeCrypto;
+
+    /// Linked headers from number 0 on.
+    fn chain<const N: usize>() -> [BlockHeader; N] {
+        let mut parent_hash = H256::zero();
+        std::array::from_fn(|number| {
+            let header = BlockHeader {
+                number: number as u64,
+                parent_hash,
+                ..Default::default()
+            };
+            parent_hash = header.compute_block_hash(&NativeCrypto);
+            header
+        })
+    }
+
+    /// The state for the block after the headers of [`chain`], from a witness with `headers`.
+    fn state(headers: &[&BlockHeader]) -> Result<GuestProgramState, GuestProgramStateError> {
+        let witness = ExecutionWitness {
+            block_headers_bytes: headers.iter().map(|h| h.encode_to_vec()).collect(),
+            first_block_number: 3,
+            ..Default::default()
+        };
+        GuestProgramState::from_witness(witness, &NativeCrypto)
+    }
+
+    #[test]
+    fn linked_headers_are_accepted_in_any_order() {
+        let [first, second, parent] = &chain::<3>();
+        for headers in [
+            vec![parent],
+            vec![parent, second, first],
+            vec![first, second, parent],
+        ] {
+            let state = state(&headers).expect("a chain");
+            assert_eq!(state.block_headers.len(), headers.len());
+            assert_eq!(state.parent_block_header.number, 2);
+        }
+    }
+
+    /// The map of headers holds one per height, the last. A second one, the same or another,
+    /// is refused wherever it is, and not only when the one kept breaks the chain.
+    #[test]
+    fn second_header_of_a_height_is_refused() {
+        let [first, second, parent] = &chain::<3>();
+        let other = &BlockHeader {
+            extra_data: Bytes::from_static(b"another"),
+            ..second.clone()
+        };
+        for headers in [
+            [first, second, second, parent],
+            [first, other, second, parent],
+            [first, second, other, parent],
+            [other, parent, second, first],
+            [parent, second, first, other],
+        ] {
+            assert!(matches!(
+                state(&headers),
+                Err(GuestProgramStateError::NoncontiguousBlockHeaders)
+            ));
+        }
+        let other_parent = &BlockHeader {
+            state_root: H256::repeat_byte(1),
+            ..parent.clone()
+        };
+        for headers in [[parent, other_parent], [other_parent, parent]] {
+            assert!(matches!(
+                state(&headers),
+                Err(GuestProgramStateError::NoncontiguousBlockHeaders)
+            ));
+        }
+    }
+
+    /// The last header has no other one after it to be checked against, so only the block tells
+    /// that it isn't its header.
+    #[test]
+    fn a_header_that_is_not_the_one_of_its_block_does_not_get_its_hash() {
+        let [first, second, parent, header, next] = chain::<5>();
+        let blocks = [&header, &next].map(|h| Block::new(h.clone(), BlockBody::empty()));
+        let another = BlockHeader {
+            state_root: H256::repeat_byte(1),
+            ..header.clone()
+        };
+        let initialize = |header: &BlockHeader| {
+            let state = state(&[&first, &second, &parent, header]).expect("a chain");
+            let result = state.initialize_block_header_hashes(&blocks, &NativeCrypto);
+            result.map(|()| state)
+        };
+
+        let error = initialize(&another).map(drop).unwrap_err();
+        assert!(error.to_string().contains("another header for block 3"));
+
+        let state = initialize(&header).expect("it is the header of the block");
+        for header in [&first, &second, &parent, &header] {
+            assert_eq!(
+                state.get_block_hash(header.number, &NativeCrypto).unwrap(),
+                header.compute_block_hash(&NativeCrypto)
+            );
+        }
+    }
+
+    /// A hash that was set before is not trusted, whether it is in a block or in the witness.
+    #[test]
+    fn a_wrong_hash_that_is_already_set_is_refused() {
+        let [first, second, parent, header] = chain::<4>();
+        let wrong_hash = || H256::repeat_byte(1).into();
+        for number in 0..=3 {
+            let mut state = state(&[&first, &second, &parent, &header]).expect("a chain");
+            state.block_headers.get_mut(&number).unwrap().hash = wrong_hash();
+            let block = Block::new(header.clone(), BlockBody::empty());
+            let result = state.initialize_block_header_hashes(&[block], &NativeCrypto);
+            assert!(result.is_err(), "header {number}");
+        }
+
+        let mut block = Block::new(header, BlockBody::empty());
+        block.header.hash = wrong_hash();
+        let state = state(&[&parent]).expect("a chain");
+        let result = state.initialize_block_header_hashes(&[block], &NativeCrypto);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn headers_that_do_not_link_are_refused() {
+        let [first, second, parent] = &chain::<3>();
+        let unlinked = &BlockHeader {
+            extra_data: Bytes::from_static(b"another"),
+            ..second.clone()
+        };
+        for headers in [vec![first, parent], vec![first, unlinked, parent]] {
+            assert!(matches!(
+                state(&headers),
+                Err(GuestProgramStateError::NoncontiguousBlockHeaders)
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod witness_json_tests {
+    use super::*;
+
+    fn witness(
+        state: &[&[u8]],
+        keys: &[&[u8]],
+        codes: &[&[u8]],
+        headers: &[&[u8]],
+    ) -> RpcExecutionWitness {
+        let to_bytes = |items: &[&[u8]]| {
+            items
+                .iter()
+                .map(|item| Bytes::copy_from_slice(item))
+                .collect()
+        };
+        RpcExecutionWitness {
+            state: to_bytes(state),
+            keys: to_bytes(keys),
+            codes: to_bytes(codes),
+            headers: to_bytes(headers),
+        }
+    }
+
+    #[test]
+    fn direct_json_matches_serde_byte_for_byte() {
+        let large: Vec<u8> = (0..=255u8).cycle().take(70_000).collect();
+        let cases = [
+            witness(&[], &[], &[], &[]),
+            witness(&[b""], &[], &[b""], &[]),
+            witness(
+                &[&[0x00], &[0xff, 0x0a]],
+                &[&[0x22, 0x5c]],
+                &[&large],
+                &[&[0xf9, 0x02]],
+            ),
+            witness(&[&large, &[0x80]], &[], &[&[0x60, 0x00]], &[&large, &large]),
+        ];
+        for witness in cases {
+            assert_eq!(
+                witness.to_json_bytes(),
+                serde_json::to_vec(&witness).unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn direct_json_round_trips_through_serde() {
+        let witness = witness(&[&[1, 2, 3]], &[], &[&[0x60]], &[&[0xc0]]);
+        let parsed: RpcExecutionWitness = serde_json::from_slice(&witness.to_json_bytes()).unwrap();
+        assert_eq!(parsed.state, witness.state);
+        assert_eq!(parsed.codes, witness.codes);
+        assert_eq!(parsed.headers, witness.headers);
+        assert!(parsed.keys.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod witness_state_tests {
+    use super::*;
+
+    /// The root of a trie holding `keys`, hashed, with every node of it embedded beneath.
+    fn embedded_trie(keys: impl Iterator<Item = u64>) -> Node {
+        let mut trie = Trie::new_temp();
+        for key in keys {
+            trie.insert(
+                NativeCrypto.keccak256(&key.to_be_bytes()).to_vec(),
+                U256::from(key + 1).encode_to_vec(),
+            )
+            .expect("insert");
+        }
+        Node::clone(&trie.root_node().expect("root read").expect("a root"))
+    }
+
+    /// The state nodes of `witness` as encoding each embedded trie whole, then sorting and
+    /// deduplicating, lists them.
+    fn encoded_whole(witness: &ExecutionWitness) -> Vec<Vec<u8>> {
+        let mut nodes = Vec::new();
+        for root in witness
+            .state_trie_root
+            .iter()
+            .chain(witness.storage_trie_roots.values())
+        {
+            root.encode_subtrie(&mut nodes).expect("encode");
+        }
+        nodes.sort();
+        nodes.dedup();
+        nodes
+    }
+
+    /// Storage tries that are the same trie, embedded as clones of one root and as copies
+    /// embedded apart, and tries sharing a subtrie, SHALL have each of their nodes encoded and
+    /// pushed once, and the witness SHALL list the state nodes that encoding each trie whole
+    /// lists.
+    #[test]
+    fn shared_subtries_are_encoded_once() {
+        let shared = embedded_trie(0..200);
+        let mut storage_trie_roots = BTreeMap::new();
+        for n in 0..4 {
+            storage_trie_roots.insert(H256::from_low_u64_be(n), shared.clone());
+        }
+        storage_trie_roots.insert(H256::from_low_u64_be(10), embedded_trie(0..200));
+        storage_trie_roots.insert(H256::from_low_u64_be(11), embedded_trie(0..201));
+        let witness = ExecutionWitness {
+            state_trie_root: Some(embedded_trie(1000..1100)),
+            storage_trie_roots,
+            ..Default::default()
+        };
+        let expected = encoded_whole(&witness);
+
+        let mut encoded = FxHashSet::default();
+        let mut nodes = Vec::new();
+        for root in witness
+            .state_trie_root
+            .iter()
+            .chain(witness.storage_trie_roots.values())
+        {
+            encode_subtrie_once(
+                root,
+                root.compute_hash(&NativeCrypto),
+                &mut encoded,
+                &mut nodes,
+            );
+        }
+        let pushed = nodes.len();
+        nodes.sort();
+        nodes.dedup();
+        assert_eq!(pushed, nodes.len(), "no node is pushed twice");
+        assert_eq!(nodes, expected);
+
+        let rpc = RpcExecutionWitness::try_from(witness).expect("rpc witness");
+        let state: Vec<Vec<u8>> = rpc.state.iter().map(|node| node.to_vec()).collect();
+        assert_eq!(state, expected);
     }
 }

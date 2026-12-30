@@ -7,13 +7,14 @@ use ethrex_guest_program::input::ProgramInput;
 use serde::{Serialize, de::DeserializeOwned};
 use spawned_concurrency::{
     error::ActorError,
-    protocol,
-    tasks::{Actor, ActorStart as _, Backend, Context, Handler, send_after},
+    protocol, send_handler,
+    tasks::{Actor, ActorStart as _, Backend, Context, Handler, Init, send_after},
 };
 use std::time::Duration;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    time::timeout,
 };
 use tracing::{debug, error, info, warn};
 use url::Url;
@@ -22,6 +23,8 @@ struct ProverData {
     id: u64,
     input: ProgramInput,
     format: ProofFormat,
+    /// Sent back along with the proof, see [`ProofData::InputResponse`].
+    seal_generation: u64,
 }
 
 /// The result of polling a proof coordinator for work.
@@ -131,7 +134,12 @@ where
             };
 
             let _ = self
-                .submit_proof(endpoint, prover_data.id, prover_output)
+                .submit_proof(
+                    endpoint,
+                    prover_data.id,
+                    prover_output,
+                    prover_data.seal_generation,
+                )
                 .await
                 .inspect_err(|e|
                 // TODO: Retry?
@@ -146,8 +154,13 @@ where
             .await
             .map_err(|e| format!("Failed to get Response: {e}"))?;
 
-        let (id, input, format) = match response {
-            ProofData::InputResponse { id, input, format } => (id, input, format),
+        let (id, input, format, seal_generation) = match response {
+            ProofData::InputResponse {
+                id,
+                input,
+                format,
+                seal_generation,
+            } => (id, input, format, seal_generation),
             ProofData::VersionMismatch => {
                 warn!(
                     "Version mismatch: the next payload to prove was built with a different code \
@@ -175,6 +188,7 @@ where
             id,
             input,
             format,
+            seal_generation,
         })))
     }
 
@@ -183,8 +197,9 @@ where
         endpoint: &Url,
         id: u64,
         prover_output: ProverOutput,
+        seal_generation: u64,
     ) -> Result<(), String> {
-        let submit: ProofData<I> = ProofData::proof_submit(id, prover_output);
+        let submit: ProofData<I> = ProofData::proof_submit(id, prover_output, seal_generation);
 
         let ProofData::ProofSubmitACK { id } = connect_to_prover_server_wr(endpoint, &submit)
             .await
@@ -204,8 +219,15 @@ where
     B: ProverBackend + Send + Sync + 'static,
     I: Into<ProgramInput> + Serialize + DeserializeOwned + Send + Sync + 'static,
 {
+    // Returns an `Init`, which refines the trait's `impl Into<Init<Self>>`.
+    #[allow(refining_impl_trait)]
+    async fn started(&mut self, _ctx: &Context<Self>) -> Init<Self> {
+        // Poll the coordinators at once; the handler schedules the next poll.
+        Init::continue_with(prover_protocol::Poll)
+    }
 }
 
+#[send_handler]
 impl<B, I> Handler<prover_protocol::Poll> for Prover<B, I>
 where
     B: ProverBackend + Send + Sync + 'static,
@@ -221,6 +243,7 @@ where
     }
 }
 
+#[send_handler]
 impl<B, I> Handler<prover_protocol::Abort> for Prover<B, I>
 where
     B: ProverBackend + Send + Sync + 'static,
@@ -246,35 +269,67 @@ where
     match backend_type {
         BackendType::Exec => {
             let prover: Prover<ExecBackend, I> = Prover::new(ExecBackend::new(), config);
-            let actor_ref = prover.start_with_backend(Backend::Blocking);
-            let _ = actor_ref.send(prover_protocol::Poll);
-            actor_ref.join().await;
+            run_prover(prover).await;
         }
         #[cfg(feature = "sp1")]
         BackendType::SP1 => {
             use crate::backend::sp1::{PROVER_SETUP, Sp1Backend, init_prover_setup};
             PROVER_SETUP.get_or_init(|| init_prover_setup(None));
             let prover: Prover<Sp1Backend, I> = Prover::new(Sp1Backend::new(), config);
-            let actor_ref = prover.start_with_backend(Backend::Blocking);
-            let _ = actor_ref.send(prover_protocol::Poll);
-            actor_ref.join().await;
+            run_prover(prover).await;
         }
         #[cfg(feature = "risc0")]
         BackendType::RISC0 => {
             use crate::backend::Risc0Backend;
             let prover: Prover<Risc0Backend, I> = Prover::new(Risc0Backend::new(), config);
-            let actor_ref = prover.start_with_backend(Backend::Blocking);
-            let _ = actor_ref.send(prover_protocol::Poll);
-            actor_ref.join().await;
+            run_prover(prover).await;
         }
         #[cfg(feature = "zisk")]
         BackendType::ZisK => {
             use crate::backend::ZiskBackend;
             let prover: Prover<ZiskBackend, I> = Prover::new(ZiskBackend::new(), config);
-            let actor_ref = prover.start_with_backend(Backend::Blocking);
-            let _ = actor_ref.send(prover_protocol::Poll);
-            actor_ref.join().await;
+            run_prover(prover).await;
         }
+    }
+}
+
+/// The largest response there can be. The input of a batch can take hundreds of MiB, and up to four
+/// times as much in JSON.
+const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// How long the coordinator can go without sending anything. It sends nothing while it registers
+/// the key of a prover on L1, for example.
+const MAX_SILENCE: Duration = Duration::from_secs(600);
+
+/// Reads until the other end closes the connection. An error if it sends more than `max_bytes`, or
+/// nothing for as long as `max_silence`.
+async fn read_response(
+    stream: impl AsyncRead + Unpin,
+    max_bytes: u64,
+    max_silence: Duration,
+) -> std::io::Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    // One more, to tell a response that ends at the limit from one that goes on.
+    let mut stream = stream.take(max_bytes.saturating_add(1));
+    while timeout(max_silence, stream.read_buf(&mut buffer)).await?? > 0 {}
+    if stream.limit() == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("the response has more than {max_bytes} bytes"),
+        ));
+    }
+    Ok(buffer)
+}
+
+/// Runs `prover` on a blocking thread until it stops.
+async fn run_prover<B, I>(prover: Prover<B, I>)
+where
+    B: ProverBackend + Send + Sync + 'static,
+    I: Into<ProgramInput> + Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    match prover.with_options(Backend::Blocking).start().await {
+        Ok(actor_ref) => actor_ref.join().await,
+        Err(err) => error!("Failed to start the prover: {err}"),
     }
 }
 
@@ -289,9 +344,127 @@ async fn connect_to_prover_server_wr<I: Serialize + DeserializeOwned>(
     stream.write_all(&serde_json::to_vec(&write)?).await?;
     stream.shutdown().await?;
 
-    let mut buffer = Vec::new();
-    stream.read_to_end(&mut buffer).await?;
+    let buffer = read_response(stream, MAX_RESPONSE_BYTES, MAX_SILENCE).await?;
 
     let response: Result<ProofData<I>, _> = serde_json::from_slice(&buffer);
     Ok(response?)
+}
+
+// The coordinator is the one of an L2.
+#[cfg(all(test, feature = "l2"))]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::backend::BackendError;
+    use ethrex_common::types::prover::ProofBytes;
+    use serde::Deserialize;
+    use std::io::ErrorKind;
+    use tokio::net::TcpListener;
+
+    #[derive(Serialize, Deserialize)]
+    struct Input {}
+
+    impl From<Input> for ProgramInput {
+        fn from(_: Input) -> Self {
+            Self::default()
+        }
+    }
+
+    /// Proves anything with an empty proof.
+    struct EmptyProofs;
+
+    impl ProverBackend for EmptyProofs {
+        type ProofOutput = ();
+        type SerializedInput = ();
+
+        fn prover_type(&self) -> ProverType {
+            ProverType::Exec
+        }
+
+        fn serialize_input(&self, _: &ProgramInput) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        fn execute(&self, _: ProgramInput) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        fn prove(&self, _: ProgramInput, _: ProofFormat) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        fn verify(&self, _: &()) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        fn to_proof_bytes(&self, _: (), _: ProofFormat) -> Result<ProverOutput, BackendError> {
+            Ok(ProverOutput::Proof(ProofBytes {
+                prover_type: self.prover_type(),
+                proof: Vec::new(),
+            }))
+        }
+    }
+
+    /// Reads the message of the next connection, and answers it with `response`.
+    async fn answer(listener: &TcpListener, response: ProofData<Input>) -> ProofData<Input> {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut message = Vec::new();
+        stream.read_to_end(&mut message).await.unwrap();
+        let response = serde_json::to_vec(&response).unwrap();
+        stream.write_all(&response).await.unwrap();
+        serde_json::from_slice(&message).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_response_is_only_read_up_to_the_limits() {
+        let silence = Duration::from_secs(60);
+        for sent in [0, 99, 100] {
+            let response = vec![1; sent];
+            let read = read_response(response.as_slice(), 100, silence).await;
+            assert_eq!(read.unwrap(), response);
+        }
+        let result = read_response([1; 101].as_slice(), 100, silence).await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+        // This one never ends.
+        let result = read_response(tokio::io::repeat(1), 100, silence).await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+
+        let (mut coordinator, prover) = tokio::io::duplex(100);
+        coordinator.write_all(b"{").await.unwrap();
+        let result = read_response(prover, 100, Duration::from_millis(50)).await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+    }
+
+    /// Without it, the coordinator can't tell which of the batches with that number was proven.
+    #[tokio::test]
+    async fn the_generation_of_the_input_is_sent_back_with_the_proof() {
+        for timed in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let config = ProverPullConfig {
+                proof_coordinator_endpoints: vec![endpoint.parse().unwrap()],
+                proving_time_ms: 0,
+                timed,
+                commit_hash: String::new(),
+            };
+            let prover = Prover::<_, Input>::new(EmptyProofs, config);
+
+            let (_, submitted) = tokio::join!(prover.poll_endpoints(), async {
+                let work = ProofData::input_response(5, Input {}, ProofFormat::Groth16, 7);
+                answer(&listener, work).await;
+                let submitted = answer(&listener, ProofData::proof_submit_ack(5));
+                tokio::time::timeout(Duration::from_secs(60), submitted).await
+            });
+
+            let ProofData::ProofSubmit {
+                id,
+                seal_generation,
+                ..
+            } = submitted.unwrap()
+            else {
+                panic!("not a proof");
+            };
+            assert_eq!((id, seal_generation), (5, 7));
+        }
+    }
 }

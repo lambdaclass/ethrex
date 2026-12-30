@@ -121,18 +121,25 @@ async fn sync_head_executed_reflects_local_state() {
         state_root: H256::from_low_u64_be(0xdead),
         ..Default::default()
     };
-    // Header known, state present (the empty trie root always "exists"): executed.
-    let stateful = BlockHeader {
+    // Header known, claiming a state that is present (the empty trie root always
+    // "exists"), but never executed: not executed. Another block's state, or the empty
+    // one, is no evidence this block ran; skipping the sync for it would leave its missing
+    // ancestors unfetched.
+    let claims_reachable_state = BlockHeader {
         number: 2,
         state_root: EMPTY_TRIE_HASH,
         ..Default::default()
     };
     store
-        .add_block_headers(vec![stateless.clone(), stateful.clone()])
+        .add_block_headers(vec![stateless.clone(), claims_reachable_state.clone()])
         .await
         .unwrap();
     assert!(!sync_head_executed(&store, stateless.hash()).unwrap());
-    assert!(sync_head_executed(&store, stateful.hash()).unwrap());
+    assert!(!sync_head_executed(&store, claims_reachable_state.hash()).unwrap());
+
+    // A block executed here: executed.
+    let (store, _, tip) = chain_at_fresh_tip().await;
+    assert!(sync_head_executed(&store, tip.hash()).unwrap());
 }
 
 /// The production race: a node at the tip gets an FCU for a head whose payload

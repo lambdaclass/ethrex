@@ -21,6 +21,7 @@ spawned-concurrency.workspace = true
 
 # ethrex
 ethrex-common.workspace = true
+ethrex-crypto = { workspace = true, default-features = true }
 libssz.workspace = true
 ethrex-vm.workspace = true
 ethrex-rlp.workspace = true
@@ -30,6 +31,9 @@ ethrex-guest-program = { path = "../guest-program" }
 risc0-zkvm = { version = "=3.0.3", optional = true, features = ["getrandom"] }
 
 sp1-sdk = { version = "=6.9.0", optional = true, features = ["blocking"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lib]
 name = "ethrex_prover"

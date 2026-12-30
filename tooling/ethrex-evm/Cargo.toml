@@ -4,13 +4,14 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "EVM tool for ethrex: geth-compatible t8n state transition CLI"
+description = "EVM tool for ethrex: geth-compatible t8n and statetest CLI"
 
 [[bin]]
 name = "ethrex-evm"
 path = "src/main.rs"
 
 [dependencies]
+ef_tests-statev2 = { path = "../ef_tests/state_v2" }
 ethrex-blockchain = { workspace = true, features = ["secp256k1", "rayon", "c-kzg"] }
 ethrex-common = { workspace = true, features = ["secp256k1", "rayon", "c-kzg"] }
 ethrex-crypto = { workspace = true, default-features = true }

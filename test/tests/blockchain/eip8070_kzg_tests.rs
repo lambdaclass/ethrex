@@ -8,7 +8,7 @@
 mod eip8070_kzg {
     use ethrex_blockchain::mempool::Mempool;
     use ethrex_common::{
-        H256,
+        H256, U256,
         types::{
             BYTES_PER_BLOB, BYTES_PER_CELL, BlobsBundle, CELLS_PER_EXT_BLOB, EIP4844Transaction,
             Fork, kzg_commitment_to_versioned_hash,
@@ -169,8 +169,8 @@ mod eip8070_kzg {
         // Build the matching EIP-4844 tx with the correct versioned hash.
         let eip4844_tx = EIP4844Transaction {
             nonce: 0,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 0,
+            max_priority_fee_per_gas: U256::zero(),
+            max_fee_per_gas: U256::zero(),
             max_fee_per_blob_gas: 0.into(),
             gas: 21_000,
             to: ethrex_common::Address::from_low_u64_be(1),

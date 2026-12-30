@@ -158,6 +158,21 @@ impl ValidationObserver {
         self.canonical_paymaster_pay_frame == Some(self.current_frame_index)
     }
 
+    /// EIP-8141 validation-trace `SLOAD` check (mempool simulation only).
+    ///
+    /// `SLOAD` is restricted to the transaction sender's own storage unless the
+    /// executing frame is the canonical paymaster pay frame.
+    pub(crate) fn check_sload(&mut self, address: Address, slot: H256) {
+        if self.in_canonical_pay_frame() {
+            return;
+        }
+        if address == self.sender {
+            self.touched_sender_slots.push(slot);
+        } else {
+            self.record_violation(FrameSimViolation::StorageReadNonSender);
+        }
+    }
+
     /// Whether the currently executing frame is the deploy frame.
     pub fn in_deploy_frame(&self) -> bool {
         self.deploy_frame_index == Some(self.current_frame_index)

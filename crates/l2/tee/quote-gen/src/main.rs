@@ -68,7 +68,7 @@ fn get_quote(private_key: &SecretKey) -> Result<Bytes, String> {
 }
 
 async fn do_loop(private_key: &SecretKey, commit_hash: String) -> Result<u64, String> {
-    let (batch_number, input) = get_batch(commit_hash).await?;
+    let (batch_number, seal_generation, input) = get_batch(commit_hash).await?;
     let output = calculate_transition(input)?;
     let signature = sign_eip191(&output, private_key);
     let prover_output = ProverOutput::Proof(ProofBytes {
@@ -76,7 +76,7 @@ async fn do_loop(private_key: &SecretKey, commit_hash: String) -> Result<u64, St
         proof: signature,
     });
 
-    submit_proof(batch_number, prover_output).await?;
+    submit_proof(batch_number, seal_generation, prover_output).await?;
     Ok(batch_number)
 }
 

@@ -65,7 +65,7 @@ git tag <release_version>
 git push origin <release_version>
 ```
 
-After pushing the tag, a CI job will compile the binaries for different architectures and create a pre-release with the version specified in the tag name. Along with the binaries, a tar file is uploaded with the contracts and the verification keys. The following binaries are built:
+After pushing the tag, a CI job will compile the binaries for different architectures and create a pre-release with the version specified in the tag name. Along with the binaries, a tar file is uploaded with the contracts and the verification keys, and a `SHA256SUMS` file with the SHA-256 of every other asset. The following binaries are built:
 
 | name | L1 | L2 stack | Provers | CUDA support |
 | --- | --- | --- | --- | --- |
@@ -78,11 +78,13 @@ After pushing the tag, a CI job will compile the binaries for different architec
 | ethrex-l2-linux-aarch64-gpu| ✅ | ✅ | SP1 - Exec | ✅ |
 | ethrex-l2-macos-aarch64 | ✅ | ✅ | Exec | ❌ |
 
+`ethrex-linux-x86_64` and `ethrex-linux-aarch64` are built with `--features ethrexdb,rocksdb-io-uring`, like the L1 Docker image, with `liburing` linked statically. The release job checks both. The macOS and L2 binaries do not include EthrexDB.
+
 Also, two docker images are built and pushed to the Github Container registry:
 - `ghcr.io/lambdaclass/ethrex:X.Y.Z-rc.W`
 - `ghcr.io/lambdaclass/ethrex:X.Y.Z-rc.W-l2`
 
-A changelog will be generated based on commit names (using conventional commits) from the last stable tag.
+The release notes are generated too: a Release Candidate banner, the upgrade commands, the download table with verification steps, and a changelog based on commit names (using conventional commits) from the last stable tag.
 
 ## 4th - Test & Publish Release
 
@@ -98,19 +100,29 @@ Before publishing the release, run through the following checks using the pre-re
 - [ ] Launch multisync on `ethrex-multisync-main`
 - [ ] Upgrade an L2 created with the previous version, with and without downtime, and run the integration tests, on the GPU server (`l2-gpu`) with the SP1 prover
 - [ ] Run the L2 integration tests with a SP1 prover on the GPU server (`l2-gpu`)
-- [ ] Run the multiprover test: SP1 prover on the GPU server (`l2-gpu`), TDX prover and the rest of the stack on `ethrex-tdx-baremetal`
 
-The commands for each target follow. The host roster changes between releases — fill in the ones you run and leave the placeholders for the rest. Replace `vX.Y.Z-rc.W` / `release/vX.Y.Z` with the version under test.
+The commands for each target follow. The host roster changes between releases — fill in the ones you run and leave the placeholders for the rest. Replace `vX.Y.Z-rc.W` / `release/vX.Y.Z` with the version under test, and `A.B.C[-rc.N]` with the ethlambda version paired with it.
 
 #### `ethrex-ethdocker-mainnet`
 
-The consensus client is ethlambda, through eth-docker's own `ethlambda-cl-only.yml` (`CORE_FILES=ethrex.yml:ethlambda-cl-only.yml` in `.env`, image pinned by `ETHLAMBDA_DOCKER_TAG`). `./ethd update` and `./ethd up` handle it like any other eth-docker client, so upgrading ethrex only takes the release tag below.
+This host is part of both the ethrex and the ethlambda release processes. It always runs ethrex and ethlambda together, each at its latest release or at its active release candidate:
+
+| Testing | ethrex | ethlambda |
+|---------|--------|-----------|
+| An ethrex RC, no ethlambda RC active | the ethrex RC | the latest ethlambda release |
+| An ethlambda RC, no ethrex RC active | the latest ethrex release | the ethlambda RC |
+| Both RCs | the ethrex RC | the ethlambda RC |
+
+So when releasing ethrex, keep ethlambda at its latest release unless an ethlambda RC is also under test; then pair the two RCs.
+
+The consensus client runs through eth-docker's own `ethlambda-cl-only.yml` (`CORE_FILES=ethrex.yml:ethlambda-cl-only.yml` in `.env`). `./ethd update` and `./ethd up` handle it like any other eth-docker client, so a release here only takes the two versions below. `ETHREX_SRC_BUILD_TARGET` is an ethrex git tag, with its leading `v`. `ETHLAMBDA_DOCKER_TAG` is a `ghcr.io/lambdaclass/ethlambda` image tag, which has none.
 
 ```bash
 ssh admin@ethrex-ethdocker-mainnet
 cd eth-docker/
-# In .env, set the release tag on this line:
+# In .env, set both clients on these lines:
 #   ETHREX_SRC_BUILD_TARGET=vX.Y.Z-rc.W
+#   ETHLAMBDA_DOCKER_TAG=A.B.C          # or A.B.C-rc.N while an ethlambda RC is active
 nano .env
 ./ethd update
 ./ethd up
@@ -149,12 +161,18 @@ tmux new-session -d -s ethrex \
 
 #### `ethrex-multisync-main`
 
+This host is also shared with the ethlambda release process. Every network runs ethrex with ethlambda as its consensus client, paired as on `ethrex-ethdocker-mainnet`: each at its latest release or at its active release candidate. `MULTISYNC_BRANCH` picks the ethrex code to build. `ETHLAMBDA_IMAGE` picks the ethlambda image; left unset, it is `ghcr.io/lambdaclass/ethlambda:latest`, the latest ethlambda release. Pin it anyway: the command then records the pairing, and the pairing holds if ethlambda publishes a release mid-run, since every cycle pulls the image again.
+
 ```bash
 ssh admin@ethrex-multisync-main
 cd ethrex/tooling/sync/
 tmux kill-session -t sync 2>/dev/null || true   # drop a leftover sync session from a previous RC
-tmux new-session -d -s sync "make multisync-loop-auto MULTISYNC_BRANCH=release/vX.Y.Z 2>&1"
+tmux new-session -d -s sync "make multisync-loop-auto MULTISYNC_BRANCH=release/vX.Y.Z ETHLAMBDA_IMAGE=ghcr.io/lambdaclass/ethlambda:A.B.C 2>&1"
 ```
+
+While an ethlambda RC is active, use `ETHLAMBDA_IMAGE=ghcr.io/lambdaclass/ethlambda:A.B.C-rc.N`. To test an ethlambda RC with no ethrex RC active, set `MULTISYNC_BRANCH` to the latest ethrex release tag (e.g. `vX.Y.Z`).
+
+`multisync-loop-auto` checks `MULTISYNC_BRANCH` out in the same tree it reads `docker-compose.multisync.yaml` from, so `ETHLAMBDA_IMAGE` only takes effect on a branch or tag whose compose file already runs ethlambda. On an older one, the cycle runs that ref's consensus client and ignores `ETHLAMBDA_IMAGE`.
 
 Check progress later with `tmux attach -t sync` (detach with `Ctrl-b` then `d`).
 
@@ -182,23 +200,6 @@ See [L2 integration tests with a SP1 GPU prover](l2/sp1-gpu-integration-test.md)
 This one deploys the new version from scratch; the upgrade test above covers the
 path from the previous release. Keep both: a release can deploy cleanly and still
 fail to upgrade, and the reverse.
-
-#### Multiprover test (SP1 GPU + TDX)
-
-See [Multiprover test](l2/multiprover-test.md) for the full procedure. It runs across two hosts: the SP1 prover on `l2-gpu`, and the L1, deploy, sequencer and TDX prover VM on `ethrex-tdx-baremetal`, with the SP1 prover reaching the proof coordinator over the tailnet.
-
-The single-prover checks above each exercise one prover against an `OnChainProposer` that requires only that one. This is the only check where a batch must satisfy **two** provers before `lastVerifiedBatch` moves, which is the configuration a production rollup runs.
-
-Confirm on-chain that the deployment really requires both, rather than trusting the deploy flags — a batch verifying under a single-prover deployment would prove nothing:
-
-```bash
-rex call "$ETHREX_COMMITTER_ON_CHAIN_PROPOSER_ADDRESS" 'REQUIRE_SP1_PROOF()' "$L1_RPC"   # 0x..01
-rex call "$ETHREX_COMMITTER_ON_CHAIN_PROPOSER_ADDRESS" 'REQUIRE_TDX_PROOF()' "$L1_RPC"   # 0x..01
-```
-
-The check passes when `lastVerifiedBatch` advances past zero with both flags set.
-
-Run it with `ETHREX_TDX_DEV_MODE=false`, so the TDX quote is verified on chain by `verifyAndAttestOnChain` rather than trusted. That is the point of running on TDX hardware, and it is what CI cannot do — CI uses dev mode, where registration skips verification entirely. It needs two extra steps the runbook covers: pinning the verifier's expected measurements to the image being released, and loading this platform's TCB collateral, since the tool `ethrex` normally shells out to cannot serve a dev chain.
 
 ### Publish
 
@@ -229,27 +230,72 @@ Once the pre-release is created and you want to publish the release, go to the [
 
 4. Customize the release notes.
 
-    The auto-generated changelog lists every commit, but it doesn't tell operators what actually matters in this release. Above the auto-generated changelog, add a hand-written summary using [GitHub alerts](https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax#alerts). Pick boxes by what the operator needs to decide, in this order:
+    The pre-release notes are generated by CI. Turn them into the final notes in two passes, and save them in the same `Update release` edit that renames the tag (step 5): the assets move to the new tag's URLs at that moment, and links to the old tag return 404.
 
-    - `> [!IMPORTANT]` — **only** when the release carries critical security or correctness fixes. One line stating that upgrading is strongly recommended for all operators.
-    - `> [!WARNING]` — **only** when the upgrade can't be cleanly undone or carries a breaking change the operator must account for: a database schema migration you can't roll back from, a required resync, removed or renamed CLI flags / config options, changed defaults, breaking RPC/API changes, or new minimum requirements (disk, dependency, consensus-client version). State what changes and what the operator must do.
-    - `> [!NOTE]` — **always**. A **What's new** list of the highlights (new features, important fixes), plus a line saying whether a resync is needed (if not already covered above).
+    **Update the generated text**
 
-    Keep the space after `>` (`> [!NOTE]`, not `>[!NOTE]`) and leave a blank line between boxes so each renders separately. Drop the `[!IMPORTANT]` / `[!WARNING]` boxes when they don't apply — a routine release needs only the `[!NOTE]`.
+    - Remove the opening `[!NOTE]` banner that marks the release as a Release Candidate.
+    - Replace every `X.Y.Z-rc.W` with `X.Y.Z`. This covers the Docker image tags, the download links, the public key link and the comparison link.
+    - Keep `## Quick Upgrade`, `## Binaries, Images & Verification` and the collapsed `## Full Changelog` as generated.
+
+    **Add the curated sections**
+
+    The changelog lists commits, but it doesn't tell operators what matters in this release. Add these sections above `## Quick Upgrade`, in this order:
+
+    | Section | Content |
+    | --- | --- |
+    | Executive summary (one paragraph, no heading) | The headline change, and whether a resync or migration is required. |
+    | `## Upgrade Priority` | A table with the priority for each deployment and network, and the reason. Critical security or correctness fixes set the highest priority. |
+    | `## Before You Upgrade` | What the operator must know or do first, as alerts: migration or resync impact, rollback behavior and breaking changes. |
+    | `## Highlights` | The improvements users will notice, with measured numbers. |
+    | `## What Changed` | User-facing behavior, grouped by domain (Engine API, RPC, sync, storage, L2 and so on). |
+    | `## Ecosystem Compatibility & Known Limitations` | Supported consensus clients, networks and tooling versions, and known issues with their workarounds. |
+
+    In `## Before You Upgrade`, use [GitHub alerts](https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax#alerts):
+
+    - `> [!WARNING]` when the upgrade can't be cleanly undone or carries a breaking change: a database schema migration you can't roll back from, a required resync, removed or renamed CLI flags / config options, changed defaults, breaking RPC/API changes, or new minimum requirements (disk, dependency, consensus-client version). State what changes and what the operator must do.
+    - `> [!IMPORTANT]` for what the operator needs to plan the upgrade: the measured duration, downtime and disk use of a migration or resync, and whether rolling back to the previous version works.
+
+    Drop an alert that doesn't apply. If there is no migration, resync or breaking change, say so in one line, along with the rollback behavior. Keep the space after `>` (`> [!WARNING]`, not `>[!WARNING]`) and leave a blank line between alerts so each renders separately.
+
+    Take every number from a measurement of this release, and state the network and hardware it was measured on.
 
     ```markdown
-    > [!IMPORTANT]
-    > This release contains critical fixes. Upgrading is strongly recommended for all operators.
+    <Headline change in one or two sentences.> <Whether a resync or migration is required.>
+
+    ## Upgrade Priority
+
+    | Deployment | Network | Priority | Reason |
+    | --- | --- | --- | --- |
+    | L1 node | Mainnet | <priority> | <reason> |
+    | L1 node | Testnets | <priority> | <reason> |
+    | L2 | All | <priority> | <reason> |
+
+    ## Before You Upgrade
 
     > [!WARNING]
-    > This release changes the database schema; once you upgrade you can't roll back to a previous version. The migration runs automatically.
+    > **<Breaking change>**: <what changes>. <What the operator must do.>
 
-    > [!NOTE]
-    > **What's new**
-    > - <highlight>
-    > - <highlight>
-    >
-    > No resync is needed.
+    > [!IMPORTANT]
+    > - **Migration**: <what runs, and when>. It took <duration> and <disk> on <network and hardware>.
+    > - **Rollback**: <whether the previous version can open the upgraded database, and how to go back>.
+
+    ## Highlights
+
+    - **<Improvement>**: <before> to <after> on <network and hardware>.
+
+    ## What Changed
+
+    ### <Domain>
+
+    - <User-facing behavior that changed.>
+
+    ## Ecosystem Compatibility & Known Limitations
+
+    - **Consensus clients**: <clients and versions tested — e.g. ethlambda, Silver, Lighthouse, Prysm, Teku, Nimbus, Lodestar>.
+    - **Known limitations**: <issue and workaround>.
+
+    <!-- generated: Quick Upgrade, Binaries, Images & Verification, Full Changelog -->
     ```
 
 5. Set the release as the latest release (you will need to uncheck the pre-release first). And finally, click on `Update release`

@@ -29,8 +29,8 @@ const GAS_LIMIT: u64 = 1_000_000;
 /// Runs `run` on a VM whose transaction calls an existing account, and returns the addresses in
 /// the resulting BAL. A user transaction is a value transfer from a funded EOA at the given gas
 /// price (base fee equal to it, no tip). A system call is set up the way
-/// `generic_system_contract_levm` sets one up: from the system address, with no value, gas price
-/// zero and the BAL recorder in system-call mode.
+/// `generic_system_contract_levm` sets one up: from the system address, with no value, the
+/// block's base fee as gas price and the BAL recorder in system-call mode.
 fn bal_addresses(
     gas_price: u64,
     is_system_call: bool,
@@ -82,7 +82,7 @@ fn bal_addresses(
         prev_randao: Some(H256::zero()),
         chain_id: U256::from(1),
         base_fee_per_gas: U256::from(gas_price),
-        base_blob_fee_per_gas: U256::from(1),
+        base_blob_fee_per_gas: Some(U256::from(1)),
         gas_price: U256::from(gas_price),
         tx_max_priority_fee_per_gas: Some(U256::zero()),
         tx_max_fee_per_gas: Some(U256::from(gas_price)),
@@ -95,8 +95,8 @@ fn bal_addresses(
         value,
         data: Bytes::new(),
         gas_limit: GAS_LIMIT,
-        max_fee_per_gas: gas_price,
-        max_priority_fee_per_gas: 0,
+        max_fee_per_gas: U256::from(gas_price),
+        max_priority_fee_per_gas: U256::from(0u64),
         ..Default::default()
     });
 
@@ -154,7 +154,7 @@ fn coinbase_is_not_in_the_bal_of_a_system_call() {
     let coinbase = Address::from_low_u64_be(0xCCC);
     // finalize_execution returns before paying the coinbase for a system call, so pay_coinbase
     // is also called directly to cover its own system-call check.
-    let addresses = bal_addresses(0, true, |vm| {
+    let addresses = bal_addresses(1000, true, |vm| {
         execute_successfully(vm);
         pay_coinbase(vm, 0).expect("paying the coinbase succeeds");
     });

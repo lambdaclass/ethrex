@@ -1,5 +1,6 @@
 mod api;
 mod error;
+mod prover_input;
 mod store;
 mod store_db;
 

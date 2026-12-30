@@ -23,11 +23,10 @@ use crate::{
     gas_cost::{self},
     memory::calculate_memory_size,
     opcode_handlers::OpcodeHandler,
-    utils::{size_offset_to_usize, u256_to_usize, word_to_address},
+    utils::{address_to_word, size_offset_to_usize, u256_to_usize, word_to_address},
     vm::VM,
 };
-use ethrex_common::U256;
-use std::mem;
+use ethrex_common::{U256, utils::u256_from_big_endian_const};
 
 /// Implementation for the `ADDRESS` opcode.
 pub struct OpAddressHandler;
@@ -37,13 +36,9 @@ impl OpcodeHandler for OpAddressHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::ADDRESS)?;
 
-        #[expect(unsafe_code, reason = "safe")]
-        vm.current_call_frame.stack.push(U256(unsafe {
-            let mut bytes: [u8; 32] = [0; 32];
-            bytes[12..].copy_from_slice(&vm.current_call_frame.to.0);
-            bytes.reverse();
-            mem::transmute_copy::<[u8; 32], [u64; 4]>(&bytes)
-        }))?;
+        vm.current_call_frame
+            .stack
+            .push(address_to_word(vm.current_call_frame.to))?;
 
         Ok(OpcodeResult::Continue)
     }
@@ -55,13 +50,19 @@ impl OpcodeHandler for OpBalanceHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
         let address = word_to_address(vm.current_call_frame.stack.pop1()?);
-        vm.current_call_frame
-            .increase_consumed_gas(gas_cost::balance(
-                vm.substate.add_accessed_address(address),
-                vm.env.config.fork,
-            )?)?;
+        let is_cold = vm.substate.add_accessed_address(address);
+        if let Err(err) = vm
+            .current_call_frame
+            .increase_consumed_gas(gas_cost::balance(is_cold, vm.env.config.fork)?)
+        {
+            if is_cold {
+                vm.db.observe_cold_check(address);
+            }
+            return Err(err.into());
+        }
 
         // State access AFTER gas check passes
+        vm.db.observe_balance(address);
         let account_balance = vm.db.get_account(address)?.info.balance;
 
         // Record address touch for BAL (after gas check passes)
@@ -83,13 +84,9 @@ impl OpcodeHandler for OpOriginHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::ORIGIN)?;
 
-        #[expect(unsafe_code, reason = "safe")]
-        vm.current_call_frame.stack.push(U256(unsafe {
-            let mut bytes: [u8; 32] = [0; 32];
-            bytes[12..].copy_from_slice(&vm.env.origin.0);
-            bytes.reverse();
-            mem::transmute_copy::<[u8; 32], [u64; 4]>(&bytes)
-        }))?;
+        vm.current_call_frame
+            .stack
+            .push(address_to_word(vm.env.origin))?;
 
         Ok(OpcodeResult::Continue)
     }
@@ -117,13 +114,9 @@ impl OpcodeHandler for OpCallerHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::CALLER)?;
 
-        #[expect(unsafe_code, reason = "safe")]
-        vm.current_call_frame.stack.push(U256(unsafe {
-            let mut bytes: [u8; 32] = [0; 32];
-            bytes[12..].copy_from_slice(&vm.current_call_frame.msg_sender.0);
-            bytes.reverse();
-            mem::transmute_copy::<[u8; 32], [u64; 4]>(&bytes)
-        }))?;
+        vm.current_call_frame
+            .stack
+            .push(address_to_word(vm.current_call_frame.msg_sender))?;
 
         Ok(OpcodeResult::Continue)
     }
@@ -153,11 +146,12 @@ impl OpcodeHandler for OpCallDataLoadHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::CALLDATALOAD)?;
 
-        let value = match usize::try_from(vm.current_call_frame.stack.pop1()?) {
+        let slot = vm.current_call_frame.stack.top_mut()?;
+        let value = match usize::try_from(*slot) {
             Ok(offset) => vm.current_call_frame.calldata.load_word(offset)?,
             Err(_) => U256::zero(),
         };
-        vm.current_call_frame.stack.push(value)?;
+        *slot = value;
 
         Ok(OpcodeResult::Continue)
     }
@@ -267,11 +261,16 @@ impl OpcodeHandler for OpExtCodeSizeHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
         let address = word_to_address(vm.current_call_frame.stack.pop1()?);
-        vm.current_call_frame
-            .increase_consumed_gas(gas_cost::extcodesize(
-                vm.substate.add_accessed_address(address),
-                vm.env.config.fork,
-            )?)?;
+        let is_cold = vm.substate.add_accessed_address(address);
+        if let Err(err) = vm
+            .current_call_frame
+            .increase_consumed_gas(gas_cost::extcodesize(is_cold, vm.env.config.fork)?)
+        {
+            if is_cold {
+                vm.db.observe_cold_check(address);
+            }
+            return Err(err.into());
+        }
 
         // EIP-8141 mempool validation-trace: EXTCODESIZE target must exist and
         // not be EIP-7702-delegated (sender exempt).
@@ -303,14 +302,22 @@ impl OpcodeHandler for OpExtCodeCopyHandler {
         let (len, dst_offset) = size_offset_to_usize(len, dst_offset)?;
         let src_offset = u256_to_usize(src_offset).unwrap_or(usize::MAX);
 
-        vm.current_call_frame
+        let is_cold = vm.substate.add_accessed_address(address);
+        if let Err(err) = vm
+            .current_call_frame
             .increase_consumed_gas(gas_cost::extcodecopy(
                 len,
                 calculate_memory_size(dst_offset, len)?,
                 vm.current_call_frame.memory.len(),
-                vm.substate.add_accessed_address(address),
+                is_cold,
                 vm.env.config.fork,
-            )?)?;
+            )?)
+        {
+            if is_cold {
+                vm.db.observe_cold_check(address);
+            }
+            return Err(err.into());
+        }
 
         // Record address touch for BAL (after gas check passes)
         if let Some(recorder) = vm.db.bal_recorder.as_mut() {
@@ -354,11 +361,16 @@ impl OpcodeHandler for OpExtCodeHashHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
         let address = word_to_address(vm.current_call_frame.stack.pop1()?);
-        vm.current_call_frame
-            .increase_consumed_gas(gas_cost::extcodehash(
-                vm.substate.add_accessed_address(address),
-                vm.env.config.fork,
-            )?)?;
+        let is_cold = vm.substate.add_accessed_address(address);
+        if let Err(err) = vm
+            .current_call_frame
+            .increase_consumed_gas(gas_cost::extcodehash(is_cold, vm.env.config.fork)?)
+        {
+            if is_cold {
+                vm.db.observe_cold_check(address);
+            }
+            return Err(err.into());
+        }
 
         // EIP-8141 mempool validation-trace: EXTCODEHASH target must exist and
         // not be EIP-7702-delegated (sender exempt).
@@ -378,12 +390,9 @@ impl OpcodeHandler for OpExtCodeHashHandler {
         if account_is_empty {
             vm.current_call_frame.stack.push_zero()?;
         } else {
-            #[expect(unsafe_code, reason = "safe")]
-            vm.current_call_frame.stack.push(U256(unsafe {
-                let mut bytes = account_code_hash;
-                bytes.reverse();
-                mem::transmute_copy::<[u8; 32], [u64; 4]>(&bytes)
-            }))?;
+            vm.current_call_frame
+                .stack
+                .push(u256_from_big_endian_const(account_code_hash))?;
         }
 
         Ok(OpcodeResult::Continue)
@@ -422,11 +431,11 @@ impl OpcodeHandler for OpReturnDataCopyHandler {
                 len,
             )?)?;
 
-        #[expect(
-            clippy::arithmetic_side_effects,
-            reason = "src_offset and len are validated by memory expansion"
-        )]
-        if src_offset + len > vm.current_call_frame.sub_return_data.len() {
+        if !return_data_slice_in_bounds(
+            src_offset,
+            len,
+            vm.current_call_frame.sub_return_data.len(),
+        ) {
             return Err(ExceptionalHalt::OutOfBounds.into());
         }
 
@@ -451,5 +460,162 @@ impl OpcodeHandler for OpReturnDataCopyHandler {
         }
 
         Ok(OpcodeResult::Continue)
+    }
+}
+
+/// Whether the `len` bytes of return data starting at `src_offset` lie within the
+/// `return_data_len` bytes of return data. Memory expansion bounds `dst_offset + len`, not
+/// `src_offset + len`: with both up to `u32::MAX`, the sum overflows a 32-bit `usize`, so
+/// an overflow is out of bounds too.
+#[inline]
+pub(crate) fn return_data_slice_in_bounds(
+    src_offset: usize,
+    len: usize,
+    return_data_len: usize,
+) -> bool {
+    src_offset
+        .checked_add(len)
+        .is_some_and(|end| end <= return_data_len)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::as_conversions)]
+
+    use super::return_data_slice_in_bounds;
+    use crate::{
+        Environment,
+        db::{Database, gen_db::GeneralizedDatabase},
+        errors::{DatabaseError, ExceptionalHalt, TxResult, VMError},
+        tracing::LevmCallTracer,
+        vm::{VM, VMType},
+    };
+    use bytes::Bytes;
+    use ethrex_common::{
+        Address, H256, U256,
+        types::{
+            AccountState, ChainConfig, Code, CodeMetadata, EIP1559Transaction, Fork, Transaction,
+            TxKind,
+        },
+    };
+    use std::sync::Arc;
+
+    const SENDER: u64 = 0x1001;
+    const TARGET: u64 = 0x2002;
+
+    struct OneContractDb {
+        code: Code,
+    }
+
+    impl Database for OneContractDb {
+        fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+            if address == Address::from_low_u64_be(SENDER) {
+                return Ok(AccountState {
+                    balance: U256::from(10u64).pow(U256::from(18)),
+                    ..Default::default()
+                });
+            }
+            if address == Address::from_low_u64_be(TARGET) {
+                return Ok(AccountState {
+                    nonce: 1,
+                    code_hash: self.code.hash,
+                    ..Default::default()
+                });
+            }
+            Ok(AccountState::default())
+        }
+        fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+            Ok(U256::zero())
+        }
+        fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+            Ok(H256::zero())
+        }
+        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+            Ok(ChainConfig::default())
+        }
+        fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+            if code_hash == self.code.hash {
+                return Ok(self.code.clone());
+            }
+            Ok(Code::default())
+        }
+        fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+            let length = if code_hash == self.code.hash {
+                self.code.len() as u64
+            } else {
+                0
+            };
+            Ok(CodeMetadata { length })
+        }
+    }
+
+    /// Runs `bytecode` as the code of the called account and returns the outcome.
+    fn run(bytecode: &[u8]) -> TxResult {
+        let gas_limit = 100_000;
+        let mut db = GeneralizedDatabase::new(Arc::new(OneContractDb {
+            code: Code::from_bytecode(
+                Bytes::copy_from_slice(bytecode),
+                ethrex_crypto::native_crypto(),
+            ),
+        }));
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: 1,
+            max_fee_per_gas: U256::from(1),
+            gas_limit,
+            to: TxKind::Call(Address::from_low_u64_be(TARGET)),
+            ..Default::default()
+        });
+        let mut env = Environment {
+            origin: Address::from_low_u64_be(SENDER),
+            gas_limit,
+            block_gas_limit: 30_000_000,
+            chain_id: U256::from(1),
+            base_fee_per_gas: U256::from(1),
+            tx_max_fee_per_gas: Some(U256::from(1)),
+            gas_price: U256::from(1),
+            ..Default::default()
+        };
+        env.config.fork = Fork::Prague;
+        let mut vm = VM::new(
+            env,
+            &mut db,
+            &tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )
+        .expect("the transaction is valid");
+        vm.execute().expect("the transaction executes").result
+    }
+
+    /// `execution-specs` (`vm/instructions/environment.py`, `returndatacopy`) checks
+    /// `Uint(return_data_start_position) + Uint(size) > ulen(evm.return_data)` in
+    /// arbitrary precision. The largest offset the interpreter accepts, `u32::MAX`,
+    /// plus a one-byte copy overflows a 32-bit `usize` (as in 32-bit zkVM guests),
+    /// so the bound must hold without wrapping on every target.
+    #[test]
+    fn returndatacopy_past_return_data_at_max_offset_halts_out_of_bounds() {
+        // PUSH1 1 (size), PUSH4 0xffffffff (offset in return data), PUSH0 (memory offset),
+        // RETURNDATACOPY, STOP. The return data is empty: no call was made.
+        let bytecode = [0x60, 0x01, 0x63, 0xff, 0xff, 0xff, 0xff, 0x5f, 0x3e, 0x00];
+
+        assert_eq!(
+            run(&bytecode),
+            TxResult::Revert(VMError::ExceptionalHalt(ExceptionalHalt::OutOfBounds))
+        );
+    }
+
+    /// The opcode test above cannot overflow a 64-bit `usize`, because the interpreter
+    /// caps both operands at `u32::MAX`. The bound itself takes `usize` arguments, so
+    /// this checks on every host that `usize::MAX + 1` does not wrap to 0 and pass, even
+    /// against non-empty return data.
+    #[test]
+    fn returndatacopy_bounds_check_rejects_usize_overflow() {
+        assert!(!return_data_slice_in_bounds(usize::MAX, 1, 32));
+        assert!(!return_data_slice_in_bounds(usize::MAX, 1, 0));
+        assert!(return_data_slice_in_bounds(0, 32, 32));
+        assert!(!return_data_slice_in_bounds(1, 32, 32));
+        assert!(return_data_slice_in_bounds(32, 0, 32));
     }
 }

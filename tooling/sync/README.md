@@ -113,6 +113,16 @@ make multisync-loop-auto MULTISYNC_BUILD_PROFILE=release
 | `MULTISYNC_BUILD_PROFILE` | `release-with-debug-assertions` | Cargo build profile |
 | `MULTISYNC_LOCAL_IMAGE` | `ethrex-local:multisync` | Docker image tag |
 | `MULTISYNC_NETWORKS` | `hoodi,sepolia,mainnet` | Networks to sync |
+| `ETHLAMBDA_IMAGE` | `ghcr.io/lambdaclass/ethlambda:latest` | Consensus client image for every network |
+| `ETHLAMBDA_PULL_POLICY` | `always` | Pull policy for the consensus client image |
+
+`ETHLAMBDA_IMAGE` and `ETHLAMBDA_PULL_POLICY` have their defaults in `docker-compose.multisync.yaml`, not the Makefile. Set them in one place only. `docker_monitor.py` loads `.env` over its environment, so a value in `.env` overrides one given on the make command line for every cycle the monitor starts.
+
+To pair the ethrex under test with a specific ethlambda release or release candidate:
+
+```bash
+make multisync-loop-auto MULTISYNC_BRANCH=release/vX.Y.Z ETHLAMBDA_IMAGE=ghcr.io/lambdaclass/ethlambda:A.B.C-rc.N
+```
 
 **Run count persistence:** The run count is persisted across restarts by reading from the history log. If run #5 fails and you restart, the next run will be #6.
 
@@ -134,7 +144,7 @@ make multisync-run
 
 ### Docker Compose Setup
 
-The `docker-compose.multisync.yaml` file defines services for each network with isolated volumes. The named networks use Lighthouse as the consensus client with checkpoint sync; plataberget uses a Glamsterdam-capable Lodestar (see below).
+The `docker-compose.multisync.yaml` file defines services for each network with isolated volumes. Every network uses [ethlambda](https://github.com/lambdaclass/ethlambda) (`ethlambda beacon`) as the consensus client, with checkpoint sync and the network selected by its built-in `--network` name. The image is `ETHLAMBDA_IMAGE` (default `ghcr.io/lambdaclass/ethlambda:latest`).
 
 Host port mapping:
 - **hoodi**: `localhost:8545`
@@ -145,10 +155,7 @@ Host port mapping:
 
 #### Platåberget
 
-[Platåberget](https://plataberget.dev/) is the public Glamsterdam testnet, run on the glamsterdam-devnet-8 spec. Its services differ from the named networks in two ways:
-
-- The consensus client is `ethpandaops/prysm-beacon-chain:glamsterdam-devnet-8` — stock Lighthouse cannot load the gloas fork config, and Lodestar range sync wedges whenever its first finalized batch contains an ePBS empty-payload slot ([ChainSafe/lodestar#9937](https://github.com/ChainSafe/lodestar/pull/9937)), which would fail cycles as ethrex block stalls. Prysm is also the pairing the EF runs with ethrex on this network; revisit once the fix ships in the glamsterdam image.
-- The network is addressed by config files, not a `--network` name on the CL side: a `setup-config-plataberget` service downloads `config.yaml`, `genesis.ssz`, bootstrap ENRs, and the deposit-contract metadata from [ethpandaops/glamsterdam-devnets](https://github.com/ethpandaops/glamsterdam-devnets/tree/master/network-configs/devnet-8/metadata) into a shared volume once (re-fetched after `multisync-clean`).
+[Platåberget](https://plataberget.dev/) is the public Glamsterdam testnet, run on the glamsterdam-devnet-8 spec. ethlambda ships its config built in (`--network plataberget`), so its services look like those of the named networks.
 
 The instance snap-syncs like the rest of the matrix (multisync validates snap sync; full-sync coverage belongs to the fullsync-bench tooling). It is not in the default network set; opt in explicitly:
 
@@ -156,7 +163,7 @@ The instance snap-syncs like the rest of the matrix (multisync validates snap sy
 make multisync-loop MULTISYNC_NETWORKS=plataberget
 ```
 
-Note the CL image tag is rebuilt by ethPandaOps as the devnet spec evolves; a failing plataberget matrix entry can mean the image moved, not that ethrex regressed.
+Note the network's config is compiled into the ethlambda image; after a respin or a move to a newer devnet spec, a failing plataberget matrix entry can mean that config is out of date, not that ethrex regressed.
 
 ### Environment Variables
 
@@ -208,7 +215,7 @@ multisync_logs/
 └── run_YYYYMMDD_HHMMSS/     # Per-run folder
     ├── summary.txt          # Run summary
     ├── ethrex-hoodi.log     # Ethrex logs per network
-    ├── consensus-hoodi.log  # Lighthouse logs per network
+    ├── consensus-hoodi.log  # ethlambda logs per network
     └── ...
 ```
 

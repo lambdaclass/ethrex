@@ -122,7 +122,7 @@ fn environment() -> Environment {
         slot_number: U256::zero(),
         chain_id: U256::from(1),
         base_fee_per_gas: U256::from(1),
-        base_blob_fee_per_gas: U256::from(1),
+        base_blob_fee_per_gas: Some(U256::from(1)),
         gas_price: U256::from(1),
         block_excess_blob_gas: None,
         block_blob_gas_used: None,
@@ -149,7 +149,7 @@ fn transaction() -> Transaction {
     Transaction::EIP1559Transaction(EIP1559Transaction {
         to: TxKind::Call(Address::from_low_u64_be(CALLER)),
         gas_limit: GAS_LIMIT,
-        max_fee_per_gas: 1,
+        max_fee_per_gas: U256::from(1u64),
         ..Default::default()
     })
 }
@@ -382,7 +382,10 @@ fn a_callee_that_fails_with_an_error_does_not_keep_the_pooled_memory_buffer() {
 
     let result = vm.execute();
     assert!(
-        matches!(result, Err(VMError::Internal(InternalError::Database(_)))),
+        matches!(
+            result,
+            Err(VMError::Internal(ref e)) if matches!(e.as_ref(), InternalError::Database(_))
+        ),
         "{result:?}"
     );
     vm.reclaim_into(&mut stack_pool, &mut memory_pool, &mut initcode_pool);

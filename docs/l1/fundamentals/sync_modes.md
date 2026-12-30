@@ -25,6 +25,10 @@ pre-Amsterdam, or when BAL validation fails.
 Implementation notes and known gaps are in
 [snap/2 internals](../../internal/l1/snap_v2.md).
 
+## Witness sync (Instant Sync Stage 1)
+
+Witness mode (`--syncmode witness`) enables the Stage 1 stateless witness verification coordinator alongside background Snap Sync and coherent handoff to local storage. Stage 1 requires an in-process witness producer (`WitnessSyncCoordinator::validate_and_apply_witness_block`); standalone `--syncmode witness` without an attached witness producer operates through background Snap Sync until automatic network witness ingress lands in Stage 2. See [Instant Sync](../running/instant_sync.md) for details.
+
 ## Historical chain backfill
 
 A snap-synced node keeps only block **headers** below the sync pivot, so

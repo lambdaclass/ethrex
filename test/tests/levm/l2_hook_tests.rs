@@ -157,7 +157,7 @@ fn non_privileged_l2_env(
         prev_randao: Some(H256::zero()),
         chain_id: U256::from(1),
         base_fee_per_gas: U256::from(base_fee_per_gas),
-        base_blob_fee_per_gas: U256::from(1),
+        base_blob_fee_per_gas: Some(U256::from(1)),
         gas_price: U256::from(gas_price),
         tx_max_priority_fee_per_gas: Some(U256::from(gas_price.saturating_sub(base_fee_per_gas))),
         tx_max_fee_per_gas: Some(U256::from(gas_price)),
@@ -224,7 +224,7 @@ fn fee_token_storage_rolled_back_on_validation_failure() {
         slot_number: U256::zero(),
         chain_id: U256::from(1),
         base_fee_per_gas: U256::from(gas_price),
-        base_blob_fee_per_gas: U256::from(1),
+        base_blob_fee_per_gas: Some(U256::from(1)),
         gas_price: U256::from(gas_price),
         block_excess_blob_gas: None,
         block_blob_gas_used: None,
@@ -257,8 +257,8 @@ fn fee_token_storage_rolled_back_on_validation_failure() {
         value: U256::zero(),
         data: Bytes::new(),
         gas_limit,
-        max_fee_per_gas: gas_price,
-        max_priority_fee_per_gas: 2000, // > max_fee_per_gas → will fail validation
+        max_fee_per_gas: U256::from(gas_price),
+        max_priority_fee_per_gas: U256::from(2000u64), // > max_fee_per_gas → will fail validation
         ..Default::default()
     });
 
@@ -344,8 +344,8 @@ fn finalize_mutation_failure_reverts_all_changes() {
         value: U256::zero(),
         data: Bytes::new(),
         gas_limit,
-        max_fee_per_gas: gas_price,
-        max_priority_fee_per_gas: gas_price - base_fee_per_gas,
+        max_fee_per_gas: U256::from(gas_price),
+        max_priority_fee_per_gas: U256::from(gas_price - base_fee_per_gas),
         ..Default::default()
     });
 
@@ -439,7 +439,7 @@ fn fee_token_revert_during_finalize_triggers_rollback() {
         slot_number: U256::zero(),
         chain_id: U256::from(1),
         base_fee_per_gas: U256::from(base_fee_per_gas),
-        base_blob_fee_per_gas: U256::from(1),
+        base_blob_fee_per_gas: Some(U256::from(1)),
         gas_price: U256::from(gas_price),
         block_excess_blob_gas: None,
         block_blob_gas_used: None,
@@ -471,8 +471,8 @@ fn fee_token_revert_during_finalize_triggers_rollback() {
         value: tx_value,
         data: Bytes::new(),
         gas_limit,
-        max_fee_per_gas: gas_price,
-        max_priority_fee_per_gas: gas_price - base_fee_per_gas,
+        max_fee_per_gas: U256::from(gas_price),
+        max_priority_fee_per_gas: U256::from(gas_price - base_fee_per_gas),
         ..Default::default()
     });
 
@@ -553,7 +553,7 @@ fn privileged_tx_intrinsic_gas_failure_preserves_sender_balance() {
         slot_number: U256::zero(),
         chain_id: U256::from(1),
         base_fee_per_gas: U256::from(1000),
-        base_blob_fee_per_gas: U256::from(1),
+        base_blob_fee_per_gas: Some(U256::from(1)),
         gas_price: U256::from(1000),
         block_excess_blob_gas: None,
         block_blob_gas_used: None,
@@ -707,8 +707,8 @@ fn undo_last_transaction_restores_storage_slots() {
     let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 1,
         nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: gas_price,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(gas_price),
         gas_limit,
         to: TxKind::Call(contract),
         value: U256::zero(),

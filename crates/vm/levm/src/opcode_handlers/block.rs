@@ -17,7 +17,7 @@ use std::mem;
 
 use crate::{
     constants::LAST_AVAILABLE_BLOCK_LIMIT,
-    errors::{OpcodeResult, VMError},
+    errors::{InternalError, OpcodeResult, VMError},
     gas_cost,
     opcode_handlers::OpcodeHandler,
     utils::*,
@@ -69,6 +69,9 @@ impl OpcodeHandler for OpCoinbaseHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::COINBASE)?;
 
+        if let Some(reads) = vm.db.tx_reads.as_mut() {
+            reads.env.used_coinbase = true;
+        }
         vm.current_call_frame
             .stack
             .push(address_to_word(vm.env.coinbase))?;
@@ -85,6 +88,9 @@ impl OpcodeHandler for OpTimestampHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::TIMESTAMP)?;
 
+        if let Some(reads) = vm.db.tx_reads.as_mut() {
+            reads.env.used_timestamp = true;
+        }
         vm.current_call_frame.stack.push(vm.env.timestamp.into())?;
 
         Ok(OpcodeResult::Continue)
@@ -115,6 +121,9 @@ impl OpcodeHandler for OpPrevRandaoHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::PREVRANDAO)?;
 
+        if let Some(reads) = vm.db.tx_reads.as_mut() {
+            reads.env.used_prevrandao = true;
+        }
         // After Paris, `PREVRANDAO` is the prev_randao (or current_random) field.
         // Source: https://eips.ethereum.org/EIPS/eip-4399
         #[expect(unsafe_code, reason = "safe")]
@@ -136,6 +145,9 @@ impl OpcodeHandler for OpGasLimitHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::GASLIMIT)?;
 
+        if let Some(reads) = vm.db.tx_reads.as_mut() {
+            reads.env.used_gaslimit = true;
+        }
         vm.current_call_frame
             .stack
             .push(vm.env.block_gas_limit.into())?;
@@ -167,6 +179,7 @@ impl OpcodeHandler for OpSelfBalanceHandler {
             .increase_consumed_gas(gas_cost::SELFBALANCE)?;
 
         let address = vm.current_call_frame.to;
+        vm.db.observe_balance(address);
         let balance = vm.db.get_account(address)?.info.balance;
 
         // Record address touch for BAL per EIP-7928
@@ -232,9 +245,13 @@ impl OpcodeHandler for OpBlobBaseFeeHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::BLOBBASEFEE)?;
 
-        vm.current_call_frame
-            .stack
-            .push(vm.env.base_blob_fee_per_gas)?;
+        // A fee past 256 bits is no exceptional halt: it ends the block, as in the spec, where
+        // its conversion to a word raises. That is before the push, so on a full stack too.
+        let fee = vm
+            .env
+            .base_blob_fee_per_gas
+            .ok_or(InternalError::Overflow)?;
+        vm.current_call_frame.stack.push(fee)?;
 
         Ok(OpcodeResult::Continue)
     }

@@ -1,22 +1,23 @@
 use crate::{
-    cli::{DB_ETHREX_DEV_L1, DB_ETHREX_DEV_L2, remove_db},
-    initializers::{init_l1, init_store, init_tracing},
+    cli::remove_db_l2_guarded,
+    initializers::{init_l1, init_tracing},
     l2::{
         self,
         deployer::{DeployerOptions, deploy_l1_contracts},
+        initializers::{ROLLUP_STORE_ENGINE, check_rollup_store_outlives_a_restart},
         options::{Options, ProverClientOptions, parse_signer},
     },
     utils::{self, default_datadir, init_datadir, parse_private_key},
 };
 use bytes::Bytes;
-use clap::{FromArgMatches, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 use ethrex_blockchain::{
     Blockchain, BlockchainOptions, BlockchainType, L2Config, fork_choice::apply_fork_choice,
 };
 use ethrex_common::{
-    Address, U256,
+    Address, H256, U256,
     types::{
-        BYTES_PER_BLOB, Block, blobs_bundle, bytes_from_blob, fee_config::FeeConfig,
+        BYTES_PER_BLOB, Block, BlockHeader, blobs_bundle, bytes_from_blob, fee_config::FeeConfig,
         normalize_legacy_withdrawals,
     },
 };
@@ -31,7 +32,7 @@ use ethrex_rpc::{
 };
 use ethrex_storage::{EngineType, Store};
 use ethrex_storage_rollup::StoreRollup;
-use eyre::OptionExt;
+use eyre::{OptionExt, WrapErr as _};
 use itertools::Itertools;
 use reqwest::Url;
 use secp256k1::{PublicKey, SecretKey};
@@ -40,7 +41,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tracing::{debug, info};
+use tracing::info;
 
 // Compile-time check to ensure that at least one of the database features is enabled.
 #[cfg(not(feature = "rocksdb"))]
@@ -61,38 +62,109 @@ pub struct L2Command {
 }
 
 impl L2Command {
-    pub async fn run(self) -> eyre::Result<()> {
+    pub async fn run(
+        self,
+        root_backend: Option<crate::cli::StorageBackendArg>,
+    ) -> eyre::Result<()> {
         if let Some(cmd) = self.command {
-            return cmd.run().await;
+            return cmd.run(root_backend).await;
         }
-        let mut app = clap::Command::new("init");
-        app = <Options as clap::Args>::augment_args(app);
+        let mut l2_options = self.opts.unwrap_or_default();
+        crate::config::validate_effective_options(&l2_options.node_opts)?;
+        // `CLI::parse_with_config` already resolved nested-CLI > root-CLI > env precedence into
+        // `l2_options.node_opts.storage_backend`; fall back to `root_backend` for direct callers.
+        let effective_cli_backend = l2_options.node_opts.storage_backend.or(root_backend);
+        l2_options.node_opts.storage_backend = effective_cli_backend;
 
-        let args = std::env::args().skip(2).collect::<Vec<_>>();
-        let args_with_program = std::iter::once("init".to_string())
-            .chain(args.into_iter())
-            .collect::<Vec<_>>();
+        // Validate L2 backend compatibility (with strict CLI > env precedence and datadir layout
+        // inspection) BEFORE tracing/log-dir creation or dev-mode `remove_db` so unsupported
+        // `ethrexdb`/`ethrexdb-pure` selections always fail cleanly with zero side effects.
+        crate::l2::initializers::validate_l2_storage_backend_and_datadir(
+            effective_cli_backend,
+            Some(&l2_options.node_opts.datadir),
+            "L2",
+        )?;
+        let (log_filter_handler, _guard) = l2::init_tracing(&l2_options);
 
-        let matches = app.try_get_matches_from(args_with_program)?;
-        let init_options = Options::from_arg_matches(&matches)?;
-        let (log_filter_handler, _guard) = l2::init_tracing(&init_options);
-        let mut l2_options = init_options;
-
+        // The same goes for an L2 that would lose its rollup store in a restart. The node checks this
+        // too, but dev mode removes databases and starts an L1 before that. Its L2 has the datadir of
+        // its default options, and not the one of the arguments.
         if l2_options.node_opts.dev {
+            let datadir = crate::cli::Options::default_l2().datadir;
+            check_rollup_store_outlives_a_restart(&datadir, ROLLUP_STORE_ENGINE)
+                .wrap_err("Dev mode always stores the L2 chain on disk")?;
+        } else {
+            let datadir = &l2_options.node_opts.datadir;
+            check_rollup_store_outlives_a_restart(datadir, ROLLUP_STORE_ENGINE)?;
+        }
+
+        // Keep any embedded L1 handle (including its `DatadirLock`) alive for the entire L2
+        // process lifetime rather than dropping it at the end of the dev-mode block.
+        let mut _embedded_l1_handle = None;
+        if l2_options.node_opts.dev {
+            let mut l1_default_opts = crate::cli::Options::default_l1();
+            // Propagate the resolved CLI backend override into the embedded L1 node so an
+            // explicit `--storage-backend rocksdb` overriding `ETHREX_STORAGE_BACKEND=ethrexdb`
+            // is honored consistently on non-`ethrexdb` builds too!
+            l1_default_opts.storage_backend = effective_cli_backend;
+            let l2_default_opts = crate::cli::Options::default_l2();
+            let l1_effective_datadir = crate::cli::compute_effective_datadir(
+                &l1_default_opts.datadir,
+                &crate::initializers::get_network(&l1_default_opts),
+                l1_default_opts.dev,
+            );
+            let l2_effective_datadir = crate::cli::compute_effective_datadir(
+                &l2_default_opts.datadir,
+                &crate::initializers::get_network(&l2_default_opts),
+                l2_default_opts.dev,
+            );
+            // Deduplicate and sort ALL dev-mode cleanup targets deterministically, acquire
+            // exclusive datadir locks across ALL existing targets first, validate every target
+            // under ownership (refusing any EthrexDB / pure-Rust / interrupted-marker datadir),
+            // and ONLY THEN wipe them.
+            let unique_targets: std::collections::BTreeSet<PathBuf> = [
+                l1_default_opts.datadir.clone(),
+                l1_effective_datadir.clone(),
+                l2_default_opts.datadir.clone(),
+                l2_effective_datadir.clone(),
+            ]
+            .into_iter()
+            .collect();
+            let mut held_guards = Vec::new();
+            for target_dir in &unique_targets {
+                if !crate::utils::is_memory_datadir(target_dir)
+                    && ethrex_storage::verify_dir_path_no_symlink(target_dir)?
+                {
+                    let lock = crate::labs_self_heal::DatadirLock::try_acquire(target_dir)?;
+                    crate::l2::initializers::validate_l2_storage_backend_and_datadir(
+                        effective_cli_backend,
+                        Some(target_dir),
+                        "L2",
+                    )?;
+                    let native_lock = crate::labs_self_heal::preflight_explicit_removedb(&lock)?;
+                    held_guards.push((lock, native_lock));
+                }
+            }
             println!("Removing L1 and L2 databases...");
-            remove_db(DB_ETHREX_DEV_L1.as_ref(), true);
-            remove_db(DB_ETHREX_DEV_L2.as_ref(), true);
+            for (lock, guards) in held_guards {
+                crate::labs_self_heal::wipe_db_state_for_explicit_removedb_with_guards(
+                    &lock, guards,
+                )
+                .map_err(|e| {
+                    eyre::eyre!(
+                        "Failed to remove database state at {}: {e}",
+                        lock.datadir().display()
+                    )
+                })?;
+            }
             println!("Initializing L1");
-            init_l1(
-                crate::cli::Options::default_l1(),
-                log_filter_handler.clone(),
-            )
-            .await?;
+            _embedded_l1_handle = Some(init_l1(l1_default_opts, log_filter_handler.clone()).await?);
             println!("Deploying contracts...");
             let contract_addresses =
                 l2::deployer::deploy_l1_contracts(l2::deployer::DeployerOptions::default()).await?;
 
-            l2_options.node_opts = crate::cli::Options::default_l2();
+            l2_options.node_opts = l2_default_opts;
+            l2_options.node_opts.storage_backend = effective_cli_backend;
             l2_options.populate_with_defaults();
             l2_options
                 .sequencer_opts
@@ -162,8 +234,17 @@ pub enum Command {
     },
     #[command(about = "Reverts unverified batches.")]
     RevertBatch {
-        #[arg(help = "ID of the batch to revert. This and all following batches will be removed.")]
+        #[arg(
+            help = "ID of a batch of the rollup store. The ones after it are removed from there, and it is kept. If a sequencer signer is given, it and all the following ones are reverted on L1."
+        )]
         batch: u64,
+        #[arg(
+            long = "local-only",
+            default_value_t = false,
+            help = "Only revert the databases of this node. Nothing is sent to L1, even if there is a signer in the options or in the environment.",
+            conflicts_with = "pause_contracts"
+        )]
+        local_only: bool,
         #[arg(
             long = "datadir",
             value_name = "DATABASE_DIRECTORY",
@@ -186,8 +267,11 @@ pub enum Command {
             help = "URL of the L1 RPC"
         )]
         rpc_url: Url,
-        #[arg(help = "The address of the OnChainProposer contract")]
-        contract_address: Address,
+        #[arg(
+            help = "The address of the OnChainProposer contract",
+            required_unless_present = "local_only"
+        )]
+        contract_address: Option<Address>,
         #[arg(
             long,
             value_parser = parse_private_key,
@@ -250,7 +334,7 @@ pub enum Command {
         sequencer_remote_signer_public_key: Option<PublicKey>,
         #[arg(
             default_value_t = false,
-            help = "If enabled the command will also delete the blocks from the Blockchain database",
+            help = "If enabled the command will also delete the blocks after the batch from the Blockchain database. The rollup store has to have the hash of the last block of the batch, which it doesn't for the batches that came from peers or were sealed by old releases. If the command is interrupted, run it again: with --local-only if the batches were already reverted on L1.",
             long = "delete-blocks",
             requires = "network"
         )]
@@ -282,7 +366,37 @@ pub enum Command {
 }
 
 impl Command {
-    pub async fn run(self) -> eyre::Result<()> {
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
+    pub async fn run(
+        self,
+        root_backend: Option<crate::cli::StorageBackendArg>,
+    ) -> eyre::Result<()> {
+        // Validate L2 backend & datadir layout BEFORE initializing tracing or touching disk.
+        match &self {
+            Self::RemoveDB { datadir, .. } => {
+                crate::l2::initializers::validate_l2_storage_backend_and_datadir(
+                    root_backend,
+                    Some(datadir),
+                    "L2",
+                )?;
+            }
+            Command::Reconstruct { store_path, .. } => {
+                crate::l2::initializers::validate_l2_storage_backend_and_datadir(
+                    root_backend,
+                    Some(store_path),
+                    "L2",
+                )?;
+            }
+            Command::RevertBatch { .. } => {
+                crate::l2::initializers::validate_l2_storage_backend_and_datadir(
+                    root_backend,
+                    None,
+                    "L2",
+                )?;
+            }
+            _ => {}
+        }
+
         match &self {
             Command::Prover {
                 prover_client_options,
@@ -298,7 +412,7 @@ impl Command {
                 prover_client_options,
             } => ethrex_l2_prover::init_client(prover_client_options.into()).await,
             Self::RemoveDB { datadir, force } => {
-                remove_db(&datadir, force);
+                remove_db_l2_guarded(&datadir, force, root_backend)?;
             }
             Command::BlobsSaver {
                 l1_eth_rpc,
@@ -388,6 +502,11 @@ impl Command {
                 store_path,
                 osaka_activated,
             } => {
+                crate::l2::initializers::validate_l2_storage_backend_and_datadir(
+                    root_backend,
+                    Some(&store_path),
+                    "L2",
+                )?;
                 #[cfg(feature = "rocksdb")]
                 let store_type = EngineType::RocksDB;
 
@@ -395,6 +514,20 @@ impl Command {
                 let rollup_store_type = ethrex_storage_rollup::EngineTypeRollup::SQL;
                 #[cfg(not(feature = "l2-sql"))]
                 let rollup_store_type = ethrex_storage_rollup::EngineTypeRollup::InMemory;
+
+                // Acquire exclusive datadir lock whenever any selected store is persistent
+                // (RocksDB or SQL rollup store, or any non-memory path).
+                let _datadir_lock = if cfg!(feature = "rocksdb")
+                    || cfg!(feature = "l2-sql")
+                    || !crate::utils::is_memory_datadir(&store_path)
+                {
+                    init_datadir(&store_path);
+                    Some(crate::labs_self_heal::DatadirLock::try_acquire(
+                        &store_path,
+                    )?)
+                } else {
+                    None
+                };
 
                 // Init stores
                 let store = Store::new_from_genesis(
@@ -411,8 +544,7 @@ impl Command {
                 rollup_store
                     .init()
                     .await
-                    .map_err(|e| format!("Failed to init rollup store: {e}"))
-                    .unwrap();
+                    .wrap_err("Failed to init rollup store")?;
 
                 // Iterate over each blob
                 let files: Vec<std::fs::DirEntry> = read_dir(blobs_dir)?.try_collect()?;
@@ -425,7 +557,11 @@ impl Command {
                     let blob = std::fs::read(file.path())?;
 
                     if blob.len() != BYTES_PER_BLOB {
-                        panic!("Invalid blob size");
+                        eyre::bail!(
+                            "{} has {} bytes, and a blob has {BYTES_PER_BLOB}",
+                            file.path().display(),
+                            blob.len()
+                        );
                     }
 
                     let blob = bytes_from_blob(blob.into());
@@ -490,7 +626,7 @@ impl Command {
 
                         // Add fee config to rollup store
                         rollup_store
-                            .store_fee_config_by_block(block.header.number, fee_config)
+                            .store_fee_config_by_block(block.hash(), fee_config)
                             .await?;
 
                         info!(
@@ -548,6 +684,7 @@ impl Command {
             }
             Command::RevertBatch {
                 batch,
+                local_only,
                 datadir,
                 network,
                 contract_address,
@@ -561,31 +698,65 @@ impl Command {
                 delete_blocks,
                 pause_contracts,
             } => {
+                // Validate L2 backend and datadir layout BEFORE creating directories, calling L1
+                // contracts, or mutating rollup_store.
+                crate::l2::initializers::validate_l2_storage_backend_and_datadir(
+                    root_backend,
+                    Some(&datadir),
+                    "L2",
+                )?;
                 init_datadir(&datadir);
-                let rollup_store_dir = datadir.join("rollup_store");
-                let owner_contract_options = ContractCallOptions {
-                    contract_address,
-                    private_key: owner_private_key,
-                    remote_signer_public_key: owner_remote_signer_public_key,
-                    remote_signer_url: owner_remote_signer_url,
-                    rpc_url: rpc_url.clone(),
+                let _datadir_lock =
+                    if cfg!(feature = "l2-sql") || !crate::utils::is_memory_datadir(&datadir) {
+                        Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
+                    } else {
+                        None
+                    };
+                // Everything that can be wrong is found out before changing anything, here or on L1.
+                let rollup_store = l2::init_rollup_store(&datadir.join("rollup_store")).await?;
+                let last_kept_block = last_block_of_batch(&rollup_store, batch).await?;
+                let store = if delete_blocks {
+                    let sealed_hash = rollup_store.get_last_block_hash_by_batch(batch).await?;
+                    if sealed_hash.is_none() && batch != 0 {
+                        return Err(eyre::eyre!(
+                            "There is no record of the hash of block {last_kept_block}, the last one of batch {batch}, so the blocks after it can't be told from the ones of another chain. The command works without `--delete-blocks`. Nothing was changed"
+                        ));
+                    }
+                    Some(
+                        open_store_with_block(&datadir, network, last_kept_block, sealed_hash)
+                            .await?,
+                    )
+                } else {
+                    None
                 };
-                let sequencer_contract_options = if sequencer_private_key.is_some()
-                    || sequencer_remote_signer_public_key.is_some()
-                {
-                    Some(ContractCallOptions {
+                // Without a contract there is nothing to call, whatever signers there are: they can
+                // come from the environment without the user knowing.
+                let contract_address = contract_address.filter(|_| !local_only);
+                let owner_contract_options =
+                    contract_address
+                        .filter(|_| pause_contracts)
+                        .map(|contract_address| ContractCallOptions {
+                            contract_address,
+                            private_key: owner_private_key,
+                            remote_signer_public_key: owner_remote_signer_public_key,
+                            remote_signer_url: owner_remote_signer_url,
+                            rpc_url: rpc_url.clone(),
+                        });
+                let sequencer_contract_options = contract_address
+                    .filter(|_| {
+                        sequencer_private_key.is_some()
+                            || sequencer_remote_signer_public_key.is_some()
+                    })
+                    .map(|contract_address| ContractCallOptions {
                         contract_address,
                         private_key: sequencer_private_key,
                         remote_signer_public_key: sequencer_remote_signer_public_key,
                         remote_signer_url: sequencer_remote_signer_url,
                         rpc_url,
-                    })
-                } else {
-                    None
-                };
-                if pause_contracts {
+                    });
+                if let Some(contract_opts) = owner_contract_options.as_ref() {
                     info!("Pausing OnChainProposer contract");
-                    owner_contract_options
+                    contract_opts
                         .call_contract(PAUSE_CONTRACT_SELECTOR, vec![])
                         .await?;
                     info!("Paused OnChainProposer contract");
@@ -596,20 +767,23 @@ impl Command {
                         .call_contract(REVERT_BATCH_SELECTOR, vec![Value::Uint(batch.into())])
                         .await?;
                     info!("Reverted batch {batch} on OnChainProposer")
+                } else if local_only {
+                    info!("Only reverting this node's databases, not updating contract.");
                 } else {
                     info!("Private key not given, not updating contract.");
                 }
 
-                let last_kept_block =
-                    delete_batch_from_rollup_store(batch, &rollup_store_dir).await?;
+                info!("Deleting the batches after {batch} from rollup store...");
+                rollup_store.revert_to_batch(batch).await?;
+                info!("Succesfully deleted the batches after {batch} from rollup store");
 
-                if delete_blocks {
-                    delete_blocks_from_batch(&datadir, network, last_kept_block).await?;
+                if let Some((store, last_kept_header)) = store {
+                    delete_blocks_after(&store, &last_kept_header).await?;
                 }
 
-                if pause_contracts {
+                if let Some(contract_opts) = owner_contract_options {
                     info!("Unpausing OnChainProposer contract");
-                    owner_contract_options
+                    contract_opts
                         .call_contract(UNPAUSE_CONTRACT_SELECTOR, vec![])
                         .await?;
                     info!("Unpaused OnChainProposer contract");
@@ -691,47 +865,68 @@ impl ContractCallOptions {
     }
 }
 
-async fn delete_batch_from_rollup_store(batch: u64, rollup_store_dir: &Path) -> eyre::Result<u64> {
-    info!("Deleting batch from rollup store...");
-    let rollup_store = l2::init_rollup_store(rollup_store_dir).await;
-    let last_kept_block = rollup_store
-        .get_block_numbers_by_batch(batch)
-        .await?
-        .and_then(|kept_blocks| kept_blocks.iter().max().cloned())
-        .unwrap_or(0);
-    rollup_store.revert_to_batch(batch).await?;
-    info!("Succesfully deleted batch from rollup store");
-    Ok(last_kept_block)
+/// Returns the last block of a batch. Without it there is no telling which blocks come after the
+/// batch, so it is an error if the batch or its blocks aren't in the rollup store.
+async fn last_block_of_batch(rollup_store: &StoreRollup, batch: u64) -> eyre::Result<u64> {
+    let is_sealed = rollup_store.get_state_root_by_batch(batch).await?.is_some();
+    let blocks = rollup_store.get_block_numbers_by_batch(batch).await?;
+    let last_block = blocks.and_then(|blocks| blocks.last().copied());
+    match last_block {
+        Some(last_block) if is_sealed => Ok(last_block),
+        _ => {
+            let last_batch = rollup_store.get_batch_number().await?.unwrap_or_default();
+            Err(eyre::eyre!(
+                "Batch {batch} isn't in the rollup store with its blocks, and the last one there is {last_batch}. Nothing was changed"
+            ))
+        }
+    }
 }
 
-async fn delete_blocks_from_batch(
+/// Opens the blockchain store, and returns it along with the header of this block, the last one to
+/// keep. It is an error if the store doesn't have the block, or if the batch was sealed with another
+/// one, whose hash is `sealed_hash`.
+///
+/// Batch 0 has no hash. Its block is the genesis one, which the store is opened with.
+async fn open_store_with_block(
     datadir: &Path,
     network: Option<Network>,
-    last_kept_block: u64,
-) -> eyre::Result<()> {
-    info!("Deleting blocks from blockchain store...");
+    block_number: u64,
+    sealed_hash: Option<H256>,
+) -> eyre::Result<(Store, BlockHeader)> {
     let Some(network) = network else {
         return Err(eyre::eyre!("Network not provided"));
     };
-    let genesis = network.get_genesis()?;
-
-    let mut block_to_delete = last_kept_block + 1;
-    let store = init_store(datadir, genesis).await?;
-
-    while store
-        .get_canonical_block_hash(block_to_delete)
-        .await?
-        .is_some()
+    let store = crate::initializers::init_store_with_config_and_backend(
+        datadir,
+        network.get_genesis()?,
+        ethrex_storage::StoreConfig::default(),
+        Some("rocksdb"),
+    )
+    .await?;
+    let Some(header) = store.get_block_header(block_number)? else {
+        return Err(eyre::eyre!(
+            "Block {block_number}, the last one of the batch, isn't in the blockchain store. Nothing was changed"
+        ));
+    };
+    let hash = header.hash();
+    if let Some(sealed_hash) = sealed_hash
+        && sealed_hash != hash
     {
-        debug!("Deleting block {block_to_delete}");
-        store.remove_block(block_to_delete).await?;
-        block_to_delete += 1;
+        return Err(eyre::eyre!(
+            "Block {block_number} is {hash:#x} in the blockchain store, and the batch was sealed with {sealed_hash:#x}. Nothing was changed"
+        ));
     }
-    let last_kept_header = store
-        .get_block_header(last_kept_block)?
-        .ok_or_else(|| eyre::eyre!("Block number {} not found", last_kept_block))?;
+    Ok((store, header))
+}
+
+/// Makes `last_kept` the head and then deletes the blocks after it.
+///
+/// If it is interrupted, the head is a block that is there, and doing it again deletes the rest.
+async fn delete_blocks_after(store: &Store, last_kept: &BlockHeader) -> eyre::Result<()> {
+    info!("Deleting blocks from blockchain store...");
     store
-        .forkchoice_update(vec![], last_kept_block, last_kept_header.hash(), None, None)
+        .forkchoice_update(vec![], last_kept.number, last_kept.hash(), None, None)
         .await?;
+    store.remove_blocks_after(last_kept.number).await?;
     Ok(())
 }

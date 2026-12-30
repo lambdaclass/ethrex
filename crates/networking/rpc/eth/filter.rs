@@ -3,7 +3,10 @@
 // - Go-Ethereum, specifically: https://github.com/ethereum/go-ethereum/blob/368e16f39d6c7e5cce72a92ec289adbfbaed4854/eth/filters/filter.go
 // - Ethereum's reference: https://ethereum.org/en/developers/docs/apis/json-rpc/#eth_newfilter
 use ethrex_blockchain::mempool::Mempool;
-use ethrex_common::{H256, types::BlockNumber};
+use ethrex_common::{
+    H256,
+    types::{BlockNumber, MempoolTransaction},
+};
 use ethrex_storage::Store;
 use std::{
     collections::HashMap,
@@ -12,9 +15,12 @@ use std::{
 };
 use tracing::error;
 
-use crate::rpc::RpcHandler;
+use crate::rpc::{FILTER_DURATION, RpcHandler};
 use crate::{
-    types::block_identifier::{BlockIdentifier, BlockTag},
+    types::{
+        block_identifier::{BlockIdentifier, BlockTag},
+        transaction::RpcTransaction,
+    },
     utils::{RpcErr, RpcRequest, parse_json_hex},
 };
 use serde_json::{Value, json, value::RawValue};
@@ -40,11 +46,51 @@ pub fn clean_outdated_filters(filters: ActiveFilters, filter_duration: Duration)
     });
 
     // Keep only filters that have not expired.
-    active_filters_guard
-        .retain(|_, (filter_timestamp, _)| filter_timestamp.elapsed() <= filter_duration);
+    let now = Instant::now();
+    active_filters_guard.retain(|_, (filter_timestamp, _)| {
+        now.saturating_duration_since(*filter_timestamp) < filter_duration
+    });
 }
+/// Maximum number of concurrently active pollable filters (`eth_newFilter`,
+/// `eth_newBlockFilter`, `eth_newPendingTransactionFilter`).
+pub const MAX_ACTIVE_FILTERS: usize = 1024;
+
 /// Maps IDs to active pollable filters and their timestamps.
 pub type ActiveFilters = Arc<Mutex<HashMap<u64, (Instant, PollableFilter)>>>;
+
+fn insert_active_filter(
+    filters: &ActiveFilters,
+    filter: PollableFilter,
+    filter_duration: Duration,
+) -> Result<u64, RpcErr> {
+    let mut active_filters_guard = filters.lock().unwrap_or_else(|mut poisoned_guard| {
+        error!("THREAD CRASHED WITH MUTEX TAKEN; SYSTEM MIGHT BE UNSTABLE");
+        **poisoned_guard.get_mut() = HashMap::new();
+        filters.clear_poison();
+        poisoned_guard.into_inner()
+    });
+    let now = Instant::now();
+    if active_filters_guard.len() >= MAX_ACTIVE_FILTERS {
+        // Prune expired filters first so stale entries cannot hold slots until the
+        // background cleanup interval ticks.
+        active_filters_guard.retain(|_, (created_at, _)| {
+            now.saturating_duration_since(*created_at) < filter_duration
+        });
+        if active_filters_guard.len() >= MAX_ACTIVE_FILTERS {
+            return Err(RpcErr::LimitExceeded(format!(
+                "active filter limit ({MAX_ACTIVE_FILTERS}) exceeded"
+            )));
+        }
+    }
+    let mut id: u64 = rand::random();
+    while active_filters_guard.contains_key(&id) {
+        id = rand::random();
+    }
+    active_filters_guard.insert(id, (now, filter));
+    Ok(id)
+}
+
+type NewTransactions = tokio::sync::broadcast::Receiver<(H256, MempoolTransaction)>;
 
 /// What a pollable filter yields on each `eth_getFilterChanges`.
 #[derive(Debug, Clone)]
@@ -53,9 +99,12 @@ pub enum FilterKind {
     Logs(LogsFilter),
     /// `eth_newBlockFilter`: the hashes of blocks added since the last poll.
     Blocks,
-    /// `eth_newPendingTransactionFilter`: the hashes of transactions added to the
-    /// mempool since the last poll, buffered by the mempool's broadcast channel.
-    PendingTransactions(Arc<Mutex<tokio::sync::broadcast::Receiver<H256>>>),
+    /// `eth_newPendingTransactionFilter`: the transactions added to the mempool
+    /// since the last poll, buffered by the mempool's broadcast channel.
+    PendingTransactions {
+        new_transactions: Arc<Mutex<NewTransactions>>,
+        full_txs: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -105,24 +154,14 @@ impl NewFilterRequest {
         limits.check_filter(&self.request_data)?;
 
         let last_block_number = storage.get_latest_block_number()?;
-        let id: u64 = rand::random();
-        let timestamp = Instant::now();
-        let mut active_filters_guard = filters.lock().unwrap_or_else(|mut poisoned_guard| {
-            error!("THREAD CRASHED WITH MUTEX TAKEN; SYSTEM MIGHT BE UNSTABLE");
-            **poisoned_guard.get_mut() = HashMap::new();
-            filters.clear_poison();
-            poisoned_guard.into_inner()
-        });
-        active_filters_guard.insert(
-            id,
-            (
-                timestamp,
-                PollableFilter {
-                    last_block_number,
-                    kind: FilterKind::Logs(self.request_data.clone()),
-                },
-            ),
-        );
+        let id = insert_active_filter(
+            &filters,
+            PollableFilter {
+                last_block_number,
+                kind: FilterKind::Logs(self.request_data.clone()),
+            },
+            FILTER_DURATION,
+        )?;
         let as_hex = json!(format!("0x{:x}", id));
         Ok(as_hex)
     }
@@ -159,23 +198,14 @@ impl NewBlockFilterRequest {
         // Anchor at the current head so the first poll reports only blocks that
         // arrive after registration, matching the log filters and other clients.
         let last_block_number = storage.get_latest_block_number()?;
-        let id: u64 = rand::random();
-        let mut active_filters_guard = filters.lock().unwrap_or_else(|mut poisoned_guard| {
-            error!("THREAD CRASHED WITH MUTEX TAKEN; SYSTEM MIGHT BE UNSTABLE");
-            **poisoned_guard.get_mut() = HashMap::new();
-            filters.clear_poison();
-            poisoned_guard.into_inner()
-        });
-        active_filters_guard.insert(
-            id,
-            (
-                Instant::now(),
-                PollableFilter {
-                    last_block_number,
-                    kind: FilterKind::Blocks,
-                },
-            ),
-        );
+        let id = insert_active_filter(
+            &filters,
+            PollableFilter {
+                last_block_number,
+                kind: FilterKind::Blocks,
+            },
+            FILTER_DURATION,
+        )?;
         Ok(json!(format!("0x{:x}", id)))
     }
 
@@ -189,41 +219,78 @@ impl NewBlockFilterRequest {
     }
 }
 
-/// `eth_newPendingTransactionFilter`: registers a filter that yields the hash of
-/// every transaction added to the mempool since the previous poll. Takes no
-/// parameters.
-pub struct NewPendingTransactionFilterRequest;
+/// `eth_newPendingTransactionFilter`: registers a filter that yields every
+/// transaction added to the mempool since the previous poll, as its hash or, with
+/// the optional `fullTx` param, as a transaction object.
+pub struct NewPendingTransactionFilterRequest {
+    pub full_txs: bool,
+}
 
 /// The optional `fullTx` param of `eth_newPendingTransactionFilter` and
 /// `eth_subscribe("newPendingTransactions")`. Absent or `null` means hashes, as in
-/// geth. Only hashes are served, so `true` is an error naming `method`.
-pub(crate) fn parse_pending_full_txs(param: Option<&RawValue>, method: &str) -> Result<(), RpcErr> {
-    let full_txs = match param {
-        Some(param) => serde_json::from_str::<Option<bool>>(param.get())
+/// geth.
+pub(crate) fn parse_pending_full_txs(param: Option<&RawValue>) -> Result<bool, RpcErr> {
+    match param {
+        Some(param) => Ok(serde_json::from_str::<Option<bool>>(param.get())
             .map_err(|e| RpcErr::BadParams(format!("Invalid fullTx parameter: {e}")))?
-            .unwrap_or(false),
-        None => false,
-    };
-    if full_txs {
-        return Err(RpcErr::BadParams(format!(
-            "{method} with full transactions is not supported"
-        )));
+            .unwrap_or(false)),
+        None => Ok(false),
     }
-    Ok(())
+}
+
+/// `transaction`'s hash, or with `full_txs` the object `eth_getTransactionByHash`
+/// returns for it while pending.
+pub(crate) fn pending_transaction_value(
+    hash: H256,
+    transaction: &MempoolTransaction,
+    full_txs: bool,
+) -> Result<Value, RpcErr> {
+    if !full_txs {
+        return Ok(Value::String(format!("{hash:#x}")));
+    }
+    serde_json::to_value(pending_rpc_transaction(hash, transaction))
+        .map_err(|error| RpcErr::Internal(error.to_string()))
+}
+
+/// [`pending_transaction_value`] serialized straight to JSON text.
+pub(crate) fn pending_transaction_json(
+    hash: H256,
+    transaction: &MempoolTransaction,
+    full_txs: bool,
+) -> Result<String, RpcErr> {
+    let json = if full_txs {
+        serde_json::to_string(&pending_rpc_transaction(hash, transaction))
+    } else {
+        serde_json::to_string(&format_args!("{hash:#x}").to_string())
+    };
+    json.map_err(|error| RpcErr::Internal(error.to_string()))
+}
+
+/// The pending transaction as `eth_getTransactionByHash` returns it, with the hash the
+/// mempool already computed.
+fn pending_rpc_transaction(hash: H256, transaction: &MempoolTransaction) -> RpcTransaction {
+    RpcTransaction::build_with_sender_and_hash(
+        transaction.transaction().clone(),
+        None,
+        None,
+        None,
+        transaction.sender(),
+        hash,
+    )
 }
 
 impl NewPendingTransactionFilterRequest {
     pub fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
-        match params.as_deref() {
-            None | Some([]) => Ok(NewPendingTransactionFilterRequest),
-            Some([full_txs]) => {
-                parse_pending_full_txs(Some(full_txs), "eth_newPendingTransactionFilter")?;
-                Ok(NewPendingTransactionFilterRequest)
+        let full_txs = match params.as_deref() {
+            None | Some([]) => false,
+            Some([full_txs]) => parse_pending_full_txs(Some(full_txs))?,
+            Some(_) => {
+                return Err(RpcErr::BadParams(
+                    "Expected at most one param, fullTx".to_string(),
+                ));
             }
-            Some(_) => Err(RpcErr::BadParams(
-                "Expected at most one param, fullTx".to_string(),
-            )),
-        }
+        };
+        Ok(NewPendingTransactionFilterRequest { full_txs })
     }
 
     pub fn handle(
@@ -234,23 +301,17 @@ impl NewPendingTransactionFilterRequest {
     ) -> Result<serde_json::Value, crate::utils::RpcErr> {
         let last_block_number = storage.get_latest_block_number()?;
         let new_transactions = mempool.subscribe_new_transactions();
-        let id: u64 = rand::random();
-        let mut active_filters_guard = filters.lock().unwrap_or_else(|mut poisoned_guard| {
-            error!("THREAD CRASHED WITH MUTEX TAKEN; SYSTEM MIGHT BE UNSTABLE");
-            **poisoned_guard.get_mut() = HashMap::new();
-            filters.clear_poison();
-            poisoned_guard.into_inner()
-        });
-        active_filters_guard.insert(
-            id,
-            (
-                Instant::now(),
-                PollableFilter {
-                    last_block_number,
-                    kind: FilterKind::PendingTransactions(Arc::new(Mutex::new(new_transactions))),
+        let id = insert_active_filter(
+            &filters,
+            PollableFilter {
+                last_block_number,
+                kind: FilterKind::PendingTransactions {
+                    new_transactions: Arc::new(Mutex::new(new_transactions)),
+                    full_txs: self.full_txs,
                 },
-            ),
-        );
+            },
+            FILTER_DURATION,
+        )?;
         Ok(json!(format!("0x{:x}", id)))
     }
 
@@ -265,25 +326,28 @@ impl NewPendingTransactionFilterRequest {
     }
 }
 
-/// The hashes `new_transactions` has received since it was last drained. Ones
-/// that fell out of the channel's buffer before this poll are skipped, as geth
-/// drops them for a filter that is not polled in time.
+/// The transactions `new_transactions` has received since it was last drained.
+/// Ones that fell out of the channel's buffer before this poll are skipped, as
+/// geth drops them for a filter that is not polled in time.
 fn drain_new_transactions(
-    new_transactions: &Mutex<tokio::sync::broadcast::Receiver<H256>>,
-) -> Vec<String> {
+    new_transactions: &Mutex<NewTransactions>,
+    full_txs: bool,
+) -> Result<Vec<Value>, RpcErr> {
     use tokio::sync::broadcast::error::TryRecvError;
     let mut new_transactions = new_transactions
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut hashes = Vec::new();
+    let mut transactions = Vec::new();
     loop {
         match new_transactions.try_recv() {
-            Ok(hash) => hashes.push(format!("{hash:#x}")),
+            Ok((hash, transaction)) => {
+                transactions.push(pending_transaction_value(hash, &transaction, full_txs)?);
+            }
             Err(TryRecvError::Lagged(_)) => continue,
             Err(TryRecvError::Empty | TryRecvError::Closed) => break,
         }
     }
-    hashes
+    Ok(transactions)
 }
 
 pub struct DeleteFilterRequest {
@@ -367,10 +431,14 @@ impl FilterChangesRequest {
         if let Some((timestamp, filter)) = active_filters_guard.get_mut(&self.id) {
             // Every poll keeps its filter from expiring, whatever it returns.
             *timestamp = Instant::now();
-            if let FilterKind::PendingTransactions(new_transactions) = &filter.kind {
-                let new_transactions = new_transactions.clone();
+            if let FilterKind::PendingTransactions {
+                new_transactions,
+                full_txs,
+            } = &filter.kind
+            {
+                let (new_transactions, full_txs) = (new_transactions.clone(), *full_txs);
                 drop(active_filters_guard);
-                return Ok(json!(drain_new_transactions(&new_transactions)));
+                return Ok(json!(drain_new_transactions(&new_transactions, full_txs)?));
             }
             // A block filter has no range to validate: it always reports whatever
             // blocks arrived since the last poll.
@@ -525,7 +593,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use super::ActiveFilters;
+    use super::{ActiveFilters, FilterKind, MAX_ACTIVE_FILTERS};
     use crate::{
         eth::{
             filter::PollableFilter,
@@ -534,7 +602,10 @@ mod tests {
         rpc::{FILTER_DURATION, map_http_requests},
         test_utils::{TEST_GENESIS, default_context_with_storage, start_test_api},
     };
-    use crate::{types::block_identifier::BlockIdentifier, utils::RpcRequest};
+    use crate::{
+        types::block_identifier::BlockIdentifier,
+        utils::{RpcErr, RpcRequest},
+    };
     use ethrex_common::types::Genesis;
     use ethrex_storage::{EngineType, Store};
 
@@ -546,7 +617,7 @@ mod tests {
         match &filter.kind {
             crate::eth::filter::FilterKind::Logs(data) => data,
             crate::eth::filter::FilterKind::Blocks
-            | crate::eth::filter::FilterKind::PendingTransactions(_) => {
+            | crate::eth::filter::FilterKind::PendingTransactions { .. } => {
                 panic!("test filter should be a log filter")
             }
         }
@@ -886,31 +957,37 @@ mod tests {
     }
 
     /// A pending transaction filter reports each transaction added to the mempool
-    /// since the previous poll, once.
+    /// since the previous poll, once: its hash, or with `fullTx` the transaction.
     #[tokio::test]
     async fn pending_transaction_filter_reports_each_new_tx_once() {
-        use ethrex_common::types::{MempoolTransaction, Transaction};
+        use ethrex_common::types::{EIP1559Transaction, MempoolTransaction, Transaction};
+        use ethrex_crypto::NativeCrypto;
         let storage = Store::new("in-mem", EngineType::InMemory).unwrap();
         add_head_block(&storage, 0, 1).await;
         let context = default_context_with_storage(storage.clone()).await;
         let add_tx = |n: u64| {
             let sender = ethrex_common::H160::from_low_u64_be(n);
-            let hash = ethrex_common::H256::from_low_u64_be(n);
-            let tx = MempoolTransaction::new(
-                Transaction::EIP1559Transaction(Default::default()),
-                sender,
-            );
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                nonce: n,
+                ..Default::default()
+            });
+            let hash = tx.hash(&NativeCrypto);
             context
                 .blockchain
                 .mempool
-                .add_transaction(hash, sender, tx, None, None)
+                .add_transaction(
+                    hash,
+                    sender,
+                    MempoolTransaction::new(tx, sender),
+                    None,
+                    None,
+                )
                 .unwrap();
             json!(format!("{hash:#x}"))
         };
         add_tx(1);
-        // Without params, and with `fullTx: false`, the hash-only form.
         let mut ids = Vec::new();
-        for params in [json!([]), json!([false])] {
+        for params in [json!([]), json!([false]), json!([true])] {
             let id = map_http_requests(
                 &rpc_call("eth_newPendingTransactionFilter", params),
                 context.clone(),
@@ -932,34 +1009,49 @@ mod tests {
             assert_eq!(poll(id.clone()).await, json!([]));
         }
         let (second, third) = (add_tx(2), add_tx(3));
-        for id in &ids {
+        let (full_id, hash_ids) = ids.split_last().unwrap();
+        for id in hash_ids {
             assert_eq!(poll(id.clone()).await, json!([second, third]));
             assert_eq!(poll(id.clone()).await, json!([]));
         }
+        let full = poll(full_id.clone()).await;
+        let full = full.as_array().unwrap();
+        assert_eq!(full.len(), 2, "{full:?}");
+        for ((tx, hash), n) in full.iter().zip([second, third]).zip([2u64, 3]) {
+            assert_eq!(tx["hash"], hash);
+            assert_eq!(
+                tx["from"],
+                format!("{:#x}", ethrex_common::H160::from_low_u64_be(n))
+            );
+            assert_eq!(tx["nonce"], format!("{n:#x}"));
+            for field in ["blockHash", "blockNumber", "transactionIndex"] {
+                assert!(tx[field].is_null(), "{field} in {tx}");
+            }
+        }
+        assert_eq!(poll(full_id.clone()).await, json!([]));
     }
 
-    /// `fullTx` may be absent, `null` or `false`; `true` asks for full transactions,
-    /// which are not served, and anything else is malformed.
+    /// `fullTx` may be absent, `null` or `false` for hashes, or `true` for full
+    /// transactions; anything else is malformed.
     #[test]
-    fn pending_transaction_filter_parse_accepts_hash_only_forms() {
+    fn pending_transaction_filter_parse_full_tx_param() {
         use super::NewPendingTransactionFilterRequest;
         use crate::{test_utils::raw_params, utils::RpcErr};
-        for params in [
-            None,
-            Some(vec![]),
-            Some(vec![json!(false)]),
-            Some(vec![json!(null)]),
+        for (params, full_txs) in [
+            (None, false),
+            (Some(vec![]), false),
+            (Some(vec![json!(false)]), false),
+            (Some(vec![json!(null)]), false),
+            (Some(vec![json!(true)]), true),
         ] {
-            assert!(
-                NewPendingTransactionFilterRequest::parse(&raw_params(&params)).is_ok(),
+            let request = NewPendingTransactionFilterRequest::parse(&raw_params(&params));
+            assert_eq!(
+                request.map(|request| request.full_txs).ok(),
+                Some(full_txs),
                 "{params:?}"
             );
         }
-        for params in [
-            vec![json!(true)],
-            vec![json!("x")],
-            vec![json!(false), json!(false)],
-        ] {
+        for params in [vec![json!("x")], vec![json!(false), json!(false)]] {
             let result =
                 NewPendingTransactionFilterRequest::parse(&raw_params(&Some(params.clone())));
             assert!(
@@ -1326,5 +1418,68 @@ mod tests {
         assert_eq!(filter_log_blocks(&context, &id).await, vec![2]);
         add_head_block(&storage, 4, 1).await;
         assert_eq!(filter_log_blocks(&context, &id).await, vec![2]);
+    }
+
+    #[tokio::test]
+    async fn active_filters_enforces_max_cap_and_evicts_expired_entries_first() {
+        let storage = Store::new("in-mem", EngineType::InMemory).unwrap();
+        add_head_block(&storage, 0, 1).await;
+        let context = default_context_with_storage(storage.clone()).await;
+
+        // Fill active_filters to capacity with fresh entries.
+        let now = Instant::now();
+        {
+            let mut guard = context.active_filters.lock().unwrap();
+            for i in 0..MAX_ACTIVE_FILTERS as u64 {
+                guard.insert(
+                    i,
+                    (
+                        now,
+                        PollableFilter {
+                            last_block_number: 0,
+                            kind: FilterKind::Blocks,
+                        },
+                    ),
+                );
+            }
+        }
+
+        // All three filter-creation endpoints must reject with LimitExceeded when full.
+        for (method, params) in [
+            ("eth_newFilter", json!([{}])),
+            ("eth_newBlockFilter", json!([])),
+            ("eth_newPendingTransactionFilter", json!([])),
+        ] {
+            let err = map_http_requests(&rpc_call(method, params), context.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, RpcErr::LimitExceeded(_)),
+                "{method} must reject with LimitExceeded when full, got {err:?}"
+            );
+        }
+        assert_eq!(
+            context.active_filters.lock().unwrap().len(),
+            MAX_ACTIVE_FILTERS
+        );
+
+        // Age one entry past FILTER_DURATION: the next creation must prune it and succeed.
+        {
+            let mut guard = context.active_filters.lock().unwrap();
+            if let Some(entry) = guard.get_mut(&0) {
+                entry.0 = now - FILTER_DURATION - Duration::from_secs(1);
+            }
+        }
+        let created =
+            map_http_requests(&rpc_call("eth_newBlockFilter", json!([])), context.clone())
+                .await
+                .expect("evicting an expired filter must free a slot");
+        assert!(created.is_string());
+        let guard = context.active_filters.lock().unwrap();
+        assert_eq!(guard.len(), MAX_ACTIVE_FILTERS);
+        assert!(
+            !guard.contains_key(&0),
+            "expired entry 0 must have been pruned"
+        );
     }
 }

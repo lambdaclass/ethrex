@@ -17,6 +17,9 @@ use secp256k1::{
 };
 use std::{convert::Into, io::ErrorKind};
 
+/// The maximum size of any discv4 packet, in bytes.
+pub const MAX_PACKET_SIZE: usize = 1280;
+
 #[derive(Debug, thiserror::Error)]
 pub enum PacketDecodeErr {
     #[error("RLP decoding error")]
@@ -48,6 +51,7 @@ pub struct Packet {
 }
 
 impl Packet {
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(encoded_packet: &[u8]) -> Result<Packet, PacketDecodeErr> {
         // the packet structure is
         // hash || signature || packet-type || packet-data
@@ -55,7 +59,7 @@ impl Packet {
         let signature_len = 65;
         let header_size = hash_len + signature_len; // 97
 
-        if encoded_packet.len() < header_size + 1 {
+        if encoded_packet.len() < header_size + 1 || encoded_packet.len() > MAX_PACKET_SIZE {
             return Err(PacketDecodeErr::InvalidSize);
         };
 
@@ -164,18 +168,7 @@ impl Message {
 
         self.encode_with_type(&mut data);
 
-        let digest: [u8; 32] = keccak_hash(&data[signature_size..]);
-
-        let (recovery_id, signature) = secp256k1::SECP256K1
-            .sign_ecdsa_recoverable(&secp256k1::Message::from_digest(digest), node_signer)
-            .serialize_compact();
-
-        data[..signature_size - 1].copy_from_slice(&signature);
-        data[signature_size - 1] = Into::<i32>::into(recovery_id) as u8;
-
-        let hash = keccak_hash(&data[..]);
-        buf.put_slice(&hash);
-        buf.put_slice(&data[..]);
+        seal_packet(&mut data, node_signer, buf);
     }
 
     fn encode_with_type(&self, buf: &mut dyn BufMut) {
@@ -232,6 +225,27 @@ impl Message {
             Message::ENRResponse(_) => 0x06,
         }
     }
+}
+
+/// Writes the discv4 packet `hash || signature || body`, given `data` = 65 reserved bytes
+/// followed by `body` (`packet-type || packet-data`): fills the signature, over
+/// `keccak256(body)`, into the reserved bytes, then writes the hash over all of `data` and
+/// `data` itself. [`Packet::decode`] checks both.
+#[allow(clippy::as_conversions, clippy::indexing_slicing)]
+pub(crate) fn seal_packet(data: &mut [u8], signer: &SecretKey, buf: &mut dyn BufMut) {
+    let signature_size = 65_usize;
+    let digest: [u8; 32] = keccak_hash(&data[signature_size..]);
+
+    let (recovery_id, signature) = secp256k1::SECP256K1
+        .sign_ecdsa_recoverable(&secp256k1::Message::from_digest(digest), signer)
+        .serialize_compact();
+
+    data[..signature_size - 1].copy_from_slice(&signature);
+    data[signature_size - 1] = Into::<i32>::into(recovery_id) as u8;
+
+    let hash = keccak_hash(&data[..]);
+    buf.put_slice(&hash);
+    buf.put_slice(&data[..]);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -532,5 +546,80 @@ impl RLPEncode for ENRResponseMessage {
             .encode_field(&self.request_hash)
             .encode_field(&self.node_record)
             .finish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv6Addr};
+
+    fn neighbors_packet(node_count: usize) -> Vec<u8> {
+        let signer = SecretKey::from_slice(&[1; 32]).unwrap();
+        let nodes = (0..node_count)
+            .map(|i| {
+                Node::new(
+                    IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i as u16 + 1)),
+                    30303,
+                    30303,
+                    H512::repeat_byte(i as u8 + 1),
+                )
+            })
+            .collect();
+        let message = Message::Neighbors(NeighborsMessage::new(nodes, u64::from(u32::MAX)));
+        let mut buf = vec![];
+        message.encode_with_header(&mut buf, &signer);
+        buf
+    }
+
+    #[test]
+    fn packet_of_at_most_1280_bytes_is_decoded() {
+        let packet = neighbors_packet(12);
+        assert!(packet.len() <= MAX_PACKET_SIZE);
+        assert!(Packet::decode(&packet).is_ok());
+    }
+
+    #[test]
+    fn packet_over_1280_bytes_is_rejected() {
+        let packet = neighbors_packet(13);
+        assert!(packet.len() > MAX_PACKET_SIZE);
+        assert!(matches!(
+            Packet::decode(&packet),
+            Err(PacketDecodeErr::InvalidSize)
+        ));
+    }
+
+    /// A signed FindNode packet of exactly `len` bytes: the message is followed by zero
+    /// bytes, which the decoder ignores as data after the message.
+    fn find_node_packet_of_len(len: usize) -> Vec<u8> {
+        let signer = SecretKey::from_slice(&[1; 32]).unwrap();
+        let message = Message::FindNode(FindNodeMessage::new(H512::zero(), u64::from(u32::MAX)));
+        // The signature's 65 bytes, filled in when sealed, then the type and the message.
+        let mut data = vec![0; 65];
+        message.encode_with_type(&mut data);
+        // Sealing puts the 32-byte hash in front.
+        data.resize(len.saturating_sub(32), 0);
+        let mut packet = vec![];
+        seal_packet(&mut data, &signer, &mut packet);
+        assert_eq!(packet.len(), len);
+        packet
+    }
+
+    /// The limit is inclusive: a valid packet of exactly 1280 bytes is decoded and the
+    /// same packet one byte longer is refused for its size alone.
+    #[test]
+    fn packet_size_limit_is_exactly_1280_bytes() {
+        let at_limit = Packet::decode(&find_node_packet_of_len(1280));
+        assert!(
+            matches!(
+                at_limit.as_ref().map(Packet::get_message),
+                Ok(Message::FindNode(_))
+            ),
+            "{at_limit:?}"
+        );
+        assert!(matches!(
+            Packet::decode(&find_node_packet_of_len(1281)),
+            Err(PacketDecodeErr::InvalidSize)
+        ));
     }
 }

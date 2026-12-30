@@ -1,8 +1,12 @@
-#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+// Miri cannot execute assembly, so under `cfg(miri)` the portable tiny-keccak
+// implementation at the bottom of this file is used instead. This lets Miri run
+// the trie / RLP / common test suites, which hash through this module.
+#[cfg(all(target_arch = "aarch64", target_os = "linux", not(miri)))]
 core::arch::global_asm!(include_str!("keccak1600-armv8-elf.s"), options(raw));
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
 core::arch::global_asm!(include_str!("keccak1600-armv8-macho.s"), options(raw));
-#[cfg(target_arch = "x86_64")]
+// An ELF file whose functions follow the System V ABI, so only Linux gets it.
+#[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
 core::arch::global_asm!(include_str!("keccak1600-x86_64.s"), options(att_syntax));
 
 pub use imp::*;
@@ -10,32 +14,73 @@ pub use imp::*;
 // Only ever reached through runtime CPU detection (see `imp::backend`), never through
 // compile-time target features: release builds target x86-64-v3 and must keep running on CPUs
 // without AVX-512. Detection needs `std`, so `no_std` builds keep the scalar code only.
-#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_os = "linux",
+    feature = "std",
+    not(miri)
+))]
 mod avx512vl;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_os = "linux",
+    feature = "std",
+    not(miri)
+))]
+mod simd_batch;
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+// The targets one of the assembly files above is for.
+#[cfg(all(
+    any(
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+    ),
+    not(miri)
+))]
 mod imp {
+    /// Whether [`keccak_hash_batch`] can hash several inputs at once.
+    pub(crate) const HAS_BATCH: bool = cfg!(all(target_arch = "x86_64", feature = "std"));
+
     pub(super) const BLOCK_SIZE: usize = 136;
 
     #[derive(Default, Clone, Copy)]
     #[repr(transparent)]
     pub(super) struct State(pub(super) [u64; 25]);
 
-    type AbsorbFn =
-        unsafe extern "C" fn(state: *mut State, buf: *const u8, len: usize, r: usize) -> usize;
-    type SqueezeFn = unsafe extern "C" fn(state: *mut State, buf: *mut u8, len: usize, r: usize);
+    /// Declares the assembly's functions with the ABI it was written for.
+    macro_rules! sponge_functions {
+        ($abi:literal) => {
+            type AbsorbFn = unsafe extern $abi fn(
+                state: *mut State,
+                buf: *const u8,
+                len: usize,
+                r: usize,
+            ) -> usize;
+            type SqueezeFn =
+                unsafe extern $abi fn(state: *mut State, buf: *mut u8, len: usize, r: usize);
+
+            unsafe extern $abi {
+                #[link_name = "SHA3_absorb"]
+                unsafe fn SHA3_absorb(
+                    state: *mut State,
+                    buf: *const u8,
+                    len: usize,
+                    r: usize,
+                ) -> usize;
+                unsafe fn SHA3_squeeze(state: *mut State, buf: *mut u8, len: usize, r: usize);
+            }
+        };
+    }
+    #[cfg(target_arch = "x86_64")]
+    sponge_functions!("sysv64");
+    #[cfg(target_arch = "aarch64")]
+    sponge_functions!("C");
 
     /// One assembly implementation of the sponge. Each `Keccak256` keeps the backend it started
     /// with, so a state is absorbed and squeezed by the same code from start to finish.
     struct Backend {
         absorb: AbsorbFn,
         squeeze: SqueezeFn,
-    }
-
-    unsafe extern "C" {
-        #[link_name = "SHA3_absorb"]
-        unsafe fn SHA3_absorb(state: *mut State, buf: *const u8, len: usize, r: usize) -> usize;
-        unsafe fn SHA3_squeeze(state: *mut State, buf: *mut u8, len: usize, r: usize);
     }
 
     static SCALAR: Backend = Backend {
@@ -79,11 +124,135 @@ mod imp {
         hash_with(backend(), data.as_ref())
     }
 
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    #[derive(Clone, Copy)]
+    enum BatchBackend {
+        Avx512,
+        Avx2,
+        Scalar,
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    fn batch_backend() -> BatchBackend {
+        static SELECTED: std::sync::OnceLock<BatchBackend> = std::sync::OnceLock::new();
+        *SELECTED.get_or_init(|| {
+            if avx512vl_supported() {
+                BatchBackend::Avx512
+            } else if std::is_x86_feature_detected!("avx2") {
+                BatchBackend::Avx2
+            } else {
+                BatchBackend::Scalar
+            }
+        })
+    }
+
+    /// Computes independent Keccak-256 digests for `inputs`, writing them into `outputs`.
+    ///
+    /// On x86_64 with `std`, uses 8-way AVX-512F+VL or 4-way AVX2 lockstep hashing for
+    /// batches of at least 2 inputs; falls back to scalar hashing on other targets or
+    /// single-element slices.
+    pub fn keccak_hash_batch(inputs: &[&[u8]], outputs: &mut [[u8; 32]]) {
+        assert_eq!(inputs.len(), outputs.len());
+        #[cfg(all(target_arch = "x86_64", feature = "std"))]
+        {
+            if inputs.len() >= 2 {
+                match batch_backend() {
+                    BatchBackend::Avx512 => {
+                        let mut i = 0;
+                        while i + 8 <= inputs.len() {
+                            let chunk = &inputs[i..i + 8];
+                            if chunk.iter().all(|s| s.len() <= 1024) {
+                                // SAFETY: `batch_backend()` checked avx512f + avx512vl.
+                                unsafe {
+                                    super::simd_batch::keccak256_x8(chunk, &mut outputs[i..i + 8]);
+                                }
+                            } else {
+                                let b = backend();
+                                for (inp, out) in chunk.iter().zip(&mut outputs[i..i + 8]) {
+                                    *out = hash_with(b, inp);
+                                }
+                            }
+                            i += 8;
+                        }
+                        let rem = inputs.len() - i;
+                        if rem >= 2 && inputs[i..].iter().all(|s| s.len() <= 1024) {
+                            // SAFETY: `batch_backend()` checked avx512f + avx512vl.
+                            unsafe {
+                                super::simd_batch::keccak256_x8(&inputs[i..], &mut outputs[i..]);
+                            }
+                        } else if rem > 0 {
+                            let b = backend();
+                            for (inp, out) in inputs[i..].iter().zip(&mut outputs[i..]) {
+                                *out = hash_with(b, inp);
+                            }
+                        }
+                        return;
+                    }
+                    BatchBackend::Avx2 => {
+                        let mut i = 0;
+                        while i + 4 <= inputs.len() {
+                            let chunk = &inputs[i..i + 4];
+                            if chunk.iter().all(|s| s.len() <= 1024) {
+                                // SAFETY: `batch_backend()` checked avx2.
+                                unsafe {
+                                    super::simd_batch::keccak256_x4(chunk, &mut outputs[i..i + 4]);
+                                }
+                            } else {
+                                let b = backend();
+                                for (inp, out) in chunk.iter().zip(&mut outputs[i..i + 4]) {
+                                    *out = hash_with(b, inp);
+                                }
+                            }
+                            i += 4;
+                        }
+                        let rem = inputs.len() - i;
+                        if rem >= 2 && inputs[i..].iter().all(|s| s.len() <= 1024) {
+                            // SAFETY: `batch_backend()` checked avx2.
+                            unsafe {
+                                super::simd_batch::keccak256_x4(&inputs[i..], &mut outputs[i..]);
+                            }
+                        } else if rem > 0 {
+                            let b = backend();
+                            for (inp, out) in inputs[i..].iter().zip(&mut outputs[i..]) {
+                                *out = hash_with(b, inp);
+                            }
+                        }
+                        return;
+                    }
+                    BatchBackend::Scalar => {}
+                }
+            }
+        }
+        let b = backend();
+        for (input, output) in inputs.iter().zip(outputs.iter_mut()) {
+            *output = hash_with(b, input);
+        }
+    }
+
     /// Hashes straight from the input instead of going through `Keccak256`: the streaming state
     /// is moved and copied around (tail buffer, `finalize(self)`), and for the short messages
     /// the EVM hashes most (one permutation) that bookkeeping costs up to a tenth of the hash.
     #[inline]
     fn hash_with(backend: &Backend, data: &[u8]) -> [u8; 32] {
+        let mut state = State::default();
+        if data.len() < BLOCK_SIZE {
+            // Fast path for single-block inputs (32 B / 64 B EVM mapping keys, MPT hashes):
+            // skips `% BLOCK_SIZE` division and copies the 32-byte digest directly out of the
+            // first four 64-bit sponge lanes without a second indirect C-ABI squeeze call.
+            let mut last_block = [0u8; BLOCK_SIZE];
+            last_block[..data.len()].copy_from_slice(data);
+            last_block[data.len()] = 0x01;
+            last_block[BLOCK_SIZE - 1] |= 0x80;
+            unsafe {
+                (backend.absorb)(&mut state, last_block.as_ptr(), BLOCK_SIZE, BLOCK_SIZE);
+            }
+            let mut hash = [0u8; 32];
+            hash[0..8].copy_from_slice(&state.0[0].to_le_bytes());
+            hash[8..16].copy_from_slice(&state.0[1].to_le_bytes());
+            hash[16..24].copy_from_slice(&state.0[2].to_le_bytes());
+            hash[24..32].copy_from_slice(&state.0[3].to_le_bytes());
+            return hash;
+        }
         let full_blocks_len = data.len() - data.len() % BLOCK_SIZE;
         let tail = &data[full_blocks_len..];
 
@@ -92,12 +261,9 @@ mod imp {
         last_block[tail.len()] = 0x01;
         last_block[BLOCK_SIZE - 1] |= 0x80;
 
-        let mut state = State::default();
         let mut hash = [0u8; 32];
         unsafe {
-            if full_blocks_len != 0 {
-                (backend.absorb)(&mut state, data.as_ptr(), full_blocks_len, BLOCK_SIZE);
-            }
+            (backend.absorb)(&mut state, data.as_ptr(), full_blocks_len, BLOCK_SIZE);
             (backend.absorb)(&mut state, last_block.as_ptr(), BLOCK_SIZE, BLOCK_SIZE);
             (backend.squeeze)(&mut state, hash.as_mut_ptr(), hash.len(), BLOCK_SIZE);
         }
@@ -379,12 +545,94 @@ mod imp {
                 }
             }
         }
+
+        #[test]
+        fn batch_keccak_matches_reference_across_edge_lengths() {
+            let mut rng = Rng(42);
+            let lens = [
+                0usize, 1, 19, 20, 31, 32, 33, 64, 134, 135, 136, 137, 271, 272, 273, 408, 532,
+                1024, 1500,
+            ];
+            let bufs: Vec<Vec<u8>> = lens
+                .iter()
+                .map(|&len| {
+                    let mut v = vec![0u8; len];
+                    for b in &mut v {
+                        *b = (rng.below(256)) as u8;
+                    }
+                    v
+                })
+                .collect();
+
+            for count in 0..=25usize {
+                let inputs: Vec<&[u8]> = (0..count)
+                    .map(|i| bufs[(i * 7 + count) % bufs.len()].as_slice())
+                    .collect();
+                let mut outputs = vec![[0u8; 32]; count];
+                keccak_hash_batch(&inputs, &mut outputs);
+                for (i, (&inp, &out)) in inputs.iter().zip(&outputs).enumerate() {
+                    assert_eq!(
+                        out,
+                        reference(inp),
+                        "batch mismatch at count={count} idx={i} len={}",
+                        inp.len()
+                    );
+                }
+            }
+
+            #[cfg(all(target_arch = "x86_64", feature = "std"))]
+            {
+                if std::is_x86_feature_detected!("avx2") {
+                    for count in 1..=4usize {
+                        let inputs: Vec<&[u8]> = (0..count)
+                            .map(|i| bufs[(i * 5 + count) % bufs.len()].as_slice())
+                            .collect();
+                        let mut outputs = vec![[0u8; 32]; count];
+                        unsafe { super::super::simd_batch::keccak256_x4(&inputs, &mut outputs) };
+                        for (i, (&inp, &out)) in inputs.iter().zip(&outputs).enumerate() {
+                            assert_eq!(
+                                out,
+                                reference(inp),
+                                "avx2 x4 mismatch at count={count} idx={i} len={}",
+                                inp.len()
+                            );
+                        }
+                    }
+                }
+                if avx512vl_supported() {
+                    for count in 1..=8usize {
+                        let inputs: Vec<&[u8]> = (0..count)
+                            .map(|i| bufs[(i * 3 + count) % bufs.len()].as_slice())
+                            .collect();
+                        let mut outputs = vec![[0u8; 32]; count];
+                        unsafe { super::super::simd_batch::keccak256_x8(&inputs, &mut outputs) };
+                        for (i, (&inp, &out)) in inputs.iter().zip(&outputs).enumerate() {
+                            assert_eq!(
+                                out,
+                                reference(inp),
+                                "avx512 x8 mismatch at count={count} idx={i} len={}",
+                                inp.len()
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(not(all(
+    any(
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+    ),
+    not(miri)
+)))]
 mod imp {
     use tiny_keccak::{Hasher, Keccak};
+
+    /// [`keccak_hash_batch`] hashes its inputs one by one.
+    pub(crate) const HAS_BATCH: bool = false;
 
     pub fn keccak_hash(data: impl AsRef<[u8]>) -> [u8; 32] {
         let mut out = [0u8; 32];
@@ -392,6 +640,13 @@ mod imp {
         h.update(data.as_ref());
         h.finalize(&mut out);
         out
+    }
+
+    pub fn keccak_hash_batch(inputs: &[&[u8]], outputs: &mut [[u8; 32]]) {
+        assert_eq!(inputs.len(), outputs.len());
+        for (input, output) in inputs.iter().zip(outputs.iter_mut()) {
+            *output = keccak_hash(input);
+        }
     }
 
     #[derive(Clone)]

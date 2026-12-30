@@ -82,8 +82,8 @@ async fn explicit_blob_tx_is_accepted_with_empty_bundle() {
     let mut tx = Transaction::EIP4844Transaction(EIP4844Transaction {
         chain_id,
         nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: TEST_MAX_FEE_PER_GAS,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(TEST_MAX_FEE_PER_GAS),
         gas: 21_000,
         to: H160::from_low_u64_be(0xabcd),
         value: U256::zero(),

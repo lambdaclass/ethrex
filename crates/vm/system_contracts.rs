@@ -8,19 +8,22 @@ pub struct SystemContract {
     pub active_since_fork: Fork,
 }
 
+/// The deposit contract (EIP-6110). Each chain sets its own address in
+/// `ChainConfig::deposit_contract_address`; this constant holds mainnet's.
 pub const DEPOSIT_CONTRACT_ADDRESS: SystemContract = SystemContract {
     address: ethrex_common::constants::MAINNET_DEPOSIT_CONTRACT_ADDRESS,
     name: "DEPOSIT_CONTRACT_ADDRESS",
     active_since_fork: Prague,
 };
 
+/// The beacon block root contract, deployed with Cancun (EIP-4788).
 pub const BEACON_ROOTS_ADDRESS: SystemContract = SystemContract {
     address: H160([
         0x00, 0x0F, 0x3D, 0xF6, 0xD7, 0x32, 0x80, 0x7E, 0xF1, 0x31, 0x9F, 0xB7, 0xB8, 0xBB, 0x85,
         0x22, 0xD0, 0xBE, 0xAC, 0x02,
     ]),
     name: "BEACON_ROOTS_ADDRESS",
-    active_since_fork: Paris,
+    active_since_fork: Cancun,
 };
 
 pub const HISTORY_STORAGE_ADDRESS: SystemContract = SystemContract {
@@ -116,3 +119,22 @@ pub const EXPIRY_VERIFIER_RUNTIME_BYTECODE: [u8; 26] = [
     0x60, 0x08, 0x36, 0x14, 0x60, 0x0a, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x5f, 0x35, 0x60, 0xc0, 0x1c,
     0x42, 0x11, 0x60, 0x16, 0x57, 0x00, 0x5b, 0x5f, 0x5f, 0xfd,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(fork: Fork) -> Vec<&'static str> {
+        system_contracts_for_fork(fork)
+            .map(|contract| contract.name)
+            .collect()
+    }
+
+    #[test]
+    fn beacon_roots_contract_is_active_from_cancun() {
+        assert!(names(Paris).is_empty());
+        assert!(names(Shanghai).is_empty());
+        assert_eq!(names(Cancun), vec!["BEACON_ROOTS_ADDRESS"]);
+        assert!(names(Prague).contains(&"BEACON_ROOTS_ADDRESS"));
+    }
+}

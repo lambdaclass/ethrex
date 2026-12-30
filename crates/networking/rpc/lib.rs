@@ -62,12 +62,27 @@
 
 mod admin;
 mod authentication;
+mod cache;
+mod connection;
 pub mod debug;
 pub mod engine;
 mod eth;
+#[cfg(unix)]
+pub mod ipc;
+#[cfg(not(unix))]
+#[path = "ipc_unsupported.rs"]
+pub mod ipc;
+#[cfg(feature = "quote")]
+mod makers;
 mod mempool;
 mod net;
+pub mod pgo_train;
+#[cfg(feature = "quote")]
+mod quote;
+mod response;
 pub mod rpc;
+mod server;
+pub mod streams;
 pub mod subscription_manager;
 pub mod testing;
 pub mod tracing;
@@ -75,11 +90,22 @@ pub mod tracing;
 pub mod clients;
 pub mod types;
 pub mod utils;
+pub use cache::RpcResultCache;
 pub use clients::{EngineClient, EthClient};
+#[cfg(feature = "quote")]
+pub use makers::follow_makers;
 
+pub use ipc::{IpcBindError, IpcListener};
 pub use rpc::{
-    AUTHRPC_MAX_BODY_SIZE, BoundRpc, DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE, DEFAULT_RPC_GAS_CAP,
-    RpcRole, RpcStartupError, bind_api, bind_listener, start_api, start_block_executor,
+    AUTHRPC_MAX_BODY_SIZE, AUTHRPC_MAX_SHUTDOWN_TIMEOUT, AuthRpcShutdownHandle, BlockWorkerChannel,
+    BoundRpc, DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE, DEFAULT_RPC_GAS_CAP, PreboundRpcListeners,
+    RpcRole, RpcStartupError, bind_api, bind_api_with_listeners, bind_listener,
+    probe_listener_available, serve_read_only_http_request, serve_read_only_http_request_with,
+    start_api, start_block_executor,
+};
+pub use server::{
+    HttpServerConfig, serve as serve_http,
+    serve_with_drain_timeout as serve_http_with_drain_timeout,
 };
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -92,19 +118,23 @@ pub use eth::logs::{
     DEFAULT_MAX_LOGS_PER_RESPONSE, LogQueryLimits,
 };
 pub use eth::{
+    fee_market::{
+        FeeHistoryRequest, OperatorFeeLookup, rewards_at_percentiles, sorted_priority_fees,
+    },
     filter::{ActiveFilters, clean_outdated_filters},
     gas_price::GasPrice,
     gas_tip_estimator::GasTipEstimator,
     transaction::EstimateGasRequest,
 };
 pub use rpc::{
-    ClientVersion, NodeData, RpcApiContext, RpcHandler, RpcRequestWrapper, WebSocketConfig,
-    handle_eth_subscribe, handle_eth_unsubscribe, handle_websocket, map_debug_requests,
-    map_eth_requests, map_http_requests, rpc_response, shutdown_signal, validate_batch,
+    ClientVersion, ClientVersionParts, NodeData, RpcApiContext, RpcHandler, RpcRequestWrapper,
+    WS_MAX_MESSAGE_SIZE, WebSocketConfig, handle_eth_subscribe, handle_eth_unsubscribe,
+    handle_websocket, limit_websocket_messages, map_debug_requests, map_eth_requests,
+    map_http_requests, rpc_response, serve_websocket, shutdown_signal, validate_batch,
 };
 pub use subscription_manager::{
-    SubscriptionManager, SubscriptionManagerProtocol, spawn_pending_transactions_feed,
-    spawn_syncing_feed,
+    NotificationSinks, SubscriptionManager, SubscriptionManagerProtocol,
+    spawn_pending_transactions_feed, spawn_syncing_feed,
 };
 pub use utils::{RpcErr, RpcErrorMetadata, RpcNamespace};
 

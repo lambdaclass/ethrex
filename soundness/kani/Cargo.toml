@@ -1,0 +1,28 @@
+[package]
+name = "ethrex-soundness-kani"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Default builds `ethrex-levm` WITHOUT `nightly-tco` so LEVM's Compiled Basic-Block IR
+# (`basic_block.rs`) executes on the real production dispatch path (non-vacuously verified
+# via `is_cached_compiled(code_hash) == true`).
+# Enabling `--features tco` additionally validates `nightly-tco` fused TCO dispatch
+# (`tco_dispatch.rs`) on the exact same translation-validation corpus!
+default = []
+tco = ["ethrex-levm/nightly-tco"]
+
+[dependencies]
+bytes.workspace = true
+ethrex-common.workspace = true
+ethrex-crypto.workspace = true
+ethrex-levm = { path = "../../crates/vm/levm", default-features = false, features = ["secp256k1"] }
+
+[dev-dependencies]
+revm = { version = "43.0.3", default-features = false, features = ["std", "secp256k1", "portable", "blst"] }
+
+[lints]
+workspace = true

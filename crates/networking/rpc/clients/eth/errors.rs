@@ -1,5 +1,5 @@
 use crate::utils::RpcRequest;
-use ethrex_common::{FromStrRadixErr, types::transaction::GenericTransactionError};
+use ethrex_common::{FromStrRadixErr, H256, types::transaction::GenericTransactionError};
 
 /// A single error type for all RPC request failures.
 #[derive(Debug, thiserror::Error)]
@@ -43,6 +43,8 @@ pub enum EthClientError {
     FailedToSerializeRequestBody(String),
     #[error("Unreachable nonce")]
     UnreachableNonce,
+    #[error("Transaction {0:#x} was included but reverted")]
+    TransactionReverted(H256),
     #[error("Error: {0}")]
     Custom(String),
     #[error("Failed to encode calldata: {0}")]

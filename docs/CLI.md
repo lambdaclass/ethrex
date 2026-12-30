@@ -3,8 +3,7 @@
 ## ethrex
 
 <!-- BEGIN_CLI_HELP -->
-
-```
+```text
 ethrex Execution client
 
 Usage: ethrex [OPTIONS] [COMMAND]
@@ -15,7 +14,10 @@ Commands:
   import-bench        Import blocks to the database for benchmarking
   export              Export blocks in the current chain into a file in rlp encoding
   compute-state-root  Compute the state root from a genesis file
+  check-db            Check the database for consistency (run it on a stopped node)
   repl                Interactive REPL for Ethereum JSON-RPC
+  doctor              Run read-only host, storage, and configuration health diagnostics
+  fork                Zero-copy, cryptographically verified Ethereum fork & local simulator (drop-in Anvil replacement)
   help                Print this message or the help of the given subcommand(s)
 
 Options:
@@ -26,6 +28,9 @@ Options:
           Print version
 
 Node options:
+      --config <CONFIG_FILE_PATH>
+          Path to a TOML configuration file (ethrex.toml). Explicit CLI flags and ETHREX_* environment variables take precedence over values in this file.
+
       --network <GENESIS_FILE_PATH>
           Alternatively, the name of a known network can be provided instead to use its preset genesis file and include its preset bootnodes. The networks currently supported include sepolia, hoodi, plataberget and mainnet. If not specified, defaults to mainnet.
           
@@ -52,6 +57,11 @@ Node options:
           Enable metrics collection and exposition
           
           [env: ETHREX_METRICS=]
+
+      --metrics.profiling
+          Also time every state read during block execution (`function_duration_seconds` for Account read, Storage read, ...). Adds work to each read, so it is off by default; block-level timings come with --metrics alone.
+          
+          [env: ETHREX_METRICS_PROFILING=]
 
       --dev
           If set it will be considered as `true`. If `--network` is not specified, it will default to a custom local devnet. The Binary has to be built with the `dev` feature enabled.
@@ -82,22 +92,22 @@ Node options:
 
       --no-precompile-cache
           Disable the per-block precompile result cache (benchmarking only).
-
+          
           [env: ETHREX_NO_PRECOMPILE_CACHE=]
 
       --no-bal-parallel-exec
           Disable BAL-driven parallel transaction execution on Amsterdam+ blocks (falls back to sequential).
-
+          
           [env: ETHREX_NO_BAL_PARALLEL_EXEC=]
 
       --no-bal-prefetch
           Disable the BAL-driven state prefetch warmer thread on Amsterdam+ blocks.
-
+          
           [env: ETHREX_NO_BAL_PREFETCH=]
 
       --no-bal-parallel-trie
           Disable BAL-driven optimistic trie merkleization on Amsterdam+ blocks (falls back to streaming AccountUpdates from the executor).
-
+          
           [env: ETHREX_NO_BAL_PARALLEL_TRIE=]
 
       --log.dir <LOG_DIR>
@@ -113,34 +123,36 @@ Node options:
 
       --mempool.min-tip <MIN_TIP_WEI>
           Minimum priority-fee cap (in wei) required for a transaction to be admitted into the mempool. Compared against the raw tip cap: `max_priority_fee_per_gas` for typed transactions, `gas_price` for legacy transactions (independent of current base fee, so admission stays stable as base fee oscillates). Set to 0 to disable the floor.
-
+          
           [env: ETHREX_MEMPOOL_MIN_TIP=]
           [default: 1]
+
       --mempool.private
           Node-level config (not a protocol/EIP behavior): keep RPC-submitted transactions private. They enter the mempool and may be included in blocks built locally, but are not propagated to peers. P2P-received transactions are unaffected.
-
+          
           [env: ETHREX_MEMPOOL_PRIVATE=]
+
       --mempool.price-bump <PERCENT>
           Minimum fee bump (in percent) required to replace a non-blob pooled transaction at the same (sender, nonce).
-
+          
           [env: ETHREX_MEMPOOL_PRICE_BUMP=]
           [default: 10]
 
       --mempool.blob-price-bump <PERCENT>
           Minimum fee bump (in percent) required to replace an EIP-4844 blob pooled transaction.
-
+          
           [env: ETHREX_MEMPOOL_BLOB_PRICE_BUMP=]
           [default: 100]
 
       --mempool.gap-admit-occupancy-threshold <PERCENTAGE>
           Mempool occupancy percentage (0-100) at or above which incoming transactions with a nonce gap relative to the sender's on-chain nonce are rejected. Setting to 100 disables the check.
-
+          
           [env: ETHREX_MEMPOOL_GAP_ADMIT_OCCUPANCY_THRESHOLD=]
           [default: 90]
 
       --mempool.max-queued-txs-per-account <MAX_QUEUED_TXS_PER_ACCOUNT>
           Maximum number of queued (future/nonce-gapped) transactions a single sender may hold in the mempool. Executable (contiguous-nonce) txs are not capped (geth AccountQueue-style).
-
+          
           [env: ETHREX_MEMPOOL_MAX_QUEUED_TXS_PER_ACCOUNT=]
           [default: 64]
 
@@ -161,20 +173,26 @@ P2P options:
           [env: ETHREX_BOOTNODES=]
 
       --syncmode <SYNC_MODE>
-          Can be either "full" or "snap" with "snap" as default value.
-          
+          Can be "full", "snap", or "witness" (Instant Sync: stateless witness validation + background snap sync) with "snap" as default value.
+
           [env: ETHREX_SYNCMODE=]
           [default: snap]
 
+      --snap-version <SNAP_VERSION>
+          One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise (on `ethrexdb-pure`, "auto" constrains to snap/1 and explicit "2" is rejected). "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Applies to sync negotiation with --syncmode snap and --syncmode witness (except explicit "2" rejection on `ethrexdb-pure`).
+          
+          [env: ETHREX_SNAP_VERSION=]
+          [default: auto]
+
       --history.chain <HISTORY_CHAIN>
           Optionally backfill historical block bodies and receipts after snap sync so the node can serve historical block, transaction, receipt and log queries. One of "off" (default: headers-only below the pivot), "postmerge" (backfill down to the merge block), "all" (as far back as receipts are decodable — down to the Byzantium block, not genesis — best-effort as many peers no longer serve pre-merge history), or an explicit BLOCK NUMBER to backfill down to only that block — use this to keep a recent slice of history instead of everything back to the merge. A block number below the merge block is honoured but is best-effort like "all", and anything below Byzantium is clamped up to it. Enabling this adds substantial disk usage. It does not enable historical state queries (this is not an archive node).
-          
+
           [env: ETHREX_HISTORY_CHAIN=]
           [default: off]
 
       --history.transactions <BLOCKS>
           Blocks of backfilled history to keep the transaction index for (0 = the entire backfilled range).
-          
+
           [env: ETHREX_HISTORY_TRANSACTIONS=]
           [default: 0]
 
@@ -183,53 +201,53 @@ P2P options:
 
       --p2p.addr <ADDRESS>
           The address to bind P2P sockets to. Defaults to the local IP. Use 0.0.0.0 (IPv4) or :: (IPv6) to listen on all interfaces. See also --nat.extip to announce a different external address.
-          
+
           [env: ETHREX_P2P_ADDR=]
 
       --nat.extip <IP>
           The IP address advertised to other nodes via discovery and ENR. Use this when the node is behind NAT and --p2p.addr is a private/unspecified address. Defaults to the value of --p2p.addr (or the auto-detected local IP if neither is set).
-          
+
           [env: ETHREX_P2P_NAT_EXTIP=]
 
       --p2p.port <PORT>
           TCP port for the P2P protocol.
-          
+
           [env: ETHREX_P2P_PORT=]
           [default: 30303]
 
       --discovery.port <PORT>
           UDP port for P2P discovery.
-          
+
           [env: ETHREX_P2P_DISCOVERY_PORT=]
           [default: 30303]
 
       --p2p.discv4 <DISCV4_ENABLED>
           Enable discv4 discovery.
-          
+
           [default: true]
           [possible values: true, false]
 
       --p2p.discv5 <DISCV5_ENABLED>
           Enable discv5 discovery.
-          
+
           [default: true]
           [possible values: true, false]
 
       --p2p.tx-broadcasting-interval <INTERVAL_MS>
           Transaction Broadcasting Time Interval (ms) for batching transactions before broadcasting them.
-          
+
           [env: ETHREX_P2P_TX_BROADCASTING_INTERVAL=]
           [default: 1000]
 
       --p2p.target-peers <MAX_PEERS>
           Max amount of connected peers.
-          
+
           [env: ETHREX_P2P_TARGET_PEERS=]
           [default: 100]
 
       --p2p.lookup-interval <INITIAL_LOOKUP_INTERVAL>
           Initial time interval (ms) between RLPx connection attempts. Widens towards 600ms as the target peer count is approached.
-          
+
           [env: ETHREX_P2P_LOOKUP_INTERVAL=]
           [default: 100]
 
@@ -244,32 +262,55 @@ P2P options:
           [env: ETHREX_BLOB_EAGER_PROVIDER=]
 
 Storage options:
-      --rocksdb.block-cache-size <BYTES>
-          RocksDB shared block cache size in bytes, the effective ceiling on RocksDB's resident memory. Defaults to 40% of the memory available to the process (physical or cgroup limit, whichever is lower), clamped to 512 MiB..=12 GiB; where no limit can be detected (no readable /proc, e.g. outside Linux) it defaults to the 12 GiB ceiling.
+      --storage-backend <BACKEND>
+          Storage backend engine (`rocksdb`, `ethrexdb`, or `ethrexdb-pure`). When omitted, an existing datadir keeps the backend it was created with, and a new one uses `ethrexdb` for L1 snap sync on Linux builds compiled with `--features ethrexdb` (the release binaries and Docker images) and `rocksdb` otherwise. A backend that does not match the existing datadir is refused, and nothing is deleted unless `ETHREX_AUTO_RESET_ON_MISMATCH=1` is set. `ethrexdb-pure` is the opt-in zero-RocksDB pure-Rust backend (EthrexDB v6 + pure-Rust chain history). Selecting `ethrexdb` or `ethrexdb-pure` requires building with `--features ethrexdb` and is currently supported for L1 nodes only.
           
+          [env: ETHREX_STORAGE_BACKEND=]
+          [possible values: rocksdb, ethrexdb, ethrexdb-pure]
+
+      --rocksdb.block-cache-size <BYTES>
+          RocksDB shared block cache size in bytes, the effective ceiling on RocksDB's resident memory. Defaults to 40% of the memory available to the process (physical or cgroup limit, whichever is lower), clamped to 512 MiB..=12 GiB (..=8.5 GiB when that memory is 8 to 32 GiB; separately, the flat state cache defaults to 2 GiB on 8..<28 GiB hosts, 3 GiB on 28..=32 GiB hosts, and 4 GiB on >32 GiB hosts); where no limit can be detected (no readable /proc, e.g. outside Linux) it defaults to the 12 GiB ceiling.
+
           [env: ETHREX_ROCKSDB_BLOCK_CACHE_SIZE=]
 
       --code-cache-size <BYTES>
-          Byte budget of the in-memory bytecode cache. Defaults to 2 GiB, which holds ~29k max-size contracts; the cache only grows with code that blocks actually load. Lower it on memory-constrained hosts, or raise it for workloads that keep reusing more distinct contracts than that.
-          
+          Byte budget of the in-memory bytecode cache. Defaults to 2 GiB, which holds ~29k max-size contracts, or 1.25 GiB when the memory available to the process is 8 to 32 GiB; the cache only grows with code that blocks actually load. Lower it on memory-constrained hosts, or raise it for workloads that keep reusing more distinct contracts than that.
+
           [env: ETHREX_CODE_CACHE_SIZE=]
+
+Stream options:
+      --stream.enabled
+          Enable the out-of-process Ethrex Streams NDJSON Unix domain socket server (no stream allocations or locks when disabled).
+
+      --stream.socket <SOCKET_PATH>
+          Unix domain socket path for Ethrex Streams (defaults to <datadir>/ethrex-stream.sock; required when --datadir memory).
+
+      --stream.buffer-blocks <BLOCKS>
+          Number of recent canonical blocks retained in the in-memory replay ring buffer (1..=4096).
+
+          [default: 256]
+
+      --stream.max-subscribers <SUBSCRIBERS>
+          Maximum concurrent Ethrex Streams subscribers (1..=1024).
+
+          [default: 64]
 
 RPC options:
       --http.addr <ADDRESS>
           Listening address for the HTTP JSON-RPC server. Defaults to 127.0.0.1 so the endpoint is only reachable from localhost; pass 0.0.0.0 to bind on all interfaces (only recommended when the node sits behind a trusted firewall or reverse proxy).
-          
+
           [env: ETHREX_HTTP_ADDR=]
           [default: 127.0.0.1]
 
       --http.port <PORT>
           Listening port for the http rpc server.
-          
+
           [env: ETHREX_HTTP_PORT=]
           [default: 8545]
 
       --http.api <NAMESPACES>
           Comma-separated list of JSON-RPC namespaces exposed on the public HTTP and WebSocket endpoints. Defaults to `eth,net,web3`. Enable `admin`, `debug`, `txpool` or `testing` only when needed; the `engine` namespace is served on the authenticated RPC port and cannot be toggled here.
-          
+
           [env: ETHREX_HTTP_API=]
           [default: eth,net,web3]
 
@@ -293,6 +334,11 @@ RPC options:
           Listening port for the WebSocket JSON-RPC server. When unset it inherits `--http.port`, so an enabled WebSocket shares the HTTP listener unless a different port is given.
           
           [env: ETHREX_WS_PORT=]
+
+      --ipcpath <PATH>
+          Also serve the JSON-RPC API, `eth_subscribe` included, on a Unix domain socket at this path, readable and writable only by the node's user. It serves the namespaces `--http.api` enables. A stale socket file left at the path is replaced; the file is removed on shutdown. Off unless set.
+          
+          [env: ETHREX_IPCPATH=]
 
       --rpc.max-blocks-per-filter <BLOCKS>
           Maximum block range (toBlock - fromBlock) of an eth_getLogs query or log filter poll. A wider query fails with error -32602 before any block is read; a wider poll reports the first part of its range and leaves the rest to the next poll. 0 means no limit.
@@ -347,7 +393,7 @@ Block building options:
           Block extra data message.
           
           [env: ETHREX_BUILDER_EXTRA_DATA=]
-          [default: "ethrex 31.0.0"]
+          [default: "ethrex 35.0.0"]
 
       --builder.gas-limit <GAS_LIMIT>
           Target block gas limit.
@@ -360,7 +406,6 @@ Block building options:
           
           [env: ETHREX_BUILDER_MAX_BLOBS=]
 ```
-
 <!-- END_CLI_HELP -->
 
 ## ethrex l2
@@ -461,10 +506,16 @@ P2P options:
           [env: ETHREX_BOOTNODES=]
 
       --syncmode <SYNC_MODE>
-          Can be either "full" or "snap" with "snap" as default value.
+          Can be "full", "snap", or "witness" (Instant Sync: stateless witness validation + background snap sync) with "snap" as default value.
 
           [env: ETHREX_SYNCMODE=]
           [default: snap]
+
+      --snap-version <SNAP_VERSION>
+          One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise (on `ethrexdb-pure`, "auto" constrains to snap/1 and explicit "2" is rejected). "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Applies to sync negotiation with --syncmode snap and --syncmode witness (except explicit "2" rejection on `ethrexdb-pure`).
+
+          [env: ETHREX_SNAP_VERSION=]
+          [default: auto]
 
       --p2p.disabled
 
@@ -597,7 +648,7 @@ Block building options:
           Block extra data message.
 
           [env: ETHREX_BUILDER_EXTRA_DATA=]
-          [default: "ethrex 31.0.0"]
+          [default: "ethrex 35.0.0"]
 
       --builder.gas-limit <GAS_LIMIT>
           Target block gas limit.

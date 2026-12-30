@@ -1,4 +1,4 @@
-use std::{fmt::Display, str::FromStr};
+use std::{fmt::Display, str::FromStr, sync::Arc};
 
 use ethrex_common::types::{BlockHash, BlockHeader, BlockNumber};
 use ethrex_storage::{Store, error::StoreError};
@@ -12,28 +12,42 @@ use crate::utils::RpcErr;
 /// Anything longer is rejected before being turned into a `Value`.
 const MAX_BLOCK_IDENTIFIER_PARAM_LEN: usize = 1024;
 
-fn block_identifier_param_value(param: &RawValue, arg_index: u64) -> Result<Value, RpcErr> {
+fn check_block_identifier_param_len(param: &RawValue, arg_index: u64) -> Result<(), RpcErr> {
     if param.get().len() > MAX_BLOCK_IDENTIFIER_PARAM_LEN {
         return Err(RpcErr::BadParams(format!(
             "block identifier param {arg_index} is too long"
         )));
     }
+    Ok(())
+}
+
+fn block_identifier_param_value(param: &RawValue, arg_index: u64) -> Result<Value, RpcErr> {
+    check_block_identifier_param_len(param, arg_index)?;
     Ok(serde_json::from_str(param.get())?)
 }
 
-#[derive(Clone, Debug)]
+/// The contents of a JSON string param without escape sequences, the form a tag, a hex
+/// number or a hash takes, read in place. `None` for any other param, which is then
+/// parsed through a `Value` as usual. The param is valid JSON, so a string without a
+/// backslash holds no quote or control character either.
+fn plain_json_string(param: &RawValue) -> Option<&str> {
+    let contents = param.get().strip_prefix('"')?.strip_suffix('"')?;
+    (!contents.contains('\\')).then_some(contents)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BlockIdentifier {
     Number(BlockNumber),
     Tag(BlockTag),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BlockIdentifierOrHash {
     Hash(BlockHash),
     Identifier(BlockIdentifier),
 }
 
-#[derive(Deserialize, Default, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Default, Clone, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub enum BlockTag {
     Earliest,
@@ -45,6 +59,18 @@ pub enum BlockTag {
 }
 
 impl BlockIdentifier {
+    /// Like [`Self::resolve_block_header`], returning a shared `Arc<BlockHeader>` without
+    /// cloning the 550+ byte header on the `"latest"` fast path.
+    pub async fn resolve_block_header_arc(
+        &self,
+        storage: &Store,
+    ) -> Result<Option<Arc<BlockHeader>>, StoreError> {
+        if matches!(self, BlockIdentifier::Tag(BlockTag::Latest)) {
+            return Ok(Some(storage.try_get_latest_block_header()?));
+        }
+        Ok(self.resolve_block_header(storage).await?.map(Arc::new))
+    }
+
     pub async fn resolve_block_number(
         &self,
         storage: &Store,
@@ -70,9 +96,67 @@ impl BlockIdentifier {
         }
     }
 
+    /// [`Self::resolve_block_number`], read on the calling thread.
+    fn resolve_block_number_sync(
+        &self,
+        storage: &Store,
+    ) -> Result<Option<BlockNumber>, StoreError> {
+        match self {
+            BlockIdentifier::Number(num) => Ok(Some(*num)),
+            BlockIdentifier::Tag(tag) => match tag {
+                BlockTag::Earliest => storage.get_earliest_block_number_sync().map(Some),
+                BlockTag::Finalized => storage.get_finalized_block_number_sync(),
+                BlockTag::Safe => storage.get_safe_block_number_sync(),
+                BlockTag::Latest => storage.get_latest_block_number().map(Some),
+                BlockTag::Pending => match storage.get_pending_block_number_sync()? {
+                    Some(number) => Ok(Some(number)),
+                    None => storage.get_latest_block_number().map(Some),
+                },
+            },
+        }
+    }
+
+    /// The number [`Self::resolve_block_number`] gives, when known without reading the
+    /// database: a number's own, or the latest block's.
+    pub fn number_in_memory(&self, storage: &Store) -> Option<BlockNumber> {
+        match self {
+            BlockIdentifier::Number(number) => Some(*number),
+            BlockIdentifier::Tag(BlockTag::Latest) => storage.get_latest_block_number().ok(),
+            BlockIdentifier::Tag(_) => None,
+        }
+    }
+
     /// Parses the raw JSON-RPC param at `arg_index`.
     pub fn parse_param(param: &RawValue, arg_index: u64) -> Result<Self, RpcErr> {
+        check_block_identifier_param_len(param, arg_index)?;
+        if let Some(text) = plain_json_string(param) {
+            return Self::parse_str(text, arg_index);
+        }
         Self::parse(block_identifier_param_value(param, arg_index)?, arg_index)
+    }
+
+    /// [`Self::parse`] of a JSON string, read without building a `Value`.
+    fn parse_str(text: &str, arg_index: u64) -> Result<Self, RpcErr> {
+        let tag = match text {
+            "earliest" => Some(BlockTag::Earliest),
+            "finalized" => Some(BlockTag::Finalized),
+            "safe" => Some(BlockTag::Safe),
+            "latest" => Some(BlockTag::Latest),
+            "pending" => Some(BlockTag::Pending),
+            _ => None,
+        };
+        if let Some(tag) = tag {
+            return Ok(BlockIdentifier::Tag(tag));
+        }
+        // Check that the BlockNumber is 0x prefixed
+        let Some(hex_str) = text.strip_prefix("0x") else {
+            return Err(RpcErr::BadHexFormat(arg_index));
+        };
+        // Parse hex string
+        let Ok(block_number) = u64::from_str_radix(hex_str, 16) else {
+            return Err(RpcErr::BadHexFormat(arg_index));
+        };
+        Ok(BlockIdentifier::Number(block_number))
     }
 
     pub fn parse(serde_value: Value, arg_index: u64) -> Result<Self, RpcErr> {
@@ -109,14 +193,59 @@ impl BlockIdentifier {
 }
 
 impl BlockIdentifierOrHash {
+    /// The header of the block this names. A hash names its own block, canonical or not,
+    /// and is read directly rather than through the number it is stored under.
     pub async fn resolve_block_header(
         &self,
         storage: &Store,
     ) -> Result<Option<BlockHeader>, StoreError> {
-        match self.resolve_block_number(storage).await? {
-            Some(block_number) => storage.get_block_header(block_number),
-            _ => Ok(None),
+        match self {
+            BlockIdentifierOrHash::Hash(block_hash) => {
+                storage.get_block_header_by_hash(*block_hash)
+            }
+            BlockIdentifierOrHash::Identifier(id) => id.resolve_block_header(storage).await,
         }
+    }
+
+    /// Like [`Self::resolve_block_header`], returning a shared `Arc<BlockHeader>` without
+    /// cloning the 550+ byte header on the `"latest"` fast path.
+    pub async fn resolve_block_header_arc(
+        &self,
+        storage: &Store,
+    ) -> Result<Option<Arc<BlockHeader>>, StoreError> {
+        if matches!(
+            self,
+            BlockIdentifierOrHash::Identifier(BlockIdentifier::Tag(BlockTag::Latest))
+        ) {
+            return Ok(Some(storage.try_get_latest_block_header()?));
+        }
+        Ok(self.resolve_block_header(storage).await?.map(Arc::new))
+    }
+
+    /// [`Self::resolve_block_header_arc`], read on the calling thread, which may wait for the
+    /// database or for a forkchoice update being committed. The number a tag stands for and the
+    /// header at that number are read as of one forkchoice update, so a reorg between the two
+    /// cannot give a block the tag never stood for.
+    pub fn resolve_block_header_sync(
+        &self,
+        storage: &Store,
+    ) -> Result<Option<Arc<BlockHeader>>, StoreError> {
+        let header = match self {
+            BlockIdentifierOrHash::Hash(hash) => storage.get_block_header_by_hash(*hash)?,
+            BlockIdentifierOrHash::Identifier(BlockIdentifier::Tag(BlockTag::Latest)) => {
+                return Ok(Some(storage.try_get_latest_block_header()?));
+            }
+            BlockIdentifierOrHash::Identifier(BlockIdentifier::Number(number)) => {
+                storage.get_block_header(*number)?
+            }
+            BlockIdentifierOrHash::Identifier(tag) => {
+                storage.read_canonical_sync(|| match tag.resolve_block_number_sync(storage)? {
+                    Some(number) => storage.get_block_header(number),
+                    None => Ok(None),
+                })?
+            }
+        };
+        Ok(header.map(Arc::new))
     }
 
     pub async fn resolve_block_number(
@@ -144,6 +273,15 @@ impl BlockIdentifierOrHash {
 
     /// Parses the raw JSON-RPC param at `arg_index`.
     pub fn parse_param(param: &RawValue, arg_index: u64) -> Result<Self, RpcErr> {
+        check_block_identifier_param_len(param, arg_index)?;
+        if let Some(text) = plain_json_string(param) {
+            // As `parse` does for a string: a hash, or else a tag or a number.
+            return match BlockHash::from_str(text) {
+                Ok(block_hash) => Ok(BlockIdentifierOrHash::Hash(block_hash)),
+                Err(_) => BlockIdentifier::parse_str(text, arg_index)
+                    .map(BlockIdentifierOrHash::Identifier),
+            };
+        }
         Self::parse(block_identifier_param_value(param, arg_index)?, arg_index)
     }
 
@@ -213,6 +351,17 @@ impl From<BlockIdentifier> for Value {
     }
 }
 
+impl From<BlockIdentifierOrHash> for Value {
+    fn from(value: BlockIdentifierOrHash) -> Self {
+        match value {
+            // The object form of EIP-1898: methods that only take a number or a tag as a string
+            // would take a hash for a number.
+            BlockIdentifierOrHash::Hash(hash) => json!({"blockHash": format!("{hash:#x}")}),
+            BlockIdentifierOrHash::Identifier(id) => id.into(),
+        }
+    }
+}
+
 impl Display for BlockIdentifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -264,6 +413,65 @@ impl PartialEq<BlockTag> for BlockIdentifierOrHash {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn identifiers_are_parsed_back_from_what_is_sent() {
+        let hash = BlockHash::repeat_byte(0x42);
+        let sent = Value::from(BlockIdentifierOrHash::Hash(hash));
+        assert_eq!(sent, json!({"blockHash": format!("{hash:#x}")}));
+        assert!(matches!(
+            BlockIdentifierOrHash::parse(sent, 0),
+            Ok(BlockIdentifierOrHash::Hash(parsed)) if parsed == hash
+        ));
+
+        let sent = Value::from(BlockIdentifierOrHash::Identifier(BlockIdentifier::Number(
+            26,
+        )));
+        assert_eq!(sent, json!("0x1a"));
+    }
+
+    /// Params read in place give what the `Value`-based parser gives, errors included.
+    #[test]
+    fn in_place_parsing_matches_value_parsing() {
+        let hash = "32a2b8016bfefb8a25030cbc6636a833584bd6ae0db2e2db7176f27a431c5563";
+        let params = [
+            r#""latest""#.to_string(),
+            r#""earliest""#.to_string(),
+            r#""pending""#.to_string(),
+            r#""safe""#.to_string(),
+            r#""finalized""#.to_string(),
+            r#""Latest""#.to_string(),
+            r#""0x0""#.to_string(),
+            r#""0x1a""#.to_string(),
+            r#""0x""#.to_string(),
+            r#""1a""#.to_string(),
+            r#""0xzz""#.to_string(),
+            r#""0x+1""#.to_string(),
+            r#""0x10000000000000000""#.to_string(),
+            r#""\u0030x1""#.to_string(),
+            format!(r#""0x{hash}""#),
+            format!(r#""{hash}""#),
+            format!(r#""0x{}""#, &hash[1..]),
+            "1".to_string(),
+            "null".to_string(),
+            r#"{"blockNumber":"0x1"}"#.to_string(),
+            format!(r#"{{"blockHash":"0x{hash}"}}"#),
+        ];
+        for param in params {
+            let raw = RawValue::from_string(param.clone()).unwrap();
+            let value: Value = serde_json::from_str(&param).unwrap();
+            assert_eq!(
+                format!("{:?}", BlockIdentifier::parse_param(&raw, 1)),
+                format!("{:?}", BlockIdentifier::parse(value.clone(), 1)),
+                "BlockIdentifier for {param}"
+            );
+            assert_eq!(
+                format!("{:?}", BlockIdentifierOrHash::parse_param(&raw, 1)),
+                format!("{:?}", BlockIdentifierOrHash::parse(value, 1)),
+                "BlockIdentifierOrHash for {param}"
+            );
+        }
+    }
 
     #[test]
     fn parse_eip1898_block_hash_object() {

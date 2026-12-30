@@ -1,5 +1,6 @@
 use crate::rlpx::error::PeerConnectionError;
 use crate::rlpx::{
+    eth::status::announced_earliest_block,
     message::RLPxMessage,
     utils::{snappy_compress, snappy_decompress},
 };
@@ -21,9 +22,10 @@ pub struct BlockRangeUpdate {
 impl BlockRangeUpdate {
     pub async fn new(storage: &Store) -> Result<Self, PeerConnectionError> {
         // See StatusDataPost68::new — this is the ongoing half of the same
-        // advertisement, so it must track the earliest block as it moves.
-        let earliest_block = storage.get_earliest_block_number().await?;
+        // advertisement, so it must track the earliest block as it moves, and cap it at
+        // the latest block the same way.
         let latest_block = storage.get_latest_block_number()?;
+        let earliest_block = announced_earliest_block(storage, latest_block).await?;
         let block_header =
             storage
                 .get_block_header(latest_block)?

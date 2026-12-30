@@ -21,7 +21,7 @@ lint-l1:
 		--release -- -D warnings
 
 lint-l2:
-	cargo clippy --all-targets -F debug,sync-test,l2,l2-sql \
+	cargo clippy --all-targets -F debug,sync-test,l2,l2-sql,quote \
 		--workspace --exclude ethrex-prover --exclude ethrex-guest-program \
 		--release -- -D warnings
 
@@ -312,8 +312,29 @@ update-cargo-lock: ## 📦 Update Cargo.lock files
 	cargo tree --manifest-path crates/l2/tee/quote-gen/Cargo.toml
 	cargo tree --manifest-path crates/vm/levm/bench/revm_comparison/Cargo.toml
 	cargo tree --manifest-path tooling/zkevm_bench/Cargo.toml
+	cargo tree --manifest-path tooling/lab/builder/Cargo.toml
+	cargo tree --manifest-path tooling/lab/builder/integration/Cargo.toml
 	cargo tree --manifest-path tooling/Cargo.toml
 	cargo tree --manifest-path tooling/ef_tests/state/Cargo.toml
+
+# Advisories, duplicate/banned crates and dependency sources, for every lockfile
+# that ships in a binary. Keep this list in sync with the matrix in
+# .github/workflows/pr-daily_cargo_deny.yaml. The guest locks use their own
+# config because bumping them changes the verification keys. Unmaintained and
+# unsound advisories are reported as warnings; vulnerabilities fail.
+# Needs cargo-deny: `cargo install --locked cargo-deny`.
+DENY_CHECK := check -W unmaintained -W unsound advisories bans sources
+GUEST_DENY := --config crates/guest-program/deny.toml
+deny: ## 🛡️ Check dependency advisories and sources with cargo-deny
+	cargo deny --locked --config deny.toml $(DENY_CHECK)
+	cargo deny --locked --config deny.toml --manifest-path crates/l2/tee/quote-gen/Cargo.toml $(DENY_CHECK)
+	cargo deny --locked $(GUEST_DENY) --manifest-path crates/guest-program/bin/sp1/Cargo.toml $(DENY_CHECK)
+	cargo deny --locked $(GUEST_DENY) --manifest-path crates/guest-program/bin/zisk/Cargo.toml $(DENY_CHECK)
+	cargo deny --locked $(GUEST_DENY) --manifest-path crates/guest-program/bin/openvm/Cargo.toml $(DENY_CHECK)
+	cargo deny --locked $(GUEST_DENY) --manifest-path crates/guest-program/stateless-validator/bin/sp1/Cargo.toml $(DENY_CHECK)
+	cargo deny --locked $(GUEST_DENY) --manifest-path crates/guest-program/stateless-validator/bin/zisk/Cargo.toml $(DENY_CHECK)
+	cargo deny --locked $(GUEST_DENY) --manifest-path crates/guest-program/stateless-validator/bin/openvm/Cargo.toml $(DENY_CHECK)
+	cargo deny --locked $(GUEST_DENY) --manifest-path crates/guest-program-v2/bin/zisk/Cargo.toml $(DENY_CHECK)
 
 check-ere-pins: ## 🔍 Check the stateless-validator guests agree on one ere release
 	# Prints the tag on success. Fails if any manifest has moved off it, including
@@ -346,5 +367,7 @@ check-cargo-lock: ## 🔍 Check Cargo.lock files are up to date
 	cargo metadata --locked --manifest-path crates/vm/levm/bench/revm_comparison/Cargo.toml > /dev/null
 	# zkevm_bench is a standalone workspace (x86-64-only zisk dep); metadata avoids needing the toolchain
 	cargo metadata --locked --manifest-path tooling/zkevm_bench/Cargo.toml > /dev/null
+	cargo metadata --locked --manifest-path tooling/lab/builder/Cargo.toml > /dev/null
+	cargo metadata --locked --manifest-path tooling/lab/builder/integration/Cargo.toml > /dev/null
 	cargo metadata --locked --manifest-path tooling/Cargo.toml > /dev/null
 	cargo metadata --locked --manifest-path tooling/ef_tests/state/Cargo.toml > /dev/null

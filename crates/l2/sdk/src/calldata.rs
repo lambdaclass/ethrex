@@ -45,7 +45,7 @@ pub fn parse_signature(signature: &str) -> Result<(String, Vec<String>), Calldat
             ',' if parenthesis_depth == 0 => {
                 if !current_param.is_empty() {
                     splitted_params.push(current_param.trim().to_string());
-                    current_param = String::new();
+                    current_param.clear();
                 }
             }
             _ => current_param.push(ch),
@@ -83,7 +83,7 @@ pub fn encode_calldata(signature: &str, values: &[Value]) -> Result<Vec<u8>, Cal
     // that case happen when we have a function selector as follows: function name()
     let mut params = params;
     if params.is_empty() {
-        params = vec![];
+        params.clear();
     }
 
     if params.len() != values.len() {
@@ -550,7 +550,9 @@ pub fn from_hex_string_to_h256_array(hex_string: &str) -> Result<Vec<H256>, EthC
 
     // Convert the slice directly to H256 array
     bytes[data_start..data_end]
-        .chunks_exact(32)
+        .as_chunks::<32>()
+        .0
+        .iter()
         .map(|chunk| Ok(H256::from_slice(chunk)))
         .collect()
 }

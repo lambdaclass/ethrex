@@ -258,8 +258,8 @@ async fn load_test(
                         chain_id: Some(chain_id),
                         value,
                         nonce: Some(nonce + i),
-                        max_fee_per_gas: Some(MAX_FEE_PER_GAS),
-                        max_priority_fee_per_gas: Some(10_u64),
+                        max_fee_per_gas: Some(MAX_FEE_PER_GAS.into()),
+                        max_priority_fee_per_gas: Some(U256::from(10)),
                         gas_limit: Some(TX_GAS_COST * 100),
                         ..Default::default()
                     },

@@ -1,5 +1,5 @@
 // TODO: Handle this expects
-#[expect(clippy::result_large_err)]
+#![allow(clippy::result_large_err)]
 pub mod app;
 pub mod config;
 pub mod error;

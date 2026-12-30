@@ -114,8 +114,9 @@ async fn slot_iteration_stops_at_the_account_boundary() {
 
     let slots: Vec<(H256, U256)> = flat
         .iter_slots(at(2))
-        .map(|(hash, encoded)| {
+        .map(|entry| {
             use ethrex_rlp::decode::RLPDecode;
+            let (hash, encoded) = entry.expect("iter slot");
             (hash, U256::decode(&encoded).expect("decode slot"))
         })
         .collect();

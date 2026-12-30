@@ -252,7 +252,7 @@ impl Runner {
     /// store lacks is recorded as a miss by the read and leaves the gas unchanged.
     fn affordable_gas(&self, tx: &GenericTransaction, gas: u64) -> u64 {
         let header = self.db.store.anchor().header();
-        let base_fee = header.base_fee_per_gas.unwrap_or_default();
+        let base_fee = U256::from(header.base_fee_per_gas.unwrap_or_default());
         let price = if !tx.gas_price.is_zero() {
             tx.gas_price
         } else if let Some(max_fee) = tx.max_fee_per_gas {
@@ -260,7 +260,7 @@ impl Runner {
                 .max_priority_fee_per_gas
                 .unwrap_or(max_fee)
                 .min(max_fee.saturating_sub(base_fee));
-            U256::from(base_fee.saturating_add(tip))
+            base_fee.saturating_add(tip)
         } else {
             return gas;
         };

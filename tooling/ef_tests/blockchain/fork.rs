@@ -1,4 +1,4 @@
-use ethrex_common::{H160, types::ChainConfig};
+use ethrex_common::{H160, U256, types::ChainConfig};
 use lazy_static::lazy_static;
 use serde::Deserialize;
 use std::str::FromStr;
@@ -23,7 +23,7 @@ lazy_static! {
         arrow_glacier_block: Some(0),
         gray_glacier_block: Some(0),
         merge_netsplit_block: Some(0),
-        terminal_total_difficulty: Some(0),
+        terminal_total_difficulty: Some(U256::zero()),
         ..Default::default()
     };
     pub static ref MERGE_TO_SHANGHAI_AT_15K_CONFIG: ChainConfig = ChainConfig {

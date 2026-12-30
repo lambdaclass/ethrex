@@ -3,16 +3,24 @@
 //!
 //! This module provides the actors that implement the native rollup L2 lifecycle:
 //!
-//! - **NativeL1Watcher**: polls L1 for `L1MessageRecorded` events and forwards
-//!   them to the block producer via `EnqueueL1Messages` messages
+//! - **NativeL1Watcher**: polls the finalized L1 blocks for `L1MessageRecorded` events
+//!   and forwards them to the block producer via `EnqueueL1Messages` messages
 //! - **NativeBlockProducer**: owns the pending-L1-messages queue, drains it to
-//!   build relayer txs, and uses the standard payload builder flow to produce blocks
-//! - **NativeL1Advancer**: reads produced blocks from the Store, generates an
-//!   execution witness, and submits via advance()
+//!   build relayer txs, and uses the standard payload builder flow to produce blocks.
+//!   It stores the EXECUTE input of each block before the block is canonical
+//! - **NativeL1Advancer**: reads produced blocks and their inputs from the stores, and
+//!   submits them via advance()
+//!
+//! [`settlement`] has what the producer and the advancer share: the input of the EXECUTE
+//! precompile for a block, and whether advance() can settle it.
 
 pub mod block_producer;
 pub mod l1_advancer;
 pub mod l1_watcher;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+mod mock_l1;
+pub mod settlement;
 pub mod types;
 
 use std::sync::Arc;
@@ -30,6 +38,7 @@ use l1_advancer::NativeL1Advancer;
 use l1_watcher::NativeL1Watcher;
 
 use ethrex_storage::Store;
+use ethrex_storage_rollup::StoreRollup;
 
 /// Configuration for the native rollup L2.
 #[derive(Clone, Debug)]
@@ -63,12 +72,13 @@ pub struct NativeRollupConfig {
 /// Spawns three actors (producer first, so the watcher can hold its `ActorRef`):
 /// 1. NativeBlockProducer — owns the pending-L1-messages queue, builds relayer txs, produces blocks
 /// 2. NativeL1Watcher — polls L1 for L1MessageRecorded events, forwards them to the producer
-/// 3. NativeL1Advancer — reads blocks from Store, generates witness, submits to L1
+/// 3. NativeL1Advancer — reads blocks and their EXECUTE inputs, submits to L1
 ///
 /// Returns refs to the spawned actors.
 #[allow(clippy::type_complexity)]
 pub fn start_native_rollup_l2(
     store: Store,
+    rollup_store: StoreRollup,
     blockchain: Arc<Blockchain>,
     config: NativeRollupConfig,
 ) -> Result<
@@ -88,7 +98,6 @@ pub fn start_native_rollup_l2(
     let eth_client = EthClient::new_with_multiple_urls(config.l1_rpc_urls.clone())?;
 
     // 1. Spawn NativeBlockProducer first so the watcher can hold its ActorRef.
-    let relayer_address = config.relayer_signer.address();
     let producer_config = NativeBlockProducerConfig {
         block_time_ms: config.block_time_ms,
         coinbase: config.coinbase,
@@ -96,8 +105,12 @@ pub fn start_native_rollup_l2(
         chain_id: config.chain_id,
         relayer_signer: config.relayer_signer,
     };
-    let producer_ref =
-        NativeBlockProducer::spawn(store.clone(), producer_config, blockchain.clone());
+    let producer_ref = NativeBlockProducer::spawn(
+        store.clone(),
+        rollup_store.clone(),
+        producer_config,
+        blockchain.clone(),
+    );
     info!("  NativeBlockProducer started");
 
     // 2. Spawn NativeL1Watcher with a handle to the block producer.
@@ -116,8 +129,8 @@ pub fn start_native_rollup_l2(
         config.contract_address,
         config.l1_signer,
         store,
+        rollup_store,
         blockchain,
-        relayer_address,
         config.advance_interval_ms,
     );
     info!("  NativeL1Advancer started");

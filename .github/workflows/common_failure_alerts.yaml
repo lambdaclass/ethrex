@@ -3,6 +3,7 @@ name: Workflow Failure Alerts
 on:
   workflow_run:
     workflows:
+      - Cargo Deny
       - Daily Hive Report
       - Daily Lines of Code Report
       - Daily Snapsync Check
@@ -16,6 +17,7 @@ on:
       - LEVM
       - Publish Docker
       - Publish Ethrex docs to https://docs.ethrex.xyz/
+      - Soundness sync
     branches:
       - main
     types:

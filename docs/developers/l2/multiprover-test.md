@@ -10,7 +10,7 @@ Deploy with `ETHREX_TDX_DEV_MODE=false` and boot the prover VM as a **real TDX g
 
 Dev mode (`ETHREX_TDX_DEV_MODE=true`) is what CI uses, and it is not equivalent: `register()` short-circuits, taking the signing address from the quote's first 20 bytes and skipping verification entirely. That only works with a *plain* QEMU guest, whose dev quote begins with that address. Booting a real TDX guest in dev mode registers quote-header bytes as the signer and every `verifyBatch` then reverts with `InvalidTdxProof()` (`0x62013a95`) while registration appears to have succeeded. Dev mode is the fallback when no TDX host is available; it does not exercise the verifier.
 
-Three things must be on chain before a real quote will verify. The deploy handles none of them, and `ethrex` normally loads the collateral by shelling out to `automata-dcap-qpl-tool` — which cannot work here, because it resolves contract addresses from a registry keyed by chain id and rejects the dev L1 with `Unsupported chain_id: 9`. Its failure is silent: `prepare_quote_prerequisites` discards the tool's exit status, so the first symptom is an unrelated revert later. Load the collateral directly instead, as [step 3](#3-load-this-platforms-tdx-collateral) does.
+Three things must be on chain before a real quote will verify. The deploy handles none of them, and `ethrex` normally loads the collateral by shelling out to `automata-dcap-qpl-tool` — which cannot work here, because it resolves contract addresses from a registry keyed by chain id and rejects the dev L1 with `Unsupported chain_id: 9`. The proof coordinator doesn't register the prover if the tool fails, so the test gives it `/bin/true` as the tool and loads the collateral directly instead, as [step 4](#4-load-this-platforms-tdx-collateral) does.
 
 ### The verifier's expected measurements
 
@@ -159,7 +159,7 @@ Each response is `{"<object>": {...}, "signature": "<hex>"}`; the DAO wants the 
 
 ### 5. Start the sequencer
 
-The proof coordinator must bind `0.0.0.0` so the SP1 prover on the other host can reach it, and the qpl tool path must be passed even in dev mode.
+The proof coordinator must bind `0.0.0.0` so the SP1 prover on the other host can reach it, and the qpl tool path must be passed even in dev mode. It is `/bin/true` because the real tool fails on the dev L1, and the collateral is there since step 4.
 
 `--committer.commit-time` must not outpace proof generation. Both proofs are required per batch, so the pipeline advances at the slower prover's rate: an SP1 proof on `l2-gpu` measured a steady 106s, which is why 120s is used here. At 15s the committer outruns proving by about 7x, and the gap never closes — a 63-hour run reached batch 10983 committed against 2127 verified. Step 9 cannot pass in that state, however long it is left running.
 
@@ -178,7 +178,7 @@ set -a; . ~/multiprover/$TAG/.env; set +a
   --proof-coordinator.l1-private-key 0x39725efee3fb28614de3bacaffe4cc4bd8c436257e2c8bb887c4b5c4be45e76d \
   --proof-coordinator.tdx-private-key 0x39725efee3fb28614de3bacaffe4cc4bd8c436257e2c8bb887c4b5c4be45e76d \
   --proof-coordinator.addr 0.0.0.0 \
-  --proof-coordinator.qpl-tool-path <path to automata-dcap-qpl-tool> &
+  --proof-coordinator.qpl-tool-path /bin/true &
 ```
 
 ### 6. Start the TDX prover VM
@@ -238,7 +238,8 @@ cargo test -p ethrex-test l2_integration_test --release --features l2 -- --nocap
 | `MRTD mismatch` on registration | the verifier was deployed with the committed measurements; pin them to the image under test (step 2) |
 | `TCB_Cert_Expired` (`0xea8cd522`) on upsert | nothing has expired: `CA.SIGNING` was never loaded, so signatures cannot be checked (step 4) |
 | `Incorrect_Enclave_Id_Version` (`0x4e0f5696`) | TD_QE needs version 4 or 5, not the `version` inside the JSON |
-| `Unsupported chain_id: 9` | `automata-dcap-qpl-tool` cannot serve a dev chain; load the collateral directly (step 4) |
+| `The QPL tool failed` with `Unsupported chain_id: 9` | `automata-dcap-qpl-tool` cannot serve a dev chain; load the collateral directly (step 4) and pass `--proof-coordinator.qpl-tool-path /bin/true` |
+| `The QPL tool failed` with `unexpected argument '--private_key_env'` | the tool was built before the patch that adds it; run `make clean` in `crates/l2/tee/contracts` and build it again |
 | `verifyBatch` reverts `0x62013a95` | `InvalidTdxProof()` — a real quote was registered while dev mode was on, so the signer is quote-header bytes; deploy with `ETHREX_TDX_DEV_MODE=false` |
 | Suite hangs in a withdrawal test and later fails on an unreachable L2 RPC | verification is thousands of batches behind commits; `--committer.commit-time` is below the SP1 proof time (step 5) |
 | VM sits on `No blocks to prove` while batches are committed | the prover is asking for a batch whose input was pruned; restart from a fresh L1 **and** L2 with both provers attached before the first batch |

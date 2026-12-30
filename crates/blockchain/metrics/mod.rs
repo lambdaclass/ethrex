@@ -25,6 +25,126 @@ pub mod sync;
 #[cfg(any(feature = "api", feature = "transactions"))]
 pub mod transactions;
 
+use std::sync::LazyLock;
+use std::time::Instant;
+
+/// Shared monotonic boot timestamp used by both Prometheus restart-window histograms and
+/// per-block correlation logs so both agree on the exact restart age and window.
+static PROCESS_BOOT_INSTANT: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Anchors the shared monotonic boot clock if not yet initialized.
+#[inline]
+pub fn init_boot_instant() -> Instant {
+    *PROCESS_BOOT_INSTANT
+}
+
+/// Monotonic age in seconds since [`init_boot_instant`].
+#[inline]
+pub fn restart_age_secs() -> u64 {
+    PROCESS_BOOT_INSTANT.elapsed().as_secs()
+}
+
+/// Monotonic age in seconds at a captured monotonic timestamp `at`.
+#[inline]
+pub fn restart_age_secs_at(at: Instant) -> u64 {
+    at.saturating_duration_since(*PROCESS_BOOT_INSTANT)
+        .as_secs()
+}
+
+/// Gas-used upper boundary for the light gas tier (`< 15M`).
+pub const GAS_TIER_LIGHT_MAX: u64 = 15_000_000;
+/// Gas-used upper boundary for the medium gas tier (`15M..25M`).
+pub const GAS_TIER_MEDIUM_MAX: u64 = 25_000_000;
+/// Gas-used lower boundary for the heavy gas tier (`>= 35M`).
+pub const GAS_TIER_HEAVY_MIN: u64 = 35_000_000;
+
+/// Restart-age upper boundary (seconds) for the cold restart window (`0..5m`).
+pub const RESTART_WINDOW_COLD_MAX_SECS: u64 = 5 * 60;
+/// Restart-age upper boundary (seconds) for the warming restart window (`5..15m`).
+pub const RESTART_WINDOW_WARMING_MAX_SECS: u64 = 15 * 60;
+
+/// Origin of a block import through the unified execution pipeline, keeping live Engine API
+/// payloads separated from bulk sync / replay imports in Prometheus series and logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportSource {
+    NewPayload,
+    Pipeline,
+}
+
+impl ImportSource {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NewPayload => "new_payload",
+            Self::Pipeline => "pipeline",
+        }
+    }
+}
+
+/// Coarse gas-used tier for low-cardinality Prometheus slicing and per-block correlation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GasTier {
+    Lt15M,
+    From15MTo25M,
+    From25MTo35M,
+    Ge35M,
+}
+
+impl GasTier {
+    #[inline]
+    pub const fn from_gas_used(gas_used: u64) -> Self {
+        if gas_used < GAS_TIER_LIGHT_MAX {
+            Self::Lt15M
+        } else if gas_used < GAS_TIER_MEDIUM_MAX {
+            Self::From15MTo25M
+        } else if gas_used < GAS_TIER_HEAVY_MIN {
+            Self::From25MTo35M
+        } else {
+            Self::Ge35M
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lt15M => "lt_15m",
+            Self::From15MTo25M => "15m_to_25m",
+            Self::From25MTo35M => "25m_to_35m",
+            Self::Ge35M => "ge_35m",
+        }
+    }
+}
+
+/// Process restart-age window for separating cold/warming start-up penalties from warm steady state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartWindow {
+    Cold0To5m,
+    Warming5To15m,
+    Warm15mPlus,
+}
+
+impl RestartWindow {
+    #[inline]
+    pub const fn from_age_secs(age_secs: u64) -> Self {
+        if age_secs < RESTART_WINDOW_COLD_MAX_SECS {
+            Self::Cold0To5m
+        } else if age_secs < RESTART_WINDOW_WARMING_MAX_SECS {
+            Self::Warming5To15m
+        } else {
+            Self::Warm15mPlus
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cold0To5m => "cold_0_5m",
+            Self::Warming5To15m => "warming_5_15m",
+            Self::Warm15mPlus => "warm_15m_plus",
+        }
+    }
+}
+
 /// A macro to conditionally enable metrics-related code.
 ///
 /// This macro wraps the provided code block with a `#[cfg(feature = "metrics")]` attribute.

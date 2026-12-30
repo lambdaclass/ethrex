@@ -6,14 +6,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::error::MempoolError;
 use ethrex_common::{
     Address, H160, H256, U256,
+    seeded_hash::{SeededHashMap, SeededHashSet},
     types::{
-        BYTES_PER_CELL, BlobTuple, BlobsBundle, BlockHeader, CELLS_PER_EXT_BLOB, ChainConfig,
-        FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER, Fork, MempoolTransaction, Transaction, TxType,
+        BYTES_PER_CELL, Blob, BlobTuple, BlobsBundle, BlockHeader, CELLS_PER_EXT_BLOB, ChainConfig,
+        Commitment, FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER, Fork, MempoolTransaction,
+        P2PTransaction, Proof, Transaction, TxType, WrappedEIP4844Transaction,
         kzg_commitment_to_versioned_hash,
     },
     utils::keccak,
@@ -119,9 +121,9 @@ pub const RECENTLY_INCLUDED_TTL: Duration = Duration::from_secs(60);
 /// blobpool `datacap`) so memory is bounded regardless of blobs-per-tx.
 pub const MAX_BLOB_MEMPOOL_SIZE: usize = 512;
 
-/// Hashes [`Mempool::subscribe_new_transactions`] buffers for a subscriber that
-/// has not read them yet, the same as geth's `txChanSize`. A subscriber further
-/// behind skips the oldest ones.
+/// Transactions [`Mempool::subscribe_new_transactions`] buffers for a subscriber
+/// that has not read them yet, the same as geth's `txChanSize`. A subscriber
+/// further behind skips the oldest ones.
 pub const NEW_TRANSACTIONS_CAPACITY: usize = 4096;
 
 /// Keccak-256 hash of the canonical paymaster bytecode (EIP-8141).
@@ -225,21 +227,55 @@ pub struct Alternate {
     pub tx_size: usize,
 }
 
+/// The blob proofs a sidecar carries, which decide the requests it can serve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlobProofKind {
+    /// One EIP-4844 proof per blob (a version-0 sidecar).
+    Blob,
+    /// One proof per cell of the extended blob (an EIP-7594 sidecar).
+    Cell,
+}
+
+impl BlobProofKind {
+    /// Whether `bundle` carries proofs of this kind.
+    fn carried_by(self, bundle: &BlobsBundle) -> bool {
+        match self {
+            BlobProofKind::Blob => bundle.version == 0,
+            BlobProofKind::Cell => bundle.version != 0,
+        }
+    }
+}
+
+/// Copies borrowed blob tuples out of the pool.
+fn owned_blob_tuples(refs: &[Option<(&Blob, &Commitment, &[Proof])>]) -> Vec<Option<BlobTuple>> {
+    refs.iter()
+        .map(|entry| {
+            entry.map(|(blob, commitment, proofs)| (Box::new(*blob), *commitment, proofs.to_vec()))
+        })
+        .collect()
+}
+
+/// Maps keyed by values that peers and RPC callers choose (transaction hashes, including hashes
+/// a peer only announces, blob versioned hashes, sender and paymaster addresses, and peer ids,
+/// which remote nodes pick for themselves) use a seeded hasher. With an unseeded one, a caller
+/// can pick keys that share a bucket and turn every insert and lookup made under the mempool
+/// lock into a scan. Only cell indices, bounded by a transaction's blob and column counts, keep
+/// the unseeded hasher.
 #[derive(Debug, Default)]
 struct MempoolInner {
-    broadcast_pool: FxHashSet<H256>,
-    transaction_pool: FxHashMap<H256, MempoolTransaction>,
-    blobs_bundle_pool: FxHashMap<H256, BlobsBundle>,
+    broadcast_pool: SeededHashSet<H256>,
+    transaction_pool: SeededHashMap<H256, MempoolTransaction>,
+    blobs_bundle_pool: SeededHashMap<H256, BlobsBundle>,
     /// Transaction hashes that have been requested via GetPooledTransactions
     /// but whose responses haven't arrived yet, each with the peer it is
     /// requested from. Used to avoid sending duplicate requests when multiple
     /// peers announce the same transaction.
-    in_flight_txs: FxHashMap<H256, H256>,
+    in_flight_txs: SeededHashMap<H256, H256>,
     /// Hashes of transactions admitted with `--mempool.private` set: they
     /// MUST NOT be propagated to peers via any P2P path (broadcast,
     /// new-peer pooled-hash dump, or `GetPooledTransactions` responses).
     /// Cleared on transaction removal alongside `broadcast_pool`.
-    private_pool: FxHashSet<H256>,
+    private_pool: SeededHashSet<H256>,
     /// For each announced hash, the queue of *alternate* announcers that also
     /// advertised it while the hash was already in-flight from someone else.
     /// Each entry carries the announcer's own announced type and size so the
@@ -248,10 +284,10 @@ struct MempoolInner {
     /// request fails or the responding peer disconnects. The `Instant` records
     /// the last time the entry was touched so a periodic pruner can drop stale
     /// entries.
-    alternates: FxHashMap<H256, (VecDeque<Alternate>, Instant)>,
+    alternates: SeededHashMap<H256, (VecDeque<Alternate>, Instant)>,
     /// Maps blob versioned hashes to transaction hashes that include them and a position inside
     /// blob bundle where blob and its adjacent data is available.
-    blobs_bundle_by_versioned_hash: FxHashMap<H256, FxHashMap<H256, usize>>,
+    blobs_bundle_by_versioned_hash: SeededHashMap<H256, SeededHashMap<H256, usize>>,
     txs_by_sender_nonce: BTreeMap<(H160, u64), H256>,
     txs_order: VecDeque<H256>,
     max_mempool_size: usize,
@@ -264,52 +300,52 @@ struct MempoolInner {
     /// FCU v4 `custodyColumns`; defaults to 0 when sampling is disabled).
     custody_columns: u128,
     /// Verified cells for blob transactions that are in the pool.
-    cells: FxHashMap<H256, TxCells>,
+    cells: SeededHashMap<H256, TxCells>,
     /// For each blob tx hash, the set of peer IDs that have announced it
     /// via NewPooledTransactionHashes72 (sampler role tracking).
-    provider_announcers: FxHashMap<H256, FxHashSet<H256>>,
+    provider_announcers: SeededHashMap<H256, SeededHashSet<H256>>,
     /// How many hashes each peer holds in `in_flight_txs` (as the peer they are
     /// requested from), `alternates` and `provider_announcers` together, checked
     /// against `MAX_ANNOUNCED_HASHES_PER_PEER`. Every insertion into those maps
     /// charges the peer and every removal releases it; peers at zero are dropped.
-    announced_per_peer: FxHashMap<H256, usize>,
+    announced_per_peer: SeededHashMap<H256, usize>,
     /// Transactions of recent head blocks, each with when its block was noted; entries older
     /// than `RECENTLY_INCLUDED_TTL` are dropped as the next block is noted.
-    recently_included: FxHashMap<H256, Instant>,
+    recently_included: SeededHashMap<H256, Instant>,
     /// Last announced cell_mask per peer (peer_id -> mask).
     /// Used to check which peers can serve a given column set.
-    peer_cell_availability: FxHashMap<H256, u128>,
+    peer_cell_availability: SeededHashMap<H256, u128>,
     /// Tracks the currently pending frame transaction hash per sender (EIP-8141).
     /// At most one pending frame tx per sender is allowed to avoid ordering
     /// ambiguity and DoS. Populated on insert; cleared on removal.
     /// Must be kept consistent with `remove_transaction_with_lock`.
-    pending_frame_tx_by_sender: FxHashMap<Address, (H256, u64)>,
+    pending_frame_tx_by_sender: SeededHashMap<Address, (H256, u64)>,
     /// Sum of reserved max-cost (TXPARAM 0x06) per paymaster across all pending
     /// frame txs that paymaster sponsors (EIP-8141). Admission checks a
     /// paymaster's balance against this running total so concurrently-pending
     /// sponsored txs cannot collectively overdraw it. Incremented in the locked
     /// section of `add_transaction`; decremented in `remove_transaction_with_lock`.
-    reserved_pending_cost: FxHashMap<Address, U256>,
+    reserved_pending_cost: SeededHashMap<Address, U256>,
     /// Count of pending frame txs sponsored by each NON-canonical paymaster
     /// (EIP-8141). Bounded by `FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER`.
     /// Incremented in the locked section of `add_transaction`; decremented in
     /// `remove_transaction_with_lock`.
-    noncanonical_paymaster_pending: FxHashMap<Address, u8>,
+    noncanonical_paymaster_pending: SeededHashMap<Address, u8>,
     /// Per-frame-tx reservation record, keyed by tx hash. Carries the paymaster,
     /// reserved cost, canonical flag, and touched sender slots so the single
     /// removal path can decrement the other maps and the post-block revalidation
     /// can bound its affected set. Populated on insert; removed on removal.
-    frame_tx_paymaster: FxHashMap<H256, FramePaymasterReservation>,
+    frame_tx_paymaster: SeededHashMap<H256, FramePaymasterReservation>,
 }
 
 /// Charges `peer` one announced hash against `MAX_ANNOUNCED_HASHES_PER_PEER`.
-fn charge_announcer(announced_per_peer: &mut FxHashMap<H256, usize>, peer: H256) {
+fn charge_announcer(announced_per_peer: &mut SeededHashMap<H256, usize>, peer: H256) {
     *announced_per_peer.entry(peer).or_default() += 1;
 }
 
 /// Releases one announced hash charged to `peer`, forgetting the peer once it
 /// holds none. Every release must match a charge; a mismatch fails debug builds.
-fn release_announcer(announced_per_peer: &mut FxHashMap<H256, usize>, peer: H256) {
+fn release_announcer(announced_per_peer: &mut SeededHashMap<H256, usize>, peer: H256) {
     let Entry::Occupied(mut entry) = announced_per_peer.entry(peer) else {
         debug_assert!(
             false,
@@ -328,7 +364,7 @@ impl MempoolInner {
     fn new(max_mempool_size: usize) -> Self {
         MempoolInner {
             txs_order: VecDeque::with_capacity(max_mempool_size * 2),
-            transaction_pool: FxHashMap::with_capacity_and_hasher(
+            transaction_pool: SeededHashMap::with_capacity_and_hasher(
                 max_mempool_size,
                 Default::default(),
             ),
@@ -411,6 +447,18 @@ impl MempoolInner {
         Ok(())
     }
 
+    /// Insert a blobs bundle and its versioned-hash index entries with the lock already held.
+    fn insert_blob_bundle(&mut self, tx_hash: H256, blobs_bundle: BlobsBundle) {
+        for (i, c) in blobs_bundle.commitments.iter().enumerate() {
+            let versioned_hash = kzg_commitment_to_versioned_hash(c);
+            self.blobs_bundle_by_versioned_hash
+                .entry(versioned_hash)
+                .or_default()
+                .insert(tx_hash, i);
+        }
+        self.blobs_bundle_pool.insert(tx_hash, blobs_bundle);
+    }
+
     /// Remove a blobs bundle from the pool
     pub fn remove_blob_bundle(&mut self, hash: &H256) {
         let Some(h) = self.blobs_bundle_pool.remove(hash) else {
@@ -429,6 +477,30 @@ impl MempoolInner {
                 }
             }
         }
+    }
+
+    /// The `(tx_hash, blob_index)` of a pooled transaction that holds the blob behind
+    /// `versioned_hash` and whose sidecar `serves` accepts, the lowest such pair if several do.
+    ///
+    /// Several transactions can carry the same blob, and they need not hold the same data: one
+    /// can hold the full sidecar while another holds only cells sampled from peers, or the two
+    /// can carry different proof formats. Each is checked instead of taking whichever the index
+    /// lists first.
+    fn blob_holder(
+        &self,
+        versioned_hash: &H256,
+        serves: impl Fn(&H256, &BlobsBundle, usize) -> bool,
+    ) -> Option<(H256, usize)> {
+        self.blobs_bundle_by_versioned_hash
+            .get(versioned_hash)?
+            .iter()
+            .filter(|(tx_hash, index)| {
+                self.blobs_bundle_pool
+                    .get(*tx_hash)
+                    .is_some_and(|bundle| serves(tx_hash, bundle, **index))
+            })
+            .map(|(tx_hash, index)| (*tx_hash, *index))
+            .min()
     }
 
     /// Number of blob (EIP-4844) txs currently in the pool. Each blob tx has
@@ -451,7 +523,11 @@ impl MempoolInner {
             if s != sender || nonce != expected {
                 break;
             }
-            expected += 1;
+            // No nonce follows the last one.
+            let Some(following) = nonce.checked_add(1) else {
+                break;
+            };
+            expected = following;
         }
         expected
     }
@@ -637,7 +713,7 @@ impl MempoolInner {
             // `blobs_bundle_pool` is keyed by blob-tx hash, so its keys are
             // exactly the blob txs currently held. First pass: lowest pooled
             // blob nonce per sender, the per-sender baseline for the offset.
-            let mut min_nonce_by_sender: FxHashMap<Address, u64> = FxHashMap::default();
+            let mut min_nonce_by_sender: SeededHashMap<Address, u64> = SeededHashMap::default();
             for tx in self
                 .blobs_bundle_pool
                 .keys()
@@ -724,9 +800,9 @@ pub struct Mempool {
     /// snapshotted the mempool, so it can decide whether a stale build is safe
     /// to return.
     tx_seq: AtomicU64,
-    /// The hash of every transaction added to the pool for broadcast. Private
+    /// Every transaction added to the pool for broadcast, with its hash. Private
     /// transactions are left out, as they are from P2P.
-    new_transactions: tokio::sync::broadcast::Sender<H256>,
+    new_transactions: tokio::sync::broadcast::Sender<(H256, MempoolTransaction)>,
     /// When true, the EIP-8070 sampler/provider state machine is active.
     /// When false (default), the node always acts as provider (p=1.0).
     pub blob_sampling_enabled: bool,
@@ -741,12 +817,44 @@ pub struct Mempool {
     /// the Engine API FCU v4). The p2p sweep compares it against its last-seen
     /// value to re-sample pending blob txs for newly-custodied columns.
     custody_generation: AtomicU64,
+    /// Immutable replacement fee bump policy `(regular_pct, blob_pct)` used by the
+    /// locked replacement check in `add_transaction_inner`. Configured explicitly via
+    /// [`Self::with_price_bumps`] or latched once from the first `find_tx_to_replace`
+    /// call (matching `Blockchain`'s immutable `BlockchainOptions`), defaulting to
+    /// `(DEFAULT_PRICE_BUMP_PERCENT, DEFAULT_BLOB_PRICE_BUMP_PERCENT)`.
+    replacement_policy: std::sync::OnceLock<(u64, u64)>,
 }
 
 impl Default for Mempool {
     fn default() -> Self {
         Self::new(0)
     }
+}
+
+/// Snapshot of a pooled blob transaction's announcement metadata computed under a single
+/// mempool read lock without cloning the `BlobsBundle` (up to ~786 KiB per tx).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlobAnnouncementInfo {
+    /// Whether the stored bundle holds full blobs matching its commitments (required for
+    /// pre-eth/72 announcements; elided eth/72 bundles have `blobs.len() != commitments.len()`).
+    pub is_full_bundle: bool,
+    /// RLP payload byte length of `(wrapper_version?, blobs, commitments, proofs)` in
+    /// `WrappedEIP4844Transaction` encoding.
+    pub sidecar_fields_rlp_len: usize,
+    /// Cell availability mask for eth/72 announcements (`u128::MAX` if full blobs are held,
+    /// otherwise the sampled cells mask).
+    pub available_cell_mask: u128,
+}
+
+/// What verifying the cells of a pooled blob transaction takes: the commitments and proofs of
+/// its sidecar, copied under a single mempool read lock. The blobs, 128 KiB each against about
+/// 6 KiB of cell proofs, stay in the pool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidecarProofs {
+    /// One commitment per blob.
+    pub commitments: Vec<Commitment>,
+    /// `CELLS_PER_EXT_BLOB` cell proofs per blob, blob by blob, in a sidecar with cell proofs.
+    pub proofs: Vec<Proof>,
 }
 
 impl Mempool {
@@ -759,7 +867,25 @@ impl Mempool {
             blob_sampling_enabled: false,
             eager_provider: AtomicBool::new(false),
             custody_generation: AtomicU64::new(0),
+            replacement_policy: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Configure immutable replacement price bump percentages (defaults to
+    /// [`crate::DEFAULT_PRICE_BUMP_PERCENT`] and [`crate::DEFAULT_BLOB_PRICE_BUMP_PERCENT`]).
+    /// Builder-style; once set, lookups cannot overwrite this policy.
+    pub fn with_price_bumps(self, price_bump_percent: u64, blob_price_bump_percent: u64) -> Self {
+        let _ = self
+            .replacement_policy
+            .set((price_bump_percent, blob_price_bump_percent));
+        self
+    }
+
+    fn replacement_price_bumps(&self) -> (u64, u64) {
+        self.replacement_policy.get().copied().unwrap_or((
+            crate::DEFAULT_PRICE_BUMP_PERCENT,
+            crate::DEFAULT_BLOB_PRICE_BUMP_PERCENT,
+        ))
     }
 
     /// Create a mempool with blob sampling enabled.
@@ -820,10 +946,12 @@ impl Mempool {
         }
     }
 
-    /// Receives the hash of every transaction added to the pool from now on,
+    /// Receives every transaction added to the pool from now on, with its hash,
     /// except private ones. Backs `eth_newPendingTransactionFilter` and
     /// `eth_subscribe("newPendingTransactions")`.
-    pub fn subscribe_new_transactions(&self) -> tokio::sync::broadcast::Receiver<H256> {
+    pub fn subscribe_new_transactions(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<(H256, MempoolTransaction)> {
         self.new_transactions.subscribe()
     }
 
@@ -873,6 +1001,7 @@ impl Mempool {
             hash,
             sender,
             transaction,
+            None,
             frame_reservation,
             sender_admission,
             true,
@@ -895,6 +1024,53 @@ impl Mempool {
             hash,
             sender,
             transaction,
+            None,
+            frame_reservation,
+            sender_admission,
+            false,
+        )
+    }
+
+    /// Atomically add a blob transaction and its sidecar bundle under a single write lock.
+    ///
+    /// Re-checks `contains_key(&hash)` under the write lock before running admission or
+    /// same-nonce replacement, so concurrent submissions of the same blob tx hash cannot
+    /// overwrite or strip the existing sidecar bundle.
+    pub fn add_blob_transaction(
+        &self,
+        hash: H256,
+        sender: Address,
+        transaction: MempoolTransaction,
+        blobs_bundle: BlobsBundle,
+        frame_reservation: Option<FramePaymasterReservation>,
+        sender_admission: Option<SenderAdmission>,
+    ) -> Result<(), MempoolError> {
+        self.add_transaction_inner(
+            hash,
+            sender,
+            transaction,
+            Some(blobs_bundle),
+            frame_reservation,
+            sender_admission,
+            true,
+        )
+    }
+
+    /// Private-mempool counterpart of [`Self::add_blob_transaction`].
+    pub fn add_blob_transaction_no_broadcast(
+        &self,
+        hash: H256,
+        sender: Address,
+        transaction: MempoolTransaction,
+        blobs_bundle: BlobsBundle,
+        frame_reservation: Option<FramePaymasterReservation>,
+        sender_admission: Option<SenderAdmission>,
+    ) -> Result<(), MempoolError> {
+        self.add_transaction_inner(
+            hash,
+            sender,
+            transaction,
+            Some(blobs_bundle),
             frame_reservation,
             sender_admission,
             false,
@@ -907,6 +1083,7 @@ impl Mempool {
         hash: H256,
         sender: Address,
         transaction: MempoolTransaction,
+        blobs_bundle: Option<BlobsBundle>,
         frame_reservation: Option<FramePaymasterReservation>,
         sender_admission: Option<SenderAdmission>,
         broadcast: bool,
@@ -914,6 +1091,47 @@ impl Mempool {
         let mut inner = self.write()?;
         let is_frame = matches!(transaction.tx_type(), TxType::Frame);
         let is_blob = matches!(transaction.tx_type(), TxType::EIP4844);
+
+        // Re-check for an existing identical hash under the write lock before
+        // admission/replacement. Two concurrent submissions can both pass the
+        // unlocked pre-check (e.g. while KZG verification or validation runs
+        // off-thread); without this locked guard, same-nonce replacement would
+        // either delete the first submission's sidecar bundle for `hash` or
+        // reject the duplicate as an underpriced replacement.
+        if (blobs_bundle.is_some() || sender_admission.is_some() || is_frame)
+            && inner.transaction_pool.contains_key(&hash)
+        {
+            if !broadcast && inner.broadcast_pool.contains(&hash) {
+                warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
+            }
+            return Ok(());
+        }
+
+        // Atomic replacement price-bump & category re-check under the write lock
+        // against the LIVE occupant of `(sender, nonce)`. The unlocked
+        // `find_tx_to_replace` check in `validate_transaction` is only a
+        // pre-filter: a higher-priced tx can land in `(sender, nonce)` during
+        // the validate→insert window, so without this locked re-check a
+        // concurrent lower-priced submission would displace it.
+        if (sender_admission.is_some() || is_frame)
+            && let Some(&old_hash) = inner
+                .txs_by_sender_nonce
+                .get(&(sender, transaction.nonce()))
+            && old_hash != hash
+        {
+            let old_tx = inner.transaction_pool.get(&old_hash).ok_or_else(|| {
+                MempoolError::StoreError(StoreError::Custom(format!(
+                    "mempool index/pool inconsistency: hash {old_hash:?} in sender-nonce index but missing from transaction_pool",
+                )))
+            })?;
+            let (price_bump_percent, blob_price_bump_percent) = self.replacement_price_bumps();
+            validate_replacement(
+                old_tx.transaction(),
+                transaction.transaction(),
+                price_bump_percent,
+                blob_price_bump_percent,
+            )?;
+        }
 
         // Per-sender admission gates (queued cap #6603, gapped-nonce #6609,
         // cumulative balance #6606), re-checked atomically under the same write
@@ -926,14 +1144,15 @@ impl Mempool {
 
             // Non-frame replacement: remove the tx currently occupying this
             // sender's nonce slot (if any) under this same lock, *after*
-            // `check_admission` observed it (for the replacement exemption and the
-            // excluded-cost sum). Doing the removal here — rather than in the
-            // caller before the lock — keeps replacement detection, the gates, the
-            // removal, and the insert in one atomic scope (issue #6938). Gated on
-            // the admission guard, so raw index-only inserts (`None`, used by
-            // direct callers) keep their existing behavior. Frame txs defer their
-            // slot removal to the paymaster re-check below, so a rejected fee-bump
-            // leaves the old tx intact.
+            // `validate_replacement` and `check_admission` observed it (for the
+            // price bump, replacement exemption, and excluded-cost sum). Doing
+            // the removal here — rather than in the caller before the lock —
+            // keeps replacement validation, the gates, the removal, and the
+            // insert in one atomic scope (issue #6938). Gated on the admission
+            // guard, so raw index-only inserts (`None`, used by direct callers)
+            // keep their existing behavior. Frame txs defer their slot removal
+            // to the paymaster re-check below, so a rejected fee-bump leaves the
+            // old tx intact.
             if !is_frame
                 && let Some(&old_hash) = inner
                     .txs_by_sender_nonce
@@ -1030,10 +1249,23 @@ impl Mempool {
         // ordered (see `remove_worst_blob_transaction`), not FIFO, so it never
         // drops the next-includable blob tx; regular txs stay FIFO.
         if is_blob {
-            // The bundle is inserted before the tx (see add_blob_transaction_to_pool),
-            // so the incoming blob is already counted by `blob_tx_count`.
-            if inner.blob_tx_count() > inner.max_blob_mempool_size {
-                inner.remove_worst_blob_transaction()?;
+            // Insert the sidecar under this same write lock after admission and
+            // same-nonce replacement succeed, so `blob_tx_count` counts the incoming
+            // tx during cap eviction while `transaction_pool` does not yet contain
+            // `hash` (so `remove_worst_blob_transaction` cannot evict the incoming tx).
+            let inserted_bundle = if let Some(bundle) = blobs_bundle {
+                inner.insert_blob_bundle(hash, bundle);
+                true
+            } else {
+                false
+            };
+            if inner.blob_tx_count() > inner.max_blob_mempool_size
+                && let Err(e) = inner.remove_worst_blob_transaction()
+            {
+                if inserted_bundle {
+                    inner.remove_blob_bundle(&hash);
+                }
+                return Err(e.into());
             }
         } else {
             // The regular tx isn't in the pool yet (inserted below), so
@@ -1047,6 +1279,7 @@ impl Mempool {
             inner.txs_order.push_back(hash);
         }
         let tx_nonce = transaction.nonce();
+        let announced = broadcast.then(|| transaction.clone());
         inner.txs_by_sender_nonce.insert((sender, tx_nonce), hash);
         inner.transaction_pool.insert(hash, transaction);
         // Private txs are held for local block building only: they never enter
@@ -1097,9 +1330,9 @@ impl Mempool {
         // already incorporated as "new since last build".
         self.tx_seq.fetch_add(1, Ordering::Release);
         self.tx_added.notify_waiters();
-        if broadcast {
+        if let Some(transaction) = announced {
             // An error only means nobody is subscribed.
-            let _ = self.new_transactions.send(hash);
+            let _ = self.new_transactions.send((hash, transaction));
         }
 
         Ok(())
@@ -1169,17 +1402,36 @@ impl Mempool {
         tx_hash: H256,
         blobs_bundle: BlobsBundle,
     ) -> Result<(), StoreError> {
-        let mut mempool = self.write()?;
-        for (i, c) in blobs_bundle.commitments.iter().enumerate() {
-            let versioned_hash = kzg_commitment_to_versioned_hash(c);
-            mempool
-                .blobs_bundle_by_versioned_hash
-                .entry(versioned_hash)
-                .or_default()
-                .insert(tx_hash, i);
-        }
-        mempool.blobs_bundle_pool.insert(tx_hash, blobs_bundle);
+        self.write()?.insert_blob_bundle(tx_hash, blobs_bundle);
         Ok(())
+    }
+
+    /// Atomically caches a reconstructed full `BlobsBundle` back into the pool ONLY IF
+    /// `tx_hash` is still present in `transaction_pool` and still holds a matching elided
+    /// sidecar (same version and commitments, empty `blobs`).
+    ///
+    /// Prevents a background/unlocked KZG recovery from resurrecting an orphaned bundle
+    /// after the transaction was concurrently evicted or replaced (which would otherwise
+    /// corrupt `blob_tx_count()` / `regular_tx_count()` and leak versioned-hash entries).
+    pub fn cache_reconstructed_bundle_if_present(
+        &self,
+        tx_hash: H256,
+        reconstructed: BlobsBundle,
+    ) -> Result<bool, StoreError> {
+        let mut inner = self.write()?;
+        if !inner.transaction_pool.contains_key(&tx_hash) {
+            return Ok(false);
+        }
+        let matches_elided = inner.blobs_bundle_pool.get(&tx_hash).is_some_and(|cur| {
+            cur.blobs.is_empty()
+                && cur.version == reconstructed.version
+                && cur.commitments == reconstructed.commitments
+        });
+        if !matches_elided {
+            return Ok(false);
+        }
+        inner.insert_blob_bundle(tx_hash, reconstructed);
+        Ok(true)
     }
 
     /// Remove a blobs bundle by its blob transaction hash, clearing both the
@@ -1196,107 +1448,235 @@ impl Mempool {
         Ok(self.read()?.blobs_bundle_pool.get(&tx_hash).cloned())
     }
 
+    /// Reads the commitments and proofs of a pooled blob transaction, without copying its blobs.
+    pub fn get_sidecar_proofs(&self, tx_hash: H256) -> Result<Option<SidecarProofs>, StoreError> {
+        Ok(self
+            .read()?
+            .blobs_bundle_pool
+            .get(&tx_hash)
+            .map(|bundle| SidecarProofs {
+                commitments: bundle.commitments.clone(),
+                proofs: bundle.proofs.clone(),
+            }))
+    }
+
+    /// Reads the announcement size, full-bundle status, and eth/72 cell availability mask
+    /// for a pooled blob transaction under a single read lock without cloning the bundle.
+    pub fn blob_announcement_info(
+        &self,
+        tx_hash: H256,
+    ) -> Result<Option<BlobAnnouncementInfo>, StoreError> {
+        let inner = self.read()?;
+        let Some(bundle) = inner.blobs_bundle_pool.get(&tx_hash) else {
+            return Ok(None);
+        };
+        let wrapper_version = (bundle.version != 0).then_some(bundle.version);
+        let sidecar_fields_rlp_len =
+            ethrex_common::types::wrapped_eip4844_sidecar_fields_rlp_len(wrapper_version, bundle);
+        let is_full_bundle = bundle.blobs.len() == bundle.commitments.len();
+        let available_cell_mask = if !bundle.blobs.is_empty() {
+            u128::MAX
+        } else {
+            inner.cells.get(&tx_hash).map(|tc| tc.mask()).unwrap_or(0)
+        };
+        Ok(Some(BlobAnnouncementInfo {
+            is_full_bundle,
+            sidecar_fields_rlp_len,
+            available_cell_mask,
+        }))
+    }
+
     /// Reconstruct a full BlobsBundle (with blobs) for an elided eth/72 tx.
     ///
     /// Returns `Ok(None)` when:
     /// - the tx has no stored bundle, or
     /// - fewer than 64 columns are held for any blob (insufficient data to recover).
     ///
-    /// On success the returned bundle has `blobs` populated and carries the
-    /// original `commitments`, `proofs`, and `version` from the stored elided entry.
+    /// Security invariant: eth/72 elided bundles enter the pool without full KZG proof
+    /// verification (`validate_elided` only checks structure; partial cell downloads only
+    /// verify the downloaded subset of columns). Therefore:
+    /// - On the Reed-Solomon recovery path (`!data_cols_present`), we use the freshly
+    ///   recovered cell proofs returned by `recover_cells_and_kzg_proofs` rather than
+    ///   the partially-unverified `elided.proofs`.
+    /// - On BOTH paths we verify all `128 * blob_count` cell proofs against the
+    ///   reconstructed blobs and stored commitments via `verify_kzg_proofs()` before
+    ///   returning the bundle, failing closed on any proof or commitment mismatch.
     #[cfg(feature = "c-kzg")]
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     pub fn reconstruct_blobs_bundle(
         &self,
         tx_hash: H256,
     ) -> Result<Option<BlobsBundle>, StoreError> {
         use ethrex_crypto::kzg::{
-            BYTES_PER_CELL as KZG_BYTES_PER_CELL, cells_to_blob, recover_cells_and_kzg_proofs,
+            BYTES_PER_CELL as KZG_BYTES_PER_CELL, recover_cells_and_kzg_proofs,
         };
 
-        let inner = self.read()?;
+        // Isolated non-inlined helper so the temporary `Blob` move frame never
+        // overlaps with `recover_cells_and_kzg_proofs` or `verify_kzg_proofs` stack frames.
+        #[inline(never)]
+        fn push_blob_from_data_cells(
+            blobs: &mut Vec<Blob>,
+            data_cells: &[[u8; KZG_BYTES_PER_CELL]],
+        ) {
+            let mut raw = vec![0u8; ethrex_common::types::BYTES_PER_BLOB];
+            for (col, cell) in data_cells.iter().take(CELLS_PER_EXT_BLOB / 2).enumerate() {
+                let dst = &mut raw[col * KZG_BYTES_PER_CELL..(col + 1) * KZG_BYTES_PER_CELL];
+                dst.copy_from_slice(cell);
+            }
+            let boxed: Box<Blob> = raw
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("BYTES_PER_BLOB length is fixed"));
+            blobs.push(*boxed);
+        }
 
-        let elided = match inner.blobs_bundle_pool.get(&tx_hash) {
-            Some(b) => b.clone(),
-            None => return Ok(None),
+        // Snapshot elided metadata and required cells under the read lock, then drop
+        // the lock before running expensive KZG recovery and batch verification.
+        enum RecoveryInput {
+            DataCols(Vec<Vec<[u8; KZG_BYTES_PER_CELL]>>),
+            Partial(Vec<(Vec<u64>, Vec<[u8; KZG_BYTES_PER_CELL]>)>),
+        }
+
+        let (elided, input) = {
+            let inner = self.read()?;
+
+            let elided = match inner.blobs_bundle_pool.get(&tx_hash) {
+                Some(b) => b.clone(),
+                None => return Ok(None),
+            };
+
+            let blob_count = elided.commitments.len();
+            if blob_count == 0 {
+                return Ok(None);
+            }
+            if elided.version != 1 {
+                return Err(StoreError::Custom(format!(
+                    "elided blobs bundle for tx {tx_hash} has unsupported version {}",
+                    elided.version
+                )));
+            }
+
+            let tx_cells = match inner.cells.get(&tx_hash) {
+                Some(tc) => tc,
+                None => return Ok(None),
+            };
+
+            let mask = tx_cells.mask();
+            // Need at least 64 columns (any 64 suffice for Reed-Solomon recovery).
+            if mask.count_ones() < 64 {
+                return Ok(None);
+            }
+
+            // Data columns 0..63 carry the blob verbatim (see `cells_to_blob`); when
+            // they are all held for every blob we concatenate directly, otherwise we
+            // Reed-Solomon recover from any >=64 columns.
+            let data_cols_mask = (1u128 << (CELLS_PER_EXT_BLOB / 2)) - 1;
+            let data_cols_present = mask & data_cols_mask == data_cols_mask;
+
+            let input = if data_cols_present {
+                let mut per_blob_cells = Vec::with_capacity(blob_count);
+                for blob_idx in 0..blob_count {
+                    let mut data_cells = Vec::with_capacity(CELLS_PER_EXT_BLOB / 2);
+                    for col in 0..CELLS_PER_EXT_BLOB / 2 {
+                        let Some(cell) = tx_cells.cells.get(&(blob_idx * CELLS_PER_EXT_BLOB + col))
+                        else {
+                            return Ok(None);
+                        };
+                        data_cells.push(**cell);
+                    }
+                    per_blob_cells.push(data_cells);
+                }
+                RecoveryInput::DataCols(per_blob_cells)
+            } else {
+                let mut per_blob_partial = Vec::with_capacity(blob_count);
+                for blob_idx in 0..blob_count {
+                    let mut indices: Vec<u64> = Vec::with_capacity(mask.count_ones() as usize);
+                    let mut cell_bytes: Vec<[u8; KZG_BYTES_PER_CELL]> =
+                        Vec::with_capacity(mask.count_ones() as usize);
+                    for col in 0..CELLS_PER_EXT_BLOB {
+                        if (mask >> col) & 1 == 1
+                            && let Some(cell) =
+                                tx_cells.cells.get(&(blob_idx * CELLS_PER_EXT_BLOB + col))
+                        {
+                            indices.push(col as u64);
+                            cell_bytes.push(**cell);
+                        }
+                    }
+                    // If we can't get ≥64 cells for this specific blob, skip the tx.
+                    if indices.len() < 64 {
+                        return Ok(None);
+                    }
+                    per_blob_partial.push((indices, cell_bytes));
+                }
+                RecoveryInput::Partial(per_blob_partial)
+            };
+
+            (elided, input)
         };
 
         let blob_count = elided.commitments.len();
-        if blob_count == 0 {
-            return Ok(None);
-        }
+        let expected_proofs_len = blob_count.checked_mul(CELLS_PER_EXT_BLOB).ok_or_else(|| {
+            StoreError::Custom(format!("blob proof count overflow for tx {tx_hash}"))
+        })?;
 
-        let tx_cells = match inner.cells.get(&tx_hash) {
-            Some(tc) => tc,
-            None => return Ok(None),
+        let (blobs, proofs) = match input {
+            RecoveryInput::DataCols(per_blob_cells) => {
+                if elided.proofs.len() != expected_proofs_len {
+                    return Err(StoreError::Custom(format!(
+                        "elided blobs bundle for tx {tx_hash} has {} proofs, expected {expected_proofs_len}",
+                        elided.proofs.len()
+                    )));
+                }
+                let mut blobs = Vec::with_capacity(blob_count);
+                for cells in &per_blob_cells {
+                    push_blob_from_data_cells(&mut blobs, cells);
+                }
+                (blobs, elided.proofs)
+            }
+            RecoveryInput::Partial(per_blob_partial) => {
+                let mut blobs = Vec::with_capacity(blob_count);
+                let mut recovered_all_proofs = Vec::with_capacity(expected_proofs_len);
+                for (indices, cell_bytes) in per_blob_partial {
+                    let (recovered_cells, recovered_proofs) =
+                        recover_cells_and_kzg_proofs(&indices, &cell_bytes).map_err(|e| {
+                            warn!("cell recovery failed for blob tx {tx_hash}: {e}");
+                            StoreError::Custom(format!(
+                                "cell recovery failed for tx {tx_hash}: {e}"
+                            ))
+                        })?;
+                    if recovered_cells.len() != CELLS_PER_EXT_BLOB
+                        || recovered_proofs.len() != CELLS_PER_EXT_BLOB
+                    {
+                        return Err(StoreError::Custom(format!(
+                            "cell recovery returned unexpected lengths ({}, {}) for tx {tx_hash}",
+                            recovered_cells.len(),
+                            recovered_proofs.len()
+                        )));
+                    }
+                    push_blob_from_data_cells(&mut blobs, &recovered_cells);
+                    recovered_all_proofs.extend(recovered_proofs);
+                }
+                (blobs, recovered_all_proofs)
+            }
         };
 
-        let mask = tx_cells.mask();
-        // Need at least 64 columns (any 64 suffice for Reed-Solomon recovery).
-        if mask.count_ones() < 64 {
-            return Ok(None);
-        }
-
-        // Data columns 0..63 carry the blob verbatim (see `cells_to_blob`); when
-        // they are all held we concatenate directly, otherwise we Reed-Solomon
-        // recover from any >=64 columns.
-        let data_cols_mask = (1u128 << (CELLS_PER_EXT_BLOB / 2)) - 1;
-        let data_cols_present = mask & data_cols_mask == data_cols_mask;
-
-        let mut blobs = Vec::with_capacity(blob_count);
-
-        for blob_idx in 0..blob_count {
-            let blob = if data_cols_present {
-                // Fast path: data columns 0..63 are present; concatenate directly.
-                let mut all_cell_bytes = [[0u8; KZG_BYTES_PER_CELL]; CELLS_PER_EXT_BLOB];
-                for (col, slot) in all_cell_bytes
-                    .iter_mut()
-                    .enumerate()
-                    .take(CELLS_PER_EXT_BLOB / 2)
-                {
-                    if let Some(cell) = tx_cells.cells.get(&(blob_idx * CELLS_PER_EXT_BLOB + col)) {
-                        *slot = **cell;
-                    }
-                }
-                cells_to_blob(&all_cell_bytes)
-            } else {
-                // Recovery path: <128 columns but ≥64; call c-kzg recovery.
-                let mut indices: Vec<u64> = Vec::with_capacity(mask.count_ones() as usize);
-                let mut cell_bytes: Vec<[u8; KZG_BYTES_PER_CELL]> =
-                    Vec::with_capacity(mask.count_ones() as usize);
-                for col in 0..CELLS_PER_EXT_BLOB {
-                    if (mask >> col) & 1 == 1
-                        && let Some(cell) =
-                            tx_cells.cells.get(&(blob_idx * CELLS_PER_EXT_BLOB + col))
-                    {
-                        indices.push(col as u64);
-                        cell_bytes.push(**cell);
-                    }
-                }
-                // If we can't get ≥64 cells for this specific blob, skip the tx.
-                if indices.len() < 64 {
-                    return Ok(None);
-                }
-                let (recovered, _proofs) = recover_cells_and_kzg_proofs(&indices, &cell_bytes)
-                    .map_err(|e| {
-                        warn!("cell recovery failed for blob tx {tx_hash}: {e}");
-                        StoreError::Custom(format!("cell recovery failed for tx {tx_hash}: {e}"))
-                    })?;
-                // recovered has 128 entries; data columns are 0..63.
-                let mut all_cell_bytes = [[0u8; KZG_BYTES_PER_CELL]; CELLS_PER_EXT_BLOB];
-                for (i, bytes) in recovered.iter().enumerate() {
-                    all_cell_bytes[i] = *bytes;
-                }
-                cells_to_blob(&all_cell_bytes)
-            };
-            blobs.push(blob);
-        }
-
-        Ok(Some(BlobsBundle {
+        let reconstructed = BlobsBundle {
             blobs,
             commitments: elided.commitments,
-            proofs: elided.proofs,
+            proofs,
             version: elided.version,
-        }))
+        };
+
+        // Fail closed unless EVERY cell proof across ALL 128 columns verifies
+        // against the reconstructed blobs and stored commitments.
+        reconstructed.verify_kzg_proofs().map_err(|e| {
+            warn!("reconstructed blobs bundle failed KZG verification for tx {tx_hash}: {e}");
+            StoreError::Custom(format!(
+                "reconstructed blobs bundle failed KZG verification for tx {tx_hash}: {e}"
+            ))
+        })?;
+
+        Ok(Some(reconstructed))
     }
 
     /// Reconstruct a full BlobsBundle for an elided eth/72 tx (no-c-kzg stub).
@@ -1315,12 +1695,29 @@ impl Mempool {
         Ok(())
     }
 
+    /// Removes all included block transactions and records them in `recently_included` under a
+    /// single mempool write lock instead of acquiring the lock once per transaction.
+    pub fn remove_included_transactions(&self, hashes: Vec<H256>) -> Result<(), StoreError> {
+        let mut inner = self.write()?;
+        for hash in &hashes {
+            inner.remove_transaction_with_lock(hash)?;
+        }
+        let now = Instant::now();
+        inner
+            .recently_included
+            .retain(|_, noted| now.saturating_duration_since(*noted) < RECENTLY_INCLUDED_TTL);
+        inner
+            .recently_included
+            .extend(hashes.into_iter().map(|hash| (hash, now)));
+        Ok(())
+    }
+
     /// Applies the filter and returns a set of suitable transactions from the mempool.
     /// These transactions will be grouped by sender and sorted by nonce
     pub fn filter_transactions(
         &self,
         filter: &PendingTxFilter,
-    ) -> Result<FxHashMap<Address, Vec<MempoolTransaction>>, StoreError> {
+    ) -> Result<SeededHashMap<Address, Vec<MempoolTransaction>>, StoreError> {
         let filter_tx = |tx: &Transaction| -> bool {
             // Filter by tx type
             let is_blob_tx = matches!(tx, Transaction::EIP4844Transaction(_));
@@ -1346,9 +1743,7 @@ impl Mempool {
             // Filter by blob gas fee
             if is_blob_tx
                 && let Some(blob_fee) = filter.blob_fee
-                && tx
-                    .max_fee_per_blob_gas()
-                    .is_none_or(|fee| fee < blob_fee.into())
+                && tx.max_fee_per_blob_gas().is_none_or(|fee| fee < blob_fee)
             {
                 return false;
             }
@@ -1360,15 +1755,15 @@ impl Mempool {
     /// Gets all the transactions in the mempool
     pub fn get_all_txs_by_sender(
         &self,
-    ) -> Result<FxHashMap<Address, Vec<MempoolTransaction>>, StoreError> {
-        let mut txs_by_sender: FxHashMap<Address, Vec<MempoolTransaction>> =
-            FxHashMap::with_capacity_and_hasher(128, Default::default());
+    ) -> Result<SeededHashMap<Address, Vec<MempoolTransaction>>, StoreError> {
+        let mut txs_by_sender: SeededHashMap<Address, Vec<MempoolTransaction>> =
+            SeededHashMap::with_capacity_and_hasher(128, Default::default());
         let tx_pool = &self.read()?.transaction_pool;
 
-        for (_, tx) in tx_pool.iter() {
+        for tx in tx_pool.values() {
             txs_by_sender
                 .entry(tx.sender())
-                .or_insert_with(|| Vec::with_capacity(128))
+                .or_insert_with(|| Vec::with_capacity(1))
                 .push(tx.clone())
         }
 
@@ -1381,16 +1776,16 @@ impl Mempool {
     pub fn filter_transactions_with_filter_fn(
         &self,
         filter: &dyn Fn(&Transaction) -> bool,
-    ) -> Result<FxHashMap<Address, Vec<MempoolTransaction>>, StoreError> {
-        let mut txs_by_sender: FxHashMap<Address, Vec<MempoolTransaction>> =
-            FxHashMap::with_capacity_and_hasher(128, Default::default());
+    ) -> Result<SeededHashMap<Address, Vec<MempoolTransaction>>, StoreError> {
+        let mut txs_by_sender: SeededHashMap<Address, Vec<MempoolTransaction>> =
+            SeededHashMap::with_capacity_and_hasher(128, Default::default());
         let tx_pool = &self.read()?.transaction_pool;
 
-        for (_, tx) in tx_pool.iter() {
+        for tx in tx_pool.values() {
             if filter(tx) {
                 txs_by_sender
                     .entry(tx.sender())
-                    .or_insert_with(|| Vec::with_capacity(128))
+                    .or_insert_with(|| Vec::with_capacity(1))
                     .push(tx.clone())
             }
         }
@@ -1445,7 +1840,7 @@ impl Mempool {
         // otherwise be requested twice — an honest responder then echoes the tx twice, which the
         // response-side duplicate guard (`PooledTransactions::validate_requested`) would wrongly
         // treat as a fault.
-        let mut seen = FxHashSet::default();
+        let mut seen = SeededHashSet::default();
         let mut unknown = Vec::new();
         let now = Instant::now();
         for (i, hash) in hashes.iter().enumerate() {
@@ -1658,13 +2053,60 @@ impl Mempool {
         Ok(tx)
     }
 
-    pub fn get_nonce(&self, address: &Address) -> Result<Option<u64>, MempoolError> {
-        Ok(self
-            .read()?
-            .txs_by_sender_nonce
-            .range((*address, 0)..=(*address, u64::MAX))
-            .last()
-            .map(|((_address, nonce), _hash)| nonce + 1))
+    /// Look up a broadcast-eligible P2P transaction by hash under a single read lock.
+    ///
+    /// Returns `Ok(None)` when the hash is absent, private (`--mempool.private`),
+    /// privileged, or a blob transaction missing its sidecar bundle. Avoids repeated
+    /// lock acquisitions and heap error formatting on normal misses.
+    pub fn get_p2p_transaction_by_hash(
+        &self,
+        hash: H256,
+    ) -> Result<Option<P2PTransaction>, StoreError> {
+        let inner = self.read()?;
+        if inner.private_pool.contains(&hash) {
+            return Ok(None);
+        }
+        let Some(entry) = inner.transaction_pool.get(&hash) else {
+            return Ok(None);
+        };
+        let tx = match entry.transaction() {
+            Transaction::LegacyTransaction(itx) => P2PTransaction::LegacyTransaction(itx.clone()),
+            Transaction::EIP2930Transaction(itx) => P2PTransaction::EIP2930Transaction(itx.clone()),
+            Transaction::EIP1559Transaction(itx) => P2PTransaction::EIP1559Transaction(itx.clone()),
+            Transaction::EIP4844Transaction(itx) => {
+                let Some(bundle) = inner.blobs_bundle_pool.get(&hash) else {
+                    return Ok(None);
+                };
+                P2PTransaction::EIP4844TransactionWithBlobs(WrappedEIP4844Transaction {
+                    tx: itx.clone(),
+                    wrapper_version: (bundle.version != 0).then_some(bundle.version),
+                    blobs_bundle: bundle.clone(),
+                })
+            }
+            Transaction::EIP7702Transaction(itx) => P2PTransaction::EIP7702Transaction(itx.clone()),
+            // Exclude privileged transactions as they are only created by the lead sequencer.
+            Transaction::PrivilegedL2Transaction(_) => return Ok(None),
+            Transaction::FeeTokenTransaction(itx) => {
+                P2PTransaction::FeeTokenTransaction(itx.clone())
+            }
+            // Frame transactions (EIP-8141) have no blobs bundle, so no bundle lookup is needed.
+            Transaction::FrameTransaction(itx) => P2PTransaction::FrameTransaction(itx.clone()),
+        };
+        Ok(Some(tx))
+    }
+
+    /// Returns the nonce that follows the sender's pool transactions with consecutive nonces
+    /// from `account_nonce`, or `None` when the pool holds no transaction with that nonce.
+    ///
+    /// A transaction after a nonce gap cannot be included before the gap is filled, so it does
+    /// not advance the pending nonce.
+    pub fn get_nonce(
+        &self,
+        address: &Address,
+        account_nonce: u64,
+    ) -> Result<Option<u64>, MempoolError> {
+        let next = self.read()?.next_executable_nonce(*address, account_nonce);
+        Ok((next != account_nonce).then_some(next))
     }
 
     /// Returns the sum of `cost_without_base_fee()` for every pending
@@ -1738,44 +2180,146 @@ impl Mempool {
         Ok(blobs_bundle_pool.values().cloned().collect())
     }
 
+    /// Invokes `f` with borrowed blob tuples for `versioned_hashes` under a single read lock,
+    /// avoiding copying 128 KiB blobs and proof vectors when callers serialize directly.
+    ///
+    /// Each tuple comes from a transaction that holds the full blob, with whichever proofs its
+    /// sidecar carries; see [`Self::with_blobs_data_by_versioned_hashes_and_proofs`] to ask for
+    /// one proof format.
+    pub fn with_blobs_data_by_versioned_hashes<T, F>(
+        &self,
+        versioned_hashes: &[H256],
+        f: F,
+    ) -> Result<T, MempoolError>
+    where
+        F: FnOnce(&[Option<(&Blob, &Commitment, &[Proof])>]) -> T,
+    {
+        self.with_blobs_data_inner(versioned_hashes, None, f)
+    }
+
+    /// Like [`Self::with_blobs_data_by_versioned_hashes`], taking each tuple from a transaction
+    /// whose sidecar carries `proofs`. A blob no such transaction holds in full is `None`.
+    pub fn with_blobs_data_by_versioned_hashes_and_proofs<T, F>(
+        &self,
+        versioned_hashes: &[H256],
+        proofs: BlobProofKind,
+        f: F,
+    ) -> Result<T, MempoolError>
+    where
+        F: FnOnce(&[Option<(&Blob, &Commitment, &[Proof])>]) -> T,
+    {
+        self.with_blobs_data_inner(versioned_hashes, Some(proofs), f)
+    }
+
+    fn with_blobs_data_inner<T, F>(
+        &self,
+        versioned_hashes: &[H256],
+        proofs: Option<BlobProofKind>,
+        f: F,
+    ) -> Result<T, MempoolError>
+    where
+        F: FnOnce(&[Option<(&Blob, &Commitment, &[Proof])>]) -> T,
+    {
+        let mempool = self.read()?;
+        let mut refs = Vec::with_capacity(versioned_hashes.len());
+        for vh in versioned_hashes {
+            let entry = mempool
+                .blob_holder(vh, |_, bundle, index| {
+                    proofs.is_none_or(|proofs| proofs.carried_by(bundle))
+                        && bundle.get_blob_tuple_ref_by_index(index).is_some()
+                })
+                .and_then(|(tx_hash, index)| {
+                    mempool
+                        .blobs_bundle_pool
+                        .get(&tx_hash)?
+                        .get_blob_tuple_ref_by_index(index)
+                });
+            refs.push(entry);
+        }
+        Ok(f(&refs))
+    }
+
     /// Returns blobs data (blob, commitment, proof) associated with the versioned hashes
     pub fn get_blobs_data_by_versioned_hashes(
         &self,
         versioned_hashes: &[H256],
     ) -> Result<Vec<Option<BlobTuple>>, MempoolError> {
-        let mempool = self.read()?;
-        let blobs_bundle_pool = &mempool.blobs_bundle_pool;
-        let blobs_bundle_by_versioned_hash = &mempool.blobs_bundle_by_versioned_hash;
-        let mut res = vec![None; versioned_hashes.len()];
-        for (idx, vh) in versioned_hashes.iter().enumerate() {
-            if let Some((found_hash, inner_pos)) = blobs_bundle_by_versioned_hash
-                .get(vh)
-                .and_then(|h| h.iter().next())
-            {
-                res[idx] = blobs_bundle_pool
-                    .get(found_hash)
-                    .and_then(|b| b.get_blob_tuple_by_index(*inner_pos))
-            }
-        }
-        Ok(res)
+        self.with_blobs_data_by_versioned_hashes(versioned_hashes, owned_blob_tuples)
     }
 
-    /// Return a cell for a specific `(tx_hash, blob_idx, column)` triple, or `None`
-    /// if not available locally.
-    pub fn get_cell(
+    /// Like [`Self::get_blobs_data_by_versioned_hashes`], taking each blob from a transaction
+    /// whose sidecar carries `proofs`.
+    pub fn get_blobs_data_by_versioned_hashes_and_proofs(
         &self,
+        versioned_hashes: &[H256],
+        proofs: BlobProofKind,
+    ) -> Result<Vec<Option<BlobTuple>>, MempoolError> {
+        self.with_blobs_data_by_versioned_hashes_and_proofs(
+            versioned_hashes,
+            proofs,
+            owned_blob_tuples,
+        )
+    }
+
+    /// The transactions whose sidecar holds the blob `versioned_hash`, lowest hash first.
+    ///
+    /// Only their hashes are copied under the read lock. No sidecar is looked at until it is
+    /// read with [`Self::with_cell_proof_holder`], under a lock of its own, so however many
+    /// transactions hold a blob, pool writers never wait for more than one sidecar, and a reader
+    /// can stop between them.
+    ///
+    /// Fails when the pool cannot be read, rather than answering as if it held nothing.
+    pub fn blob_holders(&self, versioned_hash: H256) -> Result<Vec<H256>, StoreError> {
+        let mut holders: Vec<H256> = self
+            .read()?
+            .blobs_bundle_by_versioned_hash
+            .get(&versioned_hash)
+            .map(|holders| holders.keys().copied().collect())
+            .unwrap_or_default();
+        holders.sort_unstable();
+        Ok(holders)
+    }
+
+    /// Invokes `f` under a read lock with the cell-proof sidecar of the transaction `tx_hash`,
+    /// every position of the blob `versioned_hash` in it, lowest first, and the cells held for the
+    /// transaction. Returns `None` when the pool holds no such sidecar, as when the transaction
+    /// has left the pool since [`Self::blob_holders`] listed it, or carries blob proofs.
+    ///
+    /// Fails when the pool cannot be read, rather than answering as if it held nothing.
+    pub fn with_cell_proof_holder<T>(
+        &self,
+        versioned_hash: H256,
         tx_hash: H256,
-        blob_idx: usize,
-        col: usize,
-    ) -> Option<Box<[u8; BYTES_PER_CELL]>> {
-        let Ok(inner) = self.read() else {
-            return None;
+        f: impl FnOnce(&BlobsBundle, &[usize], Option<&TxCells>) -> T,
+    ) -> Result<Option<T>, StoreError> {
+        let inner = self.read()?;
+        let Some(&indexed) = inner
+            .blobs_bundle_by_versioned_hash
+            .get(&versioned_hash)
+            .and_then(|holders| holders.get(&tx_hash))
+        else {
+            return Ok(None);
         };
-        inner
-            .cells
+        let Some(bundle) = inner
+            .blobs_bundle_pool
             .get(&tx_hash)
-            .and_then(|tc| tc.cells.get(&(blob_idx * CELLS_PER_EXT_BLOB + col)))
-            .cloned()
+            .filter(|bundle| BlobProofKind::Cell.carried_by(bundle))
+        else {
+            return Ok(None);
+        };
+        let Some(commitment) = bundle.commitments.get(indexed) else {
+            return Ok(None);
+        };
+        // The index keeps one position per transaction, but a sidecar can repeat a commitment,
+        // and cells are held by position: each occurrence counts.
+        let positions: Vec<usize> = bundle
+            .commitments
+            .iter()
+            .enumerate()
+            .filter(|(_, other)| *other == commitment)
+            .map(|(position, _)| position)
+            .collect();
+        Ok(Some(f(bundle, &positions, inner.cells.get(&tx_hash))))
     }
 
     /// Look up the `(tx_hash, blob_index)` pair for a versioned blob hash.
@@ -1788,11 +2332,25 @@ impl Mempool {
         versioned_hash: H256,
     ) -> Result<Option<(H256, usize)>, StoreError> {
         let inner = self.read()?;
-        Ok(inner
-            .blobs_bundle_by_versioned_hash
-            .get(&versioned_hash)
-            .and_then(|m| m.iter().next())
-            .map(|(tx_hash, blob_idx)| (*tx_hash, *blob_idx)))
+        // Prefer a transaction that can serve every cell of the blob: a cell-proof sidecar with
+        // the full blob, then one with cells sampled from peers, then any holder.
+        let full = inner.blob_holder(&versioned_hash, |_, bundle, index| {
+            bundle.version != 0 && bundle.blobs.get(index).is_some()
+        });
+        Ok(full
+            .or_else(|| {
+                inner.blob_holder(&versioned_hash, |tx_hash, bundle, index| {
+                    bundle.version != 0
+                        && inner.cells.get(tx_hash).is_some_and(|tx_cells| {
+                            (0..CELLS_PER_EXT_BLOB).any(|column| {
+                                tx_cells
+                                    .cells
+                                    .contains_key(&(index * CELLS_PER_EXT_BLOB + column))
+                            })
+                        })
+                })
+            })
+            .or_else(|| inner.blob_holder(&versioned_hash, |_, _, _| true)))
     }
 
     /// Returns the status of the mempool, which is the number of transactions currently in
@@ -1809,21 +2367,15 @@ impl Mempool {
         nonce: u64,
         received_hash: H256,
     ) -> Result<Option<MempoolTransaction>, MempoolError> {
-        let Some(hash) = self
-            .read()?
-            .txs_by_sender_nonce
-            .get(&(sender, nonce))
-            .cloned()
-        else {
+        let inner = self.read()?;
+        let Some(&hash) = inner.txs_by_sender_nonce.get(&(sender, nonce)) else {
             return Ok(None);
         };
         if hash == received_hash {
             return Ok(None);
         }
 
-        let transaction_pool = &self.read()?.transaction_pool;
-        let tx = transaction_pool.get(&hash).cloned();
-        Ok(tx)
+        Ok(inner.transaction_pool.get(&hash).cloned())
     }
 
     pub fn contains_tx(&self, tx_hash: H256) -> Result<bool, MempoolError> {
@@ -1951,6 +2503,32 @@ impl Mempool {
         Ok(())
     }
 
+    /// Store verified cells only if the corresponding blobs bundle is still present in
+    /// the mempool under the same write lock, preventing an offloaded cell-verification
+    /// task from recreating orphaned cell entries after the transaction was evicted.
+    pub fn store_cells_if_bundle_present(
+        &self,
+        tx_hash: H256,
+        blob_count: usize,
+        cells: Vec<(usize, usize, Box<[u8; BYTES_PER_CELL]>)>,
+    ) -> Result<(), StoreError> {
+        let mut inner = self.write()?;
+        if !inner.blobs_bundle_pool.contains_key(&tx_hash) {
+            return Ok(());
+        }
+        let entry = inner.cells.entry(tx_hash).or_default();
+        entry.blob_count = entry.blob_count.max(blob_count);
+        for (blob_idx, col, cell_bytes) in cells {
+            if col < CELLS_PER_EXT_BLOB {
+                entry
+                    .cells
+                    .entry(blob_idx * CELLS_PER_EXT_BLOB + col)
+                    .or_insert(cell_bytes);
+            }
+        }
+        Ok(())
+    }
+
     /// Return the bitmask of columns for which we have verified cells for `tx_hash`.
     pub fn get_cells_mask(&self, tx_hash: H256) -> Result<u128, StoreError> {
         Ok(self
@@ -1985,6 +2563,26 @@ impl Mempool {
         }
         // Sampled cells only.
         inner.cells.get(&tx_hash).map(|tc| tc.mask()).unwrap_or(0)
+    }
+
+    /// Known blob count for `tx_hash`, checking stored blobs, sidecar commitments (including
+    /// eth/72 elided bundles whose cells have not been fetched yet), and sampled cell metadata.
+    /// Returns `0` when the hash is unknown to the mempool.
+    pub fn blob_count(&self, tx_hash: H256) -> usize {
+        let Ok(inner) = self.read() else {
+            return 0;
+        };
+        if let Some(bundle) = inner.blobs_bundle_pool.get(&tx_hash) {
+            let count = bundle.blobs.len().max(bundle.commitments.len());
+            if count > 0 {
+                return count;
+            }
+        }
+        inner
+            .cells
+            .get(&tx_hash)
+            .map(|tc| tc.blob_count)
+            .unwrap_or(0)
     }
 
     /// Number of blobs behind [`Self::available_cell_mask`] for `tx_hash`: the
@@ -2064,12 +2662,12 @@ impl Mempool {
         Ok(self.read()?.peer_cell_availability.get(&peer_id).copied())
     }
 
-    /// Retrieve cells for `tx_hash` matching `column_mask`, packed index-major:
-    /// `[colA_blob0, colA_blob1, ..., colB_blob0, ...]` over the columns we hold
+    /// Retrieve cells for `tx_hash` matching `column_mask`, packed blob-major:
+    /// `[blob0_colA, blob0_colB, ..., blob1_colA, ...]` over the columns we hold
     /// within `column_mask` (ascending). Used to build a `Cells` response; this is
-    /// the wire order devp2p `caps/eth.md` mandates for eth/72 `Cells` ("cells are
-    /// listed by ascending index, and for each index in the order in which the
-    /// blobs appear in the transaction").
+    /// the wire order the eth/72 spec mandates for `Cells` ("cells are listed in the
+    /// order in which the blobs appear in the transaction, and for each blob by
+    /// ascending cell index").
     pub fn get_tx_cells_for_mask(
         &self,
         tx_hash: H256,
@@ -2083,11 +2681,11 @@ impl Mempool {
         };
         let have = tc.mask() & column_mask;
         let mut result = Vec::with_capacity((have.count_ones() as usize) * tc.blob_count);
-        for col in 0..CELLS_PER_EXT_BLOB {
-            if (have >> col) & 1 != 1 {
-                continue;
-            }
-            for blob_idx in 0..tc.blob_count {
+        for blob_idx in 0..tc.blob_count {
+            for col in 0..CELLS_PER_EXT_BLOB {
+                if (have >> col) & 1 != 1 {
+                    continue;
+                }
                 if let Some(cell) = tc.cells.get(&(blob_idx * CELLS_PER_EXT_BLOB + col)) {
                     result.push(**cell);
                 }
@@ -2153,89 +2751,23 @@ impl Mempool {
         price_bump_percent: u64,
         blob_price_bump_percent: u64,
     ) -> Result<Option<H256>, MempoolError> {
+        // Latch policy once if not already configured via `with_price_bumps`, so a
+        // subsequent lookup with different parameters can never overwrite an explicit
+        // or already-latched pool policy.
+        let _ = self
+            .replacement_policy
+            .get_or_init(|| (price_bump_percent, blob_price_bump_percent));
         let Some(tx_in_pool) = self.contains_sender_nonce(sender, nonce, tx.hash(&NativeCrypto))?
         else {
             return Ok(None);
         };
 
-        // Reject blob ↔ non-blob category changes. Peer clients keep blob
-        // and non-blob transactions in separate sub-pools precisely so a
-        // cheap-to-replicate non-blob tx can't displace a blob tx (with its
-        // expensive sidecar) or vice versa. ethrex has a single pool, so the
-        // same guarantee has to be enforced here. Type changes WITHIN the
-        // regular pool (legacy ↔ 2930 ↔ 1559 ↔ 7702) are allowed, matching
-        // geth/reth/nethermind.
-        //
-        // "Blob" here means *carries a sidecar*, not "is type 0x03": an
-        // EIP-8141 frame tx with a non-empty `blob_versioned_hashes` carries
-        // one too. Matching on `EIP4844Transaction` alone would classify such
-        // a frame tx as non-blob, so a frame↔frame replacement would take the
-        // 10% bump and skip the blob-fee comparison entirely — the cheap
-        // sidecar re-propagation the 100% bump exists to prevent. Admission
-        // rejects blob-carrying frame txs today (`FrameTxBlobsUnsupported`),
-        // so this is not yet reachable, but it goes live with #7038.
-        let new_is_blob = tx.is_blob_carrying();
-        let old_is_blob = tx_in_pool.transaction().is_blob_carrying();
-        if new_is_blob != old_is_blob {
-            return Err(MempoolError::ReplacementTypeMismatch);
-        }
-
-        // Blob replacements use a stricter bump (default 100%) because blob
-        // sidecars are expensive to re-propagate; all other tx types use the
-        // base bump (default 10%). The category gate above makes the two
-        // sides share blob-ness, so keying on the new tx is sufficient.
-        let bump = if new_is_blob {
-            blob_price_bump_percent
-        } else {
-            price_bump_percent
-        };
-
-        // A replacement must STRICTLY out-bid the pooled tx on both fee
-        // dimensions before the percentage threshold is even considered —
-        // geth applies exactly this guard in `legacypool`'s `list.Add`:
-        //
-        //     if old.GasFeeCapCmp(tx) >= 0 || old.GasTipCapCmp(tx) >= 0 { reject }
-        //
-        // It is load-bearing, not redundant with the threshold below. The
-        // threshold is computed with integer division, so it collapses onto
-        // the existing value whenever `existing * bump / 100 < 1` — with the
-        // default 10% bump that is every value below 10. For a 1 wei tip,
-        // `floor(1 * 110 / 100) == 1`, so an identical-fee tx would satisfy
-        // `new >= threshold` and be admitted as a "bump", silently evicting
-        // the pooled tx and re-gossiping the replacement. The devp2p
-        // `InvalidTxs` conformance test hits precisely this: it submits
-        // several invalid txs at an already-pooled nonce with `GasTipCap: 1`
-        // and expects none of them to propagate.
-        if tx.gas_fee_cap() <= tx_in_pool.gas_fee_cap()
-            || tx.gas_tip_cap() <= tx_in_pool.gas_tip_cap()
-        {
-            return Err(MempoolError::UnderpricedReplacement);
-        }
-
-        // The new tx must bump every applicable fee dimension by at least
-        // `bump` percent. Fee cap and tip are compared uniformly across
-        // types: a legacy tx's gas price acts as both its fee cap and its
-        // tip (geth's `GasFeeCap`/`GasTipCap` translation), so a legacy ↔
-        // typed replacement is compared on the same two dimensions and a
-        // typed replacement can't slip in underpriced against a legacy
-        // pooled tx (whose per-field maxes are `None`).
-        let bumped_fee_cap = is_bumped_u256(tx_in_pool.gas_fee_cap(), tx.gas_fee_cap(), bump);
-        let bumped_tip = is_bumped_u256(tx_in_pool.gas_tip_cap(), tx.gas_tip_cap(), bump);
-        // Blob fee dimension (both sides are blob txs here, per the gate).
-        let bumped_blob = if new_is_blob {
-            is_bumped_u256(
-                tx_in_pool.max_fee_per_blob_gas().unwrap_or_default(),
-                tx.max_fee_per_blob_gas().unwrap_or_default(),
-                bump,
-            )
-        } else {
-            true
-        };
-        let is_a_replacement_tx = bumped_fee_cap && bumped_tip && bumped_blob;
-
-        if !is_a_replacement_tx {
-            return Err(MempoolError::UnderpricedReplacement);
-        }
+        validate_replacement(
+            tx_in_pool.transaction(),
+            tx,
+            price_bump_percent,
+            blob_price_bump_percent,
+        )?;
 
         Ok(Some(tx_in_pool.hash(&NativeCrypto)))
     }
@@ -2303,6 +2835,71 @@ impl Mempool {
     }
 }
 
+/// Validates that `new_tx` is permitted to replace `old_tx` at the same `(sender, nonce)`:
+/// - Rejects blob ↔ non-blob category changes (`ReplacementTypeMismatch`).
+/// - Requires `new_tx` to strictly out-bid `old_tx` on fee cap and tip, and meet
+///   the percentage bump threshold on all applicable fee dimensions (`UnderpricedReplacement`).
+fn validate_replacement(
+    old_tx: &Transaction,
+    new_tx: &Transaction,
+    price_bump_percent: u64,
+    blob_price_bump_percent: u64,
+) -> Result<(), MempoolError> {
+    // Reject blob ↔ non-blob category changes. Peer clients keep blob
+    // and non-blob transactions in separate sub-pools precisely so a
+    // cheap-to-replicate non-blob tx can't displace a blob tx (with its
+    // expensive sidecar) or vice versa. ethrex has a single pool, so the
+    // same guarantee has to be enforced here. Type changes WITHIN the
+    // regular pool (legacy ↔ 2930 ↔ 1559 ↔ 7702) are allowed, matching
+    // geth/reth/nethermind.
+    //
+    // "Blob" here means *carries a sidecar*, not "is type 0x03": an
+    // EIP-8141 frame tx with a non-empty `blob_versioned_hashes` carries
+    // one too.
+    let new_is_blob = new_tx.is_blob_carrying();
+    let old_is_blob = old_tx.is_blob_carrying();
+    if new_is_blob != old_is_blob {
+        return Err(MempoolError::ReplacementTypeMismatch);
+    }
+
+    // Blob replacements use a stricter bump (default 100%) because blob
+    // sidecars are expensive to re-propagate; all other tx types use the
+    // base bump (default 10%).
+    let bump = if new_is_blob {
+        blob_price_bump_percent
+    } else {
+        price_bump_percent
+    };
+
+    // A replacement must STRICTLY out-bid the pooled tx on both fee
+    // dimensions before the percentage threshold is even considered —
+    // geth applies exactly this guard in `legacypool`'s `list.Add`:
+    //
+    //     if old.GasFeeCapCmp(tx) >= 0 || old.GasTipCapCmp(tx) >= 0 { reject }
+    if new_tx.gas_fee_cap() <= old_tx.gas_fee_cap() || new_tx.gas_tip_cap() <= old_tx.gas_tip_cap()
+    {
+        return Err(MempoolError::UnderpricedReplacement);
+    }
+
+    let bumped_fee_cap = is_bumped_u256(old_tx.gas_fee_cap(), new_tx.gas_fee_cap(), bump);
+    let bumped_tip = is_bumped_u256(old_tx.gas_tip_cap(), new_tx.gas_tip_cap(), bump);
+    let bumped_blob = if new_is_blob {
+        is_bumped_u256(
+            old_tx.max_fee_per_blob_gas().unwrap_or_default(),
+            new_tx.max_fee_per_blob_gas().unwrap_or_default(),
+            bump,
+        )
+    } else {
+        true
+    };
+
+    if !(bumped_fee_cap && bumped_tip && bumped_blob) {
+        return Err(MempoolError::UnderpricedReplacement);
+    }
+
+    Ok(())
+}
+
 /// Returns true iff `new >= floor(existing * (100 + bump_percent) / 100)`.
 ///
 /// Used for every fee dimension compared during replacement: fee cap, tip
@@ -2339,7 +2936,7 @@ pub struct PendingTxFilter {
     /// admission check — see `crates/common/types/constants.rs::MIN_GAS_TIP`.
     pub min_tip: Option<u64>,
     pub base_fee: Option<u64>,
-    pub blob_fee: Option<u64>,
+    pub blob_fee: Option<U256>,
     pub only_plain_txs: bool,
     pub only_blob_txs: bool,
 }
@@ -2398,11 +2995,227 @@ mod tests {
     use ethrex_common::types::{EIP1559Transaction, EIP4844Transaction, Transaction, TxKind};
     use ethrex_common::{Address, Bytes};
 
+    /// A one-blob sidecar of `version` for the commitment every test blob shares, with the blob
+    /// itself only when `full` (a transaction announced with sampled cells holds none).
+    fn shared_blob_bundle(version: u8, full: bool) -> BlobsBundle {
+        let proofs = if version == 0 {
+            vec![[1u8; 48]]
+        } else {
+            vec![[2u8; 48]; CELLS_PER_EXT_BLOB]
+        };
+        BlobsBundle {
+            blobs: if full {
+                vec![[3u8; ethrex_common::types::BYTES_PER_BLOB]]
+            } else {
+                Vec::new()
+            },
+            commitments: vec![[7u8; 48]],
+            proofs,
+            version,
+        }
+    }
+
+    /// When two pooled transactions carry the same blob, one with the full cell-proof sidecar and
+    /// one with only sampled cells, the blob lookups SHALL serve it from the one that can, in
+    /// whichever order the transactions arrived; with no holder able to, they SHALL return
+    /// nothing, and each proof format SHALL come from a sidecar that carries it.
+    #[test]
+    fn blob_lookups_take_a_holder_that_can_serve_the_request() {
+        let versioned_hash = kzg_commitment_to_versioned_hash(&[7u8; 48]);
+        // The sampled holder sorts first, so taking the first or lowest entry would pick it.
+        let (sampled, full, blob_proof_full) = (
+            H256::repeat_byte(0x01),
+            H256::repeat_byte(0xf0),
+            H256::repeat_byte(0x80),
+        );
+        for round in 0..16 {
+            let mempool = Mempool::new(16);
+            let add_sampled = || {
+                mempool
+                    .add_blobs_bundle(sampled, shared_blob_bundle(1, false))
+                    .expect("add sampled bundle");
+                mempool
+                    .store_cells(sampled, 1, vec![(0, 5, Box::new([9u8; BYTES_PER_CELL]))])
+                    .expect("store sampled cell");
+            };
+            let add_full = || {
+                mempool
+                    .add_blobs_bundle(full, shared_blob_bundle(1, true))
+                    .expect("add full bundle");
+            };
+            if round % 2 == 0 {
+                add_sampled();
+                add_full();
+            } else {
+                add_full();
+                add_sampled();
+            }
+
+            let cell = mempool
+                .get_blobs_data_by_versioned_hashes_and_proofs(
+                    &[versioned_hash],
+                    BlobProofKind::Cell,
+                )
+                .expect("lookup");
+            let (blob, _, proofs) = cell[0].as_ref().expect("the full sidecar serves the blob");
+            assert_eq!(blob[0], 3);
+            assert_eq!(proofs.len(), CELLS_PER_EXT_BLOB);
+            assert!(
+                mempool
+                    .get_blobs_data_by_versioned_hashes(&[versioned_hash])
+                    .expect("lookup")[0]
+                    .is_some()
+            );
+            assert!(
+                mempool
+                    .get_blobs_data_by_versioned_hashes_and_proofs(
+                        &[versioned_hash],
+                        BlobProofKind::Blob
+                    )
+                    .expect("lookup")[0]
+                    .is_none(),
+                "no holder carries a blob proof"
+            );
+            assert_eq!(
+                mempool
+                    .get_tx_and_blob_idx_by_versioned_hash(versioned_hash)
+                    .expect("lookup"),
+                Some((full, 0))
+            );
+
+            mempool
+                .remove_blobs_bundle(&full)
+                .expect("remove full bundle");
+            assert!(
+                mempool
+                    .get_blobs_data_by_versioned_hashes_and_proofs(
+                        &[versioned_hash],
+                        BlobProofKind::Cell
+                    )
+                    .expect("lookup")[0]
+                    .is_none(),
+                "the sampled holder has no blob to serve"
+            );
+            assert_eq!(
+                mempool
+                    .get_tx_and_blob_idx_by_versioned_hash(versioned_hash)
+                    .expect("lookup"),
+                Some((sampled, 0)),
+                "the sampled holder still serves its cells"
+            );
+
+            mempool
+                .add_blobs_bundle(blob_proof_full, shared_blob_bundle(0, true))
+                .expect("add blob-proof bundle");
+            let blob = mempool
+                .get_blobs_data_by_versioned_hashes_and_proofs(
+                    &[versioned_hash],
+                    BlobProofKind::Blob,
+                )
+                .expect("lookup");
+            assert_eq!(blob[0].as_ref().map(|(_, _, proofs)| proofs.len()), Some(1));
+            assert!(
+                mempool
+                    .get_blobs_data_by_versioned_hashes_and_proofs(
+                        &[versioned_hash],
+                        BlobProofKind::Cell
+                    )
+                    .expect("lookup")[0]
+                    .is_none()
+            );
+        }
+    }
+
+    /// The holders of a blob are listed by hash alone, without looking at their sidecars, and each
+    /// sidecar is then read under a lock of its own: no lock SHALL be held in between, so pool
+    /// writers go through, and what the pool holds when a holder's turn comes SHALL be what is
+    /// read, at the positions the blob has then.
+    #[test]
+    fn a_listed_blob_holder_is_read_as_the_pool_holds_it_then() {
+        let versioned_hash = kzg_commitment_to_versioned_hash(&[7u8; 48]);
+        let (sampled, full, blob_proof) = (
+            H256::repeat_byte(0x01),
+            H256::repeat_byte(0x02),
+            H256::repeat_byte(0x03),
+        );
+        let mempool = Mempool::new(16);
+        for (tx_hash, bundle) in [
+            (blob_proof, shared_blob_bundle(0, true)),
+            (full, shared_blob_bundle(1, true)),
+            (sampled, shared_blob_bundle(1, false)),
+        ] {
+            mempool
+                .add_blobs_bundle(tx_hash, bundle)
+                .expect("add bundle");
+        }
+        mempool
+            .store_cells(sampled, 1, vec![(0, 5, Box::new([9u8; BYTES_PER_CELL]))])
+            .expect("store sampled cell");
+        let positions = |tx_hash| {
+            mempool
+                .with_cell_proof_holder(versioned_hash, tx_hash, |_, positions, _| {
+                    positions.to_vec()
+                })
+                .expect("read holder")
+        };
+
+        assert_eq!(
+            mempool.blob_holders(versioned_hash).expect("list holders"),
+            [sampled, full, blob_proof],
+            "every transaction holding the blob, whatever its sidecar carries"
+        );
+        assert_eq!(
+            mempool.blob_holders(H256::zero()).expect("list holders"),
+            []
+        );
+        assert!(
+            mempool.inner.try_write().is_ok(),
+            "no lock is held once the holders are listed"
+        );
+        let cell = mempool
+            .with_cell_proof_holder(versioned_hash, sampled, |_, positions, cells| {
+                assert!(
+                    mempool.inner.try_write().is_err(),
+                    "a holder is read under the lock"
+                );
+                assert_eq!(positions, [0]);
+                cells
+                    .and_then(|cells| cells.cells.get(&5))
+                    .map(|cell| cell[0])
+            })
+            .expect("read holder");
+        assert_eq!(cell, Some(Some(9)));
+        assert!(
+            mempool.inner.try_write().is_ok(),
+            "no lock is held once a holder is read"
+        );
+        assert_eq!(positions(full), Some(vec![0]));
+        assert_eq!(
+            positions(blob_proof),
+            None,
+            "its sidecar carries blob proofs"
+        );
+
+        // The pool changes after the listing: one holder leaves, and the sidecar of another is
+        // replaced by one that holds the blob twice, at other positions.
+        mempool
+            .remove_blobs_bundle(&full)
+            .expect("remove full bundle");
+        let mut repeated = shared_blob_bundle(1, false);
+        repeated.commitments = vec![[8u8; 48], [7u8; 48], [7u8; 48]];
+        repeated.proofs = vec![[2u8; 48]; 3 * CELLS_PER_EXT_BLOB];
+        mempool
+            .add_blobs_bundle(sampled, repeated)
+            .expect("replace the sampled sidecar");
+        assert_eq!(positions(full), None);
+        assert_eq!(positions(sampled), Some(vec![1, 2]));
+    }
+
     fn dummy_mempool_tx(sender: Address, nonce: u64) -> MempoolTransaction {
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             nonce,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 0,
+            max_priority_fee_per_gas: U256::from(0u64),
+            max_fee_per_gas: U256::from(0u64),
             gas_limit: 21_000,
             to: TxKind::Call(Address::from_low_u64_be(1)),
             value: U256::zero(),
@@ -2432,11 +3245,70 @@ mod tests {
         mempool
             .add_transaction_no_broadcast(private, sender, dummy_mempool_tx(sender, 0), None, None)
             .unwrap();
+        let public_tx = dummy_mempool_tx(sender, 1);
         mempool
-            .add_transaction(public, sender, dummy_mempool_tx(sender, 1), None, None)
+            .add_transaction(public, sender, public_tx.clone(), None, None)
             .unwrap();
-        assert_eq!(new_transactions.try_recv(), Ok(public));
+        assert_eq!(new_transactions.try_recv(), Ok((public, public_tx)));
         assert!(new_transactions.try_recv().is_err());
+    }
+
+    #[test]
+    fn get_nonce_stops_at_nonce_gap() {
+        let mempool = Mempool::new(100);
+        let sender = Address::from_low_u64_be(1);
+        for (i, nonce) in [3u64, 5, 6, 8].into_iter().enumerate() {
+            mempool
+                .add_transaction(
+                    H256::from_low_u64_be(i as u64 + 1),
+                    sender,
+                    dummy_mempool_tx(sender, nonce),
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        // Nonce 3 is stale, 5 and 6 follow the account nonce, 8 is after the gap at 7.
+        assert_eq!(mempool.get_nonce(&sender, 5).unwrap(), Some(7));
+        assert_eq!(mempool.get_nonce(&sender, 4).unwrap(), None);
+        assert_eq!(mempool.get_nonce(&sender, 7).unwrap(), None);
+        assert_eq!(mempool.get_nonce(&sender, 8).unwrap(), Some(9));
+    }
+
+    #[test]
+    fn get_nonce_does_not_overflow_at_the_last_nonce() {
+        let mempool = Mempool::new(100);
+        let sender = Address::from_low_u64_be(1);
+        let other = Address::from_low_u64_be(2);
+        for (i, (from, nonce)) in [
+            (sender, u64::MAX - 2),
+            (sender, u64::MAX - 1),
+            (sender, u64::MAX),
+            // The next sender in the pool's order does not extend the walk.
+            (other, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            mempool
+                .add_transaction(
+                    H256::from_low_u64_be(i as u64 + 1),
+                    from,
+                    dummy_mempool_tx(from, nonce),
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            mempool.get_nonce(&sender, u64::MAX - 2).unwrap(),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            mempool.get_nonce(&sender, u64::MAX - 1).unwrap(),
+            Some(u64::MAX)
+        );
+        assert_eq!(mempool.get_nonce(&sender, u64::MAX).unwrap(), None);
     }
 
     #[test]
@@ -2704,7 +3576,7 @@ mod tests {
     fn build_tx_cost(nonce: u64, cost: u64) -> Transaction {
         Transaction::EIP1559Transaction(EIP1559Transaction {
             nonce,
-            max_fee_per_gas: 1,
+            max_fee_per_gas: U256::from(1u64),
             gas_limit: cost,
             ..Default::default()
         })
@@ -2847,9 +3719,30 @@ mod tests {
         let sender = Address::from_low_u64_be(0xAAA);
         // Seed the sender's own tx at nonce 5 (10th tx → pool now at 100%).
         add_tx_cost(&pool, sender, 5, 100);
-        // A higher-cost tx at the same nonce is a replacement and must be admitted.
+        // A properly fee-bumped tx at the same nonce is a replacement and must be admitted.
+        let replacement = Transaction::EIP1559Transaction(EIP1559Transaction {
+            nonce: 5,
+            max_fee_per_gas: U256::from(2u64),
+            max_priority_fee_per_gas: U256::from(1u64),
+            gas_limit: 1,
+            ..Default::default()
+        });
+        let mtx = MempoolTransaction::new(replacement, sender);
+        let hash = mtx.hash(&NativeCrypto);
         assert!(
-            add_with_gap_gate(&pool, sender, 5, 0, 90).is_ok(),
+            pool.add_transaction(
+                hash,
+                sender,
+                mtx,
+                None,
+                Some(SenderAdmission {
+                    account_nonce: 0,
+                    queued_max: usize::MAX,
+                    gap_threshold: 90,
+                    balance_check: None,
+                }),
+            )
+            .is_ok(),
             "a replacement must bypass the gap gate under pressure"
         );
     }
@@ -2860,7 +3753,7 @@ mod tests {
         // leave the original same-nonce tx intact: the replaced tx is removed only
         // after `check_admission` passes, inside the same write lock as the insert
         // (mirroring the frame-tx path), so a rejected fee-bump can't leave the
-        // sender with neither tx (issue #6938 / Codex + Claude review).
+        // sender with neither tx (issue #6938).
         let pool = Mempool::new(10_000);
         let sender = Address::from_low_u64_be(1);
         // Original at nonce 5 (cost 50) and another pending tx at nonce 6 (cost
@@ -2868,9 +3761,32 @@ mod tests {
         // still includes nonce 6.
         let original = add_tx_cost(&pool, sender, 5, 50);
         add_tx_cost(&pool, sender, 6, 100);
-        // Replacement at nonce 5, cost 100, balance 150: excluded-sum is 100
-        // (nonce 6), 100 + 100 = 200 > 150 → rejected under the write lock.
-        let res = add_with_balance(&pool, sender, 5, 0, 100, 150);
+        // Fee-bumped replacement at nonce 5 with cost 100 (2 * 50), balance 150:
+        // excluded-sum is 100 (nonce 6), 100 + 100 = 200 > 150 → rejected under the write lock.
+        let replacement = Transaction::EIP1559Transaction(EIP1559Transaction {
+            nonce: 5,
+            max_fee_per_gas: U256::from(2u64),
+            max_priority_fee_per_gas: U256::from(1u64),
+            gas_limit: 50,
+            ..Default::default()
+        });
+        let mtx = MempoolTransaction::new(replacement, sender);
+        let hash = mtx.hash(&NativeCrypto);
+        let res = pool.add_transaction(
+            hash,
+            sender,
+            mtx,
+            None,
+            Some(SenderAdmission {
+                account_nonce: 0,
+                queued_max: usize::MAX,
+                gap_threshold: 100,
+                balance_check: Some(BalanceCheck {
+                    tx_cost: U256::from(100u64),
+                    sender_balance: U256::from(150u64),
+                }),
+            }),
+        );
         assert!(
             matches!(res, Err(MempoolError::InsufficientCumulativeBalance { .. })),
             "expected the replacement to be rejected on cumulative balance, got {res:?}"
@@ -3006,7 +3922,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[should_panic(expected = "released an announced hash it was not charged for")]
     fn releasing_more_than_a_peer_was_charged_is_caught() {
-        let mut announced_per_peer = FxHashMap::default();
+        let mut announced_per_peer = SeededHashMap::default();
         let peer = H256::from_low_u64_be(1);
         charge_announcer(&mut announced_per_peer, peer);
         release_announcer(&mut announced_per_peer, peer);
@@ -3127,8 +4043,8 @@ mod tests {
     fn eip1559(nonce: u64, max_fee: u64, max_priority: u64) -> Transaction {
         Transaction::EIP1559Transaction(EIP1559Transaction {
             nonce,
-            max_fee_per_gas: max_fee,
-            max_priority_fee_per_gas: max_priority,
+            max_fee_per_gas: U256::from(max_fee),
+            max_priority_fee_per_gas: U256::from(max_priority),
             ..Default::default()
         })
     }
@@ -3136,8 +4052,8 @@ mod tests {
     fn eip4844(nonce: u64, max_fee: u64, max_priority: u64, blob_fee: u64) -> Transaction {
         Transaction::EIP4844Transaction(EIP4844Transaction {
             nonce,
-            max_fee_per_gas: max_fee,
-            max_priority_fee_per_gas: max_priority,
+            max_fee_per_gas: U256::from(max_fee),
+            max_priority_fee_per_gas: U256::from(max_priority),
             max_fee_per_blob_gas: U256::from(blob_fee),
             ..Default::default()
         })
@@ -3246,8 +4162,8 @@ mod tests {
         let same_fees_other_tx = |gas: u64| {
             Transaction::EIP1559Transaction(EIP1559Transaction {
                 nonce: 0,
-                max_fee_per_gas: 1,
-                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: U256::from(1u64),
+                max_priority_fee_per_gas: U256::from(1u64),
                 gas_limit: gas,
                 ..Default::default()
             })
@@ -3299,6 +4215,56 @@ mod tests {
             .unwrap()
             .expect("replacement should be admitted");
         assert_eq!(found, old_hash);
+    }
+
+    /// Two caps with the same low 64 bits, or both above `u64::MAX`, are told apart: the
+    /// bump is measured on all 256 bits of the fee cap and the tip.
+    #[test]
+    fn replacement_of_fees_above_u64_needs_the_full_bump_on_both_axes() {
+        let pool = Mempool::new(64);
+        let sender = Address::from_low_u64_be(8);
+        let two_pow_64 = U256::from(u64::MAX) + 1;
+        let wide = |cap: U256, tip: U256| {
+            Transaction::EIP1559Transaction(EIP1559Transaction {
+                nonce: 0,
+                max_fee_per_gas: cap,
+                max_priority_fee_per_gas: tip,
+                ..Default::default()
+            })
+        };
+        let submit = |tx: Transaction| {
+            let tx = MempoolTransaction::new(tx, sender);
+            let hash = tx.hash(&NativeCrypto);
+            let admission = SenderAdmission {
+                account_nonce: 0,
+                queued_max: usize::MAX,
+                gap_threshold: 100,
+                balance_check: None,
+            };
+            pool.add_transaction(hash, sender, tx, None, Some(admission))
+                .map(|()| hash)
+        };
+        let original = submit(wide(two_pow_64 * 200, two_pow_64 * 100)).unwrap();
+
+        let underpriced = [
+            // One wei below +10% on the cap, then on the tip.
+            wide(two_pow_64 * 220 - 1, two_pow_64 * 110),
+            wide(two_pow_64 * 220, two_pow_64 * 110 - 1),
+            // Above the pooled fees only in the low 64 bits.
+            wide(two_pow_64 + u64::MAX, two_pow_64 + u64::MAX),
+        ];
+        for tx in underpriced {
+            assert!(matches!(
+                submit(tx),
+                Err(MempoolError::UnderpricedReplacement)
+            ));
+        }
+        assert!(pool.contains_tx(original).unwrap());
+
+        // Exactly +10% on both: it replaces the original.
+        let replacement = submit(wide(two_pow_64 * 220, two_pow_64 * 110)).unwrap();
+        assert!(pool.contains_tx(replacement).unwrap());
+        assert!(!pool.contains_tx(original).unwrap());
     }
 
     #[test]
@@ -3500,5 +4466,733 @@ mod tests {
             .unwrap()
             .expect("legacy replacement at 10% bump should be admitted");
         assert!(!found.is_zero());
+    }
+
+    #[test]
+    fn duplicate_atomic_blob_insert_preserves_sidecar_bundle() {
+        let pool = Mempool::new(64);
+        let sender = Address::from_low_u64_be(42);
+        let commitment = [0xabu8; 48];
+        let versioned_hash = kzg_commitment_to_versioned_hash(&commitment);
+        let blob_tx = Transaction::EIP4844Transaction(ethrex_common::types::EIP4844Transaction {
+            nonce: 0,
+            max_fee_per_gas: U256::from(1_000u64),
+            max_priority_fee_per_gas: U256::from(100u64),
+            max_fee_per_blob_gas: U256::from(100u64),
+            gas: 21_000,
+            blob_versioned_hashes: vec![versioned_hash],
+            ..Default::default()
+        });
+        let hash = blob_tx.hash(&NativeCrypto);
+        let make_bundle = || BlobsBundle {
+            blobs: vec![[0u8; ethrex_common::types::BYTES_PER_BLOB]],
+            commitments: vec![commitment],
+            proofs: vec![[0u8; 48]],
+            version: 0,
+        };
+        let make_admission = || SenderAdmission {
+            account_nonce: 0,
+            queued_max: 64,
+            gap_threshold: 100,
+            balance_check: None,
+        };
+
+        // First submission inserts both tx and blobs bundle atomically.
+        pool.add_blob_transaction(
+            hash,
+            sender,
+            MempoolTransaction::new(blob_tx.clone(), sender),
+            make_bundle(),
+            None,
+            Some(make_admission()),
+        )
+        .unwrap();
+        assert!(pool.contains_tx(hash).unwrap());
+        assert!(pool.get_blobs_bundle(hash).unwrap().is_some());
+
+        // Second submission of the same hash (simulating a concurrent race after
+        // the unlocked `contains_tx` check) must short-circuit under the write
+        // lock and preserve the stored blobs bundle rather than deleting it via
+        // same-nonce replacement.
+        pool.add_blob_transaction(
+            hash,
+            sender,
+            MempoolTransaction::new(blob_tx, sender),
+            make_bundle(),
+            None,
+            Some(make_admission()),
+        )
+        .unwrap();
+        assert!(pool.contains_tx(hash).unwrap());
+        let stored_bundle = pool
+            .get_blobs_bundle(hash)
+            .unwrap()
+            .expect("blobs bundle must remain attached after duplicate submission");
+        assert_eq!(stored_bundle.commitments, vec![commitment]);
+    }
+
+    /// The proofs are those of the stored sidecar, whether the pool holds its blobs or not.
+    #[test]
+    fn sidecar_proofs_are_those_of_the_stored_bundle() {
+        let pool = Mempool::new(16);
+        let commitments = vec![[1u8; 48], [2u8; 48]];
+        let proofs = vec![[3u8; 48], [4u8; 48], [5u8; 48]];
+        let full = H256::from_low_u64_be(1);
+        let elided = H256::from_low_u64_be(2);
+        for (hash, blobs) in [
+            (full, vec![[7u8; ethrex_common::types::BYTES_PER_BLOB]; 2]),
+            (elided, Vec::new()),
+        ] {
+            pool.add_blobs_bundle(
+                hash,
+                BlobsBundle {
+                    blobs,
+                    commitments: commitments.clone(),
+                    proofs: proofs.clone(),
+                    version: 1,
+                },
+            )
+            .unwrap();
+        }
+        let expected = Some(SidecarProofs {
+            commitments,
+            proofs,
+        });
+        assert_eq!(pool.get_sidecar_proofs(full).unwrap(), expected);
+        assert_eq!(pool.get_sidecar_proofs(elided).unwrap(), expected);
+        assert_eq!(
+            pool.get_sidecar_proofs(H256::from_low_u64_be(3)).unwrap(),
+            None
+        );
+    }
+
+    #[cfg(feature = "c-kzg")]
+    fn seed_elided_blob_fixture(
+        pool: &Mempool,
+        tx_hash: H256,
+        commitment_payload: &'static [u8],
+        cells_payload: &'static [u8],
+        corrupt_col: Option<usize>,
+        stored_cols: std::ops::Range<usize>,
+    ) -> (Vec<Blob>, BlobsBundle) {
+        let blob_commit =
+            ethrex_common::types::blobs_bundle::blob_from_bytes(commitment_payload.into())
+                .expect("commitment blob");
+        let valid_bundle =
+            BlobsBundle::create_from_blobs(&vec![blob_commit], Some(1)).expect("valid v1 bundle");
+        let all_cells = if commitment_payload == cells_payload {
+            ethrex_crypto::kzg::compute_cells(&blob_commit).expect("compute cells")
+        } else {
+            let blob_cells =
+                ethrex_common::types::blobs_bundle::blob_from_bytes(cells_payload.into())
+                    .expect("cells blob");
+            ethrex_crypto::kzg::compute_cells(&blob_cells).expect("compute cells")
+        };
+
+        let mut proofs = valid_bundle.proofs.clone();
+        if let Some(col) = corrupt_col {
+            proofs[col] = valid_bundle.proofs[0];
+            assert_ne!(proofs[col], valid_bundle.proofs[col]);
+        }
+
+        let elided = BlobsBundle {
+            blobs: vec![],
+            commitments: valid_bundle.commitments.clone(),
+            proofs,
+            version: 1,
+        };
+        pool.add_blobs_bundle(tx_hash, elided).unwrap();
+
+        let partial_cells: Vec<(usize, usize, Box<[u8; BYTES_PER_CELL]>)> = stored_cols
+            .map(|col| (0usize, col, Box::new(all_cells[col])))
+            .collect();
+        pool.store_cells(tx_hash, 1, partial_cells).unwrap();
+
+        (vec![blob_commit], valid_bundle)
+    }
+
+    #[test]
+    #[cfg(feature = "c-kzg")]
+    fn reconstruct_blobs_bundle_recovery_path_replaces_corrupted_unverified_proof() {
+        let pool = Mempool::new_with_sampling(100);
+        let tx_hash = H256::from_low_u64_be(0x7201);
+        // Corrupt unverified column 120 and store 64 non-data columns (32..96) to force
+        // the Reed-Solomon recovery path.
+        let (expected_blobs, valid_bundle) = seed_elided_blob_fixture(
+            &pool,
+            tx_hash,
+            b"elided recovery test payload",
+            b"elided recovery test payload",
+            Some(120),
+            32..96,
+        );
+
+        let reconstructed = pool
+            .reconstruct_blobs_bundle(tx_hash)
+            .expect("recovery must succeed with valid cells")
+            .expect("64 columns are sufficient to recover");
+        assert_eq!(reconstructed.blobs, expected_blobs);
+        assert_eq!(reconstructed.commitments, valid_bundle.commitments);
+        assert_eq!(
+            reconstructed.proofs[120], valid_bundle.proofs[120],
+            "reconstructed bundle must use cryptographically recovered cell proofs, never unverified elided proofs"
+        );
+        assert!(
+            reconstructed.verify_kzg_proofs().is_ok(),
+            "reconstructed bundle must pass full 128-column KZG verification"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "c-kzg")]
+    fn reconstruct_blobs_bundle_fast_path_rejects_corrupted_unverified_proof() {
+        let pool = Mempool::new_with_sampling(100);
+        let tx_hash = H256::from_low_u64_be(0x7202);
+        // Store all 64 data columns (0..64) to hit the fast path while column 120 is
+        // unverified and corrupted.
+        let _ = seed_elided_blob_fixture(
+            &pool,
+            tx_hash,
+            b"elided fast-path test payload",
+            b"elided fast-path test payload",
+            Some(120),
+            0..64,
+        );
+
+        let res = pool.reconstruct_blobs_bundle(tx_hash);
+        assert!(
+            res.is_err(),
+            "fast-path reconstruction must reject elided bundles with a corrupted unverified cell proof, got {res:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "c-kzg")]
+    fn reconstruct_blobs_bundle_recovery_path_rejects_commitment_mismatch() {
+        let pool = Mempool::new_with_sampling(100);
+        let tx_hash = H256::from_low_u64_be(0x7203);
+        // Store 64 cells from blob B under blob A's commitment: recovery succeeds
+        // algebraically for blob B, so final KZG verification against blob A's commitment
+        // must fail closed.
+        let _ = seed_elided_blob_fixture(
+            &pool,
+            tx_hash,
+            b"blob A commitment",
+            b"blob B cells",
+            None,
+            32..96,
+        );
+
+        let res = pool.reconstruct_blobs_bundle(tx_hash);
+        assert!(
+            res.is_err(),
+            "recovery must fail closed when recovered cells do not match the stored commitment, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn atomic_replacement_pricing_rejects_underpriced_concurrent_insert_under_lock() {
+        let pool = Mempool::new(100).with_price_bumps(10, 100);
+        let sender = Address::from_low_u64_be(0xCAFE);
+        let make_admission = || SenderAdmission {
+            account_nonce: 0,
+            queued_max: 64,
+            gap_threshold: 100,
+            balance_check: None,
+        };
+
+        // Higher-priced tx lands in (sender, 0) first.
+        let high_tx = eip1559(0, 1_000, 100);
+        let high_hash = high_tx.hash(&NativeCrypto);
+        pool.add_transaction(
+            high_hash,
+            sender,
+            MempoolTransaction::new(high_tx.clone(), sender),
+            None,
+            Some(make_admission()),
+        )
+        .unwrap();
+
+        // Concurrent lower-priced tx that passed an unlocked pre-check before `high_tx`
+        // landed must be rejected atomically under the write lock.
+        let low_tx = eip1559(0, 500, 50);
+        let low_hash = low_tx.hash(&NativeCrypto);
+        let err = pool
+            .add_transaction(
+                low_hash,
+                sender,
+                MempoolTransaction::new(low_tx, sender),
+                None,
+                Some(make_admission()),
+            )
+            .unwrap_err();
+        assert!(matches!(err, MempoolError::UnderpricedReplacement));
+        assert!(pool.contains_tx(high_hash).unwrap());
+        assert!(!pool.contains_tx(low_hash).unwrap());
+
+        // Under-bumped tx (+5% instead of required +10%) is also rejected under lock.
+        let underbumped_tx = eip1559(0, 1_050, 105);
+        let underbumped_hash = underbumped_tx.hash(&NativeCrypto);
+        let err = pool
+            .add_transaction(
+                underbumped_hash,
+                sender,
+                MempoolTransaction::new(underbumped_tx, sender),
+                None,
+                Some(make_admission()),
+            )
+            .unwrap_err();
+        assert!(matches!(err, MempoolError::UnderpricedReplacement));
+        assert!(pool.contains_tx(high_hash).unwrap());
+
+        // Blob tx trying to replace a regular tx at the same nonce is rejected under lock.
+        let blob_tx = eip4844(0, 10_000, 1_000, 1_000);
+        let blob_hash = blob_tx.hash(&NativeCrypto);
+        let err = pool
+            .add_blob_transaction(
+                blob_hash,
+                sender,
+                MempoolTransaction::new(blob_tx, sender),
+                BlobsBundle::default(),
+                None,
+                Some(make_admission()),
+            )
+            .unwrap_err();
+        assert!(matches!(err, MempoolError::ReplacementTypeMismatch));
+        assert!(pool.contains_tx(high_hash).unwrap());
+
+        // Duplicate identical hash short-circuits cleanly without error.
+        pool.add_transaction(
+            high_hash,
+            sender,
+            MempoolTransaction::new(high_tx, sender),
+            None,
+            Some(make_admission()),
+        )
+        .unwrap();
+        assert!(pool.contains_tx(high_hash).unwrap());
+
+        // Properly bumped (+10%) tx atomically replaces `high_tx`.
+        let valid_bump_tx = eip1559(0, 1_100, 110);
+        let valid_bump_hash = valid_bump_tx.hash(&NativeCrypto);
+        pool.add_transaction(
+            valid_bump_hash,
+            sender,
+            MempoolTransaction::new(valid_bump_tx, sender),
+            None,
+            Some(make_admission()),
+        )
+        .unwrap();
+        assert!(!pool.contains_tx(high_hash).unwrap());
+        assert!(pool.contains_tx(valid_bump_hash).unwrap());
+    }
+
+    #[test]
+    fn atomic_blob_replacement_pricing_enforces_100_percent_bump_under_lock() {
+        let pool = Mempool::new(100).with_price_bumps(10, 100);
+        let sender = Address::from_low_u64_be(0xBEEF);
+        let make_admission = || SenderAdmission {
+            account_nonce: 0,
+            queued_max: 64,
+            gap_threshold: 100,
+            balance_check: None,
+        };
+        let make_bundle = || BlobsBundle {
+            blobs: vec![[0u8; ethrex_common::types::BYTES_PER_BLOB]],
+            commitments: vec![[1u8; 48]],
+            proofs: vec![[2u8; 48]],
+            version: 0,
+        };
+
+        let high_blob = eip4844(0, 1_000, 100, 200);
+        let high_hash = high_blob.hash(&NativeCrypto);
+        pool.add_blob_transaction(
+            high_hash,
+            sender,
+            MempoolTransaction::new(high_blob, sender),
+            make_bundle(),
+            None,
+            Some(make_admission()),
+        )
+        .unwrap();
+
+        // 50% bump on blob tx must be rejected under lock; high_blob & its bundle remain intact.
+        let underbumped_blob = eip4844(0, 1_500, 150, 300);
+        let underbumped_hash = underbumped_blob.hash(&NativeCrypto);
+        let err = pool
+            .add_blob_transaction(
+                underbumped_hash,
+                sender,
+                MempoolTransaction::new(underbumped_blob, sender),
+                make_bundle(),
+                None,
+                Some(make_admission()),
+            )
+            .unwrap_err();
+        assert!(matches!(err, MempoolError::UnderpricedReplacement));
+        assert!(pool.contains_tx(high_hash).unwrap());
+        assert!(pool.get_blobs_bundle(high_hash).unwrap().is_some());
+        assert!(!pool.contains_tx(underbumped_hash).unwrap());
+
+        // Non-blob tx cannot displace a blob tx under lock.
+        let regular_tx = eip1559(0, 10_000, 1_000);
+        let regular_hash = regular_tx.hash(&NativeCrypto);
+        let err = pool
+            .add_transaction(
+                regular_hash,
+                sender,
+                MempoolTransaction::new(regular_tx, sender),
+                None,
+                Some(make_admission()),
+            )
+            .unwrap_err();
+        assert!(matches!(err, MempoolError::ReplacementTypeMismatch));
+        assert!(pool.contains_tx(high_hash).unwrap());
+
+        // 100% bump across all three axes replaces high_blob atomically.
+        let bumped_blob = eip4844(0, 2_000, 200, 400);
+        let bumped_hash = bumped_blob.hash(&NativeCrypto);
+        pool.add_blob_transaction(
+            bumped_hash,
+            sender,
+            MempoolTransaction::new(bumped_blob, sender),
+            make_bundle(),
+            None,
+            Some(make_admission()),
+        )
+        .unwrap();
+        assert!(!pool.contains_tx(high_hash).unwrap());
+        assert!(pool.get_blobs_bundle(high_hash).unwrap().is_none());
+        assert!(pool.contains_tx(bumped_hash).unwrap());
+        assert!(pool.get_blobs_bundle(bumped_hash).unwrap().is_some());
+    }
+
+    #[test]
+    #[cfg(feature = "c-kzg")]
+    fn cache_reconstructed_bundle_if_present_does_not_resurrect_evicted_tx() {
+        let pool = Mempool::new_with_sampling(100);
+        let sender = Address::from_low_u64_be(0x7204);
+        let blob_tx = eip4844(0, 1_000, 100, 100);
+        let tx_hash = blob_tx.hash(&NativeCrypto);
+
+        pool.add_transaction(
+            tx_hash,
+            sender,
+            MempoolTransaction::new(blob_tx, sender),
+            None,
+            None,
+        )
+        .unwrap();
+        let (_expected_blobs, _valid_bundle) = seed_elided_blob_fixture(
+            &pool,
+            tx_hash,
+            b"evicted during recovery",
+            b"evicted during recovery",
+            None,
+            32..96,
+        );
+
+        // Reconstruct outside the write lock (simulating slow KZG recovery in flight).
+        let reconstructed = pool
+            .reconstruct_blobs_bundle(tx_hash)
+            .expect("recovery succeeds")
+            .expect("64 columns suffice");
+
+        // Concurrent eviction removes the tx, its elided bundle, and its cells before
+        // the builder attempts to cache the reconstructed bundle.
+        pool.remove_transaction(&tx_hash).unwrap();
+        assert!(!pool.contains_tx(tx_hash).unwrap());
+        assert!(pool.get_blobs_bundle(tx_hash).unwrap().is_none());
+
+        // Caching MUST NOT resurrect the evicted bundle or corrupt pool counts.
+        let cached = pool
+            .cache_reconstructed_bundle_if_present(tx_hash, reconstructed.clone())
+            .unwrap();
+        assert!(!cached);
+        assert!(pool.get_blobs_bundle(tx_hash).unwrap().is_none());
+        assert!(pool.get_blobs_bundle_pool().unwrap().is_empty());
+
+        // Control: when the tx and matching elided bundle ARE still present, caching succeeds.
+        let tx_hash_live = H256::from_low_u64_be(0x7205);
+        let blob_tx_live = eip4844(1, 1_000, 100, 100);
+        pool.add_transaction(
+            tx_hash_live,
+            sender,
+            MempoolTransaction::new(blob_tx_live, sender),
+            None,
+            None,
+        )
+        .unwrap();
+        let _ = seed_elided_blob_fixture(
+            &pool,
+            tx_hash_live,
+            b"evicted during recovery",
+            b"evicted during recovery",
+            None,
+            32..96,
+        );
+        let cached_live = pool
+            .cache_reconstructed_bundle_if_present(tx_hash_live, reconstructed)
+            .unwrap();
+        assert!(cached_live);
+        assert!(
+            !pool
+                .get_blobs_bundle(tx_hash_live)
+                .unwrap()
+                .expect("cached bundle present")
+                .blobs
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn configured_price_bump_policy_is_not_overwritten_by_lookup() {
+        let pool = Mempool::new(100).with_price_bumps(25, 150);
+        let sender = Address::from_low_u64_be(0x7777);
+        let admission = SenderAdmission {
+            account_nonce: 0,
+            queued_max: 64,
+            gap_threshold: 100,
+            balance_check: None,
+        };
+
+        let tx0 = eip1559(0, 1_000, 100);
+        let hash0 = tx0.hash(&NativeCrypto);
+        pool.add_transaction(
+            hash0,
+            sender,
+            MempoolTransaction::new(tx0, sender),
+            None,
+            Some(admission),
+        )
+        .unwrap();
+
+        // A lookup using a looser 10% bump MUST NOT overwrite the pool's configured 25% policy.
+        let tx_15_pct = eip1559(0, 1_150, 115);
+        let hash_15_pct = tx_15_pct.hash(&NativeCrypto);
+        assert_eq!(
+            pool.find_tx_to_replace(sender, 0, &tx_15_pct, 10, 100)
+                .unwrap(),
+            Some(hash0)
+        );
+        let err = pool
+            .add_transaction(
+                hash_15_pct,
+                sender,
+                MempoolTransaction::new(tx_15_pct, sender),
+                None,
+                Some(admission),
+            )
+            .unwrap_err();
+        assert!(matches!(err, MempoolError::UnderpricedReplacement));
+        assert!(pool.contains_tx(hash0).unwrap());
+
+        // A 25% bump satisfies the configured immutable policy.
+        let tx_25_pct = eip1559(0, 1_250, 125);
+        let hash_25_pct = tx_25_pct.hash(&NativeCrypto);
+        pool.add_transaction(
+            hash_25_pct,
+            sender,
+            MempoolTransaction::new(tx_25_pct, sender),
+            None,
+            Some(admission),
+        )
+        .unwrap();
+        assert!(!pool.contains_tx(hash0).unwrap());
+        assert!(pool.contains_tx(hash_25_pct).unwrap());
+    }
+
+    #[test]
+    fn frame_tx_locked_replacement_pricing_rejects_underpriced_displacing_higher_tx() {
+        let pool = Mempool::new(100).with_price_bumps(10, 100);
+        let sender = Address::from_low_u64_be(0x8888);
+
+        let high_regular = eip1559(0, 1_000, 100);
+        let high_hash = high_regular.hash(&NativeCrypto);
+        pool.add_transaction(
+            high_hash,
+            sender,
+            MempoolTransaction::new(high_regular, sender),
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Fresh-sender frame tx (sender_admission = None) at same nonce with lower fees
+        // MUST still be rejected under the write lock rather than displacing `high_regular`.
+        let low_frame = Transaction::FrameTransaction(ethrex_common::types::FrameTransaction {
+            nonce: 0,
+            sender,
+            max_fee_per_gas: 500,
+            max_priority_fee_per_gas: 50,
+            ..Default::default()
+        });
+        let low_frame_hash = low_frame.hash(&NativeCrypto);
+        let err = pool
+            .add_transaction(
+                low_frame_hash,
+                sender,
+                MempoolTransaction::new(low_frame, sender),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, MempoolError::UnderpricedReplacement));
+        assert!(pool.contains_tx(high_hash).unwrap());
+        assert!(!pool.contains_tx(low_frame_hash).unwrap());
+
+        // Properly bumped frame tx replaces `high_regular` cleanly.
+        let bumped_frame = Transaction::FrameTransaction(ethrex_common::types::FrameTransaction {
+            nonce: 0,
+            sender,
+            max_fee_per_gas: 1_100,
+            max_priority_fee_per_gas: 110,
+            ..Default::default()
+        });
+        let bumped_frame_hash = bumped_frame.hash(&NativeCrypto);
+        pool.add_transaction(
+            bumped_frame_hash,
+            sender,
+            MempoolTransaction::new(bumped_frame, sender),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!pool.contains_tx(high_hash).unwrap());
+        assert!(pool.contains_tx(bumped_frame_hash).unwrap());
+    }
+
+    #[test]
+    fn concurrent_replacement_submissions_never_displace_higher_priced_tx() {
+        use std::sync::{Arc, Barrier};
+
+        // Run multiple synchronized concurrent races across threads where a high-priced
+        // tx and several lower-priced / under-bumped txs for the same `(sender, nonce)`
+        // all pass unlocked pre-validation and race into `add_transaction` simultaneously.
+        for round in 0..32u64 {
+            let pool = Arc::new(Mempool::new(100).with_price_bumps(10, 100));
+            let sender = Address::from_low_u64_be(0xD000 + round);
+            let admission = SenderAdmission {
+                account_nonce: 0,
+                queued_max: 64,
+                gap_threshold: 100,
+                balance_check: None,
+            };
+
+            // Seed a cheap baseline tx at nonce 0.
+            let base_tx = eip1559(0, 100, 10);
+            let base_hash = base_tx.hash(&NativeCrypto);
+            pool.add_transaction(
+                base_hash,
+                sender,
+                MempoolTransaction::new(base_tx, sender),
+                None,
+                Some(admission),
+            )
+            .unwrap();
+
+            // Prepare contenders that ALL pass unlocked `find_tx_to_replace` against `base_tx`:
+            // - high_tx (2000 / 200) and near_high_tx (1900 / 190) are < 10% apart, so across
+            //   all 24 arrival orders EXACTLY ONE of them can succeed and the other MUST fail
+            //   with `UnderpricedReplacement`.
+            // - mid_tx (500 / 50) and low_tx (150 / 15) must never displace either high contender.
+            let high_tx = eip1559(0, 2_000, 200);
+            let near_high_tx = eip1559(0, 1_900, 190);
+            let high_hash = high_tx.hash(&NativeCrypto);
+            let near_high_hash = near_high_tx.hash(&NativeCrypto);
+            let contenders = vec![
+                high_tx,
+                eip1559(0, 500, 50),
+                eip1559(0, 150, 15),
+                near_high_tx,
+            ];
+            let contender_hashes: Vec<H256> =
+                contenders.iter().map(|tx| tx.hash(&NativeCrypto)).collect();
+            for tx in &contenders {
+                assert_eq!(
+                    pool.find_tx_to_replace(sender, 0, tx, 10, 100).unwrap(),
+                    Some(base_hash)
+                );
+            }
+
+            let barrier = Arc::new(Barrier::new(contenders.len()));
+            let mut handles = Vec::with_capacity(contenders.len());
+            for tx in contenders {
+                let pool = Arc::clone(&pool);
+                let barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    let hash = tx.hash(&NativeCrypto);
+                    barrier.wait();
+                    let res = pool.add_transaction(
+                        hash,
+                        sender,
+                        MempoolTransaction::new(tx, sender),
+                        None,
+                        Some(admission),
+                    );
+                    (hash, res)
+                }));
+            }
+            let mut results_by_hash =
+                std::collections::HashMap::with_capacity(contender_hashes.len());
+            for h in handles {
+                let (hash, res) = h.join().expect("contender thread must not panic");
+                if let Err(ref err) = res {
+                    assert!(
+                        matches!(err, MempoolError::UnderpricedReplacement),
+                        "round {round}: unexpected concurrent rejection error: {err:?}"
+                    );
+                }
+                results_by_hash.insert(hash, res);
+            }
+
+            // Regardless of scheduling interleaving:
+            // - Exactly one of `high_hash` (2000/200) and `near_high_hash` (1900/190) MUST win
+            //   with `Ok(())`, and the competing high contender MUST fail with
+            //   `UnderpricedReplacement`.
+            // - Neither `base_tx` nor the low contenders (150, 500) can win over a higher-priced
+            //   tx that already landed, and EXACTLY ONE tx remains pooled and indexed for `(sender, 0)`.
+            let occupant = pool
+                .contains_sender_nonce(sender, 0, H256::zero())
+                .unwrap()
+                .expect("slot (sender, 0) must remain occupied");
+            let winner_hash = occupant.hash(&NativeCrypto);
+            assert!(
+                winner_hash == high_hash || winner_hash == near_high_hash,
+                "round {round}: winner must be one of the two highest contenders (got fee_cap={}, tip={})",
+                occupant.gas_fee_cap(),
+                occupant.gas_tip_cap()
+            );
+            let competing_high_hash = if winner_hash == high_hash {
+                near_high_hash
+            } else {
+                high_hash
+            };
+            assert!(
+                matches!(results_by_hash.get(&winner_hash), Some(Ok(()))),
+                "round {round}: winning high contender must have returned Ok(())"
+            );
+            assert!(
+                matches!(
+                    results_by_hash.get(&competing_high_hash),
+                    Some(Err(MempoolError::UnderpricedReplacement))
+                ),
+                "round {round}: competing high contender must have returned Err(UnderpricedReplacement)"
+            );
+            assert!(!pool.contains_tx(base_hash).unwrap());
+            let mut present_contenders = 0usize;
+            for &h in &contender_hashes {
+                let in_pool = pool.contains_tx(h).unwrap();
+                assert_eq!(
+                    in_pool,
+                    h == winner_hash,
+                    "round {round}: only winning contender {winner_hash:?} may remain in pool (checked {h:?})"
+                );
+                if in_pool {
+                    present_contenders += 1;
+                }
+            }
+            assert_eq!(present_contenders, 1);
+        }
     }
 }

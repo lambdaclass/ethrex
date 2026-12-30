@@ -26,6 +26,8 @@ pub enum ExecutionError {
     GuestProgramState(#[from] GuestProgramStateError),
     #[error("Invalid initial state trie")]
     InvalidInitialStateTrie,
+    #[error("Invalid state trie after block {0}, which isn't the last one of the batch")]
+    InvalidIntermediateStateTrie(u64),
     #[error("Invalid final state trie")]
     InvalidFinalStateTrie,
     #[error("Invalid hash of block {0} (it's not the parent hash of its successor)")]

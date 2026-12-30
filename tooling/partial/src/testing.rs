@@ -12,8 +12,8 @@ use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
 use ethrex_blockchain::{Blockchain, BlockchainOptions};
 use ethrex_common::types::block_access_list::BlockAccessList;
 use ethrex_common::types::{
-    BlockBody, BlockHeader, DEFAULT_BUILDER_GAS_CEIL, EIP1559Transaction, ELASTICITY_MULTIPLIER,
-    Genesis, Receipt, Transaction, TxKind,
+    BlockBody, BlockHeader, DEFAULT_BUILDER_GAS_CEIL, EIP1559Transaction, EIP2930Transaction,
+    ELASTICITY_MULTIPLIER, Genesis, LegacyTransaction, Receipt, Transaction, TxKind,
 };
 use ethrex_common::{Address, H256, U256};
 use ethrex_p2p::rlpx::snap::{GetAccountRange, GetStorageRanges};
@@ -264,18 +264,24 @@ impl World {
         data: Bytes,
         gas_limit: u64,
     ) -> Transaction {
-        let signer = self.signer(from);
-        let mut tx = EIP1559Transaction {
-            chain_id: self.chain_id,
-            nonce,
-            max_priority_fee_per_gas: 1_000_000_000,
-            max_fee_per_gas: 100_000_000_000,
-            gas_limit,
-            to,
-            value,
-            data,
-            ..Default::default()
-        };
+        self.signed(
+            from,
+            EIP1559Transaction {
+                chain_id: self.chain_id,
+                nonce,
+                max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+                max_fee_per_gas: U256::from(100_000_000_000u64),
+                gas_limit,
+                to,
+                value,
+                data,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// `tx` signed by signer `from`.
+    pub fn signed(&self, from: usize, mut tx: EIP1559Transaction) -> Transaction {
         let mut buf = vec![0x02u8];
         Encoder::new(&mut buf)
             .encode_field(&tx.chain_id)
@@ -288,15 +294,58 @@ impl World {
             .encode_field(&tx.data)
             .encode_field(&tx.access_list)
             .finish();
-        let digest = keccak(&buf);
-        let message = Message::from_digest(digest.0);
-        let (recovery_id, compact) = SECP256K1
-            .sign_ecdsa_recoverable(&message, &signer.key)
-            .serialize_compact();
-        tx.signature_r = U256::from_big_endian(compact.get(..32).expect("r"));
-        tx.signature_s = U256::from_big_endian(compact.get(32..).expect("s"));
-        tx.signature_y_parity = (i32::from(recovery_id) as u8).into();
+        (tx.signature_r, tx.signature_s, tx.signature_y_parity) = self.signature(from, &buf);
         Transaction::EIP1559Transaction(tx)
+    }
+
+    /// `tx` signed by signer `from`, for this chain only.
+    pub fn signed_legacy(&self, from: usize, mut tx: LegacyTransaction) -> Transaction {
+        let mut buf = Vec::new();
+        Encoder::new(&mut buf)
+            .encode_field(&tx.nonce)
+            .encode_field(&tx.gas_price)
+            .encode_field(&tx.gas)
+            .encode_field(&tx.to)
+            .encode_field(&tx.value)
+            .encode_field(&tx.data)
+            .encode_field(&self.chain_id)
+            .encode_field(&0u8)
+            .encode_field(&0u8)
+            .finish();
+        let y_parity;
+        (tx.r, tx.s, y_parity) = self.signature(from, &buf);
+        tx.v = U256::from(self.chain_id) * 2 + 35 + y_parity;
+        Transaction::LegacyTransaction(tx)
+    }
+
+    /// `tx` signed by signer `from`.
+    pub fn signed_eip2930(&self, from: usize, mut tx: EIP2930Transaction) -> Transaction {
+        let mut buf = vec![0x01u8];
+        Encoder::new(&mut buf)
+            .encode_field(&tx.chain_id)
+            .encode_field(&tx.nonce)
+            .encode_field(&tx.gas_price)
+            .encode_field(&tx.gas_limit)
+            .encode_field(&tx.to)
+            .encode_field(&tx.value)
+            .encode_field(&tx.data)
+            .encode_field(&tx.access_list)
+            .finish();
+        (tx.signature_r, tx.signature_s, tx.signature_y_parity) = self.signature(from, &buf);
+        Transaction::EIP2930Transaction(tx)
+    }
+
+    /// The `r`, `s` and y parity of signer `from`'s signature of `payload`.
+    fn signature(&self, from: usize, payload: &[u8]) -> (U256, U256, U256) {
+        let message = Message::from_digest(keccak(payload).0);
+        let (recovery_id, compact) = SECP256K1
+            .sign_ecdsa_recoverable(&message, &self.signer(from).key)
+            .serialize_compact();
+        (
+            U256::from_big_endian(compact.get(..32).expect("r")),
+            U256::from_big_endian(compact.get(32..).expect("s")),
+            (i32::from(recovery_id) as u8).into(),
+        )
     }
 
     /// Answers a single-key `GetAccountRange` from the store, as a snap server would.

@@ -159,7 +159,7 @@ Record the benchmark environment using the [environment template](templates/envi
 ```yaml
 # docs/perf/experiments/NNN-experiment-name/environment.yaml
 machine:
-  hostname: ethrex-office-2
+  hostname: bench-host-1
   cpu: AMD Ryzen 9 5950X
   gpu: NVIDIA RTX 3090  # if applicable
   memory: 64GB

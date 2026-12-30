@@ -85,8 +85,8 @@ async fn trace_call_log_index_starts_at_zero_on_top_of_the_block() {
     let mut tx = EIP1559Transaction {
         chain_id,
         nonce: 0,
-        max_priority_fee_per_gas: 1_000_000_000,
-        max_fee_per_gas: 10_000_000_000,
+        max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+        max_fee_per_gas: U256::from(10_000_000_000u64),
         gas_limit: 100_000,
         to: TxKind::Call(LOGGER),
         ..Default::default()

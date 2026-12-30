@@ -15,14 +15,21 @@ pub mod requests;
 pub mod stateless_ssz;
 pub mod transaction;
 pub mod tx_fields;
-#[cfg(all(feature = "zisk", target_arch = "riscv64"))]
+// Used only by the ZisK guest; also compiled for host tests so Miri can check it.
+#[cfg(any(
+    all(feature = "zisk", target_os = "zkvm", target_vendor = "zisk"),
+    test
+))]
 pub(crate) mod unsync_cell;
 
 pub use account::*;
 pub use account_update::*;
 pub use blobs_bundle::*;
 pub use block::*;
-pub use block_access_list::{BalSynthesisItem, synthesize_bal_updates};
+pub use block_access_list::{
+    BalSynthesisBatch, BalSynthesisItem, CompactBalSynthesisItem, synthesize_bal_updates,
+    synthesize_bal_updates_flat, synthesize_bal_updates_flat_without_code,
+};
 pub use constants::*;
 pub use fork_id::*;
 pub use genesis::*;

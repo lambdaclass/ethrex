@@ -60,6 +60,10 @@ To run `ethrex` from anywhere, move it to a directory in your `$PATH` (e.g., `/u
 sudo mv ethrex /usr/local/bin/
 ```
 
+## Storage backend
+
+The Linux L1 binaries (`ethrex-linux-x86_64` and `ethrex-linux-aarch64`) include EthrexDB v6, like the Docker image. New snap-sync datadirs use it by default. Datadirs created by v34 or earlier keep using RocksDB, without a resync. See [Storage backend](../../l1/running/configuration.md#storage-backend) for upgrades, migration and rollback.
+
 ## Verify the installation
 
 Check that Ethrex is installed and working:

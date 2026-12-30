@@ -148,6 +148,35 @@ fn bench(c: &mut Criterion) {
             group.finish();
         }
     }
+
+    // Fixed BN254 Fr modulus chain (ZK proof verifier hot path).
+    let bn254_fr = U256([
+        0x43e1_f593_f000_0001,
+        0x2833_e848_79b9_7091,
+        0xb850_45b6_8181_585d,
+        0x3064_4e72_e131_a029,
+    ]);
+    let mut state = 0x254u64;
+    let factor = word(&mut state, 253);
+    let seed_val = word(&mut state, 253);
+    let mut group = c.benchmark_group("MULMOD BN254 Fr (1000 ops)");
+    for (name, f) in [
+        ("uint", uint_mul_mod as fn(U256, U256, U256) -> U256),
+        ("u256_div", u256_div::mul_mod),
+    ] {
+        group.bench_function(BenchmarkId::from_parameter(name), |b| {
+            b.iter(|| {
+                let mut v = black_box(seed_val);
+                let k = black_box(factor);
+                let m = black_box(bn254_fr);
+                for _ in 0..1000 {
+                    v = f(v, k, m);
+                }
+                v
+            })
+        });
+    }
+    group.finish();
 }
 
 criterion_group!(benches, bench);

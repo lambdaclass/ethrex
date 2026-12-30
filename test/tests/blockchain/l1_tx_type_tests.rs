@@ -47,7 +47,7 @@ async fn l1_rejects_privileged_l2_transaction_block() {
             berlin_block: Some(0),
             london_block: Some(0),
             merge_netsplit_block: Some(0),
-            terminal_total_difficulty: Some(0),
+            terminal_total_difficulty: Some(U256::zero()),
             terminal_total_difficulty_passed: true,
             ..Default::default()
         },

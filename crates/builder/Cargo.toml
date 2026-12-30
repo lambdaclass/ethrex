@@ -1,0 +1,14 @@
+[package]
+name = "ethrex-builder"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+documentation.workspace = true
+license.workspace = true
+description = "Offline checkpoints for comparing transaction orderings in LEVM"
+
+[dependencies]
+ethrex-common.workspace = true
+ethrex-crypto = { workspace = true, features = ["secp256k1"] }
+ethrex-levm.workspace = true
+thiserror.workspace = true

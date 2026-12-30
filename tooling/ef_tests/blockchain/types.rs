@@ -10,6 +10,7 @@ use ethrex_common::types::{
 };
 use ethrex_common::types::{Genesis, GenesisAccount, Withdrawal};
 use ethrex_common::{Address, Bloom, H64, H256, U256, types::BlockHeader};
+use ethrex_rlp::decode::RLPDecode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -356,6 +357,14 @@ impl BlockWithRLP {
         }
     }
 
+    /// The block this fixture commits to, decoded from `rlp`.
+    ///
+    /// The decoded fields beside it are informational: executing them instead
+    /// would skip everything that lives only in the encoding.
+    pub fn decoded_block(&self) -> Result<CoreBlock, String> {
+        CoreBlock::decode(self.rlp.as_ref()).map_err(|e| format!("Failed to decode block RLP: {e}"))
+    }
+
     /// The block access list the fixture delivers with this block: `blockAccessList`,
     /// or `rlp_decoded.blockAccessList` for a block expected to be invalid.
     pub fn block_access_list(&self) -> Result<Option<BlockAccessList>, String> {
@@ -571,16 +580,10 @@ impl From<Transaction> for EIP1559Transaction {
                 .map(|id| id.try_into().unwrap())
                 .unwrap_or(1 /*mainnet*/), // TODO: Consider converting this into Option
             nonce: val.nonce.try_into().unwrap(),
-            max_priority_fee_per_gas: val
-                .max_priority_fee_per_gas
-                .unwrap_or_default()
-                .try_into()
-                .unwrap(), // TODO: Consider converting this into Option
+            max_priority_fee_per_gas: val.max_priority_fee_per_gas.unwrap_or_default(), // TODO: Consider converting this into Option
             max_fee_per_gas: val
                 .max_fee_per_gas
-                .unwrap_or(val.gas_price.unwrap_or_default())
-                .try_into()
-                .unwrap(), // TODO: Consider converting this into Option
+                .unwrap_or(val.gas_price.unwrap_or_default()), // TODO: Consider converting this into Option
             gas_limit: val.gas_limit.try_into().unwrap(),
             // to: match val.to {
             //     zero if zero == H160::zero() => TxKind::Create,
@@ -611,16 +614,10 @@ impl From<Transaction> for EIP4844Transaction {
                 .map(|id: U256| id.try_into().unwrap())
                 .unwrap_or(1), // TODO: Consider converting this into Option
             nonce: val.nonce.try_into().unwrap(),
-            max_priority_fee_per_gas: val
-                .max_priority_fee_per_gas
-                .unwrap_or_default()
-                .try_into()
-                .unwrap(), // TODO: Consider converting this into Option
+            max_priority_fee_per_gas: val.max_priority_fee_per_gas.unwrap_or_default(), // TODO: Consider converting this into Option
             max_fee_per_gas: val
                 .max_fee_per_gas
-                .unwrap_or(val.gas_price.unwrap_or_default())
-                .try_into()
-                .unwrap(),
+                .unwrap_or(val.gas_price.unwrap_or_default()),
             gas: val.gas_limit.try_into().unwrap(),
             to: match val.to {
                 TxKind::Call(address) => address,
@@ -652,16 +649,10 @@ impl From<Transaction> for EIP7702Transaction {
                 .map(|id: U256| id.try_into().unwrap())
                 .unwrap_or(1), // TODO: Consider converting this into Option
             nonce: val.nonce.try_into().unwrap(),
-            max_priority_fee_per_gas: val
-                .max_priority_fee_per_gas
-                .unwrap_or_default()
-                .try_into()
-                .unwrap(), // TODO: Consider converting this into Option
+            max_priority_fee_per_gas: val.max_priority_fee_per_gas.unwrap_or_default(), // TODO: Consider converting this into Option
             max_fee_per_gas: val
                 .max_fee_per_gas
-                .unwrap_or(val.gas_price.unwrap_or_default())
-                .try_into()
-                .unwrap(),
+                .unwrap_or(val.gas_price.unwrap_or_default()),
             gas_limit: val.gas_limit.try_into().unwrap(),
             to: match val.to {
                 TxKind::Call(address) => address,

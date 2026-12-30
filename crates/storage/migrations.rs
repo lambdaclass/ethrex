@@ -11,7 +11,7 @@ use crate::api::tables::{RECEIPTS, RECEIPTS_V2, TRANSACTION_LOCATIONS};
 use crate::api::{StorageBackend, StorageWriteBatch};
 use crate::error::StoreError;
 use crate::store::receipt_key;
-use crate::{STORE_METADATA_FILENAME, STORE_SCHEMA_VERSION};
+use crate::{ETHREXDB_STORE_SCHEMA_VERSION, STORE_METADATA_FILENAME, STORE_SCHEMA_VERSION};
 
 use super::store::StoreMetadata;
 
@@ -126,9 +126,20 @@ pub fn run_pending_migrations(
     Ok(())
 }
 
+/// Marks the datadir at `db_path` as an EthrexDB hybrid one, so RocksDB-only binaries refuse it.
+///
+/// Call it only once the hybrid backend is open: a refused open must leave a RocksDB datadir at
+/// the version RocksDB binaries accept. A crash before the write leaves the old version, and the
+/// next hybrid open writes it again.
+#[cfg_attr(not(feature = "ethrexdb"), allow(dead_code))]
+pub(crate) fn stamp_ethrexdb_schema_version(db_path: &Path) -> Result<(), StoreError> {
+    write_metadata_version(db_path, ETHREXDB_STORE_SCHEMA_VERSION)
+}
+
 /// Writes the schema version to metadata.json using write-to-temp-then-rename
 /// for crash safety. On POSIX filesystems `rename` is atomic, so the metadata
-/// file is never left in a partial/truncated state.
+/// file is never left in a partial/truncated state. The directory is synced so
+/// the new version survives a power loss.
 // TODO: move metadata persistence into the StorageBackend abstraction so we
 // don't need to pass `db_path` around.
 fn write_metadata_version(db_path: &Path, version: u64) -> Result<(), StoreError> {
@@ -141,6 +152,8 @@ fn write_metadata_version(db_path: &Path, version: u64) -> Result<(), StoreError
     file.write_all(serialized.as_bytes())?;
     file.sync_all()?;
     std::fs::rename(&tmp_path, &metadata_path)?;
+    #[cfg(unix)]
+    std::fs::File::open(db_path)?.sync_all()?;
 
     Ok(())
 }

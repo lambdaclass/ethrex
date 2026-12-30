@@ -32,6 +32,7 @@ pub enum NodeHash {
 }
 
 impl AsRef<[u8]> for NodeHash {
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     fn as_ref(&self) -> &[u8] {
         match self {
             NodeHash::Inline((slice, len)) => &slice[0..(*len as usize)],
@@ -42,7 +43,17 @@ impl AsRef<[u8]> for NodeHash {
 
 impl NodeHash {
     /// Returns the `NodeHash` of an encoded node (encoded using the NodeEncoder)
-    pub fn from_encoded(encoded: &[u8], crypto: &dyn Crypto) -> NodeHash {
+    ///
+    /// `crypto` is a generic parameter, here and in every hashing function of
+    /// this crate, instead of a `&dyn Crypto`. Passing a concrete provider to a
+    /// `&dyn Crypto` parameter makes the compiler emit that provider's whole
+    /// vtable, which keeps every one of its methods linked in. This crate names
+    /// `NativeCrypto` where no provider is in scope, so a zkVM guest, which
+    /// hashes through its own provider, would also link `NativeCrypto`'s
+    /// modexp, pairing and signature code. With a generic parameter those calls
+    /// are dispatched statically and reference `keccak256` alone. `?Sized`
+    /// keeps accepting the callers that hold a `&dyn Crypto`.
+    pub fn from_encoded(encoded: &[u8], crypto: &(impl Crypto + ?Sized)) -> NodeHash {
         if encoded.len() >= 32 {
             let hash = crypto.keccak256(encoded);
             NodeHash::Hashed(H256::from_slice(&hash))
@@ -54,6 +65,7 @@ impl NodeHash {
     /// Converts a slice of an already hashed data (in case it's not inlineable) to a NodeHash.
     /// Panics if the slice is over 32 bytes
     /// If you need to hash it in case its len >= 32 see `from_encoded`
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     pub(crate) fn from_slice(slice: &[u8]) -> NodeHash {
         match slice.len() {
             0..32 => {
@@ -67,18 +79,36 @@ impl NodeHash {
 
     /// Returns the finalized hash
     /// NOTE: This will hash smaller nodes, only use to get the final root hash, not for intermediate node hashes
-    pub fn finalize(self, crypto: &dyn Crypto) -> H256 {
+    pub fn finalize(self, crypto: &(impl Crypto + ?Sized)) -> H256 {
         match self {
             NodeHash::Inline(_) => H256(crypto.keccak256(self.as_ref())),
             NodeHash::Hashed(x) => x,
         }
     }
 
-    /// Returns true if the hash is valid
-    /// The hash will only be considered invalid if it is empty
-    /// Aka if it has a default value instead of being a product of hash computation
+    /// Returns the inline RLP bytes iff `self` is a well-formed non-empty `NodeHash::Inline`
+    /// (`1..=31` bytes). Returns `None` for `Hashed`, empty inline (`len == 0`), or malformed
+    /// out-of-range inline lengths (`len > 31`) without panicking.
+    #[inline]
+    pub fn inline_bytes_checked(&self) -> Option<&[u8]> {
+        match self {
+            NodeHash::Inline((slice, len)) => {
+                let len = usize::from(*len);
+                if len == 0 || len > slice.len() {
+                    None
+                } else {
+                    slice.get(..len)
+                }
+            }
+            NodeHash::Hashed(_) => None,
+        }
+    }
+
+    /// Returns true if the hash is valid.
+    /// Empty inline hashes (`len == 0`) and malformed out-of-range inline lengths (`len > 31`)
+    /// are considered invalid.
     pub fn is_valid(&self) -> bool {
-        !matches!(self, NodeHash::Inline(v) if v.1 == 0)
+        !matches!(self, NodeHash::Inline((slice, len)) if *len == 0 || usize::from(*len) > slice.len())
     }
 
     /// Encodes this NodeHash with the given encoder.
@@ -94,6 +124,7 @@ impl NodeHash {
         encoder
     }
 
+    #[allow(clippy::as_conversions)]
     pub fn len(&self) -> usize {
         match self {
             NodeHash::Hashed(h256) => h256.as_bytes().len(),
@@ -139,6 +170,7 @@ impl RLPEncode for NodeHash {
         RLPEncode::encode(&Into::<Vec<u8>>::into(self), buf)
     }
 
+    #[allow(clippy::as_conversions)]
     fn length(&self) -> usize {
         match self {
             NodeHash::Hashed(_) => 33,                   // 1 byte prefix + 32 bytes

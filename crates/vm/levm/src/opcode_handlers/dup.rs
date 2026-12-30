@@ -49,28 +49,10 @@ impl OpcodeHandler for OpDupNHandler {
         }
         let relative_offset = relative_offset.wrapping_add(145);
 
-        // Stack grows downwards, so we add the offset to get deeper elements
-        // relative_offset is 1-indexed stack depth (17-235), convert to 0-indexed for array access
-        // The n-th element (1-indexed) is at array index offset + (n-1)
-        let absolute_offset = vm
-            .current_call_frame
-            .stack
-            .offset
-            .checked_add(usize::from(relative_offset).wrapping_sub(1))
-            .ok_or(ExceptionalHalt::StackUnderflow)?;
-
-        // Verify the offset is within stack bounds
-        if absolute_offset >= vm.current_call_frame.stack.values.len() {
-            return Err(ExceptionalHalt::StackUnderflow.into());
-        }
-
-        #[expect(unsafe_code, reason = "bound already checked")]
-        vm.current_call_frame.stack.push(unsafe {
-            *vm.current_call_frame
-                .stack
-                .values
-                .get_unchecked(absolute_offset)
-        })?;
+        // Stack grows downwards, so we add the offset to get deeper elements.
+        // relative_offset is 1-indexed stack depth (17-235), convert to 0-indexed for `dup_dyn`.
+        let depth = usize::from(relative_offset).wrapping_sub(1);
+        vm.current_call_frame.stack.dup_dyn(depth)?;
 
         vm.current_call_frame.pc = vm.current_call_frame.pc.wrapping_add(1);
         Ok(OpcodeResult::Continue)

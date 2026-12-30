@@ -1494,7 +1494,7 @@ async fn test_forced_withdrawal(
         .get_balance(rich_address, BlockIdentifier::Tag(BlockTag::Latest))
         .await?;
     let transfer_value = U256::from(100);
-    let mut l1_gas_costs = 0;
+    let mut l1_gas_costs = U256::zero();
 
     let calldata = encode_calldata("withdraw(address)", &[Value::Address(rich_address)])?;
 
@@ -1522,8 +1522,8 @@ async fn test_forced_withdrawal(
 
     assert!(l1_to_l2_tx_receipt.receipt.status);
 
-    l1_gas_costs +=
-        l1_to_l2_tx_receipt.tx_info.gas_used * l1_to_l2_tx_receipt.tx_info.effective_gas_price;
+    l1_gas_costs += U256::from(l1_to_l2_tx_receipt.tx_info.gas_used)
+        * l1_to_l2_tx_receipt.tx_info.effective_gas_price;
     println!("forced_withdrawal: Waiting for L1 to L2 transaction receipt on L2");
 
     let res = wait_for_l2_deposit_receipt(&l1_to_l2_tx_receipt, &l1_client, &l2_client).await?;
@@ -1568,7 +1568,7 @@ async fn test_forced_withdrawal(
     .await
     .expect("forced_withdrawal: error while claiming");
     let res = wait_for_transaction_receipt(withdraw_claim_tx, &l1_client, 5).await?;
-    l1_gas_costs += res.tx_info.gas_used * res.tx_info.effective_gas_price;
+    l1_gas_costs += U256::from(res.tx_info.gas_used) * res.tx_info.effective_gas_price;
     assert_eq!(
         find_withdrawal_with_widget(
             bridge_address()?,
@@ -1733,7 +1733,8 @@ async fn test_deposit(
         depositor_l1_balance_after_deposit,
         depositor_l1_initial_balance
             - deposit_value
-            - deposit_tx_receipt.tx_info.gas_used * deposit_tx_receipt.tx_info.effective_gas_price,
+            - U256::from(deposit_tx_receipt.tx_info.gas_used)
+                * deposit_tx_receipt.tx_info.effective_gas_price,
         "Depositor L1 balance didn't decrease as expected after deposit"
     );
 
@@ -2361,10 +2362,11 @@ async fn test_n_withdraws(
         .get_balance(withdrawer_address, BlockIdentifier::Tag(BlockTag::Latest))
         .await?;
 
-    let gas_used_value: u64 = withdraw_claim_txs_receipts
+    let gas_used_value = withdraw_claim_txs_receipts
         .iter()
-        .map(|x| x.tx_info.gas_used * x.tx_info.effective_gas_price)
-        .sum();
+        .fold(U256::zero(), |total, x| {
+            total + U256::from(x.tx_info.gas_used) * x.tx_info.effective_gas_price
+        });
 
     assert_eq!(
         withdrawer_l1_balance_after_claim,
@@ -2610,7 +2612,7 @@ async fn test_call_to_contract_with_deposit(
     assert_eq!(
         caller_l1_balance_after_call,
         caller_l1_balance_before_call
-            - l1_to_l2_tx_receipt.tx_info.gas_used
+            - U256::from(l1_to_l2_tx_receipt.tx_info.gas_used)
                 * l1_to_l2_tx_receipt.tx_info.effective_gas_price,
         "{test}: Caller L1 balance didn't decrease as expected after call"
     );
@@ -2985,8 +2987,8 @@ async fn get_fees_details_l2(
         .unwrap()
         .unwrap();
     let tx_gas_used = tx_receipt.tx_info.gas_used;
-    let max_fee_per_gas = rpc_tx.tx.max_fee_per_gas().unwrap();
-    let max_priority_fee_per_gas: u64 = rpc_tx.tx.max_priority_fee().unwrap();
+    let max_fee_per_gas = u64::try_from(rpc_tx.tx.max_fee_per_gas().unwrap()).unwrap();
+    let max_priority_fee_per_gas = u64::try_from(rpc_tx.tx.max_priority_fee().unwrap()).unwrap();
     let block_number = tx_receipt.block_info.block_number;
 
     let l1_blob_base_fee_per_gas = get_l1_blob_base_fee_per_gas(l2_client, block_number).await?;

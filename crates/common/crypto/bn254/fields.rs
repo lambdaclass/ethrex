@@ -14,7 +14,7 @@
 //! Callers must only instantiate `ADX = true` after detecting BMI2 and ADX.
 
 use ark_bn254::{Fq, Fq2, Fq6Config, Fq12Config};
-use ark_ff::{BigInt, Field as _, Fp6Config as _, Fp12Config as _};
+use ark_ff::{BigInt, Field as _, Fp6Config as _, Fp12Config as _, PrimeField as _};
 use core::ops::{Add, Mul, Neg, Sub};
 
 /// The BN254 base field modulus.
@@ -24,6 +24,36 @@ const MODULUS: [u64; 4] = [
     0xb850_45b6_8181_585d,
     0x3064_4e72_e131_a029,
 ];
+
+/// `R^2 mod p` where `R = 2^256`, for converting canonical limbs into Montgomery form.
+#[cfg(target_arch = "x86_64")]
+const R2: [u64; 4] = [
+    0xf32c_fc5b_538a_fa89,
+    0xb5e7_1911_d445_01fb,
+    0x47ab_1eff_0a41_7ff6,
+    0x06d8_9f71_cab8_351f,
+];
+
+/// `R^3 mod p` where `R = 2^256`, for restoring Montgomery form after inverting Montgomery limbs.
+#[cfg(target_arch = "x86_64")]
+const R3: [u64; 4] = [
+    0xb1cd_6daf_da15_30df,
+    0x62f2_10e6_a728_3db6,
+    0xef7f_0b0c_0ada_0afb,
+    0x20fd_6e90_2d59_2544,
+];
+
+/// Returns `true` iff `limbs < MODULUS`.
+#[inline(always)]
+fn lt_modulus(limbs: [u64; 4]) -> bool {
+    let mut borrow = false;
+    for i in 0..4 {
+        let (d1, b1) = limbs[i].overflowing_sub(MODULUS[i]);
+        let (_, b2) = d1.overflowing_sub(u64::from(borrow));
+        borrow = b1 | b2;
+    }
+    borrow
+}
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
@@ -116,6 +146,225 @@ mod x86 {
                 mask = out(reg) _,
                 q = sym MODULUS_AND_INV,
                 options(pure, readonly, nostack),
+            );
+        }
+        [r0, r1, r2, r3]
+    }
+
+    /// `2 * a mod p` for `a < p`, with `cmov` instead of a branch and without copying `a`.
+    #[inline(always)]
+    pub(super) fn double(a: [u64; 4]) -> [u64; 4] {
+        let [mut r0, mut r1, mut r2, mut r3] = a;
+        // SAFETY: base x86-64 instructions on registers; the only memory read is the
+        // modulus static.
+        unsafe {
+            core::arch::asm!(
+                "add {r0}, {r0}",
+                "adc {r1}, {r1}",
+                "adc {r2}, {r2}",
+                "adc {r3}, {r3}",
+                "mov {t0}, {r0}",
+                "sub {t0}, qword ptr [rip + {q}]",
+                "mov {t1}, {r1}",
+                "sbb {t1}, qword ptr [rip + {q} + 8]",
+                "mov {t2}, {r2}",
+                "sbb {t2}, qword ptr [rip + {q} + 16]",
+                "mov {t3}, {r3}",
+                "sbb {t3}, qword ptr [rip + {q} + 24]",
+                "cmovnc {r0}, {t0}",
+                "cmovnc {r1}, {t1}",
+                "cmovnc {r2}, {t2}",
+                "cmovnc {r3}, {t3}",
+                r0 = inout(reg) r0,
+                r1 = inout(reg) r1,
+                r2 = inout(reg) r2,
+                r3 = inout(reg) r3,
+                t0 = out(reg) _,
+                t1 = out(reg) _,
+                t2 = out(reg) _,
+                t3 = out(reg) _,
+                q = sym MODULUS_AND_INV,
+                options(pure, readonly, nostack),
+            );
+        }
+        [r0, r1, r2, r3]
+    }
+
+    /// Dedicated Montgomery squaring `a^2 / 2^256 mod p` using BMI2 and ADX.
+    /// Computes the 6 off-diagonal products, doubles them, adds the 4 diagonal squares,
+    /// then reduces the low 4 limbs with 4 Montgomery rounds and adds the high 4 limbs
+    /// (26 `mulx` total vs 32 for generic multiplication).
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support BMI2 and ADX, and `a < p`.
+    #[inline(always)]
+    pub(super) unsafe fn square(a: &[u64; 4]) -> [u64; 4] {
+        let (r0, r1, r2, r3): (u64, u64, u64, u64);
+        // SAFETY: the caller guarantees BMI2 and ADX and `a < p`; the asm only reads
+        // the input array and the modulus static, and touches no stack.
+        unsafe {
+            core::arch::asm!(
+                // Phase 1: 6 off-diagonal products -> [t1..t6], using t0 as zero register.
+                "xor {t0:e}, {t0:e}",
+                "mov rdx, qword ptr [{a} + 0]",
+                "mulx {t2}, {t1}, qword ptr [{a} + 8]",
+                "mulx {t3}, {l}, qword ptr [{a} + 16]",
+                "adcx {t2}, {l}",
+                "mulx {t4}, {l}, qword ptr [{a} + 24]",
+                "adcx {t3}, {l}",
+                "adcx {t4}, {t0}",
+
+                "mov rdx, qword ptr [{a} + 8]",
+                "xor {t0:e}, {t0:e}",
+                "mulx {h}, {l}, qword ptr [{a} + 16]",
+                "adcx {t3}, {l}",
+                "adox {t4}, {h}",
+                "mulx {t5}, {l}, qword ptr [{a} + 24]",
+                "adcx {t4}, {l}",
+                "adox {t5}, {t0}",
+                "adcx {t5}, {t0}",
+
+                "mov rdx, qword ptr [{a} + 16]",
+                "xor {t0:e}, {t0:e}",
+                "mulx {t6}, {l}, qword ptr [{a} + 24]",
+                "adcx {t5}, {l}",
+                "adcx {t6}, {t0}",
+
+                // Phase 2: Double [t1..t6] -> [t1..t7].
+                "xor {t7:e}, {t7:e}",
+                "add {t1}, {t1}",
+                "adc {t2}, {t2}",
+                "adc {t3}, {t3}",
+                "adc {t4}, {t4}",
+                "adc {t5}, {t5}",
+                "adc {t6}, {t6}",
+                "adc {t7}, {t0}",
+
+                // Phase 3: Add 4 diagonal squares -> full 512-bit [t0..t7].
+                "mov rdx, qword ptr [{a} + 0]",
+                "mulx {h}, {t0}, rdx",
+                "add {t1}, {h}",
+                "mov rdx, qword ptr [{a} + 8]",
+                "mulx {h}, {l}, rdx",
+                "adc {t2}, {l}",
+                "adc {t3}, {h}",
+                "mov rdx, qword ptr [{a} + 16]",
+                "mulx {h}, {l}, rdx",
+                "adc {t4}, {l}",
+                "adc {t5}, {h}",
+                "mov rdx, qword ptr [{a} + 24]",
+                "mulx {h}, {l}, rdx",
+                "adc {t6}, {l}",
+                "adc {t7}, {h}",
+
+                // Phase 4: 4-round Montgomery reduction on [t0..t3] ({a} is dead; reuse as zero).
+                // Round 0: eliminate t0 -> [t1, t2, t3, t0]
+                "mov rdx, {t0}",
+                "imul rdx, qword ptr [rip + {q} + 32]",
+                "xor {a:e}, {a:e}",
+                "mulx {h}, {l}, qword ptr [rip + {q}]",
+                "adcx {l}, {t0}",
+                "adox {t1}, {h}",
+                "mulx {h}, {l}, qword ptr [rip + {q} + 8]",
+                "adcx {t1}, {l}",
+                "adox {t2}, {h}",
+                "mulx {h}, {l}, qword ptr [rip + {q} + 16]",
+                "adcx {t2}, {l}",
+                "adox {t3}, {h}",
+                "mulx {t0}, {l}, qword ptr [rip + {q} + 24]",
+                "adcx {t3}, {l}",
+                "adox {t0}, {a}",
+                "adcx {t0}, {a}",
+
+                // Round 1: eliminate t1 -> [t2, t3, t0, t1]
+                "mov rdx, {t1}",
+                "imul rdx, qword ptr [rip + {q} + 32]",
+                "xor {a:e}, {a:e}",
+                "mulx {h}, {l}, qword ptr [rip + {q}]",
+                "adcx {l}, {t1}",
+                "adox {t2}, {h}",
+                "mulx {h}, {l}, qword ptr [rip + {q} + 8]",
+                "adcx {t2}, {l}",
+                "adox {t3}, {h}",
+                "mulx {h}, {l}, qword ptr [rip + {q} + 16]",
+                "adcx {t3}, {l}",
+                "adox {t0}, {h}",
+                "mulx {t1}, {l}, qword ptr [rip + {q} + 24]",
+                "adcx {t0}, {l}",
+                "adox {t1}, {a}",
+                "adcx {t1}, {a}",
+
+                // Round 2: eliminate t2 -> [t3, t0, t1, t2]
+                "mov rdx, {t2}",
+                "imul rdx, qword ptr [rip + {q} + 32]",
+                "xor {a:e}, {a:e}",
+                "mulx {h}, {l}, qword ptr [rip + {q}]",
+                "adcx {l}, {t2}",
+                "adox {t3}, {h}",
+                "mulx {h}, {l}, qword ptr [rip + {q} + 8]",
+                "adcx {t3}, {l}",
+                "adox {t0}, {h}",
+                "mulx {h}, {l}, qword ptr [rip + {q} + 16]",
+                "adcx {t0}, {l}",
+                "adox {t1}, {h}",
+                "mulx {t2}, {l}, qword ptr [rip + {q} + 24]",
+                "adcx {t1}, {l}",
+                "adox {t2}, {a}",
+                "adcx {t2}, {a}",
+
+                // Round 3: eliminate t3 -> [t0, t1, t2, t3]
+                "mov rdx, {t3}",
+                "imul rdx, qword ptr [rip + {q} + 32]",
+                "xor {a:e}, {a:e}",
+                "mulx {h}, {l}, qword ptr [rip + {q}]",
+                "adcx {l}, {t3}",
+                "adox {t0}, {h}",
+                "mulx {h}, {l}, qword ptr [rip + {q} + 8]",
+                "adcx {t0}, {l}",
+                "adox {t1}, {h}",
+                "mulx {h}, {l}, qword ptr [rip + {q} + 16]",
+                "adcx {t1}, {l}",
+                "adox {t2}, {h}",
+                "mulx {t3}, {l}, qword ptr [rip + {q} + 24]",
+                "adcx {t2}, {l}",
+                "adox {t3}, {a}",
+                "adcx {t3}, {a}",
+
+                // Phase 5: Add high half [t4..t7] into [t0..t3] (< 2p < 2^255).
+                "add {t0}, {t4}",
+                "adc {t1}, {t5}",
+                "adc {t2}, {t6}",
+                "adc {t3}, {t7}",
+
+                // Phase 6: Branchless conditional subtraction of p.
+                "mov {t4}, {t0}",
+                "sub {t4}, qword ptr [rip + {q}]",
+                "mov {t5}, {t1}",
+                "sbb {t5}, qword ptr [rip + {q} + 8]",
+                "mov {t6}, {t2}",
+                "sbb {t6}, qword ptr [rip + {q} + 16]",
+                "mov {t7}, {t3}",
+                "sbb {t7}, qword ptr [rip + {q} + 24]",
+                "cmovnc {t0}, {t4}",
+                "cmovnc {t1}, {t5}",
+                "cmovnc {t2}, {t6}",
+                "cmovnc {t3}, {t7}",
+
+                a = inout(reg) a.as_ptr() => _,
+                q = sym MODULUS_AND_INV,
+                t0 = out(reg) r0,
+                t1 = out(reg) r1,
+                t2 = out(reg) r2,
+                t3 = out(reg) r3,
+                t4 = out(reg) _,
+                t5 = out(reg) _,
+                t6 = out(reg) _,
+                t7 = out(reg) _,
+                h = out(reg) _,
+                l = out(reg) _,
+                out("rdx") _,
+                options(nostack, readonly, pure),
             );
         }
         [r0, r1, r2, r3]
@@ -548,17 +797,55 @@ impl<const ADX: bool> Fe<ADX> {
     }
 
     #[inline(always)]
+    pub(super) fn is_zero(self) -> bool {
+        self.0 == [0; 4]
+    }
+
+    /// Converts canonical little-endian limbs `< p` into Montgomery form; returns `None`
+    /// if `limbs >= p`.
+    #[inline]
+    pub(super) fn from_limbs_checked(limbs: [u64; 4]) -> Option<Self> {
+        if !lt_modulus(limbs) {
+            return None;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if ADX {
+            // SAFETY: `ADX = true` is only instantiated after detecting BMI2 and ADX,
+            // and `limbs < MODULUS` was just checked.
+            return Some(Self(unsafe { x86::mul(&limbs, &R2) }));
+        }
+        Fq::from_bigint(BigInt(limbs)).map(Self::from_ark)
+    }
+
+    /// Converts Montgomery form back to canonical little-endian limbs in `[0, p)`.
+    #[inline]
+    pub(super) fn to_limbs(self) -> [u64; 4] {
+        #[cfg(target_arch = "x86_64")]
+        if ADX {
+            const ONE_LIMB: [u64; 4] = [1, 0, 0, 0];
+            // SAFETY: `ADX = true` is only instantiated after detecting BMI2 and ADX.
+            return unsafe { x86::mul(&self.0, &ONE_LIMB) };
+        }
+        self.to_ark().into_bigint().0
+    }
+
+    #[inline(always)]
     pub(super) fn double(self) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if ADX {
+            return Self(x86::double(self.0));
+        }
         self + self
     }
 
     #[inline(always)]
     pub(super) fn square(self) -> Self {
+        #[cfg(target_arch = "x86_64")]
         if ADX {
-            self * self
-        } else {
-            Self::from_ark(self.to_ark().square())
+            // SAFETY: `ADX = true` is only instantiated after detecting BMI2 and ADX.
+            return Self(unsafe { x86::square(&self.0) });
         }
+        Self::from_ark(self.to_ark().square())
     }
 
     /// `self / 2`. Montgomery form is linear, so halving the representative halves
@@ -585,6 +872,20 @@ impl<const ADX: bool> Fe<ADX> {
 
     /// `None` for zero.
     pub(super) fn inverse(self) -> Option<Self> {
+        if self.is_zero() {
+            return None;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if ADX {
+            // `self.0` holds `x * R mod p` (`0 < self.0 < p`). Inverting it directly yields
+            // `x^-1 * R^-1 mod p`; one Montgomery multiply by `R^3 mod p` restores
+            // `(x^-1 * R^-1) * R^3 * R^-1 = x^-1 * R mod p` without leaving Montgomery form.
+            let inv = super::safegcd::inverse(self.0);
+            // SAFETY: `ADX = true` is only instantiated after detecting BMI2 and ADX.
+            let res = Self(unsafe { x86::mul(&inv, &R3) });
+            debug_assert_eq!(res * self, Self::ONE);
+            return Some(res);
+        }
         super::inverse(&self.to_ark()).map(Self::from_ark)
     }
 }

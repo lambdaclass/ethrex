@@ -1,0 +1,17 @@
+Planted bug 05 (blake2f-final-flag-unchecked): BLAKE2F accepts a final flag other than 0 or 1 as non-final.
+Caught-by: levm::difffuzz_precompiles::difffuzz_precompiles_quick
+Expect: ^BLAKE2F \(NativeCrypto, [a-z ]+\) MISMATCH .* levm=ok\(out=[0-9a-f]{128} gas=[0-9]+\) expected=halt\(gas=[0-9]+\)$
+
+diff --git a/crates/vm/levm/src/precompiles.rs b/crates/vm/levm/src/precompiles.rs
+index 84d895c..0f7c865 100644
+--- a/crates/vm/levm/src/precompiles.rs
++++ b/crates/vm/levm/src/precompiles.rs
+@@ -1206,7 +1206,7 @@ pub fn blake2f(
+     t.copy_from_slice(&std::array::from_fn::<u64, 2, _>(|_| calldata.get_u64_le()));
+ 
+     let f = calldata.get_u8();
+-    if f != 0 && f != 1 {
++    if f > 2 {
+         return Err(PrecompileError::ParsingInputError.into());
+     }
+     let f = f == 1;

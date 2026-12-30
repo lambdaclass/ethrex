@@ -21,11 +21,12 @@ use ethrex_l2_common::calldata::Value;
 use ethrex_l2_rpc::signer::{LocalSigner, Signer};
 use ethrex_l2_sdk::{
     build_generic_tx, calldata::encode_calldata, compile_contract, create_deploy,
-    send_generic_transaction, wait_for_transaction_receipt,
+    get_native_rollup_block_number, send_generic_transaction, wait_for_transaction_receipt,
 };
 use ethrex_rpc::clients::Overrides;
 use ethrex_rpc::clients::eth::EthClient;
 use ethrex_rpc::types::block_identifier::{BlockIdentifier, BlockTag};
+use ethrex_rpc::types::receipt::RpcReceipt;
 use reqwest::Url;
 use secp256k1::SecretKey;
 use std::time::Duration;
@@ -41,6 +42,9 @@ const L1_PRIVATE_KEY: &str = "bcdf20249abf0ed6d944c0288fad489e33f66b3960d9e6229c
 
 /// L2Bridge predeploy at 0x...fffd.
 const L2_BRIDGE_ADDRESS: &str = "0x000000000000000000000000000000000000fffd";
+
+/// EIP-7002 system contract, which takes withdrawal requests.
+const WITHDRAWAL_REQUEST_CONTRACT: &str = "0x00000961Ef480Eb55e80D19ad83579A64c007002";
 
 /// A fresh test account (not pre-funded on L2) — used to verify deposit lands.
 const TEST_PRIVATE_KEY: &str = "0000000000000000000000000000000000000000000000000000000000000042";
@@ -72,41 +76,18 @@ async fn native_rollup_bridge_roundtrip() {
 
     let deposit_amount = U256::from(ONE_ETH);
 
-    let deposit_calldata = Bytes::from(
-        encode_calldata(
-            "sendL1Message(address,uint256,bytes)",
-            &[
-                Value::Address(test_address),
-                Value::Uint(U256::from(105_000u64)),
-                Value::Bytes(Bytes::new()),
-            ],
-        )
-        .expect("encode sendL1Message failed"),
-    );
-
-    let deposit_tx = build_generic_tx(
+    let deposit_receipt = send_l1_message(
         &l1_client,
-        TxType::EIP1559,
+        &l1_signer,
         contract_address,
-        l1_signer.address(),
-        deposit_calldata,
-        Overrides {
-            value: Some(deposit_amount),
-            gas_limit: Some(500_000),
-            ..Default::default()
-        },
+        test_address,
+        test_address,
+        105_000,
+        Bytes::new(),
+        deposit_amount,
     )
-    .await
-    .expect("Failed to build deposit tx");
-
-    let deposit_tx_hash = send_generic_transaction(&l1_client, deposit_tx, &l1_signer)
-        .await
-        .expect("Failed to send deposit tx");
-
-    let deposit_receipt = wait_for_transaction_receipt(deposit_tx_hash, &l1_client, 30)
-        .await
-        .expect("Deposit receipt not found");
-    assert!(deposit_receipt.receipt.status, "Deposit tx reverted on L1");
+    .await;
+    let deposit_tx_hash = deposit_receipt.tx_info.transaction_hash;
     println!(
         "Deposit tx {deposit_tx_hash:#x} confirmed on L1 at block {}",
         deposit_receipt.block_info.block_number
@@ -420,45 +401,20 @@ async fn native_rollup_bridge_roundtrip() {
     // The L2 subcall gas limit. increment() performs a cold 0->1 SSTORE, which
     // under EIP-8037's state-gas model (~1530 gas/state-byte, Amsterdam+) costs
     // ~128k gas — far more than a plain ETH-transfer message. L2Bridge silently
-    // swallows subcall failures (nonce stays in sync, funds stay in the bridge),
-    // so an under-budgeted message would leave the counter at 0 with no revert.
-    let counter_msg_calldata = Bytes::from(
-        encode_calldata(
-            "sendL1Message(address,uint256,bytes)",
-            &[
-                Value::Address(counter_address),
-                Value::Uint(U256::from(300_000u64)),
-                Value::Bytes(increment_selector),
-            ],
-        )
-        .expect("encode sendL1Message for counter failed"),
-    );
-
-    let counter_msg_tx = build_generic_tx(
+    // swallows subcall failures (nonce stays in sync, the beneficiary can reclaim the
+    // funds), so an under-budgeted message would leave the counter at 0 with no revert.
+    let counter_msg_receipt = send_l1_message(
         &l1_client,
-        TxType::EIP1559,
+        &l1_signer,
         contract_address,
-        l1_signer.address(),
-        counter_msg_calldata,
-        Overrides {
-            gas_limit: Some(1_500_000),
-            ..Default::default()
-        },
+        counter_address,
+        test_address,
+        300_000,
+        increment_selector,
+        U256::zero(),
     )
-    .await
-    .expect("Failed to build counter L1 message tx");
-
-    let counter_msg_tx_hash = send_generic_transaction(&l1_client, counter_msg_tx, &l1_signer)
-        .await
-        .expect("Failed to send counter L1 message tx");
-
-    let counter_msg_receipt = wait_for_transaction_receipt(counter_msg_tx_hash, &l1_client, 30)
-        .await
-        .expect("Counter L1 message receipt not found");
-    assert!(
-        counter_msg_receipt.receipt.status,
-        "Counter L1 message tx reverted on L1"
-    );
+    .await;
+    let counter_msg_tx_hash = counter_msg_receipt.tx_info.transaction_hash;
     println!("Counter L1 message sent: {counter_msg_tx_hash:#x}");
 
     // Poll L2 counter.count() until it returns >= 1 (timeout ~120s)
@@ -499,4 +455,142 @@ async fn native_rollup_bridge_roundtrip() {
     );
 
     let _ = std::fs::remove_dir_all(counter_path.join("solc_out"));
+
+    // ── Phase 7: Reclaim the ETH of a message to a contract that cannot ──
+
+    // A withdrawal request to the EIP-7002 system contract makes an execution request, which
+    // the EXECUTE precompile rejects, so the message is processed without its call. The
+    // contract cannot call the bridge, and the beneficiary of the message can.
+    let refund_amount = U256::from(ONE_ETH / 4);
+    let recoverable = async || {
+        let calldata = encode_calldata(
+            "recoverableBalance(address)",
+            &[Value::Address(test_address)],
+        )
+        .expect("encode recoverableBalance failed");
+        let result = l2_client
+            .call(l2_bridge, Bytes::from(calldata), Overrides::default())
+            .await
+            .expect("Failed to read recoverableBalance");
+        U256::from_str_radix(result.trim_start_matches("0x"), 16).unwrap()
+    };
+    let recoverable_before = recoverable().await;
+    let system_contract: Address = WITHDRAWAL_REQUEST_CONTRACT.parse().unwrap();
+    send_l1_message(
+        &l1_client,
+        &l1_signer,
+        contract_address,
+        system_contract,
+        test_address,
+        2_000_000,
+        Bytes::from(vec![1; 56]),
+        refund_amount,
+    )
+    .await;
+    let mut kept = false;
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if recoverable().await == recoverable_before + refund_amount {
+            kept = true;
+            break;
+        }
+    }
+    assert!(kept, "The bridge did not keep the ETH for the beneficiary");
+
+    let balance_of = async |address| {
+        l2_client
+            .get_balance(address, BlockIdentifier::Tag(BlockTag::Latest))
+            .await
+            .unwrap()
+    };
+    let bridge_before = balance_of(l2_bridge).await;
+    let beneficiary_before = balance_of(test_address).await;
+    let claim_tx = build_generic_tx(
+        &l2_client,
+        TxType::EIP1559,
+        l2_bridge,
+        test_address,
+        Bytes::from(encode_calldata("claimRecoverable()", &[]).unwrap()),
+        Overrides {
+            gas_limit: Some(500_000),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("Failed to build claimRecoverable tx");
+    let max_fee = U256::from(500_000) * claim_tx.max_fee_per_gas.unwrap();
+    let claim_tx_hash = send_generic_transaction(&l2_client, claim_tx, &test_signer)
+        .await
+        .expect("Failed to send claimRecoverable tx");
+    let claim_receipt = wait_for_transaction_receipt(claim_tx_hash, &l2_client, 30)
+        .await
+        .expect("claimRecoverable receipt not found on L2");
+    assert!(claim_receipt.receipt.status, "claimRecoverable reverted");
+    let claimed = recoverable_before + refund_amount;
+    assert_eq!(recoverable().await, U256::zero());
+    assert_eq!(bridge_before - balance_of(l2_bridge).await, claimed);
+    assert!(balance_of(test_address).await >= beneficiary_before + claimed - max_fee);
+    println!("Beneficiary reclaimed {claimed} wei from the L2 bridge: {claim_tx_hash:#x}");
+
+    // The block with the message without its call, and the one with the claim, settle.
+    let claim_l2_block = claim_receipt.block_info.block_number;
+    let mut settled = false;
+    for _ in 0..120 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let block = get_native_rollup_block_number(&l1_client, contract_address)
+            .await
+            .unwrap();
+        if block >= claim_l2_block {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "L2 block {claim_l2_block} was not settled");
+}
+
+/// Records an L1→L2 message in the rollup contract, and returns the receipt of its transaction.
+#[allow(clippy::too_many_arguments)]
+async fn send_l1_message(
+    l1_client: &EthClient,
+    signer: &Signer,
+    contract_address: Address,
+    to: Address,
+    refund_to: Address,
+    gas_limit: u64,
+    data: Bytes,
+    value: U256,
+) -> RpcReceipt {
+    let calldata = encode_calldata(
+        "sendL1Message(address,address,uint256,bytes)",
+        &[
+            Value::Address(to),
+            Value::Address(refund_to),
+            Value::Uint(U256::from(gas_limit)),
+            Value::Bytes(data),
+        ],
+    )
+    .expect("encode sendL1Message failed");
+    let tx = build_generic_tx(
+        l1_client,
+        TxType::EIP1559,
+        contract_address,
+        signer.address(),
+        Bytes::from(calldata),
+        Overrides {
+            value: Some(value),
+            // The contract burns the gas that the message asks for.
+            gas_limit: Some(1_000_000 + gas_limit),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("Failed to build sendL1Message tx");
+    let tx_hash = send_generic_transaction(l1_client, tx, signer)
+        .await
+        .expect("Failed to send sendL1Message tx");
+    let receipt = wait_for_transaction_receipt(tx_hash, l1_client, 30)
+        .await
+        .expect("sendL1Message receipt not found");
+    assert!(receipt.receipt.status, "sendL1Message reverted on L1");
+    receipt
 }

@@ -351,8 +351,8 @@ done
 
 ```bash
 # Required: Set hosts (replace with actual server hostnames/aliases)
-export MAIN_HOST="<baseline-server>"  # e.g., ethrex-mainnet-2
-export TEST_HOST="<test-server>"      # e.g., ethrex-mainnet-3
+export MAIN_HOST="<baseline-server>"  # SSH alias of the baseline host
+export TEST_HOST="<test-server>"      # SSH alias of the test host
 
 # Optional configuration
 export MIN_BLOCKS=200   # default: 200

@@ -1,6 +1,7 @@
+use std::{cmp::min, fmt::Display};
+#[cfg(not(target_os = "zkvm"))]
 use std::{
-    cmp::min,
-    fmt::Display,
+    hash::BuildHasher,
     num::NonZeroUsize,
     sync::{LazyLock, Mutex},
 };
@@ -9,26 +10,340 @@ use crate::utils::keccak;
 use bytes::Bytes;
 use ethereum_types::{Address, H256, U256};
 use ethrex_crypto::{Crypto, CryptoError, NativeCrypto};
+#[cfg(not(target_os = "zkvm"))]
 use lru::LruCache;
 pub use mempool::MempoolTransaction;
 
+#[cfg(not(target_os = "zkvm"))]
 const MAX_SIGNER_CACHE_ENTRIES: usize = 100_000;
+#[cfg(not(target_os = "zkvm"))]
+const SIGNER_CACHE_SHARDS: usize = 64;
+#[cfg(not(target_os = "zkvm"))]
+const SIGNER_CACHE_ENTRIES_PER_SHARD: usize = MAX_SIGNER_CACHE_ENTRIES / SIGNER_CACHE_SHARDS;
+/// Per-shard capacity reserved for verified active-mempool signers promoted via
+/// `refresh_global_signer_cache` (~25% of total capacity, ~25k entries), isolated from gossip
+/// churn in the probationary LRU.
+#[cfg(not(target_os = "zkvm"))]
+const SIGNER_CACHE_PROTECTED_PER_SHARD: usize = SIGNER_CACHE_ENTRIES_PER_SHARD / 4;
+#[cfg(not(target_os = "zkvm"))]
+const SIGNER_CACHE_PROBATIONARY_PER_SHARD: usize =
+    SIGNER_CACHE_ENTRIES_PER_SHARD - SIGNER_CACHE_PROTECTED_PER_SHARD;
 
-/// Global cache mapping transaction hash → recovered sender address.
-/// Keyed by tx hash (unique per transaction), so each entry is safe to reuse.
-/// Not suitable for EIP-7702 authorization tuples where the same message hash
-/// can correspond to different signers (the message excludes the signature).
-/// Uses LRU eviction to avoid periodic cold-start spikes from clearing all entries.
+#[cfg(not(target_os = "zkvm"))]
+struct SignerCacheShard {
+    probationary: LruCache<H256, Address, crate::seeded_hash::SeededState>,
+    protected: LruCache<H256, Address, crate::seeded_hash::SeededState>,
+}
+
+#[cfg(not(target_os = "zkvm"))]
+impl SignerCacheShard {
+    fn new() -> Self {
+        Self {
+            probationary: LruCache::with_hasher(
+                NonZeroUsize::new(SIGNER_CACHE_PROBATIONARY_PER_SHARD)
+                    .expect("SIGNER_CACHE_PROBATIONARY_PER_SHARD is non-zero"),
+                crate::seeded_hash::SeededState::default(),
+            ),
+            protected: LruCache::with_hasher(
+                NonZeroUsize::new(SIGNER_CACHE_PROTECTED_PER_SHARD)
+                    .expect("SIGNER_CACHE_PROTECTED_PER_SHARD is non-zero"),
+                crate::seeded_hash::SeededState::default(),
+            ),
+        }
+    }
+
+    fn get(&mut self, tx_hash: &H256) -> Option<Address> {
+        if let Some(&addr) = self.protected.get(tx_hash) {
+            return Some(addr);
+        }
+        self.probationary.get(tx_hash).copied()
+    }
+
+    fn insert_probationary(&mut self, tx_hash: H256, addr: Address) {
+        if self.protected.get(&tx_hash).is_some() {
+            return;
+        }
+        self.probationary.put(tx_hash, addr);
+    }
+
+    fn promote_if_present(&mut self, tx_hash: &H256) {
+        if self.protected.get(tx_hash).is_some() {
+            return;
+        }
+        if let Some(addr) = self.probationary.pop(tx_hash) {
+            self.protected.put(*tx_hash, addr);
+        }
+    }
+
+    fn insert_protected(&mut self, tx_hash: H256, addr: Address) {
+        self.probationary.pop(&tx_hash);
+        self.protected.put(tx_hash, addr);
+    }
+}
+
+/// Lightweight handle created exclusively by [`Transaction::prepare_global_signer_cache_promotion`]
+/// that promotes an already-verified `(tx_hash, sender)` entry in `GLOBAL_SIGNER_CACHE` into the
+/// bounded protected tier without re-borrowing the moved [`Transaction`]. Never inserts unverified
+/// signers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedSignerPromotion {
+    #[cfg(not(target_os = "zkvm"))]
+    tx_hash: H256,
+}
+
+impl VerifiedSignerPromotion {
+    /// Promotes the already-verified entry in `GLOBAL_SIGNER_CACHE` into the bounded protected
+    /// tier if present. No-op on `zkvm` targets.
+    pub fn promote(self) {
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            let shard = signer_cache_shard(&self.tx_hash);
+            let mut cache = shard.lock().unwrap_or_else(|e| e.into_inner());
+            cache.promote_if_present(&self.tx_hash);
+        }
+    }
+}
+
+/// Cryptographically verified `(tx_hash, sender)` record produced solely by
+/// [`Transaction::verify_signer_record`] from freshly encoded canonical bytes and ECDSA recovery
+/// (or a verified `GLOBAL_SIGNER_CACHE` hit), never from caller-writable transaction cells.
+/// Allows repeated O(1) promotion and restoration into `GLOBAL_SIGNER_CACHE`'s protected tier
+/// without re-encoding, rehashing, or re-running secp256k1 recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedSignerRecord {
+    tx_hash: H256,
+    sender: Address,
+}
+
+impl VerifiedSignerRecord {
+    /// Returns the verified canonical transaction hash.
+    #[inline]
+    pub fn tx_hash(&self) -> H256 {
+        self.tx_hash
+    }
+
+    /// Returns the verified recovered sender address.
+    #[inline]
+    pub fn sender(&self) -> Address {
+        self.sender
+    }
+
+    /// Promotes or restores this verified `(tx_hash, sender)` entry in `GLOBAL_SIGNER_CACHE`'s
+    /// bounded protected tier with zero hashing or ECDSA work. No-op on `zkvm` targets.
+    pub fn refresh_in_global_cache(&self) {
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            let shard = signer_cache_shard(&self.tx_hash);
+            let mut cache = shard.lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert_protected(self.tx_hash, self.sender);
+        }
+    }
+
+    /// Promotes or restores a batch of verified `(tx_hash, sender)` records into
+    /// `GLOBAL_SIGNER_CACHE`'s bounded protected tier, acquiring each shard mutex at most once
+    /// (at most `SIGNER_CACHE_SHARDS` lock acquisitions regardless of batch size). No-op on
+    /// `zkvm` targets.
+    pub fn refresh_batch_in_global_cache<'a>(
+        records: impl IntoIterator<Item = &'a VerifiedSignerRecord>,
+    ) {
+        Self::refresh_batch_in_global_cache_until(records, || false);
+    }
+
+    /// Like [`Self::refresh_batch_in_global_cache`], checking `should_stop` before acquiring each
+    /// shard mutex so an incoming `engine_newPayload` cancellation yields immediately.
+    pub fn refresh_batch_in_global_cache_until<'a>(
+        records: impl IntoIterator<Item = &'a VerifiedSignerRecord>,
+        should_stop: impl Fn() -> bool,
+    ) {
+        #[cfg(target_os = "zkvm")]
+        {
+            let _ = (records, should_stop);
+        }
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            if should_stop() {
+                return;
+            }
+            let mut buckets: [Vec<VerifiedSignerRecord>; SIGNER_CACHE_SHARDS] =
+                core::array::from_fn(|_| Vec::new());
+            for &rec in records {
+                let idx = signer_cache_shard_index(&rec.tx_hash);
+                buckets[idx].push(rec);
+            }
+            for (idx, bucket) in buckets.into_iter().enumerate() {
+                if bucket.is_empty() {
+                    continue;
+                }
+                if should_stop() {
+                    break;
+                }
+                let mut cache = GLOBAL_SIGNER_CACHE[idx]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for rec in bucket {
+                    cache.insert_protected(rec.tx_hash, rec.sender);
+                }
+            }
+        }
+    }
+}
+
+/// Opaque, crate-sealed verified canonical transaction digest paired with an immutable snapshot
+/// of the transaction's signed/canonical fields.
 ///
-/// Lock with `.unwrap_or_else(|e| e.into_inner())` — a poisoned mutex just means
-/// a thread panicked mid-update; the LruCache invariants are maintained by the
-/// std Mutex (data is still accessible), and a missing entry only costs one
-/// redundant recovery, so it's safe to keep using.
-pub static GLOBAL_SIGNER_CACHE: LazyLock<Mutex<LruCache<H256, Address>>> = LazyLock::new(|| {
-    Mutex::new(LruCache::new(
-        NonZeroUsize::new(MAX_SIGNER_CACHE_ENTRIES).expect("MAX_SIGNER_CACHE_ENTRIES is non-zero"),
-    ))
-});
+/// External crates can only construct the empty [`Default`] instance; only
+/// [`Transaction::decode_canonical_seeded`] populates it from freshly decoded canonical bytes.
+/// Before reusing the cached digest in `GLOBAL_SIGNER_CACHE`, [`Transaction`] checks that every
+/// canonical field still matches the snapshot (comparing `data: Bytes` in O(1) via refcounted
+/// buffer identity), automatically invalidating the digest if any public field was mutated or if
+/// a digest was copied from another transaction.
+#[derive(Clone, Debug, Default)]
+pub struct VerifiedTxDigest(OnceCell<Box<VerifiedTxDigestInner>>);
+
+impl PartialEq for VerifiedTxDigest {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for VerifiedTxDigest {}
+
+#[derive(Clone, Debug)]
+struct VerifiedTxDigestInner {
+    hash: H256,
+    snapshot: VerifiedTxSnapshot,
+}
+
+#[derive(Clone, Debug)]
+enum VerifiedTxSnapshot {
+    Legacy {
+        nonce: u64,
+        gas_price: U256,
+        gas: u64,
+        to: TxKind,
+        value: U256,
+        data: Bytes,
+        v: U256,
+        r: U256,
+        s: U256,
+    },
+    EIP2930 {
+        chain_id: u64,
+        nonce: u64,
+        gas_price: U256,
+        gas_limit: u64,
+        to: TxKind,
+        value: U256,
+        data: Bytes,
+        access_list: AccessList,
+        signature_y_parity: U256,
+        signature_r: U256,
+        signature_s: U256,
+    },
+    EIP1559 {
+        chain_id: u64,
+        nonce: u64,
+        max_priority_fee_per_gas: U256,
+        max_fee_per_gas: U256,
+        gas_limit: u64,
+        to: TxKind,
+        value: U256,
+        data: Bytes,
+        access_list: AccessList,
+        signature_y_parity: U256,
+        signature_r: U256,
+        signature_s: U256,
+    },
+    EIP4844 {
+        chain_id: u64,
+        nonce: u64,
+        max_priority_fee_per_gas: U256,
+        max_fee_per_gas: U256,
+        gas: u64,
+        to: Address,
+        value: U256,
+        data: Bytes,
+        access_list: AccessList,
+        max_fee_per_blob_gas: U256,
+        blob_versioned_hashes: Vec<H256>,
+        signature_y_parity: U256,
+        signature_r: U256,
+        signature_s: U256,
+    },
+    EIP7702 {
+        chain_id: u64,
+        nonce: u64,
+        max_priority_fee_per_gas: U256,
+        max_fee_per_gas: U256,
+        gas_limit: u64,
+        to: Address,
+        value: U256,
+        data: Bytes,
+        access_list: AccessList,
+        authorization_list: AuthorizationList,
+        signature_y_parity: U256,
+        signature_r: U256,
+        signature_s: U256,
+    },
+    FeeToken {
+        chain_id: u64,
+        nonce: u64,
+        max_priority_fee_per_gas: u64,
+        max_fee_per_gas: u64,
+        gas_limit: u64,
+        to: TxKind,
+        value: U256,
+        data: Bytes,
+        access_list: AccessList,
+        fee_token: Address,
+        signature_y_parity: U256,
+        signature_r: U256,
+        signature_s: U256,
+    },
+}
+
+/// O(1) identity check for refcounted immutable `Bytes`: while `saved` is held alive in
+/// `VerifiedTxSnapshot`, its backing slice is immutable and cannot be freed or reused by another
+/// allocation, so matching `(as_ptr(), len())` guarantees identical contents without scanning.
+#[inline]
+fn bytes_identical(a: &Bytes, b: &Bytes) -> bool {
+    (a.is_empty() && b.is_empty()) || (a.len() == b.len() && a.as_ptr() == b.as_ptr())
+}
+
+/// Process-seeded shard selector so crafted transaction hashes cannot concentrate contention or
+/// evictions onto a chosen `GLOBAL_SIGNER_CACHE` shard.
+#[cfg(not(target_os = "zkvm"))]
+static SIGNER_CACHE_SHARD_HASHER: LazyLock<crate::seeded_hash::SeededState> =
+    LazyLock::new(crate::seeded_hash::SeededState::default);
+
+/// Global sharded cache mapping transaction hash → recovered sender address.
+/// Sharded across 64 independent mutexes with process-seeded shard routing and a bounded
+/// protected tier for verified active-mempool signers. Compiled out on `zkvm` targets.
+#[cfg(not(target_os = "zkvm"))]
+static GLOBAL_SIGNER_CACHE: LazyLock<[Mutex<SignerCacheShard>; SIGNER_CACHE_SHARDS]> =
+    LazyLock::new(|| core::array::from_fn(|_| Mutex::new(SignerCacheShard::new())));
+
+#[cfg(not(target_os = "zkvm"))]
+#[inline]
+fn signer_cache_shard_index(tx_hash: &H256) -> usize {
+    (SIGNER_CACHE_SHARD_HASHER.hash_one(tx_hash) as usize) & (SIGNER_CACHE_SHARDS - 1)
+}
+
+#[cfg(not(target_os = "zkvm"))]
+#[inline]
+fn signer_cache_shard(tx_hash: &H256) -> &'static Mutex<SignerCacheShard> {
+    &GLOBAL_SIGNER_CACHE[signer_cache_shard_index(tx_hash)]
+}
+
+/// Eagerly initializes the process-wide signer cache shards and shard hasher at node startup so
+/// the first `engine_newPayload` incurs no lazy `LazyLock` initialization overhead.
+pub fn warm_up_signer_cache() {
+    #[cfg(not(target_os = "zkvm"))]
+    {
+        core::hint::black_box(&*SIGNER_CACHE_SHARD_HASHER);
+        core::hint::black_box(&*GLOBAL_SIGNER_CACHE);
+    }
+}
 use rkyv::{Archive, Deserialize as RDeserialize, Serialize as RSerialize};
 use serde::{Serialize, ser::SerializeStruct};
 pub use serde_impl::{
@@ -42,17 +357,17 @@ pub const EIP1559_DEFAULT_SERIALIZED_LENGTH: usize = 15;
 use ethrex_rlp::{
     constants::RLP_NULL,
     decode::{RLPDecode, decode_bytes, decode_rlp_item},
-    encode::{PayloadRLPEncode, RLPEncode},
+    encode::{PayloadRLPEncode, RLPEncode, list_length},
     error::RLPDecodeError,
-    structs::{Decoder, Encoder},
+    structs::{Decoder, Encoder, count_bounded_rlp_items, decode_bounded_items},
 };
 
-#[cfg(all(feature = "zisk", target_arch = "riscv64"))]
+#[cfg(all(feature = "zisk", target_os = "zkvm", target_vendor = "zisk"))]
 use super::unsync_cell::OnceCell;
 use crate::types::{
     AccessList, AuthorizationList, BlobsBundle, constants::VERSIONED_HASH_VERSION_KZG,
 };
-#[cfg(not(all(feature = "zisk", target_arch = "riscv64")))]
+#[cfg(not(all(feature = "zisk", target_os = "zkvm", target_vendor = "zisk")))]
 use once_cell::sync::OnceCell;
 
 // The `#[serde(untagged)]` attribute allows the `Transaction` enum to be serialized without
@@ -164,6 +479,29 @@ pub struct WrappedEIP4844Transaction {
     pub blobs_bundle: BlobsBundle,
 }
 
+/// Computes the RLP payload length contributed by the optional `wrapper_version` and the
+/// `blobs_bundle` fields (`blobs`, `commitments`, `proofs`) inside a `WrappedEIP4844Transaction`
+/// list, without encoding or cloning the sidecar buffers.
+pub fn wrapped_eip4844_sidecar_fields_rlp_len(
+    wrapper_version: Option<u8>,
+    blobs_bundle: &BlobsBundle,
+) -> usize {
+    wrapper_version.map_or(0, |version| version.length())
+        + blobs_bundle.blobs.length()
+        + blobs_bundle.commitments.length()
+        + blobs_bundle.proofs.length()
+}
+
+/// Computes the exact EIP-2718 canonical byte length (`0x03 || rlp([tx, wrapper_version?, blobs,
+/// commitments, proofs])`) of a wrapped EIP-4844 transaction from `tx` and precomputed sidecar
+/// field lengths (`wrapped_eip4844_sidecar_fields_rlp_len`), eliminating sidecar-sized allocations.
+pub fn wrapped_eip4844_canonical_len_from_sidecar_fields(
+    tx: &EIP4844Transaction,
+    sidecar_fields_rlp_len: usize,
+) -> usize {
+    1 + list_length(tx.length() + sidecar_fields_rlp_len)
+}
+
 impl RLPEncode for WrappedEIP4844Transaction {
     fn encode(&self, buf: &mut dyn bytes::BufMut) {
         let encoder = Encoder::new(buf);
@@ -174,6 +512,13 @@ impl RLPEncode for WrappedEIP4844Transaction {
             .encode_field(&self.blobs_bundle.commitments)
             .encode_field(&self.blobs_bundle.proofs)
             .finish();
+    }
+
+    fn length(&self) -> usize {
+        list_length(
+            self.tx.length()
+                + wrapped_eip4844_sidecar_fields_rlp_len(self.wrapper_version, &self.blobs_bundle),
+        )
     }
 }
 
@@ -213,7 +558,7 @@ impl RLPDecode for WrappedEIP4844Transaction {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct LegacyTransaction {
     pub nonce: u64,
     #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
@@ -236,9 +581,25 @@ pub struct LegacyTransaction {
     pub inner_hash: OnceCell<H256>,
     #[rkyv(with=rkyv::with::Skip)]
     pub sender_cache: OnceCell<Address>,
+    #[rkyv(with=rkyv::with::Skip)]
+    pub verified_digest: VerifiedTxDigest,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+impl PartialEq for LegacyTransaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.nonce == other.nonce
+            && self.gas_price == other.gas_price
+            && self.gas == other.gas
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.v == other.v
+            && self.r == other.r
+            && self.s == other.s
+    }
+}
+
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct EIP2930Transaction {
     pub chain_id: u64,
     pub nonce: u64,
@@ -264,14 +625,34 @@ pub struct EIP2930Transaction {
     pub sender_cache: OnceCell<Address>,
     #[rkyv(with=rkyv::with::Skip)]
     pub cached_canonical: OnceCell<Vec<u8>>,
+    #[rkyv(with=rkyv::with::Skip)]
+    pub verified_digest: VerifiedTxDigest,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+impl PartialEq for EIP2930Transaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.gas_price == other.gas_price
+            && self.gas_limit == other.gas_limit
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.access_list == other.access_list
+            && self.signature_y_parity == other.signature_y_parity
+            && self.signature_r == other.signature_r
+            && self.signature_s == other.signature_s
+    }
+}
+
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct EIP1559Transaction {
     pub chain_id: u64,
     pub nonce: u64,
-    pub max_priority_fee_per_gas: u64,
-    pub max_fee_per_gas: u64,
+    #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
+    pub max_priority_fee_per_gas: U256,
+    #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
+    pub max_fee_per_gas: U256,
     pub gas_limit: u64,
     pub to: TxKind,
     #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
@@ -292,14 +673,35 @@ pub struct EIP1559Transaction {
     pub sender_cache: OnceCell<Address>,
     #[rkyv(with=rkyv::with::Skip)]
     pub cached_canonical: OnceCell<Vec<u8>>,
+    #[rkyv(with=rkyv::with::Skip)]
+    pub verified_digest: VerifiedTxDigest,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+impl PartialEq for EIP1559Transaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.max_priority_fee_per_gas == other.max_priority_fee_per_gas
+            && self.max_fee_per_gas == other.max_fee_per_gas
+            && self.gas_limit == other.gas_limit
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.access_list == other.access_list
+            && self.signature_y_parity == other.signature_y_parity
+            && self.signature_r == other.signature_r
+            && self.signature_s == other.signature_s
+    }
+}
+
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct EIP4844Transaction {
     pub chain_id: u64,
     pub nonce: u64,
-    pub max_priority_fee_per_gas: u64,
-    pub max_fee_per_gas: u64,
+    #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
+    pub max_priority_fee_per_gas: U256,
+    #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
+    pub max_fee_per_gas: U256,
     pub gas: u64,
     #[rkyv(with=crate::rkyv_utils::H160Wrapper)]
     pub to: Address,
@@ -325,14 +727,37 @@ pub struct EIP4844Transaction {
     pub sender_cache: OnceCell<Address>,
     #[rkyv(with=rkyv::with::Skip)]
     pub cached_canonical: OnceCell<Vec<u8>>,
+    #[rkyv(with=rkyv::with::Skip)]
+    pub verified_digest: VerifiedTxDigest,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+impl PartialEq for EIP4844Transaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.max_priority_fee_per_gas == other.max_priority_fee_per_gas
+            && self.max_fee_per_gas == other.max_fee_per_gas
+            && self.gas == other.gas
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.access_list == other.access_list
+            && self.max_fee_per_blob_gas == other.max_fee_per_blob_gas
+            && self.blob_versioned_hashes == other.blob_versioned_hashes
+            && self.signature_y_parity == other.signature_y_parity
+            && self.signature_r == other.signature_r
+            && self.signature_s == other.signature_s
+    }
+}
+
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct EIP7702Transaction {
     pub chain_id: u64,
     pub nonce: u64,
-    pub max_priority_fee_per_gas: u64,
-    pub max_fee_per_gas: u64,
+    #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
+    pub max_priority_fee_per_gas: U256,
+    #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
+    pub max_fee_per_gas: U256,
     pub gas_limit: u64,
     #[rkyv(with=crate::rkyv_utils::H160Wrapper)]
     pub to: Address,
@@ -355,8 +780,29 @@ pub struct EIP7702Transaction {
     pub sender_cache: OnceCell<Address>,
     #[rkyv(with=rkyv::with::Skip)]
     pub cached_canonical: OnceCell<Vec<u8>>,
+    #[rkyv(with=rkyv::with::Skip)]
+    pub verified_digest: VerifiedTxDigest,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+
+impl PartialEq for EIP7702Transaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.max_priority_fee_per_gas == other.max_priority_fee_per_gas
+            && self.max_fee_per_gas == other.max_fee_per_gas
+            && self.gas_limit == other.gas_limit
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.access_list == other.access_list
+            && self.authorization_list == other.authorization_list
+            && self.signature_y_parity == other.signature_y_parity
+            && self.signature_r == other.signature_r
+            && self.signature_s == other.signature_s
+    }
+}
+
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct PrivilegedL2Transaction {
     pub chain_id: u64,
     pub nonce: u64,
@@ -378,6 +824,21 @@ pub struct PrivilegedL2Transaction {
     pub sender_cache: OnceCell<Address>,
     #[rkyv(with=rkyv::with::Skip)]
     pub cached_canonical: OnceCell<Vec<u8>>,
+}
+
+impl PartialEq for PrivilegedL2Transaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.max_priority_fee_per_gas == other.max_priority_fee_per_gas
+            && self.max_fee_per_gas == other.max_fee_per_gas
+            && self.gas_limit == other.gas_limit
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.access_list == other.access_list
+            && self.from == other.from
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -471,7 +932,7 @@ impl Transaction {
     }
 
     fn calc_effective_gas_price(&self, base_fee_per_gas: Option<u64>) -> Option<U256> {
-        let base_fee = base_fee_per_gas?;
+        let base_fee = U256::from(base_fee_per_gas?);
         let max_fee = self.max_fee_per_gas()?;
         if max_fee < base_fee {
             // This is invalid, can't calculate
@@ -479,7 +940,7 @@ impl Transaction {
         }
 
         let priority_fee_per_gas = min(self.max_priority_fee()?, max_fee.saturating_sub(base_fee));
-        Some(U256::from(priority_fee_per_gas) + U256::from(base_fee))
+        Some(priority_fee_per_gas + base_fee)
     }
 
     pub fn effective_gas_price(&self, base_fee_per_gas: Option<u64>) -> Option<U256> {
@@ -495,31 +956,32 @@ impl Transaction {
         }
     }
 
+    /// The most the sender can pay: `gas_limit * fee cap + value`, plus the blob fee cap.
+    /// `None` when that does not fit in 256 bits, which no balance can cover.
     pub fn cost_without_base_fee(&self) -> Option<U256> {
         let price = match self.tx_type() {
             TxType::Legacy => self.gas_price(),
             TxType::EIP2930 => self.gas_price(),
-            TxType::EIP1559 => U256::from(self.max_fee_per_gas()?),
-            TxType::EIP4844 => U256::from(self.max_fee_per_gas()?),
-            TxType::EIP7702 => U256::from(self.max_fee_per_gas()?),
-            TxType::Frame => U256::from(self.max_fee_per_gas()?),
-            TxType::FeeToken => U256::from(self.max_fee_per_gas()?),
+            TxType::EIP1559 => self.max_fee_per_gas()?,
+            TxType::EIP4844 => self.max_fee_per_gas()?,
+            TxType::EIP7702 => self.max_fee_per_gas()?,
+            TxType::Frame => self.max_fee_per_gas()?,
+            TxType::FeeToken => self.max_fee_per_gas()?,
             TxType::Privileged => self.gas_price(),
         };
 
-        let base = U256::saturating_add(
-            U256::saturating_mul(price, self.gas_limit().into()),
-            self.value(),
-        );
+        let base = price
+            .checked_mul(self.gas_limit().into())?
+            .checked_add(self.value())?;
 
         // EIP-4844 blob txs pay an additional `blob_gas * max_fee_per_blob_gas`
         // upfront. Every peer client (geth, reth, nethermind, erigon, besu)
         // includes this in the balance-sufficiency check.
         if let Transaction::EIP4844Transaction(tx) = self {
             let blob_gas = U256::from(crate::constants::GAS_PER_BLOB)
-                .saturating_mul(U256::from(tx.blob_versioned_hashes.len() as u64));
-            let blob_cost = blob_gas.saturating_mul(tx.max_fee_per_blob_gas);
-            return Some(base.saturating_add(blob_cost));
+                .checked_mul(U256::from(tx.blob_versioned_hashes.len() as u64))?;
+            let blob_cost = blob_gas.checked_mul(tx.max_fee_per_blob_gas)?;
+            return base.checked_add(blob_cost);
         }
 
         Some(base)
@@ -558,10 +1020,40 @@ impl RLPEncode for Transaction {
         match self {
             Transaction::LegacyTransaction(t) => t.encode(buf),
             _ => {
-                let canonical = self.encode_canonical_to_vec();
-                <[u8] as RLPEncode>::encode(canonical.as_slice(), buf)
+                // Encode directly from the transaction's immutable fields rather than the
+                // caller-writable `cached_canonical` cell so `RLPEncode::encode` and
+                // `RLPEncode::length` always agree bit-for-bit.
+                // Non-legacy EIP-2718 canonical bytes always have length >= 2 (1-byte type
+                // prefix + RLP list), so the single-byte < 0x80 shortcut never applies.
+                let canonical_len = self.encode_canonical_len();
+                debug_assert!(canonical_len >= 2);
+                if canonical_len < 56 {
+                    buf.put_u8(ethrex_rlp::constants::RLP_NULL + canonical_len as u8);
+                } else {
+                    let bytes = canonical_len.to_be_bytes();
+                    let start = (canonical_len.leading_zeros() / 8) as usize;
+                    let len_of_len = bytes.len() - start;
+                    buf.put_u8(0xb7 + len_of_len as u8);
+                    buf.put_slice(&bytes[start..]);
+                }
+                self.encode_canonical(buf);
             }
-        };
+        }
+    }
+
+    fn length(&self) -> usize {
+        match self {
+            Transaction::LegacyTransaction(t) => t.length(),
+            _ => {
+                // Always compute canonical length from the immutable transaction fields rather
+                // than the caller-writable `cached_canonical` cell so `RLPEncode::length` is a
+                // pure function of the transaction's fields.
+                let canonical_len = self.encode_canonical_len();
+                // Non-legacy EIP-2718 canonical bytes always have length >= 2 (1-byte type prefix
+                // + RLP list), so `bytes_length` never takes the single-byte <= 0x7f shortcut.
+                ethrex_rlp::encode::bytes_length(canonical_len, 0x80)
+            }
+        }
     }
 }
 
@@ -960,6 +1452,7 @@ impl RLPDecode for LegacyTransaction {
             s,
             inner_hash,
             sender_cache,
+            verified_digest: VerifiedTxDigest::default(),
         };
         Ok((tx, decoder.finish()?))
     }
@@ -998,6 +1491,7 @@ impl RLPDecode for EIP2930Transaction {
             inner_hash,
             sender_cache,
             cached_canonical,
+            verified_digest: VerifiedTxDigest::default(),
         };
         Ok((tx, decoder.finish()?))
     }
@@ -1039,6 +1533,7 @@ impl RLPDecode for EIP1559Transaction {
             inner_hash,
             sender_cache,
             cached_canonical,
+            verified_digest: VerifiedTxDigest::default(),
         };
         Ok((tx, decoder.finish()?))
     }
@@ -1084,6 +1579,7 @@ impl RLPDecode for EIP4844Transaction {
             inner_hash,
             sender_cache,
             cached_canonical,
+            verified_digest: VerifiedTxDigest::default(),
         };
         Ok((tx, decoder.finish()?))
     }
@@ -1127,6 +1623,7 @@ impl RLPDecode for EIP7702Transaction {
             inner_hash,
             sender_cache,
             cached_canonical,
+            verified_digest: VerifiedTxDigest::default(),
         };
         Ok((tx, decoder.finish()?))
     }
@@ -1207,6 +1704,7 @@ impl RLPDecode for FeeTokenTransaction {
             inner_hash,
             sender_cache,
             cached_canonical,
+            verified_digest: VerifiedTxDigest::default(),
         };
         Ok((tx, decoder.finish()?))
     }
@@ -1227,10 +1725,30 @@ fn signature_parity(value: U256) -> Result<u8, CryptoError> {
 }
 
 impl Transaction {
+    /// Whether `crypto` is allowed to read/write the provider-agnostic per-transaction
+    /// `inner_hash` and `sender_cache` cells: always allowed for `is_native_crypto()` (host and
+    /// zkVM), and on non-zkVM host builds also allowed when `uses_global_recovery_cache()` is
+    /// true. Gating the host-only opt-in out on `zkvm` prevents a host-equivalent provider with
+    /// different guest behavior from inheriting or populating native guest cells.
+    #[inline]
+    pub fn crypto_allows_tx_cache(crypto: &dyn Crypto) -> bool {
+        crypto.is_native_crypto()
+            || (cfg!(not(target_os = "zkvm")) && crypto.uses_global_recovery_cache())
+    }
+
     pub fn sender(&self, crypto: &dyn Crypto) -> Result<Address, CryptoError> {
-        // Frame transactions have explicit sender, no ECDSA recovery
-        if let Transaction::FrameTransaction(tx) = self {
-            return Ok(tx.sender);
+        // Frame and privileged L2 transactions carry an explicit sender (no ECDSA recovery);
+        // bypass `sender_cache` and `GLOBAL_SIGNER_CACHE` completely so privileged transactions
+        // with missing/zero privileged hashes can never alias in the signer cache.
+        match self {
+            Transaction::FrameTransaction(tx) => return Ok(tx.sender),
+            Transaction::PrivilegedL2Transaction(tx) => return Ok(tx.from),
+            _ => {}
+        }
+        // Providers that opt out of native/host caching bypass both `sender_cache` and
+        // `GLOBAL_SIGNER_CACHE` on every target (host and zkVM).
+        if !Self::crypto_allows_tx_cache(crypto) {
+            return self.compute_sender(crypto);
         }
         let sender_cache = match self {
             Transaction::LegacyTransaction(tx) => &tx.sender_cache,
@@ -1238,31 +1756,56 @@ impl Transaction {
             Transaction::EIP1559Transaction(tx) => &tx.sender_cache,
             Transaction::EIP4844Transaction(tx) => &tx.sender_cache,
             Transaction::EIP7702Transaction(tx) => &tx.sender_cache,
-            Transaction::PrivilegedL2Transaction(tx) => &tx.sender_cache,
             Transaction::FeeTokenTransaction(tx) => &tx.sender_cache,
-            Transaction::FrameTransaction(_) => unreachable!(),
+            Transaction::PrivilegedL2Transaction(_) | Transaction::FrameTransaction(_) => {
+                unreachable!()
+            }
         };
-        sender_cache
-            .get_or_try_init(|| {
-                let tx_hash = self.hash(crypto);
-                // Fast path: check process-level signer cache
-                let mut cache = GLOBAL_SIGNER_CACHE
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(&addr) = cache.get(&tx_hash) {
-                    return Ok(addr);
-                }
-                drop(cache);
+        // On zkVM, the global LRU is compiled out and only the per-tx `sender_cache` is used.
+        #[cfg(target_os = "zkvm")]
+        {
+            return sender_cache
+                .get_or_try_init(|| self.compute_sender(crypto))
+                .copied();
+        }
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            if let Some(&addr) = sender_cache.get() {
+                return Ok(addr);
+            }
+            // Compute outside `OnceCell::get_or_try_init` so a preempted background warmer or
+            // early-recovery worker can never block Core 0 on a futex across secp256k1 recovery.
+            if !crypto.uses_global_recovery_cache() {
+                let sender = self.compute_sender(crypto)?;
+                let _ = sender_cache.set(sender);
+                return Ok(sender);
+            }
+            // Reuse the crate-sealed verified decoded digest when all canonical fields
+            // still match its snapshot (O(1) on payload misses), falling back to fresh
+            // canonical encoding + hashing if unseeded or mutated — never trusting
+            // caller-writable `inner_hash` or `cached_canonical` cells.
+            let tx_hash = self.verified_hash(crypto);
+            let shard = signer_cache_shard(&tx_hash);
+            // Fast path: check process-level sharded signer cache
+            let cached = shard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&tx_hash);
+            let sender = if let Some(addr) = cached {
+                addr
+            } else {
                 // Slow path: actual secp256k1 recovery
                 let sender = self.compute_sender(crypto)?;
-                // Store in global cache for future lookups (LRU evicts oldest on overflow)
-                GLOBAL_SIGNER_CACHE
+                // Store in global cache probationary tier for future lookups
+                shard
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .put(tx_hash, sender);
-                Ok(sender)
-            })
-            .copied()
+                    .insert_probationary(tx_hash, sender);
+                sender
+            };
+            let _ = sender_cache.set(sender);
+            Ok(sender)
+        }
     }
 
     /// The bytes that were signed, plus the 65-byte `r || s || v` signature.
@@ -1457,9 +2000,9 @@ impl Transaction {
         match self {
             Transaction::LegacyTransaction(tx) => tx.gas_price,
             Transaction::EIP2930Transaction(tx) => tx.gas_price,
-            Transaction::EIP1559Transaction(tx) => U256::from(tx.max_fee_per_gas),
-            Transaction::EIP7702Transaction(tx) => U256::from(tx.max_fee_per_gas),
-            Transaction::EIP4844Transaction(tx) => U256::from(tx.max_fee_per_gas),
+            Transaction::EIP1559Transaction(tx) => tx.max_fee_per_gas,
+            Transaction::EIP7702Transaction(tx) => tx.max_fee_per_gas,
+            Transaction::EIP4844Transaction(tx) => tx.max_fee_per_gas,
             Transaction::PrivilegedL2Transaction(tx) => U256::from(tx.max_fee_per_gas),
             Transaction::FeeTokenTransaction(tx) => U256::from(tx.max_fee_per_gas),
             Transaction::FrameTransaction(tx) => U256::from(tx.max_fee_per_gas),
@@ -1492,16 +2035,18 @@ impl Transaction {
         }
     }
 
-    pub fn max_priority_fee(&self) -> Option<u64> {
+    pub fn max_priority_fee(&self) -> Option<U256> {
         match self {
             Transaction::LegacyTransaction(_tx) => None,
             Transaction::EIP2930Transaction(_tx) => None,
             Transaction::EIP1559Transaction(tx) => Some(tx.max_priority_fee_per_gas),
             Transaction::EIP4844Transaction(tx) => Some(tx.max_priority_fee_per_gas),
             Transaction::EIP7702Transaction(tx) => Some(tx.max_priority_fee_per_gas),
-            Transaction::PrivilegedL2Transaction(tx) => Some(tx.max_priority_fee_per_gas),
-            Transaction::FeeTokenTransaction(tx) => Some(tx.max_priority_fee_per_gas),
-            Transaction::FrameTransaction(tx) => Some(tx.max_priority_fee_per_gas),
+            Transaction::PrivilegedL2Transaction(tx) => {
+                Some(U256::from(tx.max_priority_fee_per_gas))
+            }
+            Transaction::FeeTokenTransaction(tx) => Some(U256::from(tx.max_priority_fee_per_gas)),
+            Transaction::FrameTransaction(tx) => Some(U256::from(tx.max_priority_fee_per_gas)),
         }
     }
 
@@ -1632,16 +2177,16 @@ impl Transaction {
         matches!(self, Transaction::PrivilegedL2Transaction(_))
     }
 
-    pub fn max_fee_per_gas(&self) -> Option<u64> {
+    pub fn max_fee_per_gas(&self) -> Option<U256> {
         match self {
             Transaction::LegacyTransaction(_tx) => None,
             Transaction::EIP2930Transaction(_tx) => None,
             Transaction::EIP1559Transaction(tx) => Some(tx.max_fee_per_gas),
             Transaction::EIP4844Transaction(tx) => Some(tx.max_fee_per_gas),
             Transaction::EIP7702Transaction(tx) => Some(tx.max_fee_per_gas),
-            Transaction::PrivilegedL2Transaction(tx) => Some(tx.max_fee_per_gas),
-            Transaction::FeeTokenTransaction(tx) => Some(tx.max_fee_per_gas),
-            Transaction::FrameTransaction(tx) => Some(tx.max_fee_per_gas),
+            Transaction::PrivilegedL2Transaction(tx) => Some(U256::from(tx.max_fee_per_gas)),
+            Transaction::FeeTokenTransaction(tx) => Some(U256::from(tx.max_fee_per_gas)),
+            Transaction::FrameTransaction(tx) => Some(U256::from(tx.max_fee_per_gas)),
         }
     }
 
@@ -1652,7 +2197,379 @@ impl Transaction {
         H256(crypto.keccak256(&self.encode_canonical_to_vec()))
     }
 
+    /// Computes the transaction hash directly from freshly encoded canonical fields, bypassing
+    /// caller-writable `inner_hash` and `cached_canonical` cells so `GLOBAL_SIGNER_CACHE` lookups
+    /// and promotions are always bound to this transaction's own signed payload.
+    fn compute_verified_hash(&self, crypto: &dyn Crypto) -> H256 {
+        if let Transaction::PrivilegedL2Transaction(tx) = self {
+            return tx.get_privileged_hash().unwrap_or_default();
+        }
+        let mut buf = Vec::with_capacity(self.encode_canonical_len());
+        self.encode_canonical(&mut buf);
+        H256(crypto.keccak256(&buf))
+    }
+
+    /// Returns the sealed decoded canonical digest if populated and every signed/canonical field
+    /// still matches its immutable snapshot (automatically invalidating on any field mutation or
+    /// cross-transaction digest copy).
+    fn verified_decoded_hash(&self) -> Option<H256> {
+        match self {
+            Transaction::LegacyTransaction(tx) => {
+                let inner = tx.verified_digest.0.get()?;
+                match &inner.snapshot {
+                    VerifiedTxSnapshot::Legacy {
+                        nonce,
+                        gas_price,
+                        gas,
+                        to,
+                        value,
+                        data,
+                        v,
+                        r,
+                        s,
+                    } if tx.nonce == *nonce
+                        && tx.gas_price == *gas_price
+                        && tx.gas == *gas
+                        && tx.to == *to
+                        && tx.value == *value
+                        && bytes_identical(&tx.data, data)
+                        && tx.v == *v
+                        && tx.r == *r
+                        && tx.s == *s =>
+                    {
+                        Some(inner.hash)
+                    }
+                    _ => None,
+                }
+            }
+            Transaction::EIP2930Transaction(tx) => {
+                let inner = tx.verified_digest.0.get()?;
+                match &inner.snapshot {
+                    VerifiedTxSnapshot::EIP2930 {
+                        chain_id,
+                        nonce,
+                        gas_price,
+                        gas_limit,
+                        to,
+                        value,
+                        data,
+                        access_list,
+                        signature_y_parity,
+                        signature_r,
+                        signature_s,
+                    } if tx.chain_id == *chain_id
+                        && tx.nonce == *nonce
+                        && tx.gas_price == *gas_price
+                        && tx.gas_limit == *gas_limit
+                        && tx.to == *to
+                        && tx.value == *value
+                        && bytes_identical(&tx.data, data)
+                        && tx.access_list == *access_list
+                        && tx.signature_y_parity == *signature_y_parity
+                        && tx.signature_r == *signature_r
+                        && tx.signature_s == *signature_s =>
+                    {
+                        Some(inner.hash)
+                    }
+                    _ => None,
+                }
+            }
+            Transaction::EIP1559Transaction(tx) => {
+                let inner = tx.verified_digest.0.get()?;
+                match &inner.snapshot {
+                    VerifiedTxSnapshot::EIP1559 {
+                        chain_id,
+                        nonce,
+                        max_priority_fee_per_gas,
+                        max_fee_per_gas,
+                        gas_limit,
+                        to,
+                        value,
+                        data,
+                        access_list,
+                        signature_y_parity,
+                        signature_r,
+                        signature_s,
+                    } if tx.chain_id == *chain_id
+                        && tx.nonce == *nonce
+                        && tx.max_priority_fee_per_gas == *max_priority_fee_per_gas
+                        && tx.max_fee_per_gas == *max_fee_per_gas
+                        && tx.gas_limit == *gas_limit
+                        && tx.to == *to
+                        && tx.value == *value
+                        && bytes_identical(&tx.data, data)
+                        && tx.access_list == *access_list
+                        && tx.signature_y_parity == *signature_y_parity
+                        && tx.signature_r == *signature_r
+                        && tx.signature_s == *signature_s =>
+                    {
+                        Some(inner.hash)
+                    }
+                    _ => None,
+                }
+            }
+            Transaction::EIP4844Transaction(tx) => {
+                let inner = tx.verified_digest.0.get()?;
+                match &inner.snapshot {
+                    VerifiedTxSnapshot::EIP4844 {
+                        chain_id,
+                        nonce,
+                        max_priority_fee_per_gas,
+                        max_fee_per_gas,
+                        gas,
+                        to,
+                        value,
+                        data,
+                        access_list,
+                        max_fee_per_blob_gas,
+                        blob_versioned_hashes,
+                        signature_y_parity,
+                        signature_r,
+                        signature_s,
+                    } if tx.chain_id == *chain_id
+                        && tx.nonce == *nonce
+                        && tx.max_priority_fee_per_gas == *max_priority_fee_per_gas
+                        && tx.max_fee_per_gas == *max_fee_per_gas
+                        && tx.gas == *gas
+                        && tx.to == *to
+                        && tx.value == *value
+                        && bytes_identical(&tx.data, data)
+                        && tx.access_list == *access_list
+                        && tx.max_fee_per_blob_gas == *max_fee_per_blob_gas
+                        && tx.blob_versioned_hashes == *blob_versioned_hashes
+                        && tx.signature_y_parity == *signature_y_parity
+                        && tx.signature_r == *signature_r
+                        && tx.signature_s == *signature_s =>
+                    {
+                        Some(inner.hash)
+                    }
+                    _ => None,
+                }
+            }
+            Transaction::EIP7702Transaction(tx) => {
+                let inner = tx.verified_digest.0.get()?;
+                match &inner.snapshot {
+                    VerifiedTxSnapshot::EIP7702 {
+                        chain_id,
+                        nonce,
+                        max_priority_fee_per_gas,
+                        max_fee_per_gas,
+                        gas_limit,
+                        to,
+                        value,
+                        data,
+                        access_list,
+                        authorization_list,
+                        signature_y_parity,
+                        signature_r,
+                        signature_s,
+                    } if tx.chain_id == *chain_id
+                        && tx.nonce == *nonce
+                        && tx.max_priority_fee_per_gas == *max_priority_fee_per_gas
+                        && tx.max_fee_per_gas == *max_fee_per_gas
+                        && tx.gas_limit == *gas_limit
+                        && tx.to == *to
+                        && tx.value == *value
+                        && bytes_identical(&tx.data, data)
+                        && tx.access_list == *access_list
+                        && tx.authorization_list == *authorization_list
+                        && tx.signature_y_parity == *signature_y_parity
+                        && tx.signature_r == *signature_r
+                        && tx.signature_s == *signature_s =>
+                    {
+                        Some(inner.hash)
+                    }
+                    _ => None,
+                }
+            }
+            Transaction::FeeTokenTransaction(tx) => {
+                let inner = tx.verified_digest.0.get()?;
+                match &inner.snapshot {
+                    VerifiedTxSnapshot::FeeToken {
+                        chain_id,
+                        nonce,
+                        max_priority_fee_per_gas,
+                        max_fee_per_gas,
+                        gas_limit,
+                        to,
+                        value,
+                        data,
+                        access_list,
+                        fee_token,
+                        signature_y_parity,
+                        signature_r,
+                        signature_s,
+                    } if tx.chain_id == *chain_id
+                        && tx.nonce == *nonce
+                        && tx.max_priority_fee_per_gas == *max_priority_fee_per_gas
+                        && tx.max_fee_per_gas == *max_fee_per_gas
+                        && tx.gas_limit == *gas_limit
+                        && tx.to == *to
+                        && tx.value == *value
+                        && bytes_identical(&tx.data, data)
+                        && tx.access_list == *access_list
+                        && tx.fee_token == *fee_token
+                        && tx.signature_y_parity == *signature_y_parity
+                        && tx.signature_r == *signature_r
+                        && tx.signature_s == *signature_s =>
+                    {
+                        Some(inner.hash)
+                    }
+                    _ => None,
+                }
+            }
+            Transaction::PrivilegedL2Transaction(_) | Transaction::FrameTransaction(_) => None,
+        }
+    }
+
+    /// Seeds the crate-sealed `verified_digest` from a hash computed directly over canonical bytes
+    /// inside `decode_canonical_seeded`, capturing a lightweight field snapshot (O(1) refcounted
+    /// `Bytes::clone()` for calldata) so subsequent `sender()` recovery on a signer-cache miss
+    /// avoids re-encoding and rehashing while invalidating automatically on any field mutation.
+    fn seed_verified_digest(&self, hash: H256) {
+        match self {
+            Transaction::LegacyTransaction(tx) => {
+                let _ = tx.verified_digest.0.set(Box::new(VerifiedTxDigestInner {
+                    hash,
+                    snapshot: VerifiedTxSnapshot::Legacy {
+                        nonce: tx.nonce,
+                        gas_price: tx.gas_price,
+                        gas: tx.gas,
+                        to: tx.to.clone(),
+                        value: tx.value,
+                        data: tx.data.clone(),
+                        v: tx.v,
+                        r: tx.r,
+                        s: tx.s,
+                    },
+                }));
+            }
+            Transaction::EIP2930Transaction(tx) => {
+                let _ = tx.verified_digest.0.set(Box::new(VerifiedTxDigestInner {
+                    hash,
+                    snapshot: VerifiedTxSnapshot::EIP2930 {
+                        chain_id: tx.chain_id,
+                        nonce: tx.nonce,
+                        gas_price: tx.gas_price,
+                        gas_limit: tx.gas_limit,
+                        to: tx.to.clone(),
+                        value: tx.value,
+                        data: tx.data.clone(),
+                        access_list: tx.access_list.clone(),
+                        signature_y_parity: tx.signature_y_parity,
+                        signature_r: tx.signature_r,
+                        signature_s: tx.signature_s,
+                    },
+                }));
+            }
+            Transaction::EIP1559Transaction(tx) => {
+                let _ = tx.verified_digest.0.set(Box::new(VerifiedTxDigestInner {
+                    hash,
+                    snapshot: VerifiedTxSnapshot::EIP1559 {
+                        chain_id: tx.chain_id,
+                        nonce: tx.nonce,
+                        max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
+                        max_fee_per_gas: tx.max_fee_per_gas,
+                        gas_limit: tx.gas_limit,
+                        to: tx.to.clone(),
+                        value: tx.value,
+                        data: tx.data.clone(),
+                        access_list: tx.access_list.clone(),
+                        signature_y_parity: tx.signature_y_parity,
+                        signature_r: tx.signature_r,
+                        signature_s: tx.signature_s,
+                    },
+                }));
+            }
+            Transaction::EIP4844Transaction(tx) => {
+                let _ = tx.verified_digest.0.set(Box::new(VerifiedTxDigestInner {
+                    hash,
+                    snapshot: VerifiedTxSnapshot::EIP4844 {
+                        chain_id: tx.chain_id,
+                        nonce: tx.nonce,
+                        max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
+                        max_fee_per_gas: tx.max_fee_per_gas,
+                        gas: tx.gas,
+                        to: tx.to,
+                        value: tx.value,
+                        data: tx.data.clone(),
+                        access_list: tx.access_list.clone(),
+                        max_fee_per_blob_gas: tx.max_fee_per_blob_gas,
+                        blob_versioned_hashes: tx.blob_versioned_hashes.clone(),
+                        signature_y_parity: tx.signature_y_parity,
+                        signature_r: tx.signature_r,
+                        signature_s: tx.signature_s,
+                    },
+                }));
+            }
+            Transaction::EIP7702Transaction(tx) => {
+                let _ = tx.verified_digest.0.set(Box::new(VerifiedTxDigestInner {
+                    hash,
+                    snapshot: VerifiedTxSnapshot::EIP7702 {
+                        chain_id: tx.chain_id,
+                        nonce: tx.nonce,
+                        max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
+                        max_fee_per_gas: tx.max_fee_per_gas,
+                        gas_limit: tx.gas_limit,
+                        to: tx.to,
+                        value: tx.value,
+                        data: tx.data.clone(),
+                        access_list: tx.access_list.clone(),
+                        authorization_list: tx.authorization_list.clone(),
+                        signature_y_parity: tx.signature_y_parity,
+                        signature_r: tx.signature_r,
+                        signature_s: tx.signature_s,
+                    },
+                }));
+            }
+            Transaction::FeeTokenTransaction(tx) => {
+                let _ = tx.verified_digest.0.set(Box::new(VerifiedTxDigestInner {
+                    hash,
+                    snapshot: VerifiedTxSnapshot::FeeToken {
+                        chain_id: tx.chain_id,
+                        nonce: tx.nonce,
+                        max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
+                        max_fee_per_gas: tx.max_fee_per_gas,
+                        gas_limit: tx.gas_limit,
+                        to: tx.to.clone(),
+                        value: tx.value,
+                        data: tx.data.clone(),
+                        access_list: tx.access_list.clone(),
+                        fee_token: tx.fee_token,
+                        signature_y_parity: tx.signature_y_parity,
+                        signature_r: tx.signature_r,
+                        signature_s: tx.signature_s,
+                    },
+                }));
+            }
+            Transaction::PrivilegedL2Transaction(_) | Transaction::FrameTransaction(_) => {}
+        }
+    }
+
+    /// Returns a verified canonical transaction hash for `GLOBAL_SIGNER_CACHE` indexing: reuses
+    /// the sealed decoded digest when `crypto` opts into tx caching and all fields still match
+    /// its snapshot, otherwise computes the hash from freshly encoded canonical bytes and seeds
+    /// the crate-sealed verified digest when caching is allowed (so follow-up calls like
+    /// `refresh_global_signer_cache` right after `sender()` are O(1) with zero re-encoding).
+    fn verified_hash(&self, crypto: &dyn Crypto) -> H256 {
+        let allows_cache = Self::crypto_allows_tx_cache(crypto);
+        if allows_cache && let Some(hash) = self.verified_decoded_hash() {
+            return hash;
+        }
+        let hash = self.compute_verified_hash(crypto);
+        if allows_cache {
+            self.seed_verified_digest(hash);
+        }
+        hash
+    }
+
     pub fn hash(&self, crypto: &dyn Crypto) -> H256 {
+        // Providers that opt out of native/host caching bypass the shared `inner_hash` cell on
+        // every target (host and zkVM) so a custom `keccak256` implementation cannot inherit or
+        // poison another provider's cached hash.
+        if !Self::crypto_allows_tx_cache(crypto) {
+            return self.compute_hash(crypto);
+        }
         let inner_hash = match self {
             Transaction::LegacyTransaction(tx) => &tx.inner_hash,
             Transaction::EIP2930Transaction(tx) => &tx.inner_hash,
@@ -1664,19 +2581,522 @@ impl Transaction {
             Transaction::FrameTransaction(tx) => &tx.inner_hash,
         };
 
-        *inner_hash.get_or_init(|| self.compute_hash(crypto))
+        #[cfg(target_os = "zkvm")]
+        {
+            *inner_hash.get_or_init(|| self.compute_hash(crypto))
+        }
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            if let Some(&hash) = inner_hash.get() {
+                return hash;
+            }
+            let hash = self.compute_hash(crypto);
+            let _ = inner_hash.set(hash);
+            hash
+        }
+    }
+
+    /// Decodes a canonical transaction from `raw` and, when `crypto` opts into transaction
+    /// caching, seeds `inner_hash` from the exact decoded bytes and (on host builds with
+    /// `uses_global_recovery_cache`) probes `GLOBAL_SIGNER_CACHE` to populate `sender_cache`
+    /// without performing ECDSA recovery. Combining decode and seeding guarantees the cached hash
+    /// and sender lookup are cryptographically bound to the decoded transaction.
+    pub fn decode_canonical_seeded(
+        raw: &[u8],
+        crypto: &dyn Crypto,
+    ) -> Result<Self, ethrex_rlp::error::RLPDecodeError> {
+        let tx = Self::decode_canonical(raw)?;
+        if !Self::crypto_allows_tx_cache(crypto) {
+            return Ok(tx);
+        }
+        match &tx {
+            Transaction::LegacyTransaction(inner) => {
+                debug_assert_eq!(tx.encode_canonical_to_vec().as_slice(), raw);
+                let tx_hash = *inner.inner_hash.get_or_init(|| H256(crypto.keccak256(raw)));
+                if crypto.uses_global_recovery_cache()
+                    && !tx.seed_sender_from_global_cache_inner(tx_hash)
+                {
+                    tx.seed_verified_digest(tx_hash);
+                }
+            }
+            Transaction::EIP2930Transaction(inner) => {
+                debug_assert_eq!(tx.encode_canonical_to_vec().as_slice(), raw);
+                let tx_hash = *inner.inner_hash.get_or_init(|| H256(crypto.keccak256(raw)));
+                if crypto.uses_global_recovery_cache()
+                    && !tx.seed_sender_from_global_cache_inner(tx_hash)
+                {
+                    tx.seed_verified_digest(tx_hash);
+                }
+            }
+            Transaction::EIP1559Transaction(inner) => {
+                debug_assert_eq!(tx.encode_canonical_to_vec().as_slice(), raw);
+                let tx_hash = *inner.inner_hash.get_or_init(|| H256(crypto.keccak256(raw)));
+                if crypto.uses_global_recovery_cache()
+                    && !tx.seed_sender_from_global_cache_inner(tx_hash)
+                {
+                    tx.seed_verified_digest(tx_hash);
+                }
+            }
+            Transaction::EIP4844Transaction(inner) => {
+                debug_assert_eq!(tx.encode_canonical_to_vec().as_slice(), raw);
+                let tx_hash = *inner.inner_hash.get_or_init(|| H256(crypto.keccak256(raw)));
+                if crypto.uses_global_recovery_cache()
+                    && !tx.seed_sender_from_global_cache_inner(tx_hash)
+                {
+                    tx.seed_verified_digest(tx_hash);
+                }
+            }
+            Transaction::EIP7702Transaction(inner) => {
+                debug_assert_eq!(tx.encode_canonical_to_vec().as_slice(), raw);
+                let tx_hash = *inner.inner_hash.get_or_init(|| H256(crypto.keccak256(raw)));
+                if crypto.uses_global_recovery_cache()
+                    && !tx.seed_sender_from_global_cache_inner(tx_hash)
+                {
+                    tx.seed_verified_digest(tx_hash);
+                }
+            }
+            Transaction::FeeTokenTransaction(inner) => {
+                let tx_hash = *inner
+                    .inner_hash
+                    .get_or_init(|| tx.compute_verified_hash(crypto));
+                if crypto.uses_global_recovery_cache()
+                    && !tx.seed_sender_from_global_cache_inner(tx_hash)
+                {
+                    tx.seed_verified_digest(tx_hash);
+                }
+            }
+            Transaction::FrameTransaction(inner) => {
+                let _ = inner
+                    .inner_hash
+                    .get_or_init(|| tx.compute_verified_hash(crypto));
+            }
+            Transaction::PrivilegedL2Transaction(_) => {}
+        }
+        Ok(tx)
+    }
+
+    /// Seeds `inner_hash` and probes `GLOBAL_SIGNER_CACHE` / seeds `verified_digest` from a
+    /// precomputed hash computed directly over this transaction's canonical `raw` bytes inside
+    /// [`Self::decode_canonical_chunk_with_ordered_leaves`].
+    #[inline]
+    fn seed_standard_l1_from_hash(&self, tx_hash: H256, crypto: &dyn Crypto) {
+        let seeded = match self {
+            Transaction::LegacyTransaction(inner) => {
+                let _ = inner.inner_hash.get_or_init(|| tx_hash);
+                true
+            }
+            Transaction::EIP2930Transaction(inner) => {
+                let _ = inner.inner_hash.get_or_init(|| tx_hash);
+                true
+            }
+            Transaction::EIP1559Transaction(inner) => {
+                let _ = inner.inner_hash.get_or_init(|| tx_hash);
+                true
+            }
+            Transaction::EIP4844Transaction(inner) => {
+                let _ = inner.inner_hash.get_or_init(|| tx_hash);
+                true
+            }
+            Transaction::EIP7702Transaction(inner) => {
+                let _ = inner.inner_hash.get_or_init(|| tx_hash);
+                true
+            }
+            _ => false,
+        };
+        if seeded
+            && crypto.uses_global_recovery_cache()
+            && !self.seed_sender_from_global_cache_inner(tx_hash)
+        {
+            self.seed_verified_digest(tx_hash);
+        }
+    }
+
+    /// Batch variant of [`Self::decode_canonical_seeded`] that decodes every raw canonical
+    /// transaction slice in `raws`, packs their ordered-trie leaves into `leaf_buf`, and
+    /// hashes BOTH the standard L1 transaction hashes AND the ordered-trie leaf hashes in a
+    /// single Keccak-block-bucketed SIMD pass (`crypto.keccak256_batch`).
+    ///
+    /// Keeping decode and hash seeding together inside `ethrex-common` preserves the
+    /// cryptographic binding between each transaction's cached hash / signer-cache lookup and
+    /// its decoded canonical bytes. For every `Ok(_)` entry pushed to `out`, the corresponding
+    /// `leaf_out` slot is populated with its ordered-trie leaf hash; slots for `Err(_)` entries
+    /// are left untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_canonical_chunk_with_ordered_leaves(
+        trie_indices: &[usize],
+        raws: &[&[u8]],
+        trie: &ethrex_trie::OrderedTrie,
+        crypto: &dyn Crypto,
+        leaf_buf: &mut Vec<u8>,
+        out: &mut Vec<Result<Self, ethrex_rlp::error::RLPDecodeError>>,
+        leaf_out: &mut [ethrex_trie::NodeHash],
+    ) {
+        assert_eq!(trie_indices.len(), raws.len());
+        assert_eq!(trie_indices.len(), leaf_out.len());
+        out.clear();
+        out.reserve(raws.len());
+
+        let allow_tx_cache = Self::crypto_allows_tx_cache(crypto);
+        if !crypto.supports_keccak256_batch() || raws.is_empty() {
+            for ((&trie_idx, &raw), leaf_slot) in trie_indices
+                .iter()
+                .zip(raws.iter())
+                .zip(leaf_out.iter_mut())
+            {
+                match Self::decode_canonical_seeded(raw, crypto) {
+                    Ok(tx) => {
+                        let use_raw = matches!(
+                            tx,
+                            Transaction::LegacyTransaction(_)
+                                | Transaction::EIP2930Transaction(_)
+                                | Transaction::EIP1559Transaction(_)
+                                | Transaction::EIP4844Transaction(_)
+                                | Transaction::EIP7702Transaction(_)
+                        );
+                        *leaf_slot = if use_raw {
+                            trie.leaf_hash_into(trie_idx, raw, leaf_buf, crypto)
+                        } else {
+                            tx.with_canonical_bytes(|canonical| {
+                                trie.leaf_hash_into(trie_idx, canonical, leaf_buf, crypto)
+                            })
+                        };
+                        out.push(Ok(tx));
+                    }
+                    Err(err) => out.push(Err(err)),
+                }
+            }
+            return;
+        }
+
+        // Up to 16 transactions per chunk => at most 32 hashes (16 tx hashes + 16 leaf hashes)
+        // combined into shared Keccak-block-aligned buckets so every tx's `raw` and `leaf_rlp`
+        // (nearly identical lengths) saturate full 8-way AVX-512 / 4-way AVX2 SIMD lanes.
+        const MAX_TXS_PER_PASS: usize = 16;
+        const MAX_HASHES_PER_PASS: usize = MAX_TXS_PER_PASS * 2;
+
+        #[derive(Clone, Copy)]
+        enum HashTarget {
+            Tx(usize),
+            Leaf(usize, usize, usize),
+        }
+
+        let mut offset = 0usize;
+        while offset < raws.len() {
+            let chunk_len = (raws.len() - offset).min(MAX_TXS_PER_PASS);
+            let chunk_raws = &raws[offset..offset + chunk_len];
+            let chunk_indices = &trie_indices[offset..offset + chunk_len];
+            let chunk_leaves = &mut leaf_out[offset..offset + chunk_len];
+            let base_out = out.len();
+
+            leaf_buf.clear();
+            let mut targets = [HashTarget::Tx(0); MAX_HASHES_PER_PASS];
+            let mut target_count = 0usize;
+
+            let mut b1 = [0usize; MAX_HASHES_PER_PASS];
+            let mut b1_len = 0usize;
+            let mut b2 = [0usize; MAX_HASHES_PER_PASS];
+            let mut b2_len = 0usize;
+            let mut b3 = [0usize; MAX_HASHES_PER_PASS];
+            let mut b3_len = 0usize;
+
+            let mut push_bucket = |slot: usize, len: usize| {
+                if len <= 135 {
+                    b1[b1_len] = slot;
+                    b1_len += 1;
+                } else if len <= 271 {
+                    b2[b2_len] = slot;
+                    b2_len += 1;
+                } else {
+                    b3[b3_len] = slot;
+                    b3_len += 1;
+                }
+            };
+
+            for (i, (&trie_idx, &raw)) in chunk_indices.iter().zip(chunk_raws.iter()).enumerate() {
+                match Self::decode_canonical(raw) {
+                    Ok(tx) => {
+                        let is_standard_l1 = matches!(
+                            tx,
+                            Transaction::LegacyTransaction(_)
+                                | Transaction::EIP2930Transaction(_)
+                                | Transaction::EIP1559Transaction(_)
+                                | Transaction::EIP4844Transaction(_)
+                                | Transaction::EIP7702Transaction(_)
+                        );
+                        let leaf_start = leaf_buf.len();
+                        if is_standard_l1 {
+                            debug_assert_eq!(tx.encode_canonical_to_vec().as_slice(), raw);
+                            trie.append_leaf_into(trie_idx, raw, leaf_buf);
+                            if allow_tx_cache {
+                                if raw.len() <= 1024 {
+                                    let slot = target_count;
+                                    targets[slot] = HashTarget::Tx(i);
+                                    target_count += 1;
+                                    push_bucket(slot, raw.len());
+                                } else {
+                                    let tx_hash = H256(crypto.keccak256(raw));
+                                    tx.seed_standard_l1_from_hash(tx_hash, crypto);
+                                }
+                            }
+                        } else {
+                            tx.with_canonical_bytes(|canonical| {
+                                trie.append_leaf_into(trie_idx, canonical, leaf_buf);
+                            });
+                            if allow_tx_cache {
+                                match &tx {
+                                    Transaction::FeeTokenTransaction(inner) => {
+                                        let tx_hash = *inner
+                                            .inner_hash
+                                            .get_or_init(|| tx.compute_verified_hash(crypto));
+                                        if crypto.uses_global_recovery_cache()
+                                            && !tx.seed_sender_from_global_cache_inner(tx_hash)
+                                        {
+                                            tx.seed_verified_digest(tx_hash);
+                                        }
+                                    }
+                                    Transaction::FrameTransaction(inner) => {
+                                        let _ = inner
+                                            .inner_hash
+                                            .get_or_init(|| tx.compute_verified_hash(crypto));
+                                    }
+                                    Transaction::PrivilegedL2Transaction(_) => {}
+                                    _ => {}
+                                }
+                            }
+                        }
+                        let leaf_end = leaf_buf.len();
+                        let leaf_len = leaf_end - leaf_start;
+                        if leaf_len < 32 {
+                            chunk_leaves[i] = ethrex_trie::NodeHash::from_encoded(
+                                &leaf_buf[leaf_start..leaf_end],
+                                crypto,
+                            );
+                            leaf_buf.truncate(leaf_start);
+                        } else if leaf_len <= 1024 {
+                            let slot = target_count;
+                            targets[slot] = HashTarget::Leaf(i, leaf_start, leaf_end);
+                            target_count += 1;
+                            push_bucket(slot, leaf_len);
+                        } else {
+                            chunk_leaves[i] = ethrex_trie::NodeHash::Hashed(H256(
+                                crypto.keccak256(&leaf_buf[leaf_start..leaf_end]),
+                            ));
+                            // Reclaim outlier space immediately so > 1 KiB leaves do not
+                            // accumulate across a 16-tx chunk in `leaf_buf`.
+                            leaf_buf.truncate(leaf_start);
+                        }
+                        out.push(Ok(tx));
+                    }
+                    Err(err) => out.push(Err(err)),
+                }
+            }
+
+            let mut slices: [&[u8]; MAX_HASHES_PER_PASS] = [&[]; MAX_HASHES_PER_PASS];
+            let mut digests = [[0u8; 32]; MAX_HASHES_PER_PASS];
+            for (bucket, blen) in [(&b1, b1_len), (&b2, b2_len), (&b3, b3_len)] {
+                if blen == 0 {
+                    continue;
+                }
+                for (j, &slot) in bucket[..blen].iter().enumerate() {
+                    slices[j] = match targets[slot] {
+                        HashTarget::Tx(idx) => chunk_raws[idx],
+                        HashTarget::Leaf(_, start, end) => &leaf_buf[start..end],
+                    };
+                }
+                if blen == 1 {
+                    digests[0] = crypto.keccak256(slices[0]);
+                } else {
+                    crypto.keccak256_batch(&slices[..blen], &mut digests[..blen]);
+                }
+                for (j, &slot) in bucket[..blen].iter().enumerate() {
+                    let digest = H256(digests[j]);
+                    match targets[slot] {
+                        HashTarget::Tx(idx) => {
+                            if let Some(Ok(tx)) = out.get(base_out + idx) {
+                                tx.seed_standard_l1_from_hash(digest, crypto);
+                            }
+                        }
+                        HashTarget::Leaf(idx, _, _) => {
+                            chunk_leaves[idx] = ethrex_trie::NodeHash::Hashed(digest);
+                        }
+                    }
+                }
+            }
+
+            offset += chunk_len;
+        }
+    }
+
+    /// Private helper: probes `GLOBAL_SIGNER_CACHE` for a verified `tx_hash` already bound to
+    /// `self` and, on a hit, populates `sender_cache` without performing ECDSA recovery. Returns
+    /// `true` iff `sender_cache` is populated on return.
+    fn seed_sender_from_global_cache_inner(&self, tx_hash: H256) -> bool {
+        #[cfg(target_os = "zkvm")]
+        {
+            let _ = tx_hash;
+            false
+        }
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            let sender_cache = match self {
+                Transaction::LegacyTransaction(tx) => &tx.sender_cache,
+                Transaction::EIP2930Transaction(tx) => &tx.sender_cache,
+                Transaction::EIP1559Transaction(tx) => &tx.sender_cache,
+                Transaction::EIP4844Transaction(tx) => &tx.sender_cache,
+                Transaction::EIP7702Transaction(tx) => &tx.sender_cache,
+                Transaction::FeeTokenTransaction(tx) => &tx.sender_cache,
+                Transaction::PrivilegedL2Transaction(_) | Transaction::FrameTransaction(_) => {
+                    return true;
+                }
+            };
+            if sender_cache.get().is_some() {
+                return true;
+            }
+            let shard = signer_cache_shard(&tx_hash);
+            let hit = {
+                let mut cache = shard.lock().unwrap_or_else(|e| e.into_inner());
+                cache.get(&tx_hash)
+            };
+            if let Some(addr) = hit {
+                let _ = sender_cache.set(addr);
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    /// Returns the transaction's already-cached sender without performing ECDSA recovery,
+    /// or the explicit sender for frame and privileged L2 transactions.
+    pub fn cached_sender(&self) -> Option<Address> {
+        match self {
+            Transaction::LegacyTransaction(tx) => tx.sender_cache.get().copied(),
+            Transaction::EIP2930Transaction(tx) => tx.sender_cache.get().copied(),
+            Transaction::EIP1559Transaction(tx) => tx.sender_cache.get().copied(),
+            Transaction::EIP4844Transaction(tx) => tx.sender_cache.get().copied(),
+            Transaction::EIP7702Transaction(tx) => tx.sender_cache.get().copied(),
+            Transaction::FeeTokenTransaction(tx) => tx.sender_cache.get().copied(),
+            Transaction::PrivilegedL2Transaction(tx) => Some(tx.from),
+            Transaction::FrameTransaction(tx) => Some(tx.sender),
+        }
+    }
+
+    /// Probes `GLOBAL_SIGNER_CACHE` using this transaction's freshly encoded canonical hash
+    /// (never trusting caller-writable `inner_hash` / `cached_canonical` cells) and, on a hit,
+    /// populates `sender_cache` without running ECDSA recovery. No-op when `crypto` does not opt
+    /// into host recovery caching, for explicit-sender transactions, or when `sender_cache` is
+    /// already populated.
+    pub fn seed_sender_from_global_cache_verified(&self, crypto: &dyn Crypto) {
+        #[cfg(target_os = "zkvm")]
+        {
+            let _ = crypto;
+        }
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            if !crypto.uses_global_recovery_cache()
+                || matches!(
+                    self,
+                    Transaction::FrameTransaction(_) | Transaction::PrivilegedL2Transaction(_)
+                )
+                || self.cached_sender().is_some()
+            {
+                return;
+            }
+            let tx_hash = self.verified_hash(crypto);
+            let _ = self.seed_sender_from_global_cache_inner(tx_hash);
+        }
+    }
+
+    /// Promotes an existing verified entry for this transaction's freshly encoded canonical hash
+    /// in `GLOBAL_SIGNER_CACHE` into the bounded protected tier so active mempool transactions
+    /// resist LRU eviction under gossip churn. Never inserts from the caller-writable
+    /// `sender_cache` and never trusts caller-writable `inner_hash` / `cached_canonical` cells.
+    pub fn refresh_global_signer_cache(&self, crypto: &dyn Crypto) {
+        if let Some(handle) = self.prepare_global_signer_cache_promotion(crypto) {
+            handle.promote();
+        }
+    }
+
+    /// Captures a lightweight verified promotion handle for this transaction's canonical hash so
+    /// callers (such as mempool admission) can move the transaction into storage first and promote
+    /// its existing verified `GLOBAL_SIGNER_CACHE` entry into the protected tier strictly after
+    /// locked admission succeeds.
+    pub fn prepare_global_signer_cache_promotion(
+        &self,
+        crypto: &dyn Crypto,
+    ) -> Option<VerifiedSignerPromotion> {
+        #[cfg(target_os = "zkvm")]
+        {
+            let _ = crypto;
+            None
+        }
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            if !crypto.uses_global_recovery_cache()
+                || matches!(
+                    self,
+                    Transaction::FrameTransaction(_) | Transaction::PrivilegedL2Transaction(_)
+                )
+            {
+                return None;
+            }
+            Some(VerifiedSignerPromotion {
+                tx_hash: self.verified_hash(crypto),
+            })
+        }
+    }
+
+    /// Produces an immutable [`VerifiedSignerRecord`] bound to this transaction's freshly encoded
+    /// canonical bytes and verified ECDSA sender (using a `GLOBAL_SIGNER_CACHE` hit when present,
+    /// or recovering via `compute_sender` on miss, never trusting caller-writable `sender_cache`,
+    /// `inner_hash`, or `cached_canonical` cells), and promotes/inserts it into the bounded
+    /// protected tier. Returns `None` on `zkvm`, for explicit-sender transactions, when `crypto`
+    /// opts out of host caching, or when ECDSA recovery fails.
+    pub fn verify_signer_record(&self, crypto: &dyn Crypto) -> Option<VerifiedSignerRecord> {
+        #[cfg(target_os = "zkvm")]
+        {
+            let _ = crypto;
+            None
+        }
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            if !crypto.uses_global_recovery_cache()
+                || matches!(
+                    self,
+                    Transaction::FrameTransaction(_) | Transaction::PrivilegedL2Transaction(_)
+                )
+            {
+                return None;
+            }
+            let tx_hash = self.verified_hash(crypto);
+            let shard = signer_cache_shard(&tx_hash);
+            let hit = {
+                let mut cache = shard.lock().unwrap_or_else(|e| e.into_inner());
+                let found = cache.get(&tx_hash);
+                if let Some(addr) = found {
+                    cache.insert_protected(tx_hash, addr);
+                }
+                found
+            };
+            let sender = match hit {
+                Some(addr) => addr,
+                None => {
+                    let recovered = self.compute_sender(crypto).ok()?;
+                    let mut cache = shard.lock().unwrap_or_else(|e| e.into_inner());
+                    cache.insert_protected(tx_hash, recovered);
+                    recovered
+                }
+            };
+            Some(VerifiedSignerRecord { tx_hash, sender })
+        }
     }
 
     pub fn gas_tip_cap(&self) -> U256 {
-        self.max_priority_fee()
-            .map(U256::from)
-            .unwrap_or_else(|| self.gas_price())
+        self.max_priority_fee().unwrap_or_else(|| self.gas_price())
     }
 
     pub fn gas_fee_cap(&self) -> U256 {
-        self.max_fee_per_gas()
-            .map(U256::from)
-            .unwrap_or_else(|| self.gas_price())
+        self.max_fee_per_gas().unwrap_or_else(|| self.gas_price())
     }
 
     /// Returns the effective tip per gas for this transaction.
@@ -1803,7 +3223,7 @@ impl PrivilegedL2Transaction {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct FeeTokenTransaction {
     pub chain_id: u64,
     pub nonce: u64,
@@ -1831,6 +3251,26 @@ pub struct FeeTokenTransaction {
     pub sender_cache: OnceCell<Address>,
     #[rkyv(with=rkyv::with::Skip)]
     pub cached_canonical: OnceCell<Vec<u8>>,
+    #[rkyv(with=rkyv::with::Skip)]
+    pub verified_digest: VerifiedTxDigest,
+}
+
+impl PartialEq for FeeTokenTransaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.max_priority_fee_per_gas == other.max_priority_fee_per_gas
+            && self.max_fee_per_gas == other.max_fee_per_gas
+            && self.gas_limit == other.gas_limit
+            && self.to == other.to
+            && self.value == other.value
+            && self.data == other.data
+            && self.access_list == other.access_list
+            && self.fee_token == other.fee_token
+            && self.signature_y_parity == other.signature_y_parity
+            && self.signature_r == other.signature_r
+            && self.signature_s == other.signature_s
+    }
 }
 
 /// EIP-8141 Frame Transaction mode
@@ -1993,6 +3433,9 @@ impl RLPEncode for FrameSignature {
     }
 }
 
+/// Bytes of the shortest encoding of a [`FrameSignature`]: a list of four empty fields.
+const MIN_ENCODED_FRAME_SIGNATURE_LEN: usize = 5;
+
 impl RLPDecode for FrameSignature {
     fn decode_unfinished(rlp: &[u8]) -> Result<(FrameSignature, &[u8]), RLPDecodeError> {
         let decoder = Decoder::new(rlp)?;
@@ -2019,7 +3462,7 @@ impl RLPDecode for FrameSignature {
 /// EIP-8141 Frame Transaction
 /// A transaction whose validity and gas payment are defined abstractly via frames.
 /// No ECDSA signature — sender is explicit. Authentication happens via APPROVE opcode.
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
+#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct FrameTransaction {
     pub chain_id: u64,
     pub nonce: u64,
@@ -2041,6 +3484,20 @@ pub struct FrameTransaction {
     pub cached_canonical: OnceCell<Vec<u8>>,
 }
 
+impl PartialEq for FrameTransaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.nonce == other.nonce
+            && self.sender == other.sender
+            && self.frames == other.frames
+            && self.signatures == other.signatures
+            && self.max_priority_fee_per_gas == other.max_priority_fee_per_gas
+            && self.max_fee_per_gas == other.max_fee_per_gas
+            && self.max_fee_per_blob_gas == other.max_fee_per_blob_gas
+            && self.blob_versioned_hashes == other.blob_versioned_hashes
+    }
+}
+
 /// Intrinsic gas cost for frame transactions (EIP-8141)
 pub const FRAME_TX_INTRINSIC_COST: u64 = 15000;
 /// Per-frame cost (EIP-8141): CALL context overhead (100) + G_log (375)
@@ -2049,6 +3506,9 @@ pub const FRAME_TX_PER_FRAME_COST: u64 = 475;
 pub const FRAME_TX_ENTRY_POINT_U64: u64 = 0xaa;
 /// Maximum number of frames allowed per EIP-8141 frame transaction.
 pub const FRAME_TX_MAX_FRAMES: usize = 64;
+fn frame_count_error() -> String {
+    format!("Frame count must be between 1 and {FRAME_TX_MAX_FRAMES}")
+}
 /// EIP-7623 `STANDARD_TOKEN_COST`, and the EIP-7976 floor per token. Frame
 /// transactions exist only from Hegota onward, which is after Amsterdam, so the
 /// raised EIP-7976 floor always applies and neither needs a fork parameter.
@@ -2244,9 +3704,7 @@ impl FrameTransaction {
             return Err("tx.sender must not be zero address".to_string());
         }
         if self.frames.is_empty() || self.frames.len() > FRAME_TX_MAX_FRAMES {
-            return Err(format!(
-                "Frame count must be between 1 and {FRAME_TX_MAX_FRAMES}"
-            ));
+            return Err(frame_count_error());
         }
         // Per EIP-8141, every versioned hash must carry the EIP-4844 KZG version
         // byte, and a transaction carrying no blobs must not name a blob fee.
@@ -2674,8 +4132,18 @@ impl RLPDecode for FrameTransaction {
         let (chain_id, decoder) = decoder.decode_field("chain_id")?;
         let (nonce, decoder) = decode_nonce_field(decoder)?;
         let (sender, decoder) = decoder.decode_field("sender")?;
-        let (frames, decoder) = decoder.decode_field("frames")?;
-        let (signatures, decoder) = decoder.decode_field("signatures")?;
+        let (frames, decoder) = decoder.get_encoded_item_ref()?;
+        // Counted before they are decoded: a frame may be encoded in 7 bytes and takes 96.
+        if count_bounded_rlp_items(frames, "frames", usize::MAX)? > FRAME_TX_MAX_FRAMES {
+            return Err(RLPDecodeError::Custom(frame_count_error()));
+        }
+        let frames = decode_bounded_items(frames, "frames", FRAME_TX_MAX_FRAMES)?;
+        // EIP-8141 sets no limit to the signatures, so only the length of the list limits them.
+        // They may take 17 times what they do encoded: what decodes a peer's transactions has to
+        // bound them before.
+        let (signatures, decoder) = decoder.get_encoded_item_ref()?;
+        let max_signatures = signatures.len() / MIN_ENCODED_FRAME_SIGNATURE_LEN;
+        let signatures = decode_bounded_items(signatures, "signatures", max_signatures)?;
         let (max_priority_fee_per_gas, decoder) =
             decoder.decode_field("max_priority_fee_per_gas")?;
         let (max_fee_per_gas, decoder) = decoder.decode_field("max_fee_per_gas")?;
@@ -2772,6 +4240,22 @@ mod canonic_encoding {
                 Transaction::PrivilegedL2Transaction(t) => t.encode(buf),
                 Transaction::FrameTransaction(t) => t.encode(buf),
             };
+        }
+
+        /// Invokes `f` with the canonical (EIP-2718) encoded bytes of this transaction,
+        /// borrowing the cached buffer without cloning for typed transactions.
+        pub fn with_canonical_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+            if let Some(cell) = self.cached_canonical_cell() {
+                let bytes = cell.get_or_init(|| {
+                    let mut buf = Vec::new();
+                    self.encode_canonical(&mut buf);
+                    buf
+                });
+                return f(bytes.as_slice());
+            }
+            let mut buf = Vec::new();
+            self.encode_canonical(&mut buf);
+            f(buf.as_slice())
         }
 
         /// Encodes a transaction in canonical format into a newly created buffer
@@ -3571,11 +5055,11 @@ mod serde_impl {
             Ok(EIP1559Transaction {
                 chain_id: deserialize_u64_field::<D>(&mut map, "chainId")?,
                 nonce: deserialize_u64_field::<D>(&mut map, "nonce")?,
-                max_priority_fee_per_gas: deserialize_u64_field::<D>(
+                max_priority_fee_per_gas: deserialize_field::<U256, D>(
                     &mut map,
                     "maxPriorityFeePerGas",
                 )?,
-                max_fee_per_gas: deserialize_u64_field::<D>(&mut map, "maxFeePerGas")?,
+                max_fee_per_gas: deserialize_field::<U256, D>(&mut map, "maxFeePerGas")?,
                 gas_limit: deserialize_u64_field::<D>(&mut map, "gas")?,
                 to: deserialize_field::<TxKind, D>(&mut map, "to")?,
                 value: deserialize_field::<U256, D>(&mut map, "value")?,
@@ -3606,11 +5090,11 @@ mod serde_impl {
             Ok(EIP4844Transaction {
                 chain_id: deserialize_u64_field::<D>(&mut map, "chainId")?,
                 nonce: deserialize_u64_field::<D>(&mut map, "nonce")?,
-                max_priority_fee_per_gas: deserialize_u64_field::<D>(
+                max_priority_fee_per_gas: deserialize_field::<U256, D>(
                     &mut map,
                     "maxPriorityFeePerGas",
                 )?,
-                max_fee_per_gas: deserialize_u64_field::<D>(&mut map, "maxFeePerGas")?,
+                max_fee_per_gas: deserialize_field::<U256, D>(&mut map, "maxFeePerGas")?,
                 gas: deserialize_u64_field::<D>(&mut map, "gas")?,
                 to: deserialize_field::<Address, D>(&mut map, "to")?,
                 value: deserialize_field::<U256, D>(&mut map, "value")?,
@@ -3646,11 +5130,11 @@ mod serde_impl {
             Ok(EIP7702Transaction {
                 chain_id: deserialize_u64_field::<D>(&mut map, "chainId")?,
                 nonce: deserialize_u64_field::<D>(&mut map, "nonce")?,
-                max_priority_fee_per_gas: deserialize_u64_field::<D>(
+                max_priority_fee_per_gas: deserialize_field::<U256, D>(
                     &mut map,
                     "maxPriorityFeePerGas",
                 )?,
-                max_fee_per_gas: deserialize_u64_field::<D>(&mut map, "maxFeePerGas")?,
+                max_fee_per_gas: deserialize_field::<U256, D>(&mut map, "maxFeePerGas")?,
                 gas_limit: deserialize_u64_field::<D>(&mut map, "gas")?,
                 to: deserialize_field::<Address, D>(&mut map, "to")?,
                 value: deserialize_field::<U256, D>(&mut map, "value")?,
@@ -3773,10 +5257,10 @@ mod serde_impl {
         pub value: U256,
         #[serde(default)]
         pub gas_price: U256,
-        #[serde(default, with = "crate::serde_utils::u64::hex_str_opt")]
-        pub max_priority_fee_per_gas: Option<u64>,
-        #[serde(default, with = "crate::serde_utils::u64::hex_str_opt")]
-        pub max_fee_per_gas: Option<u64>,
+        #[serde(default, with = "crate::serde_utils::u256::hex_str_opt")]
+        pub max_priority_fee_per_gas: Option<U256>,
+        #[serde(default, with = "crate::serde_utils::u256::hex_str_opt")]
+        pub max_fee_per_gas: Option<U256>,
         pub max_fee_per_blob_gas: Option<U256>,
         #[serde(default)]
         pub access_list: Vec<AccessListEntry>,
@@ -3853,7 +5337,7 @@ mod serde_impl {
                 gas: Some(value.gas_limit),
                 value: value.value,
                 input: value.data.clone(),
-                gas_price: U256::from(value.max_fee_per_gas),
+                gas_price: value.max_fee_per_gas,
                 max_priority_fee_per_gas: Some(value.max_priority_fee_per_gas),
                 max_fee_per_gas: Some(value.max_fee_per_gas),
                 max_fee_per_blob_gas: None,
@@ -3888,11 +5372,7 @@ mod serde_impl {
                 value: value.value,
                 data: value.input.clone(),
                 max_priority_fee_per_gas: value.max_priority_fee_per_gas.unwrap_or_default(),
-                max_fee_per_gas: value.max_fee_per_gas.unwrap_or(
-                    u64::try_from(value.gas_price).map_err(|_| {
-                        GenericTransactionError::InvalidField("gas_price overflows u64".to_owned())
-                    })?,
-                ),
+                max_fee_per_gas: value.max_fee_per_gas.unwrap_or(value.gas_price),
                 access_list: value
                     .access_list
                     .into_iter()
@@ -3913,7 +5393,7 @@ mod serde_impl {
                 gas: Some(value.gas),
                 value: value.value,
                 input: value.data.clone(),
-                gas_price: U256::from(value.max_fee_per_gas),
+                gas_price: value.max_fee_per_gas,
                 max_priority_fee_per_gas: Some(value.max_priority_fee_per_gas),
                 max_fee_per_gas: Some(value.max_fee_per_gas),
                 max_fee_per_blob_gas: Some(value.max_fee_per_blob_gas),
@@ -3975,11 +5455,7 @@ mod serde_impl {
                 value: value.value,
                 data: value.input.clone(),
                 max_priority_fee_per_gas: value.max_priority_fee_per_gas.unwrap_or_default(),
-                max_fee_per_gas: value.max_fee_per_gas.unwrap_or(
-                    u64::try_from(value.gas_price).map_err(|_| {
-                        GenericTransactionError::InvalidField("gas_price overflows u64".to_owned())
-                    })?,
-                ),
+                max_fee_per_gas: value.max_fee_per_gas.unwrap_or(value.gas_price),
                 max_fee_per_blob_gas: value.max_fee_per_blob_gas.unwrap_or_default(),
                 access_list: value
                     .access_list
@@ -4002,7 +5478,7 @@ mod serde_impl {
                 gas: Some(value.gas_limit),
                 value: value.value,
                 input: value.data.clone(),
-                gas_price: U256::from(value.max_fee_per_gas),
+                gas_price: value.max_fee_per_gas,
                 max_priority_fee_per_gas: Some(value.max_priority_fee_per_gas),
                 max_fee_per_gas: Some(value.max_fee_per_gas),
                 max_fee_per_blob_gas: None,
@@ -4042,11 +5518,7 @@ mod serde_impl {
                 chain_id: value.chain_id.unwrap_or_default(),
                 nonce: value.nonce.unwrap_or_default(),
                 max_priority_fee_per_gas: value.max_priority_fee_per_gas.unwrap_or_default(),
-                max_fee_per_gas: value.max_fee_per_gas.unwrap_or(
-                    u64::try_from(value.gas_price).map_err(|_| {
-                        GenericTransactionError::InvalidField("gas_price overflows u64".to_owned())
-                    })?,
-                ),
+                max_fee_per_gas: value.max_fee_per_gas.unwrap_or(value.gas_price),
                 gas_limit: value.gas.unwrap_or_default(),
                 to,
                 value: value.value,
@@ -4077,8 +5549,8 @@ mod serde_impl {
                 value: value.value,
                 input: value.data.clone(),
                 gas_price: U256::from(value.max_fee_per_gas),
-                max_priority_fee_per_gas: Some(value.max_priority_fee_per_gas),
-                max_fee_per_gas: Some(value.max_fee_per_gas),
+                max_priority_fee_per_gas: Some(U256::from(value.max_priority_fee_per_gas)),
+                max_fee_per_gas: Some(U256::from(value.max_fee_per_gas)),
                 max_fee_per_blob_gas: None,
                 access_list: value
                     .access_list
@@ -4096,6 +5568,12 @@ mod serde_impl {
         }
     }
 
+    /// Narrows a fee to the u64 that the L2 transaction types store.
+    fn fee_to_u64(value: U256, field: &str) -> Result<u64, GenericTransactionError> {
+        u64::try_from(value)
+            .map_err(|_| GenericTransactionError::InvalidField(format!("{field} overflows u64")))
+    }
+
     impl TryFrom<GenericTransaction> for PrivilegedL2Transaction {
         type Error = GenericTransactionError;
 
@@ -4109,12 +5587,14 @@ mod serde_impl {
                 gas_limit: value.gas.unwrap_or_default(),
                 value: value.value,
                 data: value.input.clone(),
-                max_priority_fee_per_gas: value.max_priority_fee_per_gas.unwrap_or_default(),
-                max_fee_per_gas: value.max_fee_per_gas.unwrap_or(
-                    u64::try_from(value.gas_price).map_err(|_| {
-                        GenericTransactionError::InvalidField("gas_price overflows u64".to_owned())
-                    })?,
-                ),
+                max_priority_fee_per_gas: fee_to_u64(
+                    value.max_priority_fee_per_gas.unwrap_or_default(),
+                    "max_priority_fee_per_gas",
+                )?,
+                max_fee_per_gas: fee_to_u64(
+                    value.max_fee_per_gas.unwrap_or(value.gas_price),
+                    "max_fee_per_gas",
+                )?,
                 access_list: value
                     .access_list
                     .into_iter()
@@ -4137,8 +5617,8 @@ mod serde_impl {
                 value: value.value,
                 input: value.data.clone(),
                 gas_price: U256::from(value.max_fee_per_gas),
-                max_priority_fee_per_gas: Some(value.max_priority_fee_per_gas),
-                max_fee_per_gas: Some(value.max_fee_per_gas),
+                max_priority_fee_per_gas: Some(U256::from(value.max_priority_fee_per_gas)),
+                max_fee_per_gas: Some(U256::from(value.max_fee_per_gas)),
                 max_fee_per_blob_gas: None,
                 access_list: value
                     .access_list
@@ -4170,12 +5650,14 @@ mod serde_impl {
                 gas_limit: value.gas.unwrap_or_default(),
                 value: value.value,
                 data: value.input.clone(),
-                max_priority_fee_per_gas: value.max_priority_fee_per_gas.unwrap_or_default(),
-                max_fee_per_gas: value.max_fee_per_gas.unwrap_or(
-                    u64::try_from(value.gas_price).map_err(|_| {
-                        GenericTransactionError::InvalidField("gas_price overflows u64".to_owned())
-                    })?,
-                ),
+                max_priority_fee_per_gas: fee_to_u64(
+                    value.max_priority_fee_per_gas.unwrap_or_default(),
+                    "max_priority_fee_per_gas",
+                )?,
+                max_fee_per_gas: fee_to_u64(
+                    value.max_fee_per_gas.unwrap_or(value.gas_price),
+                    "max_fee_per_gas",
+                )?,
                 access_list: value
                     .access_list
                     .into_iter()
@@ -4274,8 +5756,8 @@ mod serde_impl {
                 gas: Some(value.max_gas()),
                 value: U256::zero(),
                 gas_price: value.max_fee_per_gas.into(),
-                max_priority_fee_per_gas: Some(value.max_priority_fee_per_gas),
-                max_fee_per_gas: Some(value.max_fee_per_gas),
+                max_priority_fee_per_gas: Some(U256::from(value.max_priority_fee_per_gas)),
+                max_fee_per_gas: Some(U256::from(value.max_fee_per_gas)),
                 max_fee_per_blob_gas: if value.blob_versioned_hashes.is_empty() {
                     None
                 } else {
@@ -4642,8 +6124,8 @@ mod tests {
         let tx = EIP1559Transaction::decode(&encoded_tx_bytes).unwrap();
         let expected_tx = EIP1559Transaction {
             nonce: 0,
-            max_fee_per_gas: 78,
-            max_priority_fee_per_gas: 17,
+            max_fee_per_gas: U256::from(78u64),
+            max_priority_fee_per_gas: U256::from(17u64),
             to: TxKind::Call(Address::from_slice(
                 &hex::decode("6177843db3138ae69679A54b95cf345ED759450d").unwrap(),
             )),
@@ -4666,6 +6148,281 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(tx, expected_tx);
+    }
+
+    // Vectors from an independent RLP encoder: chain 1, nonce 0, gas 21000, to 0x11..11, value 0.
+    // A fee of 2^64 encodes as the 9-byte string 0x89 01 00 00 00 00 00 00 00 00.
+    fn two_pow_64() -> U256 {
+        U256::from(u64::MAX) + 1
+    }
+
+    fn assert_canonical_fee_caps(encoded_hex: &str, fee_cap: U256, tip_cap: U256) {
+        let encoded = hex::decode(encoded_hex).unwrap();
+        // A uint256 fee above u64 decodes.
+        let tx = Transaction::decode_canonical(&encoded).unwrap();
+        // Re-encoding gives the same canonical bytes, so the hash is unchanged.
+        assert_eq!(tx.encode_canonical_to_vec(), encoded);
+        // The fee accessors return the full value, not a truncated one.
+        assert_eq!(tx.gas_fee_cap(), fee_cap);
+        assert_eq!(tx.gas_tip_cap(), tip_cap);
+        assert_eq!(tx.max_fee_per_gas(), Some(fee_cap));
+        assert_eq!(tx.max_priority_fee(), Some(tip_cap));
+    }
+
+    #[test]
+    fn eip1559_fee_cap_of_2_pow_64_round_trips() {
+        // Fixture state: tip 1, fee cap 2^64.
+        assert_canonical_fee_caps(
+            "02eb018001890100000000000000008252089411111111111111111111111111111111111111118080c0800101",
+            two_pow_64(),
+            U256::one(),
+        );
+    }
+
+    #[test]
+    fn eip1559_tip_cap_of_2_pow_64_round_trips() {
+        // Fixture state: tip 2^64, fee cap 2^64.
+        assert_canonical_fee_caps(
+            "02f4018089010000000000000000890100000000000000008252089411111111111111111111111111111111111111118080c0800101",
+            two_pow_64(),
+            two_pow_64(),
+        );
+    }
+
+    #[test]
+    fn eip4844_fee_cap_of_2_pow_64_round_trips() {
+        // Fixture state: tip 1, fee cap 2^64, blob fee cap 1, one versioned hash 0x01 00..00.
+        assert_canonical_fee_caps(
+            "03f84e018001890100000000000000008252089411111111111111111111111111111111111111118080c001e1a00100000000000000000000000000000000000000000000000000000000000000800101",
+            two_pow_64(),
+            U256::one(),
+        );
+    }
+
+    #[test]
+    fn eip4844_tip_cap_of_2_pow_64_round_trips() {
+        // Fixture state: tip 2^64, fee cap 2^64, blob fee cap 1, one versioned hash 0x01 00..00.
+        assert_canonical_fee_caps(
+            "03f857018089010000000000000000890100000000000000008252089411111111111111111111111111111111111111118080c001e1a00100000000000000000000000000000000000000000000000000000000000000800101",
+            two_pow_64(),
+            two_pow_64(),
+        );
+    }
+
+    #[test]
+    fn eip7702_fee_cap_of_2_pow_64_round_trips() {
+        // Fixture state: tip 1, fee cap 2^64, one authorization (chain 1, 0x11..11, nonce 0).
+        assert_canonical_fee_caps(
+            "04f847018001890100000000000000008252089411111111111111111111111111111111111111118080c0dbda0194111111111111111111111111111111111111111180800101800101",
+            two_pow_64(),
+            U256::one(),
+        );
+    }
+
+    #[test]
+    fn eip7702_tip_cap_of_2_pow_64_round_trips() {
+        // Fixture state: tip 2^64, fee cap 2^64, one authorization (chain 1, 0x11..11, nonce 0).
+        assert_canonical_fee_caps(
+            "04f850018089010000000000000000890100000000000000008252089411111111111111111111111111111111111111118080c0dbda0194111111111111111111111111111111111111111180800101800101",
+            two_pow_64(),
+            two_pow_64(),
+        );
+    }
+
+    #[test]
+    fn eip1559_fee_cap_with_leading_zero_is_rejected() {
+        // Mutation: the fee cap 2^64 is written as 0x8a 00 01 00..00, a 10-byte string with a leading zero.
+        let encoded = hex::decode(
+            "02ec0180018a000100000000000000008252089411111111111111111111111111111111111111118080c0800101",
+        )
+        .unwrap();
+        // Expected outcome: the non-canonical integer is rejected as malformed.
+        let expected = RLPDecodeError::Custom(format!(
+            "Error decoding field 'max_fee_per_gas' of type {}: MalformedData",
+            core::any::type_name::<U256>()
+        ));
+        assert_eq!(Transaction::decode_canonical(&encoded), Err(expected));
+    }
+
+    #[test]
+    fn eip1559_json_fee_cap_of_2_pow_64_round_trips() {
+        // Fixture state: tip 1 and fee cap 2^64 = 0x10000000000000000 as JSON quantities.
+        let json = r#"{
+            "type":"0x2", "chainId":"0x1", "nonce":"0x0", "gas":"0x5208",
+            "maxPriorityFeePerGas":"0x1", "maxFeePerGas":"0x10000000000000000",
+            "to":"0x1111111111111111111111111111111111111111", "value":"0x0", "input":"0x",
+            "accessList":[], "yParity":"0x0", "r":"0x1", "s":"0x1"
+        }"#;
+        let tx: Transaction = serde_json::from_str(json).unwrap();
+        // Expected outcome: both quantities come back out unchanged.
+        let emitted = serde_json::to_value(&tx).unwrap();
+        assert_eq!(emitted["maxFeePerGas"], "0x10000000000000000");
+        assert_eq!(emitted["maxPriorityFeePerGas"], "0x1");
+    }
+
+    #[test]
+    fn generic_json_fee_caps_of_2_pow_64_convert_to_eip1559() {
+        // Fixture state: an eth_call style request with tip and fee cap both 2^64.
+        let json = r#"{
+            "type":"0x2", "to":"0x1111111111111111111111111111111111111111",
+            "maxPriorityFeePerGas":"0x10000000000000000", "maxFeePerGas":"0x10000000000000000"
+        }"#;
+        let generic: GenericTransaction = serde_json::from_str(json).unwrap();
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction::try_from(generic).unwrap());
+        // Expected outcome: the typed transaction carries both caps in full.
+        let emitted = serde_json::to_value(&tx).unwrap();
+        assert_eq!(emitted["maxFeePerGas"], "0x10000000000000000");
+        assert_eq!(emitted["maxPriorityFeePerGas"], "0x10000000000000000");
+    }
+
+    #[test]
+    fn generic_json_fee_caps_accept_integers_and_treat_an_empty_string_as_absent() {
+        let fees = |tip: &str, cap: &str| {
+            serde_json::from_str::<GenericTransaction>(&format!(
+                r#"{{"to":"0x1111111111111111111111111111111111111111","maxPriorityFeePerGas":{tip},"maxFeePerGas":{cap}}}"#
+            ))
+            .map(|tx| (tx.max_priority_fee_per_gas, tx.max_fee_per_gas))
+            .ok()
+        };
+        let fee = |value: u64| Some(U256::from(value));
+        assert_eq!(
+            fees("1", "30000000000"),
+            Some((fee(1), fee(30_000_000_000)))
+        );
+        assert_eq!(
+            fees("0", "18446744073709551615"),
+            Some((fee(0), fee(u64::MAX)))
+        );
+        assert_eq!(fees(r#""0x1""#, r#""0x14""#), Some((fee(1), fee(20))));
+        assert_eq!(fees(r#""""#, r#""""#), Some((None, None)));
+        assert_eq!(fees("null", "null"), Some((None, None)));
+        // Not an exact quantity: a negative or fractional number, an integer that JSON
+        // numbers do not hold exactly, no digits, other characters, and 257 bits. Nor are
+        // the other JSON types, which must not read as an absent fee.
+        for invalid in [
+            "-1",
+            "1.5",
+            "18446744073709551616",
+            r#""0x""#,
+            r#""0xzz""#,
+            r#""0x10000000000000000000000000000000000000000000000000000000000000000""#,
+            "true",
+            "false",
+            "[]",
+            r#"["0x1"]"#,
+            "{}",
+            r#"{"fee":"0x1"}"#,
+        ] {
+            assert_eq!(fees(invalid, "null"), None, "tip {invalid}");
+            assert_eq!(fees("null", invalid), None, "cap {invalid}");
+        }
+    }
+
+    #[test]
+    fn eip1559_signed_with_fee_caps_of_2_pow_64_recovers_its_sender() {
+        // Fixture state: tip = cap = 2^64, signed with eth-account by key 0x45a9..f2d8.
+        let encoded = hex::decode(
+            "02f874018089010000000000000000890100000000000000008252089411111111111111111111111111111111111111118080c001a006ccf7febd7372e3ad70bad765ee94af39a86b05bf4a412db1e7f51308d6b2b8a0672ff95d0feda38697cbfe2869b390bfbdfd8ebc1b7f7f60af608286f6bcadd6",
+        )
+        .unwrap();
+        let tx = Transaction::decode_canonical(&encoded).unwrap();
+        // The payload a signer hashes commits to both 9-byte fees; the hash is eth-account's.
+        let mut payload = vec![0x02];
+        payload.extend(tx.encode_payload_to_vec());
+        assert_eq!(
+            H256(NativeCrypto.keccak256(&payload)),
+            H256::from_str("0x6b9c0bb108f8094577e425459b066c8c61d695d7aaddaadf486243ae2a7cf886")
+                .unwrap()
+        );
+        // Recovery hashes the same payload, so a truncated fee recovers another address.
+        assert_eq!(
+            tx.sender(&NativeCrypto).unwrap(),
+            Address::from_str("0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b").unwrap()
+        );
+        assert_eq!(
+            tx.hash(&NativeCrypto),
+            H256::from_str("0x9bd67a41026663ab49c167a237e4f59e5b6fdf7350fe2a67f6180b54d0a8f287")
+                .unwrap()
+        );
+        assert_eq!(tx.encode_canonical_to_vec(), encoded);
+    }
+
+    #[test]
+    fn eip1559_fee_cap_of_2_pow_256_minus_1_round_trips() {
+        // Fixture state: tip 1, fee cap 2^256 - 1, the 32-byte string 0xa0 ff..ff.
+        assert_canonical_fee_caps(
+            "02f842018001a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff8252089411111111111111111111111111111111111111118080c0800101",
+            U256::MAX,
+            U256::one(),
+        );
+    }
+
+    #[test]
+    fn eip1559_fee_cap_of_33_bytes_is_rejected() {
+        // Mutation: the fee cap is the 33-byte string 0xa1 01 00..00, which is 2^256.
+        let encoded = hex::decode(
+            "02f843018001a10100000000000000000000000000000000000000000000000000000000000000008252089411111111111111111111111111111111111111118080c0800101",
+        )
+        .unwrap();
+        // Expected outcome: a uint256 holds at most 32 bytes.
+        let expected = RLPDecodeError::Custom(format!(
+            "Error decoding field 'max_fee_per_gas' of type {}: InvalidLength",
+            core::any::type_name::<U256>()
+        ));
+        assert_eq!(Transaction::decode_canonical(&encoded), Err(expected));
+    }
+
+    // An eth_call request of the given L2 type with one fee field set to 2^64.
+    fn generic_l2_request(
+        r#type: TxType,
+        tip: Option<U256>,
+        cap: Option<U256>,
+    ) -> GenericTransaction {
+        GenericTransaction {
+            r#type,
+            max_priority_fee_per_gas: tip,
+            max_fee_per_gas: cap,
+            fee_token: Some(Address::repeat_byte(0xfe)),
+            ..Default::default()
+        }
+    }
+
+    fn assert_overflows_u64(result: Result<(), GenericTransactionError>, field: &str) {
+        match result {
+            Err(GenericTransactionError::InvalidField(message)) => {
+                assert_eq!(message, format!("{field} overflows u64"))
+            }
+            other => panic!("expected {field} to overflow u64, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn privileged_l2_request_with_fee_of_2_pow_64_is_rejected() {
+        // Invariant: the L2 types store u64 fees, so a wider fee is an error, never a truncation.
+        let cap = generic_l2_request(TxType::Privileged, None, Some(two_pow_64()));
+        assert_overflows_u64(
+            PrivilegedL2Transaction::try_from(cap).map(|_| ()),
+            "max_fee_per_gas",
+        );
+        let tip = generic_l2_request(TxType::Privileged, Some(two_pow_64()), None);
+        assert_overflows_u64(
+            PrivilegedL2Transaction::try_from(tip).map(|_| ()),
+            "max_priority_fee_per_gas",
+        );
+    }
+
+    #[test]
+    fn fee_token_request_with_fee_of_2_pow_64_is_rejected() {
+        let cap = generic_l2_request(TxType::FeeToken, None, Some(two_pow_64()));
+        assert_overflows_u64(
+            FeeTokenTransaction::try_from(cap).map(|_| ()),
+            "max_fee_per_gas",
+        );
+        let tip = generic_l2_request(TxType::FeeToken, Some(two_pow_64()), None);
+        assert_overflows_u64(
+            FeeTokenTransaction::try_from(tip).map(|_| ()),
+            "max_priority_fee_per_gas",
+        );
     }
 
     #[test]
@@ -4861,8 +6618,8 @@ mod tests {
             to: Address::from_slice(
                 &hex::decode("6177843db3138ae69679A54b95cf345ED759450d").unwrap(),
             ),
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(1u64),
             max_fee_per_blob_gas: U256::from(0x03),
             gas: 0x5208,
             value: U256::from(0x01),
@@ -4892,8 +6649,8 @@ mod tests {
         let eip1559 = EIP1559Transaction {
             chain_id: 65536999,
             nonce: 1,
-            max_priority_fee_per_gas: 1000,
-            max_fee_per_gas: 2000,
+            max_priority_fee_per_gas: U256::from(1000u64),
+            max_fee_per_gas: U256::from(2000u64),
             gas_limit: 21000,
             to: TxKind::Call(H160::from_str("0x000a52D537c4150ec274dcE3962a0d179B7E71B0").unwrap()),
             value: U256::from(100000),
@@ -4925,8 +6682,8 @@ mod tests {
         let eip7702 = EIP7702Transaction {
             chain_id: 65536999,
             nonce: 1,
-            max_priority_fee_per_gas: 1000,
-            max_fee_per_gas: 2000,
+            max_priority_fee_per_gas: U256::from(1000u64),
+            max_fee_per_gas: U256::from(2000u64),
             gas_limit: 21000,
             to: Address::from_str("0x000a52D537c4150ec274dcE3962a0d179B7E71B0").unwrap(),
             value: U256::from(100000),
@@ -5142,6 +6899,50 @@ mod tests {
     fn test_eip1559_simple_transfer_size() {
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction::default());
         assert_eq!(tx.encode_to_vec().len(), EIP1559_DEFAULT_SERIALIZED_LENGTH);
+    }
+
+    #[test]
+    fn rlp_encode_and_length_ignore_stale_cached_canonical_bytes() {
+        use crate::types::BlockBody;
+
+        let eip1559 = EIP1559Transaction {
+            chain_id: 1,
+            nonce: 7,
+            max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+            max_fee_per_gas: U256::from(30_000_000_000u64),
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::repeat_byte(0x42)),
+            value: U256::from(12345),
+            data: Bytes::from(vec![0xab; 100]),
+            signature_r: U256::from(1),
+            signature_s: U256::from(2),
+            ..Default::default()
+        };
+        // Populate `cached_canonical` with deliberately stale bytes of a completely different length.
+        let _ = eip1559.cached_canonical.set(vec![0xff; 999]);
+        let tx = Transaction::EIP1559Transaction(eip1559);
+
+        let encoded = tx.encode_to_vec();
+        assert_eq!(
+            encoded.len(),
+            tx.length(),
+            "encoded byte length must always equal RLPEncode::length even with stale cached_canonical"
+        );
+        let decoded = Transaction::decode(&encoded).expect("transaction RLP decodes cleanly");
+        assert_eq!(decoded, tx);
+
+        // Verify `Vec<Transaction>` inside `BlockBody` encodes valid RLP with matching list length
+        // and round-trips cleanly.
+        let body = BlockBody {
+            transactions: vec![tx],
+            ommers: vec![],
+            withdrawals: Some(vec![]),
+        };
+        let encoded_body = body.encode_to_vec();
+        assert_eq!(encoded_body.len(), body.length());
+        let decoded_body =
+            BlockBody::decode(&encoded_body).expect("block body RLP round-trips cleanly");
+        assert_eq!(decoded_body, body);
     }
 
     // ── Frame Transaction (EIP-8141) tests ──
@@ -5368,8 +7169,8 @@ mod tests {
         assert_eq!(tx.data(), &Bytes::new());
         assert!(tx.access_list().is_empty());
         assert!(tx.authorization_list().is_none());
-        assert_eq!(tx.max_priority_fee(), Some(1_000_000_000));
-        assert_eq!(tx.max_fee_per_gas(), Some(30_000_000_000));
+        assert_eq!(tx.max_priority_fee(), Some(U256::from(1_000_000_000u64)));
+        assert_eq!(tx.max_fee_per_gas(), Some(U256::from(30_000_000_000u64)));
         assert_eq!(tx.max_fee_per_blob_gas(), None); // no blobs
         assert!(!tx.is_contract_creation());
         // sender returns explicit sender, no ECDSA
@@ -5746,6 +7547,68 @@ mod tests {
         assert_eq!(decoded.nonce, tx.nonce);
     }
 
+    /// Decodes a frame transaction with the encoded lists `frames` and `signatures`.
+    fn decode_frame_tx_with(
+        frames: &[u8],
+        signatures: &[u8],
+    ) -> Result<FrameTransaction, RLPDecodeError> {
+        let mut buf = Vec::new();
+        Encoder::new(&mut buf)
+            .encode_field(&1u64)
+            .encode_field(&0u64)
+            .encode_field(&Address::repeat_byte(1))
+            .encode_raw(frames)
+            .encode_raw(signatures)
+            .encode_field(&0u64)
+            .encode_field(&0u64)
+            .encode_field(&U256::zero())
+            .encode_field(&Vec::<H256>::new())
+            .finish();
+        FrameTransaction::decode(&buf)
+    }
+
+    /// The length of the list limits how many signatures it may have. More items than that are
+    /// refused by their number, before the first is found not to be a signature.
+    #[test]
+    fn more_items_than_signatures_fit_in_a_list_are_refused_before_decoding_them() {
+        let shortest = FrameSignature::default();
+        assert_eq!(shortest.length(), MIN_ENCODED_FRAME_SIGNATURE_LEN);
+        for count in [0, 1, 1_000] {
+            let signatures = vec![shortest.clone(); count];
+            let decoded = decode_frame_tx_with(&[0xc0], &signatures.encode_to_vec()).unwrap();
+            assert_eq!(decoded.signatures, signatures);
+        }
+        let mut one_byte_items = Vec::new();
+        Encoder::new(&mut one_byte_items)
+            .encode_raw(&[0xc0; 500])
+            .finish();
+        let error = decode_frame_tx_with(&[0xc0], &one_byte_items).unwrap_err();
+        let expected = "'signatures' exceeded maximum 100";
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
+    /// A list of more frames than a transaction may have is refused before any is decoded, here
+    /// before the one that is not a frame. An empty one is for the static validation to refuse.
+    #[test]
+    fn frame_transaction_with_too_many_frames_does_not_decode() {
+        let with_frames = |frames: Vec<u8>| decode_frame_tx_with(&frames, &[0xc0]);
+        let frame = Frame::default();
+        for count in [0, 1, FRAME_TX_MAX_FRAMES] {
+            let decoded = with_frames(vec![frame.clone(); count].encode_to_vec()).unwrap();
+            assert_eq!(decoded.frames.len(), count);
+        }
+        let mut frames = Vec::new();
+        let mut encoder = Encoder::new(&mut frames);
+        for _ in 0..FRAME_TX_MAX_FRAMES {
+            encoder = encoder.encode_field(&frame);
+        }
+        encoder.encode_field(&1u64).finish();
+        assert_eq!(
+            with_frames(frames).unwrap_err().to_string(),
+            "Frame count must be between 1 and 64"
+        );
+    }
+
     #[test]
     fn p2p_frame_transaction_rlp_roundtrip() {
         // A frame tx (EIP-8141) must survive a full P2PTransaction RLP
@@ -5957,7 +7820,7 @@ mod tests {
         let blob_count: usize = 1;
 
         let tx = Transaction::EIP4844Transaction(EIP4844Transaction {
-            max_fee_per_gas,
+            max_fee_per_gas: U256::from(max_fee_per_gas),
             gas,
             value,
             max_fee_per_blob_gas,
@@ -5976,5 +7839,247 @@ mod tests {
             got, expected,
             "blob-gas term missing from cost_without_base_fee() for EIP-4844"
         );
+    }
+
+    #[test]
+    fn cost_above_256_bits_is_none_and_not_u256_max() {
+        // `cap * gas + value` is exactly U256::MAX: the largest cost there is.
+        let largest = EIP1559Transaction {
+            max_fee_per_gas: U256::MAX / 2,
+            gas_limit: 2,
+            value: U256::one(),
+            ..Default::default()
+        };
+        let cost =
+            |tx: EIP1559Transaction| Transaction::EIP1559Transaction(tx).cost_without_base_fee();
+        assert_eq!(cost(largest.clone()), Some(U256::MAX));
+        // One wei more overflows the sum, and one more unit of gas the product.
+        assert_eq!(
+            cost(EIP1559Transaction {
+                value: U256::from(2),
+                ..largest.clone()
+            }),
+            None
+        );
+        assert_eq!(
+            cost(EIP1559Transaction {
+                gas_limit: 3,
+                value: U256::zero(),
+                ..largest
+            }),
+            None
+        );
+
+        // The same for the blob fee: its product, and its sum with the rest of the cost.
+        let blob_tx = |max_fee_per_blob_gas, value| {
+            Transaction::EIP4844Transaction(EIP4844Transaction {
+                max_fee_per_blob_gas,
+                value,
+                blob_versioned_hashes: vec![H256::zero()],
+                ..Default::default()
+            })
+            .cost_without_base_fee()
+        };
+        // Blob gas is 2^17, so a cap of 2^239 costs 2^256.
+        let half = U256::one() << 238;
+        assert_eq!(blob_tx(half, U256::zero()), Some(U256::one() << 255));
+        assert_eq!(blob_tx(half * 2, U256::zero()), None);
+        assert_eq!(blob_tx(half, U256::one() << 255), None);
+    }
+
+    #[test]
+    fn wrapped_eip4844_length_matches_canonical_encoding() {
+        use crate::types::BYTES_PER_BLOB;
+
+        let empty_bundle = BlobsBundle::default();
+        let one_blob_v0 = BlobsBundle {
+            blobs: vec![[0x11; BYTES_PER_BLOB]],
+            commitments: vec![[0x22; 48]],
+            proofs: vec![[0x33; 48]],
+            version: 0,
+        };
+        let two_blobs_v1 = BlobsBundle {
+            blobs: vec![[0xaa; BYTES_PER_BLOB]; 2],
+            commitments: vec![[0xbb; 48]; 2],
+            proofs: vec![[0xcc; 48]; 256],
+            version: 1,
+        };
+
+        let cases = [
+            (None, empty_bundle.clone()),
+            (Some(0), empty_bundle.clone()),
+            (Some(1), empty_bundle.clone()),
+            (Some(128), empty_bundle),
+            (None, one_blob_v0),
+            (Some(1), two_blobs_v1.clone()),
+            (Some(128), two_blobs_v1),
+        ];
+
+        for (wrapper_version, blobs_bundle) in cases {
+            let tx = EIP4844Transaction {
+                nonce: 7,
+                gas: 21_000,
+                blob_versioned_hashes: vec![
+                    H256::from_low_u64_be(1);
+                    blobs_bundle.commitments.len()
+                ],
+                ..Default::default()
+            };
+            let sidecar_len =
+                wrapped_eip4844_sidecar_fields_rlp_len(wrapper_version, &blobs_bundle);
+            let canonical_from_fields =
+                wrapped_eip4844_canonical_len_from_sidecar_fields(&tx, sidecar_len);
+            let wrapped = WrappedEIP4844Transaction {
+                tx,
+                wrapper_version,
+                blobs_bundle,
+            };
+            let encoded_rlp = wrapped.encode_to_vec();
+            assert_eq!(wrapped.length(), encoded_rlp.len());
+            let p2p_tx = P2PTransaction::EIP4844TransactionWithBlobs(wrapped);
+            let canonical_encoded = p2p_tx.encode_canonical_to_vec();
+            assert_eq!(p2p_tx.encode_canonical_len(), canonical_encoded.len());
+            assert_eq!(canonical_from_fields, canonical_encoded.len());
+        }
+    }
+
+    #[cfg(not(target_os = "zkvm"))]
+    #[test]
+    fn test_verified_signer_record_batch_refresh_restores_protected_entries() {
+        let mut records = Vec::new();
+        for i in 0u64..8 {
+            let mut hash_bytes = [0u8; 32];
+            hash_bytes[..8]
+                .copy_from_slice(&0xfeed_0000_0000_0000u64.wrapping_add(i).to_be_bytes());
+            hash_bytes[24..].copy_from_slice(&0xcafe_babe_1234_5678u64.to_be_bytes());
+            let tx_hash = H256::from(hash_bytes);
+            let sender = Address::from_low_u64_be(0x9000 + i);
+            records.push(VerifiedSignerRecord { tx_hash, sender });
+        }
+
+        // First insert via batch refresh, then explicitly evict the first record from its shard's
+        // protected LRU and verify that a second batch refresh restores it cleanly.
+        VerifiedSignerRecord::refresh_batch_in_global_cache(records.iter());
+        let evicted = records[0];
+        {
+            let shard = signer_cache_shard(&evicted.tx_hash);
+            let mut cache = shard.lock().unwrap();
+            assert_eq!(cache.protected.pop(&evicted.tx_hash), Some(evicted.sender));
+            assert!(cache.protected.get(&evicted.tx_hash).is_none());
+        }
+
+        VerifiedSignerRecord::refresh_batch_in_global_cache(records.iter());
+
+        for rec in &records {
+            let shard = signer_cache_shard(&rec.tx_hash);
+            let mut cache = shard.lock().unwrap();
+            assert_eq!(
+                cache.protected.get(&rec.tx_hash).copied(),
+                Some(rec.sender),
+                "batch refresh must restore every verified record into its shard's protected tier"
+            );
+        }
+    }
+
+    #[cfg(all(not(target_os = "zkvm"), feature = "secp256k1"))]
+    #[test]
+    fn test_sender_and_hash_concurrent_lock_free_recovery_parity() {
+        let secret = secp256k1::SecretKey::from_byte_array(&[0x37; 32]).unwrap();
+        let mut legacy = LegacyTransaction {
+            nonce: 42,
+            gas_price: U256::from(2_000_000_000u64),
+            gas: 21_000,
+            to: TxKind::Call(Address::repeat_byte(0xab)),
+            value: U256::from(1234u64),
+            v: U256::from(37u64), // chain_id = 1
+            ..Default::default()
+        };
+        let (payload, _) = Transaction::LegacyTransaction(legacy.clone())
+            .signing_payload()
+            .unwrap()
+            .unwrap();
+        let msg = secp256k1::Message::from_digest(NativeCrypto.keccak256(&payload));
+        let (recovery_id, signature) = secp256k1::SECP256K1
+            .sign_ecdsa_recoverable(&msg, &secret)
+            .serialize_compact();
+        legacy.r = U256::from_big_endian(&signature[..32]);
+        legacy.s = U256::from_big_endian(&signature[32..]);
+        legacy.v += U256::from(i32::from(recovery_id));
+        let tx = std::sync::Arc::new(Transaction::LegacyTransaction(legacy));
+
+        assert!(tx.cached_sender().is_none());
+        let expected_sender = tx.compute_sender(&NativeCrypto).unwrap();
+        let expected_hash = tx.compute_hash(&NativeCrypto);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let tx = std::sync::Arc::clone(&tx);
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let sender = tx.sender(&NativeCrypto).unwrap();
+                    let hash = tx.hash(&NativeCrypto);
+                    (sender, hash)
+                })
+            })
+            .collect();
+
+        for h in handles {
+            let (sender, hash) = h.join().unwrap();
+            assert_eq!(sender, expected_sender);
+            assert_eq!(hash, expected_hash);
+        }
+        assert_eq!(tx.cached_sender(), Some(expected_sender));
+    }
+
+    #[cfg(all(not(target_os = "zkvm"), feature = "secp256k1"))]
+    #[test]
+    fn test_verified_hash_caches_sealed_digest_and_invalidates_on_mutation() {
+        let secret = secp256k1::SecretKey::from_byte_array(&[0x49; 32]).unwrap();
+        let mut legacy = LegacyTransaction {
+            nonce: 7,
+            gas_price: U256::from(2_000_000_000u64),
+            gas: 21_000,
+            to: TxKind::Call(Address::repeat_byte(0xcd)),
+            value: U256::from(555u64),
+            v: U256::from(37u64),
+            ..Default::default()
+        };
+        let (payload, _) = Transaction::LegacyTransaction(legacy.clone())
+            .signing_payload()
+            .unwrap()
+            .unwrap();
+        let msg = secp256k1::Message::from_digest(NativeCrypto.keccak256(&payload));
+        let (recovery_id, signature) = secp256k1::SECP256K1
+            .sign_ecdsa_recoverable(&msg, &secret)
+            .serialize_compact();
+        legacy.r = U256::from_big_endian(&signature[..32]);
+        legacy.s = U256::from_big_endian(&signature[32..]);
+        legacy.v += U256::from(i32::from(recovery_id));
+
+        let mut tx = Transaction::LegacyTransaction(legacy);
+        assert!(tx.verified_decoded_hash().is_none());
+
+        // Calling `sender` populates the probationary tier and seeds `verified_digest` so
+        // `refresh_global_signer_cache` promotes in O(1) without re-encoding.
+        let sender = tx.sender(&NativeCrypto).unwrap();
+        let h1 = tx.verified_decoded_hash().expect("verified_digest seeded");
+        assert_eq!(h1, tx.compute_verified_hash(&NativeCrypto));
+        tx.refresh_global_signer_cache(&NativeCrypto);
+        {
+            let shard = signer_cache_shard(&h1);
+            let mut cache = shard.lock().unwrap();
+            assert_eq!(cache.protected.get(&h1).copied(), Some(sender));
+        }
+
+        // Mutating any canonical field invalidates the sealed snapshot and recomputes fresh hash.
+        if let Transaction::LegacyTransaction(inner) = &mut tx {
+            inner.nonce = 8;
+        }
+        assert!(tx.verified_decoded_hash().is_none());
+        let h2 = tx.verified_hash(&NativeCrypto);
+        assert_ne!(h2, h1);
+        assert_eq!(h2, tx.compute_verified_hash(&NativeCrypto));
     }
 }

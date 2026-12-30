@@ -4,17 +4,20 @@ use ethrex_common::{
     Address, H256, U256,
     constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH},
     types::{
-        AccountState, AccountUpdate, BlockHash, BlockHeader, BlockNumber, ChainConfig, Code,
-        CodeMetadata,
+        AccountInfo, AccountState, AccountUpdate, BlockHash, BlockHeader, BlockNumber, ChainConfig,
+        Code, CodeMetadata,
     },
 };
 use ethrex_crypto::keccak::keccak_hash;
-use ethrex_storage::Store;
-use ethrex_vm::{EvmError, PrecompileMoves, VmDatabase};
+use ethrex_storage::{StateView, Store};
+use ethrex_vm::{EvmError, PrecompileMoves, VmDatabase, system_contracts::HISTORY_STORAGE_ADDRESS};
 use std::{
     cmp::Ordering,
     collections::BTreeMap,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{self, AtomicBool},
+    },
 };
 use tracing::instrument;
 
@@ -38,11 +41,35 @@ pub struct StateOverride {
 impl StateOverride {
     /// True if this override carries no effective change.
     pub fn is_noop(&self) -> bool {
-        self.balance.is_none()
-            && self.nonce.is_none()
-            && self.code.is_none()
-            && matches!(self.storage_mode, StorageMode::None)
-            && self.move_precompile_to.is_none()
+        !self.has_state_write() && self.move_precompile_to.is_none()
+    }
+
+    /// True if this override writes account state: balance, nonce, code or storage.
+    /// `movePrecompileToAddress` alone changes precompile dispatch, not state.
+    pub fn has_state_write(&self) -> bool {
+        self.balance.is_some()
+            || self.nonce.is_some()
+            || self.code.is_some()
+            || self.writes_storage()
+    }
+
+    /// True if this override writes the account's storage, by replacing it (an empty `state`
+    /// still wipes it) or by setting slots over it. An empty `stateDiff` sets nothing.
+    pub fn writes_storage(&self) -> bool {
+        matches!(self.storage_mode, StorageMode::Replace(_))
+            || matches!(&self.storage_mode, StorageMode::Diff(slots) if !slots.is_empty())
+    }
+
+    /// True if only the account's storage trie can tell whether this override leaves it any
+    /// storage: a `stateDiff` that sets slots to zero and none to anything else, which may
+    /// delete the last ones. A `state` leaves exactly its non-zero slots and a `stateDiff`
+    /// with a non-zero slot leaves at least that one, so [`storage_root_after`] is exact in
+    /// emptiness for both.
+    pub fn might_empty_storage(&self) -> bool {
+        matches!(
+            &self.storage_mode,
+            StorageMode::Diff(slots) if !slots.is_empty() && slots.values().all(U256::is_zero)
+        )
     }
 }
 
@@ -284,6 +311,25 @@ fn storage_root_for(has_storage: bool) -> H256 {
     }
 }
 
+/// The `storage_root` to report for an account whose root at `base_root` `update` changed,
+/// without opening its storage trie: the empty-trie root once `removed_storage` resets it,
+/// then [`UNMATERIALISED_STORAGE_ROOT`] if the reset trie is empty and `update` writes a
+/// non-zero slot. Exact in emptiness except one way, and that one over-reports a collision,
+/// the safe direction: a non-empty base root that `update` empties by zeroing every slot is
+/// still reported, as it would take the real trie to tell.
+fn storage_root_after(base_root: H256, update: &AccountUpdate) -> H256 {
+    let root_after_wipe = if update.removed_storage {
+        *EMPTY_TRIE_HASH
+    } else {
+        base_root
+    };
+    if root_after_wipe != *EMPTY_TRIE_HASH {
+        root_after_wipe
+    } else {
+        storage_root_for(update.added_storage.values().any(|v| !v.is_zero()))
+    }
+}
+
 /// `VmDatabase` decorator that layers a finished block replay over the state that replay
 /// started from, so the replay can be read as a database.
 ///
@@ -302,18 +348,50 @@ pub struct ReplayedVmDatabase<Inner> {
     inner: Inner,
     /// Seeded: the replayed call chooses these addresses.
     updates: Arc<SeededHashMap<Address, AccountUpdate>>,
+    /// Bytecode the replay deployed, by code hash: `get_state_transitions` clears the
+    /// replay's own `codes` map, so the updates are the only record of it.
+    codes: Arc<SeededHashMap<H256, Code>>,
 }
 
 impl<Inner> ReplayedVmDatabase<Inner> {
     /// `updates` must carry at most one entry per address, as
     /// `Evm::get_state_transitions` guarantees. A second update for the same address
-    /// overwrites the first rather than merging with it — see `AccountUpdate::merge`
-    /// (`crates/common/types/account_update.rs:38-50`) if a caller needs that instead.
+    /// overwrites the first rather than merging with it; [`Self::extend`] merges.
     pub fn new(inner: Inner, updates: Vec<AccountUpdate>) -> Self {
+        let codes = updates
+            .iter()
+            .filter_map(|update| update.code.as_ref())
+            .map(|code| (code.hash, code.clone()))
+            .collect();
         Self {
             inner,
             updates: Arc::new(updates.into_iter().map(|u| (u.address, u)).collect()),
+            codes: Arc::new(codes),
         }
+    }
+
+    /// Layers `updates`, the changes of one more replayed transaction, over those already
+    /// held, merging each into its address's entry the way [`SimulationOverlay`] merges
+    /// one simulated block into the next. The maps are copied only while another clone of
+    /// this database still shares them, so drop the `Evm` built over the previous state
+    /// before extending.
+    pub fn extend(&mut self, updates: Vec<AccountUpdate>) {
+        let merged = Arc::make_mut(&mut self.updates);
+        for update in updates {
+            if let Some(code) = &update.code {
+                Arc::make_mut(&mut self.codes).insert(code.hash, code.clone());
+            }
+            let entry = merged
+                .entry(update.address)
+                .or_insert_with(|| AccountUpdate::new(update.address));
+            merge_cumulative_update(entry, update);
+        }
+    }
+
+    /// The merged updates, one per address.
+    #[cfg(test)]
+    pub(crate) fn updates_vec(&self) -> Vec<AccountUpdate> {
+        self.updates.values().cloned().collect()
     }
 }
 
@@ -344,20 +422,7 @@ impl<Inner: VmDatabase + Clone> VmDatabase for ReplayedVmDatabase<Inner> {
         // reports non-empty. Detecting that needs the real trie, which this layer
         // deliberately does not open, and over-reporting a collision is the safe
         // direction to be wrong in.
-        let storage_root = |base_root: H256| {
-            let root_after_wipe = if update.removed_storage {
-                *EMPTY_TRIE_HASH
-            } else {
-                base_root
-            };
-            if root_after_wipe != *EMPTY_TRIE_HASH {
-                root_after_wipe
-            } else if update.added_storage.values().any(|v| !v.is_zero()) {
-                UNMATERIALISED_STORAGE_ROOT
-            } else {
-                *EMPTY_TRIE_HASH
-            }
-        };
+        let storage_root = |base_root: H256| storage_root_after(base_root, update);
         // No `info` means a storage-only update: the account itself is unchanged, and an
         // `added_storage` entry alone must never bring an absent account into existence.
         let Some(info) = &update.info else {
@@ -402,15 +467,8 @@ impl<Inner: VmDatabase + Clone> VmDatabase for ReplayedVmDatabase<Inner> {
         if code_hash == *EMPTY_KECCAK_HASH {
             return Ok(Code::default());
         }
-        // `get_state_transitions` clears the replay's `codes` map, so these updates are
-        // the only record of bytecode the replay deployed. Linear scan for the same
-        // reason `OverlaidVmDatabase` does: one block's modified-account set is small.
-        for update in self.updates.values() {
-            if let Some(code) = &update.code
-                && code.hash == code_hash
-            {
-                return Ok(code.clone());
-            }
+        if let Some(code) = self.codes.get(&code_hash) {
+            return Ok(code.clone());
         }
         self.inner.get_account_code(code_hash)
     }
@@ -419,14 +477,10 @@ impl<Inner: VmDatabase + Clone> VmDatabase for ReplayedVmDatabase<Inner> {
         if code_hash == *EMPTY_KECCAK_HASH {
             return Ok(CodeMetadata { length: 0 });
         }
-        for update in self.updates.values() {
-            if let Some(code) = &update.code
-                && code.hash == code_hash
-            {
-                return Ok(CodeMetadata {
-                    length: code.len() as u64,
-                });
-            }
+        if let Some(code) = self.codes.get(&code_hash) {
+            return Ok(CodeMetadata {
+                length: code.len() as u64,
+            });
         }
         self.inner.get_code_metadata(code_hash)
     }
@@ -482,14 +536,21 @@ pub fn synthetic_code(bytecode: Bytes) -> (H256, Code) {
 /// `updates_vec()` onto the base block's trie).
 #[derive(Clone, Debug, Default)]
 pub struct SimulationOverlay {
-    /// Cumulative per-address changes, merged with [`Self::merge_update`].
-    updates: BTreeMap<Address, AccountUpdate>,
+    /// Cumulative per-address changes, merged with [`Self::merge_update`]. Seeded: the
+    /// simulated calls choose these addresses.
+    updates: SeededHashMap<Address, AccountUpdate>,
     /// Bytecode for overridden and simulation-deployed accounts, by code hash.
     codes: SeededHashMap<H256, Code>,
     /// Hashes of previously simulated blocks, for `BLOCKHASH`.
     block_hashes: BTreeMap<BlockNumber, BlockHash>,
     /// Height of the base (real) block the simulation runs on.
     base_block_number: BlockNumber,
+    /// The storage root each account whose storage the simulation changed has at the
+    /// overlay's current state, the empty-trie root for a destroyed one, as recorded by
+    /// [`Self::record_storage_root`] after each state-root computation. An update that
+    /// changes the account's storage drops its root, stale from then on, until the next
+    /// computation records the new one.
+    storage_roots: SeededHashMap<Address, H256>,
 }
 
 impl SimulationOverlay {
@@ -500,49 +561,31 @@ impl SimulationOverlay {
         }
     }
 
-    /// Merge one more [`AccountUpdate`] into the accumulated set.
-    ///
-    /// [`AccountUpdate::merge`] is not usable here: it neither clears
-    /// accumulated `added_storage` on an incoming `removed`/`removed_storage`
-    /// nor handles re-creation over a destroyed account. Re-creation must not
-    /// keep `removed: true` — the trie application
-    /// (`apply_account_updates_from_trie_batch`) short-circuits on `removed`
-    /// and would drop the new `info` — so it is folded into
-    /// `removed_storage: true` + `info` instead.
+    /// Merge one more [`AccountUpdate`] into the accumulated set, as
+    /// [`merge_cumulative_update`] describes.
     pub fn merge_update(&mut self, update: AccountUpdate) {
+        self.merge_update_reporting_clear(update);
+    }
+
+    /// [`Self::merge_update`], reporting whether it cleared the storage accumulated for the
+    /// address: a destruction, a storage reset, or a re-creation over a tombstone. After a
+    /// clear the address's storage is exactly the writes merged since.
+    pub fn merge_update_reporting_clear(&mut self, update: AccountUpdate) -> bool {
         if let (Some(info), Some(code)) = (&update.info, &update.code) {
             self.codes.insert(info.code_hash, code.clone());
+        }
+        if update.removed || update.removed_storage || !update.added_storage.is_empty() {
+            self.storage_roots.remove(&update.address);
         }
         let entry = self
             .updates
             .entry(update.address)
             .or_insert_with(|| AccountUpdate::new(update.address));
-        if update.removed {
-            // Destruction voids everything accumulated for the address.
-            *entry = AccountUpdate::removed(update.address);
-        }
-        if update.removed_storage {
-            entry.added_storage.clear();
-            entry.removed_storage = true;
-        }
-        if let Some(info) = update.info {
-            if entry.removed {
-                // Re-created over a tombstone: the account exists again with
-                // its old storage cleared.
-                entry.removed = false;
-                entry.removed_storage = true;
-                entry.added_storage.clear();
-            }
-            entry.info = Some(info);
-        }
-        if let Some(code) = update.code {
-            entry.code = Some(code);
-        }
-        entry.added_storage.extend(update.added_storage);
+        merge_cumulative_update(entry, update)
     }
 
-    /// Snapshot of the cumulative updates, for state-root computation against
-    /// the base block's trie.
+    /// Snapshot of the cumulative updates, one per address in no particular order, for
+    /// state-root computation against the base block's trie.
     pub fn updates_vec(&self) -> Vec<AccountUpdate> {
         self.updates.values().cloned().collect()
     }
@@ -560,6 +603,111 @@ impl SimulationOverlay {
     pub fn get_update(&self, address: &Address) -> Option<&AccountUpdate> {
         self.updates.get(address)
     }
+
+    /// Records `storage_root`, computed from the state the merged updates give, as the
+    /// storage root of `address` from now on, until an update changes its storage.
+    pub fn record_storage_root(&mut self, address: Address, storage_root: H256) {
+        self.storage_roots.insert(address, storage_root);
+    }
+
+    /// The storage root last recorded for `address`, if any.
+    pub fn storage_root(&self, address: &Address) -> Option<H256> {
+        self.storage_roots.get(address).copied()
+    }
+}
+
+/// Folds `update` into `entry`, everything merged for the same address so far, and
+/// reports whether it cleared the storage accumulated there: a destruction, a storage
+/// reset, or a re-creation over a tombstone. After a clear the address's storage is
+/// exactly the writes merged since.
+///
+/// The result is the state the commit path (`apply_account_updates_from_trie_batch`,
+/// `collapse_account_updates_to_flat`) reaches applying the same updates in order:
+/// - A `removed` update deletes the account whatever else it carries. LEVM emits the
+///   emptied account's `info` and empty `code` along with `removed` for a pre-Cancun
+///   `SELFDESTRUCT` or an account left empty, and the commit path ignores both.
+/// - Any later update re-creates the account, starting from an empty account without
+///   storage. The entry cannot keep `removed: true`, which the commit path would also
+///   apply as a deletion, so it becomes `removed_storage: true` with the empty account's
+///   `info` until an update sets its own.
+///
+/// [`AccountUpdate::merge`] is not usable here: it neither clears accumulated
+/// `added_storage` on an incoming `removed`/`removed_storage` nor handles re-creation
+/// over a destroyed account.
+fn merge_cumulative_update(entry: &mut AccountUpdate, update: AccountUpdate) -> bool {
+    if update.removed {
+        *entry = AccountUpdate::removed(update.address);
+        return true;
+    }
+    let mut cleared = false;
+    if entry.removed {
+        entry.removed = false;
+        entry.removed_storage = true;
+        entry.added_storage.clear();
+        entry.info = Some(AccountInfo::default());
+        cleared = true;
+    }
+    if update.removed_storage {
+        entry.added_storage.clear();
+        entry.removed_storage = true;
+        cleared = true;
+    }
+    if let Some(info) = update.info {
+        entry.info = Some(info);
+    }
+    if let Some(code) = update.code {
+        entry.code = Some(code);
+    }
+    entry.added_storage.extend(update.added_storage);
+    cleared
+}
+
+/// A [`SimulationOverlay`] that a simulation changes between blocks while the databases built
+/// over it, and the EVMs over those, stay alive.
+///
+/// It also notes reads whose answer depends on the hash of a simulated block that is not known
+/// yet. A simulation may run a block before it has its parent's hash, and has to run it again
+/// if the block looked.
+#[derive(Debug, Default)]
+pub struct SharedSimulationOverlay {
+    overlay: RwLock<SimulationOverlay>,
+    unknown_hash_read: AtomicBool,
+}
+
+impl From<SimulationOverlay> for SharedSimulationOverlay {
+    fn from(overlay: SimulationOverlay) -> Self {
+        Self {
+            overlay: RwLock::new(overlay),
+            unknown_hash_read: AtomicBool::new(false),
+        }
+    }
+}
+
+impl SharedSimulationOverlay {
+    pub fn read(&self) -> Result<RwLockReadGuard<'_, SimulationOverlay>, EvmError> {
+        self.overlay
+            .read()
+            .map_err(|_| EvmError::Internal("Simulation overlay lock was poisoned".to_string()))
+    }
+
+    pub fn write(&self) -> Result<RwLockWriteGuard<'_, SimulationOverlay>, EvmError> {
+        self.overlay
+            .write()
+            .map_err(|_| EvmError::Internal("Simulation overlay lock was poisoned".to_string()))
+    }
+
+    /// Whether, since the last call, a database over this overlay was asked for the hash of a
+    /// simulated block it does not have, through `BLOCKHASH`, or for any slot of the EIP-2935
+    /// contract, which is where such a hash would be.
+    pub fn take_unknown_hash_read(&self) -> bool {
+        self.unknown_hash_read
+            .swap(false, atomic::Ordering::Relaxed)
+    }
+
+    fn note_unknown_hash_read(&self) {
+        self.unknown_hash_read
+            .store(true, atomic::Ordering::Relaxed);
+    }
 }
 
 /// `VmDatabase` for `eth_simulateV1` block chains: reads go through the
@@ -569,27 +717,77 @@ impl SimulationOverlay {
 #[derive(Clone)]
 pub struct SimulationVmDatabase<Inner> {
     inner: Inner,
-    overlay: Arc<SimulationOverlay>,
+    overlay: Arc<SharedSimulationOverlay>,
 }
 
 impl<Inner> SimulationVmDatabase<Inner> {
-    pub fn new(inner: Inner, overlay: Arc<SimulationOverlay>) -> Self {
+    pub fn new(inner: Inner, overlay: Arc<SharedSimulationOverlay>) -> Self {
         Self { inner, overlay }
+    }
+}
+
+impl<Inner: VmDatabase + Clone> SimulationVmDatabase<Inner> {
+    /// Whether the storage root this database gives `address` is empty exactly when its
+    /// storage is. It is not when there is no root recorded for it and the only slots written
+    /// to storage it had in the base state were set to zero (see [`storage_root_after`]).
+    pub fn knows_whether_storage_is_empty(&self, address: Address) -> Result<bool, EvmError> {
+        let overlay = self.overlay.read()?;
+        let Some(update) = overlay.get_update(&address) else {
+            return Ok(true);
+        };
+        if overlay.storage_root(&address).is_some()
+            || update.removed
+            || update.removed_storage
+            || update.added_storage.is_empty()
+            || update.added_storage.values().any(|value| !value.is_zero())
+        {
+            return Ok(true);
+        }
+        let base = self.inner.get_account_state(address)?;
+        Ok(base.is_none_or(|state| state.storage_root == *EMPTY_TRIE_HASH))
     }
 }
 
 impl<Inner: VmDatabase + Clone> VmDatabase for SimulationVmDatabase<Inner> {
     fn get_account_state(&self, address: Address) -> Result<Option<AccountState>, EvmError> {
-        let Some(update) = self.overlay.get_update(&address) else {
+        let overlay = self.overlay.read()?;
+        let Some(update) = overlay.get_update(&address) else {
             return self.inner.get_account_state(address);
         };
         if update.removed {
             return Ok(None);
         }
         let base = self.inner.get_account_state(address)?;
+        // No slot read goes through `storage_root`, but LEVM turns it into
+        // `LevmAccount::has_storage`, which the EIP-7610 create-collision check reads, and
+        // into `LevmAccount::exists`. So it has to be empty exactly when the storage at the
+        // simulated state is: the root recorded by the last state-root computation, or, when
+        // none is or an override changed the storage since, the base root after the
+        // cumulative update. The latter is not exact for storage emptied slot by slot, so an
+        // override that may do that takes a root step of its own before any read (see
+        // [`StateOverride::might_empty_storage`]).
+        let storage_root = |base_root: H256| {
+            overlay
+                .storage_root(&address)
+                .unwrap_or_else(|| storage_root_after(base_root, update))
+        };
         let Some(info) = &update.info else {
-            // Storage-only change: account identity is whatever the base says.
-            return Ok(base);
+            // Storage-only change: the account keeps the base's identity. Storage alone
+            // brings an absent account into the state, as the commit path inserts it, though
+            // only storage tells it apart from an absent one.
+            return Ok(match base {
+                Some(mut state) => {
+                    state.storage_root = storage_root(state.storage_root);
+                    Some(state)
+                }
+                None => {
+                    let storage_root = storage_root(*EMPTY_TRIE_HASH);
+                    (storage_root != *EMPTY_TRIE_HASH).then(|| AccountState {
+                        storage_root,
+                        ..Default::default()
+                    })
+                }
+            });
         };
         // `info` is the full final state of the account (LEVM emits complete
         // `AccountInfo`s), so it replaces the base wholesale.
@@ -597,13 +795,16 @@ impl<Inner: VmDatabase + Clone> VmDatabase for SimulationVmDatabase<Inner> {
         state.balance = info.balance;
         state.nonce = info.nonce;
         state.code_hash = info.code_hash;
-        // storage_root is left untouched: the wrapper intercepts
-        // get_storage_slot directly, so the EVM never observes it.
+        state.storage_root = storage_root(state.storage_root);
         Ok(Some(state))
     }
 
     fn get_storage_slot(&self, address: Address, key: H256) -> Result<Option<U256>, EvmError> {
-        let Some(update) = self.overlay.get_update(&address) else {
+        if address == HISTORY_STORAGE_ADDRESS.address {
+            self.overlay.note_unknown_hash_read();
+        }
+        let overlay = self.overlay.read()?;
+        let Some(update) = overlay.get_update(&address) else {
             return self.inner.get_storage_slot(address, key);
         };
         if let Some(value) = update.added_storage.get(&key) {
@@ -617,14 +818,17 @@ impl<Inner: VmDatabase + Clone> VmDatabase for SimulationVmDatabase<Inner> {
     }
 
     fn get_block_hash(&self, block_number: u64) -> Result<H256, EvmError> {
-        if let Some(hash) = self.overlay.block_hash(block_number) {
+        let overlay = self.overlay.read()?;
+        if let Some(hash) = overlay.block_hash(block_number) {
             return Ok(hash);
         }
-        if block_number <= self.overlay.base_block_number {
+        if block_number <= overlay.base_block_number {
             return self.inner.get_block_hash(block_number);
         }
         // Past the head and not simulated (e.g. a gap the caller didn't fill):
-        // zero, mirroring OverlaidVmDatabase.
+        // zero, mirroring OverlaidVmDatabase. A simulated block whose hash is not
+        // known yet reads zero as well, and has to be noted.
+        self.overlay.note_unknown_hash_read();
         Ok(H256::zero())
     }
 
@@ -636,7 +840,7 @@ impl<Inner: VmDatabase + Clone> VmDatabase for SimulationVmDatabase<Inner> {
         if code_hash == *EMPTY_KECCAK_HASH {
             return Ok(Code::default());
         }
-        if let Some(code) = self.overlay.codes.get(&code_hash) {
+        if let Some(code) = self.overlay.read()?.codes.get(&code_hash) {
             return Ok(code.clone());
         }
         self.inner.get_account_code(code_hash)
@@ -646,7 +850,7 @@ impl<Inner: VmDatabase + Clone> VmDatabase for SimulationVmDatabase<Inner> {
         if code_hash == *EMPTY_KECCAK_HASH {
             return Ok(CodeMetadata { length: 0 });
         }
-        if let Some(code) = self.overlay.codes.get(&code_hash) {
+        if let Some(code) = self.overlay.read()?.codes.get(&code_hash) {
             return Ok(CodeMetadata {
                 length: code.len() as u64,
             });
@@ -686,6 +890,11 @@ pub struct StoreVmDatabase {
     /// from the same account during execution.
     account_state_cache: Arc<RwLock<AccountStateCache>>,
     pub state_root: H256,
+    /// The committed state that single account and slot reads go through, when built by
+    /// [`Self::new_with_state_view`]. A view of the head's state shares its snapshot and
+    /// its cached reads with every other view of it; the accounts read through it are
+    /// also kept in `account_state_cache`, so a slot read never reads its account again.
+    state_view: Option<Arc<StateView>>,
 }
 
 impl StoreVmDatabase {
@@ -698,41 +907,58 @@ impl StoreVmDatabase {
             .has_state_root(block_header.state_root)
             .map_err(|e| EvmError::DB(e.to_string()))?
         {
-            return Err(EvmError::DB(format!(
+            return Err(EvmError::MissingState(format!(
                 "state root missing for block {} (state_root {:#x})",
                 block_header.number, block_header.state_root
             )));
         }
+        let block_hash = block_header.hash();
+        let mut block_hash_cache = BTreeMap::new();
+        block_hash_cache.insert(block_header.number, block_hash);
+        if block_header.number > 0 {
+            block_hash_cache.insert(block_header.number - 1, block_header.parent_hash);
+        }
         Ok(StoreVmDatabase {
             store,
-            block_hash: block_header.hash(),
-            block_hash_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            block_hash,
+            block_hash_cache: Arc::new(Mutex::new(block_hash_cache)),
             account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
             state_root: block_header.state_root,
+            state_view: None,
         })
     }
 
     pub fn new_with_block_hash_cache(
         store: Store,
         block_header: BlockHeader,
-        block_hash_cache: BTreeMap<BlockNumber, BlockHash>,
+        mut block_hash_cache: BTreeMap<BlockNumber, BlockHash>,
     ) -> Result<Self, EvmError> {
         // Fail clearly if prestate is missing. See `StoreVmDatabase::new` for details on why we want this
         if !store
             .has_state_root(block_header.state_root)
             .map_err(|e| EvmError::DB(e.to_string()))?
         {
-            return Err(EvmError::DB(format!(
+            return Err(EvmError::MissingState(format!(
                 "state root missing for block {} (state_root {:#x})",
                 block_header.number, block_header.state_root
             )));
         }
+        let block_hash = block_header.hash();
+        block_hash_cache
+            .entry(block_header.number)
+            .or_insert(block_hash);
+        if block_header.number > 0 {
+            block_hash_cache
+                .entry(block_header.number - 1)
+                .or_insert(block_header.parent_hash);
+        }
         Ok(StoreVmDatabase {
             store,
-            block_hash: block_header.hash(),
+            block_hash,
             block_hash_cache: Arc::new(Mutex::new(block_hash_cache)),
             account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
             state_root: block_header.state_root,
+            state_view: None,
         })
     }
 
@@ -747,7 +973,133 @@ impl StoreVmDatabase {
             block_hash_cache: Arc::new(Mutex::new(BTreeMap::new())),
             account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
             state_root: H256::zero(),
+            state_view: None,
         }
+    }
+
+    /// [`Self::new`] for a read-only simulation, such as an RPC call, whose single account
+    /// and slot reads go through [`Store::state_view`]: against the head's state they reuse
+    /// the snapshot and the reads every other view of the head shares. Only committed
+    /// state is read through it, since the EVM keeps the state it changes to itself.
+    ///
+    /// Falls back to [`Self::new`] when no view opens, which is also where a missing state
+    /// is reported.
+    pub fn new_with_state_view(store: Store, block_header: BlockHeader) -> Result<Self, EvmError> {
+        Self::new_with_state_view_ref(store, &block_header)
+    }
+
+    /// Reference-taking variant of [`Self::new_with_state_view`] so read-only callers
+    /// (e.g. `eth_call`) do not clone the 550+ byte [`BlockHeader`] on every request.
+    pub fn new_with_state_view_ref(
+        store: Store,
+        block_header: &BlockHeader,
+    ) -> Result<Self, EvmError> {
+        let Some(view) = store
+            .state_view(block_header.state_root)
+            .map_err(|e| EvmError::DB(e.to_string()))?
+        else {
+            return Self::new(store, block_header.clone());
+        };
+        let block_hash = block_header.hash();
+        let mut block_hash_cache = BTreeMap::new();
+        block_hash_cache.insert(block_header.number, block_hash);
+        if block_header.number > 0 {
+            block_hash_cache.insert(block_header.number - 1, block_header.parent_hash);
+        }
+        Ok(StoreVmDatabase {
+            store,
+            block_hash,
+            block_hash_cache: Arc::new(Mutex::new(block_hash_cache)),
+            account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
+            state_root: block_header.state_root,
+            state_view: Some(Arc::new(view)),
+        })
+    }
+
+    /// Builds a [`StoreVmDatabase`] backed by an already-pinned [`StateView`] for
+    /// `block_header.state_root`, allowing callers to share the exact same database snapshot
+    /// and trie-layer cache with sibling pipeline stages (e.g. merkleization).
+    pub fn from_state_view(
+        store: Store,
+        block_header: BlockHeader,
+        state_view: Arc<StateView>,
+    ) -> Self {
+        let state_root = state_view.state_root();
+        let block_hash = block_header.hash();
+        let mut block_hash_cache = BTreeMap::new();
+        block_hash_cache.insert(block_header.number, block_hash);
+        if block_header.number > 0 {
+            block_hash_cache.insert(block_header.number - 1, block_header.parent_hash);
+        }
+        StoreVmDatabase {
+            store,
+            block_hash,
+            block_hash_cache: Arc::new(Mutex::new(block_hash_cache)),
+            account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
+            state_root,
+            state_view: Some(state_view),
+        }
+    }
+
+    /// [`Self::new`] backed by a caller-private pinned [`StateView`] (see
+    /// [`Store::unshared_state_view`]): point reads, rooted reads, and batch reads all read
+    /// from one consistent database snapshot and trie-layer cache without touching the shared
+    /// RPC `HeadStateReads` locks, so a concurrent commit or reorg can never expose newer state
+    /// if an upper flat cache evicts a key or ends its epoch.
+    ///
+    /// Falls back to [`Self::new`] when no view opens, which is also where a missing state
+    /// is reported.
+    pub fn new_with_unshared_state_view(
+        store: Store,
+        block_header: BlockHeader,
+    ) -> Result<Self, EvmError> {
+        let Some(view) = store
+            .unshared_state_view(block_header.state_root)
+            .map_err(|e| EvmError::DB(e.to_string()))?
+        else {
+            return Self::new(store, block_header);
+        };
+        Ok(Self::from_state_view(store, block_header, Arc::new(view)))
+    }
+
+    /// [`Self::new_with_block_hash_cache`] whose single account and slot reads go through
+    /// the shared view of `block_header`'s state when that is the head's or a recent
+    /// head's (see [`Store::shared_state_view`]), reusing the reads every other view of it
+    /// made. Any other state is read as [`Self::new_with_block_hash_cache`] reads it,
+    /// without opening a view.
+    pub fn new_with_shared_state_and_block_hash_cache(
+        store: Store,
+        block_header: BlockHeader,
+        mut block_hash_cache: BTreeMap<BlockNumber, BlockHash>,
+    ) -> Result<Self, EvmError> {
+        let Some(view) = store
+            .shared_state_view(block_header.state_root)
+            .map_err(|e| EvmError::DB(e.to_string()))?
+        else {
+            return Self::new_with_block_hash_cache(store, block_header, block_hash_cache);
+        };
+        let block_hash = block_header.hash();
+        block_hash_cache
+            .entry(block_header.number)
+            .or_insert(block_hash);
+        if block_header.number > 0 {
+            block_hash_cache
+                .entry(block_header.number - 1)
+                .or_insert(block_header.parent_hash);
+        }
+        Ok(StoreVmDatabase {
+            store,
+            block_hash,
+            block_hash_cache: Arc::new(Mutex::new(block_hash_cache)),
+            account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
+            state_root: block_header.state_root,
+            state_view: Some(Arc::new(view)),
+        })
+    }
+
+    /// The view this database reads its state through, when it was built with one.
+    pub fn state_view(&self) -> Option<&Arc<StateView>> {
+        self.state_view.as_ref()
     }
 
     fn get_cached_account_state_entry(
@@ -757,26 +1109,270 @@ impl StoreVmDatabase {
         if let Some(entry) = self
             .account_state_cache
             .read()
-            .map_err(|_| EvmError::Custom("LockError".to_string()))?
+            .map_err(|_| EvmError::Internal("LockError".to_string()))?
             .get(&address)
             .copied()
         {
             return Ok(entry);
         }
 
-        let loaded = self
-            .store
-            .get_account_state_by_root(self.state_root, address)
-            .map_err(|e| EvmError::DB(e.to_string()))?;
+        let loaded = match &self.state_view {
+            Some(view) => view.account_state(address),
+            None => self
+                .store
+                .get_account_state_by_root(self.state_root, address),
+        }
+        .map_err(|e| EvmError::DB(e.to_string()))?;
         let cached = loaded.map(|state| AccountStateCacheEntry {
             state,
             hashed_address: H256::from(keccak_hash(address.to_fixed_bytes())),
         });
         self.account_state_cache
             .write()
-            .map_err(|_| EvmError::Custom("LockError".to_string()))?
+            .map_err(|_| EvmError::Internal("LockError".to_string()))?
             .insert(address, cached);
         Ok(cached)
+    }
+
+    #[instrument(
+        level = "trace",
+        name = "Account read batch",
+        skip_all,
+        fields(namespace = "block_execution", n = addresses.len())
+    )]
+    fn get_account_states_batch_inner(
+        &self,
+        addresses: &[Address],
+        measure_io: bool,
+    ) -> Result<
+        (
+            Vec<Option<AccountStateCacheEntry>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        EvmError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
+        // Split into cached / uncached so the rocksdb multi_get only fires for
+        // addresses we haven't memoized yet on this StoreVmDatabase.
+        let mut results: Vec<Option<AccountStateCacheEntry>> = vec![None; addresses.len()];
+        let mut miss_idx: Vec<usize> = Vec::new();
+        let mut miss_addrs: Vec<Address> = Vec::new();
+        {
+            let cache = self
+                .account_state_cache
+                .read()
+                .map_err(|_| EvmError::Internal("LockError".to_string()))?;
+            for (i, addr) in addresses.iter().enumerate() {
+                match cache.get(addr) {
+                    Some(Some(entry)) => results[i] = Some(*entry),
+                    Some(None) => results[i] = None,
+                    None => {
+                        miss_idx.push(i);
+                        miss_addrs.push(*addr);
+                    }
+                }
+            }
+        }
+
+        if miss_addrs.is_empty() {
+            return Ok((results, BatchReadCounts::ZERO));
+        }
+
+        let (fetched, store_reads) = if let Some(view) = &self.state_view {
+            view.account_states_batch(&miss_addrs, measure_io)
+                .map_err(|e| EvmError::DB(e.to_string()))?
+        } else if measure_io {
+            self.store
+                .get_account_states_batch_by_root_counted(self.state_root, &miss_addrs)
+                .map_err(|e| EvmError::DB(e.to_string()))?
+        } else {
+            (
+                self.store
+                    .get_account_states_batch_by_root(self.state_root, &miss_addrs)
+                    .map_err(|e| EvmError::DB(e.to_string()))?,
+                BatchReadCounts::ZERO,
+            )
+        };
+
+        // Populate the per-DB cache and assemble results. `insert` (vs `or_insert`)
+        // is intentional: `state_root` is fixed for this `StoreVmDatabase`, so a
+        // concurrent populator can only have written the same value for the same
+        // address — overwriting is a no-op, and the unconditional insert avoids
+        // the extra `entry`-API lookup.
+        let mut cache = self
+            .account_state_cache
+            .write()
+            .map_err(|_| EvmError::Internal("LockError".to_string()))?;
+        for ((slot, addr), state) in miss_idx.iter().zip(miss_addrs.iter()).zip(fetched) {
+            let cached = state.map(|state| AccountStateCacheEntry {
+                state,
+                hashed_address: H256::from(keccak_hash(addr.to_fixed_bytes())),
+            });
+            cache.insert(*addr, cached);
+            results[*slot] = cached;
+        }
+
+        Ok((results, store_reads))
+    }
+
+    #[instrument(
+        level = "trace",
+        name = "Storage read batch",
+        skip_all,
+        fields(namespace = "block_execution", n = keys.len())
+    )]
+    fn get_storage_slots_batch_inner(
+        &self,
+        keys: &[(Address, H256)],
+        measure_io: bool,
+    ) -> Result<
+        (
+            Vec<Option<U256>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        EvmError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
+        if keys.is_empty() {
+            return Ok((Vec::new(), BatchReadCounts::ZERO));
+        }
+
+        // Resolve the account state (hashed address + storage root) for each
+        // distinct address. Collect uncached addresses and resolve them in a
+        // single batched multi-get instead of serial per-address reads. Slots for
+        // a non-existent account resolve to `None`, exactly as the single-get
+        // path returns `None` when the account entry is missing.
+        let mut entries = AccountStateCache::default();
+        let mut miss_addrs: Vec<Address> = Vec::new();
+        {
+            let cache = self
+                .account_state_cache
+                .read()
+                .map_err(|_| EvmError::Internal("LockError".to_string()))?;
+            for &(addr, _) in keys {
+                if let std::collections::hash_map::Entry::Vacant(slot) = entries.entry(addr) {
+                    if let Some(&cached) = cache.get(&addr) {
+                        slot.insert(cached);
+                    } else {
+                        slot.insert(None);
+                        miss_addrs.push(addr);
+                    }
+                }
+            }
+        }
+        let mut store_reads = BatchReadCounts::ZERO;
+        if !miss_addrs.is_empty() {
+            let (_, acct_reads) = self.get_account_states_batch_inner(&miss_addrs, measure_io)?;
+            store_reads = store_reads.merge(acct_reads);
+            let cache = self
+                .account_state_cache
+                .read()
+                .map_err(|_| EvmError::Internal("LockError".to_string()))?;
+            for addr in miss_addrs {
+                if let Some(&cached) = cache.get(&addr) {
+                    entries.insert(addr, cached);
+                }
+            }
+        }
+
+        // Build the store-batch input for slots whose account exists, remembering
+        // the original index so results can be scattered back in input order.
+        let mut results: Vec<Option<U256>> = vec![None; keys.len()];
+        let mut batch_idx: Vec<usize> = Vec::with_capacity(keys.len());
+        let mut batch: Vec<(H256, H256, H256)> = Vec::with_capacity(keys.len());
+        for (i, &(addr, key)) in keys.iter().enumerate() {
+            if let Some(Some(entry)) = entries.get(&addr) {
+                batch_idx.push(i);
+                batch.push((entry.hashed_address, entry.state.storage_root, key));
+            }
+        }
+
+        if batch.is_empty() {
+            return Ok((results, store_reads));
+        }
+
+        let (fetched, slot_reads) = if let Some(view) = &self.state_view {
+            view.storage_values_batch(&batch, measure_io)
+                .map_err(|e| EvmError::DB(e.to_string()))?
+        } else if measure_io {
+            self.store
+                .get_storage_values_batch_by_root_counted(self.state_root, &batch)
+                .map_err(|e| EvmError::DB(e.to_string()))?
+        } else {
+            (
+                self.store
+                    .get_storage_values_batch_by_root(self.state_root, &batch)
+                    .map_err(|e| EvmError::DB(e.to_string()))?,
+                BatchReadCounts::ZERO,
+            )
+        };
+        store_reads = store_reads.merge(slot_reads);
+        for (i, value) in batch_idx.into_iter().zip(fetched) {
+            results[i] = value;
+        }
+
+        Ok((results, store_reads))
+    }
+
+    #[instrument(
+        level = "trace",
+        name = "Account codes batch read",
+        skip_all,
+        fields(namespace = "block_execution")
+    )]
+    fn get_account_codes_batch_inner(
+        &self,
+        code_hashes: &[H256],
+        measure_io: bool,
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        EvmError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
+        // The empty hash is answered here rather than sent to the store, matching
+        // `get_account_code`, so a batch containing EOAs does not fault on it.
+        let to_read: Vec<H256> = code_hashes
+            .iter()
+            .copied()
+            .filter(|h| *h != *EMPTY_KECCAK_HASH)
+            .collect();
+        let (read, counts) = if measure_io {
+            self.store
+                .get_account_codes_batch_counted(&to_read)
+                .map_err(|e| EvmError::DB(e.to_string()))?
+        } else {
+            (
+                self.store
+                    .get_account_codes_batch(&to_read)
+                    .map_err(|e| EvmError::DB(e.to_string()))?,
+                BatchReadCounts::ZERO,
+            )
+        };
+
+        let mut by_hash: SeededHashMap<H256, Code> = Default::default();
+        for (hash, code) in to_read.iter().zip(read) {
+            if let Some(code) = code {
+                by_hash.insert(*hash, code);
+            }
+        }
+
+        let codes = code_hashes
+            .iter()
+            .map(|h| {
+                if *h == *EMPTY_KECCAK_HASH {
+                    Some(Code::default())
+                } else {
+                    by_hash.get(h).cloned()
+                }
+            })
+            .collect();
+        Ok((codes, counts))
     }
 }
 
@@ -797,70 +1393,91 @@ impl VmDatabase for StoreVmDatabase {
             .map(|entry| entry.state))
     }
 
-    #[instrument(
-        level = "trace",
-        name = "Account read batch",
-        skip_all,
-        fields(namespace = "block_execution", n = addresses.len())
-    )]
+    fn get_account_state_with_root_hint(
+        &self,
+        address: Address,
+    ) -> Result<ethrex_vm::VmAccountStateWithRootHint, EvmError> {
+        Ok(match self.get_cached_account_state_entry(address)? {
+            Some(entry) => (
+                Some(entry.state),
+                Some((entry.state.storage_root, Some(entry.hashed_address))),
+            ),
+            None => (None, Some((*EMPTY_TRIE_HASH, None))),
+        })
+    }
+
     fn get_account_states_batch(
         &self,
         addresses: &[Address],
     ) -> Result<Vec<Option<AccountState>>, EvmError> {
-        // Split into cached / uncached so the rocksdb multi_get only fires for
-        // addresses we haven't memoized yet on this StoreVmDatabase.
-        let mut results: Vec<Option<AccountState>> = vec![None; addresses.len()];
-        let mut miss_idx: Vec<usize> = Vec::new();
-        let mut miss_addrs: Vec<Address> = Vec::new();
-        {
-            let cache = self
-                .account_state_cache
-                .read()
-                .map_err(|_| EvmError::Custom("LockError".to_string()))?;
-            for (i, addr) in addresses.iter().enumerate() {
-                match cache.get(addr) {
-                    Some(Some(entry)) => results[i] = Some(entry.state),
-                    Some(None) => results[i] = None,
-                    None => {
-                        miss_idx.push(i);
-                        miss_addrs.push(*addr);
-                    }
-                }
-            }
-        }
+        self.get_account_states_batch_inner(addresses, false)
+            .map(|(entries, _)| entries.into_iter().map(|e| e.map(|x| x.state)).collect())
+    }
 
-        if miss_addrs.is_empty() {
-            return Ok(results);
-        }
+    fn get_account_states_batch_with_root_hints(
+        &self,
+        addresses: &[Address],
+    ) -> Result<Vec<ethrex_vm::VmAccountStateWithRootHint>, EvmError> {
+        self.get_account_states_batch_inner(addresses, false)
+            .map(|(entries, _)| {
+                entries
+                    .into_iter()
+                    .map(|e| match e {
+                        Some(x) => (
+                            Some(x.state),
+                            Some((x.state.storage_root, Some(x.hashed_address))),
+                        ),
+                        None => (None, Some((*EMPTY_TRIE_HASH, None))),
+                    })
+                    .collect()
+            })
+    }
 
-        let fetched = self
-            .store
-            .get_account_states_batch_by_root(self.state_root, &miss_addrs)
-            .map_err(|e| EvmError::DB(e.to_string()))?;
+    fn get_account_states_batch_counted(
+        &self,
+        addresses: &[Address],
+    ) -> Result<
+        (
+            Vec<Option<AccountState>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        EvmError,
+    > {
+        self.get_account_states_batch_inner(addresses, true)
+            .map(|(entries, counts)| {
+                (
+                    entries.into_iter().map(|e| e.map(|x| x.state)).collect(),
+                    counts,
+                )
+            })
+    }
 
-        // Populate the per-DB cache and assemble results. `insert` (vs `or_insert`)
-        // is intentional: `state_root` is fixed for this `StoreVmDatabase`, so a
-        // concurrent populator can only have written the same value for the same
-        // address — overwriting is a no-op, and the unconditional insert avoids
-        // the extra `entry`-API lookup.
-        let mut cache = self
-            .account_state_cache
-            .write()
-            .map_err(|_| EvmError::Custom("LockError".to_string()))?;
-        for ((slot, addr), state) in miss_idx
-            .iter()
-            .zip(miss_addrs.iter())
-            .zip(fetched.into_iter())
-        {
-            let cached = state.map(|state| AccountStateCacheEntry {
-                state,
-                hashed_address: H256::from(keccak_hash(addr.to_fixed_bytes())),
-            });
-            cache.insert(*addr, cached);
-            results[*slot] = cached.map(|e| e.state);
-        }
-
-        Ok(results)
+    fn get_account_states_batch_counted_with_root_hints(
+        &self,
+        addresses: &[Address],
+    ) -> Result<
+        (
+            Vec<ethrex_vm::VmAccountStateWithRootHint>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        EvmError,
+    > {
+        self.get_account_states_batch_inner(addresses, true)
+            .map(|(entries, counts)| {
+                (
+                    entries
+                        .into_iter()
+                        .map(|e| match e {
+                            Some(x) => (
+                                Some(x.state),
+                                Some((x.state.storage_root, Some(x.hashed_address))),
+                            ),
+                            None => (None, Some((*EMPTY_TRIE_HASH, None))),
+                        })
+                        .collect(),
+                    counts,
+                )
+            })
     }
 
     #[instrument(
@@ -873,6 +1490,11 @@ impl VmDatabase for StoreVmDatabase {
         let Some(entry) = self.get_cached_account_state_entry(address)? else {
             return Ok(None);
         };
+        if let Some(view) = &self.state_view {
+            return view
+                .storage_at_with_root(address, entry.hashed_address, entry.state.storage_root, key)
+                .map_err(|e| EvmError::DB(e.to_string()));
+        }
         self.store
             .get_storage_at_root_with_known_storage_root(
                 self.state_root,
@@ -883,57 +1505,161 @@ impl VmDatabase for StoreVmDatabase {
             .map_err(|e| EvmError::DB(e.to_string()))
     }
 
-    #[instrument(
-        level = "trace",
-        name = "Storage read batch",
-        skip_all,
-        fields(namespace = "block_execution", n = keys.len())
-    )]
+    /// Reads the slot with the storage root the caller holds for the account, through the
+    /// same pinned view or store read the account lookup in [`Self::get_storage_slot`] leads to,
+    /// without that lookup. An empty root holds no slot, as the store itself answers for it.
+    fn get_storage_slot_with_root(
+        &self,
+        address: Address,
+        key: H256,
+        storage_root: H256,
+        hashed_address: Option<H256>,
+    ) -> Result<Option<U256>, EvmError> {
+        if storage_root == *EMPTY_TRIE_HASH {
+            return Ok(None);
+        }
+        let hashed_address =
+            hashed_address.unwrap_or_else(|| H256::from(keccak_hash(address.to_fixed_bytes())));
+        if let Some(view) = &self.state_view {
+            return view
+                .storage_at_with_root(address, hashed_address, storage_root, key)
+                .map_err(|e| EvmError::DB(e.to_string()));
+        }
+        self.store
+            .get_storage_at_root_with_known_storage_root(
+                self.state_root,
+                hashed_address,
+                storage_root,
+                key,
+            )
+            .map_err(|e| EvmError::DB(e.to_string()))
+    }
+
+    fn peek_account_code(&self, code_hash: H256) -> Option<Code> {
+        self.store.peek_account_code(code_hash)
+    }
+
+    fn state_root_provenance(&self) -> ethrex_vm::backends::StateRootProvenance {
+        match &self.state_view {
+            Some(view) => ethrex_vm::backends::StateRootProvenance::Pinned(view.state_root()),
+            None => ethrex_vm::backends::StateRootProvenance::Live(self.state_root),
+        }
+    }
+
     fn get_storage_slots_batch(
         &self,
         keys: &[(Address, H256)],
     ) -> Result<Vec<Option<U256>>, EvmError> {
-        if keys.is_empty() {
-            return Ok(Vec::new());
-        }
+        self.get_storage_slots_batch_inner(keys, false)
+            .map(|(values, _)| values)
+    }
 
-        // Resolve the account state (hashed address + storage root) for each
-        // distinct address. This mirrors the per-slot `get_storage_slot` path,
-        // which opens the storage trie from the cached account entry. Slots for
-        // a non-existent account resolve to `None`, exactly as the single-get
-        // path returns `None` when the account entry is missing.
-        let mut entries = AccountStateCache::default();
-        for &(addr, _) in keys {
-            if let std::collections::hash_map::Entry::Vacant(slot) = entries.entry(addr) {
-                slot.insert(self.get_cached_account_state_entry(addr)?);
+    fn get_storage_slots_batch_counted(
+        &self,
+        keys: &[(Address, H256)],
+    ) -> Result<
+        (
+            Vec<Option<U256>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        EvmError,
+    > {
+        self.get_storage_slots_batch_inner(keys, true)
+    }
+
+    fn supports_ira_read_arena(&self) -> bool {
+        self.state_view
+            .as_ref()
+            .is_some_and(|v| v.supports_ira_read_arena())
+    }
+
+    fn ira_arena_recommended(&self) -> bool {
+        self.state_view
+            .as_ref()
+            .is_some_and(|v| v.ira_arena_recommended())
+    }
+
+    fn prepare_ira_primary(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, EvmError> {
+        let Some(view) = &self.state_view else {
+            return Ok(ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO);
+        };
+        view.prepare_ira_primary(accounts, slots, cancel)
+            .map_err(|e| EvmError::DB(e.to_string()))
+    }
+
+    fn prepare_ira_from_bal(
+        &self,
+        bal: &ethrex_common::types::block_access_list::BlockAccessList,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, EvmError> {
+        let Some(view) = &self.state_view else {
+            return Ok(false);
+        };
+        view.prepare_ira_from_bal(bal, cancel)
+            .map_err(|e| EvmError::DB(e.to_string()))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn get_mixed_state_batch_counted_with_root_hints(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        measure_io: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<
+        Option<(
+            Vec<ethrex_vm::VmAccountStateWithRootHint>,
+            Vec<Option<U256>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        )>,
+        EvmError,
+    > {
+        let Some(view) = &self.state_view else {
+            return Ok(None);
+        };
+        let Some((fetched_accts, fetched_slots, counts)) = view
+            .mixed_state_batch(accounts, slots, measure_io, cancel)
+            .map_err(|e| EvmError::DB(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let mut out_accts = Vec::with_capacity(accounts.len());
+        if !accounts.is_empty() {
+            let mut cache = self
+                .account_state_cache
+                .write()
+                .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+            for (&addr, state_opt) in accounts.iter().zip(fetched_accts) {
+                let cached = state_opt.map(|state| AccountStateCacheEntry {
+                    state,
+                    hashed_address: H256::from(keccak_hash(addr.to_fixed_bytes())),
+                });
+                cache.insert(addr, cached);
+                let hint = match cached {
+                    Some(e) => Some((e.state.storage_root, Some(e.hashed_address))),
+                    None => Some((*EMPTY_TRIE_HASH, None)),
+                };
+                out_accts.push((cached.map(|e| e.state), hint));
             }
         }
+        Ok(Some((out_accts, fetched_slots, counts)))
+    }
 
-        // Build the store-batch input for slots whose account exists, remembering
-        // the original index so results can be scattered back in input order.
-        let mut results: Vec<Option<U256>> = vec![None; keys.len()];
-        let mut batch_idx: Vec<usize> = Vec::with_capacity(keys.len());
-        let mut batch: Vec<(H256, H256, H256)> = Vec::with_capacity(keys.len());
-        for (i, &(addr, key)) in keys.iter().enumerate() {
-            if let Some(Some(entry)) = entries.get(&addr) {
-                batch_idx.push(i);
-                batch.push((entry.hashed_address, entry.state.storage_root, key));
-            }
+    fn cancel_ira_arena(&self) {
+        if let Some(view) = &self.state_view {
+            view.cancel_ira_arena();
         }
+    }
 
-        if batch.is_empty() {
-            return Ok(results);
-        }
-
-        let fetched = self
-            .store
-            .get_storage_values_batch_by_root(self.state_root, &batch)
-            .map_err(|e| EvmError::DB(e.to_string()))?;
-        for (i, value) in batch_idx.into_iter().zip(fetched.into_iter()) {
-            results[i] = value;
-        }
-
-        Ok(results)
+    fn is_ira_arena_cancelled(&self) -> bool {
+        self.state_view
+            .as_ref()
+            .is_some_and(|v| v.is_ira_arena_cancelled())
     }
 
     #[instrument(
@@ -946,46 +1672,86 @@ impl VmDatabase for StoreVmDatabase {
         let mut block_hash_cache = self
             .block_hash_cache
             .lock()
-            .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+            .map_err(|_| EvmError::Internal("LockError".to_string()))?;
         // Check if we have it cached
         if let Some(block_hash) = block_hash_cache.get(&block_number) {
             return Ok(*block_hash);
         }
-        // First check if our block is canonical, if it is then it's ancestor will also be canonical and we can look it up directly
+        // Walk the immutable parent-hash chain starting from the closest cached ancestor above
+        // `block_number` (falling back to `self.block_hash`). Unlike querying the mutable
+        // canonical table, this cannot race with a concurrent FCU reorg and is therefore 100%
+        // deterministic for any given `self.block_hash` (including pre-slot mempool warming).
+        // A small process-wide cache of immutable `hash -> (number, parent_hash)` links avoids
+        // repeating RocksDB header reads/RLP decodes across consecutive blocks.
+        static IMMUTABLE_PARENT_CACHE: std::sync::OnceLock<
+            Mutex<rustc_hash::FxHashMap<H256, (u64, H256)>>,
+        > = std::sync::OnceLock::new();
+        const MAX_PARENT_CACHE_ENTRIES: usize = 4_096;
+        let parent_cache = IMMUTABLE_PARENT_CACHE.get_or_init(|| Mutex::new(Default::default()));
+
+        let mut cursor = block_hash_cache
+            .iter()
+            .find_map(|(key, hash)| (*key > block_number).then_some(*hash))
+            .unwrap_or(self.block_hash);
+        loop {
+            let cached_link = parent_cache
+                .lock()
+                .ok()
+                .and_then(|c| c.get(&cursor).copied());
+            let (cur_number, parent_hash) = if let Some(link) = cached_link {
+                link
+            } else {
+                match self
+                    .store
+                    .get_block_header_by_hash(cursor)
+                    .map_err(|e| EvmError::DB(e.to_string()))?
+                {
+                    Some(header) => {
+                        let link = (header.number, header.parent_hash);
+                        if let Ok(mut c) = parent_cache.lock() {
+                            if c.len() >= MAX_PARENT_CACHE_ENTRIES {
+                                c.clear();
+                            }
+                            c.insert(cursor, link);
+                        }
+                        link
+                    }
+                    None => break,
+                }
+            };
+            block_hash_cache.insert(cur_number, cursor);
+            match cur_number.cmp(&block_number) {
+                Ordering::Greater => {
+                    if cur_number == 0 {
+                        break;
+                    }
+                    cursor = parent_hash;
+                }
+                Ordering::Equal => return Ok(cursor),
+                Ordering::Less => {
+                    return Err(EvmError::DB(format!(
+                        "Block number requested {block_number} is higher than the current block number {cur_number}"
+                    )));
+                }
+            }
+        }
+        // Fallback for synthetic test stores that only populate canonical block hashes without
+        // full header chains: re-verify canonical membership after reading the hash.
         if self
             .store
             .is_canonical_sync(self.block_hash)
             .map_err(|err| EvmError::DB(err.to_string()))?
-        {
-            if let Some(hash) = self
+            && let Some(hash) = self
                 .store
                 .get_canonical_block_hash_sync(block_number)
                 .map_err(|err| EvmError::DB(err.to_string()))?
-            {
-                block_hash_cache.insert(block_number, hash);
-                return Ok(hash);
-            }
-        // If our block is not canonical then we must look for the target in our block's ancestors
-        } else {
-            // Find the oldest known hash after the target block to shortcut the lookup
-            let oldest_succesor = block_hash_cache
-                .iter()
-                .find_map(|(key, hash)| (*key > block_number).then_some(*hash))
-                .unwrap_or(self.block_hash);
-            for ancestor_res in self.store.ancestors(oldest_succesor) {
-                let (hash, ancestor) = ancestor_res.map_err(|e| EvmError::DB(e.to_string()))?;
-                block_hash_cache.insert(ancestor.number, hash);
-                match ancestor.number.cmp(&block_number) {
-                    Ordering::Greater => continue,
-                    Ordering::Equal => return Ok(hash),
-                    Ordering::Less => {
-                        return Err(EvmError::DB(format!(
-                            "Block number requested {block_number} is higher than the current block number {}",
-                            ancestor.number
-                        )));
-                    }
-                }
-            }
+            && self
+                .store
+                .is_canonical_sync(self.block_hash)
+                .map_err(|err| EvmError::DB(err.to_string()))?
+        {
+            block_hash_cache.insert(block_number, hash);
+            return Ok(hash);
         }
         // Block not found
         Err(EvmError::DB(format!(
@@ -1016,42 +1782,22 @@ impl VmDatabase for StoreVmDatabase {
         }
     }
 
-    #[instrument(
-        level = "trace",
-        name = "Account codes batch read",
-        skip_all,
-        fields(namespace = "block_execution")
-    )]
     fn get_account_codes_batch(&self, code_hashes: &[H256]) -> Result<Vec<Option<Code>>, EvmError> {
-        // The empty hash is answered here rather than sent to the store, matching
-        // `get_account_code`, so a batch containing EOAs does not fault on it.
-        let to_read: Vec<H256> = code_hashes
-            .iter()
-            .copied()
-            .filter(|h| *h != *EMPTY_KECCAK_HASH)
-            .collect();
-        let read = self
-            .store
-            .get_account_codes_batch(&to_read)
-            .map_err(|e| EvmError::DB(e.to_string()))?;
+        self.get_account_codes_batch_inner(code_hashes, false)
+            .map(|(codes, _)| codes)
+    }
 
-        let mut by_hash: SeededHashMap<H256, Code> = Default::default();
-        for (hash, code) in to_read.iter().zip(read.into_iter()) {
-            if let Some(code) = code {
-                by_hash.insert(*hash, code);
-            }
-        }
-
-        Ok(code_hashes
-            .iter()
-            .map(|h| {
-                if *h == *EMPTY_KECCAK_HASH {
-                    Some(Code::default())
-                } else {
-                    by_hash.get(h).cloned()
-                }
-            })
-            .collect())
+    fn get_account_codes_batch_counted(
+        &self,
+        code_hashes: &[H256],
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        EvmError,
+    > {
+        self.get_account_codes_batch_inner(code_hashes, true)
     }
 
     #[instrument(
@@ -1185,7 +1931,7 @@ mod simulation_db_tests {
         );
         let mut overlay = SimulationOverlay::new(0);
         overlay.merge_update(update_with_info(addr(1), 999, 8));
-        let db = SimulationVmDatabase::new(mock, Arc::new(overlay));
+        let db = SimulationVmDatabase::new(mock, Arc::new(overlay.into()));
         let state = db.get_account_state(addr(1)).unwrap().unwrap();
         assert_eq!(state.balance, U256::from(999));
         assert_eq!(state.nonce, 8);
@@ -1211,7 +1957,7 @@ mod simulation_db_tests {
             added_storage: [(slot(2), U256::from(22))].into_iter().collect(),
             ..Default::default()
         });
-        let db = SimulationVmDatabase::new(mock, Arc::new(overlay));
+        let db = SimulationVmDatabase::new(mock, Arc::new(overlay.into()));
         assert_eq!(db.get_account_state(addr(1)).unwrap().unwrap().nonce, 3);
         // Overlaid slot hits the overlay; untouched slot falls through.
         assert_eq!(
@@ -1244,7 +1990,7 @@ mod simulation_db_tests {
             ..Default::default()
         });
         overlay.merge_update(AccountUpdate::removed(addr(1)));
-        let db = SimulationVmDatabase::new(mock, Arc::new(overlay.clone()));
+        let db = SimulationVmDatabase::new(mock, Arc::new(overlay.clone().into()));
         assert!(db.get_account_state(addr(1)).unwrap().is_none());
         assert_eq!(
             db.get_storage_slot(addr(1), slot(1)).unwrap(),
@@ -1273,7 +2019,7 @@ mod simulation_db_tests {
         // short-circuits on it and would drop the new info.
         let update = overlay.get_update(&addr(1)).unwrap();
         assert!(!update.removed && update.removed_storage);
-        let db = SimulationVmDatabase::new(mock, Arc::new(overlay));
+        let db = SimulationVmDatabase::new(mock, Arc::new(overlay.into()));
         let state = db.get_account_state(addr(1)).unwrap().unwrap();
         assert_eq!(state.balance, U256::from(100));
         // Pre-destruction storage stays cleared.
@@ -1281,6 +2027,309 @@ mod simulation_db_tests {
             db.get_storage_slot(addr(1), slot(1)).unwrap(),
             Some(U256::zero())
         );
+    }
+
+    /// A destruction as LEVM emits it, carrying the emptied account's info and code, SHALL
+    /// merge into a plain tombstone, as the commit path applies it, and read as absent.
+    #[test]
+    fn a_destruction_carrying_info_merges_into_a_tombstone() {
+        let mut overlay = SimulationOverlay::new(0);
+        overlay.merge_update(update_with_info(addr(1), 5, 1));
+        let cleared = overlay.merge_update_reporting_clear(AccountUpdate {
+            removed: true,
+            info: Some(AccountInfo::default()),
+            code: Some(Code::default()),
+            added_storage: [(slot(2), U256::from(22))].into_iter().collect(),
+            ..AccountUpdate::new(addr(1))
+        });
+        assert!(cleared);
+        let update = overlay.get_update(&addr(1)).unwrap();
+        assert!(update.removed && update.info.is_none() && update.code.is_none());
+        assert!(update.added_storage.is_empty());
+        let db = SimulationVmDatabase::new(MockDb::default(), Arc::new(overlay.into()));
+        assert!(db.get_account_state(addr(1)).unwrap().is_none());
+        assert_eq!(
+            db.get_storage_slot(addr(1), slot(2)).unwrap(),
+            Some(U256::zero())
+        );
+    }
+
+    /// Any update after a destruction SHALL re-create the account from an empty one without
+    /// storage, a storage-only update included, as the commit path does.
+    #[test]
+    fn a_storage_only_update_re_creates_a_destroyed_account() {
+        let mut overlay = SimulationOverlay::new(0);
+        overlay.merge_update(update_with_info(addr(1), 5, 1));
+        overlay.merge_update(AccountUpdate::removed(addr(1)));
+        let cleared = overlay.merge_update_reporting_clear(AccountUpdate {
+            added_storage: [(slot(1), U256::from(7))].into_iter().collect(),
+            ..AccountUpdate::new(addr(1))
+        });
+        assert!(cleared);
+        let update = overlay.get_update(&addr(1)).unwrap();
+        assert!(!update.removed && update.removed_storage);
+        assert_eq!(update.info, Some(AccountInfo::default()));
+        assert_eq!(update.added_storage.len(), 1);
+        assert_eq!(update.added_storage.get(&slot(1)), Some(&U256::from(7)));
+    }
+
+    /// The storage root recorded for an account SHALL be the one it reads with, whatever the
+    /// base says; storage alone SHALL bring an absent account into the state only when that
+    /// root is not empty; and no root hint SHALL ever leave this layer.
+    #[test]
+    fn recorded_storage_roots_answer_for_changed_accounts() {
+        let mock = MockDb::default();
+        let base_root = H256::repeat_byte(0xab);
+        mock.accounts.lock().unwrap().insert(
+            addr(1),
+            AccountState {
+                storage_root: base_root,
+                ..Default::default()
+            },
+        );
+        let recorded = H256::repeat_byte(0xcd);
+        let mut overlay = SimulationOverlay::new(0);
+        overlay.merge_update(AccountUpdate {
+            added_storage: [(slot(1), U256::zero())].into_iter().collect(),
+            ..update_with_info(addr(1), 0, 0)
+        });
+        overlay.record_storage_root(addr(1), *EMPTY_TRIE_HASH);
+        for (at, root) in [(2, recorded), (3, *EMPTY_TRIE_HASH)] {
+            overlay.merge_update(AccountUpdate {
+                added_storage: [(slot(1), U256::from(at))].into_iter().collect(),
+                ..AccountUpdate::new(addr(at))
+            });
+            overlay.record_storage_root(addr(at), root);
+        }
+        let db = SimulationVmDatabase::new(mock, Arc::new(overlay.into()));
+
+        let state = db.get_account_state(addr(1)).unwrap().unwrap();
+        assert_eq!(state.storage_root, *EMPTY_TRIE_HASH);
+        assert_eq!(
+            db.get_account_state(addr(2)).unwrap(),
+            Some(AccountState {
+                storage_root: recorded,
+                ..Default::default()
+            })
+        );
+        assert_eq!(db.get_account_state(addr(3)).unwrap(), None);
+        for at in 1..=3 {
+            let (_, hint) = db.get_account_state_with_root_hint(addr(at)).unwrap();
+            assert_eq!(hint, None);
+        }
+    }
+
+    /// With no root recorded, an account's storage root SHALL be the base root after the
+    /// cumulative update: emptied by a reset, given a non-empty one by a non-zero write.
+    #[test]
+    fn unrecorded_storage_roots_follow_the_cumulative_update() {
+        let mock = MockDb::default();
+        mock.accounts.lock().unwrap().insert(
+            addr(1),
+            AccountState {
+                storage_root: H256::repeat_byte(0xab),
+                ..Default::default()
+            },
+        );
+        let mut overlay = SimulationOverlay::new(0);
+        overlay.merge_update(AccountUpdate {
+            removed_storage: true,
+            ..update_with_info(addr(1), 0, 0)
+        });
+        overlay.merge_update(AccountUpdate {
+            added_storage: [(slot(1), U256::from(1))].into_iter().collect(),
+            ..update_with_info(addr(2), 0, 0)
+        });
+        let db = SimulationVmDatabase::new(mock, Arc::new(overlay.into()));
+        assert_eq!(
+            db.get_account_state(addr(1)).unwrap().unwrap().storage_root,
+            *EMPTY_TRIE_HASH
+        );
+        assert_ne!(
+            db.get_account_state(addr(2)).unwrap().unwrap().storage_root,
+            *EMPTY_TRIE_HASH
+        );
+    }
+
+    /// An update that changes an account's storage SHALL drop the root recorded for it, which
+    /// would otherwise answer for storage that is gone: a reset reads as empty although the
+    /// recorded root was not, and a non-zero write reads as non-empty although it was. One
+    /// that leaves the storage alone SHALL keep the root.
+    #[test]
+    fn a_storage_change_drops_the_recorded_root() {
+        let recorded = H256::repeat_byte(0xcd);
+        let write = |value: u64| AccountUpdate {
+            added_storage: [(slot(1), U256::from(value))].into_iter().collect(),
+            ..update_with_info(addr(1), 0, 1)
+        };
+        let reset = AccountUpdate {
+            removed_storage: true,
+            ..update_with_info(addr(1), 0, 1)
+        };
+        let root_after = |root: H256, updates: Vec<AccountUpdate>| {
+            let mut overlay = SimulationOverlay::new(0);
+            overlay.merge_update(write(1));
+            overlay.record_storage_root(addr(1), root);
+            for update in updates {
+                overlay.merge_update(update);
+            }
+            let kept = overlay.storage_root(&addr(1));
+            let db = SimulationVmDatabase::new(MockDb::default(), Arc::new(overlay.into()));
+            let state = db.get_account_state(addr(1)).unwrap();
+            (kept, state.map(|state| state.storage_root))
+        };
+
+        assert_eq!(
+            root_after(recorded, vec![update_with_info(addr(1), 9, 2)]),
+            (Some(recorded), Some(recorded))
+        );
+        assert_eq!(
+            root_after(recorded, vec![reset.clone()]),
+            (None, Some(*EMPTY_TRIE_HASH))
+        );
+        assert_eq!(
+            root_after(*EMPTY_TRIE_HASH, vec![write(2)]),
+            (None, Some(UNMATERIALISED_STORAGE_ROOT))
+        );
+        assert_eq!(
+            root_after(recorded, vec![reset, write(2)]),
+            (None, Some(UNMATERIALISED_STORAGE_ROOT))
+        );
+        assert_eq!(
+            root_after(recorded, vec![AccountUpdate::removed(addr(1))]),
+            (None, None)
+        );
+        assert_eq!(
+            root_after(
+                recorded,
+                vec![
+                    AccountUpdate::removed(addr(1)),
+                    update_with_info(addr(1), 1, 0)
+                ]
+            ),
+            (None, Some(*EMPTY_TRIE_HASH))
+        );
+    }
+
+    /// Only a `stateDiff` that sets slots to zero and none to anything else SHALL count as one
+    /// that may empty the storage: for every other override the updates alone tell.
+    #[test]
+    fn only_an_all_zero_state_diff_might_empty_the_storage() {
+        let slots = |entries: &[(u8, u64)]| -> BTreeMap<H256, U256> {
+            entries
+                .iter()
+                .map(|(key, value)| (slot(*key), U256::from(*value)))
+                .collect()
+        };
+        for (storage_mode, expected) in [
+            (StorageMode::None, false),
+            (StorageMode::Replace(slots(&[])), false),
+            (StorageMode::Replace(slots(&[(1, 0)])), false),
+            (StorageMode::Replace(slots(&[(1, 1)])), false),
+            (StorageMode::Diff(slots(&[])), false),
+            (StorageMode::Diff(slots(&[(1, 1)])), false),
+            (StorageMode::Diff(slots(&[(1, 0), (2, 1)])), false),
+            (StorageMode::Diff(slots(&[(1, 0)])), true),
+            (StorageMode::Diff(slots(&[(1, 0), (2, 0)])), true),
+        ] {
+            let override_ = StateOverride {
+                balance: Some(U256::one()),
+                storage_mode,
+                ..Default::default()
+            };
+            assert_eq!(override_.might_empty_storage(), expected, "{override_:?}");
+        }
+    }
+
+    /// Only a read that depends on a hash the simulation does not have SHALL be noted, once:
+    /// `BLOCKHASH` of a block past the base whose hash is not recorded, and any slot of the
+    /// EIP-2935 contract, whether the overlay or the base answers.
+    #[test]
+    fn reads_of_unknown_hashes_are_noted() {
+        let mut overlay = SimulationOverlay::new(100);
+        overlay.insert_block_hash(101, H256::repeat_byte(0xbb));
+        let shared: Arc<SharedSimulationOverlay> = Arc::new(overlay.into());
+        let mock = MockDb::default();
+        let real = H256::repeat_byte(0xaa);
+        mock.block_hashes.lock().unwrap().insert(90, real);
+        let db = SimulationVmDatabase::new(mock, shared.clone());
+        let history = HISTORY_STORAGE_ADDRESS.address;
+
+        db.get_block_hash(90).unwrap();
+        db.get_block_hash(101).unwrap();
+        db.get_account_state(history).unwrap();
+        db.get_storage_slot(addr(1), slot(1)).unwrap();
+        assert!(!shared.take_unknown_hash_read());
+
+        db.get_block_hash(102).unwrap();
+        assert!(shared.take_unknown_hash_read());
+        assert!(!shared.take_unknown_hash_read(), "noted once");
+
+        db.get_storage_slot(history, slot(1)).unwrap();
+        assert!(shared.take_unknown_hash_read());
+        shared.write().unwrap().merge_update(AccountUpdate {
+            added_storage: [(slot(1), U256::one())].into_iter().collect(),
+            ..AccountUpdate::new(history)
+        });
+        let clone = db.clone();
+        for db in [db, clone] {
+            db.get_storage_slot(history, slot(1)).unwrap();
+            assert!(shared.take_unknown_hash_read());
+        }
+    }
+
+    /// Whether an account is left without storage SHALL count as known exactly when the root
+    /// given for it is empty for no storage and not for some: not once the slots written to
+    /// storage it had in the base are all zero, unless its root was computed since.
+    #[test]
+    fn storage_emptiness_is_unknown_only_after_zeroing_base_storage() {
+        let mock = MockDb::default();
+        mock.accounts.lock().unwrap().insert(
+            addr(1),
+            AccountState {
+                storage_root: H256::repeat_byte(0xab),
+                ..Default::default()
+            },
+        );
+        let write = |at: u8, slots: &[(u8, u64)]| AccountUpdate {
+            added_storage: slots
+                .iter()
+                .map(|(key, value)| (slot(*key), U256::from(*value)))
+                .collect(),
+            ..update_with_info(addr(at), 0, 1)
+        };
+        let reset = AccountUpdate {
+            removed_storage: true,
+            ..write(1, &[(1, 0)])
+        };
+        for (updates, known) in [
+            (vec![], true),
+            (vec![write(1, &[])], true),
+            (vec![write(1, &[(1, 1)])], true),
+            (vec![write(1, &[(1, 0)])], false),
+            (vec![write(1, &[(1, 0), (2, 1)])], true),
+            (vec![write(1, &[(2, 1)]), write(1, &[(2, 0)])], false),
+            (vec![reset], true),
+            (vec![AccountUpdate::removed(addr(1))], true),
+            (vec![write(2, &[(1, 0)])], true),
+        ] {
+            let address = updates.first().map_or(addr(1), |update| update.address);
+            let mut overlay = SimulationOverlay::new(0);
+            for update in &updates {
+                overlay.merge_update(update.clone());
+            }
+            let shared: Arc<SharedSimulationOverlay> = Arc::new(overlay.into());
+            let db = SimulationVmDatabase::new(mock.clone(), shared.clone());
+            assert_eq!(
+                db.knows_whether_storage_is_empty(address).unwrap(),
+                known,
+                "{updates:?}"
+            );
+            let mut overlay = shared.write().unwrap();
+            overlay.record_storage_root(address, *EMPTY_TRIE_HASH);
+            drop(overlay);
+            assert!(db.knows_whether_storage_is_empty(address).unwrap());
+        }
     }
 
     #[test]
@@ -1297,7 +2346,7 @@ mod simulation_db_tests {
             added_storage: [(slot(2), U256::from(22))].into_iter().collect(),
             ..Default::default()
         });
-        let db = SimulationVmDatabase::new(MockDb::default(), Arc::new(overlay));
+        let db = SimulationVmDatabase::new(MockDb::default(), Arc::new(overlay.into()));
         assert_eq!(
             db.get_storage_slot(addr(1), slot(1)).unwrap(),
             Some(U256::zero())
@@ -1316,7 +2365,7 @@ mod simulation_db_tests {
         let mut overlay = SimulationOverlay::new(100);
         let simulated = H256::repeat_byte(0xbb);
         overlay.insert_block_hash(101, simulated);
-        let db = SimulationVmDatabase::new(mock, Arc::new(overlay));
+        let db = SimulationVmDatabase::new(mock, Arc::new(overlay.into()));
         assert_eq!(db.get_block_hash(90).unwrap(), real);
         assert_eq!(db.get_block_hash(101).unwrap(), simulated);
         assert_eq!(db.get_block_hash(102).unwrap(), H256::zero());
@@ -1332,7 +2381,7 @@ mod simulation_db_tests {
             code: Some(code.clone()),
             ..Default::default()
         });
-        let db = SimulationVmDatabase::new(MockDb::default(), Arc::new(overlay));
+        let db = SimulationVmDatabase::new(MockDb::default(), Arc::new(overlay.into()));
         assert_eq!(
             db.get_account_code(hash).unwrap().code_bytes(),
             code.code_bytes()
@@ -1347,7 +2396,10 @@ mod simulation_db_tests {
     /// backend reporting zero to stop warming.
     #[test]
     fn code_cache_budget_is_the_inner_backend_s() {
-        let db = SimulationVmDatabase::new(MockDb::default(), Arc::new(SimulationOverlay::new(0)));
+        let db = SimulationVmDatabase::new(
+            MockDb::default(),
+            Arc::new(SimulationOverlay::new(0).into()),
+        );
         assert_eq!(db.code_cache_budget_bytes(), MOCK_CODE_CACHE_BUDGET);
         // Without the forward this would be the trait default instead.
         assert_ne!(db.code_cache_budget_bytes(), 64 * 1024 * 1024);
@@ -2033,5 +3085,485 @@ mod seeded_cache_tests {
         let store = Store::new("", EngineType::InMemory).unwrap();
         let db = StoreVmDatabase::new_for_test(store);
         assert_seeded(db.account_state_cache.read().unwrap().hasher());
+    }
+}
+
+#[cfg(test)]
+mod state_view_tests {
+    use super::*;
+    use ethrex_common::types::{AccountInfo, Block, BlockBody, Genesis, GenesisAccount};
+    use ethrex_storage::{EngineType, UpdateBatch};
+
+    const SLOT: u64 = 7;
+
+    fn account() -> Address {
+        Address::from_low_u64_be(0xabc)
+    }
+
+    /// A store at its genesis, where `account()` holds balance 1 and slot `SLOT` holds 5.
+    async fn store_at_genesis() -> (Store, BlockHeader) {
+        let mut genesis = Genesis::default();
+        genesis.alloc.insert(
+            account(),
+            GenesisAccount {
+                code: Bytes::new(),
+                storage: BTreeMap::from([(U256::from(SLOT), U256::from(5))]),
+                balance: U256::one(),
+                nonce: 0,
+            },
+        );
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        let header = store.get_block_header(0).unwrap().unwrap();
+        (store, header)
+    }
+
+    /// Commits a child of `parent` where `account()` holds balance 2 and slot `SLOT` holds 6,
+    /// and makes it the head.
+    async fn commit_child(store: &Store, parent: &BlockHeader) -> BlockHeader {
+        commit_child_with(store, parent, 2, 6).await
+    }
+
+    /// Commits a child of `parent` where `account()` holds `balance` and slot `SLOT` holds
+    /// `value`, and makes it the head.
+    async fn commit_child_with(
+        store: &Store,
+        parent: &BlockHeader,
+        balance: u64,
+        value: u64,
+    ) -> BlockHeader {
+        let mut update = AccountUpdate::new(account());
+        update.info = Some(AccountInfo {
+            code_hash: *EMPTY_KECCAK_HASH,
+            balance: U256::from(balance),
+            nonce: 0,
+        });
+        update
+            .added_storage
+            .insert(H256::from_low_u64_be(SLOT), U256::from(value));
+        let updates = store
+            .apply_account_updates_batch(parent.hash(), &[update])
+            .unwrap()
+            .unwrap();
+        let header = BlockHeader {
+            parent_hash: parent.hash(),
+            number: parent.number + 1,
+            state_root: updates.state_trie_hash,
+            ..Default::default()
+        };
+        store
+            .store_block_updates(UpdateBatch {
+                account_updates: updates.state_updates,
+                storage_updates: updates.storage_updates,
+                wiped_storages: updates.wiped_storages,
+                blocks: vec![Block::new(header.clone(), BlockBody::default())],
+                receipts: vec![],
+                code_updates: updates.code_updates,
+                commit_depth: None,
+                wait_for_flush: true,
+            })
+            .unwrap();
+        store
+            .forkchoice_update(vec![], header.number, header.hash(), None, None)
+            .await
+            .unwrap();
+        header
+    }
+
+    fn shared_state(db: &StoreVmDatabase) -> Option<u64> {
+        db.state_view
+            .as_ref()
+            .and_then(|view| view.shared_state_id())
+    }
+
+    /// Databases built for simulations on the head's state SHALL share one pinned state and
+    /// read what [`StoreVmDatabase::new`] reads, and a state override SHALL never reach the
+    /// reads they share. Once the head changes, a new database SHALL read the new head's
+    /// state through a pinned state of its own, while one built before keeps reading the
+    /// state it was built on, and the old head's state stays shared, apart from the new
+    /// head's, as a recent head's.
+    #[tokio::test]
+    async fn simulations_share_the_head_state_and_the_recent_ones() {
+        let (store, genesis) = store_at_genesis().await;
+        let slot = H256::from_low_u64_be(SLOT);
+        let absent = Address::repeat_byte(0xee);
+        let first = StoreVmDatabase::new_with_state_view(store.clone(), genesis.clone()).unwrap();
+        let second = StoreVmDatabase::new_with_state_view(store.clone(), genesis.clone()).unwrap();
+        let head_state = shared_state(&first);
+        assert!(head_state.is_some());
+        assert_eq!(shared_state(&second), head_state);
+
+        let plain = StoreVmDatabase::new(store.clone(), genesis.clone()).unwrap();
+        for db in [&first, &second] {
+            assert_eq!(
+                db.get_account_state(account()).unwrap(),
+                plain.get_account_state(account()).unwrap()
+            );
+            assert_eq!(db.get_account_state(absent).unwrap(), None);
+            assert_eq!(
+                db.get_storage_slot(account(), slot).unwrap(),
+                plain.get_storage_slot(account(), slot).unwrap()
+            );
+            assert_eq!(
+                db.get_storage_slot(account(), H256::repeat_byte(9))
+                    .unwrap(),
+                None
+            );
+            assert_eq!(db.get_storage_slot(absent, slot).unwrap(), None);
+        }
+        let balance =
+            |db: &dyn VmDatabase| db.get_account_state(account()).unwrap().unwrap().balance;
+        assert_eq!(balance(&first), U256::one());
+        assert_eq!(
+            first.get_storage_slot(account(), slot).unwrap(),
+            Some(U256::from(5))
+        );
+
+        let overrides = BTreeMap::from([(
+            account(),
+            StateOverride {
+                balance: Some(U256::from(99)),
+                storage_mode: StorageMode::Diff(BTreeMap::from([(slot, U256::from(98))])),
+                ..Default::default()
+            },
+        )]);
+        let overlaid = OverlaidVmDatabase::new(second.clone(), Arc::new(overrides), genesis.number);
+        assert_eq!(balance(&overlaid), U256::from(99));
+        assert_eq!(
+            overlaid.get_storage_slot(account(), slot).unwrap(),
+            Some(U256::from(98))
+        );
+        let third = StoreVmDatabase::new_with_state_view(store.clone(), genesis.clone()).unwrap();
+        assert_eq!(shared_state(&third), head_state);
+        assert_eq!(balance(&third), U256::one());
+        assert_eq!(
+            third.get_storage_slot(account(), slot).unwrap(),
+            Some(U256::from(5))
+        );
+
+        let child = commit_child(&store, &genesis).await;
+        let after = StoreVmDatabase::new_with_state_view(store.clone(), child).unwrap();
+        assert!(shared_state(&after).is_some());
+        assert_ne!(shared_state(&after), head_state);
+        assert_eq!(balance(&after), U256::from(2));
+        assert_eq!(
+            after.get_storage_slot(account(), slot).unwrap(),
+            Some(U256::from(6))
+        );
+        assert_eq!(balance(&first), U256::one());
+        assert_eq!(
+            first.get_storage_slot(account(), slot).unwrap(),
+            Some(U256::from(5))
+        );
+        let parent = StoreVmDatabase::new_with_state_view(store.clone(), genesis.clone()).unwrap();
+        assert_eq!(shared_state(&parent), head_state);
+        assert_eq!(balance(&parent), U256::one());
+        assert_eq!(
+            parent.get_storage_slot(account(), slot).unwrap(),
+            Some(U256::from(5))
+        );
+        assert_eq!(balance(&after), U256::from(2));
+    }
+
+    /// A database reading through a view SHALL keep each account it reads, whether the view
+    /// is a recent head's shared one or an older state's own, and read a slot with the
+    /// storage root of the account it kept rather than reading the account again.
+    #[tokio::test]
+    async fn view_reads_are_kept_per_database() {
+        let (store, genesis) = store_at_genesis().await;
+        let slot = H256::from_low_u64_be(SLOT);
+        let absent = Address::repeat_byte(0xee);
+        let child = commit_child(&store, &genesis).await;
+        // Heads after the child, until genesis is no longer one of the recent heads'.
+        let mut head = child.clone();
+        for value in 0..3 {
+            head = commit_child_with(&store, &head, 10 + value, 20 + value).await;
+        }
+        for (header, shared, expected) in [(genesis, false, 5), (child, true, 6)] {
+            let db = StoreVmDatabase::new_with_state_view(store.clone(), header).unwrap();
+            assert_eq!(shared_state(&db).is_some(), shared);
+            assert_eq!(
+                db.get_storage_slot(account(), slot).unwrap(),
+                Some(U256::from(expected))
+            );
+            assert_eq!(db.get_storage_slot(absent, slot).unwrap(), None);
+            let kept = db.account_state_cache.read().unwrap();
+            let entry = kept.get(&account()).copied().flatten().unwrap();
+            assert_eq!(entry.state.balance, U256::from(expected - 4));
+            assert_eq!(
+                entry.hashed_address,
+                H256::from(keccak_hash(account().to_fixed_bytes()))
+            );
+            assert!(matches!(kept.get(&absent), Some(None)));
+        }
+    }
+
+    /// A rooted slot read and batch reads on a pinned [`StoreVmDatabase`] SHALL read through
+    /// its pinned [`StateView`] rather than the live store, returning the pinned values even
+    /// after a disk commit retires the pinned root from the live trie cache and overwrites
+    /// the live disk state.
+    #[tokio::test]
+    async fn rooted_slot_read_honors_pinned_state_view_after_head_advances() {
+        let (store, genesis) = store_at_genesis().await;
+        let slot = H256::from_low_u64_be(SLOT);
+        let pinned_shared =
+            StoreVmDatabase::new_with_state_view(store.clone(), genesis.clone()).unwrap();
+        let pinned_unshared =
+            StoreVmDatabase::new_with_unshared_state_view(store.clone(), genesis.clone()).unwrap();
+        let unpinned = StoreVmDatabase::new(store.clone(), genesis.clone()).unwrap();
+        let genesis_state = pinned_shared
+            .get_account_state(account())
+            .unwrap()
+            .expect("genesis account exists");
+        assert_ne!(genesis_state.storage_root, *EMPTY_TRIE_HASH);
+
+        // Commit two children directly to disk (`commit_depth: Some(0)` flushes the parent
+        // layer on the second child) so the live store retires `genesis` and overwrites the
+        // live disk root with newer state.
+        let mut parent = genesis.clone();
+        let mut child_header = genesis.clone();
+        for (balance, value) in [(99u64, 77u64), (100u64, 78u64)] {
+            let mut update = AccountUpdate::new(account());
+            update.info = Some(AccountInfo {
+                code_hash: *EMPTY_KECCAK_HASH,
+                balance: U256::from(balance),
+                nonce: 0,
+            });
+            update.added_storage.insert(slot, U256::from(value));
+            let updates = store
+                .apply_account_updates_batch(parent.hash(), &[update])
+                .unwrap()
+                .unwrap();
+            child_header = BlockHeader {
+                parent_hash: parent.hash(),
+                number: parent.number + 1,
+                state_root: updates.state_trie_hash,
+                ..Default::default()
+            };
+            store
+                .store_block_updates(UpdateBatch {
+                    account_updates: updates.state_updates,
+                    storage_updates: updates.storage_updates,
+                    wiped_storages: updates.wiped_storages,
+                    blocks: vec![Block::new(child_header.clone(), BlockBody::default())],
+                    receipts: vec![],
+                    code_updates: updates.code_updates,
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                })
+                .unwrap();
+            store
+                .forkchoice_update(vec![], child_header.number, child_header.hash(), None, None)
+                .await
+                .unwrap();
+            parent = child_header.clone();
+        }
+
+        // Confirm the live store has retired `genesis`: an unpinned batch read against `genesis`
+        // is rejected because `genesis` no longer reaches the live disk root.
+        assert!(
+            unpinned.get_account_states_batch(&[account()]).is_err(),
+            "live store must have retired genesis root to disk"
+        );
+
+        // Both shared and unshared pinned views still serve genesis point, rooted, and batch
+        // reads cleanly (note `pinned_unshared` has never read `account()` before, so its batch
+        // reads exercise the uncached pinned batch path after retirement).
+        for pinned in [&pinned_shared, &pinned_unshared] {
+            assert_eq!(
+                pinned
+                    .get_storage_slot_with_root(account(), slot, genesis_state.storage_root, None)
+                    .unwrap(),
+                Some(U256::from(5))
+            );
+            assert_eq!(
+                pinned
+                    .get_storage_slot_with_root(
+                        account(),
+                        slot,
+                        genesis_state.storage_root,
+                        Some(H256::from(keccak_hash(account().to_fixed_bytes()))),
+                    )
+                    .unwrap(),
+                Some(U256::from(5))
+            );
+            let fresh_acct = pinned.get_account_states_batch(&[account()]).unwrap();
+            assert_eq!(fresh_acct[0].unwrap().balance, U256::one());
+            let fresh_slots = pinned
+                .get_storage_slots_batch(&[(account(), slot)])
+                .unwrap();
+            assert_eq!(fresh_slots[0], Some(U256::from(5)));
+        }
+        // Verify unshared pinned view at the new head sees the committed value (78).
+        let pinned_head =
+            StoreVmDatabase::new_with_unshared_state_view(store.clone(), child_header.clone())
+                .unwrap();
+        assert_eq!(
+            pinned_head
+                .get_storage_slots_batch(&[(account(), slot)])
+                .unwrap(),
+            vec![Some(U256::from(78))]
+        );
+    }
+
+    /// A database for replaying blocks SHALL read a recent head's state through the view
+    /// its other readers share, with the block hashes it was given, and SHALL read any
+    /// other state without a view, as [`StoreVmDatabase::new_with_block_hash_cache`] does.
+    #[tokio::test]
+    async fn replays_share_a_recent_heads_state_only() {
+        let (store, genesis) = store_at_genesis().await;
+        let slot = H256::from_low_u64_be(SLOT);
+        let head = StoreVmDatabase::new_with_state_view(store.clone(), genesis.clone()).unwrap();
+        let known = BTreeMap::from([(7, H256::repeat_byte(7))]);
+        let replay = StoreVmDatabase::new_with_shared_state_and_block_hash_cache(
+            store.clone(),
+            genesis.clone(),
+            known.clone(),
+        )
+        .unwrap();
+        assert!(shared_state(&replay).is_some());
+        assert_eq!(shared_state(&replay), shared_state(&head));
+        assert_eq!(
+            replay.get_storage_slot(account(), slot).unwrap(),
+            Some(U256::from(5))
+        );
+        let plain = StoreVmDatabase::new_with_block_hash_cache(
+            store.clone(),
+            genesis.clone(),
+            known.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            *replay.block_hash_cache.lock().unwrap(),
+            *plain.block_hash_cache.lock().unwrap()
+        );
+
+        // Not a recent head's state: no view at all.
+        let mut other = genesis;
+        other.state_root = H256::repeat_byte(0x42);
+        let missing =
+            StoreVmDatabase::new_with_shared_state_and_block_hash_cache(store, other, known);
+        assert!(matches!(missing, Err(EvmError::MissingState(_))));
+    }
+
+    /// A state the node does not hold SHALL be reported as [`StoreVmDatabase::new`] reports
+    /// it.
+    #[tokio::test]
+    async fn a_missing_state_is_reported_as_without_a_view() {
+        let (store, genesis) = store_at_genesis().await;
+        let missing = BlockHeader {
+            state_root: H256::repeat_byte(0x42),
+            ..genesis
+        };
+        let Err(EvmError::MissingState(message)) =
+            StoreVmDatabase::new_with_state_view(store.clone(), missing.clone())
+        else {
+            panic!("a missing state opened");
+        };
+        let Err(EvmError::MissingState(expected)) = StoreVmDatabase::new(store, missing) else {
+            panic!("a missing state opened");
+        };
+        assert_eq!(message, expected);
+    }
+}
+
+#[cfg(test)]
+mod rooted_read_tests {
+    use super::*;
+    use crate::flat_state_cache::{FlatStateCache, FlatStateCacheBudget};
+    use ethrex_common::types::Fork;
+    use ethrex_common::types::Genesis;
+    use ethrex_storage::EngineType;
+    use ethrex_vm::DynVmDatabase;
+    use ethrex_vm::backends::{CachingDatabase, FlatStateLayer, LevmDatabase};
+    use std::path::Path;
+    use std::str::FromStr;
+
+    /// The genesis account of the fixture that holds storage: slot 1 holds 1, slot 2 holds 2.
+    const CONTRACT: &str = "0x8bebc8ba651aee624937e7d897853ac30c95a067";
+
+    async fn genesis_store() -> (Store, BlockHeader) {
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("genesis loads");
+        let mut store = Store::new("", EngineType::InMemory).expect("store builds");
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("genesis state is added");
+        let header = store
+            .get_block_header(0)
+            .expect("header reads")
+            .expect("genesis header exists");
+        (store, header)
+    }
+
+    /// Down the whole stack a block reads through (block cache, flat state cache, VM adapter,
+    /// store database), a slot the caches miss is read with the storage root and hashed address
+    /// of the account the flat state cache holds: the same value the store database returns
+    /// with its own account lookup, without that lookup. An account with the empty root reads
+    /// zero the same way.
+    #[tokio::test]
+    async fn a_cached_account_s_slot_is_read_without_an_account_lookup() {
+        let (store, header) = genesis_store().await;
+        let contract = Address::from_str(CONTRACT).expect("address parses");
+        let absent = Address::repeat_byte(0x42);
+        let contract_state = store
+            .get_account_state_by_root(header.state_root, contract)
+            .expect("account reads")
+            .expect("contract exists");
+        assert_ne!(contract_state.storage_root, *EMPTY_TRIE_HASH);
+        let slot = H256::from_low_u64_be(2);
+
+        let db = StoreVmDatabase::new(store.clone(), header.clone()).expect("state exists");
+        let lookups = db.account_state_cache.clone();
+        let inner: Arc<dyn LevmDatabase> = Arc::new(Box::new(db) as DynVmDatabase);
+        let cache = CachingDatabase::new(inner, false);
+        let flat = Arc::new(FlatStateCache::new(
+            FlatStateCacheBudget {
+                slot_bytes: 4 << 20,
+                account_bytes: 4 << 20,
+            },
+            false,
+        ));
+        let view = flat
+            .attach(header.hash(), Fork::Paris, true, || true)
+            .expect("an empty cache takes any parent");
+        view.fill_account(contract, contract_state);
+        view.fill_account(absent, AccountState::default());
+        assert!(cache.attach_flat_state(view));
+
+        assert_eq!(
+            cache.get_storage_value(contract, slot).expect("slot reads"),
+            U256::from(2)
+        );
+        assert_eq!(
+            cache.get_storage_value(absent, slot).expect("slot reads"),
+            U256::zero()
+        );
+        assert!(
+            lookups.read().expect("cache lock").is_empty(),
+            "no account was looked up"
+        );
+
+        let plain = StoreVmDatabase::new(store, header).expect("state exists");
+        assert_eq!(
+            plain.get_storage_slot(contract, slot).expect("slot reads"),
+            Some(U256::from(2))
+        );
+        assert_eq!(
+            plain
+                .get_storage_slot_with_root(contract, slot, contract_state.storage_root, None)
+                .expect("slot reads"),
+            Some(U256::from(2))
+        );
+        assert_eq!(
+            plain
+                .get_storage_slot_with_root(absent, slot, *EMPTY_TRIE_HASH, None)
+                .expect("slot reads"),
+            plain.get_storage_slot(absent, slot).expect("slot reads")
+        );
     }
 }

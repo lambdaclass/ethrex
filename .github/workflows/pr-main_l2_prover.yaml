@@ -128,6 +128,9 @@ jobs:
       - name: Clippy exec
         run: |
           cargo clippy -p ethrex-prover --all-targets
+      - name: Test exec
+        run: |
+          cargo test -p ethrex-prover --features l2 --lib
 
   lint_tdx:
     name: Lint tdx backend

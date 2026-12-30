@@ -16,10 +16,10 @@ sequenceDiagram
     participant Prover
     participant ProofCoordinator
     Prover->>+ProofCoordinator: BatchRequest(commit_hash, prover_type)
-    ProofCoordinator-->>-Prover: BatchResponse(batch_number, inputs, format)
+    ProofCoordinator-->>-Prover: BatchResponse(batch_number, inputs, format, seal_generation)
     Prover->>+zkVM: Prove(inputs)
     zkVM-->>-Prover: generates zk proof
-    Prover->>+ProofCoordinator: ProofSubmit(batch_number, proof)
+    Prover->>+ProofCoordinator: ProofSubmit(batch_number, proof, seal_generation)
     ProofCoordinator-->>-Prover: ProofSubmitACK(batch_number)
 ```
 
@@ -37,9 +37,15 @@ When a prover sends a `BatchRequest`, the coordinator decides what to respond ba
    - If the batch **does not exist** and the prover's code version matches the coordinator's, the prover is simply ahead of the proposer. The coordinator responds with an empty `BatchResponse`.
    - If the batch **does not exist** and the versions **differ**, the prover is stale: future batches will be created with the coordinator's version. The coordinator responds with `VersionMismatch`.
 
-5. **Version match**: the batch exists, so its public input must also exist (they are stored atomically). The coordinator looks up the input for the prover's code version. If not found, the batch was created with a different version — the coordinator responds with `VersionMismatch`.
+5. **Version match**: the batch exists, so its public input must also exist (they are stored atomically). The coordinator looks up the input for the prover's code version. If not found, the batch was created with a different version — the coordinator responds with `VersionMismatch`. The coordinator checks this before it assigns the batch, so a prover of another version never holds it back.
 
 6. **Happy path**: the batch exists, has no proof for this type yet, and has input matching the prover's version. The coordinator responds with a full `BatchResponse` containing the batch number, input data, and proof format.
+
+### Batches replaced while they are proven
+
+A batch that isn't committed yet can be replaced by another one with the same number while a prover works on it. Each batch sealed with a number has a higher `seal_generation` than the ones before it. The coordinator sends it with the input, and the prover sends it back with the proof. If the batch in the database has another one by then, the coordinator acknowledges the proof but doesn't store it, and the new batch is assigned as any other. The first generation of each number is random, so a proof made for a store that was lost, such as one in memory when the node restarts, isn't taken for one of the next store.
+
+Batches sealed by a release without generations have generation 0, and are proven by provers of that release, which send back the batch number but no generation. The coordinator sends them the number plus 2^63 instead, and only stores a proof without a generation if it comes with such a number. The proof of a batch that was assigned before the upgrade doesn't, and it is dropped: another batch could have been sealed with that number since. The prover then gets the batch again.
 
 ### Prover-side handling
 

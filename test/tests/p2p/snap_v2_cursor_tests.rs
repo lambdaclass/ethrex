@@ -233,3 +233,107 @@ fn chunk_count_does_not_change_the_frontier() {
         assert!(cursor.is_complete(), "chunks={chunks}");
     }
 }
+
+/// Every order in which three slot intervals of one contract can drain.
+const DRAIN_ORDERS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+
+/// A contract's slot space split into intervals served concurrently SHALL
+/// answer per slot exactly as far as each interval has come, whatever order
+/// the intervals advance and drain in: a slot is fetched once its own
+/// interval has passed it or is gone, and never because a neighbour moved.
+#[test]
+fn split_slot_space_answers_per_interval_in_any_drain_order() {
+    let account = at(50);
+    let max = H256::repeat_byte(0xff);
+    let bounds = [(at(0), at(99)), (at(100), at(199)), (at(200), max)];
+    let probes = [
+        at(0),
+        at(49),
+        at(50),
+        at(99),
+        at(100),
+        at(149),
+        at(150),
+        at(199),
+        at(200),
+        at(249),
+        at(250),
+        at(10_000),
+        max,
+    ];
+
+    for order in DRAIN_ORDERS {
+        let mut cursor = DownloadCursor::new(1);
+        cursor.open_storage_ranges(
+            account,
+            bounds
+                .iter()
+                .map(|(next, last)| HashRange::new(*next, *last))
+                .collect(),
+        );
+        // How far each interval has come: `Some(next)` while open, `None`
+        // once drained.
+        let mut model: Vec<Option<H256>> = bounds.iter().map(|(next, _)| Some(*next)).collect();
+        let check = |cursor: &DownloadCursor, model: &[Option<H256>], step: &str| {
+            for probe in probes {
+                let owner = bounds
+                    .iter()
+                    .position(|(next, last)| probe >= *next && probe <= *last)
+                    .expect("the intervals tile the space");
+                let expected = match model[owner] {
+                    Some(next) => probe < next,
+                    None => true,
+                };
+                assert_eq!(
+                    cursor.is_storage_fetched(account, probe),
+                    expected,
+                    "order {order:?}, {step}, slot {probe:?}"
+                );
+            }
+        };
+        check(&cursor, &model, "opened");
+
+        // Every interval serves its first half, last interval first.
+        for index in [2, 0, 1] {
+            let through = at(index as u64 * 100 + 49);
+            cursor.advance_storage_range(account, bounds[index].1, through);
+            model[index] = Some(at(index as u64 * 100 + 50));
+            check(&cursor, &model, &format!("advanced interval {index}"));
+        }
+
+        // Then each drains in turn: the first by its last slot, the second by
+        // a proof that nothing is left in it, the third by serving the rest.
+        for (step, index) in order.into_iter().enumerate() {
+            match step {
+                0 => cursor.advance_storage_range(account, bounds[index].1, bounds[index].1),
+                1 => cursor.complete_storage_range(account, bounds[index].1),
+                _ => cursor.advance_storage_range(account, bounds[index].1, max),
+            }
+            model[index] = None;
+            check(&cursor, &model, &format!("drained interval {index}"));
+
+            // A late answer for a drained interval, or one behind where an
+            // open interval stands, moves nothing.
+            cursor.advance_storage_range(account, bounds[index].1, bounds[index].0);
+            for (other, (next, last)) in bounds.iter().enumerate() {
+                if model[other].is_some() {
+                    cursor.advance_storage_range(account, *last, *next);
+                }
+            }
+            check(
+                &cursor,
+                &model,
+                &format!("stale answers after interval {index}"),
+            );
+        }
+        assert!(cursor.is_storage_complete(account), "order {order:?}");
+        assert!(cursor.storage_ranges(account).is_none(), "order {order:?}");
+    }
+}

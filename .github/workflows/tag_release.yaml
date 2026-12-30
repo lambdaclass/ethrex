@@ -2,13 +2,31 @@ name: Ethrex Release
 
 on:
   push:
-    # On tags, this generates a release and pushes docker images with the tag name
+    # On tags, this generates a release and pushes docker images with the tag name.
+    # GitHub Actions does not evaluate `paths-ignore` for tag pushes, so release tags
+    # (`v*.*.*-*`) still trigger unconditionally even if the tagged commit only touched docs.
     tags:
       - "v*.*.*-*"
     # On pushes to main, this silently builds and pushes docker images tagged as 'main'
     branches:
       - main
+    # Skip 75-minute release/Labs Docker builds for docs-only merges to `main`.
+    paths-ignore:
+      - "README.md"
+      - "ROADMAP.md"
+      - "docs/**"
+      - "**/*.md"
   workflow_dispatch:
+
+# Ensure back-to-back pushes to `main` cancel superseded `:main` image builds so an
+# older run can never finish last and overwrite `ghcr.io/lambdaclass/ethrex:main`,
+# while manual `workflow_dispatch` dry runs stay in a separate concurrency group.
+# Push builds keep the existing `ethrex-release-<ref>` group name so rollout cancels
+# any already-running push build seamlessly.
+# Tag releases (`refs/tags/v*`) use distinct per-tag groups and are never cancelled.
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && format('ethrex-release-dispatch-{0}', github.ref) || format('ethrex-release-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 permissions:
   contents: write
@@ -48,6 +66,13 @@ jobs:
           - platform: macos-latest
             os: macos
             arch: aarch64
+          # Same storage features as the L1 Docker image: new snap-sync datadirs use EthrexDB.
+          - platform: ubuntu-22.04
+            stack: l1
+            features: ethrexdb,rocksdb-io-uring
+          - platform: ubuntu-22.04-arm
+            stack: l1
+            features: ethrexdb,rocksdb-io-uring
           - platform: macos-latest
             os: macos
             stack: l2
@@ -122,11 +147,51 @@ jobs:
       - name: Install solc
         uses: $/.github/actions/install-solc
 
+      # `rocksdb-io-uring` needs liburing >= 2.1, and the Ubuntu 22.04 package reports 2.0. Build
+      # the version the Docker images use (2.3), as a static library only, so the binary keeps
+      # running on hosts without liburing.so.2.
+      - name: Build static liburing (only Linux L1)
+        if: ${{ matrix.os == 'linux' && matrix.stack == 'l1' }}
+        env:
+          LIBURING_COMMIT: 4915f2af869876d892a1f591ee2c21be21c6fc5c # liburing-2.3
+        run: |
+          set -euo pipefail
+          source .github/scripts/retry.sh
+          src="$RUNNER_TEMP/liburing"
+          prefix="$RUNNER_TEMP/liburing-static"
+          git init -q "$src"
+          retry git -C "$src" fetch -q --depth 1 https://github.com/axboe/liburing.git "$LIBURING_COMMIT"
+          git -C "$src" checkout -q FETCH_HEAD
+          (cd "$src" && ./configure --prefix="$prefix" && make ENABLE_SHARED=0 install)
+          {
+            echo "LIBURING_STATIC=1"
+            echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig"
+          } >> "$GITHUB_ENV"
+
       - name: Build ethrex
         run: |
           COMPILE_CONTRACTS=true ${{ matrix.gpu_flags }} cargo build --release --features "${{ matrix.features }}" --bin ethrex
           chmod +x target/release/ethrex
           mv target/release/ethrex ethrex${{ matrix.l2_suffix }}-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.gpu_suffix }}
+
+      # A matrix entry that stops matching would silently drop the features.
+      - name: Check storage features (only Linux L1)
+        if: ${{ matrix.os == 'linux' && matrix.stack == 'l1' }}
+        run: |
+          set -euo pipefail
+          bin="./ethrex-${{ matrix.os }}-${{ matrix.arch }}"
+          dynamic="$(LC_ALL=C readelf -d "$bin")"
+          if grep -qiE '\(NEEDED\).*liburing' <<< "$dynamic"; then
+            echo "::error::$bin depends on liburing.so"
+            exit 1
+          fi
+          # `doctor` may exit non-zero for reasons that belong to the runner.
+          report="$("$bin" doctor --datadir "$RUNNER_TEMP/empty-datadir" || true)"
+          if ! grep -qF 'storage.backend (effective): ethrexdb' <<< "$report"; then
+            printf '%s\n' "$report"
+            echo "::error::a new snap-sync datadir would not use EthrexDB"
+            exit 1
+          fi
 
       - name: Copy verification keys
         if: ${{ matrix.platform == 'ubuntu-22.04' && matrix.stack == 'l2_gpu' }} # Run only once
@@ -351,6 +416,47 @@ jobs:
           fi
           echo "statelessOutputBytes match ($expected_len bytes, plus $padding bytes of runtime zero padding)"
 
+      # The run above does not show that the ZisK guest can be proven. ere-server
+      # executes on ZisK's Fast emulator, the smallest of the emulators ZisK
+      # generates from an ELF. Proving runs the minimal-trace, ROM-histogram and
+      # memory-operations emulators, which are larger, and ZisK links every one
+      # of them below a fixed address (0x0FF00000 in 1.4.0-alpha, which leaves
+      # about 251 MiB per emulator). A guest can pass the check above and still
+      # outgrow that limit, which is how v32.0.0-rc.1 published a guest that
+      # could not be set up for proving (issue #7561).
+      #
+      # `cargo-zisk execute --asm` builds the proving emulators and then starts
+      # them. Only the build is checked here: the build peaks at about 7 GiB of
+      # memory, but the started emulators lock more than this runner has (the
+      # whole command peaks at about 17 GiB), and the one ZisK command that
+      # builds without starting (`cargo-zisk setup`) needs the proving key. So
+      # the start is made to fail at once with a zero `memlock` limit, the exit
+      # status is ignored, and the step passes only if ZisK reported that it
+      # generated every emulator. ere-server is removed first to give its memory
+      # back, and the memory limit keeps a build that outgrows the runner from
+      # taking the runner down with it. `--memory-swap` is set to the same value
+      # because Docker otherwise lets the container use as much swap again.
+      - name: Build the ZisK proving emulators
+        if: matrix.zkvm == 'zisk'
+        run: |
+          docker rm -f ere-server > /dev/null 2>&1 || true
+          docker run --rm \
+            --memory 12g \
+            --memory-swap 12g \
+            --ulimit memlock=0:0 \
+            -v $PWD/output:/output \
+            --entrypoint cargo-zisk \
+            ghcr.io/eth-act/ere/ere-server-zisk:${ERE_TAG} \
+            execute \
+            --elf /output/${{ steps.artifact.outputs.name }}.elf \
+            --asm \
+            2>&1 | tee zisk-proving-emulators.log || true
+          if ! grep -q "ASM binaries generated" zisk-proving-emulators.log; then
+            echo "::error::ZisK could not build the proving emulators for this ELF"
+            exit 1
+          fi
+          echo "ZisK built every proving emulator"
+
       - name: Upload artifact
         uses: actions/upload-artifact@v6.0.0
         with:
@@ -448,6 +554,7 @@ jobs:
           # cache keeps the build warm without touching GHCR.
           cache_write: ${{ github.event_name != 'workflow_dispatch' }}
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.TAG_VERSION }}-${{ matrix.arch }}
+          pgo: "1"
           platforms: linux/${{ matrix.arch }}
           variant: l1
 
@@ -696,16 +803,27 @@ jobs:
                      \( -name '*.elf' -o -name '*.vk' \) -print0)
           echo "ok  $count signed artifact(s) verified against .github/minisign.pub"
 
+      # Only `vX.Y.Z` tags are stable releases. Each grep exits 1 when nothing
+      # matches, which is a valid outcome: a repo may have no stable release yet.
       - name: Get previous tag
         run: |
-          last_tag=$(git --no-pager tag --sort=creatordate | grep -v -E '^v[0-9]+\.[0-9]+\.[0-9]+-' | grep -v '${{ github.ref_name }}' | tail -1)
+          set -euo pipefail
+          last_tag=$(git --no-pager tag --sort=creatordate \
+            | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } \
+            | { grep -Fxv "$GITHUB_REF_NAME" || true; } \
+            | tail -1)
           echo "Last tag: $last_tag"
-          common_parent=$(git merge-base ${{ github.ref_name }} $last_tag)
-          echo "PREVIOUS_TAG: $common_parent"
-          echo "PREVIOUS_TAG=$common_parent" >> $GITHUB_ENV
+          echo "LAST_TAG=$last_tag" >> "$GITHUB_ENV"
+          if [ -n "$last_tag" ]; then
+            common_parent=$(git merge-base "$GITHUB_REF_NAME" "$last_tag")
+            echo "PREVIOUS_TAG: $common_parent"
+            echo "PREVIOUS_TAG=$common_parent" >> "$GITHUB_ENV"
+          fi
 
+      # Without an earlier stable tag there is no range to build a changelog from.
       - name: Update CHANGELOG
         id: changelog
+        if: env.LAST_TAG != ''
         uses: requarks/changelog-action@v1.10.3
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -714,6 +832,152 @@ jobs:
           writeToFile: false
           restrictToTypes: feat,fix,perf,refactor,revert
           excludeTypes: build,docs,other,style,chore
+
+      # GitHub keeps release assets in one flat list, so files are listed by
+      # basename, the name they are downloaded under. Two files sharing one would
+      # overwrite each other on upload, so that fails the release. The list is
+      # moved into ./bin only once complete, so it never contains itself. It goes
+      # one directory deep, matching every other artifact (and `minisign.pub`), so
+      # the `./bin/**/*` glob of `Finalize Release` covers it.
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          sums=$(mktemp)
+          find ./bin -type f ! -path ./bin/checksums/SHA256SUMS -print0 \
+            | while IFS= read -r -d '' file; do
+                hash=$(sha256sum < "$file")
+                printf '%s  %s\n' "${hash%% *}" "${file##*/}"
+              done \
+            | LC_ALL=C sort -k 2 > "$sums"
+
+          if [ ! -s "$sums" ]; then
+            echo "::error::no release files found under ./bin"
+            exit 1
+          fi
+
+          # SHA256SUMS is a release asset too, so its own name must stay free.
+          duplicates=$({ cut -d ' ' -f 3- "$sums"; echo SHA256SUMS; } | LC_ALL=C sort | uniq -d)
+          if [ -n "$duplicates" ]; then
+            echo "::error::release files share a basename: ${duplicates//$'\n'/, }"
+            find ./bin -type f | sort
+            exit 1
+          fi
+
+          mkdir -p ./bin/checksums && mv "$sums" ./bin/checksums/SHA256SUMS
+          cat ./bin/checksums/SHA256SUMS
+
+      # Written outside ./bin, because everything under ./bin is uploaded as a
+      # release asset. Backticks in the heredocs are escaped so the shell writes
+      # them literally, and GitHub renders Markdown inside <details> only when
+      # blank lines separate it from the tags. The table lists what the
+      # `build-ethrex` matrix produces: change them together.
+      - name: Write release notes
+        env:
+          TAG: ${{ github.ref_name }}
+          # The tag `publish-docker` pushed, which is not always the git tag
+          # without its leading `v`.
+          IMAGE_TAG: ${{ needs.build-docker.outputs.tag }}
+          LAST_TAG: ${{ env.LAST_TAG }}
+          CHANGELOG: ${{ steps.changelog.outputs.changes }}
+          REGISTRY: ${{ env.REGISTRY }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          VERSION="${VERSION%%-*}"
+          IMAGE_TAG="${IMAGE_TAG:-${TAG#v}}"
+          IMAGE="${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"
+          REPO_URL="https://github.com/${GITHUB_REPOSITORY}"
+          DOWNLOAD_URL="${REPO_URL}/releases/download/${TAG}"
+
+          # An unsigned release has no signatures or public key to verify with.
+          VERIFY_METHODS="SHA-256"
+          GUEST_SIGNATURES=""
+          if [ "$HAS_MINISIGN_SECRET_KEY" = "true" ]; then
+            VERIFY_METHODS="SHA-256 and minisign"
+            GUEST_SIGNATURES=", with matching \`.minisig\` signatures"
+          fi
+
+          cat > release-notes.md <<EOF
+          > [!NOTE]
+          > This is a Release Candidate for ethrex \`${VERSION}\`. It becomes the final release once promoted; see [release-process.md](${REPO_URL}/blob/main/docs/developers/release-process.md) for the release process and [docs.ethrex.xyz](https://docs.ethrex.xyz/) for installation and running.
+
+          ## Quick Upgrade
+
+          L1:
+
+          \`\`\`bash
+          docker pull ${IMAGE}
+          \`\`\`
+
+          L2:
+
+          \`\`\`bash
+          docker pull ${IMAGE}-l2
+          \`\`\`
+
+          ## Binaries, Images & Verification
+
+          | Artifact | Platform | Download |
+          | --- | --- | --- |
+          | L1 binary | Linux x86_64 | [\`ethrex-linux-x86_64\`](${DOWNLOAD_URL}/ethrex-linux-x86_64) |
+          | L1 binary | Linux aarch64 | [\`ethrex-linux-aarch64\`](${DOWNLOAD_URL}/ethrex-linux-aarch64) |
+          | L1 binary | macOS aarch64 | [\`ethrex-macos-aarch64\`](${DOWNLOAD_URL}/ethrex-macos-aarch64) |
+          | L2 binary | Linux x86_64 | [\`ethrex-l2-linux-x86_64\`](${DOWNLOAD_URL}/ethrex-l2-linux-x86_64) |
+          | L2 binary (GPU) | Linux x86_64 | [\`ethrex-l2-linux-x86_64-gpu\`](${DOWNLOAD_URL}/ethrex-l2-linux-x86_64-gpu) |
+          | L2 binary | Linux aarch64 | [\`ethrex-l2-linux-aarch64\`](${DOWNLOAD_URL}/ethrex-l2-linux-aarch64) |
+          | L2 binary (GPU) | Linux aarch64 | [\`ethrex-l2-linux-aarch64-gpu\`](${DOWNLOAD_URL}/ethrex-l2-linux-aarch64-gpu) |
+          | L2 binary | macOS aarch64 | [\`ethrex-l2-macos-aarch64\`](${DOWNLOAD_URL}/ethrex-l2-macos-aarch64) |
+          | Contracts | Any | [\`ethrex-contracts.tar.gz\`](${DOWNLOAD_URL}/ethrex-contracts.tar.gz) |
+          | Checksums | Any | [\`SHA256SUMS\`](${DOWNLOAD_URL}/SHA256SUMS) |
+          | L1 Docker image | Linux amd64, arm64 | \`${IMAGE}\` |
+          | L2 Docker image | Linux amd64, arm64 | \`${IMAGE}-l2\` |
+
+          The stateless-validator zkVM guest artifacts are attached as \`stateless-validator-ethrex-*.elf\` and \`.vk\`${GUEST_SIGNATURES}.
+
+          <details><summary>Verify downloads (${VERIFY_METHODS})</summary>
+
+          Download \`SHA256SUMS\` into the directory that holds the release files, then run:
+
+          \`\`\`bash
+          sha256sum -c SHA256SUMS
+          \`\`\`
+
+          Add \`--ignore-missing\` if you downloaded only some of the files. On macOS, use \`shasum -a 256\` instead of \`sha256sum\`.
+
+          EOF
+
+          if [ "$HAS_MINISIGN_SECRET_KEY" = "true" ]; then
+            cat >> release-notes.md <<EOF
+          The stateless-validator artifacts are also signed. Verify each one with the attached \`minisign.pub\`, which must match [the key committed in the repository](${REPO_URL}/blob/${TAG}/.github/minisign.pub):
+
+          \`\`\`bash
+          minisign -V -m <file> -p minisign.pub -x <file>.minisig
+          \`\`\`
+
+          EOF
+          fi
+
+          printf '</details>\n\n## Full Changelog\n' >> release-notes.md
+          if [ -n "$CHANGELOG" ]; then
+            cat >> release-notes.md <<EOF
+
+          <details><summary>Categorized changes${LAST_TAG:+ since ${LAST_TAG}}</summary>
+
+          ${CHANGELOG}
+
+          </details>
+          EOF
+          fi
+
+          # Without an earlier stable tag there is nothing to compare with, so
+          # link the commits that lead to this tag.
+          COMMITS_URL="${REPO_URL}/commits/${TAG}"
+          if [ -n "$LAST_TAG" ]; then
+            COMMITS_URL="${REPO_URL}/compare/${LAST_TAG}...${TAG}"
+          fi
+          printf '\n**Full Changelog**: %s\n' "$COMMITS_URL" >> release-notes.md
 
       - name: Finalize Release
         uses: softprops/action-gh-release@v3.0.3
@@ -725,7 +989,4 @@ jobs:
           prerelease: true
           tag_name: ${{ github.ref_name }}
           name: "ethrex: ${{ github.ref_name }}"
-          body: >
-            Installation and running instructions can be found in [our docs](https://docs.ethrex.xyz/)
-
-            ${{ steps.changelog.outputs.changes }}
+          body_path: release-notes.md

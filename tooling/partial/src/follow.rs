@@ -778,7 +778,7 @@ mod tests {
             ethrex_common::types::EIP1559Transaction {
                 chain_id: h.node.chain_id() + 1,
                 nonce: 1,
-                max_fee_per_gas: 1,
+                max_fee_per_gas: U256::from(1u64),
                 gas_limit: 21_000,
                 to: TxKind::Call(bob),
                 ..Default::default()
@@ -789,6 +789,113 @@ mod tests {
                 .submit(&wrong_chain.encode_canonical_to_vec())
                 .await
                 .is_err()
+        );
+    }
+
+    /// Fixture state: a block with one tip of 2^64 and one of 1 gwei.
+    #[tokio::test]
+    async fn fee_suggestions_count_a_tip_above_u64() {
+        let mut h = harness(vec![], ProofMode::Off).await;
+        let two_pow_64 = U256::from(u64::MAX) + 1;
+        let txs = {
+            let w = h.world.lock().await;
+            let wide = w.signed(
+                0,
+                ethrex_common::types::EIP1559Transaction {
+                    chain_id: w.chain_id(),
+                    max_priority_fee_per_gas: two_pow_64,
+                    max_fee_per_gas: two_pow_64 * 2,
+                    gas_limit: 100_000,
+                    to: TxKind::Call(w.signer(1).address),
+                    ..Default::default()
+                },
+            );
+            vec![wide, w.transfer(1, 0, w.signer(0).address, eth(1))]
+        };
+        mine(&h, txs).await;
+        advance_heads(&h).await;
+        h.follower.step().await.unwrap();
+
+        let gwei = U256::from(1_000_000_000u64);
+        let history = h
+            .node
+            .fee_history(1, BlockSel::Latest, &[0.0, 100.0])
+            .await
+            .unwrap();
+        assert_eq!(history.reward, vec![vec![gwei, two_pow_64]]);
+        // Of the two tips, 1 gwei is the 60th percentile.
+        assert_eq!(h.node.max_priority_fee().await.unwrap(), 1_000_000_000);
+    }
+
+    /// Rewards count legacy and EIP-2930 transactions by what their gas price leaves over the
+    /// base fee, and weight each tip by the gas its transaction used, not by its gas limit.
+    #[tokio::test]
+    async fn fee_history_rewards_weight_every_transaction_type_by_gas_used() {
+        use ethrex_common::types::{EIP1559Transaction, EIP2930Transaction, LegacyTransaction};
+
+        let gwei = |n: u64| U256::from(n) * 1_000_000_000u64;
+        let mut h = harness(vec![], ProofMode::Off).await;
+        h.follower.step().await.unwrap();
+        // Fixture state: block 1 holds one EIP-2930 transfer. Block 2 holds a transfer with a
+        // tip of 1 gwei and a gas limit of 5 million, and a legacy transaction that uses more
+        // gas, on its 10 kB of calldata, under a lower limit. Block 3 is empty.
+        let (single, mixed) = {
+            let w = h.world.lock().await;
+            let to = TxKind::Call(w.signer(3).address);
+            let single = w.signed_eip2930(
+                0,
+                EIP2930Transaction {
+                    chain_id: w.chain_id(),
+                    gas_price: gwei(30),
+                    gas_limit: 100_000,
+                    to: to.clone(),
+                    ..Default::default()
+                },
+            );
+            let low_tip = w.signed(
+                1,
+                EIP1559Transaction {
+                    chain_id: w.chain_id(),
+                    max_priority_fee_per_gas: gwei(1),
+                    max_fee_per_gas: gwei(100),
+                    gas_limit: 5_000_000,
+                    to: to.clone(),
+                    ..Default::default()
+                },
+            );
+            let legacy = w.signed_legacy(
+                2,
+                LegacyTransaction {
+                    gas_price: gwei(50),
+                    gas: 1_000_000,
+                    to,
+                    data: vec![0xff; 10_000].into(),
+                    ..Default::default()
+                },
+            );
+            (vec![single], vec![low_tip, legacy])
+        };
+        for txs in [single, mixed, vec![]] {
+            mine(&h, txs).await;
+        }
+        advance_heads(&h).await;
+        h.follower.step().await.unwrap();
+
+        let history = h
+            .node
+            .fee_history(3, BlockSel::Latest, &[0.0, 50.0, 100.0])
+            .await
+            .unwrap();
+        assert_eq!(history.oldest_block, 1);
+        let single_tip = gwei(30) - history.base_fee_per_gas[0];
+        let legacy_tip = gwei(50) - history.base_fee_per_gas[1];
+        assert_eq!(
+            history.reward,
+            vec![
+                vec![single_tip; 3],
+                vec![gwei(1), legacy_tip, legacy_tip],
+                vec![U256::zero(); 3],
+            ]
         );
     }
 

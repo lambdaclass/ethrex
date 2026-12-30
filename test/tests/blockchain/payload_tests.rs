@@ -160,8 +160,8 @@ async fn builder_caps_elided_blob_bundles_to_fork_max() {
         let mut tx = EIP4844Transaction {
             chain_id,
             nonce: nonce as u64,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(1_000_000_000u64),
             gas: 21_000,
             to: Address::from_low_u64_be(1),
             value: U256::zero(),

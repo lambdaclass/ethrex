@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "description": "Clean convergence regression: deep 6-block reorg past VOPR_COMMIT_THRESHOLD=4, partition, power-cut reboot, and partition heal",
+  "seed": 146816745201665,
+  "original_steps": 7,
+  "original_action_count": 7,
+  "original_fault_count": 3,
+  "minimized_action_count": 7,
+  "minimized_fault_count": 3,
+  "planted_bug": null,
+  "expected_violation": null,
+  "expected_run_digest": "0x8dbe962bb0795536ce966d6287c3b87e5941b0378566dd73d92d0e9065bdfa82",
+  "expected_final_height": 12,
+  "config": {
+    "seed": 146816745201665,
+    "honest_nodes": 3,
+    "byzantine_peers": 1,
+    "max_reorg_depth": 12,
+    "payload_cadence": 1,
+    "reorg_prob_pct": 30,
+    "invalid_block_prob_pct": 20,
+    "missed_slot_prob_pct": 10,
+    "partition_prob_pct": 10,
+    "reorder_delay_prob_pct": 20,
+    "crash_prob_pct": 20,
+    "volatile_drop_all_prob_pct": 50,
+    "byzantine_attack_prob_pct": 30,
+    "l2_l1_reorg_prob_pct": 25,
+    "l2_gas_spike_prob_pct": 20,
+    "l2_stale_rpc_prob_pct": 25,
+    "l2_tx_drop_prob_pct": 20
+  },
+  "actions": [
+    {
+      "ExtendCanonical": {
+        "count": 8,
+        "slot_skip_seconds": 0
+      }
+    },
+    {
+      "FlushStorage": {
+        "node_id": 1
+      }
+    },
+    {
+      "PartitionNode": {
+        "node_id": 2
+      }
+    },
+    {
+      "Reorg": {
+        "depth": 6,
+        "extra_blocks": 2
+      }
+    },
+    {
+      "PowerCutReboot": {
+        "node_id": 1,
+        "drop_all_unsynced": true,
+        "keep_prefix_pct": 0
+      }
+    },
+    "HealPartitions",
+    {
+      "ExtendCanonical": {
+        "count": 2,
+        "slot_skip_seconds": 12
+      }
+    }
+  ]
+}

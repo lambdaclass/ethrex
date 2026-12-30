@@ -2,8 +2,9 @@ use crate::seeded_hash::SeededHashMap;
 use bytes::{BufMut, Bytes};
 use ethereum_types::{Address, BigEndianHash, H256, U256};
 use ethrex_rlp::{
-    decode::RLPDecode,
+    decode::{RLPDecode, decode_rlp_item, get_item_with_prefix},
     encode::{RLPEncode, encode_length, list_length},
+    error::RLPDecodeError,
     structs,
 };
 use indexmap::{IndexMap, IndexSet};
@@ -43,6 +44,106 @@ fn sorted_list_length<T: RLPEncode>(items: &[T]) -> usize {
     }
     let payload_len: usize = items.iter().map(|item| item.length()).sum();
     list_length(payload_len)
+}
+
+/// Memory left for the block access lists being decoded.
+///
+/// An item can take far more memory than it takes encoded: a storage read of a low slot is one
+/// byte in RLP and a 32-byte `U256` once decoded. Under a budget, the items of a list are
+/// counted and paid for before the list is allocated, and it is allocated at its exact size, so
+/// a list that does not fit is refused at the first item over, however many follow.
+#[derive(Debug)]
+pub struct BalDecodeBudget {
+    /// `None` for no limit.
+    bytes_left: Option<usize>,
+}
+
+impl BalDecodeBudget {
+    /// A budget of `bytes`, for lists that a peer sends. Every list decoded with it counts.
+    pub const fn new(bytes: usize) -> Self {
+        Self {
+            bytes_left: Some(bytes),
+        }
+    }
+
+    const fn unlimited() -> Self {
+        Self { bytes_left: None }
+    }
+
+    /// Pays for `bytes` that decoding is about to allocate.
+    fn pay(&mut self, bytes: usize) -> Result<(), RLPDecodeError> {
+        if let Some(bytes_left) = &mut self.bytes_left {
+            *bytes_left = bytes_left
+                .checked_sub(bytes)
+                .ok_or_else(over_decode_budget)?;
+        }
+        Ok(())
+    }
+
+    /// Pays for the items of the RLP list `payload`, and returns an empty `Vec` for them.
+    fn vec_for<T>(&mut self, payload: &[u8]) -> Result<Vec<T>, RLPDecodeError> {
+        let Some(bytes_left) = self.bytes_left else {
+            return Ok(Vec::new());
+        };
+        let room = bytes_left / size_of::<T>();
+        let mut count = 0;
+        let mut rest = payload;
+        while !rest.is_empty() {
+            if count == room {
+                return Err(over_decode_budget());
+            }
+            (_, rest) = get_item_with_prefix(rest)?;
+            count += 1;
+        }
+        self.vec_with_room_for(count)
+    }
+
+    /// Pays for `count` items, and returns an empty `Vec` with room for exactly as many.
+    pub fn vec_with_room_for<T>(&mut self, count: usize) -> Result<Vec<T>, RLPDecodeError> {
+        let bytes = count
+            .checked_mul(size_of::<T>())
+            .ok_or_else(over_decode_budget)?;
+        self.pay(bytes)?;
+        Ok(Vec::with_capacity(count))
+    }
+}
+
+fn over_decode_budget() -> RLPDecodeError {
+    RLPDecodeError::Custom("block access list over the memory allowed to decode it".to_string())
+}
+
+/// Decodes the RLP list at the head of `rlp`, whose items `decode_item` decodes, within `budget`.
+/// Returns the bytes after the list too.
+fn decode_list_within<'a, T>(
+    rlp: &'a [u8],
+    budget: &mut BalDecodeBudget,
+    decode_item: impl Fn(&'a [u8], &mut BalDecodeBudget) -> Result<(T, &'a [u8]), RLPDecodeError>,
+) -> Result<(Vec<T>, &'a [u8]), RLPDecodeError> {
+    let (is_list, mut payload, rest) = decode_rlp_item(rlp)?;
+    if !is_list {
+        return Err(RLPDecodeError::MalformedData);
+    }
+    let mut items = budget.vec_for(payload)?;
+    while !payload.is_empty() {
+        let (item, next) = decode_item(payload, budget)?;
+        items.push(item);
+        payload = next;
+    }
+    Ok((items, rest))
+}
+
+/// [`decode_list_within`] on the next field of `decoder`.
+fn decode_list_field_within<'a, T>(
+    decoder: structs::Decoder<'a>,
+    name: &str,
+    budget: &mut BalDecodeBudget,
+    decode_item: impl Fn(&'a [u8], &mut BalDecodeBudget) -> Result<(T, &'a [u8]), RLPDecodeError>,
+) -> Result<(Vec<T>, structs::Decoder<'a>), RLPDecodeError> {
+    let (field, decoder) = decoder.get_encoded_item_ref()?;
+    let (items, _) = decode_list_within(field, budget, decode_item).map_err(|error| {
+        RLPDecodeError::Custom(format!("Error decoding field '{name}': {error}"))
+    })?;
+    Ok((items, decoder))
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -125,13 +226,25 @@ impl RLPEncode for SlotChange {
     }
 }
 
-impl RLPDecode for SlotChange {
-    fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), ethrex_rlp::error::RLPDecodeError> {
+impl SlotChange {
+    fn decode_within<'a>(
+        rlp: &'a [u8],
+        budget: &mut BalDecodeBudget,
+    ) -> Result<(Self, &'a [u8]), RLPDecodeError> {
         let decoder = structs::Decoder::new(rlp)?;
         let (slot, decoder) = decoder.decode_field("slot")?;
-        let (slot_changes, decoder) = decoder.decode_field("slot_changes")?;
+        let (slot_changes, decoder) =
+            decode_list_field_within(decoder, "slot_changes", budget, |rlp, _| {
+                StorageChange::decode_unfinished(rlp)
+            })?;
         let remaining = decoder.finish()?;
         Ok((Self { slot, slot_changes }, remaining))
+    }
+}
+
+impl RLPDecode for SlotChange {
+    fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), ethrex_rlp::error::RLPDecodeError> {
+        Self::decode_within(rlp, &mut BalDecodeBudget::unlimited())
     }
 }
 
@@ -245,10 +358,15 @@ impl RLPEncode for CodeChange {
     }
 }
 
-impl RLPDecode for CodeChange {
-    fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), ethrex_rlp::error::RLPDecodeError> {
+impl CodeChange {
+    fn decode_within<'a>(
+        rlp: &'a [u8],
+        budget: &mut BalDecodeBudget,
+    ) -> Result<(Self, &'a [u8]), RLPDecodeError> {
         let decoder = structs::Decoder::new(rlp)?;
         let (block_access_index, decoder) = decoder.decode_field("block_access_index")?;
+        // What is left is the code, which decoding copies.
+        budget.pay(decoder.get_payload_len())?;
         let (new_code, decoder) = decoder.decode_field("new_code")?;
         let remaining = decoder.finish()?;
         Ok((
@@ -258,6 +376,12 @@ impl RLPDecode for CodeChange {
             },
             remaining,
         ))
+    }
+}
+
+impl RLPDecode for CodeChange {
+    fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), ethrex_rlp::error::RLPDecodeError> {
+        Self::decode_within(rlp, &mut BalDecodeBudget::unlimited())
     }
 }
 
@@ -372,15 +496,33 @@ impl RLPEncode for AccountChanges {
     }
 }
 
-impl RLPDecode for AccountChanges {
-    fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), ethrex_rlp::error::RLPDecodeError> {
+impl AccountChanges {
+    fn decode_within<'a>(
+        rlp: &'a [u8],
+        budget: &mut BalDecodeBudget,
+    ) -> Result<(Self, &'a [u8]), RLPDecodeError> {
         let decoder = structs::Decoder::new(rlp)?;
         let (address, decoder) = decoder.decode_field("address")?;
-        let (storage_changes, decoder) = decoder.decode_field("storage_changes")?;
-        let (storage_reads, decoder) = decoder.decode_field("storage_reads")?;
-        let (balance_changes, decoder) = decoder.decode_field("balance_changes")?;
-        let (nonce_changes, decoder) = decoder.decode_field("nonce_changes")?;
-        let (code_changes, decoder) = decoder.decode_field("code_changes")?;
+        let (storage_changes, decoder) = decode_list_field_within(
+            decoder,
+            "storage_changes",
+            budget,
+            SlotChange::decode_within,
+        )?;
+        let (storage_reads, decoder) =
+            decode_list_field_within(decoder, "storage_reads", budget, |rlp, _| {
+                U256::decode_unfinished(rlp)
+            })?;
+        let (balance_changes, decoder) =
+            decode_list_field_within(decoder, "balance_changes", budget, |rlp, _| {
+                BalanceChange::decode_unfinished(rlp)
+            })?;
+        let (nonce_changes, decoder) =
+            decode_list_field_within(decoder, "nonce_changes", budget, |rlp, _| {
+                NonceChange::decode_unfinished(rlp)
+            })?;
+        let (code_changes, decoder) =
+            decode_list_field_within(decoder, "code_changes", budget, CodeChange::decode_within)?;
         let remaining = decoder.finish()?;
         Ok((
             Self {
@@ -393,6 +535,12 @@ impl RLPDecode for AccountChanges {
             },
             remaining,
         ))
+    }
+}
+
+impl RLPDecode for AccountChanges {
+    fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), ethrex_rlp::error::RLPDecodeError> {
+        Self::decode_within(rlp, &mut BalDecodeBudget::unlimited())
     }
 }
 
@@ -432,6 +580,11 @@ impl BlockAccessList {
     /// Returns an iterator over account changes.
     pub fn accounts(&self) -> &[AccountChanges] {
         &self.inner
+    }
+
+    /// How many account changes the list has room for without reallocating.
+    pub fn accounts_capacity(&self) -> usize {
+        self.inner.capacity()
     }
 
     /// Computes the number of BAL items per EIP-7928 size cap.
@@ -747,10 +900,22 @@ impl RLPEncode for BlockAccessList {
     }
 }
 
+impl BlockAccessList {
+    /// Decodes the list at the head of `rlp`, with everything in it, within `budget`, and returns
+    /// the bytes after it too. Lists that come from a peer are decoded this way; the
+    /// [`RLPDecode`] implementation has no limit.
+    pub fn decode_within<'a>(
+        rlp: &'a [u8],
+        budget: &mut BalDecodeBudget,
+    ) -> Result<(Self, &'a [u8]), RLPDecodeError> {
+        let (inner, remaining) = decode_list_within(rlp, budget, AccountChanges::decode_within)?;
+        Ok((Self { inner }, remaining))
+    }
+}
+
 impl RLPDecode for BlockAccessList {
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), ethrex_rlp::error::RLPDecodeError> {
-        let (inner, remaining) = RLPDecode::decode_unfinished(rlp)?;
-        Ok((Self { inner }, remaining))
+        Self::decode_within(rlp, &mut BalDecodeBudget::unlimited())
     }
 }
 
@@ -787,7 +952,8 @@ pub struct TxCheckpoint {
     inner: BlockAccessListCheckpoint,
     current_index: u32,
     touched_addresses_len: usize,
-    storage_reads_lens: IndexMap<Address, usize>,
+    storage_reads_journal_len: usize,
+    storage_slot_count: usize,
     initial_balances_len: usize,
     addresses_with_initial_code_len: usize,
 }
@@ -843,6 +1009,9 @@ pub struct BlockAccessListRecorder {
     storage_reads: IndexMap<Address, IndexSet<U256>>,
     /// Storage writes per address (slot -> list of (index, post_value) pairs).
     storage_writes: StorageWritesMap,
+    /// How many (address, slot) pairs `storage_reads` and `storage_writes` have between them,
+    /// a pair in both counted once.
+    storage_slot_count: usize,
     /// Initial balances for detecting balance round-trips.
     /// IndexMap for length-based tx-level checkpoint/restore.
     initial_balances: IndexMap<Address, U256>,
@@ -893,6 +1062,9 @@ pub struct BlockAccessListRecorder {
     code_changes_journal: Vec<(Address, usize)>,
     storage_writes_journal: Vec<(Address, U256, usize)>,
     reads_promoted_journal: Vec<(Address, usize)>,
+    /// The address of each slot added to `storage_reads`, for `tx_restore`: a call's revert
+    /// keeps its reads.
+    storage_reads_journal: Vec<Address>,
 }
 
 impl BlockAccessListRecorder {
@@ -925,6 +1097,7 @@ impl BlockAccessListRecorder {
             self.code_changes_journal.clear();
             self.storage_writes_journal.clear();
             self.reads_promoted_journal.clear();
+            self.storage_reads_journal.clear();
         }
         self.current_index = index;
     }
@@ -933,39 +1106,47 @@ impl BlockAccessListRecorder {
     /// Per EIP-7928: "If a storage slot's value is changed but its post-transaction value
     /// is equal to its pre-transaction value, the slot MUST NOT be recorded as modified."
     /// Net-zero writes are converted to reads instead.
+    ///
+    /// The work is proportional to the current transaction's writes, never to the
+    /// block's: indices only grow, so a slot's entries from this transaction are a
+    /// suffix of its history, and the journal holds the history's length before this
+    /// transaction's first push.
     fn filter_net_zero_storage(&mut self) {
-        let current_idx = self.current_index;
+        let history_before_tx = Self::first_lengths(
+            self.storage_writes_journal
+                .iter()
+                .map(|(addr, slot, len)| ((*addr, *slot), *len)),
+        );
 
-        // Collect slots that need to be converted from writes to reads
-        let mut slots_to_convert: Vec<(Address, U256)> = Vec::new();
+        // Collect slots that need to be converted from writes to reads, with the
+        // history length to cut them back to
+        let mut slots_to_convert: Vec<(Address, U256, usize)> = Vec::new();
 
         for ((addr, slot), pre_value) in &self.tx_initial_storage {
-            // Check if there are writes for this slot in the current transaction
+            // A slot without a journal entry was not written in this transaction (or
+            // the write was reverted), so there is nothing to filter
+            let Some(&boundary) = history_before_tx.get(&(*addr, *slot)) else {
+                continue;
+            };
+            // The last entry is this transaction's final value: everything from the
+            // boundary on is this transaction's
             if let Some(slots) = self.storage_writes.get(addr)
                 && let Some(changes) = slots.get(slot)
+                && changes.len() > boundary
+                && let Some((_, final_val)) = changes.last()
+                && final_val == pre_value
             {
-                // Find the final value for this transaction
-                // (last entry with current_idx, or no entry means no change in this tx)
-                let final_value = changes
-                    .iter()
-                    .rfind(|(idx, _)| *idx == current_idx)
-                    .map(|(_, val)| *val);
-
-                if let Some(final_val) = final_value
-                    && final_val == *pre_value
-                {
-                    // Net-zero: final value equals pre-transaction value
-                    slots_to_convert.push((*addr, *slot));
-                }
+                // Net-zero: final value equals pre-transaction value
+                slots_to_convert.push((*addr, *slot, boundary));
             }
         }
 
         // Convert net-zero writes to reads
-        for (addr, slot) in slots_to_convert {
+        for (addr, slot, boundary) in slots_to_convert {
             // Remove the write entries for the current transaction
             if let Some(slots) = self.storage_writes.get_mut(&addr) {
                 if let Some(changes) = slots.get_mut(&slot) {
-                    changes.retain(|(idx, _)| *idx != current_idx);
+                    changes.truncate(boundary);
                     // If no changes remain for this slot, remove the slot entry
                     if changes.is_empty() {
                         slots.remove(&slot);
@@ -978,51 +1159,69 @@ impl BlockAccessListRecorder {
             }
 
             // If this slot was promoted from read to write, undo the promotion
-            // so build() doesn't skip it from storage_reads.
+            // so build() doesn't skip it from storage_reads. The set's order only
+            // matters to a restore within the transaction, and the journals are
+            // cleared right after this, so the O(1) removal is fine.
             if let Some(promoted) = self.reads_promoted_to_writes.get_mut(&addr) {
-                promoted.retain(|s| *s != slot);
+                promoted.swap_remove(&slot);
                 if promoted.is_empty() {
                     self.reads_promoted_to_writes.remove(&addr);
                 }
             }
 
             // Add as a read instead
-            self.storage_reads.entry(addr).or_default().insert(slot);
+            self.insert_storage_read(addr, slot);
         }
+    }
+
+    /// For each key, the length its change list had before the current transaction's
+    /// first push to it: the first journal entry per key. Seeded: contracts choose the
+    /// slot keys.
+    fn first_lengths<K: std::hash::Hash + Eq>(
+        journal: impl Iterator<Item = (K, usize)>,
+    ) -> SeededHashMap<K, usize> {
+        let mut first = SeededHashMap::default();
+        for (key, len) in journal {
+            first.entry(key).or_insert(len);
+        }
+        first
     }
 
     /// Filters net-zero code changes for the current transaction.
     /// Per EIP-7928: similar to storage, if code changes but post-transaction code equals
     /// pre-transaction code (e.g., delegate then reset in same tx), it should not be recorded.
+    ///
+    /// As for storage, the current transaction's entries are a suffix whose start the
+    /// journal records, so the work is proportional to this transaction's code changes.
     fn filter_net_zero_code(&mut self) {
-        let current_idx = self.current_index;
+        let history_before_tx = Self::first_lengths(
+            self.code_changes_journal
+                .iter()
+                .map(|(addr, len)| (*addr, *len)),
+        );
 
-        // Collect addresses with net-zero code changes
-        let mut addrs_to_remove: Vec<Address> = Vec::new();
+        // Collect addresses with net-zero code changes, with the history length to cut
+        // them back to
+        let mut addrs_to_remove: Vec<(Address, usize)> = Vec::new();
 
         for (addr, pre_code) in &self.tx_initial_code {
-            // Check if there are code changes for this address in the current transaction
-            if let Some(changes) = self.code_changes.get(addr) {
-                // Find the final code for this transaction
-                let final_code = changes
-                    .iter()
-                    .filter(|(idx, _)| *idx == current_idx)
-                    .last()
-                    .map(|(_, code)| code);
-
-                if let Some(final_code) = final_code
-                    && final_code == pre_code
-                {
-                    // Net-zero: final code equals pre-transaction code
-                    addrs_to_remove.push(*addr);
-                }
+            let Some(&boundary) = history_before_tx.get(addr) else {
+                continue;
+            };
+            if let Some(changes) = self.code_changes.get(addr)
+                && changes.len() > boundary
+                && let Some((_, final_code)) = changes.last()
+                && final_code == pre_code
+            {
+                // Net-zero: final code equals pre-transaction code
+                addrs_to_remove.push((*addr, boundary));
             }
         }
 
         // Remove net-zero code changes
-        for addr in addrs_to_remove {
+        for (addr, boundary) in addrs_to_remove {
             if let Some(changes) = self.code_changes.get_mut(&addr) {
-                changes.retain(|(idx, _)| *idx != current_idx);
+                changes.truncate(boundary);
                 // If no changes remain for this address, remove the address entry
                 if changes.is_empty() {
                     self.code_changes.remove(&addr);
@@ -1063,6 +1262,8 @@ impl BlockAccessListRecorder {
     /// [`take_tx_initial_storage`](Self::take_tx_initial_storage)).
     pub fn take_storage_reads(&mut self) -> Vec<(Address, U256)> {
         let reads = std::mem::take(&mut self.storage_reads);
+        self.storage_reads_journal.clear();
+        self.storage_slot_count = self.storage_writes.values().map(BTreeMap::len).sum();
         let mut out = Vec::new();
         for (addr, slots) in reads {
             for slot in slots {
@@ -1100,6 +1301,15 @@ impl BlockAccessListRecorder {
         }
     }
 
+    /// Adds the slot to the reads. Returns whether it was not among them.
+    fn insert_storage_read(&mut self, address: Address, slot: U256) -> bool {
+        let is_new = self.storage_reads.entry(address).or_default().insert(slot);
+        if is_new {
+            self.storage_reads_journal.push(address);
+        }
+        is_new
+    }
+
     /// Records an address as touched during execution.
     /// The address will appear in the BAL even if it has no state changes.
     ///
@@ -1135,7 +1345,9 @@ impl BlockAccessListRecorder {
         {
             return;
         }
-        self.storage_reads.entry(address).or_default().insert(slot);
+        if self.insert_storage_read(address, slot) {
+            self.storage_slot_count += 1;
+        }
         // Also mark the address as touched
         self.insert_touched(address);
     }
@@ -1149,11 +1361,11 @@ impl BlockAccessListRecorder {
     pub fn record_storage_write(&mut self, address: Address, slot: U256, post_value: U256) {
         // Track if this read is being promoted to a write (for checkpoint/restore)
         // We don't remove from storage_reads here - filtering happens in build()
-        if self
+        let was_read = self
             .storage_reads
             .get(&address)
-            .is_some_and(|reads| reads.contains(&slot))
-        {
+            .is_some_and(|reads| reads.contains(&slot));
+        if was_read {
             // Only track promotion if not already tracked. `IndexSet::insert`
             // returns true iff the slot is new, giving us O(1) dedup.
             let promoted = self.reads_promoted_to_writes.entry(address).or_default();
@@ -1175,6 +1387,10 @@ impl BlockAccessListRecorder {
             .or_default();
 
         let prev_len = changes.len();
+        // A slot leaves the writes with its last change, so one without changes is new to them.
+        if prev_len == 0 && !was_read {
+            self.storage_slot_count += 1;
+        }
         changes.push((self.current_index, post_value));
         self.storage_writes_journal.push((address, slot, prev_len));
         // Mark address as touched (include SYSTEM_ADDRESS for actual state changes)
@@ -1433,6 +1649,13 @@ impl BlockAccessListRecorder {
         bal
     }
 
+    /// The [`BlockAccessList::item_count`] of the list [`Self::build`] would return now: one per
+    /// touched address, and one per storage slot read or written. O(1), so that a block builder
+    /// can check it after every transaction.
+    pub fn item_count(&self) -> u64 {
+        (self.touched_addresses.len() + self.storage_slot_count) as u64
+    }
+
     /// Returns true if the recorder has no recorded data.
     pub fn is_empty(&self) -> bool {
         self.touched_addresses.is_empty()
@@ -1494,6 +1717,7 @@ impl BlockAccessListRecorder {
 
         // storage_writes: walk in reverse. When a slot's vec becomes empty, the
         // entry was a fresh write since the checkpoint — promote to storage_reads.
+        // A slot stays in one of the two, so `storage_slot_count` does not change.
         while self.storage_writes_journal.len() > checkpoint.storage_writes_journal_len {
             // SAFETY: while-condition guarantees non-empty.
             let (addr, slot, prev_len) = self
@@ -1511,10 +1735,12 @@ impl BlockAccessListRecorder {
             };
             if promote_to_read {
                 slots.remove(&slot);
-                self.storage_reads.entry(addr).or_default().insert(slot);
             }
             if slots.is_empty() {
                 self.storage_writes.remove(&addr);
+            }
+            if promote_to_read {
+                self.insert_storage_read(addr, slot);
             }
         }
 
@@ -1612,11 +1838,8 @@ impl BlockAccessListRecorder {
             inner: self.checkpoint(),
             current_index: self.current_index,
             touched_addresses_len: self.touched_addresses.len(),
-            storage_reads_lens: self
-                .storage_reads
-                .iter()
-                .map(|(addr, slots)| (*addr, slots.len()))
-                .collect(),
+            storage_reads_journal_len: self.storage_reads_journal.len(),
+            storage_slot_count: self.storage_slot_count,
             initial_balances_len: self.initial_balances.len(),
             addresses_with_initial_code_len: self.addresses_with_initial_code.len(),
         }
@@ -1638,7 +1861,8 @@ impl BlockAccessListRecorder {
                 && self.nonce_changes_journal.len() >= checkpoint.inner.nonce_changes_journal_len
                 && self.code_changes_journal.len() >= checkpoint.inner.code_changes_journal_len
                 && self.storage_writes_journal.len() >= checkpoint.inner.storage_writes_journal_len
-                && self.reads_promoted_journal.len() >= checkpoint.inner.reads_promoted_journal_len,
+                && self.reads_promoted_journal.len() >= checkpoint.inner.reads_promoted_journal_len
+                && self.storage_reads_journal.len() >= checkpoint.storage_reads_journal_len,
             "BAL recorder journal shrank between tx_checkpoint and tx_restore — \
              likely a set_block_access_index call in between"
         );
@@ -1652,21 +1876,21 @@ impl BlockAccessListRecorder {
         self.addresses_with_initial_code
             .truncate(checkpoint.addresses_with_initial_code_len);
 
-        // Truncate storage_reads: remove new addresses, truncate existing inner sets.
-        // INVARIANT: storage_reads is append-only (entries never removed or reordered).
-        // checkpoint.storage_reads_lens.len() is the number of addresses present at
-        // checkpoint time, which are exactly the first N entries by insertion order.
-        self.storage_reads
-            .truncate(checkpoint.storage_reads_lens.len());
-        for (addr, slots) in &mut self.storage_reads {
-            if let Some(&len) = checkpoint.storage_reads_lens.get(addr) {
-                slots.truncate(len);
-            } else {
-                // Address was not in checkpoint — should not happen after outer truncate,
-                // but defensive clear to avoid stale state.
-                slots.clear();
+        // Remove the reads added since the checkpoint, last first.
+        // INVARIANT: storage_reads is append-only (entries never removed or reordered), so
+        // the last read of an address is its last slot, and an address without reads left is
+        // the last one of the map.
+        while self.storage_reads_journal.len() > checkpoint.storage_reads_journal_len {
+            // SAFETY: while-condition guarantees non-empty.
+            let addr = self.storage_reads_journal.pop().expect("checked non-empty");
+            if let Some(slots) = self.storage_reads.get_mut(&addr) {
+                slots.pop();
+                if slots.is_empty() {
+                    self.storage_reads.pop();
+                }
             }
         }
+        self.storage_slot_count = checkpoint.storage_slot_count;
 
         // Clear per-tx state
         self.tx_initial_storage.clear();
@@ -1778,7 +2002,7 @@ impl BlockAccessListRecorder {
             }
 
             for slot in slots_to_read {
-                self.storage_reads.entry(address).or_default().insert(slot);
+                self.insert_storage_read(address, slot);
                 // Undo read-to-write promotion for these slots
                 if let Some(promoted) = self.reads_promoted_to_writes.get_mut(&address) {
                     promoted.retain(|s| *s != slot);
@@ -1805,15 +2029,100 @@ pub struct BalSynthesisItem {
     pub added_storage: SeededHashMap<H256, U256>,
 }
 
-/// Converts a [`BlockAccessList`] into a per-account map of field-level deltas.
+/// Compact per-field delta for a single account, synthesized from a [`BlockAccessList`].
 ///
-/// Accounts that appear only via `storage_reads` (no balance/nonce/code/storage
-/// changes) are omitted: Stage B weight is 0, Stage C field writes all no-op,
-/// and the witness builder captures them from `logger.state_accessed`.
-pub fn synthesize_bal_updates(bal: &BlockAccessList) -> SeededHashMap<Address, BalSynthesisItem> {
-    let mut result = SeededHashMap::default();
+/// Storage slot updates live in [`BalSynthesisBatch::storage_slots`] at
+/// `storage_start..storage_start + storage_len`, avoiding both an outer
+/// `SeededHashMap<Address, BalSynthesisItem>` and per-account `SeededHashMap<H256, U256>`
+/// allocations on the BAL merkleization, trie-prefetch, and flat-state-cache paths.
+#[derive(Debug, Clone, Default)]
+pub struct CompactBalSynthesisItem {
+    pub address: Address,
+    pub balance: Option<U256>,
+    pub nonce: Option<u64>,
+    pub code_hash: Option<H256>,
+    pub code: Option<Code>,
+    pub storage_start: usize,
+    pub storage_len: usize,
+}
 
-    for account in bal.accounts() {
+impl CompactBalSynthesisItem {
+    #[inline]
+    pub fn has_storage(&self) -> bool {
+        self.storage_len > 0
+    }
+}
+
+/// Flat-arena representation of BAL synthesis deltas sharing a single contiguous
+/// `(H256, U256)` storage-slot vector.
+#[derive(Debug, Clone, Default)]
+pub struct BalSynthesisBatch {
+    pub items: Vec<CompactBalSynthesisItem>,
+    pub storage_slots: Vec<(H256, U256)>,
+}
+
+impl BalSynthesisBatch {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[inline]
+    pub fn storage_slice(&self, item: &CompactBalSynthesisItem) -> &[(H256, U256)] {
+        let end = item
+            .storage_start
+            .saturating_add(item.storage_len)
+            .min(self.storage_slots.len());
+        let start = item.storage_start.min(end);
+        debug_assert_eq!(
+            item.storage_start.checked_add(item.storage_len),
+            Some(end),
+            "CompactBalSynthesisItem storage range out of bounds"
+        );
+        &self.storage_slots[start..end]
+    }
+
+    /// Converts a legacy `SeededHashMap<Address, BalSynthesisItem>` into a flat batch.
+    pub fn from_map(map: SeededHashMap<Address, BalSynthesisItem>) -> Self {
+        let total_slots: usize = map.values().map(|item| item.added_storage.len()).sum();
+        let mut items = Vec::with_capacity(map.len());
+        let mut storage_slots = Vec::with_capacity(total_slots);
+        for (address, item) in map {
+            let storage_start = storage_slots.len();
+            storage_slots.extend(item.added_storage);
+            let storage_len = storage_slots.len() - storage_start;
+            items.push(CompactBalSynthesisItem {
+                address,
+                balance: item.balance,
+                nonce: item.nonce,
+                code_hash: item.code_hash,
+                code: item.code,
+                storage_start,
+                storage_len,
+            });
+        }
+        Self {
+            items,
+            storage_slots,
+        }
+    }
+}
+
+fn synthesize_bal_updates_flat_inner<const INCLUDE_CODE: bool>(
+    bal: &BlockAccessList,
+) -> BalSynthesisBatch {
+    let bal_accounts = bal.accounts();
+    let total_slots: usize = bal_accounts
+        .iter()
+        .map(|account| account.storage_changes.len())
+        .sum();
+    let mut items = Vec::with_capacity(bal_accounts.len());
+    let mut storage_slots = Vec::with_capacity(total_slots);
+
+    let mut prev_addr: Option<Address> = None;
+    let mut addrs_strictly_increasing = true;
+
+    for account in bal_accounts {
         // Skip accounts with no actual changes (storage_reads only).
         if account.balance_changes.is_empty()
             && account.nonce_changes.is_empty()
@@ -1823,15 +2132,30 @@ pub fn synthesize_bal_updates(bal: &BlockAccessList) -> SeededHashMap<Address, B
             continue;
         }
 
+        if let Some(prev) = prev_addr
+            && account.address <= prev
+        {
+            addrs_strictly_increasing = false;
+        }
+        prev_addr = Some(account.address);
+
         let balance = account.balance_changes.last().map(|c| c.post_balance);
         let nonce = account.nonce_changes.last().map(|c| c.post_nonce);
-        let code = account.code_changes.last().map(|c| {
-            let hash = keccak(&c.new_code);
-            Code::from_bytecode_unchecked(c.new_code.clone(), hash)
-        });
-        let code_hash = code.as_ref().map(|c| c.hash);
+        let (code_hash, code) = if INCLUDE_CODE {
+            let code = account.code_changes.last().map(|c| {
+                let hash = keccak(&c.new_code);
+                Code::from_bytecode_unchecked(c.new_code.clone(), hash)
+            });
+            let code_hash = code.as_ref().map(|c| c.hash);
+            (code_hash, code)
+        } else {
+            let code_hash = account.code_changes.last().map(|c| keccak(&c.new_code));
+            (code_hash, None)
+        };
 
-        let mut added_storage: SeededHashMap<H256, U256> = SeededHashMap::default();
+        let storage_start = storage_slots.len();
+        let mut prev_key: Option<H256> = None;
+        let mut slots_strictly_increasing = true;
         for sc in &account.storage_changes {
             // Canonical BAL ordering requires `slot_changes` to be non-empty, but
             // wire-format decoding is permissive. Defensively skip empty entries
@@ -1840,21 +2164,115 @@ pub fn synthesize_bal_updates(bal: &BlockAccessList) -> SeededHashMap<Address, B
                 continue;
             };
             let key = H256::from_uint(&sc.slot);
-            added_storage.insert(key, last.post_value);
+            if let Some(prev) = prev_key
+                && key <= prev
+            {
+                slots_strictly_increasing = false;
+            }
+            prev_key = Some(key);
+            storage_slots.push((key, last.post_value));
         }
 
+        if !slots_strictly_increasing {
+            let unique_len =
+                crate::types::dedup_slots_last_wins(&mut storage_slots[storage_start..]);
+            storage_slots.truncate(storage_start + unique_len);
+        }
+        let storage_len = storage_slots.len() - storage_start;
+
+        items.push(CompactBalSynthesisItem {
+            address: account.address,
+            balance,
+            nonce,
+            code_hash,
+            code,
+            storage_start,
+            storage_len,
+        });
+    }
+
+    // Canonical EIP-7928 BALs have strictly ascending unique addresses, so the common path
+    // skips this completely. For permissive wire-format BALs with duplicate/unsorted
+    // addresses, stable-sort, keep the last entry per address to match `HashMap::insert`,
+    // and repack surviving storage ranges so discarded duplicates retain no dead arena slots.
+    if !addrs_strictly_increasing && items.len() > 1 {
+        items.sort_by_key(|item| item.address);
+        let mut compacted = Vec::with_capacity(items.len());
+        let mut iter = items.into_iter().peekable();
+        while let Some(item) = iter.next() {
+            if iter.peek().is_none_or(|next| next.address != item.address) {
+                compacted.push(item);
+            }
+        }
+        let total_live_slots: usize = compacted.iter().map(|item| item.storage_len).sum();
+        let mut repacked_slots = Vec::with_capacity(total_live_slots);
+        for item in &mut compacted {
+            let end = item
+                .storage_start
+                .saturating_add(item.storage_len)
+                .min(storage_slots.len());
+            let start = item.storage_start.min(end);
+            let new_start = repacked_slots.len();
+            repacked_slots.extend_from_slice(&storage_slots[start..end]);
+            item.storage_start = new_start;
+            item.storage_len = repacked_slots.len().saturating_sub(new_start);
+        }
+        items = compacted;
+        storage_slots = repacked_slots;
+    }
+
+    BalSynthesisBatch {
+        items,
+        storage_slots,
+    }
+}
+
+/// Converts a [`BlockAccessList`] into a contiguous flat-arena [`BalSynthesisBatch`] without
+/// allocating intermediate per-account or outer `SeededHashMap`s.
+pub fn synthesize_bal_updates_flat(bal: &BlockAccessList) -> BalSynthesisBatch {
+    synthesize_bal_updates_flat_inner::<true>(bal)
+}
+
+/// Like [`synthesize_bal_updates_flat`], but computes only `code_hash` without constructing
+/// [`Code`] objects (for consumers such as `FlatStateCache` that never inspect bytecode).
+pub fn synthesize_bal_updates_flat_without_code(bal: &BlockAccessList) -> BalSynthesisBatch {
+    synthesize_bal_updates_flat_inner::<false>(bal)
+}
+
+/// Converts a [`BlockAccessList`] into a per-account map of field-level deltas.
+///
+/// Accounts that appear only via `storage_reads` (no balance/nonce/code/storage
+/// changes) are omitted: Stage B weight is 0, Stage C field writes all no-op,
+/// and the witness builder captures them from `logger.state_accessed`.
+pub fn synthesize_bal_updates(bal: &BlockAccessList) -> SeededHashMap<Address, BalSynthesisItem> {
+    let flat = synthesize_bal_updates_flat(bal);
+    let mut result = SeededHashMap::with_capacity_and_hasher(flat.items.len(), Default::default());
+    for item in flat.items {
+        let end = item
+            .storage_start
+            .saturating_add(item.storage_len)
+            .min(flat.storage_slots.len());
+        let start = item.storage_start.min(end);
+        let slots = &flat.storage_slots[start..end];
+        let mut added_storage = if slots.is_empty() {
+            SeededHashMap::default()
+        } else {
+            SeededHashMap::with_capacity_and_hasher(slots.len(), Default::default())
+        };
+        for &(key, value) in slots {
+            added_storage.insert(key, value);
+        }
         result.insert(
-            account.address,
+            item.address,
             BalSynthesisItem {
-                balance,
-                nonce,
-                code_hash,
-                code,
+                balance: item.balance,
+                nonce: item.nonce,
+                code_hash: item.code_hash,
+                code: item.code,
                 added_storage,
             },
         );
     }
-
     result
 }
 
@@ -1941,6 +2359,166 @@ mod decode_tests {
             "RLP decoder produced wrong post_balance: got {}, expected {}",
             change.post_balance, expected,
         );
+    }
+}
+
+#[cfg(test)]
+mod decode_budget_tests {
+    use super::*;
+
+    const KIB: usize = 1024;
+
+    /// One account that has every kind of change, several of some.
+    fn account(address: u8) -> AccountChanges {
+        AccountChanges::new(Address::repeat_byte(address))
+            .with_storage_changes(vec![
+                SlotChange::with_changes(
+                    1.into(),
+                    vec![
+                        StorageChange::new(1, 7.into()),
+                        StorageChange::new(2, 8.into()),
+                    ],
+                ),
+                SlotChange::with_changes(2.into(), vec![StorageChange::new(1, 9.into())]),
+            ])
+            .with_storage_reads(vec![3.into(), 4.into(), U256::MAX])
+            .with_balance_changes(vec![BalanceChange::new(1, 5.into())])
+            .with_nonce_changes(vec![NonceChange::new(1, 6)])
+            .with_code_changes(vec![CodeChange::new(1, vec![0x5b; 100].into())])
+    }
+
+    /// Decoding takes the size of every item, and the encoding of the code, out of the budget. It
+    /// fits in a budget of exactly that, and not in one a byte short.
+    #[test]
+    fn a_list_fits_in_exactly_the_memory_it_takes() {
+        let bal = BlockAccessList::from_accounts(vec![account(1), account(2)]);
+        let encoded = bal.encode_to_vec();
+        let memory = 2
+            * (size_of::<AccountChanges>()
+                + 2 * size_of::<SlotChange>()
+                + 3 * size_of::<StorageChange>()
+                + 3 * size_of::<U256>()
+                + size_of::<BalanceChange>()
+                + size_of::<NonceChange>()
+                + size_of::<CodeChange>()
+                + Bytes::from(vec![0x5b; 100]).length());
+
+        let mut budget = BalDecodeBudget::new(memory);
+        let (decoded, rest) = BlockAccessList::decode_within(&encoded, &mut budget).unwrap();
+        assert_eq!((decoded, rest), (bal.clone(), &[][..]));
+        assert_eq!(budget.bytes_left, Some(0));
+
+        for short in [memory - 1, memory / 2, size_of::<AccountChanges>(), 0] {
+            let result = BlockAccessList::decode_within(&encoded, &mut BalDecodeBudget::new(short));
+            assert!(result.is_err(), "{short} of {memory} bytes");
+        }
+        // The next list is charged to what this one left.
+        let mut budget = BalDecodeBudget::new(2 * memory - 1);
+        assert!(BlockAccessList::decode_within(&encoded, &mut budget).is_ok());
+        assert!(BlockAccessList::decode_within(&encoded, &mut budget).is_err());
+
+        assert_eq!(BlockAccessList::decode(&encoded).unwrap(), bal);
+    }
+
+    /// The RLP list whose payload is `item`, `count` times.
+    fn repeated(item: &[u8], count: usize) -> Vec<u8> {
+        let mut list = Vec::new();
+        encode_length(item.len() * count, &mut list);
+        list.extend(item.repeat(count));
+        list
+    }
+
+    /// An access list of one account, with `list` as the field at `position` after the address and
+    /// the others empty.
+    fn with_field(position: usize, list: &[u8]) -> Vec<u8> {
+        let mut account = Address::zero().encode_to_vec();
+        for field in 0..5 {
+            account.extend_from_slice(if field == position { list } else { &[0xc0] });
+        }
+        repeated(&repeated(&account, 1), 1)
+    }
+
+    /// A list of the shortest items of any kind is refused before anything is allocated for them,
+    /// and so is one whose items are spread over many lists. Without a budget it decodes, to far
+    /// more memory than it takes encoded.
+    #[test]
+    fn floods_of_short_items_are_refused_before_they_are_allocated() {
+        const BUDGET: usize = 256 * KIB;
+        let left_after_the_account = Some(BUDGET - size_of::<AccountChanges>());
+        for (kind, position, item, size) in [
+            (
+                "written slots",
+                0,
+                &[0xc2, 0x01, 0xc0][..],
+                size_of::<SlotChange>(),
+            ),
+            ("slot reads", 1, &[0x01], size_of::<U256>()),
+            (
+                "balances",
+                2,
+                &[0xc2, 0x01, 0x01],
+                size_of::<BalanceChange>(),
+            ),
+            ("nonces", 3, &[0xc2, 0x01, 0x01], size_of::<NonceChange>()),
+            ("codes", 4, &[0xc2, 0x01, 0x80], size_of::<CodeChange>()),
+        ] {
+            let count = BUDGET / size + 1;
+            let flood = with_field(position, &repeated(item, count));
+            assert!(BlockAccessList::decode(&flood).is_ok(), "{kind}");
+            assert!(flood.len() * 4 < count * size, "{kind}");
+
+            let mut budget = BalDecodeBudget::new(BUDGET);
+            let error = BlockAccessList::decode_within(&flood, &mut budget).unwrap_err();
+            assert!(
+                error.to_string().contains("memory allowed"),
+                "{kind}: {error}"
+            );
+            assert_eq!(budget.bytes_left, left_after_the_account, "{kind}");
+        }
+
+        // Changes nested in a written slot, spread over many slots of many accounts.
+        let slot = [&[0xc8, 0x01][..], &repeated(&[0xc2, 0x01, 0x01], 2)].concat();
+        let mut account = Address::zero().encode_to_vec();
+        account.extend(repeated(&slot, 10));
+        account.extend([0xc0; 4]);
+        let account_memory = size_of::<AccountChanges>()
+            + 10 * (size_of::<SlotChange>() + 2 * size_of::<StorageChange>());
+        for (accounts, fits) in [
+            (BUDGET / account_memory, true),
+            (BUDGET / account_memory + 1, false),
+        ] {
+            let bal = repeated(&repeated(&account, 1), accounts);
+            assert!(BlockAccessList::decode(&bal).is_ok());
+            let result = BlockAccessList::decode_within(&bal, &mut BalDecodeBudget::new(BUDGET));
+            assert_eq!(result.is_ok(), fits, "{accounts} accounts");
+        }
+
+        // The accounts themselves.
+        let accounts = repeated(
+            &repeated(
+                &[&Address::zero().encode_to_vec()[..], &[0xc0; 5]].concat(),
+                1,
+            ),
+            BUDGET / size_of::<AccountChanges>() + 1,
+        );
+        assert!(BlockAccessList::decode(&accounts).is_ok());
+        let mut budget = BalDecodeBudget::new(BUDGET);
+        assert!(BlockAccessList::decode_within(&accounts, &mut budget).is_err());
+        assert_eq!(budget.bytes_left, Some(BUDGET));
+    }
+
+    /// The code of a change is copied out of the message, so it counts too.
+    #[test]
+    fn code_counts_against_the_budget() {
+        let bal = BlockAccessList::from_accounts(vec![
+            AccountChanges::new(Address::zero())
+                .with_code_changes(vec![CodeChange::new(1, vec![0x5b; 64 * KIB].into())]),
+        ]);
+        let encoded = bal.encode_to_vec();
+        let decodes =
+            |bytes| BlockAccessList::decode_within(&encoded, &mut BalDecodeBudget::new(bytes));
+        assert!(decodes(64 * KIB).is_err());
+        assert_eq!(decodes(65 * KIB).unwrap().0, bal);
     }
 }
 
@@ -2235,6 +2813,104 @@ mod synthesize_tests {
         assert!(item.code.is_none());
         assert!(item.added_storage.is_empty());
     }
+
+    #[test]
+    fn synthesize_flat_matches_map_on_duplicates_clears_and_without_code() {
+        let bytecode = Bytes::from_static(b"\x60\x01\x60\x00\x55");
+
+        // Permissive wire-format BAL with out-of-order + duplicate slots and duplicate address
+        // (plus a trailing read-only entry for the same address, which must be skipped).
+        let mut first = AccountChanges::new(addr(20));
+        first.balance_changes = vec![BalanceChange::new(1, U256::from(100))];
+        first.storage_changes = vec![
+            SlotChange::with_changes(U256::from(9), vec![StorageChange::new(1, U256::from(90))]),
+            SlotChange::with_changes(U256::from(2), vec![StorageChange::new(1, U256::from(20))]),
+            SlotChange::with_changes(U256::from(9), vec![StorageChange::new(2, U256::zero())]),
+        ];
+
+        let mut second = AccountChanges::new(addr(10));
+        second.code_changes = vec![CodeChange::new(1, bytecode)];
+        second.storage_changes = vec![
+            SlotChange::with_changes(U256::from(5), vec![StorageChange::new(1, U256::from(55))]),
+            SlotChange::with_changes(U256::from(5), vec![StorageChange::new(3, U256::from(66))]),
+            SlotChange::with_changes(U256::from(1), vec![]), // empty wire entry skipped
+        ];
+
+        // Duplicate address 20 overwrites first entry (matching HashMap::insert).
+        let mut overwrite_20 = AccountChanges::new(addr(20));
+        overwrite_20.nonce_changes = vec![NonceChange::new(4, 9)];
+        overwrite_20.storage_changes = vec![
+            SlotChange::with_changes(U256::from(7), vec![StorageChange::new(4, U256::from(77))]),
+            SlotChange::with_changes(U256::from(7), vec![StorageChange::new(5, U256::zero())]),
+        ];
+
+        // Trailing read-only duplicate for address 20 must be skipped, preserving overwrite_20.
+        let mut read_only_20 = AccountChanges::new(addr(20));
+        read_only_20.storage_reads = vec![U256::from(7)];
+
+        let bal = BlockAccessList::from_accounts(vec![first, second, overwrite_20, read_only_20]);
+        let map_result = synthesize_bal_updates(&bal);
+        let flat_result = synthesize_bal_updates_flat(&bal);
+        let no_code_result = synthesize_bal_updates_flat_without_code(&bal);
+
+        assert_eq!(flat_result.items.len(), map_result.len());
+        assert_eq!(no_code_result.items.len(), map_result.len());
+        let expected_live_slots: usize = map_result.values().map(|v| v.added_storage.len()).sum();
+        assert_eq!(
+            flat_result.storage_slots.len(),
+            expected_live_slots,
+            "duplicate-address fallback must repack surviving storage without dead slots"
+        );
+        assert_eq!(no_code_result.storage_slots.len(), expected_live_slots);
+
+        for (item, no_code) in flat_result.items.iter().zip(&no_code_result.items) {
+            assert_eq!(item.address, no_code.address);
+            assert_eq!(item.balance, no_code.balance);
+            assert_eq!(item.nonce, no_code.nonce);
+            assert_eq!(item.code_hash, no_code.code_hash);
+            assert!(no_code.code.is_none());
+            assert_eq!(
+                flat_result.storage_slice(item),
+                no_code_result.storage_slice(no_code)
+            );
+
+            let expected = map_result
+                .get(&item.address)
+                .expect("every flat item must exist in map synthesis");
+            assert_eq!(item.balance, expected.balance);
+            assert_eq!(item.nonce, expected.nonce);
+            assert_eq!(item.code_hash, expected.code_hash);
+            assert_eq!(item.code, expected.code);
+
+            let slice = flat_result.storage_slice(item);
+            assert_eq!(slice.len(), expected.added_storage.len());
+            for &(k, v) in slice {
+                assert_eq!(expected.added_storage.get(&k), Some(&v));
+            }
+        }
+
+        // Verify duplicate slot 5 kept last value (66) and duplicate slot 7 kept zero deletion.
+        let item10 = flat_result
+            .items
+            .iter()
+            .find(|i| i.address == addr(10))
+            .unwrap();
+        assert_eq!(
+            flat_result.storage_slice(item10),
+            &[(H256::from_uint(&U256::from(5)), U256::from(66))]
+        );
+        let item20 = flat_result
+            .items
+            .iter()
+            .find(|i| i.address == addr(20))
+            .unwrap();
+        assert_eq!(item20.nonce, Some(9));
+        assert_eq!(item20.balance, None);
+        assert_eq!(
+            flat_result.storage_slice(item20),
+            &[(H256::from_uint(&U256::from(7)), U256::zero())]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2493,6 +3169,109 @@ mod checkpoint_restore_tests {
         assert!(r.balance_changes.contains_key(&addr(99)));
         // current_index rewound to tx 2's start (= tx 2's index).
         assert_eq!(r.current_index, 2);
+    }
+
+    /// The count follows the list through every way a slot moves between its reads and its
+    /// writes: promoted, written back to its first value, reverted, and dropped with a
+    /// rejected transaction.
+    #[test]
+    fn item_count_is_that_of_the_list_built() {
+        let slot = U256::from;
+        let mut r = BlockAccessListRecorder::new();
+        let check = |r: &BlockAccessListRecorder, items| {
+            assert_eq!(r.item_count(), items);
+            assert_eq!(r.clone().build().item_count(), items);
+        };
+        check(&r, 0);
+
+        r.set_block_access_index(1);
+        r.record_touched_address(addr(1));
+        r.record_storage_read(addr(2), slot(1));
+        r.record_storage_read(addr(2), slot(2));
+        check(&r, 4);
+        // A slot read and then written is one item, whichever comes first.
+        r.capture_pre_storage(addr(2), slot(2), slot(0));
+        r.record_storage_write(addr(2), slot(2), slot(5));
+        r.record_storage_write(addr(3), slot(1), slot(5));
+        r.record_storage_read(addr(3), slot(1));
+        check(&r, 6);
+
+        // Written back to its value before the transaction, a slot is a read again.
+        r.set_block_access_index(2);
+        r.capture_pre_storage(addr(2), slot(2), slot(5));
+        r.record_storage_write(addr(2), slot(2), slot(6));
+        r.record_storage_write(addr(2), slot(2), slot(5));
+        check(&r, 6);
+
+        // A reverted call leaves the slots it wrote as reads.
+        r.set_block_access_index(3);
+        let transaction = r.tx_checkpoint();
+        let call = r.checkpoint();
+        r.record_storage_write(addr(4), slot(1), slot(5));
+        check(&r, 8);
+        r.restore(call);
+        check(&r, 8);
+        r.tx_restore(transaction);
+        check(&r, 6);
+    }
+
+    /// The count is kept as the recorder changes, not taken from its slots, so every way they
+    /// change has to keep it: any mix of reads, writes, reverted calls, rejected transactions
+    /// and self-destructs leaves the count of the list built, and a rejected transaction
+    /// leaves the list as it was.
+    #[test]
+    fn item_count_follows_any_sequence_of_accesses() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |bound: u64| {
+            // xorshift64
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let check = |r: &BlockAccessListRecorder| {
+            let listed = r.clone().build().item_count();
+            assert_eq!(r.item_count(), listed, "items counted and items listed");
+        };
+        for _ in 0..200 {
+            let mut r = BlockAccessListRecorder::new();
+            for index in 1..=8 {
+                r.set_block_access_index(index);
+                let before = r.clone().build();
+                let transaction = r.tx_checkpoint();
+                let mut calls = Vec::new();
+                for _ in 0..below(40) {
+                    let address = addr(below(4) as u8 + 1);
+                    let slot = U256::from(below(6));
+                    match below(8) {
+                        0 | 1 => r.record_storage_read(address, slot),
+                        2..=4 => {
+                            r.capture_pre_storage(address, slot, U256::zero());
+                            r.record_storage_write(address, slot, U256::from(below(3)));
+                        }
+                        5 => r.record_touched_address(address),
+                        6 => calls.push(r.checkpoint()),
+                        _ => {
+                            if let Some(call) = calls.pop() {
+                                r.restore(call);
+                            }
+                        }
+                    }
+                    check(&r);
+                }
+                if below(4) == 0 {
+                    r.track_selfdestruct(addr(below(4) as u8 + 1), below(2) == 0);
+                    check(&r);
+                } else if below(3) == 0 {
+                    r.tx_restore(transaction);
+                    assert_eq!(r.clone().build(), before);
+                    assert_eq!(r.item_count(), before.item_count());
+                }
+            }
+            let written: usize = r.storage_writes.values().map(BTreeMap::len).sum();
+            r.take_storage_reads();
+            assert_eq!(r.storage_slot_count, written);
+        }
     }
 
     #[test]

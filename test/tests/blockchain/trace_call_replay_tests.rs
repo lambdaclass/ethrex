@@ -172,8 +172,8 @@ async fn chain_with_three_txs() -> (Store, Blockchain, Block, Address, Address) 
         let mut tx = EIP1559Transaction {
             chain_id,
             nonce,
-            max_priority_fee_per_gas: 1_000_000_000,
-            max_fee_per_gas: 10_000_000_000,
+            max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+            max_fee_per_gas: U256::from(10_000_000_000u64),
             gas_limit: 100_000,
             to: TxKind::Call(RECIPIENT),
             value: U256::from(1_000u64),
@@ -208,8 +208,8 @@ async fn chain_with_three_txs() -> (Store, Blockchain, Block, Address, Address) 
     let mut deploy_tx = EIP1559Transaction {
         chain_id,
         nonce: deploy_nonce,
-        max_priority_fee_per_gas: 1_000_000_000,
-        max_fee_per_gas: 10_000_000_000,
+        max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+        max_fee_per_gas: U256::from(10_000_000_000u64),
         gas_limit: 300_000,
         to: TxKind::Create,
         value: U256::zero(),

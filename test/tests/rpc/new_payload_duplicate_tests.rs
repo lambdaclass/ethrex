@@ -158,3 +158,45 @@ async fn racing_plain_and_witness_requests_each_get_what_they_asked_for() {
         "got {with_witness:?}"
     );
 }
+
+/// A witness request for a block already executed regenerates the witness, which executes
+/// the block again and writes its state: while a deep-reorg pass excludes holds it answers
+/// SYNCING instead, and once the pass is over it answers VALID with the witness.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_witness_for_a_known_block_is_not_regenerated_during_a_deep_reorg() {
+    let store = setup_store().await;
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    let built = build_on(&store, &genesis);
+    let block = built.payload.clone();
+    let ctx = default_context_with_storage(store.clone()).await;
+    let plain = new_payload_v5(block.clone(), &built)
+        .handle(ctx.clone())
+        .await
+        .expect("newPayload returns a payload status");
+    assert_eq!(plain["status"], "VALID", "got {plain:?}");
+    assert!(
+        store
+            .get_witness_json_bytes(block.header.number, block.hash())
+            .unwrap()
+            .is_none(),
+        "no witness is cached, so a witness request regenerates it"
+    );
+
+    let exclusive = ctx.blockchain.exclude_deep_reorg_holds().await;
+    let during = NewPayloadWithWitnessV5Request(new_payload_v5(block.clone(), &built))
+        .handle(ctx.clone())
+        .await
+        .expect("newPayloadWithWitness returns a payload status");
+    assert_eq!(during["status"], "SYNCING", "got {during:?}");
+    drop(exclusive);
+
+    let after = NewPayloadWithWitnessV5Request(new_payload_v5(block.clone(), &built))
+        .handle(ctx.clone())
+        .await
+        .expect("newPayloadWithWitness returns a payload status");
+    assert_eq!(after["status"], "VALID", "got {after:?}");
+    assert!(
+        after.get("witness").is_some_and(Value::is_string),
+        "got {after:?}"
+    );
+}

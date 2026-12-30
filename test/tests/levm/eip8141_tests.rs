@@ -349,9 +349,8 @@ fn invalid_frame_tx_leaves_db_cache_clean() {
     assert!(
         matches!(
             result,
-            Err(VMError::TxValidation(
-                ethrex_levm::errors::TxValidationError::InvalidFrameTransaction
-            ))
+            Err(VMError::TxValidation(ref e))
+                if matches!(e.as_ref(), ethrex_levm::errors::TxValidationError::InvalidFrameTransaction)
         ),
         "expected InvalidFrameTransaction, got {result:?}",
     );
@@ -597,9 +596,8 @@ fn approve_halts_when_frame_scope_is_none() {
     assert!(
         matches!(
             result,
-            Err(VMError::TxValidation(
-                ethrex_levm::errors::TxValidationError::InvalidFrameTransaction
-            ))
+            Err(VMError::TxValidation(ref e))
+                if matches!(e.as_ref(), ethrex_levm::errors::TxValidationError::InvalidFrameTransaction)
         ),
         "APPROVE with allowed_scope==0 must halt, leaving the tx invalid; got {result:?}"
     );
@@ -653,9 +651,8 @@ fn batched_verify_revert_invalidates_tx() {
     assert!(
         matches!(
             result,
-            Err(VMError::TxValidation(
-                ethrex_levm::errors::TxValidationError::InvalidFrameTransaction
-            ))
+            Err(VMError::TxValidation(ref e))
+                if matches!(e.as_ref(), ethrex_levm::errors::TxValidationError::InvalidFrameTransaction)
         ),
         "a batched VERIFY revert must invalidate the tx; got {result:?}"
     );
@@ -706,9 +703,8 @@ fn payment_approval_before_execution_approval_reverts() {
     assert!(
         matches!(
             result,
-            Err(VMError::TxValidation(
-                ethrex_levm::errors::TxValidationError::InvalidFrameTransaction
-            ))
+            Err(VMError::TxValidation(ref e))
+                if matches!(e.as_ref(), ethrex_levm::errors::TxValidationError::InvalidFrameTransaction)
         ),
         "APPROVE_PAYMENT before the sender's execution approval must revert the \
          frame and invalidate the tx; got {result:?}"
@@ -1146,7 +1142,7 @@ fn frame_tx_below_base_blob_fee_is_rejected() {
     let mut db = seeded_db(&[(FUNDED_SENDER, AUTO_SEED_SENDER_BALANCE, 0, Bytes::new())]);
     let mut env = frame_tx_env(&tx);
     // base blob fee strictly above the tx's max_fee_per_blob_gas (0).
-    env.base_blob_fee_per_gas = U256::from(1u64);
+    env.base_blob_fee_per_gas = Some(U256::from(1u64));
     let transaction = Transaction::FrameTransaction(tx);
 
     let mut vm = VM::new(
@@ -1163,9 +1159,8 @@ fn frame_tx_below_base_blob_fee_is_rejected() {
     assert!(
         matches!(
             result,
-            Err(VMError::TxValidation(
-                ethrex_levm::errors::TxValidationError::InsufficientMaxFeePerBlobGas { .. }
-            ))
+            Err(VMError::TxValidation(ref e))
+                if matches!(e.as_ref(), ethrex_levm::errors::TxValidationError::InsufficientMaxFeePerBlobGas { .. })
         ),
         "blob-carrying frame tx below base blob fee must be rejected, got {result:?}"
     );
@@ -1243,7 +1238,7 @@ mod frame_tx_opcode_handler_tests {
         match result {
             Ok(()) => Ok(()),
             Err(InternalError::Underflow) => Err(VMError::RevertOpcode),
-            Err(e) => Err(VMError::Internal(e)),
+            Err(e) => Err(VMError::from(e)),
         }
     }
 
@@ -1256,7 +1251,10 @@ mod frame_tx_opcode_handler_tests {
     #[test]
     fn non_underflow_internal_errors_still_propagate_as_internal() {
         let e = map_underflow_to_revert(Err(InternalError::Overflow));
-        assert!(matches!(e, Err(VMError::Internal(InternalError::Overflow))));
+        assert!(matches!(
+            e,
+            Err(VMError::Internal(ref e)) if matches!(e.as_ref(), InternalError::Overflow)
+        ));
     }
 
     #[test]
@@ -1327,8 +1325,6 @@ mod frame_tx_opcode_handler_tests {
         let mut tx = FrameTransaction::default();
         tx.signatures.push(sig);
         FrameTxContext {
-            sender_approved: false,
-            payer_address: None,
             frame_results: Vec::new(),
             current_frame_index: 0,
             sig_hash: ethrex_common::H256::zero(),
@@ -1414,8 +1410,6 @@ mod frame_tx_opcode_handler_tests {
     #[test]
     fn txparam_0x0b_zero_signatures() {
         let ctx = FrameTxContext {
-            sender_approved: false,
-            payer_address: None,
             frame_results: Vec::new(),
             current_frame_index: 0,
             sig_hash: ethrex_common::H256::zero(),
@@ -2724,58 +2718,277 @@ mod atomic_batch_end_tests {
     }
 }
 
-mod atomic_batch_approval_rollback_tests {
-    use ethrex_common::{Address, U256};
-    use ethrex_levm::vm::FrameTxContext;
+mod approval_rollback_tests {
+    //! An approval lasts only if everything around the APPROVE that granted it does: it goes with
+    //! the nonce increment and the payer debit when a call, a frame or an atomic batch reverts
+    //! (EIP-8141 §Cross-frame interactions).
+    use super::*;
 
-    fn minimal_ctx() -> FrameTxContext {
-        FrameTxContext {
-            sender_approved: false,
-            payer_address: None,
-            frame_results: Vec::new(),
-            current_frame_index: 0,
-            sig_hash: ethrex_common::H256::zero(),
-            tx: ethrex_common::types::FrameTransaction::default(),
-            approve_called_in_current_frame: false,
-            max_gas: 0,
-            blob_base_fee: U256::zero(),
+    const APPROVER: Address = Address::repeat_byte(0xB1);
+    const MIDDLE: Address = Address::repeat_byte(0xB2);
+    const PAYMASTER: Address = Address::repeat_byte(0xB3);
+    const STOPPER: Address = Address::repeat_byte(0xB4);
+    const REVERTER: Address = Address::repeat_byte(0xB5);
+    const FUNDS: u64 = 1_000_000_000_000_000_000;
+    const REVERT: [u8; 5] = [0x60, 0x00, 0x60, 0x00, 0xFD];
+    const STOP: [u8; 1] = [0x00];
+
+    /// APPROVE(scope), with no output.
+    fn approve(scope: u8) -> Vec<u8> {
+        vec![0x60, scope, 0x60, 0x00, 0x60, 0x00, 0xAA]
+    }
+
+    /// `DELEGATECALL` to `address` with all gas and no input, its result dropped. `ADDRESS` stays
+    /// the same, so code reached only through these may still approve.
+    fn delegate_to(address: Address) -> Vec<u8> {
+        let mut code = [0x60, 0x00].repeat(4);
+        code.push(0x73);
+        code.extend_from_slice(address.as_bytes());
+        code.extend_from_slice(&[0x5A, 0xF4, 0x50]);
+        code
+    }
+
+    fn account(address: Address, code: &[&[u8]]) -> SeededAccount {
+        (address, U256::from(FUNDS), 0, Bytes::from(code.concat()))
+    }
+
+    fn frame(mode: FrameMode, flags: u8, target: Address) -> Frame {
+        Frame {
+            mode: u8::from(mode),
+            flags,
+            ..verify_frame(target)
         }
     }
 
-    #[test]
-    fn batch_revert_rolls_back_in_batch_approvals() {
-        let mut ctx = minimal_ctx();
-        // execute_frame_tx snapshots at batch entry...
-        let snapshot = ctx.approval_snapshot();
-        // ...an in-batch frame calls APPROVE(EXECUTION_AND_PAYMENT)...
-        ctx.sender_approved = true;
-        ctx.payer_address = Some(Address::from_low_u64_be(0xBEEF));
-        // ...a later in-batch frame fails and the batch reverts:
-        ctx.restore_approvals(snapshot);
+    fn assert_invalid(accounts: &[SeededAccount], frames: Vec<Frame>, case: &str) {
+        let (result, db) = run_frame_tx(accounts, frame_tx_with_frames(frames));
         assert!(
-            !ctx.sender_approved,
-            "in-batch sender approval must not survive batch revert"
+            matches!(
+                result,
+                Err(VMError::TxValidation(ref e))
+                    if matches!(e.as_ref(), ethrex_levm::errors::TxValidationError::InvalidFrameTransaction)
+            ),
+            "{case}: {result:?}"
         );
-        assert!(
-            ctx.payer_address.is_none(),
-            "in-batch payer approval must not survive batch revert"
+        assert_db_cache_unchanged(&db, accounts);
+    }
+
+    /// Asserts that the transaction is valid and that `payer` paid for exactly the gas used, once.
+    fn assert_paid_once_by(
+        payer: Address,
+        accounts: &[SeededAccount],
+        frames: Vec<Frame>,
+        case: &str,
+    ) {
+        let tx = frame_tx_with_frames(frames);
+        let price = U256::from(tx.max_fee_per_gas);
+        let (result, db) = run_frame_tx(accounts, tx);
+        let report = result.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert_eq!(report.payer_address, Some(payer), "{case}");
+        assert_eq!(nonce_of(&db, FUNDED_SENDER), 1, "{case}");
+        let gas_used = U256::from(report.gas_used);
+        assert_eq!(
+            balance_of(&db, payer),
+            U256::from(FUNDS) - gas_used * price,
+            "{case}"
+        );
+        assert_eq!(
+            balance_of(&db, COINBASE_ADDR),
+            gas_used * (price - U256::from(HARNESS_BASE_FEE)),
+            "{case}"
         );
     }
 
+    /// The sender's frame succeeds after the call that approved through it reverted. Nothing was
+    /// approved, whatever the scope: scope 2 changes no account, so its approval has to be rolled
+    /// back by itself. The frame may then approve again, and is charged once.
     #[test]
-    fn pre_batch_approvals_survive_batch_revert() {
-        let mut ctx = minimal_ctx();
-        // Approval granted by a frame BEFORE the batch:
-        ctx.sender_approved = true;
-        ctx.payer_address = Some(Address::from_low_u64_be(0xA11CE));
-        let snapshot = ctx.approval_snapshot();
-        // In-batch frame does something; batch reverts:
-        ctx.restore_approvals(snapshot);
-        assert!(
-            ctx.sender_approved,
-            "pre-batch sender approval must survive"
-        );
-        assert_eq!(ctx.payer_address, Some(Address::from_low_u64_be(0xA11CE)));
+    fn a_reverted_call_discards_the_approval_made_inside_it() {
+        let sender_frame = || frame(FrameMode::Sender, 0, STOPPER);
+        for mode in [FrameMode::Verify, FrameMode::Default] {
+            for scope in [0x2, 0x3] {
+                let case = format!("{mode:?}, scope {scope}");
+                let accounts = |middle_end: &[u8], sender_end: &[u8]| {
+                    [
+                        account(APPROVER, &[&approve(scope)]),
+                        account(MIDDLE, &[&delegate_to(APPROVER), middle_end]),
+                        account(FUNDED_SENDER, &[&delegate_to(MIDDLE), sender_end]),
+                        account(PAYMASTER, &[&approve(1)]),
+                        account(STOPPER, &[&STOP]),
+                    ]
+                };
+                // Scope 2 leaves the payment to a paymaster.
+                let (payer, mut frames) = (
+                    if scope == 0x2 {
+                        PAYMASTER
+                    } else {
+                        FUNDED_SENDER
+                    },
+                    vec![frame(mode, 0x3, FUNDED_SENDER)],
+                );
+                if scope == 0x2 {
+                    frames.push(pay_frame(PAYMASTER));
+                }
+                frames.push(sender_frame());
+
+                assert_invalid(&accounts(&REVERT, &STOP), frames.clone(), &case);
+                let again = accounts(&REVERT, &approve(scope));
+                assert_paid_once_by(payer, &again, frames.clone(), &case);
+                assert_paid_once_by(payer, &accounts(&STOP, &STOP), frames, &case);
+            }
+        }
+    }
+
+    /// A paymaster whose approval was reverted under it does not pay, though the sender's earlier
+    /// approval stands.
+    #[test]
+    fn a_reverted_call_discards_only_the_approval_made_inside_it() {
+        let frames = vec![
+            verify_frame(FUNDED_SENDER),
+            pay_frame(PAYMASTER),
+            frame(FrameMode::Sender, 0, STOPPER),
+        ];
+        let accounts = |middle_end: &[u8]| {
+            [
+                account(FUNDED_SENDER, &[&approve(2)]),
+                account(APPROVER, &[&approve(1)]),
+                account(MIDDLE, &[&delegate_to(APPROVER), middle_end]),
+                account(PAYMASTER, &[&delegate_to(MIDDLE), &STOP]),
+                account(STOPPER, &[&STOP]),
+            ]
+        };
+        assert_invalid(&accounts(&REVERT), frames.clone(), "reverted");
+        assert_paid_once_by(PAYMASTER, &accounts(&STOP), frames, "kept");
+    }
+
+    /// A frame outside any batch that approves in a call and then reverts, or halts, approves
+    /// nothing: no later SENDER frame may run on it, and a later frame can still approve.
+    #[test]
+    fn a_failed_frame_discards_its_approval() {
+        const INVALID: [u8; 1] = [0xFE];
+        let failing = frame(FrameMode::Default, 0x3, FUNDED_SENDER);
+        for (end, case) in [(&REVERT[..], "revert"), (&INVALID[..], "halt")] {
+            for scope in [0x2, 0x3] {
+                // Fails with calldata, and approves with none.
+                let mut code = vec![0x36, 0x60, 0x00, 0x57]; // CALLDATASIZE; PUSH1 dest; JUMPI
+                code.extend(approve(3));
+                code[2] = code.len() as u8;
+                code.push(0x5B); // JUMPDEST
+                code.extend(delegate_to(APPROVER));
+                code.extend(end);
+                let accounts = [
+                    account(FUNDED_SENDER, &[&code]),
+                    account(APPROVER, &[&approve(scope)]),
+                    account(STOPPER, &[&STOP]),
+                ];
+                let failing = Frame {
+                    data: Bytes::from_static(&[1]),
+                    ..failing.clone()
+                };
+                let sender_frame = frame(FrameMode::Sender, 0, STOPPER);
+                let case = format!("{case}, scope {scope}");
+                assert_invalid(&accounts, vec![failing.clone()], &case);
+                assert_invalid(
+                    &accounts,
+                    vec![failing.clone(), sender_frame.clone()],
+                    &case,
+                );
+                assert_paid_once_by(
+                    FUNDED_SENDER,
+                    &accounts,
+                    vec![failing, verify_frame(FUNDED_SENDER), sender_frame],
+                    &case,
+                );
+            }
+        }
+    }
+
+    /// An atomic batch that unrolls takes the approvals of its frames with it, and leaves those
+    /// from before it.
+    #[test]
+    fn an_unrolled_batch_discards_only_the_approvals_made_inside_it() {
+        const BATCH: u8 = 0x4;
+        let accounts = [
+            account(FUNDED_SENDER, &[&approve(3)]),
+            account(STOPPER, &[&STOP]),
+            account(REVERTER, &[&REVERT]),
+        ];
+        let inside = vec![
+            frame(FrameMode::Default, 0x3 | BATCH, FUNDED_SENDER),
+            frame(FrameMode::Default, 0, REVERTER),
+        ];
+        assert_invalid(&accounts, inside, "inside");
+        let before = vec![
+            verify_frame(FUNDED_SENDER),
+            frame(FrameMode::Sender, BATCH, STOPPER),
+            frame(FrameMode::Sender, 0, REVERTER),
+            frame(FrameMode::Sender, 0, STOPPER),
+        ];
+        assert_paid_once_by(FUNDED_SENDER, &accounts, before, "before");
+    }
+
+    /// APPROVE writes state, so it halts in a static context, but for a VERIFY frame, which is
+    /// static as a whole.
+    #[test]
+    fn approve_halts_in_a_static_call_outside_a_verify_frame() {
+        // Called by the entry point, the sender calls itself with `call`; called by itself, it
+        // approves.
+        let sender_code = |call: &[u8]| {
+            let mut code = vec![0x33, 0x30, 0x14, 0x60, 0x00, 0x57]; // CALLER == ADDRESS; JUMPI
+            code.extend(call);
+            code.extend([0x50, 0x00]); // POP; STOP
+            code[4] = code.len() as u8;
+            code.push(0x5B); // JUMPDEST
+            code.extend(approve(3));
+            code
+        };
+        let args = [0x60, 0x00].repeat(4);
+        let static_call = [&args[..], &[0x30, 0x5A, 0xFA]].concat();
+        let plain_call = [&args[..], &[0x60, 0x00, 0x30, 0x5A, 0xF1]].concat();
+        for (call, mode, approves) in [
+            (&static_call, FrameMode::Default, false),
+            (&plain_call, FrameMode::Default, true),
+            (&static_call, FrameMode::Verify, true),
+        ] {
+            let accounts = [account(FUNDED_SENDER, &[&sender_code(call)])];
+            let frames = vec![frame(mode, 0x3, FUNDED_SENDER)];
+            let case = format!("{mode:?}, approves: {approves}");
+            if approves {
+                assert_paid_once_by(FUNDED_SENDER, &accounts, frames, &case);
+            } else {
+                assert_invalid(&accounts, frames, &case);
+            }
+        }
+    }
+
+    /// The mempool's simulation of the validation prefix finds no payer either when the call that
+    /// approved reverted.
+    #[test]
+    fn a_simulated_prefix_has_no_payer_from_a_reverted_call() {
+        for (middle_end, payer) in [(&REVERT[..], None), (&STOP[..], Some(FUNDED_SENDER))] {
+            let mut db = seeded_db(&[
+                account(APPROVER, &[&approve(3)]),
+                account(MIDDLE, &[&delegate_to(APPROVER), middle_end]),
+                account(FUNDED_SENDER, &[&delegate_to(MIDDLE), &STOP]),
+            ]);
+            let tx = frame_tx_with_frames(vec![verify_frame(FUNDED_SENDER)]);
+            let env = frame_tx_env(&tx);
+            let tx = Transaction::FrameTransaction(tx);
+            let mut vm = VM::new(
+                env,
+                &mut db,
+                &tx,
+                LevmCallTracer::disabled(),
+                VMType::L1,
+                &NativeCrypto,
+                None,
+            )
+            .unwrap();
+            let sim = vm.run_frame_validation_prefix(&[0], None, None).unwrap();
+            assert!(!sim.any_revert);
+            assert_eq!(sim.payer_address, payer);
+            assert_eq!(sim.sender_approved, payer.is_some());
+        }
     }
 }
 
@@ -4003,4 +4216,173 @@ fn atomic_batch_unroll_keeps_frame_status_and_gas_but_drops_logs() {
         report.gas_used < 2 * BATCH_FRAME_GAS,
         "charging every batch frame its full gas_limit would over-bill the payer"
     );
+}
+
+// ==================== Database failures inside a frame ====================
+
+/// A database read that fails inside a frame is a fault of this node, not the frame
+/// reverting. Taken for a revert, it would fail a VERIFY frame, make the transaction
+/// `InvalidFrameTransaction` and so get a valid block recorded as bad.
+mod database_failure_in_frame {
+    use super::*;
+    use ethrex_common::types::{AccountState, ChainConfig, CodeMetadata};
+    use ethrex_levm::db::Database;
+    use ethrex_levm::errors::{DatabaseError, InternalError};
+
+    /// An account no frame code touches except through `BALANCE`.
+    const PROBED: u64 = 0xBB;
+
+    /// PUSH1 0xBB; BALANCE; POP; then APPROVE(scope=3), as `APPROVE_BOTH_CODE`. Static
+    /// safe, so it runs in a VERIFY frame; the `BALANCE` is a read of an account that
+    /// is not in the cache.
+    const PROBE_THEN_APPROVE_CODE: &[u8] = &[
+        0x60, 0xBB, 0x31, 0x50, 0x60, 0x03, 0x60, 0x00, 0x60, 0x00, 0xAA,
+    ];
+
+    /// Every account is empty, except that reading `failing` fails.
+    struct FailingRead {
+        failing: Option<Address>,
+    }
+
+    impl Database for FailingRead {
+        fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+            if self.failing == Some(address) {
+                return Err(DatabaseError::Custom("injected read failure".to_string()));
+            }
+            Ok(AccountState::default())
+        }
+        fn get_storage_value(&self, _a: Address, _k: H256) -> Result<U256, DatabaseError> {
+            Ok(U256::zero())
+        }
+        fn get_block_hash(&self, _n: u64) -> Result<H256, DatabaseError> {
+            Ok(H256::zero())
+        }
+        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+            Ok(ChainConfig::default())
+        }
+        fn get_account_code(&self, _code_hash: H256) -> Result<Code, DatabaseError> {
+            Ok(Code::default())
+        }
+        fn get_code_metadata(&self, _code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+            Ok(CodeMetadata { length: 0 })
+        }
+    }
+
+    /// PUSH1 0xBB; BALANCE; POP; STOP.
+    const PROBE_CODE: &[u8] = &[0x60, 0xBB, 0x31, 0x50, 0x00];
+
+    fn run(
+        failing: Option<Address>,
+        frames: Vec<Frame>,
+        accounts: &[SeededAccount],
+    ) -> (Result<ExecutionReport, VMError>, GeneralizedDatabase) {
+        let tx = frame_tx_with_frames(frames);
+        let mut cache: FxHashMap<Address, Account> = FxHashMap::default();
+        for (address, balance, nonce, code) in accounts {
+            cache.insert(
+                *address,
+                Account::new(
+                    *balance,
+                    Code::from_bytecode(code.clone(), &NativeCrypto),
+                    *nonce,
+                    FxHashMap::default(),
+                ),
+            );
+        }
+        let mut db =
+            GeneralizedDatabase::new_with_account_state(Arc::new(FailingRead { failing }), cache);
+        let env = frame_tx_env(&tx);
+        let transaction = Transaction::FrameTransaction(tx);
+        let result = {
+            let mut vm = VM::new(
+                env,
+                &mut db,
+                &transaction,
+                LevmCallTracer::disabled(),
+                VMType::L1,
+                &NativeCrypto,
+                None,
+            )
+            .expect("VM::new should succeed for a frame tx");
+            vm.execute()
+        };
+        (result, db)
+    }
+
+    fn is_database_error(result: &Result<ExecutionReport, VMError>) -> bool {
+        matches!(
+            result,
+            Err(VMError::Internal(e)) if matches!(e.as_ref(), InternalError::Database(_))
+        )
+    }
+
+    #[test]
+    fn a_failed_read_in_a_verify_frame_is_a_database_error() {
+        let accounts = [(
+            FUNDED_SENDER,
+            AUTO_SEED_SENDER_BALANCE,
+            0,
+            Bytes::from_static(PROBE_THEN_APPROVE_CODE),
+        )];
+        let frames = || vec![verify_frame(FUNDED_SENDER)];
+
+        // Control: with the read healthy the transaction is valid, so the failure below
+        // is the only thing that can make it fail.
+        let (result, _) = run(None, frames(), &accounts);
+        let report = result.expect("the frame tx is valid when the read succeeds");
+        assert!(
+            matches!(report.result, TxResult::Success),
+            "{:?}",
+            report.result
+        );
+
+        let (result, db) = run(Some(Address::from_low_u64_be(PROBED)), frames(), &accounts);
+        assert!(
+            is_database_error(&result),
+            "a failed read in a VERIFY frame must surface as a database error, not as \
+             an invalid transaction; got {result:?}"
+        );
+        assert_db_cache_unchanged(&db, &accounts);
+    }
+
+    /// A read that fails in a frame after an earlier frame approved payment leaves no
+    /// trace of the transaction in the shared database: no nonce increment, no fee
+    /// debit. A payload builder skips the failed transaction and keeps building on
+    /// that database.
+    #[test]
+    fn a_failed_read_after_approval_leaves_no_state() {
+        let probe = Address::from_low_u64_be(0xCC);
+        let accounts = [
+            (
+                FUNDED_SENDER,
+                AUTO_SEED_SENDER_BALANCE,
+                0,
+                Bytes::from(APPROVE_BOTH_CODE.to_vec()),
+            ),
+            (probe, U256::zero(), 0, Bytes::from_static(PROBE_CODE)),
+        ];
+        let frames = || {
+            vec![
+                verify_frame(FUNDED_SENDER),
+                Frame {
+                    mode: u8::from(FrameMode::Default),
+                    flags: 0,
+                    target: Some(probe),
+                    gas_limit: 100_000,
+                    value: U256::zero(),
+                    data: Bytes::new(),
+                },
+            ]
+        };
+
+        // Control: the approval charges the sender and bumps its nonce.
+        let (result, db) = run(None, frames(), &accounts);
+        result.expect("the frame tx is valid when the read succeeds");
+        assert_eq!(nonce_of(&db, FUNDED_SENDER), 1);
+        assert!(balance_of(&db, FUNDED_SENDER) < AUTO_SEED_SENDER_BALANCE);
+
+        let (result, db) = run(Some(Address::from_low_u64_be(PROBED)), frames(), &accounts);
+        assert!(is_database_error(&result), "got {result:?}");
+        assert_db_cache_unchanged(&db, &accounts);
+    }
 }

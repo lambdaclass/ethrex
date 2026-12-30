@@ -1,0 +1,59 @@
+[package]
+name = "guest-zisk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Its own workspace: the only crate that links ziskos, so ZisK's dependency tree stays out of
+# the root lockfile and the host build.
+[workspace]
+
+[dependencies]
+# `zisk-custom-alloc`: the global allocator is this crate's (`heap` in main.rs), a bump
+# allocator with a mark and release that only the `heap-test` guest uses.
+ziskos = { git = "https://github.com/0xPolygonHermez/zisk", tag = "v1.4.0-alpha", features = ["zisk-custom-alloc"] }
+# ziskos's macros (ziskos_jump_dest!) name it unqualified; it must stay at ziskos's tag.
+zisk-definitions = { git = "https://github.com/0xPolygonHermez/zisk", tag = "v1.4.0-alpha" }
+zkvm-interface = { git = "https://github.com/eth-act/zkvm-standards", rev = "d1191c57b5c19c13e4ad3520adf08fa75bb8db4d" }
+crypto = { path = "../../crates/crypto" }
+evm = { path = "../../crates/evm" }
+primitives = { path = "../../crates/primitives" }
+stateless = { path = "../../crates/stateless" }
+
+[features]
+default = ["add256-inplace"]
+# ziskos profile tags, one per component and one per precompile, which ziskemu's `-X` report
+# aggregates (crates/crypto `profile`). Such an ELF cannot be proved.
+profiling = ["evm/profiling"]
+# Panics right after reading the input, to check that a panic ends in ZisK's halt.
+panic-test = []
+# One crypto primitive call per input through the ZisK arm, in crypto::ops's format, so the
+# output can be compared with the host arm's (`cargo run -p crypto --example emit-vectors`).
+crypto-test = []
+# keccak256 over a list of messages.
+keccak-bench = []
+# One state test or bare frame per input, run by `evm::test_vector`, the same code as on the
+# host.
+evm-test = []
+# One full 0x1401 input per run: its root and whether the BPO2 header its payload implies hashes
+# to its block hash (`stateless::check_payload`).
+payload-test = []
+# The keccak-f cache fcalls instead of the software memo (crates/crypto, same feature).
+keccakf-cache = ["crypto/keccakf-cache"]
+# ADD and SUB on the add256 syscall in place on the stack slots (crates/evm, same feature). On by
+# default; the plain-limb build is --no-default-features.
+add256-inplace = ["evm/add256-inplace"]
+# The heap's own checks, one case per input (`heap_test` in main.rs): the high-water mark
+# ziskemu reports, the zeroing of released memory, two MODEXP calls on the long path's kept
+# scratch, and the out-of-memory halt through each allocator entry point.
+heap-test = []
+# 8-byte slots in the witness node table instead of 4-byte ones (crates/trie, same feature).
+node-index-8 = ["stateless/node-index-8"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

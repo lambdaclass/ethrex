@@ -1,0 +1,17 @@
+[package]
+name = "ssz"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+primitives = { path = "../primitives" }
+crypto = { path = "../crypto" }
+
+[dev-dependencies]
+crypto = { path = "../crypto", features = ["host"] }
+# The oracle for the 0x1401 format, which only eth-act's schema crate defines (host tests
+# only; `stateless-validator-common` v0.18.1 of `ere-guests`).
+stateless-validator-common = { git = "https://github.com/eth-act/ere-guests", rev = "9ef4d98dcec2aed0f5b3bba7fbecf025679ec949" }

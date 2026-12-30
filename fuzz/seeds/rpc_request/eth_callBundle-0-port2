@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"eth_callBundle","params":[{"txs":["0x02f86b0909843b9aca008502540be40082520894bebebebebebebebebebebebebebebebebebebebe0180c080a02af38de4089f279e720df31b28b288cb998e9a868b641cda574c00173234b4cea00431f078410de2b1921858e07b061de450c804c76ae51fb1b93d5fe90806fdbe"],"blockNumber":"0x4","stateBlockNumber":"latest"}]}

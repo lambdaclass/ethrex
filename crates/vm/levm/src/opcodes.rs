@@ -413,6 +413,22 @@ impl OpCodeFn {
     }
 }
 
+/// Whether `byte` is an instruction under `fork`: the table LEVM dispatches on for that fork
+/// maps it to a handler of its own, not the invalid-opcode one every unassigned byte (and
+/// INVALID, 0xFE) holds. For tools that must follow the instruction set, such as the
+/// differential fuzzer's coverage check.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "fixed 256-entry table indexed by u8"
+)]
+pub fn is_instruction(fork: Fork, byte: u8) -> bool {
+    let table = VM::build_opcode_table(fork);
+    !std::ptr::fn_addr_eq(
+        table[usize::from(byte)].0,
+        table[usize::from(Opcode::INVALID)].0,
+    )
+}
+
 impl<'a> VM<'a> {
     /// Returns the opcode lookup function-pointer table for the given fork.
     ///
@@ -696,5 +712,17 @@ mod tests {
         }
         let hegota = VM::build_opcode_table(Fork::Hegota);
         assert!(!same_handler(hegota[0xAA], hegota[0xEF]));
+    }
+
+    #[test]
+    fn is_instruction_follows_the_fork_table() {
+        assert!(is_instruction(Fork::Osaka, 0x1e)); // CLZ
+        assert!(!is_instruction(Fork::Prague, 0x1e));
+        assert!(is_instruction(Fork::Amsterdam, 0xe6)); // DUPN
+        assert!(!is_instruction(Fork::Osaka, 0xe6));
+        assert!(is_instruction(Fork::Hegota, 0xaa)); // APPROVE
+        assert!(!is_instruction(Fork::Amsterdam, 0xaa));
+        assert!(!is_instruction(Fork::Hegota, 0xfe)); // INVALID
+        assert!(!is_instruction(Fork::Hegota, 0xef));
     }
 }
