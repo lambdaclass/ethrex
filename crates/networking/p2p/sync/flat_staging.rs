@@ -139,9 +139,32 @@ fn remove_dir_all_cancellable(
     ethrex_storage::remove_dir_all_cancellable_nofollow(root, || cancel.is_cancelled())
 }
 
+/// How long a node that stops goes on with deleting the staging area of a sync that has just ended.
+///
+/// On Mainnet these are 130 GiB, which took 3 to 13 seconds. Stopping at once left all of it in the
+/// data directory until the next start.
+const DELETE_AFTER_STOP: Duration = Duration::from_secs(15);
+
 fn remove_trash_dir_logged(trash_dir: &Path, cancel: &tokio_util::sync::CancellationToken) -> bool {
+    remove_trash_dir_within(trash_dir, cancel, Duration::ZERO)
+}
+
+/// [`remove_trash_dir_logged`], except that it goes on for `after_cancel` once it is cancelled.
+fn remove_trash_dir_within(
+    trash_dir: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
+    after_cancel: Duration,
+) -> bool {
     let t0 = Instant::now();
-    match remove_dir_all_cancellable(trash_dir, cancel) {
+    let cancelled_at = std::cell::Cell::new(None);
+    let give_up = || {
+        cancel.is_cancelled() && {
+            let since = cancelled_at.get().unwrap_or_else(Instant::now);
+            cancelled_at.set(Some(since));
+            since.elapsed() >= after_cancel
+        }
+    };
+    match ethrex_storage::remove_dir_all_cancellable_nofollow(trash_dir, give_up) {
         Ok(true) => {
             info!(
                 path = %trash_dir.display(),
@@ -259,19 +282,20 @@ fn spawn_delete_retired_staging_dir_on(
 ) {
     rt.spawn(async move {
         let permit = tokio::select! {
+            // In this order: a node that stops right after the sync deletes the files all the same.
             biased;
-            () = cancel.cancelled() => return,
             res = ASYNC_STAGING_DELETE_SEM.acquire() => {
                 match res {
                     Ok(permit) => permit,
                     Err(_) => return,
                 }
             }
+            () = cancel.cancelled() => return,
         };
         let _ = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _active = active_guard;
-            let _ = remove_trash_dir_logged(&trash_dir, &cancel);
+            let _ = remove_trash_dir_within(&trash_dir, &cancel, DELETE_AFTER_STOP);
         })
         .await;
     });
@@ -5876,6 +5900,10 @@ impl SnapFlatStaging {
         let barrier = crate::sync::snap_cycle_barrier(dir.parent().unwrap_or(&dir));
         let destroy_guard = barrier.read_owned().await;
         let rt = tokio::runtime::Handle::current();
+        info!(
+            staging_mib = self.disk_usage_bytes() / (1024 * 1024),
+            "Deleting the temporary files of the snap sync. The data directory gets smaller by this much"
+        );
         drop(self);
         tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
             let _guard = destroy_guard;
@@ -15852,6 +15880,40 @@ mod tests {
             "subsequent startup sweep must reclaim interrupted trash dir"
         );
         assert!(!interrupted_dir.exists());
+    }
+
+    /// A node that stops right after a sync does not leave its temporary files behind. A deletion that
+    /// takes too long ends all the same.
+    #[tokio::test]
+    async fn a_stop_right_after_the_sync_still_deletes_the_staging_area() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let trash = |datadir: &Path| {
+            let entries = fs::read_dir(datadir).unwrap().flatten();
+            let names = entries.map(|e| e.file_name().to_string_lossy().into_owned());
+            names
+                .filter(|name| name.starts_with(FLAT_STAGING_DIR_NAME))
+                .count()
+        };
+        let staging = SnapFlatStaging::open_fresh(tmp.path().join(FLAT_STAGING_DIR_NAME)).unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        staging.destroy_async(cancel.clone()).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while trash(tmp.path()) > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(trash(tmp.path()), 0);
+
+        let slow = tmp.path().join("slow");
+        fs::create_dir_all(slow.join("a")).unwrap();
+        assert!(!remove_trash_dir_within(&slow, &cancel, Duration::ZERO));
+        assert!(slow.exists());
+        assert!(remove_trash_dir_within(
+            &slow,
+            &cancel,
+            Duration::from_secs(60)
+        ));
+        assert!(!slow.exists());
     }
 
     #[test]
