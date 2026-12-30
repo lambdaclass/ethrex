@@ -1837,6 +1837,76 @@ pub async fn init_l1(
         }
     }
 
+    let expected_identity = crate::labs_self_heal::ExpectedDbIdentity {
+        chain_id: genesis.config.chain_id,
+        genesis_hash: genesis.get_block().hash(),
+        sync_mode: if opts.dev {
+            "dev"
+        } else if opts.syncmode == SyncMode::Full {
+            "full"
+        } else {
+            "snap"
+        },
+    };
+
+    // A database of an older release that this one cannot read. It is taken out of the way below,
+    // after everything else that could stop this start was checked, so what comes before that
+    // treats the datadir as empty.
+    let supports_recovery = cfg!(feature = "ethrexdb") && !is_memory_datadir(&datadir);
+    let legacy_policy =
+        crate::legacy_datadir::LegacyDatadirPolicy::resolve(&opts.self_heal_config)?;
+    let legacy = if supports_recovery {
+        crate::legacy_datadir::plan(&datadir, &expected_identity, legacy_policy)?
+    } else {
+        None
+    };
+    let unread_base = supports_recovery
+        && !opts.no_migrate
+        && crate::legacy_datadir::unread_base(&opts.datadir, &datadir)?;
+    // The migration refuses these, and an interrupted one has to be resolved first in any case.
+    let skip_migration =
+        (unread_base || legacy.is_some()) && !opts.datadir.join(MIGRATION_MARKER_FILENAME).exists();
+
+    // Serialize any base->network datadir migration under an exclusive lock on `opts.datadir`
+    // BEFORE creating the network subdirectory `datadir` (creating `datadir` first would make
+    // `migrate_datadir_if_needed` skip migrating an existing unsuffixed database).
+    if !is_memory_datadir(&datadir)
+        && opts.datadir != datadir
+        && opts.datadir.exists()
+        && !skip_migration
+    {
+        let _base_migration_lock = crate::labs_self_heal::DatadirLock::try_acquire(&opts.datadir)?;
+        migrate_datadir_if_needed_with_chain_id(
+            &opts.datadir,
+            &datadir,
+            &network,
+            genesis.config.chain_id,
+            opts.no_migrate,
+        )?;
+    }
+
+    // Refuse traversing a symlinked network-suffixed subdirectory (e.g. `<base>/mainnet -> /other`).
+    if !is_memory_datadir(&datadir)
+        && opts.datadir != datadir
+        && let Some(suffix) = datadir.file_name().and_then(|s| s.to_str())
+    {
+        ethrex_storage::verify_datadir_child_no_symlink(&opts.datadir, suffix)?;
+    }
+
+    // Acquire an OS-enforced, lifetime-scoped datadir lock on the effective datadir BEFORE any
+    // destructive recovery or DB open so overlapping startups or concurrent CLI tools can never
+    // mutate or wipe files underneath a live process.
+    let datadir_lock = if !is_memory_datadir(&datadir) {
+        init_datadir(&datadir);
+        Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
+    } else {
+        None
+    };
+
+    display_chain_initialization(&genesis);
+    debug!("Preloading KZG trusted setup");
+    ethrex_crypto::kzg::warm_up_trusted_setup();
+
     // Validate ALL startup listener, wildcard conflict, port, IP, address-family, and EthrexDB
     // I/O configuration BEFORE any destructive datadir transition or wipe so operator
     // typos/misconfigurations always fail closed with zero data loss.
@@ -1857,6 +1927,7 @@ pub async fn init_l1(
     };
     validate_rpc_addrs(http_socket, Some(authrpc_socket), ws_socket)?;
     validate_dual_stack_rpc_conflicts(http_socket, authrpc_socket, ws_socket)?;
+    validate_existing_identity_files(&datadir, &opts.authrpc_jwtsecret)?;
     let p2p_port: u16 = opts
         .p2p_port
         .parse()
@@ -1891,80 +1962,14 @@ pub async fn init_l1(
     }
     ethrex_storage::validate_ethrexdb_io_config(&opts.ethrexdb_config)?;
 
-    let expected_identity = crate::labs_self_heal::ExpectedDbIdentity {
-        chain_id: genesis.config.chain_id,
-        genesis_hash: genesis.get_block().hash(),
-        sync_mode: if opts.dev {
-            "dev"
-        } else if opts.syncmode == SyncMode::Full {
-            "full"
-        } else {
-            "snap"
-        },
-    };
-
-    // A database that this release cannot read would stop the startup below. Take it out of the way
-    // first, but only once nothing else is known to prevent this start.
-    if cfg!(feature = "ethrexdb") && !is_memory_datadir(&datadir) {
-        let legacy = crate::legacy_datadir::plan(
-            &opts.datadir,
-            &datadir,
-            &expected_identity,
-            opts.no_migrate,
-            crate::legacy_datadir::LegacyDatadirPolicy::resolve(&opts.self_heal_config)?,
-        )?;
-        if !legacy.is_empty() {
-            validate_existing_identity_files(&datadir, &opts.authrpc_jwtsecret)?;
-            validate_existing_identity_files(&opts.datadir, &opts.authrpc_jwtsecret)?;
-            ethrex_rpc::probe_listener_available(ethrex_rpc::RpcRole::Http, http_socket)?;
-            ethrex_rpc::probe_listener_available(ethrex_rpc::RpcRole::AuthRpc, authrpc_socket)?;
-            if let Some(ws_addr) = ws_socket.filter(|addr| *addr != http_socket) {
-                ethrex_rpc::probe_listener_available(ethrex_rpc::RpcRole::Ws, ws_addr)?;
-            }
-            crate::legacy_datadir::recover(&legacy, &datadir)?;
-        }
-    }
-
-    // Serialize any base->network datadir migration under an exclusive lock on `opts.datadir`
-    // BEFORE creating the network subdirectory `datadir` (creating `datadir` first would make
-    // `migrate_datadir_if_needed` skip migrating an existing unsuffixed database).
-    if !is_memory_datadir(&datadir) && opts.datadir != datadir && opts.datadir.exists() {
-        let _base_migration_lock = crate::labs_self_heal::DatadirLock::try_acquire(&opts.datadir)?;
-        migrate_datadir_if_needed_with_chain_id(
-            &opts.datadir,
-            &datadir,
-            &network,
-            genesis.config.chain_id,
-            opts.no_migrate,
-        )?;
-    }
-
-    // Refuse traversing a symlinked network-suffixed subdirectory (e.g. `<base>/mainnet -> /other`).
-    if !is_memory_datadir(&datadir)
-        && opts.datadir != datadir
-        && let Some(suffix) = datadir.file_name().and_then(|s| s.to_str())
-    {
-        ethrex_storage::verify_datadir_child_no_symlink(&opts.datadir, suffix)?;
-    }
-
-    // Acquire an OS-enforced, lifetime-scoped datadir lock on the effective datadir BEFORE any
-    // destructive recovery or DB open so overlapping startups or concurrent CLI tools can never
-    // mutate or wipe files underneath a live process.
-    let datadir_lock = if !is_memory_datadir(&datadir) {
-        init_datadir(&datadir);
-        Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
+    // Does not exist, which counts as empty.
+    let assessed_datadir = if legacy.is_some() {
+        datadir.join(".ethrex_empty")
     } else {
-        None
+        datadir.clone()
     };
-
-    display_chain_initialization(&genesis);
-    debug!("Preloading KZG trusted setup");
-    ethrex_crypto::kzg::warm_up_trusted_setup();
-
-    validate_existing_identity_files(&datadir, &opts.authrpc_jwtsecret)?;
-
     let storage_policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
-        &datadir,
+        &assessed_datadir,
         is_memory_datadir(&datadir),
         opts.storage_backend
             .map(crate::cli::StorageBackendArg::as_str),
@@ -2003,7 +2008,9 @@ pub async fn init_l1(
     // history metadata lookups when a wipe is pending, while ALWAYS validating configured I/O
     // capabilities, external CodeSlab headers/locks, `.cidx`/`.cidx.tmp` index paths, and
     // identity collisions BEFORE any destructive deletion occurs.
-    let pending_pre_open_wipe = if !is_memory_datadir(&datadir) {
+    let pending_pre_open_wipe = if legacy.is_some() {
+        true
+    } else if !is_memory_datadir(&datadir) {
         matches!(
             crate::labs_self_heal::assess_datadir_transition_readonly(
                 &datadir,
@@ -2176,11 +2183,12 @@ pub async fn init_l1(
     // loading, execution warmup, and head reconciliation — so consensus-client `engine_newPayload`
     // calls never hang in a stagnant kernel TCP accept queue during startup.
     let needs_early_prebind = datadir_lock.is_some()
-        && crate::labs_self_heal::prepare_datadir_may_wipe(
-            &datadir,
-            requested_backend,
-            requested_epoch.as_deref(),
-        )?;
+        && (legacy.is_some()
+            || crate::labs_self_heal::prepare_datadir_may_wipe(
+                &datadir,
+                requested_backend,
+                requested_epoch.as_deref(),
+            )?);
     let mut prebound_rpc = if needs_early_prebind {
         Some(bind_prebound_rpc().await?)
     } else {
@@ -2212,6 +2220,14 @@ pub async fn init_l1(
         drop((udp_probe, tcp_probe));
     }
 
+    if let Some(ref lock) = datadir_lock {
+        if legacy.is_some() {
+            crate::legacy_datadir::recover(lock, &expected_identity, legacy_policy)?;
+        }
+        if unread_base {
+            crate::legacy_datadir::adopt_base_identity(&opts.datadir, lock)?;
+        }
+    }
     let prepare_outcome = if let Some(ref lock) = datadir_lock {
         crate::labs_self_heal::prepare_datadir_for_l1_policy_checked(
             lock,

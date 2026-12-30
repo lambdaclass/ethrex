@@ -278,7 +278,9 @@ impl CLI {
         matches: &clap::ArgMatches,
     ) -> eyre::Result<(Self, Option<RuntimeConfig>)> {
         let mut cli = Self::from_arg_matches(matches)?;
-        crate::config::note_retired_options(matches);
+        if crate::config::note_retired_options(matches) {
+            cli.opts.storage_backend = None;
+        }
 
         // For `ethrex doctor`, capture any `--config` validation errors into `DoctorConfigStatus`
         // rather than failing before `doctor` runs, so `ethrex doctor --json` always emits a
@@ -2134,7 +2136,8 @@ pub(crate) fn validate_l2_datadir_layout(datadir: &Path, role: &str) -> eyre::Re
                 .try_exists()?
         {
             return Err(eyre::eyre!(
-                "legacy or interrupted {role} datadir {}",
+                "{role} datadir {} has RocksDB files or an interrupted reset of an older ethrex release, which this release cannot read. \
+                 Nothing was changed. An L2 cannot sync its state again from peers, so go back to the older release (v36.0.0-rc.2 or earlier) to use this datadir",
                 datadir.display()
             ));
         }

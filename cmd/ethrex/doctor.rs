@@ -366,46 +366,55 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
 
     // A database that this release cannot read: startup takes it out of the way.
     let mut legacy_datadir = false;
+    let mut unread_base = false;
     if !clap_fallback_empty_opts
         && !in_memory
         && let Some(identity) = expected_identity.as_ref()
     {
-        match crate::legacy_datadir::LegacyDatadirPolicy::resolve(&effective_opts.self_heal_config)
-            .and_then(|policy| {
-                crate::legacy_datadir::plan(
-                    &base_datadir,
-                    &effective_datadir,
-                    identity,
-                    effective_opts.no_migrate,
-                    policy,
-                )
-            }) {
-            Ok(plans) => {
-                legacy_datadir = !plans.is_empty();
-                config_warnings.extend(plans.iter().map(|plan| plan.describe_plan()));
+        let plan =
+            crate::legacy_datadir::LegacyDatadirPolicy::resolve(&effective_opts.self_heal_config)
+                .and_then(|policy| {
+                    crate::legacy_datadir::plan(&effective_datadir, identity, policy)
+                });
+        match plan {
+            Ok(plan) => {
+                legacy_datadir = plan.is_some();
+                config_warnings.extend(plan.map(|plan| plan.describe_plan()));
             }
             Err(err) => config_errors.push(format!("legacy datadir check failed: {err}")),
+        }
+        if !effective_opts.no_migrate
+            && crate::legacy_datadir::unread_base(&base_datadir, &effective_datadir)
+                .unwrap_or(false)
+        {
+            unread_base = true;
+            config_warnings.push(format!(
+                "{} has a database of an older ethrex that used RocksDB; startup will leave it there and sync again in {}",
+                base_datadir.display(),
+                effective_datadir.display()
+            ));
         }
     }
 
     // Detect pending legacy unsuffixed datadir migration (strictly read-only, sharing the exact
     // journal, symlink, dynamic `chain-<digits>`, schema, and chain-ID logic with startup).
-    let legacy_migration_pending = if !clap_fallback_empty_opts && !in_memory && !legacy_datadir {
-        match assess_legacy_datadir_migration_readonly(
-            &base_datadir,
-            &effective_datadir,
-            expected_identity.as_ref().map(|id| id.chain_id),
-            effective_opts.no_migrate,
-        ) {
-            Ok(pending) => pending,
-            Err(err) => {
-                config_errors.push(format!("datadir migration preflight failed: {err}"));
-                false
+    let legacy_migration_pending =
+        if !clap_fallback_empty_opts && !in_memory && !legacy_datadir && !unread_base {
+            match assess_legacy_datadir_migration_readonly(
+                &base_datadir,
+                &effective_datadir,
+                expected_identity.as_ref().map(|id| id.chain_id),
+                effective_opts.no_migrate,
+            ) {
+                Ok(pending) => pending,
+                Err(err) => {
+                    config_errors.push(format!("datadir migration preflight failed: {err}"));
+                    false
+                }
             }
-        }
-    } else {
-        false
-    };
+        } else {
+            false
+        };
     let assessment_datadir = if legacy_migration_pending {
         config_warnings.push(format!(
             "legacy unsuffixed database detected in {}; startup will migrate it into {} unless --no-migrate is set",
@@ -424,10 +433,15 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
     let effective_backend: Option<&'static str> = if clap_fallback_empty_opts {
         None
     } else {
+        // Startup sees an empty datadir if it takes a legacy database out of the way.
+        let empty = assessment_datadir.join(".ethrex_empty");
         let policy_result = resolve_l1_storage_policy_with_config(
-            assessment_datadir,
-            // Startup sees an empty datadir if it takes a legacy database out of the way.
-            in_memory || legacy_datadir,
+            if legacy_datadir {
+                &empty
+            } else {
+                assessment_datadir
+            },
+            in_memory,
             effective_opts
                 .storage_backend
                 .map(StorageBackendArg::as_str),

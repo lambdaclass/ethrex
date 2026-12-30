@@ -5,21 +5,24 @@
 //! that gets the new image has to come back without help, so startup takes the old database out of
 //! the way and syncs again:
 //!
-//! - It is moved into `<datadir>/ethrex_legacy_db.<unix time>/` if the disk also has room for a
-//!   fresh sync. That is a rename on the same file system, and it can be undone.
-//! - Otherwise it is deleted, since a node that fills its disk does not come back either. The data
-//!   of a snap sync node can be downloaded again.
-//! - A database that was created by, or is started with, `--syncmode full` is never deleted: its
-//!   history may not be available from peers. It is moved also if the space is short.
+//! - It is moved into `<datadir>/ethrex_legacy_db.<unix time>/`. That is a rename on the same file
+//!   system, and it can be undone.
+//! - It is deleted instead if the disk has no room for it next to a new sync, since a node that fills
+//!   its disk does not come back either. That takes proof that nothing irreplaceable is lost: the
+//!   database records that it is from a snap sync of this network, and the node snap syncs again.
+//!   Without the proof it is moved, whatever the space.
 //!
 //! `ETHREX_LEGACY_DATADIR` overrides this: `move`, `delete`, or `refuse` to stop with an error. Turning
-//! off `auto_reset_on_mismatch` also means `refuse`.
+//! off `auto_reset_on_mismatch` also means `refuse`, unless the variable says otherwise.
 //!
 //! Only names that ethrex itself gives to database files are touched ([`is_legacy_entry`]), never
 //! the node key, the JWT secret, peers, logs or anything unknown. A journal is written first and
 //! removed last, so a run that is killed halfway is finished by the next one with the same action.
 //! L2 data directories, databases of another network and databases of a newer ethrex are left to the
 //! checks that refuse them.
+//!
+//! A database from before datadirs had a subdirectory per network lies outside the directory that
+//! this node opens and may be from another network, so it stays where it is ([`unread_base`]).
 
 use crate::{
     config::SelfHealConfig,
@@ -29,7 +32,7 @@ use crate::{
         detect_existing_datadir_state, env_flag_override, fsync_dir, has_l2_datadir_artifacts,
         is_wipeable_db_dir, is_wipeable_db_file, now_unix_secs, parse_hex_h256_strict,
         read_env_utf8_strict, read_storage_meta_checked, read_transition_marker_backends,
-        validate_identity_symlinks_for_wipe,
+        read_transition_marker_identity, validate_identity_symlinks_for_wipe,
     },
 };
 use ethrex_storage::{MigratingDbState, error::StoreError};
@@ -44,6 +47,7 @@ pub const LEGACY_DATADIR_ENV: &str = "ETHREX_LEGACY_DATADIR";
 /// Starts with `ethrex_`, which every reset of the datadir preserves.
 pub const LEGACY_BACKUP_DIR_PREFIX: &str = "ethrex_legacy_db.";
 const JOURNAL_FILENAME: &str = ".ethrex_legacy_recovery.json";
+const JOURNAL_VERSION: u32 = 1;
 
 const GIB: u64 = 1 << 30;
 /// Free space that a fresh Mainnet snap sync needs: it peaks at about 300 GiB.
@@ -60,21 +64,18 @@ pub enum LegacyDatadirPolicy {
 }
 
 impl LegacyDatadirPolicy {
-    /// The variable wins. Without it, an operator who turned automatic resets off is respected.
+    /// The variable wins, as it is only about these databases. Without it, an operator who turned
+    /// automatic resets off is respected.
     pub fn resolve(self_heal: &SelfHealConfig) -> Result<Self, StoreError> {
         let raw = read_env_utf8_strict(LEGACY_DATADIR_ENV)?;
-        if raw.as_deref().is_none_or(|v| v.trim().is_empty())
-            && env_flag_override("ETHREX_AUTO_RESET_ON_MISMATCH")?
-                .or(self_heal.auto_reset_on_mismatch)
-                == Some(false)
-        {
-            return Ok(Self::Refuse);
-        }
-        Self::parse(raw.as_deref())
+        let mismatch_reset = env_flag_override("ETHREX_AUTO_RESET_ON_MISMATCH")?
+            .or(self_heal.auto_reset_on_mismatch);
+        Self::from_settings(raw.as_deref(), mismatch_reset)
     }
 
-    fn parse(raw: Option<&str>) -> Result<Self, StoreError> {
+    fn from_settings(raw: Option<&str>, mismatch_reset: Option<bool>) -> Result<Self, StoreError> {
         match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("") if mismatch_reset == Some(false) => Ok(Self::Refuse),
             None | Some("" | "auto") => Ok(Self::Auto),
             Some("move") => Ok(Self::Move),
             Some("delete") => Ok(Self::Delete),
@@ -94,10 +95,19 @@ enum Action {
     Delete,
 }
 
+/// What an interrupted run had decided, and for which network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Journal {
+    version: u32,
+    chain_id: u64,
+    genesis_hash: String,
+    action: Action,
+}
+
 /// A legacy database, and what startup does with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegacyDatadir {
-    pub dir: PathBuf,
+    dir: PathBuf,
     action: Action,
     /// An earlier run was interrupted.
     resumed: bool,
@@ -113,7 +123,9 @@ fn gib(bytes: u64) -> String {
 impl LegacyDatadir {
     pub fn describe_plan(&self) -> String {
         let what = match &self.action {
-            Action::Move(name) => format!("move it to {}", self.dir.join(name).display()),
+            Action::Move(_) => {
+                format!("move it to {LEGACY_BACKUP_DIR_PREFIX}<unix time> inside the datadir")
+            }
             Action::Delete => "delete it".to_string(),
         };
         format!(
@@ -121,6 +133,11 @@ impl LegacyDatadir {
             self.dir.display(),
             gib(self.legacy_bytes)
         )
+    }
+
+    fn short_of_space(&self) -> bool {
+        self.available_bytes
+            .is_some_and(|bytes| bytes < self.reserve_bytes)
     }
 }
 
@@ -139,6 +156,11 @@ fn is_legacy_entry(name: &str, is_dir: bool) -> bool {
 
 fn io_error(what: &str, path: &Path, err: io::Error) -> StoreError {
     StoreError::Custom(format!("failed to {what} {}: {err}", path.display()))
+}
+
+/// Whether `path` is a directory and not a link to one.
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
 /// Paths of the legacy database in `dir`, and whether each is a directory.
@@ -174,31 +196,39 @@ fn allocated_bytes(path: &Path) -> io::Result<u64> {
     Ok(total)
 }
 
-fn read_journal(dir: &Path) -> Result<Option<Action>, StoreError> {
+fn read_journal(dir: &Path) -> Result<Option<Journal>, StoreError> {
     let path = dir.join(JOURNAL_FILENAME);
     let Some(raw) = ethrex_storage::read_datadir_regular_file_safe(dir, JOURNAL_FILENAME)? else {
         return Ok(None);
     };
-    let action: Action = serde_json::from_slice(&raw)
+    let journal: Journal = serde_json::from_slice(&raw)
         .map_err(|e| StoreError::Custom(format!("failed to parse {}: {e}", path.display())))?;
-    if let Action::Move(name) = &action
-        && !name
+    let valid_action = match &journal.action {
+        Action::Move(name) => name
             .strip_prefix(LEGACY_BACKUP_DIR_PREFIX)
-            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
-    {
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())),
+        Action::Delete => true,
+    };
+    if journal.version != JOURNAL_VERSION || !valid_action {
         return Err(StoreError::Custom(format!(
-            "{} names an unexpected directory '{name}'",
+            "{} is not a journal of this release",
             path.display()
         )));
     }
-    Ok(Some(action))
+    Ok(Some(journal))
 }
 
 /// Whether `dir` has a database that only older releases can read.
-fn is_legacy(dir: &Path) -> Result<bool, StoreError> {
-    // Startup refuses a symlinked datadir.
-    let is_real_dir = fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir());
-    if !is_real_dir || has_l2_datadir_artifacts(dir)? {
+pub fn is_legacy(dir: &Path) -> Result<bool, StoreError> {
+    if !is_real_dir(dir) || has_l2_datadir_artifacts(dir)? {
+        return Ok(false);
+    }
+    // What the database says about itself comes first. This release writes its record before
+    // anything else, so a damaged or half-created database of this release never counts.
+    let meta = read_storage_meta_checked(dir)?;
+    let recorded = meta.as_ref().map(|meta| meta.backend.as_str());
+    let is_l2 = meta.as_ref().and_then(|meta| meta.sync_mode.as_deref()) == Some("l2");
+    if recorded == Some("ethrexdb-pure") || is_l2 {
         return Ok(false);
     }
     let layout = ethrex_storage::inspect_datadir_layout(dir)?;
@@ -211,7 +241,7 @@ fn is_legacy(dir: &Path) -> Result<bool, StoreError> {
     {
         return Ok(false);
     }
-    if read_journal(dir)?.is_some() || layout.has_rocksdb_files {
+    if recorded.is_some() || read_journal(dir)?.is_some() || layout.has_substantive_rocksdb_files {
         return Ok(true);
     }
     // An older release was killed while it reset the database for one of its own backends.
@@ -222,13 +252,10 @@ fn is_legacy(dir: &Path) -> Result<bool, StoreError> {
         );
     }
     // An `ethrexdb.dat` that nothing ties to an older release may be a damaged database of this one,
-    // which has to be kept.
-    let recorded = read_storage_meta_checked(dir)?.map(|meta| meta.backend);
+    // which has to be kept. What is left are remnants without any data.
     let (detected, _, _) = detect_existing_datadir_state(dir)?;
-    Ok(match recorded.as_deref() {
-        Some(backend) => backend != "ethrexdb-pure",
-        None => detected.as_deref() == Some("rocksdb"),
-    })
+    Ok(!layout.has_ethrexdb_files
+        && (layout.has_rocksdb_files || detected.as_deref() == Some("rocksdb")))
 }
 
 /// Free space to keep for the new sync. Other networks are smaller than Mainnet, so the old
@@ -244,14 +271,44 @@ fn sync_reserve(chain_id: u64, legacy_bytes: u64) -> u64 {
     }
 }
 
-/// Decides what to do with a legacy database. `available` overrides the free space, for tests.
+/// Decides what to do with the legacy database in `dir`. `available` overrides the free space, for
+/// tests.
 fn plan_dir(
     dir: &Path,
     expected: &ExpectedDbIdentity,
     policy: LegacyDatadirPolicy,
     available: Option<u64>,
 ) -> Result<LegacyDatadir, StoreError> {
+    if policy == LegacyDatadirPolicy::Refuse {
+        return Err(StoreError::Custom(format!(
+            "datadir {} has a RocksDB database of an older ethrex, which this release cannot read, and {LEGACY_DATADIR_ENV}=refuse or auto_reset_on_mismatch=false (ETHREX_AUTO_RESET_ON_MISMATCH=0) is set. Nothing was changed by this start. Set {LEGACY_DATADIR_ENV}=auto to sync again, use an empty --datadir, or go back to the older release",
+            dir.display()
+        )));
+    }
+
+    // Everything that names a network has to name this one.
     let meta = read_storage_meta_checked(dir)?;
+    let journal = read_journal(dir)?;
+    let mut identities = Vec::new();
+    if let Some(meta) = &meta {
+        identities.push((meta.chain_id, meta.genesis_hash.clone()));
+    }
+    if let Some(journal) = &journal {
+        identities.push((Some(journal.chain_id), Some(journal.genesis_hash.clone())));
+    }
+    if dir.join(TRANSITION_MARKER_FILENAME).exists() {
+        identities.push(read_transition_marker_identity(dir)?);
+    }
+    for (chain_id, genesis_hash) in &identities {
+        let other_genesis = match genesis_hash {
+            Some(raw) => parse_hex_h256_strict(raw)? != expected.genesis_hash,
+            None => false,
+        };
+        if other_genesis || chain_id.is_some_and(|id| id != expected.chain_id) {
+            return Err(StoreError::IncompatibleChainConfig);
+        }
+    }
+
     let mut legacy_bytes = 0;
     for (path, _) in legacy_entries(dir).map_err(|e| io_error("list", dir, e))? {
         legacy_bytes += allocated_bytes(&path).map_err(|e| io_error("measure", &path, e))?;
@@ -260,168 +317,96 @@ fn plan_dir(
         Some(bytes) => Some(bytes),
         None => ethrex_storage::probe_directory_readonly(dir)?.available_bytes,
     };
-    let reserve_bytes = sync_reserve(expected.chain_id, legacy_bytes);
-    let journal = read_journal(dir)?;
-    let resumed = journal.is_some();
-    let action = match journal {
-        Some(action) => action,
-        None => {
-            if let Some(meta) = &meta {
-                let other_chain = meta.chain_id.is_some_and(|id| id != expected.chain_id);
-                let other_genesis = match meta.genesis_hash.as_deref() {
-                    Some(raw) => parse_hex_h256_strict(raw)? != expected.genesis_hash,
-                    None => false,
-                };
-                if other_chain || other_genesis {
-                    return Err(StoreError::IncompatibleChainConfig);
-                }
-            }
-            // Releases before v35 did not record the mode. The same command line runs again, so its
-            // mode counts then.
-            let snap_only = expected.sync_mode == "snap"
-                && meta
-                    .and_then(|m| m.sync_mode)
-                    .is_none_or(|mode| mode == "snap");
-            let fits = available_bytes.is_none_or(|free| free >= reserve_bytes);
-            let delete = match policy {
-                LegacyDatadirPolicy::Auto => snap_only && !fits,
-                LegacyDatadirPolicy::Move => false,
-                LegacyDatadirPolicy::Delete => true,
-                LegacyDatadirPolicy::Refuse => {
-                    return Err(StoreError::Custom(format!(
-                        "datadir {} has a RocksDB database of an older ethrex, which this release cannot read, and {LEGACY_DATADIR_ENV}=refuse or auto_reset_on_mismatch=false (ETHREX_AUTO_RESET_ON_MISMATCH=0) is set. Nothing was changed. Set {LEGACY_DATADIR_ENV}=auto to sync again, use an empty --datadir, or go back to the older release",
-                        dir.display()
-                    )));
-                }
-            };
-            if delete {
-                Action::Delete
-            } else {
-                Action::Move(format!("{LEGACY_BACKUP_DIR_PREFIX}{}", now_unix_secs()))
-            }
-        }
-    };
-    Ok(LegacyDatadir {
+    let mut plan = LegacyDatadir {
         dir: dir.to_path_buf(),
-        action,
-        resumed,
+        action: Action::Delete,
+        resumed: journal.is_some(),
         legacy_bytes,
         available_bytes,
-        reserve_bytes,
-    })
-}
-
-/// Whether the database in `base`, from before datadirs had a subdirectory per network, would be
-/// the one of this node. Mirrors when startup migrates such a database into `datadir`.
-fn base_is_ours(base: &Path, datadir: &Path) -> Result<bool, StoreError> {
-    if base == datadir || !base.is_dir() || base.join(MIGRATION_MARKER_FILENAME).exists() {
-        return Ok(false);
-    }
-    if datadir.is_dir()
-        && !is_legacy(datadir)?
-        && matches!(
-            ethrex_storage::inspect_migrating_db_state(datadir)?,
-            MigratingDbState::ValidDb | MigratingDbState::InterruptedTransition
-        )
-    {
-        return Ok(false);
-    }
-    for entry in fs::read_dir(base).map_err(|e| io_error("list", base, e))? {
-        let entry = entry.map_err(|e| io_error("list", base, e))?;
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(is_network_datadir_suffix_name)
-            && entry.path() != datadir
-        {
-            return Ok(false);
+        reserve_bytes: sync_reserve(expected.chain_id, legacy_bytes),
+    };
+    // Releases before v35 recorded nothing, so their databases may have the history of a full sync.
+    let replaceable = expected.sync_mode == "snap"
+        && meta.is_some_and(|meta| {
+            meta.sync_mode.as_deref() == Some("snap")
+                && meta.chain_id.is_some()
+                && meta.genesis_hash.is_some()
+        });
+    let delete = match policy {
+        LegacyDatadirPolicy::Delete => true,
+        LegacyDatadirPolicy::Auto => replaceable && plan.short_of_space(),
+        LegacyDatadirPolicy::Move | LegacyDatadirPolicy::Refuse => false,
+    };
+    if let Some(journal) = journal {
+        plan.action = journal.action;
+    } else if !delete {
+        let mut id = now_unix_secs();
+        while fs::symlink_metadata(dir.join(format!("{LEGACY_BACKUP_DIR_PREFIX}{id}"))).is_ok() {
+            id += 1;
         }
+        plan.action = Action::Move(format!("{LEGACY_BACKUP_DIR_PREFIX}{id}"));
     }
-    Ok(true)
+    Ok(plan)
 }
 
-/// Legacy databases that startup would take out of the way. Changes nothing.
+/// What startup does with a legacy database in `datadir`, if there is one. Changes nothing.
 pub fn plan(
-    base: &Path,
     datadir: &Path,
     expected: &ExpectedDbIdentity,
-    no_migrate: bool,
     policy: LegacyDatadirPolicy,
-) -> Result<Vec<LegacyDatadir>, StoreError> {
-    let mut found = Vec::new();
-    if is_legacy(datadir)? {
-        found.push(plan_dir(datadir, expected, policy, None)?);
+) -> Result<Option<LegacyDatadir>, StoreError> {
+    if !is_legacy(datadir)? {
+        return Ok(None);
     }
-    if !no_migrate && base_is_ours(base, datadir)? && is_legacy(base)? {
-        match plan_dir(base, expected, policy, None) {
-            Ok(plan) => found.push(plan),
-            // The database of another network stays where it is.
-            Err(StoreError::IncompatibleChainConfig) => {}
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(found)
+    plan_dir(datadir, expected, policy, None).map(Some)
 }
 
-/// Takes the databases of `plans` out of the way. `datadir` is the one that the node will open.
-pub fn recover(plans: &[LegacyDatadir], datadir: &Path) -> Result<(), StoreError> {
-    for plan in plans {
-        let lock = DatadirLock::try_acquire(&plan.dir)?;
-        if plan.dir != datadir {
-            copy_identity(&plan.dir, datadir)?;
-        }
-        execute(&lock, plan)?;
-    }
-    Ok(())
+/// Takes the legacy database in `lock.datadir()` out of the way. Decides again under the locks, so
+/// what happened since [`plan`] counts.
+pub fn recover(
+    lock: &DatadirLock,
+    expected: &ExpectedDbIdentity,
+    policy: LegacyDatadirPolicy,
+) -> Result<(), StoreError> {
+    recover_with_space(lock, expected, policy, None)
 }
 
-/// The node keeps its identity if its files move to the subdirectory of the network. Copied, since
-/// something else may refer to the originals.
-fn copy_identity(from: &Path, to: &Path) -> Result<(), StoreError> {
-    fs::create_dir_all(to).map_err(|e| io_error("create", to, e))?;
-    for name in IDENTITY_FILES {
-        let (source, target) = (from.join(name), to.join(name));
-        if !source.is_file() || fs::symlink_metadata(&target).is_ok() {
-            continue;
-        }
-        // A copy that was cut short must not become the key. `fs::copy` keeps the permissions.
-        let partial = to.join(format!(".{name}.partial"));
-        fs::copy(&source, &partial)
-            .and_then(|_| fs::File::open(&partial)?.sync_all())
-            .and_then(|()| fs::rename(&partial, &target))
-            .map_err(|e| io_error("copy to", &target, e))?;
-    }
-    fsync_dir(to).map_err(|e| io_error("sync", to, e))
-}
-
-fn execute(lock: &DatadirLock, plan: &LegacyDatadir) -> Result<(), StoreError> {
+fn recover_with_space(
+    lock: &DatadirLock,
+    expected: &ExpectedDbIdentity,
+    policy: LegacyDatadirPolicy,
+    available: Option<u64>,
+) -> Result<(), StoreError> {
     let dir = lock.datadir();
     // Older releases only hold `LOCK`, so this also fails if one of them still runs.
     let native_lock = ethrex_storage::acquire_history_lock_guard(dir)?;
     native_lock.verify_datadir_identity(dir)?;
     validate_identity_symlinks_for_wipe(dir)
         .map_err(|e| io_error("take the legacy database out of", dir, e))?;
-    // Another process may have done it since the plan was made.
     if !is_legacy(dir)? {
         return Ok(());
     }
-    if read_journal(dir)?.is_some_and(|action| action != plan.action) {
-        return Err(StoreError::Custom(format!(
-            "another process started to take the legacy database out of {}; start again",
-            dir.display()
-        )));
-    }
+    let plan = plan_dir(dir, expected, policy, available)?;
 
     info!("{}", plan.describe_plan());
     let journal = dir.join(JOURNAL_FILENAME);
     if !plan.resumed {
-        atomic_write_json(&journal, &plan.action).map_err(|e| io_error("write", &journal, e))?;
+        let content = Journal {
+            version: JOURNAL_VERSION,
+            chain_id: expected.chain_id,
+            genesis_hash: format!("{:#x}", expected.genesis_hash),
+            action: plan.action.clone(),
+        };
+        atomic_write_json(&journal, &content).map_err(|e| io_error("write", &journal, e))?;
     }
     let entries = legacy_entries(dir).map_err(|e| io_error("list", dir, e))?;
     match &plan.action {
         Action::Move(name) => {
             let backup = dir.join(name);
-            fs::create_dir_all(&backup).map_err(|e| io_error("create", &backup, e))?;
+            // An interrupted run may have created it already.
+            if !(plan.resumed && is_real_dir(&backup)) {
+                fs::create_dir(&backup).map_err(|e| io_error("create", &backup, e))?;
+            }
             for (path, _) in &entries {
                 let target = backup.join(path.file_name().unwrap_or_default());
                 if fs::symlink_metadata(&target).is_ok() {
@@ -450,36 +435,113 @@ fn execute(lock: &DatadirLock, plan: &LegacyDatadir) -> Result<(), StoreError> {
     fs::remove_file(&journal).map_err(|e| io_error("remove", &journal, e))?;
     fsync_dir(dir).map_err(|e| io_error("sync", dir, e))?;
 
-    let free = plan.available_bytes.map_or("unknown".to_string(), gib);
-    let reserve = gib(plan.reserve_bytes);
-    let short = plan
-        .available_bytes
-        .is_some_and(|bytes| bytes < plan.reserve_bytes);
     let done = match &plan.action {
         Action::Move(name) => {
             format!(
                 "it was moved to {}, which can be deleted to free the space{}",
                 dir.join(name).display(),
-                if short {
+                if plan.short_of_space() {
                     ". THE DISK MAY FILL UP during the new sync: free some space"
                 } else {
                     ""
                 }
             )
         }
-        Action::Delete if short => {
+        Action::Delete if policy == LegacyDatadirPolicy::Delete => {
+            format!("it was deleted, as {LEGACY_DATADIR_ENV}=delete is set")
+        }
+        Action::Delete => {
             "it was deleted, as the disk has no room for it next to a new sync".to_string()
         }
-        Action::Delete => format!("it was deleted, as {LEGACY_DATADIR_ENV}=delete is set"),
     };
     warn!(
         datadir = %dir.display(),
         "This ethrex release no longer uses RocksDB and cannot read the existing database ({}), so {done}. \
          The node key and the JWT secret were kept. The node now syncs from scratch \
-         (free space before: {free}, wanted for a new sync: {reserve})",
-        gib(plan.legacy_bytes)
+         (free space before: {}, wanted for a new sync: {})",
+        gib(plan.legacy_bytes),
+        plan.available_bytes.map_or("unknown".to_string(), gib),
+        gib(plan.reserve_bytes)
     );
     Ok(())
+}
+
+/// Whether `base` has a legacy database that an older release would have migrated into its new
+/// subdirectory `datadir`. This release cannot tell its network and leaves it where it is.
+pub fn unread_base(base: &Path, datadir: &Path) -> Result<bool, StoreError> {
+    if base == datadir || !is_real_dir(base) || base.join(MIGRATION_MARKER_FILENAME).exists() {
+        return Ok(false);
+    }
+    // The node already uses its subdirectory.
+    if is_legacy(datadir)?
+        || is_real_dir(datadir)
+            && matches!(
+                ethrex_storage::inspect_migrating_db_state(datadir)?,
+                MigratingDbState::ValidDb | MigratingDbState::InterruptedTransition
+            )
+    {
+        return Ok(false);
+    }
+    // The database is of another node if there is a subdirectory of another network.
+    for entry in fs::read_dir(base).map_err(|e| io_error("list", base, e))? {
+        let entry = entry.map_err(|e| io_error("list", base, e))?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(is_network_datadir_suffix_name)
+            && entry.path() != datadir
+        {
+            return Ok(false);
+        }
+    }
+    is_legacy(base)
+}
+
+/// Gives the node its key when it starts in the new subdirectory next to an [`unread_base`]. Copied,
+/// since something else may refer to the originals.
+pub fn adopt_base_identity(base: &Path, lock: &DatadirLock) -> Result<(), StoreError> {
+    let datadir = lock.datadir();
+    for name in IDENTITY_FILES {
+        let (source, target) = (base.join(name), datadir.join(name));
+        if !source.is_file() || fs::symlink_metadata(&target).is_ok() {
+            continue;
+        }
+        let partial = datadir.join(format!(".{name}.partial"));
+        copy_private(&source, &partial, &target).map_err(|e| io_error("copy to", &target, e))?;
+    }
+    fsync_dir(datadir).map_err(|e| io_error("sync", datadir, e))?;
+    warn!(
+        "This ethrex release no longer uses RocksDB and cannot read the existing database in {}, so the node syncs \
+         from scratch in {}. The old database was left where it is; delete its files to free the space. \
+         The node key was copied, the JWT secret was not touched",
+        base.display(),
+        datadir.display()
+    );
+    Ok(())
+}
+
+/// Copies `source` to `target` by way of `partial`. Never replaces `target` or follows a link.
+fn copy_private(source: &Path, partial: &Path, target: &Path) -> io::Result<()> {
+    let content = fs::read(source)?;
+    // Left by an interrupted run. This removes a link, not what it points to.
+    match fs::remove_file(partial) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(partial)?;
+    io::Write::write_all(&mut file, &content)?;
+    file.sync_all()?;
+    // Unlike a rename, this fails if the target exists.
+    match fs::hard_link(partial, target) {
+        Ok(()) => fs::remove_file(partial),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        // Some file systems have no hard links.
+        Err(_) => fs::rename(partial, target),
+    }
 }
 
 #[cfg(test)]
@@ -566,18 +628,21 @@ mod tests {
         out
     }
 
-    fn run(dir: &Path, mode: &'static str, free: u64) -> LegacyDatadir {
+    const AUTO: LegacyDatadirPolicy = LegacyDatadirPolicy::Auto;
+
+    /// Recovers `dir` with `free` bytes on the disk and returns the directory it was moved to.
+    fn run(dir: &Path, mode: &'static str, free: u64) -> Option<PathBuf> {
         assert!(is_legacy(dir).unwrap());
-        let plan = plan_dir(
-            dir,
-            &identity(1, mode),
-            LegacyDatadirPolicy::Auto,
-            Some(free),
-        )
-        .unwrap();
-        recover(std::slice::from_ref(&plan), dir).unwrap();
+        let lock = DatadirLock::try_acquire(dir).unwrap();
+        recover_with_space(&lock, &identity(1, mode), AUTO, Some(free)).unwrap();
         assert!(!is_legacy(dir).unwrap());
-        plan
+        let mut backups = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains(LEGACY_BACKUP_DIR_PREFIX));
+        let backup = backups.next();
+        assert_eq!(backups.next(), None);
+        backup
     }
 
     fn assert_only_kept(dir: &Path) {
@@ -593,26 +658,22 @@ mod tests {
             let tmp = fixture(HYBRID, mode);
             let dir = tmp.path();
             let before = files(dir);
-            let plan = run(dir, "snap", MAINNET_SYNC_RESERVE);
-            let Action::Move(backup) = &plan.action else {
-                panic!("{plan:?}");
-            };
-            let moved = files(&dir.join(backup));
+            let backup = run(dir, "snap", MAINNET_SYNC_RESERVE).unwrap();
+            let moved = files(&backup);
             for name in HYBRID.iter().map(PathBuf::from) {
                 assert_eq!(moved.get(&name), before.get(&name), "{name:?}");
             }
-            fs::remove_dir_all(dir.join(backup)).unwrap();
+            fs::remove_dir_all(backup).unwrap();
             assert_only_kept(dir);
         }
     }
 
     #[test]
     fn a_legacy_database_is_deleted_if_the_disk_is_too_small_for_both() {
-        for names in [HYBRID, &["CURRENT"], &["LOG"], &["metadata.json"]] {
-            let tmp = fixture(names, None);
+        for names in [HYBRID, &["CURRENT"], &["ethrexdb.dat"], &[]] {
+            let tmp = fixture(names, Some("snap"));
             let before = files(tmp.path());
-            let plan = run(tmp.path(), "snap", MAINNET_SYNC_RESERVE - 1);
-            assert_eq!(plan.action, Action::Delete);
+            assert_eq!(run(tmp.path(), "snap", MAINNET_SYNC_RESERVE - 1), None);
             assert_only_kept(tmp.path());
             for (name, content) in files(tmp.path()) {
                 assert_eq!(before.get(&name), Some(&content));
@@ -621,27 +682,43 @@ mod tests {
     }
 
     #[test]
-    fn a_full_sync_database_is_never_deleted() {
+    fn a_database_that_is_not_known_to_be_from_a_snap_sync_is_never_deleted() {
         for (recorded, started) in [
             (Some("full"), "snap"),
             (Some("snap"), "full"),
             (None, "full"),
+            (None, "snap"),
             (Some("dev"), "snap"),
         ] {
             let tmp = fixture(HYBRID, recorded);
-            let plan = run(tmp.path(), started, 0);
-            assert!(matches!(plan.action, Action::Move(_)), "{plan:?}");
+            assert!(
+                run(tmp.path(), started, 0).is_some(),
+                "{recorded:?} {started}"
+            );
         }
     }
 
     #[test]
     fn an_interrupted_recovery_is_finished_with_the_same_action() {
+        let created = "ethrex_legacy_db.5";
         for action in [Action::Delete, Action::Move("ethrex_legacy_db.5".into())] {
             for cut in 0..=HYBRID.len() + 1 {
                 let tmp = fixture(HYBRID, Some("snap"));
                 let dir = tmp.path();
-                atomic_write_json(&dir.join(JOURNAL_FILENAME), &action).unwrap();
-                fs::create_dir_all(dir.join("ethrex_legacy_db.5")).unwrap();
+                let journal = Journal {
+                    version: JOURNAL_VERSION,
+                    chain_id: 1,
+                    genesis_hash: format!("{:#x}", identity(1, "snap").genesis_hash),
+                    action: action.clone(),
+                };
+                atomic_write_json(&dir.join(JOURNAL_FILENAME), &journal).unwrap();
+                // Neither another network nor a refusal may finish it.
+                let refuse = LegacyDatadirPolicy::Refuse;
+                assert!(plan_dir(dir, &identity(5, "snap"), AUTO, None).is_err());
+                assert!(plan_dir(dir, &identity(1, "snap"), refuse, None).is_err());
+                if cut > 0 && action != Action::Delete {
+                    fs::create_dir(dir.join(created)).unwrap();
+                }
                 for (path, is_dir) in legacy_entries(dir).unwrap().into_iter().take(cut) {
                     match &action {
                         Action::Move(name) => {
@@ -658,16 +735,17 @@ mod tests {
                 } else {
                     0
                 };
-                let plan = run(dir, "snap", free);
-                assert_eq!(plan.action, action);
-                let moved = files(&dir.join("ethrex_legacy_db.5")).len();
-                let expected = if action == Action::Delete {
-                    0
+                run(dir, "snap", free);
+                if action == Action::Delete {
+                    assert!(!dir.join(created).exists());
                 } else {
-                    HYBRID.len() + 1
-                };
-                assert_eq!(moved, expected, "cut {cut}");
-                fs::remove_dir_all(dir.join("ethrex_legacy_db.5")).unwrap();
+                    assert_eq!(
+                        files(&dir.join(created)).len(),
+                        HYBRID.len() + 1,
+                        "cut {cut}"
+                    );
+                    fs::remove_dir_all(dir.join(created)).unwrap();
+                }
                 assert_only_kept(dir);
             }
         }
@@ -680,9 +758,19 @@ mod tests {
         fs::create_dir(tmp.path().join("chain_history")).unwrap();
         write(tmp.path(), &["ethrexdb.dat", "metadata.json"]);
         assert!(!is_legacy(tmp.path()).unwrap());
-        // It lost its history: damaged, but not legacy.
+        // It lost its history: damaged, but not legacy, also next to a file named like a log of
+        // RocksDB, or if it says what it is next to more of them.
         fs::remove_dir(tmp.path().join("chain_history")).unwrap();
         assert!(!is_legacy(tmp.path()).unwrap());
+        write(tmp.path(), &["LOG"]);
+        assert!(!is_legacy(tmp.path()).unwrap());
+        write(tmp.path(), &["CURRENT"]);
+        assert!(is_legacy(tmp.path()).unwrap());
+        for (backend, mode) in [("ethrexdb-pure", "snap"), ("rocksdb", "l2")] {
+            let meta = StorageDatadirMeta::with_identity(backend, None, Some(&identity(1, mode)));
+            write_storage_meta(tmp.path(), &meta).unwrap();
+            assert!(!is_legacy(tmp.path()).unwrap(), "{backend} {mode}");
+        }
         let tmp = fixture(HYBRID, None);
         write(tmp.path(), &["rollup_store"]);
         assert!(!is_legacy(tmp.path()).unwrap());
@@ -695,8 +783,7 @@ mod tests {
         // Another network, and a refusal that the operator asked for.
         let tmp = fixture(HYBRID, Some("snap"));
         let before = files(tmp.path());
-        let auto = LegacyDatadirPolicy::Auto;
-        assert!(plan_dir(tmp.path(), &identity(5, "snap"), auto, None).is_err());
+        assert!(plan_dir(tmp.path(), &identity(5, "snap"), AUTO, None).is_err());
         let refuse = LegacyDatadirPolicy::Refuse;
         assert!(plan_dir(tmp.path(), &identity(1, "snap"), refuse, None).is_err());
         assert_eq!(files(tmp.path()), before);
@@ -705,43 +792,46 @@ mod tests {
     #[test]
     fn an_older_release_that_uses_the_database_is_not_disturbed() {
         let tmp = fixture(HYBRID, None);
-        let auto = LegacyDatadirPolicy::Auto;
-        let plan = plan_dir(tmp.path(), &identity(1, "snap"), auto, Some(0)).unwrap();
+        let lock = DatadirLock::try_acquire(tmp.path()).unwrap();
         let _running = ethrex_storage::acquire_history_lock_guard(tmp.path()).unwrap();
         let before = files(tmp.path());
-        assert!(recover(&[plan], tmp.path()).is_err());
+        assert!(recover_with_space(&lock, &identity(1, "snap"), AUTO, Some(0)).is_err());
         assert_eq!(files(tmp.path()), before);
     }
 
     #[test]
-    fn a_database_from_before_network_subdirectories_keeps_the_node_key() {
-        let auto = LegacyDatadirPolicy::Auto;
+    fn a_database_from_before_network_subdirectories_is_left_alone() {
         let tmp = fixture(HYBRID, None);
         let (base, datadir) = (tmp.path(), tmp.path().join("mainnet"));
-        let id = identity(1, "snap");
-        assert!(plan(base, &datadir, &id, true, auto).unwrap().is_empty());
-        let plans = plan(base, &datadir, &id, false, auto).unwrap();
-        assert_eq!(plans.len(), 1);
-        recover(&plans, &datadir).unwrap();
-        assert!(plan(base, &datadir, &id, false, auto).unwrap().is_empty());
-        for name in KEPT {
-            assert!(base.join(name).is_file(), "{name}");
+        let before = files(base);
+        assert!(unread_base(base, &datadir).unwrap());
+        fs::create_dir(&datadir).unwrap();
+        assert!(unread_base(base, &datadir).unwrap());
+        // A leftover of an interrupted copy must not be followed if it is a link.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(base.join("jwt.hex"), datadir.join(".node.key.partial"))
+            .unwrap();
+        let lock = DatadirLock::try_acquire(&datadir).unwrap();
+        adopt_base_identity(base, &lock).unwrap();
+        let mut after = files(base);
+        for name in IDENTITY_FILES {
+            let copy = after.remove(&Path::new("mainnet").join(name));
+            assert_eq!(copy.as_ref(), before.get(Path::new(name)), "{name}");
         }
-        assert_eq!(
-            fs::read(datadir.join("node.key")).unwrap(),
-            fs::read(base.join("node.key")).unwrap()
-        );
-        assert!(!datadir.join("jwt.hex").exists());
+        assert_eq!(after, before);
+        // A key that is there stays.
+        fs::write(datadir.join("node.key"), "own key").unwrap();
+        adopt_base_identity(base, &lock).unwrap();
+        assert_eq!(fs::read(datadir.join("node.key")).unwrap(), b"own key");
+        assert!(!datadir.join(".node.key.partial").exists());
 
-        // It belongs to another node if there is a datadir of another network.
+        // It does not matter if the node already has a database in the subdirectory, and belongs to
+        // another node if there is a datadir of another network.
+        write(&datadir, &["CURRENT"]);
+        assert!(!unread_base(base, &datadir).unwrap());
         let tmp = fixture(HYBRID, None);
         fs::create_dir(tmp.path().join("sepolia")).unwrap();
-        let datadir = tmp.path().join("mainnet");
-        assert!(
-            plan(tmp.path(), &datadir, &id, false, auto)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(!unread_base(tmp.path(), &tmp.path().join("mainnet")).unwrap());
     }
 
     #[test]
@@ -769,7 +859,12 @@ mod tests {
             (Some("refuse"), Some(LegacyDatadirPolicy::Refuse)),
             (Some("yes"), None),
         ] {
-            assert_eq!(LegacyDatadirPolicy::parse(raw).ok(), expected, "{raw:?}");
+            let policy = |reset| LegacyDatadirPolicy::from_settings(raw, reset).ok();
+            assert_eq!(policy(None), expected, "{raw:?}");
+            // Only a value of its own overrules that resets are turned off.
+            let unset = raw.is_none_or(str::is_empty);
+            let refused = Some(LegacyDatadirPolicy::Refuse);
+            assert_eq!(policy(Some(false)), if unset { refused } else { expected });
         }
         assert_eq!(sync_reserve(1, 0), 320 * GIB);
         assert_eq!(sync_reserve(5, 50 * GIB), 120 * GIB);

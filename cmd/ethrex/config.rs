@@ -1934,19 +1934,22 @@ fn drop_retired_keys(table: &mut toml::Table) {
     }
 }
 
-/// Notes the settings of RocksDB on the command line and in the environment.
-pub(crate) fn note_retired_options(matches: &ArgMatches) {
+/// Notes the settings of RocksDB on the command line and in the environment. Returns whether the
+/// storage backend is one, which then counts as not set.
+pub(crate) fn note_retired_options(matches: &ArgMatches) -> bool {
     if is_explicitly_set(matches, "retired_rocksdb_block_cache_size") {
         note_retired_setting(&format!(
             "{RETIRED_CACHE_SIZE} `--rocksdb.block-cache-size` or `ETHREX_ROCKSDB_BLOCK_CACHE_SIZE`, or use `--history.cache-size` for the cache that replaced it"
         ));
     }
     let mut backends = matches.get_raw("storage_backend").into_iter().flatten();
-    if backends.any(|raw| raw == "rocksdb") {
+    let retired_backend = backends.any(|raw| raw == "rocksdb");
+    if retired_backend {
         note_retired_setting(&format!(
             "{RETIRED_BACKEND} `--storage-backend` or `ETHREX_STORAGE_BACKEND`"
         ));
     }
+    retired_backend
 }
 
 /// Emits structured deprecation warnings for any active legacy `ETHREX_*` / `ETHREXDB_*` env vars
@@ -2135,10 +2138,7 @@ mod tests {
             "--storage-backend=rocksdb",
         ];
         let (cli, _) = CLI::try_parse_from_with_config(args).unwrap();
-        assert_eq!(
-            cli.opts.storage_backend,
-            Some(StorageBackendArg::EthrexdbPure)
-        );
+        assert_eq!(cli.opts.storage_backend, None);
         assert_eq!(cli.opts.history_cache_size, None);
         let warnings = RETIRED_SETTINGS.lock().unwrap().clone();
         for setting in [

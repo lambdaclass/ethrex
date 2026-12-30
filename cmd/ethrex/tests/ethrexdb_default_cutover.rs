@@ -333,6 +333,51 @@ fn a_legacy_datadir_restarts_into_a_new_sync() {
     }
 }
 
+/// A node that is killed right after it created `metadata.json` in the empty datadir starts again.
+#[test]
+fn a_datadir_whose_creation_was_interrupted_starts() {
+    let tmp = temp_test_dir("half_created");
+    let base = tmp.path().join("data");
+    let dir = base.join("mainnet");
+    fs::create_dir_all(&dir).unwrap();
+    let jwt = dir.join("jwt.hex");
+    write_test_jwt(&jwt);
+    boot(&base, &jwt, &[], &[]);
+    for entry in fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if path.is_dir() {
+            fs::remove_dir_all(&path).unwrap();
+        } else if name.starts_with("ethrexdb.") {
+            fs::remove_file(&path).unwrap();
+        }
+    }
+    assert_eq!(schema_version(&dir), Some(ETHREXDB_STORE_SCHEMA_VERSION));
+    assert_backend(&boot(&base, &jwt, &[], &[]), "ethrexdb-pure");
+}
+
+/// A legacy database outside the subdirectory of the network stays, and the node keeps its key.
+#[test]
+fn a_legacy_database_in_the_base_directory_does_not_stop_the_node() {
+    let tmp = temp_test_dir("legacy_base");
+    let base = tmp.path().join("data");
+    let (_, key) = write_legacy_datadir(&base);
+    let jwt = base.join("jwt.hex");
+    for warnings in [1, 0] {
+        let logs = boot(&base, &jwt, &[], &[]);
+        assert_eq!(
+            logs.matches("was left where it is").count(),
+            warnings,
+            "{logs}"
+        );
+        for name in LEGACY_FILES {
+            assert!(base.join(name).is_file(), "{name}");
+        }
+        assert_eq!(fs::read(base.join("mainnet/node.key")).unwrap(), key);
+        assert!(base.join("mainnet/chain_history/manifest.bin").is_file());
+    }
+}
+
 /// A start that cannot work anyway, or that the operator told to refuse, changes nothing.
 #[test]
 fn a_legacy_datadir_is_untouched_by_a_start_that_fails() {
@@ -344,8 +389,12 @@ fn a_legacy_datadir_is_untouched_by_a_start_that_fails() {
     let busy = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = busy.local_addr().unwrap().port().to_string();
     let refuse = [("ETHREX_LEGACY_DATADIR", "refuse")];
+    let bad_env = [("ETHREX_MAX_BOOT_FAILURES", "x")];
     type Case<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)], &'a str);
-    let cases: [Case; 3] = [
+    let cases: [Case; 6] = [
+        (&["--history.cache-size", "0"], &[], "history cache size"),
+        (&["--ipcpath", "/nonexistent/ipc"], &[], "ipc"),
+        (&[], &bad_env, "ETHREX_MAX_BOOT_FAILURES"),
         (&[], &refuse, "ETHREX_LEGACY_DATADIR=refuse"),
         (&["--http.port", &port], &[], &port),
         (&["--p2p.port", "x"], &[], "p2p.port"),

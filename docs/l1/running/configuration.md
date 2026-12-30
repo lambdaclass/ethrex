@@ -83,15 +83,17 @@ This release has no RocksDB, so it can neither open nor convert a database that 
 older EthrexDB datadirs with the chain history in RocksDB, the default of v35. A node that starts on one
 takes the old database out of the way and syncs again without help:
 
-- **There is room for the old database and a new sync:** it is moved to `ethrex_legacy_db.<unix time>/`
-  inside the datadir. On Mainnet that takes 320 GiB of free space, as a snap sync peaks at about 300 GiB.
-  Other networks need twice the size of the old database plus 20 GiB, at most 320 GiB. Delete the
-  directory once you do not need it.
-- **There is not:** it is deleted. A node that fills its disk stops as well, and a snap sync node
-  can download its data again.
-- **The old database is from a full sync, or the node starts with `--syncmode full`:** it is always moved,
-  never deleted, as peers may not have that history. If space is short, the disk may fill up during the new
-  sync.
+- **It is moved** to `ethrex_legacy_db.<unix time>/` inside the datadir. Delete that directory once you do
+  not need it.
+- **It is deleted instead if the disk has no room for it next to a new sync**, because a node that fills its
+  disk stops as well. This needs 320 GiB of free space on Mainnet, as a snap sync peaks at about 300 GiB.
+  Other networks need twice the size of the old database plus 20 GiB, at most 320 GiB.
+- **It is only deleted if it records that it is from a snap sync of the same network**, and the node snap
+  syncs again. All others are moved whatever the space, as peers may not have the history of a full sync.
+  That includes databases from v34 and earlier, which did not record the sync mode. The disk may then fill
+  up during the new sync.
+- **An old database outside the subdirectory of the network**, directly in `--datadir`, stays where it is. The
+  node key is copied to the subdirectory.
 
 The node logs one warning with what it did. It only touches the database files of ethrex. The node key,
 the JWT secret, peers, logs and unknown files stay. If the start is interrupted, the next one finishes the job.
@@ -100,12 +102,12 @@ the JWT secret, peers, logs and unknown files stay. If the start is interrupted,
 | --- | --- |
 | unset or `auto` | As above. |
 | `move` | Always move the old database. |
-| `delete` | Always delete it, also that of a full sync. |
-| `refuse` | Stop with an error and change nothing. Also the default if `auto_reset_on_mismatch` is `false`. |
+| `delete` | Always delete it, also the history of a full sync. |
+| `refuse` | Stop with an error and change nothing. Also the effect of `auto_reset_on_mismatch = false` if this variable is unset. |
 
 To go back to the older release, stop the node, remove the new database (`ethrex removedb`) and move the
-files from the backup directory back. L2 datadirs are refused, not replaced: their data cannot be synced
-from L1 peers.
+files from the backup directory back. L2 datadirs with RocksDB files are refused, not replaced: an L2
+cannot sync its state again from peers. They need the older release, v36.0.0-rc.2 or earlier.
 
 These settings of older releases are ignored with a warning: `rocksdb_block_cache_size` in `ethrex.toml`,
 `--rocksdb.block-cache-size`, `ETHREX_ROCKSDB_BLOCK_CACHE_SIZE`, the storage backend `rocksdb`, and

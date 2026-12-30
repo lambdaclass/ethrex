@@ -2373,6 +2373,14 @@ pub fn read_transition_marker_backends(
     Ok((src, target))
 }
 
+/// Chain ID and genesis hash that an interrupted transition is about.
+pub(crate) fn read_transition_marker_identity(
+    datadir: &Path,
+) -> Result<(Option<u64>, Option<String>), StoreError> {
+    let marker = read_transition_marker_strict(datadir)?;
+    Ok((marker.target_chain_id, marker.target_genesis_hash))
+}
+
 /// Returns `true` when `datadir` and the current `expected_sync_mode` are eligible for automatic
 /// corruption/crash-loop resets (strictly `"snap"` mode on a non-full/non-dev datadir).
 ///
