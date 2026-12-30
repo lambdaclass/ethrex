@@ -1234,9 +1234,9 @@ async fn download_account_ranges_inner(
                     while let Some(result) = write_set.join_next().await {
                         result??;
                     }
-                    return Err(SnapError::ValidationError(
-                        "snap header download failed".into(),
-                    ));
+                    return Err(SnapError::PivotUpdate(Box::new(
+                        crate::sync::SyncError::NoBlockHeaders,
+                    )));
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
             }
@@ -1480,9 +1480,9 @@ async fn download_account_ranges_inner(
                     while let Some(result) = write_set.join_next().await {
                         result??;
                     }
-                    return Err(SnapError::ValidationError(
-                        "snap header download failed".into(),
-                    ));
+                    return Err(SnapError::PivotUpdate(Box::new(
+                        crate::sync::SyncError::NoBlockHeaders,
+                    )));
                 };
                 block_sync_state.install_anchored_history(hist);
             }
