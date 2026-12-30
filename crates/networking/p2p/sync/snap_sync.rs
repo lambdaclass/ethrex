@@ -3660,7 +3660,7 @@ async fn sequential_snap(
             uncommitted_escalation,
             &pivot_header,
             target.current_head(),
-            |head| request_headers_below(peers.clone(), head),
+            |head| request_replacement_pivot_headers(peers.clone(), &store, &target, head),
         )
         .await
         else {
@@ -3776,7 +3776,9 @@ async fn sequential_snap(
                 viability_header: fresh_viability_header,
                 offer,
             },
-            move |head| request_headers_below(viability_peers.clone(), head),
+            |head| {
+                request_replacement_pivot_headers(viability_peers.clone(), &store, &target, head)
+            },
         )
         .await?;
         match reproof {
@@ -8397,8 +8399,6 @@ async fn ensure_contiguous_pivot_chain(
     let mut failed_requests: u64 = 0;
     const LOCAL_REHYDRATE_BATCH: usize = 4_096;
     const MAX_REBUILD_P2P_BATCHES: usize = 32;
-    const PEER_RETRY_DELAY: Duration = Duration::from_millis(250);
-    const NO_PEER_RETRY_DELAY: Duration = Duration::from_secs(2);
     const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
     let started = Instant::now();
     let first_num = expected_num;
@@ -8610,15 +8610,7 @@ async fn ensure_contiguous_pivot_chain(
                             );
                             return Ok(None);
                         }
-                        let delay = match outcome {
-                            HeaderFetchOutcome::NoPeerAvailable => NO_PEER_RETRY_DELAY,
-                            _ => PEER_RETRY_DELAY,
-                        };
-                        tokio::select! {
-                            biased;
-                            () = target.cancel_token.cancelled() => {}
-                            () = tokio::time::sleep(delay) => {}
-                        }
+                        wait_for_next_header_peer(target, &outcome).await;
                     }
                     Err(error) => {
                         warn!(%error, "Could not ask for a missing header below the snap pivot");
@@ -10784,6 +10776,56 @@ async fn request_headers_below(mut peers: PeerHandler, head: H256) -> Vec<BlockH
         Ok(HeaderFetchOutcome::Headers(headers)) => headers,
         _ => Vec::new(),
     }
+}
+
+/// Waits before headers are asked for again after `failed`. Ends early if the cycle is cancelled.
+async fn wait_for_next_header_peer(
+    target: &super::full::SyncTargetGuard,
+    failed: &HeaderFetchOutcome,
+) {
+    let delay = match failed {
+        HeaderFetchOutcome::NoPeerAvailable => Duration::from_secs(2),
+        _ => Duration::from_millis(250),
+    };
+    tokio::select! {
+        biased;
+        () = target.cancel_token().cancelled() => {}
+        () = tokio::time::sleep(delay) => {}
+    }
+}
+
+/// `head` and the headers below it, down to the pivot that would replace a stale one. A peer that fails
+/// or sends fewer proves nothing, so others are asked, up to a limit. Then it returns none.
+async fn request_replacement_pivot_headers(
+    mut peers: PeerHandler,
+    store: &Store,
+    target: &super::full::SyncTargetGuard,
+    head: H256,
+) -> Vec<BlockHeader> {
+    let distance = usize::try_from(replacement_pivot_distance()).unwrap_or(usize::MAX);
+    for _ in 0..MAX_HEADER_FETCH_ATTEMPTS {
+        if target.is_cancelled() || store.fcu_epoch() != target.target_fcu_epoch {
+            break;
+        }
+        let outcome = match peers
+            .request_block_headers_from_hash(head, BlockRequestOrder::NewToOld)
+            .await
+        {
+            Ok(HeaderFetchOutcome::Headers(headers))
+                if headers.len() > distance
+                    || headers.last().is_some_and(|header| header.number == 0) =>
+            {
+                return headers;
+            }
+            Ok(outcome) => outcome,
+            Err(error) => {
+                warn!(%error, "Could not ask for the headers of a newer snap pivot");
+                break;
+            }
+        };
+        wait_for_next_header_peer(target, &outcome).await;
+    }
+    Vec::new()
 }
 
 /// The header whose freshness decides whether a cycle escalating from full sync may drop the

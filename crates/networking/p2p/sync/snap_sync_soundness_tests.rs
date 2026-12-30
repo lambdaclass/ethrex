@@ -1199,3 +1199,66 @@ async fn a_bad_peer_does_not_end_the_walk_below_the_pivot() {
         }
     }
 }
+
+/// One peer that fails, or has too few headers, does not decide that there is no newer pivot.
+#[tokio::test]
+async fn a_bad_peer_does_not_hide_the_replacement_pivot() {
+    use crate::peer_handler::tests::handler_with_peers;
+    use crate::rlpx::{eth::blocks::BlockHeaders, message::Message};
+    use crate::sync::full::SyncTargetGuard;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let now = current_unix_time();
+    let distance = usize::try_from(replacement_pivot_distance()).unwrap();
+    let mut headers = vec![BlockHeader {
+        number: 1,
+        ..Default::default()
+    }];
+    for number in 2..=u64::try_from(distance).unwrap() + 20 {
+        headers.push(BlockHeader {
+            parent_hash: headers.last().unwrap().hash(),
+            number,
+            timestamp: now,
+            ..Default::default()
+        });
+    }
+    let stale = headers[0].clone();
+    headers.reverse();
+    let (head, replacement) = (headers[0].hash(), headers[distance].hash());
+    let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+    let target = SyncTargetGuard::from_epoch(store.fcu_epoch(), head);
+
+    for bad_answers in [0, 4, MAX_HEADER_FETCH_ATTEMPTS] {
+        let asked = Arc::new(AtomicU64::new(0));
+        let peers = {
+            let (asked, headers) = (Arc::clone(&asked), headers.clone());
+            handler_with_peers(20, move |request| {
+                let Message::GetBlockHeaders(request) = request else {
+                    return None;
+                };
+                let number = asked.fetch_add(1, Ordering::SeqCst);
+                let answer = match number % 3 {
+                    _ if number >= bad_answers => headers.clone(),
+                    // One too few.
+                    0 => headers[..distance].to_vec(),
+                    // Other headers.
+                    1 => headers[1..].to_vec(),
+                    _ => Vec::new(),
+                };
+                Some(Message::BlockHeaders(BlockHeaders::new(request.id, answer)))
+            })
+            .await
+        };
+        let found = resolve_escalation_viability_header(true, &stale, head, |head| {
+            request_replacement_pivot_headers(peers.clone(), &store, &target, head)
+        })
+        .await;
+        let served = bad_answers < MAX_HEADER_FETCH_ATTEMPTS;
+        assert_eq!(
+            found.map(|header| header.hash()),
+            served.then_some(replacement)
+        );
+        let requests = MAX_HEADER_FETCH_ATTEMPTS.min(bad_answers + 1);
+        assert_eq!(asked.load(Ordering::SeqCst), requests);
+    }
+}
