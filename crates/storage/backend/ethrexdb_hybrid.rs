@@ -515,7 +515,7 @@ fn safe_remove_prev_state_backup(
     if !path_try_exists(prev_path, "stat previous state backup before removal")? {
         return Ok(());
     }
-    let (mut f, meta) = open_regular_nofollow_lock_safe(
+    let (mut f, mut meta) = open_regular_nofollow_lock_safe(
         prev_path,
         false,
         false,
@@ -549,6 +549,8 @@ fn safe_remove_prev_state_backup(
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
+        // Its holder may have changed it before it let go of the lock.
+        meta = f.metadata()?;
         if meta.len() >= 8 {
             use std::io::Read as _;
             let mut magic = [0u8; 8];
@@ -564,6 +566,23 @@ fn safe_remove_prev_state_backup(
                     prev_path.display()
                 )));
             }
+        }
+    }
+    // The checks were made on the open file, and the removal goes by the path. Another file may have
+    // taken that path meanwhile.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let same = match std::fs::symlink_metadata(prev_path) {
+            Ok(now) => now.is_file() && (now.dev(), now.ino()) == (meta.dev(), meta.ino()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        if !same {
+            return Err(StoreError::Custom(format!(
+                "refusing to remove previous state backup {}: another file took its place",
+                prev_path.display()
+            )));
         }
     }
     remove_file_if_exists(prev_path)?;
@@ -12694,9 +12713,15 @@ impl StorageReadView for EthrexDbHybridReadView {
         self.is_inline_merkle_v2
     }
 
-    fn pinned_inline_root(&self) -> Option<ethrex_common::H256> {
-        self.is_inline_merkle_v2
-            .then(|| ethrex_common::H256(self.state_snap.state_root().0))
+    fn pinned_inline_head(&self) -> Option<(u64, ethrex_common::H256, ethrex_common::H256)> {
+        self.is_inline_merkle_v2.then(|| {
+            let block = self.state_snap.block();
+            (
+                block.number,
+                ethrex_common::H256(block.hash.0),
+                ethrex_common::H256(block.state_root.0),
+            )
+        })
     }
 
     #[inline]
@@ -15048,16 +15073,27 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             return Ok(());
         }
         let audit = database.audit_allocator().map_err(map_db_err)?;
-        let known =
-            audit.live_tree_pages + audit.free_list_meta_pages + audit.free_or_quarantined_pages;
-        // The first two pages are the roots.
-        if known != audit.next_id.saturating_sub(2) {
-            return Err(StoreError::Custom(format!(
-                "state file: {known} of {} pages are in use or free",
-                audit.next_id.saturating_sub(2)
-            )));
+        crate::merkle_audit::check_page_count(&audit)
+    }
+
+    fn audit_state(&self) -> Result<Option<crate::api::AuditedState>, StoreError> {
+        let state = self.state_store();
+        let path = self.verified_op_dir()?.join(ETHREXDB_STATE_FILENAME);
+        // Reads past the caches, so it sees what is on disk.
+        let pages = PosixFileStore::open_read_only(&path)
+            .map_err(|err| StoreError::Custom(format!("cannot read the state file: {err}")))?;
+        let (block, audit, _) = crate::merkle_audit::audit_durable(state.database(), &pages)?;
+        if !Arc::ptr_eq(&state, &self.state_store()) {
+            return Err(StoreError::Custom("the state was replaced".into()));
         }
-        Ok(())
+        Ok(Some(crate::api::AuditedState {
+            block_number: block.number,
+            block_hash: ethrex_common::H256(block.hash.0),
+            state_root: ethrex_common::H256(block.state_root.0),
+            accounts: audit.accounts,
+            slots: audit.slots,
+            anchors: audit.anchors,
+        }))
     }
 
     fn verify_live_account_code(&self) -> Result<(), StoreError> {
@@ -25683,5 +25719,81 @@ mod tests {
         let b_retry = EthrexDbPureRustBackend::open_pure_rust(retry_dir.path(), 4 * 1024 * 1024)
             .expect("reopening datadir after initial metadata sync failure must succeed");
         drop(b_retry);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod prev_state_backup_tests {
+    use super::*;
+    use rustix::fs::{FlockOperation, flock};
+    use std::time::Duration;
+
+    fn locked(path: &Path, content: &[u8]) -> std::fs::File {
+        std::fs::write(path, content).expect("write the backup");
+        let file = std::fs::File::open(path).expect("open the backup");
+        flock(&file, FlockOperation::NonBlockingLockExclusive).expect("lock the backup");
+        file
+    }
+
+    /// Runs `meanwhile` while the removal waits for the lock of the file at `path`.
+    fn remove_while(path: &Path, meanwhile: impl FnOnce()) -> Result<(), StoreError> {
+        std::thread::scope(|scope| {
+            let removal = scope.spawn(|| safe_remove_prev_state_backup(path, None));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!removal.is_finished(), "the removal waits for the lock");
+            meanwhile();
+            removal.join().expect("the removal does not panic")
+        })
+    }
+
+    #[test]
+    fn a_backup_locked_for_a_moment_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prev");
+        let holder = locked(&path, b"an old state");
+        remove_while(&path, || drop(holder)).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_backup_in_use_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prev");
+        let _holder = locked(&path, b"an old state");
+        let err = safe_remove_prev_state_backup(&path, None).unwrap_err();
+        assert!(err.to_string().contains("actively locked"), "{err}");
+        assert!(path.exists());
+    }
+
+    /// The lock belongs to the file that was opened, the removal goes by its path.
+    #[test]
+    fn a_file_that_takes_the_place_of_the_backup_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prev");
+        let holder = locked(&path, b"an old state");
+        let err = remove_while(&path, || {
+            let other = dir.path().join("other");
+            std::fs::write(&other, b"another state").unwrap();
+            std::fs::rename(&other, &path).unwrap();
+            drop(holder);
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("took its place"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"another state");
+    }
+
+    /// What the holder of the lock wrote last counts.
+    #[test]
+    fn a_backup_that_became_a_bytecode_file_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prev");
+        let holder = locked(&path, b"");
+        let err = remove_while(&path, || {
+            std::fs::write(&path, b"EDBCODE1 and more").unwrap();
+            drop(holder);
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("EDBCODE1"), "{err}");
+        assert!(path.exists());
     }
 }

@@ -309,7 +309,8 @@ mod rpc {
             | RpcNamespace::Web3
             | RpcNamespace::Net
             | RpcNamespace::Mempool
-            | RpcNamespace::Testing => true,
+            | RpcNamespace::Testing
+            | RpcNamespace::Quote => true,
         }
     }
     const NAMESPACES: &[RpcNamespace] = &[
@@ -321,6 +322,7 @@ mod rpc {
         RpcNamespace::Net,
         RpcNamespace::Mempool,
         RpcNamespace::Testing,
+        RpcNamespace::Quote,
     ];
 
     /// The method table read from the router has methods in every namespace, so a router
