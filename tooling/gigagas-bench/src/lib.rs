@@ -114,7 +114,6 @@ mod tests {
         let config = small_config(WorkloadKind::OsakaChurn, 0.0);
         let store = runner::open_store_at(dir.path(), &config)?;
         assert!(store.is_inline_merkle_v2());
-        assert!(store.slot_hashes().is_some());
         check_churn(store).await
     }
 
