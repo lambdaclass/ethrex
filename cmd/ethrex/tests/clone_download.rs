@@ -801,6 +801,39 @@ async fn hostile_snapshots_change_nothing() {
     assert!(!chain.path("from-names").exists());
 }
 
+/// Change a hash that is stored next to the accounts, in a page that gets a valid checksum again. The check
+/// of all pages and of the root does not find it.
+fn forge_hash(path: &Path) {
+    use ethrex_storage::merkle_audit::{audit_durable, is_wrong_data};
+    use ethrexdb::{PAGE_SIZE, PosixFileStore};
+    let clean = fs::read(path).unwrap();
+    for at in (2 * PAGE_SIZE..clean.len()).step_by(61) {
+        let start = at - at % PAGE_SIZE;
+        if at - start < 64 {
+            continue;
+        }
+        let mut damaged = clean.clone();
+        damaged[at] ^= 1;
+        let page: &mut [u8; PAGE_SIZE] =
+            (&mut damaged[start..start + PAGE_SIZE]).try_into().unwrap();
+        let crc = ethrexdb::page::page_crc32c(page, 8);
+        page[8..12].copy_from_slice(&crc.to_le_bytes());
+        fs::write(path, damaged).unwrap();
+        let store = PosixFileStore::open_read_only(path).unwrap();
+        let config = ethrexdb::Config::default().async_checkpoint(false);
+        let Ok(db) = ethrexdb::Database::open_read_only(Arc::new(store), config) else {
+            continue;
+        };
+        let pages = PosixFileStore::open_read_only(path).unwrap();
+        if db.scrub_all_pages().is_ok()
+            && audit_durable(&db, &pages).is_err_and(|err| is_wrong_data(&err))
+        {
+            return;
+        }
+    }
+    panic!("no stored hash found");
+}
+
 /// Another state whose superblock claims to be the trusted block's.
 fn forge_state(path: &Path, block: &Block) {
     use ethrexdb::{AccountHash, H256 as DbHash, SlotHash};
@@ -960,6 +993,7 @@ async fn interrupted_downloads_continue() {
 
     // A crash right after publishing leaves only the archive to remove.
     fs::create_dir_all(&archive).unwrap();
+    fs::write(staging.join("lock"), "").unwrap();
     let private = fs::Permissions::from_mode(0o700);
     fs::set_permissions(&staging, private.clone()).unwrap();
     failed(
@@ -1017,6 +1051,7 @@ async fn interrupted_downloads_continue() {
     let prepare = |change: &dyn Fn(&Path)| {
         let _ = fs::remove_dir_all(&staging);
         fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("lock"), "").unwrap();
         fs::set_permissions(&staging, private.clone()).unwrap();
         change(&staging);
     };
@@ -1050,8 +1085,21 @@ async fn interrupted_downloads_continue() {
     fs::remove_dir_all(&staging).unwrap();
     fs::create_dir(&staging).unwrap();
     fs::set_permissions(&staging, private.clone()).unwrap();
+    // Nor may it be someone else's, whether the download gets anywhere or not.
+    for (name, text) in [("precious", "data"), ("lock", "data")] {
+        fs::write(staging.join(name), text).unwrap();
+        for url in ["http://127.0.0.1:1", server.as_str()] {
+            failed(
+                chain.download(url, "copy", &anchor),
+                "is in the way|not the lock",
+            );
+            assert_eq!(fs::read(staging.join(name)).unwrap(), b"data");
+        }
+        fs::remove_file(staging.join(name)).unwrap();
+    }
 
     // Starting over on request.
+    fs::write(staging.join("lock"), "").unwrap();
     fs::create_dir_all(staging.join("archive")).unwrap();
     fs::write(staging.join("manifest"), "ab".repeat(32)).unwrap();
     let args = [&anchor[..], &["--discard-partial"]].concat();
@@ -1346,6 +1394,7 @@ async fn local_faults_do_not_condemn_a_snapshot() {
     let args = [&["download", &server, "local"][..], &common, &anchor].concat();
     fs::create_dir(&staging).unwrap();
     fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(staging.join("lock"), "").unwrap();
     fs::create_dir(staging.join("build")).unwrap();
     fs::write(staging.join("build/file"), "").unwrap();
     fs::set_permissions(staging.join("build"), fs::Permissions::from_mode(0o500)).unwrap();
@@ -1472,6 +1521,7 @@ async fn signed_snapshots_are_used_as_they_are() {
     let stray = staging.join("archive/chain_history/seg-009999.dat");
     fs::create_dir_all(stray.parent().unwrap()).unwrap();
     fs::write(&stray, b"stray").unwrap();
+    fs::write(staging.join("lock"), "").unwrap();
     fs::write(staging.join("archive/ethrex_storage_meta.json"), b"{}").unwrap();
     fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(staging.join("manifest"), manifest.trim()).unwrap();
@@ -1543,6 +1593,20 @@ async fn a_signature_does_not_replace_the_state_root() {
     assert!(text(&output).contains("is invalid"), "{}", text(&output));
     failed(output, "state root");
     assert!(!chain.path("from-state").exists());
+
+    // Nor is a wrong hash next to right accounts, which only spoils the roots of later blocks.
+    let server = chain
+        .forge("hashes", async |dir| forge_hash(&dir.join("ethrexdb.dat")))
+        .await;
+    sign(&chain, "hashes", 0);
+    let output = chain.download(&server, "from-hashes", &deep);
+    assert!(text(&output).contains("is invalid"), "{}", text(&output));
+    failed(output, "wrong state data");
+    assert!(!chain.path("from-hashes").exists());
+    copy_tree(&chain.path("source"), &chain.path("spoiled"));
+    forge_hash(&chain.path("spoiled/ethrexdb.dat"));
+    let output = chain.run(&["pack-dir", "spoiled", "spoiled-objects"], &[]);
+    failed(output, "wrong state data");
 
     // An unfinished rewind must not reach the new node either.
     let server = chain

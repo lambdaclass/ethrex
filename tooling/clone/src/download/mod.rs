@@ -313,6 +313,13 @@ impl Staging {
                     "{} is not a private directory of yours",
                     path.display()
                 );
+                // A download makes the lock before anything else, and later deletes the directory.
+                ensure!(
+                    path.join("lock").symlink_metadata().is_ok()
+                        || fs::read_dir(&path)?.next().is_none(),
+                    "{} is in the way. It has files, but none of a download",
+                    path.display()
+                );
             }
             result => result.with_context(|| format!("create {}", path.display()))?,
         }
@@ -324,6 +331,12 @@ impl Staging {
             .mode(0o600)
             .custom_flags(OFlags::NOFOLLOW.bits() as i32)
             .open(&lock_path)?;
+        // Nothing here writes to it.
+        ensure!(
+            lock.metadata()?.is_file() && lock.metadata()?.len() == 0,
+            "{} is not the lock of a download",
+            lock_path.display()
+        );
         lock.try_lock()
             .map_err(|_| anyhow!("another download into this destination is running"))?;
         // The previous holder may have deleted the directory just before the lock was taken.
@@ -382,8 +395,21 @@ impl Staging {
         Ok(text.lines().map(str::to_owned).collect())
     }
 
+    /// The lock goes last, as it tells the next download that the rest is not someone else's.
     fn delete(self) -> Result<()> {
-        Ok(fs::remove_dir_all(&self.path)?)
+        for entry in fs::read_dir(&self.path)? {
+            let entry = entry?;
+            if entry.file_name() == "lock" {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        fs::remove_file(self.join("lock"))?;
+        Ok(fs::remove_dir(&self.path)?)
     }
 }
 
