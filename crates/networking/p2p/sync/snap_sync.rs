@@ -207,28 +207,36 @@ impl SnapBlockSyncState {
 
     /// Drops the last headers of a chain that goes back to genesis, after they turned out to be of another
     /// one, and keeps the first `kept`. Returns the header that is the last one now, and the number after
-    /// it.
-    async fn step_back(&mut self, kept: usize) -> Result<(H256, u64), SyncError> {
+    /// it, or `None` if the target has moved on from `approved_rev`, and then does nothing.
+    async fn step_back(
+        &mut self,
+        kept: usize,
+        approved_rev: u64,
+    ) -> Result<Option<(H256, u64)>, SyncError> {
         let kept = kept.min(self.block_hashes.len());
-        self.block_hashes.truncate(kept);
         // First the checkpoint, so that a restart never begins with a header that was dropped, see
         // [`stored_history`].
         if self.store.get_header_download_checkpoint().await?.is_some() {
             let genesis = self.store.get_canonical_block_hash_sync(0)?;
-            let checkpoint = self.block_hashes.last().copied().or(genesis);
+            let last = kept
+                .checked_sub(1)
+                .and_then(|last| self.block_hashes.get(last));
+            let checkpoint = last.copied().or(genesis);
             let checkpoint = checkpoint.ok_or(SyncError::NoLatestCanonical)?;
             let fcu_guard = self.store.lock_fcu().await;
             if self.target.as_ref().is_some_and(|target| {
                 target.is_cancelled()
-                    || self.store.fcu_epoch() != target.target_fcu_epoch
                     || !self.store.is_snap_sync_active()
+                    || !target.is_explicit_fcu_under_fcu_lock(&fcu_guard)
+                    || !target.revalidate_under_fcu_lock(&self.store, &fcu_guard, approved_rev)
             }) {
-                return Err(SyncError::TargetSuperseded);
+                return Ok(None);
             }
             self.store
                 .set_header_download_checkpoint_locked(fcu_guard, checkpoint)
                 .await?;
         }
+        self.block_hashes.truncate(kept);
         let last = u64::try_from(kept).unwrap_or(u64::MAX);
         let store = self.store.clone();
         let hashes = std::mem::take(&mut self.block_hashes);
@@ -252,7 +260,7 @@ impl SnapBlockSyncState {
             self.verified_base_parent = None;
             self.verified_contiguous = false;
         }
-        Ok((tip.unwrap_or(genesis), last.saturating_add(1)))
+        Ok(Some((tip.unwrap_or(genesis), last.saturating_add(1))))
     }
 
     /// Installs `chain`, checked from above genesis up to `pivot` and given newest first.
@@ -1358,6 +1366,50 @@ pub(super) async fn download_history(
     Ok(history.block_hashes)
 }
 
+/// Makes `approved_rev` the current revision of the target, if `head` is still on its chain. Returns
+/// `false` if that is not known now, and an error if the target was replaced.
+async fn approve_target(
+    sync_target: &super::full::SyncTargetGuard,
+    store: &Store,
+    peers: &mut PeerHandler,
+    head: &BlockHeader,
+    approved_rev: &mut u64,
+) -> Result<bool, SyncError> {
+    if sync_target.current_rev() == *approved_rev {
+        return Ok(true);
+    }
+    let outcome = sync_target
+        .resolve_eligibility_outside_lock_detailed(
+            store,
+            Some(peers),
+            head.hash(),
+            head.number,
+            false,
+        )
+        .await?;
+    match outcome {
+        super::full::TargetAncestryOutcome::Approved(rev)
+            if sync_target.current_rev() == rev
+                && store.fcu_epoch() == sync_target.target_fcu_epoch =>
+        {
+            *approved_rev = rev;
+            Ok(true)
+        }
+        super::full::TargetAncestryOutcome::CompetingBranch(_) => Err(SyncError::TargetSuperseded),
+        super::full::TargetAncestryOutcome::Approved(_)
+        | super::full::TargetAncestryOutcome::Inconclusive => {
+            if sync_target.is_cancelled()
+                || store.fcu_epoch() != sync_target.target_fcu_epoch
+                || !store.is_snap_sync_active()
+                || sync_target.current_rev_and_head().1.is_zero()
+            {
+                return Err(SyncError::TargetSuperseded);
+            }
+            Ok(false)
+        }
+    }
+}
+
 /// Missing headers that take long enough to download the state meanwhile, after a restart.
 const MISSING_HEADERS_TO_OVERLAP: u64 = if cfg!(test) { 100 } else { 100_000 };
 
@@ -1853,16 +1905,26 @@ async fn anchored_history_from(
                 keep = right;
             }
             // In the middle of the chain the other peers have to agree that the last header that was stored
-            // is wrong. At the end what is wrong can be found by hash.
-            if !is_last && linked.parent_refuted && unlinked_rounds >= 2 {
+            // is wrong, or nobody who is there may have a child of it for longer, as the one who sent it can
+            // be gone. At the end what is wrong can be found by hash.
+            let unsupported = !linked.parent_supported && unlinked_rounds >= 3;
+            if !is_last && !unsupported && !linked.parent_refuted && unlinked_rounds >= 3 {
+                // Those that support it may be gone as well.
+                undecided.clear();
+                repair = false;
+                continue;
+            }
+            if !is_last && (unsupported || linked.parent_refuted && unlinked_rounds >= 2) {
                 let first_step: usize = if cfg!(test) { 8 } else { 256 };
                 let dropped = first_step.saturating_mul(4usize.saturating_pow(steps_back.min(4)));
                 keep = Some(state.block_hashes.len().saturating_sub(dropped));
             }
             if let Some(keep) = keep
                 && next > 1
+                && approve_target(sync_target, store, peers, head, &mut approved_rev).await?
+                && let Some(last) = state.step_back(keep, approved_rev).await?
             {
-                (parent, next) = state.step_back(keep).await?;
+                (parent, next) = last;
                 warn!(
                     next,
                     "The last headers stored are not of the chain; going back"
@@ -1905,40 +1967,8 @@ async fn anchored_history_from(
         // without advancing `HeaderDownloadCheckpoint` instead of tearing down overlapped sync.
         let (batch_hashes, next_base_parent, next_tip, next_contiguous) =
             state.plan_header_contiguity(&retained);
-        let mut checkpoint_authorized = true;
-        if sync_target.current_rev() != approved_rev {
-            match sync_target
-                .resolve_eligibility_outside_lock_detailed(
-                    store,
-                    Some(peers),
-                    head.hash(),
-                    head.number,
-                    false,
-                )
-                .await?
-            {
-                super::full::TargetAncestryOutcome::Approved(rev)
-                    if sync_target.current_rev() == rev
-                        && store.fcu_epoch() == sync_target.target_fcu_epoch =>
-                {
-                    approved_rev = rev;
-                }
-                super::full::TargetAncestryOutcome::CompetingBranch(_) => {
-                    return Err(SyncError::TargetSuperseded);
-                }
-                super::full::TargetAncestryOutcome::Approved(_)
-                | super::full::TargetAncestryOutcome::Inconclusive => {
-                    if sync_target.is_cancelled()
-                        || store.fcu_epoch() != sync_target.target_fcu_epoch
-                        || !store.is_snap_sync_active()
-                        || sync_target.current_rev_and_head().1.is_zero()
-                    {
-                        return Err(SyncError::TargetSuperseded);
-                    }
-                    checkpoint_authorized = false;
-                }
-            }
-        }
+        let checkpoint_authorized =
+            approve_target(sync_target, store, peers, head, &mut approved_rev).await?;
         pending_write = Some(PendingHeaderWrite {
             retained,
             batch_hashes,
@@ -11298,7 +11328,7 @@ mod block_sync_state_tests {
                 let tip = kept.checked_sub(1).map(|index| expected[index]);
                 let tip = tip.unwrap_or(genesis.get_block().hash());
                 let next = kept as u64 + 1;
-                assert_eq!(state.step_back(kept).await.unwrap(), (tip, next));
+                assert_eq!(state.step_back(kept, 0).await.unwrap(), Some((tip, next)));
                 assert_eq!(state.block_hashes, expected[..kept]);
                 let checkpoint = store.get_header_download_checkpoint().await.unwrap();
                 assert_eq!(checkpoint, Some(tip));
