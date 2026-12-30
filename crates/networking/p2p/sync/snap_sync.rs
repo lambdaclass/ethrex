@@ -1828,6 +1828,8 @@ async fn anchored_history_from(
                 continue;
             }
             unlinked_rounds = unlinked_rounds.saturating_add(1);
+            // Who disagreed before may have been right, and is needed now.
+            loads.forgive();
             warn!(
                 next,
                 target = %target,
