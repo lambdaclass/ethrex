@@ -416,8 +416,8 @@ fn build_chain_config_json(network: &str, chain_id: u64) -> anyhow::Result<Value
 }
 
 /// Convert EEST's blob-schedule shape (fork-name keys, hex-string values) into ethrex's
-/// `ChainConfig::blob_schedule` shape (camelCase keys, numeric values). `ChainConfig` has no
-/// `heze` entry: that fork keeps the blob parameters in force before it.
+/// `ChainConfig::blob_schedule` shape (camelCase keys, numeric values), which reads the
+/// fixtures' `Heze` entry as Hegota's.
 fn convert_blob_schedule(eest: &Value) -> Value {
     let mut out = serde_json::Map::new();
     let Some(obj) = eest.as_object() else {
@@ -589,10 +589,11 @@ mod tests {
     }
 
     /// The rules and the blob maximum at `timestamp` of the chain a fixture of `network`
-    /// runs on, with the blob schedule such a fixture carries.
+    /// runs on, with the blob schedule such a fixture carries but for `Heze`, whose entry has
+    /// the values of `Amsterdam` in the fixtures: with others, the result shows which is read.
     fn rules_and_max_blobs(network: &str, timestamp: u64) -> (ethrex_common::types::Fork, u32) {
         let mut schedule = serde_json::json!({
-            "BPO2": blobs("0x15"), "Amsterdam": blobs("0x15"), "Heze": blobs("0x15"),
+            "BPO2": blobs("0x15"), "Amsterdam": blobs("0x15"), "Heze": blobs("0x18"),
         });
         if network.contains("BPOIncrease") {
             schedule["HezeBPOIncrease"] = blobs("0x20");
@@ -611,12 +612,12 @@ mod tests {
     fn heze_networks_run_hegota_rules_with_their_blob_schedule() {
         use ethrex_common::types::Fork::{Amsterdam, Hegota};
         for (network, before, from_15k) in [
-            ("Heze", (Hegota, 21), (Hegota, 21)),
-            ("AmsterdamToHezeAtTime15k", (Amsterdam, 21), (Hegota, 21)),
+            ("Heze", (Hegota, 24), (Hegota, 24)),
+            ("AmsterdamToHezeAtTime15k", (Amsterdam, 21), (Hegota, 24)),
             ("HezeBPOIncrease", (Hegota, 32), (Hegota, 32)),
             ("HezeBPODecrease", (Hegota, 14), (Hegota, 14)),
-            ("HezeToBPOIncreaseAtTime15k", (Hegota, 21), (Hegota, 32)),
-            ("HezeToBPODecreaseAtTime15k", (Hegota, 21), (Hegota, 14)),
+            ("HezeToBPOIncreaseAtTime15k", (Hegota, 24), (Hegota, 32)),
+            ("HezeToBPODecreaseAtTime15k", (Hegota, 24), (Hegota, 14)),
         ] {
             assert_eq!(rules_and_max_blobs(network, 0), before, "{network}");
             assert_eq!(rules_and_max_blobs(network, 14_999), before, "{network}");

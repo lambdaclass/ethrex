@@ -77,11 +77,11 @@ pub const BUILDER_EXIT_CONTRACT_ADDRESS: SystemContract = SystemContract {
 
 // EIP-8483 post-quantum registration request predeploys, at the addresses at
 // which the EIP-7997 factory deploys their initialization code with the salts
-// the EIP sets (79058036 for validators, 58387999 for builders).
+// the EIP sets (2027595 for validators, 8768294 for builders).
 pub const VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS: SystemContract = SystemContract {
     address: H160([
-        0x49, 0x71, 0x2D, 0x0F, 0x0E, 0xB4, 0x92, 0x56, 0xE4, 0x52, 0x99, 0xF9, 0xB5, 0x0F, 0x1D,
-        0xF6, 0x08, 0x0A, 0x84, 0x83,
+        0x8B, 0x60, 0xB2, 0x23, 0xEE, 0xDA, 0xAF, 0xFD, 0x3D, 0x87, 0x79, 0x4C, 0x02, 0x33, 0xA8,
+        0xCB, 0x54, 0x0A, 0x84, 0x83,
     ]),
     name: "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
     active_since_fork: Hegota,
@@ -89,8 +89,8 @@ pub const VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS: SystemContract = 
 
 pub const BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS: SystemContract = SystemContract {
     address: H160([
-        0x63, 0x14, 0xE4, 0x99, 0x44, 0x50, 0x33, 0xFC, 0x9C, 0xD5, 0xFA, 0xCD, 0xDE, 0x35, 0x27,
-        0x5E, 0x55, 0x0B, 0x84, 0x83,
+        0xFD, 0xA7, 0xE1, 0xF2, 0x5B, 0x91, 0x42, 0xE1, 0xE4, 0xE3, 0xE2, 0xB0, 0x1C, 0xF8, 0xBE,
+        0x40, 0x62, 0x0B, 0x84, 0x83,
     ]),
     name: "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
     active_since_fork: Hegota,
@@ -189,11 +189,11 @@ mod tests {
         assert_eq!(hegota.len(), 9);
         assert!(hegota.iter().any(|contract| {
             contract.name == "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"
-                && contract.address == address("49712d0f0EB49256e45299F9b50F1Df6080A8483")
+                && contract.address == address("8b60B223EedAaffD3d87794C0233a8cB540a8483")
         }));
         assert!(hegota.iter().any(|contract| {
             contract.name == "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"
-                && contract.address == address("6314E499445033fc9Cd5facdde35275e550B8483")
+                && contract.address == address("fdA7E1f25B9142e1E4E3e2B01cF8Be40620b8483")
         }));
     }
 

@@ -90,6 +90,10 @@ use ethrex_soundness_tla::{
 use ethrex_storage::error::StoreError;
 use ethrex_trie::TrieError;
 use ethrex_vm::EvmError;
+use ethrex_vm::system_contracts::{
+    EXPIRY_VERIFIER_PREDEPLOY, HEGOTA_REQUEST_PREDEPLOYS, LEANXMSS_VERIFIER_ADDRESS,
+    SystemContract, system_contracts_for_fork,
+};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -949,6 +953,48 @@ fn protocol_constants_and_fingerprint_lock() {
         live_fingerprint, expected_fingerprint,
         "DRIFT DETECTED: protocol constant fingerprint changed!"
     );
+
+    // The EIP-8483 contracts, at the addresses of ethereum/EIPs f47b12ce, and what each one is
+    // to a Hegota block: the queues are system contracts and request predeploys, in the order
+    // of their system calls, and the leanXMSS verifier they call is neither.
+    const PQ_QUEUES: [&str; 2] = [
+        "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS 0x8b60b223eedaaffd3d87794c0233a8cb540a8483",
+        "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS 0xfda7e1f25b9142e1e4e3e2b01cf8be40620b8483",
+    ];
+    const OTHER_SYSTEM_CONTRACTS: [&str; 7] = [
+        "BEACON_ROOTS_ADDRESS 0x000f3df6d732807ef1319fb7b8bb8522d0beac02",
+        "HISTORY_STORAGE_ADDRESS 0x0000f90827f1c53a10cb7a02335b175320002935",
+        "DEPOSIT_CONTRACT_ADDRESS 0x00000000219ab540356cbb839cbe05303d7705fa",
+        "WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS 0x00000961ef480eb55e80d19ad83579a64c007002",
+        "CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS 0x0000bbddc7ce488642fb579f8b00f3a590007251",
+        "BUILDER_DEPOSIT_CONTRACT_ADDRESS 0x0000bff46984e3725691fa540a8c7589300d8282",
+        "BUILDER_EXIT_CONTRACT_ADDRESS 0x000064d678505ad48f8ccb093bc65613800e8282",
+    ];
+    let described = |contract: SystemContract| format!("{} {:#x}", contract.name, contract.address);
+    assert_eq!(
+        format!("{LEANXMSS_VERIFIER_ADDRESS:#x}"),
+        "0xf6cc809047689a1adf3cee4f53d6f1aa980c8483",
+        "DRIFT DETECTED: leanXMSS verifier address changed!"
+    );
+    assert_eq!(
+        HEGOTA_REQUEST_PREDEPLOYS.map(described),
+        PQ_QUEUES,
+        "DRIFT DETECTED: EIP-8483 request predeploys changed!"
+    );
+    let hegota: Vec<String> = system_contracts_for_fork(Fork::Hegota)
+        .map(described)
+        .collect();
+    assert_eq!(
+        hegota,
+        [&OTHER_SYSTEM_CONTRACTS[..], &PQ_QUEUES].concat(),
+        "DRIFT DETECTED: Hegota system contracts changed!"
+    );
+    for excluded in [LEANXMSS_VERIFIER_ADDRESS, EXPIRY_VERIFIER_PREDEPLOY.address] {
+        assert!(
+            system_contracts_for_fork(Fork::Hegota).all(|contract| contract.address != excluded),
+            "DRIFT DETECTED: {excluded:#x} is a Hegota system contract!"
+        );
+    }
 }
 
 // ============================================================================

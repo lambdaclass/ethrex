@@ -23,6 +23,7 @@ use ethrex_levm::{
     EVMConfig, Environment,
     constants::{SET_CODE_DELEGATION_BYTES, TX_BASE_COST},
     db::gen_db::GeneralizedDatabase,
+    precompiles::PrecompileMoves,
     tracing::LevmCallTracer,
     vm::{VM, VMType},
 };
@@ -292,4 +293,82 @@ fn test_delegation_code_format() {
     // Should contain the target address
     let extracted_addr = Address::from_slice(&code[3..23]);
     assert_eq!(extracted_addr, target, "Should contain target address");
+}
+
+/// EIP-7702: "When a precompile address is the target of a delegation, the retrieved code is
+/// considered empty". Neither the precompile nor the code its account may hold runs, for a
+/// transaction to the delegating account and for each opcode that calls it.
+#[test]
+fn a_delegation_to_a_precompile_runs_no_code_whatever_its_account_holds() {
+    let sender = Address::from_low_u64_be(0x1000);
+    let delegating = Address::from_low_u64_be(0x2000);
+    let caller = Address::from_low_u64_be(0x3000);
+    // SHA256, which returns 32 bytes for empty input.
+    let precompile = Address::from_low_u64_be(0x02);
+    // PUSH1 32, PUSH0, RETURN: 32 zero bytes, and memory to pay for.
+    let returns_a_word = Bytes::from_static(&[0x60, 0x20, 0x5f, 0xf3]);
+
+    // Calls `delegating` with `opcode`, without value or input, and returns whether the call
+    // succeeded and how many bytes it returned.
+    let calling = |opcode: u8| -> Bytes {
+        let zeros = if matches!(opcode, 0xf1 | 0xf2) { 5 } else { 4 };
+        let mut code = vec![0x5f; zeros];
+        code.push(0x73); // PUSH20 delegating
+        code.extend_from_slice(delegating.as_bytes());
+        code.extend_from_slice(&[0x61, 0xff, 0xff, opcode]); // PUSH2 0xffff, the call
+        code.extend_from_slice(&[0x5f, 0x52, 0x3d, 0x60, 0x20, 0x52]); // the two words
+        code.extend_from_slice(&[0x60, 0x40, 0x5f, 0xf3]); // RETURN(0, 64)
+        code.into()
+    };
+    let run = |fork, opcode: Option<u8>, precompile_code: Bytes, overridden: bool| {
+        let account = |balance: u64, code: Bytes| {
+            let code = Code::from_bytecode(code, &NativeCrypto);
+            Account::new(U256::from(balance), code, 0, FxHashMap::default())
+        };
+        let mut db = setup_db(FxHashMap::from_iter([
+            (sender, account(u64::MAX, Bytes::new())),
+            (delegating, account(0, create_delegation_code(precompile))),
+            (caller, account(0, opcode.map(calling).unwrap_or_default())),
+            (precompile, account(1, precompile_code)),
+        ]));
+        if overridden {
+            db.precompile_moves = Some(Arc::new(PrecompileMoves::from_parts([], [precompile])));
+        }
+        let gas_limit = 1_000_000;
+        let env = Environment {
+            config: EVMConfig::new(fork, EVMConfig::canonical_values(fork)),
+            ..create_environment(sender, gas_limit)
+        };
+        let to = opcode.map_or(delegating, |_| caller);
+        let tx = create_legacy_tx(0, gas_limit, to, U256::zero(), Bytes::new());
+        let tracer = LevmCallTracer::disabled();
+        let mut vm = VM::new(env, &mut db, &tx, tracer, VMType::L1, &NativeCrypto, None)
+            .expect("a valid transaction");
+        let report = vm.execute().expect("the transaction executes");
+        assert!(report.is_success(), "{fork:?}, {opcode:x?}: {report:?}");
+        (report.output, report.gas_used)
+    };
+    let words = |success: u8, returned: u8| {
+        let mut output = [0; 64];
+        (output[31], output[63]) = (success, returned);
+        Bytes::copy_from_slice(&output)
+    };
+
+    for fork in [Fork::Prague, Fork::Osaka, Fork::Amsterdam, Fork::Hegota] {
+        for opcode in [None, Some(0xf1), Some(0xf2), Some(0xf4), Some(0xfa)] {
+            let case = format!("{fork:?}, {opcode:x?}");
+            let without_code = run(fork, opcode, Bytes::new(), false);
+            let nothing_ran = opcode.map_or(Bytes::new(), |_| words(1, 0));
+            assert_eq!(without_code.0, nothing_ran, "{case}");
+            for code in [returns_a_word.clone(), create_delegation_code(caller)] {
+                assert_eq!(run(fork, opcode, code, false), without_code, "{case}");
+            }
+
+            // In a simulation whose state overrides include the address, it is no precompile,
+            // and its code runs.
+            let (output, _) = run(fork, opcode, returns_a_word.clone(), true);
+            let code_ran = opcode.map_or(Bytes::from_static(&[0; 32]), |_| words(1, 32));
+            assert_eq!(output, code_ran, "{case}");
+        }
+    }
 }

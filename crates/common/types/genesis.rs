@@ -4,7 +4,7 @@ use ethrex_crypto::{NativeCrypto, keccak::keccak_hash};
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_trie::Trie;
 use rkyv::{Archive, Deserialize as RDeserialize, Serialize as RSerialize};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     collections::{BTreeMap, HashMap},
     io::{BufReader, Error},
@@ -19,6 +19,7 @@ use super::{
 use crate::{
     constants::{DEFAULT_OMMERS_HASH, DEFAULT_REQUESTS_HASH, EMPTY_BLOCK_ACCESS_LIST_HASH},
     rkyv_utils,
+    serde_utils::renamed_field::RenamedField,
 };
 
 #[allow(unused)]
@@ -139,10 +140,10 @@ impl ForkBlobSchedule {
 }
 
 #[allow(unused)]
-#[derive(
-    Clone, Copy, Debug, Serialize, Deserialize, PartialEq, RSerialize, RDeserialize, Archive,
-)]
-#[serde(rename_all = "camelCase")]
+// `remote` makes the derived functions inherent ones, for the trait's `deserialize` to call.
+// The archive is that of `rkyv_utils::BlobScheduleLayout`.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", remote = "Self")]
 pub struct BlobSchedule {
     #[serde(default = "default_cancun_schedule")]
     pub cancun: ForkBlobSchedule,
@@ -162,6 +163,22 @@ pub struct BlobSchedule {
     pub bpo5: Option<ForkBlobSchedule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amsterdam: Option<ForkBlobSchedule>,
+    /// Read from `heze` and `bogota` too, as [`ChainConfig::hegota_time`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hegota: Option<ForkBlobSchedule>,
+}
+
+impl Serialize for BlobSchedule {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        BlobSchedule::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for BlobSchedule {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let aliases = &["heze", "bogota"];
+        BlobSchedule::deserialize(RenamedField::new(deserializer, "hegota", aliases))
+    }
 }
 
 impl Default for BlobSchedule {
@@ -176,6 +193,7 @@ impl Default for BlobSchedule {
             bpo4: None,
             bpo5: None,
             amsterdam: None,
+            hegota: None,
         }
     }
 }
@@ -233,7 +251,7 @@ fn default_bpo2_schedule() -> ForkBlobSchedule {
     RDeserialize,
     Archive,
 )]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", remote = "Self")]
 pub struct ChainConfig {
     /// Current chain identifier
     pub chain_id: u64,
@@ -281,13 +299,9 @@ pub struct ChainConfig {
     /// (Bogotá → Hegotá → Hezé). The ethereum-genesis-generator (6.0.5)
     /// currently emits `bogotaTime` regardless of which name kurtosis args
     /// use. Internal name stays `hegota_time` until upstream picks a final
-    /// name; this is purely a parsing alias.
-    #[serde(
-        alias = "hezeTime",
-        alias = "heze_time",
-        alias = "bogotaTime",
-        alias = "bogota_time"
-    )]
+    /// name; these are purely parsing aliases. A config with a time under two
+    /// of the names is rejected: upstream has Bogotá as a fork of its own after
+    /// Hezé, which activates EIP-8141, and ethrex does not have it.
     pub hegota_time: Option<u64>,
     pub lstar_time: Option<u64>,
 
@@ -307,6 +321,19 @@ pub struct ChainConfig {
 
     #[serde(default)]
     pub enable_verkle_at_genesis: bool,
+}
+
+impl Serialize for ChainConfig {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ChainConfig::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ChainConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let aliases = &["hezeTime", "heze_time", "bogotaTime", "bogota_time"];
+        ChainConfig::deserialize(RenamedField::new(deserializer, "hegotaTime", aliases))
+    }
 }
 
 lazy_static::lazy_static! {
@@ -552,16 +579,15 @@ impl ChainConfig {
         // Named forks (Osaka, Amsterdam, Hegotá, LStar) carry no blob params of their own
         // and inherit the latest activated BPO entry. A genesis that pins an entry for
         // Amsterdam anyway applies from the first of Amsterdam, Hegotá and LStar to
-        // activate.
+        // activate, and one that pins an entry for Hegotá from the first of the last two.
         //
         // The entry in force is the one activated last. BPO3 and later may come after
         // Amsterdam, as they do on the test forks since tests@v21.0.2, so a fixed
         // precedence between the two cannot work. Entries that activate at the same
-        // timestamp resolve in the order below, where BPO3 and later follow Amsterdam.
-        let amsterdam_time = [self.amsterdam_time, self.hegota_time, self.lstar_time]
-            .into_iter()
-            .flatten()
-            .min();
+        // timestamp resolve in the order below, where BPO3 and later follow Hegotá.
+        let first = |times: &[Option<u64>]| times.iter().copied().flatten().min();
+        let hegota_time = first(&[self.hegota_time, self.lstar_time]);
+        let amsterdam_time = first(&[self.amsterdam_time, hegota_time]);
         [
             (self.cancun_time, Some(self.blob_schedule.cancun)),
             (self.prague_time, Some(self.blob_schedule.prague)),
@@ -569,6 +595,7 @@ impl ChainConfig {
             (self.bpo1_time, Some(self.blob_schedule.bpo1)),
             (self.bpo2_time, Some(self.blob_schedule.bpo2)),
             (amsterdam_time, self.blob_schedule.amsterdam),
+            (hegota_time, self.blob_schedule.hegota),
             (self.bpo3_time, self.blob_schedule.bpo3),
             (self.bpo4_time, self.blob_schedule.bpo4),
             (self.bpo5_time, self.blob_schedule.bpo5),
@@ -1748,6 +1775,227 @@ mod tests {
             assert_eq!(cfg.fork(1_700_000_000), Fork::Hegota, "alias {key}");
             assert!(cfg.fork(1_699_999_999) < Fork::Hegota, "alias {key}");
         }
+    }
+
+    /// The names of `hegotaTime` on input.
+    const HEGOTA_TIME_NAMES: [&str; 5] = [
+        "hegotaTime",
+        "hezeTime",
+        "heze_time",
+        "bogotaTime",
+        "bogota_time",
+    ];
+
+    /// Reads the text of a config with `entries`, and the `Value` it parses to.
+    fn config_with(entries: &[(&str, &str)]) -> [Result<ChainConfig, serde_json::Error>; 2] {
+        let entries: String = entries
+            .iter()
+            .map(|(name, value)| format!(r#""{name}": {value}, "#))
+            .collect();
+        let address = Address::zero();
+        let json =
+            format!(r#"{{{entries}"chainId": 1, "depositContractAddress": "{address:#x}"}}"#);
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        [serde_json::from_str(&json), serde_json::from_value(value)]
+    }
+
+    /// Geth-style genesis files write `null` for a fork that is not scheduled, so a name with
+    /// `null` is as good as absent, before or after the name that has the time.
+    #[test]
+    fn hegota_time_is_the_one_time_among_its_names() {
+        let all_null = HEGOTA_TIME_NAMES.map(|name| (name, "null"));
+        for entries in [&[][..], &all_null[..1], &all_null[1..4], &all_null] {
+            for config in config_with(entries) {
+                assert_eq!(config.unwrap().hegota_time, None, "{entries:?}");
+            }
+        }
+        for time in [0, 15_000, u64::MAX] {
+            let text = time.to_string();
+            for with_time in 0..HEGOTA_TIME_NAMES.len() {
+                let mut entries = all_null;
+                entries[with_time].1 = &text;
+                for entries in [&entries[..], &entries[with_time..=with_time]] {
+                    for config in config_with(entries) {
+                        assert_eq!(config.unwrap().hegota_time, Some(time), "{entries:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Two times are rejected even if they agree: upstream, Heze and Bogota are two forks, and
+    /// a chain with both does not run on Heze's rules alone.
+    #[test]
+    fn two_hegota_times_are_rejected() {
+        for (i, first) in HEGOTA_TIME_NAMES.into_iter().enumerate() {
+            for second in &HEGOTA_TIME_NAMES[i + 1..] {
+                for (time, other) in [("0", "15000"), ("0", "0"), ("200", "100")] {
+                    let entries = [(first, time), ("lstarTime", "null"), (second, other)];
+                    // A parsed `Value` holds its keys in an order of its own.
+                    for config in config_with(&entries) {
+                        let error = config.expect_err("two times").to_string();
+                        for name in [first, second] {
+                            assert!(error.contains(&format!("`{name}`")), "{error}");
+                        }
+                        assert!(error.contains("both have a value"), "{error}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The other names change neither what a wrong value for the field is, nor how the rest
+    /// of the config is read.
+    #[test]
+    fn a_config_with_a_wrong_field_is_rejected() {
+        for (entry, expected) in [
+            (
+                ("hezeTime", r#""0x10""#),
+                "`hegotaTime`: invalid type: string",
+            ),
+            (("hezeTime", "-1"), "`hegotaTime`: invalid value"),
+            (("hezeTime", "1.5"), "`hegotaTime`: invalid type"),
+            (("osakaTime", r#""0x10""#), "invalid type: string"),
+            (("chainId", "2"), "duplicate field `chainId`"),
+        ] {
+            let [from_text, _] = config_with(&[entry]);
+            let error = from_text.expect_err("a wrong field").to_string();
+            assert!(error.contains(expected), "{entry:?}: {error}");
+        }
+        let error = serde_json::from_str::<ChainConfig>("[]").unwrap_err();
+        assert!(error.to_string().contains("struct ChainConfig"), "{error}");
+        let error = serde_json::from_str::<ChainConfig>("{}").unwrap_err();
+        assert!(
+            error.to_string().contains("missing field `chainId`"),
+            "{error}"
+        );
+    }
+
+    /// What [`config_with_distinct_fields`] was written as before `hegotaTime` and
+    /// `blobSchedule` were read with their other names. Stored configs, `admin_nodeInfo` and
+    /// `debug_chainConfig` have this form.
+    const JSON_OF_DISTINCT_FIELDS: &str = "\
+        {\"chainId\":257,\"homesteadBlock\":513,\"daoForkBlock\":514,\"daoForkSupport\":true,\
+        \"eip150Block\":515,\"eip155Block\":516,\"eip158Block\":517,\"byzantiumBlock\":518,\
+        \"constantinopleBlock\":519,\"petersburgBlock\":520,\"istanbulBlock\":521,\
+        \"muirGlacierBlock\":522,\"berlinBlock\":523,\"londonBlock\":524,\"arrowGlacierBlock\":525,\
+        \"grayGlacierBlock\":526,\"mergeNetsplitBlock\":527,\"shanghaiTime\":769,\"cancunTime\":770,\
+        \"pragueTime\":771,\"verkleTime\":null,\"osakaTime\":772,\"bpo1Time\":773,\"bpo2Time\":774,\
+        \"bpo3Time\":null,\"bpo4Time\":null,\"bpo5Time\":null,\"amsterdamTime\":775,\"hegotaTime\":null,\
+        \"lstarTime\":null,\"terminalTotalDifficulty\":\"0xc70d808a128d7380000\",\
+        \"terminalTotalDifficultyPassed\":true,\
+        \"blobSchedule\":{\"cancun\":{\"baseFeeUpdateFraction\":3338477,\"max\":6,\"target\":3},\
+        \"prague\":{\"baseFeeUpdateFraction\":5007716,\"max\":9,\"target\":6},\
+        \"osaka\":{\"baseFeeUpdateFraction\":5007716,\"max\":9,\"target\":6},\
+        \"bpo1\":{\"baseFeeUpdateFraction\":8346193,\"max\":15,\"target\":10},\
+        \"bpo2\":{\"baseFeeUpdateFraction\":11684671,\"max\":21,\"target\":14},\
+        \"bpo3\":{\"baseFeeUpdateFraction\":1027,\"max\":1026,\"target\":1025}},\
+        \"depositContractAddress\":\"0xdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdc\",\
+        \"enableVerkleAtGenesis\":true}";
+
+    #[test]
+    fn a_config_keeps_its_json_form() {
+        let mut config = config_with_distinct_fields();
+        assert_eq!(
+            serde_json::to_string(&config).unwrap(),
+            JSON_OF_DISTINCT_FIELDS
+        );
+        assert_eq!(
+            serde_json::from_str::<ChainConfig>(JSON_OF_DISTINCT_FIELDS).unwrap(),
+            config
+        );
+
+        // A Hegota time and blob schedule are written under those names only.
+        let schedule = default_bpo2_schedule();
+        config.hegota_time = Some(0x0308);
+        config.blob_schedule.hegota = Some(schedule);
+        let json = serde_json::to_value(config).unwrap();
+        assert_eq!(json["hegotaTime"], 0x0308);
+        assert_eq!(
+            json["blobSchedule"]["hegota"],
+            serde_json::to_value(schedule).unwrap()
+        );
+        for other_name in ["hezeTime", "heze_time", "bogotaTime", "bogota_time"] {
+            assert_eq!(json.get(other_name), None);
+        }
+        assert_eq!(serde_json::from_value::<ChainConfig>(json).unwrap(), config);
+    }
+
+    #[test]
+    fn a_blob_schedule_reads_the_hegota_entry_under_any_of_its_names() {
+        let read = |entries: &str| serde_json::from_str::<BlobSchedule>(&format!("{{{entries}}}"));
+        let entry = r#"{"target": 20, "max": 30, "baseFeeUpdateFraction": 123}"#;
+        let hegota = ForkBlobSchedule {
+            target: 20,
+            max: 30,
+            base_fee_update_fraction: 123,
+        };
+        for entries in ["", r#""heze": null"#, r#""hegota": null, "heze": null"#] {
+            assert_eq!(read(entries).unwrap(), BlobSchedule::default(), "{entries}");
+        }
+        for name in ["hegota", "heze", "bogota"] {
+            let schedule = read(&format!(r#""{name}": {entry}"#)).unwrap();
+            assert_eq!(schedule.hegota, Some(hegota), "{name}");
+            assert_eq!(schedule.amsterdam, None, "{name}");
+        }
+        let one_value = format!(r#""hegota": null, "heze": {entry}, "bogota": null"#);
+        assert_eq!(read(&one_value).unwrap().hegota, Some(hegota));
+        for (first, second) in [("heze", "bogota"), ("hegota", "heze"), ("bogota", "hegota")] {
+            let two_values = format!(r#""{first}": {entry}, "{second}": {entry}"#);
+            let error = read(&two_values).expect_err("two entries").to_string();
+            let expected = format!("`{first}` and `{second}` both have a value");
+            assert!(error.contains(&expected), "{error}");
+        }
+    }
+
+    /// A Hegota entry takes over from any earlier one when Hegota activates, or LStar without
+    /// it, and gives way to BPO3 and later from the same timestamp on. Without the entry the
+    /// one in force before the fork stays.
+    #[test]
+    fn a_hegota_blob_entry_applies_from_the_fork_on() {
+        let blobs = |target| ForkBlobSchedule {
+            target,
+            max: target + 10,
+            base_fee_update_fraction: 1_000,
+        };
+        let (amsterdam, hegota, bpo3) = (blobs(16), blobs(18), blobs(20));
+        let mut config = ChainConfig {
+            osaka_time: Some(0),
+            bpo1_time: Some(0),
+            bpo2_time: Some(50),
+            amsterdam_time: Some(100),
+            hegota_time: Some(200),
+            ..Default::default()
+        };
+        let at = |config: &ChainConfig, time| config.get_fork_blob_schedule(time).unwrap();
+
+        // EIP-7892: a named fork without an entry inherits the one in force.
+        assert_eq!(at(&config, 200), default_bpo2_schedule());
+        config.blob_schedule.amsterdam = Some(amsterdam);
+        assert_eq!(at(&config, 199), amsterdam);
+        assert_eq!(at(&config, 200), amsterdam);
+
+        config.blob_schedule.hegota = Some(hegota);
+        assert_eq!(at(&config, 199), amsterdam);
+        assert_eq!(at(&config, 200), hegota);
+        assert_eq!(
+            config.get_blob_schedule_for_fork(Fork::Hegota),
+            Some(hegota)
+        );
+
+        config.blob_schedule.bpo3 = Some(bpo3);
+        for (bpo3_time, before) in [(200, amsterdam), (300, hegota)] {
+            config.bpo3_time = Some(bpo3_time);
+            assert_eq!(at(&config, bpo3_time - 1), before);
+            assert_eq!(at(&config, bpo3_time), bpo3);
+        }
+
+        config.bpo3_time = None;
+        config.hegota_time = None;
+        assert_eq!(at(&config, 1_000), amsterdam);
+        config.lstar_time = Some(400);
+        assert_eq!(at(&config, 399), amsterdam);
+        assert_eq!(at(&config, 400), hegota);
     }
 
     #[test]

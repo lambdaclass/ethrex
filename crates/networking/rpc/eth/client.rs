@@ -500,15 +500,173 @@ mod tests {
 
         let hegota = eth_config(Some(0)).await;
         expected["VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"] =
-            "0x49712d0f0eb49256e45299f9b50f1df6080a8483".into();
+            "0x8b60b223eedaaffd3d87794c0233a8cb540a8483".into();
         expected["BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"] =
-            "0x6314e499445033fc9cd5facdde35275e550b8483".into();
+            "0xfda7e1f25b9142e1e4e3e2b01cf8be40620b8483".into();
         assert_eq!(
             expected.as_object().map(|contracts| contracts.len()),
             Some(9)
         );
         assert_eq!(hegota["systemContracts"], expected);
         assert_eq!(hegota["precompiles"], amsterdam["precompiles"]);
+    }
+
+    /// `eth_config` at a head with `timestamp`, on Hoodi's genesis state with the forks and
+    /// blob schedules of `HoodiWithHeze` in execution-specs tests-heze-devnet@v4.1.0
+    /// (`execute/eth_config/tests/test_execute_eth_config.py`) and `heze` as Heze's entry,
+    /// if any.
+    async fn hoodi_with_heze_config(timestamp: u64, heze: Option<Value>) -> Value {
+        let mut genesis: Value = serde_json::from_str(include_str!(
+            "../../../../cmd/ethrex/networks/hoodi/genesis.json"
+        ))
+        .expect("parse Hoodi's genesis");
+        let config = genesis["config"].as_object_mut().expect("a config");
+        assert_eq!(config["chainId"], 0x88bb0);
+        config.retain(|name, _| !name.starts_with("bpo"));
+        for (name, value) in [
+            ("cancunTime", 0),
+            ("pragueTime", 1742999832),
+            ("osakaTime", 1753477608),
+            ("amsterdamTime", 1753575912),
+            ("hezeTime", 1753674216),
+        ] {
+            config.insert(name.to_owned(), value.into());
+        }
+        let blobs = |target: u64, max: u64, update_fraction: u64| {
+            serde_json::json!({
+                "target": target, "max": max, "baseFeeUpdateFraction": update_fraction
+            })
+        };
+        config["blobSchedule"] = serde_json::json!({
+            "cancun": blobs(3, 6, 3338477),
+            "prague": blobs(6, 9, 5007716),
+            "osaka": blobs(9, 12, 5007716),
+            "amsterdam": blobs(9, 12, 5007716),
+        });
+        if let Some(heze) = heze {
+            config["blobSchedule"]["heze"] = heze;
+        }
+        let genesis: ethrex_common::types::Genesis =
+            serde_json::from_value(genesis).expect("a genesis");
+
+        let mut storage = ethrex_storage::Store::new("", ethrex_storage::EngineType::InMemory)
+            .expect("in-memory store");
+        storage
+            .add_initial_state(genesis)
+            .await
+            .expect("add the genesis state");
+        let genesis_header = storage.get_latest_block_header();
+        assert_eq!(
+            format!("{:#x}", genesis_header.hash()),
+            "0xbbe312868b376a3001692a646dd2d7d1e4406380dfd86b98aa8a34d1557c971b"
+        );
+        let header = BlockHeader {
+            number: 1,
+            parent_hash: genesis_header.hash(),
+            state_root: genesis_header.state_root,
+            timestamp,
+            ..Default::default()
+        };
+        let hash = header.hash();
+        let block = ethrex_common::types::Block::new(header, Default::default());
+        storage.add_block(block).await.expect("store the head");
+        storage
+            .forkchoice_update(vec![(1, hash)], 1, hash, None, None)
+            .await
+            .expect("make it canonical");
+        let context = context_without_p2p(storage);
+        Config.handle((*context).clone()).await.expect("eth_config")
+    }
+
+    /// The answers that `test_execute_eth_config.py` expects of a client on `HoodiWithHeze`,
+    /// before and after Heze. `expected_heze` is its `EXPECTED_HEZE`, copied: its fork id and
+    /// addresses come from the specification, not from this code.
+    #[tokio::test]
+    async fn eth_config_matches_the_specification_around_heze() {
+        let expected_heze = serde_json::json!({
+            "activationTime": 1753674216,
+            "blobSchedule": {
+                "baseFeeUpdateFraction": 5007716,
+                "max": 12,
+                "target": 9
+            },
+            "chainId": "0x88bb0",
+            "forkId": "0xbebdd3a1",
+            "precompiles": {
+                "BLAKE2F": "0x0000000000000000000000000000000000000009",
+                "BLS12_G1ADD": "0x000000000000000000000000000000000000000b",
+                "BLS12_G1MSM": "0x000000000000000000000000000000000000000c",
+                "BLS12_G2ADD": "0x000000000000000000000000000000000000000d",
+                "BLS12_G2MSM": "0x000000000000000000000000000000000000000e",
+                "BLS12_MAP_FP2_TO_G2": "0x0000000000000000000000000000000000000011",
+                "BLS12_MAP_FP_TO_G1": "0x0000000000000000000000000000000000000010",
+                "BLS12_PAIRING_CHECK": "0x000000000000000000000000000000000000000f",
+                "BN254_ADD": "0x0000000000000000000000000000000000000006",
+                "BN254_MUL": "0x0000000000000000000000000000000000000007",
+                "BN254_PAIRING": "0x0000000000000000000000000000000000000008",
+                "ECREC": "0x0000000000000000000000000000000000000001",
+                "ID": "0x0000000000000000000000000000000000000004",
+                "KZG_POINT_EVALUATION": "0x000000000000000000000000000000000000000a",
+                "MODEXP": "0x0000000000000000000000000000000000000005",
+                "P256VERIFY": "0x0000000000000000000000000000000000000100",
+                "RIPEMD160": "0x0000000000000000000000000000000000000003",
+                "SHA256": "0x0000000000000000000000000000000000000002"
+            },
+            "systemContracts": {
+                "BEACON_ROOTS_ADDRESS": "0x000f3df6d732807ef1319fb7b8bb8522d0beac02",
+                "BUILDER_DEPOSIT_CONTRACT_ADDRESS": "0x0000bff46984e3725691fa540a8c7589300d8282",
+                "BUILDER_EXIT_CONTRACT_ADDRESS": "0x000064d678505ad48f8ccb093bc65613800e8282",
+                "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS":
+                    "0xfda7e1f25b9142e1e4e3e2b01cf8be40620b8483",
+                "CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS":
+                    "0x0000bbddc7ce488642fb579f8b00f3a590007251",
+                "DEPOSIT_CONTRACT_ADDRESS": "0x00000000219ab540356cbb839cbe05303d7705fa",
+                "HISTORY_STORAGE_ADDRESS": "0x0000f90827f1c53a10cb7a02335b175320002935",
+                "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS":
+                    "0x8b60b223eedaaffd3d87794c0233a8cb540a8483",
+                "WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS":
+                    "0x00000961ef480eb55e80d19ad83579a64c007002"
+            }
+        });
+        // `EXPECTED_AMSTERDAM` is the same but for these.
+        let mut expected_amsterdam = expected_heze.clone();
+        expected_amsterdam["activationTime"] = 1753575912.into();
+        expected_amsterdam["forkId"] = "0x9d7b6bfb".into();
+        let contracts = expected_amsterdam["systemContracts"]
+            .as_object_mut()
+            .expect("an object");
+        contracts.retain(|name, _| !name.contains("PQ_REGISTRATION"));
+        assert_eq!(contracts.len(), 7);
+
+        let in_the_specification = expected_heze["blobSchedule"].clone();
+        let another =
+            serde_json::json!({"baseFeeUpdateFraction": 5007717, "max": 15, "target": 10});
+        for (heze_entry, in_force) in [
+            (Some(in_the_specification.clone()), &in_the_specification),
+            // Without an entry, Heze inherits Amsterdam's (EIP-7892).
+            (None, &in_the_specification),
+            (Some(Value::Null), &in_the_specification),
+            (Some(another.clone()), &another),
+        ] {
+            let mut heze = expected_heze.clone();
+            heze["blobSchedule"] = in_force.clone();
+            for timestamp in [1753575912, 1753674215] {
+                assert_eq!(
+                    hoodi_with_heze_config(timestamp, heze_entry.clone()).await,
+                    serde_json::json!({
+                        "current": expected_amsterdam, "next": heze, "last": heze
+                    }),
+                    "at {timestamp} with {heze_entry:?}"
+                );
+            }
+            for timestamp in [1753674216, 1753674217] {
+                assert_eq!(
+                    hoodi_with_heze_config(timestamp, heze_entry.clone()).await,
+                    serde_json::json!({"current": heze, "next": null, "last": null}),
+                    "at {timestamp} with {heze_entry:?}"
+                );
+            }
+        }
     }
 
     /// The snap-sync pivot reads the forkchoice head under a lock; `eth_syncing` must

@@ -150,16 +150,17 @@ mod tests {
     use super::*;
 
     /// `hezeTime` and `bogotaTime` are names of `hegotaTime` on input only: a genesis read
-    /// with either is written with `hegotaTime`.
+    /// with either, the other `null`, is written with `hegotaTime`.
     #[test]
     fn a_genesis_with_an_upstream_name_of_hegota_can_be_written() {
-        for name in ["hezeTime", "bogotaTime"] {
+        for (name, other) in [("hezeTime", "bogotaTime"), ("bogotaTime", "hezeTime")] {
             let mut json: Value =
                 serde_json::from_str(include_str!("../../fixtures/genesis/l1-hegota.json"))
                     .expect("parse the genesis");
             let config = json["config"].as_object_mut().expect("a config");
             let time = config.remove("hegotaTime").expect("the fork's time");
             config.insert(name.to_owned(), time.clone());
+            config.insert(other.to_owned(), Value::Null);
             let genesis: Genesis = serde_json::from_value(json).expect("a genesis");
 
             let Ok(Value::Object(written)) = serde_json::to_value(&genesis) else {
@@ -167,7 +168,7 @@ mod tests {
             };
             let sorted = sort_config(&written).expect("every key is known");
             assert_eq!(sorted.get("hegotaTime"), Some(&time), "{name}");
-            assert_eq!(sorted.get(name), None);
+            assert_eq!((sorted.get(name), sorted.get(other)), (None, None));
         }
     }
 }

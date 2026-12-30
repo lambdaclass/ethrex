@@ -54,6 +54,113 @@ fn quantity_digits(text: &str) -> Option<&str> {
     (canonical && digits.bytes().all(|digit| digit.is_ascii_hexdigit())).then_some(digits)
 }
 
+/// Reads a struct one of whose optional fields has other names on input.
+///
+/// A name with `null` counts as absent, so an input may hold several of the names as long as
+/// at most one has a value. Two names with a value are an error even when the values agree,
+/// as they are different things to whoever wrote both.
+pub mod renamed_field {
+    use super::*;
+    use serde::{
+        de::{DeserializeSeed, IntoDeserializer, MapAccess, Visitor},
+        forward_to_deserialize_any,
+    };
+    use serde_json::Value;
+
+    /// The deserializer of the struct, and its visitor and map while it is read.
+    pub struct RenamedField<T> {
+        inner: T,
+        /// The name the struct declares.
+        name: &'static str,
+        /// The other names, which are read as `name`.
+        aliases: &'static [&'static str],
+        /// The one of the names that has a value, once found.
+        used: Option<String>,
+        /// Its value, until the struct reads it.
+        value: Option<Value>,
+    }
+
+    impl<T> RenamedField<T> {
+        pub fn new(inner: T, name: &'static str, aliases: &'static [&'static str]) -> Self {
+            Self {
+                inner,
+                name,
+                aliases,
+                used: None,
+                value: None,
+            }
+        }
+    }
+
+    impl<'de, D: Deserializer<'de>> Deserializer<'de> for RenamedField<D> {
+        type Error = D::Error;
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+            let visitor = RenamedField::new(visitor, self.name, self.aliases);
+            self.inner.deserialize_map(visitor)
+        }
+
+        forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+            option unit unit_struct newtype_struct seq tuple tuple_struct map struct enum
+            identifier ignored_any
+        }
+    }
+
+    impl<'de, V: Visitor<'de>> Visitor<'de> for RenamedField<V> {
+        type Value = V::Value;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            self.inner.expecting(formatter)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<V::Value, A::Error> {
+            let map = RenamedField::new(map, self.name, self.aliases);
+            self.inner.visit_map(map)
+        }
+    }
+
+    impl<'de, A: MapAccess<'de>> MapAccess<'de> for RenamedField<A> {
+        type Error = A::Error;
+
+        fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, A::Error>
+        where
+            K: DeserializeSeed<'de>,
+        {
+            while let Some(key) = self.inner.next_key::<String>()? {
+                if key != self.name && !self.aliases.contains(&key.as_str()) {
+                    return seed.deserialize(key.into_deserializer()).map(Some);
+                }
+                let Some(value) = self.inner.next_value::<Option<Value>>()? else {
+                    continue;
+                };
+                if let Some(used) = &self.used {
+                    return Err(Error::custom(format!(
+                        "`{used}` and `{key}` both have a value, and both name `{}`",
+                        self.name
+                    )));
+                }
+                self.used = Some(key);
+                self.value = Some(value);
+                return seed.deserialize(self.name.into_deserializer()).map(Some);
+            }
+            Ok(None)
+        }
+
+        fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, A::Error>
+        where
+            V: DeserializeSeed<'de>,
+        {
+            match self.value.take() {
+                Some(value) => seed
+                    .deserialize(value)
+                    .map_err(|error| Error::custom(format!("`{}`: {error}", self.name))),
+                None => self.inner.next_value_seed(seed),
+            }
+        }
+    }
+}
+
 pub mod u256 {
     use super::*;
     use ethereum_types::U256;

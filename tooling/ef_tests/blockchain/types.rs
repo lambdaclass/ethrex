@@ -107,9 +107,10 @@ pub struct BlobSchedule {
     #[serde(rename = "BPO5")]
     pub bpo5: Option<ForkBlobSchedule>,
     pub amsterdam: Option<ForkBlobSchedule>,
+    /// The fixtures' `Heze` is ethrex's Hegota.
+    pub heze: Option<ForkBlobSchedule>,
     /// The test-only BPO fork after Amsterdam or Heze, which runs in the BPO3 slot. A
-    /// fixture names only one of the four. A fixture of a Heze network has a `Heze` entry
-    /// too, which is not read: that fork keeps the blob parameters in force before it.
+    /// fixture names only one of the four.
     #[serde(
         rename = "AmsterdamBPOIncrease",
         alias = "AmsterdamBPODecrease",
@@ -148,6 +149,9 @@ impl From<BlobSchedule> for ethrex_common::types::BlobSchedule {
         }
         if let Some(amsterdam_schedule) = val.amsterdam {
             blob_schedule.amsterdam = Some(amsterdam_schedule.into())
+        }
+        if let Some(heze_schedule) = val.heze {
+            blob_schedule.hegota = Some(heze_schedule.into())
         }
         if let Some(last_bpo_schedule) = val.last_bpo {
             blob_schedule.bpo3 = Some(last_bpo_schedule.into())

@@ -254,12 +254,13 @@ mod tests {
     }
 
     /// The rules and the blob maximum at `timestamp` of the chain a fixture of `network`
-    /// runs on, with the blob schedule such a fixture carries.
+    /// runs on, with the blob schedule such a fixture carries but for `Heze`, whose entry has
+    /// the values of `Amsterdam` in the fixtures: with others, the result shows which is read.
     fn rules_and_max_blobs(network: &str, timestamp: u64) -> (CoreFork, u32) {
         let fork: Fork = serde_json::from_value(network.into()).expect("a known network");
         assert!(fork >= Fork::Amsterdam, "{network} has access lists");
         let mut schedule = serde_json::json!({
-            "BPO2": blobs("0x15"), "Amsterdam": blobs("0x15"), "Heze": blobs("0x15"),
+            "BPO2": blobs("0x15"), "Amsterdam": blobs("0x15"), "Heze": blobs("0x18"),
         });
         if network.contains("BPOIncrease") {
             schedule["HezeBPOIncrease"] = blobs("0x20");
@@ -278,11 +279,11 @@ mod tests {
     #[test]
     fn heze_networks_run_hegota_rules_with_their_blob_schedule() {
         for (network, before, from_15k) in [
-            ("Heze", (CoreFork::Hegota, 21), (CoreFork::Hegota, 21)),
+            ("Heze", (CoreFork::Hegota, 24), (CoreFork::Hegota, 24)),
             (
                 "AmsterdamToHezeAtTime15k",
                 (CoreFork::Amsterdam, 21),
-                (CoreFork::Hegota, 21),
+                (CoreFork::Hegota, 24),
             ),
             (
                 "HezeBPOIncrease",
@@ -296,12 +297,12 @@ mod tests {
             ),
             (
                 "HezeToBPOIncreaseAtTime15k",
-                (CoreFork::Hegota, 21),
+                (CoreFork::Hegota, 24),
                 (CoreFork::Hegota, 32),
             ),
             (
                 "HezeToBPODecreaseAtTime15k",
-                (CoreFork::Hegota, 21),
+                (CoreFork::Hegota, 24),
                 (CoreFork::Hegota, 14),
             ),
         ] {

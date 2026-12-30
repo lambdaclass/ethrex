@@ -58,8 +58,9 @@ fn config(bpo1_time: Option<u64>, bpo2_time: Option<u64>) -> ChainConfig {
     }
 }
 
-/// The header of a child, with the fields that Prague requires.
-fn child(timestamp: u64, excess_blob_gas: u64) -> BlockHeader {
+/// The header of a child, with the fields that its fork requires, Prague or later.
+fn child(config: &ChainConfig, timestamp: u64, excess_blob_gas: u64) -> BlockHeader {
+    let is_amsterdam = config.is_amsterdam_activated(timestamp);
     BlockHeader {
         number: 2,
         timestamp,
@@ -67,6 +68,8 @@ fn child(timestamp: u64, excess_blob_gas: u64) -> BlockHeader {
         excess_blob_gas: Some(excess_blob_gas),
         parent_beacon_block_root: Some(H256::zero()),
         requests_hash: Some(H256::zero()),
+        block_access_list_hash: is_amsterdam.then(H256::zero),
+        slot_number: is_amsterdam.then_some(2),
         ..Default::default()
     }
 }
@@ -111,11 +114,15 @@ fn check(
             let excess = calc_excess_blob_gas(&parent, schedule, config.fork(timestamp));
             assert_eq!(excess, Some(expected), "at {timestamp}");
 
-            validate_prague_header_fields(&child(timestamp, expected), &parent, &config)
+            validate_prague_header_fields(&child(&config, timestamp, expected), &parent, &config)
                 .expect("the header has the right excess blob gas");
             assert!(
                 matches!(
-                    validate_prague_header_fields(&child(timestamp, other), &parent, &config),
+                    validate_prague_header_fields(
+                        &child(&config, timestamp, other),
+                        &parent,
+                        &config
+                    ),
                     Err(InvalidBlockHeaderError::ExcessBlobGasIncorrect)
                 ),
                 "at {timestamp}: the excess blob gas of the other schedule is rejected"
@@ -151,29 +158,40 @@ fn osaka_to_bpo1() {
     );
 }
 
+/// Vectors of a change from the schedule of BPO1 to that of BPO2.
+const BPO1_TO_BPO2: [Vector; 2] = [
+    // Under the reserve price from the activation on.
+    Vector {
+        parent_excess_blob_gas: 6_116_684,
+        parent_blob_gas_used: 1_310_720,
+        parent_base_fee_per_gas: 17,
+        before: 6_116_684,
+        after: 6_553_590,
+    },
+    // At the reserve price, which is not under it.
+    Vector {
+        parent_excess_blob_gas: 9_175_040,
+        parent_blob_gas_used: 1_966_080,
+        parent_base_fee_per_gas: 32,
+        before: 9_830_400,
+        after: 9_306_112,
+    },
+];
+
 #[test]
 fn bpo1_to_bpo2() {
-    check(
-        config(Some(0), Some(ACTIVATION)),
-        BPO1,
-        BPO2,
-        &[
-            // Under the reserve price from the activation on.
-            Vector {
-                parent_excess_blob_gas: 6_116_684,
-                parent_blob_gas_used: 1_310_720,
-                parent_base_fee_per_gas: 17,
-                before: 6_116_684,
-                after: 6_553_590,
-            },
-            // At the reserve price, which is not under it.
-            Vector {
-                parent_excess_blob_gas: 9_175_040,
-                parent_blob_gas_used: 1_966_080,
-                parent_base_fee_per_gas: 32,
-                before: 9_830_400,
-                after: 9_306_112,
-            },
-        ],
-    );
+    check(config(Some(0), Some(ACTIVATION)), BPO1, BPO2, &BPO1_TO_BPO2);
+}
+
+/// Amsterdam and Hegota with entries of their own, as a genesis may pin them.
+#[test]
+fn amsterdam_to_hegota() {
+    let mut config = ChainConfig {
+        amsterdam_time: Some(0),
+        hegota_time: Some(ACTIVATION),
+        ..config(Some(0), Some(0))
+    };
+    config.blob_schedule.amsterdam = Some(BPO1);
+    config.blob_schedule.hegota = Some(BPO2);
+    check(config, BPO1, BPO2, &BPO1_TO_BPO2);
 }

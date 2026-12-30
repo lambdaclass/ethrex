@@ -11,7 +11,8 @@ use crate::{
         cold_account_access_cost, floor_tokens_in_access_list, total_cost_floor_per_token,
         tx_base_cost,
     },
-    vm::{Substate, VM},
+    precompiles::is_precompile_with_moves,
+    vm::{Substate, VM, VMType},
 };
 use ExceptionalHalt::OutOfGas;
 use bytes::Bytes;
@@ -747,15 +748,17 @@ fn eip7702_recover_address_inner(
 /// - `is_delegated`: True if account is a delegated account.
 /// - `eip7702_cost`: Cost of accessing the delegated account (if any)
 /// - `code_address`: Code address (if delegated, returns the delegated address)
-/// - `code`: Bytecode of the code_address, what the EVM will execute.
+/// - `code`: Bytecode of the code_address, what the EVM will execute. A delegation to a precompile
+///   runs none, whatever code the precompile's account holds.
 pub fn eip7702_get_code(
     db: &mut GeneralizedDatabase,
     accrued_substate: &mut Substate,
     address: Address,
     fork: Fork,
+    vm_type: VMType,
 ) -> Result<(bool, u64, Address, Code), VMError> {
     let (is_delegation, cost, code_address, bytecode) =
-        eip7702_get_code_opt(db, accrued_substate, address, fork)?;
+        eip7702_get_code_opt(db, accrued_substate, address, fork, vm_type)?;
     Ok((
         is_delegation,
         cost,
@@ -772,8 +775,9 @@ pub(crate) fn eip7702_get_code_opt(
     accrued_substate: &mut Substate,
     address: Address,
     fork: Fork,
+    vm_type: VMType,
 ) -> Result<(bool, u64, Address, Option<Code>), VMError> {
-    eip7702_get_code_opt_with_code_hash(db, accrued_substate, address, fork, None)
+    eip7702_get_code_opt_with_code_hash(db, accrued_substate, address, fork, vm_type, None)
 }
 
 /// Like [`eip7702_get_code_opt`], accepting an optional pre-fetched `code_hash` for `address`
@@ -784,6 +788,7 @@ pub(crate) fn eip7702_get_code_opt_with_code_hash(
     accrued_substate: &mut Substate,
     address: Address,
     fork: Fork,
+    vm_type: VMType,
     prefetched_code_hash: Option<H256>,
 ) -> Result<(bool, u64, Address, Option<Code>), VMError> {
     let (bytecode, delegation) = match prefetched_code_hash {
@@ -802,12 +807,15 @@ pub(crate) fn eip7702_get_code_opt_with_code_hash(
         None
     } else {
         let auth_code_hash = auth_account.info.code_hash;
-        let code = db.get_code(auth_code_hash)?;
-        if code.is_empty() {
-            None
-        } else {
-            Some(code.clone())
-        }
+        let code = db.get_code(auth_code_hash)?.clone();
+        let runs_code = !code.is_empty()
+            && !is_precompile_with_moves(
+                &auth_address,
+                fork,
+                vm_type,
+                db.precompile_moves.as_deref(),
+            );
+        runs_code.then_some(code)
     };
 
     Ok((true, access_cost, auth_address, authorized_bytecode))

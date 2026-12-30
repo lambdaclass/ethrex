@@ -12,6 +12,8 @@ use std::{
     hash::{Hash, Hasher},
 };
 
+use crate::types::{BlobSchedule, ForkBlobSchedule};
+
 // Re-export H256Wrapper from ethrex-trie to avoid duplication
 pub use ethrex_trie::rkyv_utils::H256Wrapper;
 
@@ -107,6 +109,122 @@ where
                 Some(U256(words.get().map(|word| word.to_native())))
             }
         })
+    }
+}
+
+/// What a [`BlobSchedule`] is archived as: the layout it had before its `hegota` entry, which
+/// prover inputs a rollup store may still hold were written with. Without that entry the bytes
+/// are the same as then, so archives from before and after it read the same way.
+#[derive(Archive, Serialize, Deserialize)]
+pub struct BlobScheduleLayout {
+    cancun: ForkBlobSchedule,
+    prague: ForkBlobSchedule,
+    osaka: ForkBlobSchedule,
+    bpo1: ForkBlobSchedule,
+    bpo2: ForkBlobSchedule,
+    bpo3: Option<ForkBlobSchedule>,
+    bpo4: Option<ForkBlobSchedule>,
+    bpo5: Option<ForkBlobSchedule>,
+    amsterdam: AmsterdamLayout,
+}
+
+/// The `amsterdam` entry, archived as the `Option` it is. A `hegota` entry is archived out of
+/// line with it, under a tag of its own.
+#[derive(Archive, Serialize, Deserialize)]
+pub enum AmsterdamLayout {
+    None,
+    Some(ForkBlobSchedule),
+    WithHegota(Box<(Option<ForkBlobSchedule>, ForkBlobSchedule)>),
+}
+
+const _: () = assert!(
+    size_of::<ArchivedAmsterdamLayout>() == size_of::<Archived<Option<ForkBlobSchedule>>>()
+        && align_of::<ArchivedAmsterdamLayout>()
+            == align_of::<Archived<Option<ForkBlobSchedule>>>()
+);
+
+impl From<&BlobSchedule> for BlobScheduleLayout {
+    fn from(schedule: &BlobSchedule) -> Self {
+        let BlobSchedule {
+            cancun,
+            prague,
+            osaka,
+            bpo1,
+            bpo2,
+            bpo3,
+            bpo4,
+            bpo5,
+            amsterdam,
+            hegota,
+        } = *schedule;
+        let amsterdam = match (amsterdam, hegota) {
+            (None, None) => AmsterdamLayout::None,
+            (Some(amsterdam), None) => AmsterdamLayout::Some(amsterdam),
+            (amsterdam, Some(hegota)) => AmsterdamLayout::WithHegota(Box::new((amsterdam, hegota))),
+        };
+        Self {
+            cancun,
+            prague,
+            osaka,
+            bpo1,
+            bpo2,
+            bpo3,
+            bpo4,
+            bpo5,
+            amsterdam,
+        }
+    }
+}
+
+impl From<BlobScheduleLayout> for BlobSchedule {
+    fn from(layout: BlobScheduleLayout) -> Self {
+        let (amsterdam, hegota) = match layout.amsterdam {
+            AmsterdamLayout::None => (None, None),
+            AmsterdamLayout::Some(amsterdam) => (Some(amsterdam), None),
+            AmsterdamLayout::WithHegota(entries) => (entries.0, Some(entries.1)),
+        };
+        Self {
+            cancun: layout.cancun,
+            prague: layout.prague,
+            osaka: layout.osaka,
+            bpo1: layout.bpo1,
+            bpo2: layout.bpo2,
+            bpo3: layout.bpo3,
+            bpo4: layout.bpo4,
+            bpo5: layout.bpo5,
+            amsterdam,
+            hegota,
+        }
+    }
+}
+
+impl Archive for BlobSchedule {
+    type Archived = ArchivedBlobScheduleLayout;
+    type Resolver = BlobScheduleLayoutResolver;
+
+    fn resolve(&self, resolver: Self::Resolver, out: Place<Self::Archived>) {
+        BlobScheduleLayout::from(self).resolve(resolver, out);
+    }
+}
+
+impl<S> Serialize<S> for BlobSchedule
+where
+    S: Fallible + ?Sized,
+    BlobScheduleLayout: Serialize<S>,
+{
+    fn serialize(&self, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
+        BlobScheduleLayout::from(self).serialize(serializer)
+    }
+}
+
+impl<D> Deserialize<BlobSchedule, D> for ArchivedBlobScheduleLayout
+where
+    D: Fallible + ?Sized,
+    ArchivedBlobScheduleLayout: Deserialize<BlobScheduleLayout, D>,
+{
+    fn deserialize(&self, deserializer: &mut D) -> Result<BlobSchedule, D::Error> {
+        let layout: BlobScheduleLayout = self.deserialize(deserializer)?;
+        Ok(layout.into())
     }
 }
 
@@ -341,6 +459,95 @@ mod tests {
                 "{value:?}"
             );
             assert_eq!(rkyv::from_bytes::<WithU256, Error>(&old).unwrap(), current);
+        }
+    }
+
+    /// [`BlobSchedule`] as it was declared, and so archived, before its `hegota` entry.
+    #[derive(Archive, Serialize, Deserialize, Debug, PartialEq)]
+    struct BlobScheduleWithoutHegota {
+        cancun: ForkBlobSchedule,
+        prague: ForkBlobSchedule,
+        osaka: ForkBlobSchedule,
+        bpo1: ForkBlobSchedule,
+        bpo2: ForkBlobSchedule,
+        bpo3: Option<ForkBlobSchedule>,
+        bpo4: Option<ForkBlobSchedule>,
+        bpo5: Option<ForkBlobSchedule>,
+        amsterdam: Option<ForkBlobSchedule>,
+    }
+
+    /// `n` entries with values of their own, the rest absent.
+    fn blob_entries(n: u32) -> impl Iterator<Item = Option<ForkBlobSchedule>> {
+        (1..=n)
+            .map(|i| {
+                Some(ForkBlobSchedule {
+                    base_fee_update_fraction: u64::from(i) << 40,
+                    max: i << 16,
+                    target: i,
+                })
+            })
+            .chain(std::iter::repeat(None))
+    }
+
+    #[test]
+    fn a_blob_schedule_without_a_hegota_entry_keeps_its_archive() {
+        for n in 5..=9 {
+            let mut entries = blob_entries(n);
+            let mut entry = || entries.next().flatten();
+            let old = BlobScheduleWithoutHegota {
+                cancun: entry().unwrap(),
+                prague: entry().unwrap(),
+                osaka: entry().unwrap(),
+                bpo1: entry().unwrap(),
+                bpo2: entry().unwrap(),
+                bpo3: entry(),
+                bpo4: entry(),
+                bpo5: entry(),
+                amsterdam: entry(),
+            };
+            let current = BlobSchedule {
+                cancun: old.cancun,
+                prague: old.prague,
+                osaka: old.osaka,
+                bpo1: old.bpo1,
+                bpo2: old.bpo2,
+                bpo3: old.bpo3,
+                bpo4: old.bpo4,
+                bpo5: old.bpo5,
+                amsterdam: old.amsterdam,
+                hegota: None,
+            };
+            let archive = rkyv::to_bytes::<Error>(&old).unwrap();
+            assert_eq!(
+                rkyv::to_bytes::<Error>(&current).unwrap().as_slice(),
+                archive.as_slice(),
+                "{n} entries"
+            );
+            assert_eq!(
+                rkyv::from_bytes::<BlobSchedule, Error>(&archive).unwrap(),
+                current
+            );
+        }
+    }
+
+    /// The entry survives, with and without an `amsterdam` one, and a version that does not
+    /// know it rejects the archive instead of reading a schedule without it.
+    #[test]
+    fn a_hegota_blob_entry_survives_its_archive() {
+        let mut entries = blob_entries(2);
+        let (amsterdam, hegota) = (entries.next().flatten(), entries.next().flatten());
+        for amsterdam in [None, amsterdam] {
+            let schedule = BlobSchedule {
+                amsterdam,
+                hegota,
+                ..Default::default()
+            };
+            let archive = rkyv::to_bytes::<Error>(&schedule).unwrap();
+            assert_eq!(
+                rkyv::from_bytes::<BlobSchedule, Error>(&archive).unwrap(),
+                schedule
+            );
+            assert!(rkyv::from_bytes::<BlobScheduleWithoutHegota, Error>(&archive).is_err());
         }
     }
 

@@ -236,8 +236,8 @@ struct Eip8483Contract {
 const EIP8483_CONTRACTS: [Eip8483Contract; 3] = [
     Eip8483Contract {
         address: VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address,
-        salt: 79_058_036,
-        constructor: &hex!("34600e576102238060125f395ff35b5f5ffd"),
+        salt: 2_027_595,
+        constructor: &hex!("61022380600a5f395ff3"),
         code_size: 547,
         code_hash: H256(hex!(
             "41b415a30bf54531b9d83eff972e923f1f0ac593f7ea68250da2c995b6941726"
@@ -245,8 +245,8 @@ const EIP8483_CONTRACTS: [Eip8483Contract; 3] = [
     },
     Eip8483Contract {
         address: BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address,
-        salt: 58_387_999,
-        constructor: &hex!("34600e576101dd8060125f395ff35b5f5ffd"),
+        salt: 8_768_294,
+        constructor: &hex!("6101dd80600a5f395ff3"),
         code_size: 477,
         code_hash: H256(hex!(
             "8a2a466e7a51832a35ff7ed014845711047012400e3dab65878727e945eb3ce6"

@@ -324,7 +324,7 @@ pub fn find(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::case::call_case;
+    use crate::case::{Account, call_case};
     use crate::oracle::Oracle;
     use crate::oracle::levm::Levm;
     use crate::oracle::ours::Ours;
@@ -470,6 +470,54 @@ mod tests {
             names(find("levm", &both, &ours, &levm, &differences)),
             Some(vec!["memory-offset-past-64-bits-kind"])
         );
+    }
+
+    /// A precompile that a delegation led to runs nothing, whatever code its account holds
+    /// (vm/interpreter.py process_message, `disable_precompiles`; EIP-7702): for a transaction
+    /// to the delegating account, and for each opcode that calls it. LEVM ran that code; today's
+    /// does what the guest's EVM does. revm disagrees on the calls, so the case is no kept
+    /// crasher, and the generator gives no precompile code.
+    #[test]
+    fn levm_runs_nothing_where_a_delegation_leads_to_a_precompile_with_code() {
+        let delegating = Address([0xd0; 20]);
+        let mut sha256 = Address([0; 20]);
+        sha256.0[19] = 2;
+        for opcode in [None, Some(0xf1), Some(0xf2), Some(0xf4), Some(0xfa)] {
+            // PUSH0 for each operand but the address and the gas, PUSH20 delegating,
+            // PUSH2 0xffff, the call; then RETURN(0, 32) of RETURNDATASIZE.
+            let zeros = if matches!(opcode, Some(0xf1 | 0xf2)) {
+                5
+            } else {
+                4
+            };
+            let mut code = vec![0x5f; zeros];
+            code.push(0x73);
+            code.extend_from_slice(&delegating.0);
+            code.extend_from_slice(&[0x61, 0xff, 0xff, opcode.unwrap_or(0xf1)]);
+            code.extend_from_slice(&[0x3d, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+            let mut case = call_case(&code, 200_000);
+            if opcode.is_none() {
+                case.tx.to = Some(delegating);
+            }
+            let designator = [&[0xef, 0x01, 0x00], &sha256.0[..]].concat();
+            // PUSH1 32, PUSH0, RETURN.
+            for (address, code) in [
+                (delegating, designator),
+                (sha256, vec![0x60, 0x20, 0x5f, 0xf3]),
+            ] {
+                let account = Account {
+                    nonce: 1,
+                    code,
+                    ..Account::default()
+                };
+                case.pre.insert(address, account);
+            }
+            let ours = Ours.run(&case).unwrap();
+            let returned = opcode.map_or(Vec::new(), |_| vec![0; 32]);
+            assert_eq!(ours.output, Some(returned), "{opcode:x?}");
+            let differences = compare(&ours, &Levm.run(&case).unwrap());
+            assert!(differences.is_empty(), "{opcode:x?}: {differences:?}");
+        }
     }
 
     /// Transactions straight to BLS12 G1ADD and MAP_FP_TO_G1 with no input and to MODEXP with
