@@ -211,6 +211,16 @@ impl SnapBlockSyncState {
     async fn step_back(&mut self, kept: usize) -> Result<(H256, u64), SyncError> {
         let kept = kept.min(self.block_hashes.len());
         self.block_hashes.truncate(kept);
+        // First the checkpoint, so that a restart never begins with a header that was dropped.
+        if self.store.get_header_download_checkpoint().await?.is_some() {
+            let genesis = self.store.get_canonical_block_hash_sync(0)?;
+            let checkpoint = self.block_hashes.last().copied().or(genesis);
+            let checkpoint = checkpoint.ok_or(SyncError::NoLatestCanonical)?;
+            let fcu_guard = self.store.lock_fcu().await;
+            self.store
+                .set_header_download_checkpoint_locked(fcu_guard, checkpoint)
+                .await?;
+        }
         let last = u64::try_from(kept).unwrap_or(u64::MAX);
         let store = self.store.clone();
         let hashes = std::mem::take(&mut self.block_hashes);
@@ -1455,8 +1465,8 @@ async fn anchored_history_from(
     const HISTORY_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 12 } else { 600 });
     /// Steps back that count as progress. After them it has to get further than before in time.
     const MAX_FREE_STEPS_BACK: u32 = 8;
-    /// Slots that wait for later headers to decide about them. More than that only come together if all
-    /// headers are from a single peer, and then there is nobody else to ask.
+    /// Slots that wait for later headers to decide about them. If there are more, and a single peer has sent
+    /// all of them, there is nobody else to ask.
     const MAX_UNDECIDED: usize = if cfg!(test) { 40 } else { 4_096 };
 
     let mut state = SnapBlockSyncState::new(store.clone()).with_target(sync_target.clone());
@@ -1703,7 +1713,12 @@ async fn anchored_history_from(
             }
         }
         let end = is_last.then_some(target);
-        let accept_all = undecided.len() > MAX_UNDECIDED;
+        let only_sender = undecided.first().and_then(HeaderSlot::only_sender);
+        let accept_all = undecided.len() > MAX_UNDECIDED
+            && only_sender.is_some()
+            && undecided
+                .iter()
+                .all(|slot| slot.only_sender() == only_sender);
         let slots = undecided.len();
         let link = peers.link_headers(
             &mut undecided,
@@ -1735,6 +1750,8 @@ async fn anchored_history_from(
         let linked = match linked {
             Err(err) if err.is_recoverable() && last_progress.elapsed() < HISTORY_PATIENCE => {
                 debug!(%err, "Requesting headers again failed");
+                // They are still there, and the next ones may not exist.
+                repair = !undecided.is_empty();
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue;
             }
@@ -1779,10 +1796,12 @@ async fn anchored_history_from(
                 }
                 keep = right;
             }
-            // If nobody has a child of the last header that was stored, that one must be wrong. If there
-            // are some, but they lead nowhere, they may be of the same other chain as the stored ones.
+            // If peers have others in the place of the children of the last header that was stored, that one
+            // must be wrong. If there are children, but they lead nowhere, they may be of the same other
+            // chain as the stored ones. At the end this is no reason, as the head may be gone after a
+            // reorg, and what is wrong can be found by hash.
             let rounds = if linked.follows_parent { 3 } else { 2 };
-            if keep.is_none() && unlinked_rounds >= rounds {
+            if !is_last && linked.disputed && unlinked_rounds >= rounds {
                 let first_step: usize = if cfg!(test) { 8 } else { 256 };
                 let dropped = first_step.saturating_mul(4usize.saturating_pow(steps_back.min(4)));
                 keep = Some(state.block_hashes.len().saturating_sub(dropped));
@@ -1802,6 +1821,14 @@ async fn anchored_history_from(
                 unlinked_rounds = 0;
                 undecided.clear();
                 repair = false;
+                // Those found by hash are certain and need no other peers.
+                if is_last && let Some(last) = &last_headers {
+                    replace_last_headers(&mut undecided, last, next);
+                    repair = undecided.first().is_some_and(|slot| slot.first() == next);
+                    if !repair {
+                        undecided.clear();
+                    }
+                }
                 loads.forgive();
                 if !linked.follows_parent && steps_back <= MAX_FREE_STEPS_BACK {
                     furthest = next;
@@ -11193,6 +11220,27 @@ mod block_sync_state_tests {
                 .await
                 .unwrap();
             assert_eq!(rx.await.unwrap().block_hashes, expected);
+
+            // What turns out to be wrong is gone for a restart as well, wherever that begins.
+            let mut state = SnapBlockSyncState::new(store.clone());
+            state.install_anchored_history(AnchoredHistoryResult {
+                block_hashes: expected.clone(),
+                verified_base_parent: Some((0, genesis.get_block().hash())),
+                verified_tip: Some((count, header.hash())),
+                verified_canonical_anchor: None,
+                verified_contiguous: true,
+            });
+            for kept in [20usize, 0] {
+                let tip = kept.checked_sub(1).map(|index| expected[index]);
+                let tip = tip.unwrap_or(genesis.get_block().hash());
+                let next = kept as u64 + 1;
+                assert_eq!(state.step_back(kept).await.unwrap(), (tip, next));
+                assert_eq!(state.block_hashes, expected[..kept]);
+                let checkpoint = store.get_header_download_checkpoint().await.unwrap();
+                assert_eq!(checkpoint, Some(tip));
+                let staged = store.staged_canonical_tip();
+                assert_eq!(staged, (kept > 0).then_some((kept as u64, tip)));
+            }
         }
     }
 

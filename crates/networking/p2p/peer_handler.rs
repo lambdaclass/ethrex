@@ -500,7 +500,7 @@ impl HeaderSlot {
     }
 
     /// The number of the first header.
-    fn first(&self) -> u64 {
+    pub(crate) fn first(&self) -> u64 {
         self.versions
             .first()
             .and_then(|version| version.headers.first())
@@ -564,6 +564,16 @@ impl HeaderSlot {
         rest
     }
 
+    /// The peer that sent all versions, if there is only one.
+    pub(crate) fn only_sender(&self) -> Option<H256> {
+        let senders = self.senders();
+        let first = senders.first().copied()?;
+        senders
+            .iter()
+            .all(|sender| *sender == first)
+            .then_some(first)
+    }
+
     /// Drops the headers from block `number` on. Returns whether any are left.
     pub(crate) fn keep_below(&mut self, number: u64) -> bool {
         let len = number.saturating_sub(self.first());
@@ -592,6 +602,9 @@ pub(crate) struct LinkedHeaders {
     pub(crate) follows_parent: bool,
     /// Whether all slots form a chain, to the end that they have to have.
     pub(crate) complete: bool,
+    /// Whether peers have sent different headers, or others than children of the parent. If not, nothing
+    /// speaks against the parent.
+    pub(crate) disputed: bool,
 }
 
 /// Picks a version of every slot so that they form a chain from `parent` to `end`, where these are
@@ -1266,6 +1279,7 @@ impl PeerHandler {
             }
         }
         let proven = complete && end.is_some();
+        let disputed = picks.is_empty() || slots.iter().any(|slot| slot.versions.len() > 1);
         let mut headers = Vec::new();
         let mut wrong: HashMap<H256, u64> = HashMap::new();
         let undecided = slots.split_off(decided.min(slots.len()));
@@ -1289,6 +1303,7 @@ impl PeerHandler {
             headers,
             follows_parent: !picks.is_empty(),
             complete,
+            disputed,
         })
     }
 
