@@ -19,7 +19,9 @@ use ethrexdb::{BulkConfig, CodeSlab, Config, Database, PosixFileStore};
 use tracing::info;
 
 use crate::api::{StorageBackend, tables::CHAIN_DATA};
-use crate::backend::ethrexdb_hybrid::{bind_repacked_code_slab, verify_code_slab_floor_readonly};
+use crate::backend::ethrexdb_hybrid::{
+    STATE_PAGE_FILL, bind_repacked_code_slab, state_bulk_config, verify_code_slab_floor_readonly,
+};
 use crate::backend::pure_rust_history::EthrexDbChainHistory;
 use crate::error::StoreError;
 use crate::store::{chain_data_key, decode_block_number};
@@ -58,12 +60,10 @@ pub struct PageFill {
 }
 
 impl Default for PageFill {
-    /// Room for about four new rows in a leaf.
+    /// The one of a node that syncs.
     fn default() -> Self {
-        Self {
-            leaf: 0.95,
-            branch: 0.97,
-        }
+        let (leaf, branch) = STATE_PAGE_FILL;
+        Self { leaf, branch }
     }
 }
 
@@ -82,7 +82,7 @@ pub fn repack_datadir(src: &Path, dst: &Path, fill: PageFill) -> Result<RepackRe
     let bulk = BulkConfig {
         target_leaf_fill: fill.leaf,
         target_branch_fill: fill.branch,
-        ..BulkConfig::default()
+        ..state_bulk_config()
     };
     bulk.validate().map_err(custom)?;
     let src = &src.canonicalize()?;
