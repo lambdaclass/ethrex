@@ -94,6 +94,17 @@ impl OpenFiles<'_> {
     }
 }
 
+/// Stops the others if a worker panics. What it was busy with stays undone, and they would wait for it.
+struct StopOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Whether nobody needs the result any more.
 pub(super) trait Stop: Sync {
     fn is_set(&self) -> bool;
@@ -408,6 +419,7 @@ pub(super) fn download_with(
         let workers: Vec<_> = (0..jobs.min(chunks.len()))
             .map(|_| {
                 scope.spawn(|| {
+                    let _stop = StopOnPanic(&stop);
                     let mut idle = Instant::now();
                     while !stop.load(Ordering::Relaxed) {
                         let result = if let Some((number, data)) = pool.and_then(Pool::ready) {

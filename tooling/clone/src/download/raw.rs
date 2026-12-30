@@ -14,6 +14,7 @@ use ethrex_common::H256;
 use ethrex_storage::{
     CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME,
     Store,
+    api::Placement,
     integrity::IntegrityOptions,
     offline_import::HistoryArchive,
     state_walk::{Pages, Roots, Stored, WrongState, walk},
@@ -297,7 +298,7 @@ fn check_state(
     let walked = timed("computed state root and all Merkle hashes", || {
         let roots = Roots::of(&db, pages).context(UNSURE)?;
         let root = ethrexdb::H256(target.header.state_root.0);
-        let walked = threads.install(|| walk(pages, roots, root, stop));
+        let walked = threads.install(|| walk(pages, roots, root, Placement::Required, stop));
         walked.map_err(|err| match err.downcast_ref::<WrongState>() {
             Some(why) => bad(format!("{WRONG_ROOT}: {why}")),
             None => err.context(UNSURE),

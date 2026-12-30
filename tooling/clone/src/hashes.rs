@@ -1,7 +1,10 @@
 //! Merkle hashes that a snapshot can leave out, because a client computes them when it checks the state. The check is
 //! `ethrex_storage::state_walk`.
 use anyhow::Result;
-use ethrex_storage::state_walk::{Pages, Parts, Roots, Stored, walk};
+use ethrex_storage::{
+    api::Placement,
+    state_walk::{Pages, Parts, Roots, Stored, walk},
+};
 use ethrexdb::{AlignedPage, PageId, PosixFileStore};
 use std::{
     path::Path,
@@ -39,7 +42,13 @@ impl Known {
         };
         let roots = Roots::of(&db, &finding)?;
         let root = db.durable_head().block.state_root;
-        walk(&finding, roots, root, &AtomicBool::new(false))?;
+        walk(
+            &finding,
+            roots,
+            root,
+            Placement::Required,
+            &AtomicBool::new(false),
+        )?;
         Ok(known)
     }
 

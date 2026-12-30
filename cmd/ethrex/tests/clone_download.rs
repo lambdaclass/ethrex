@@ -874,7 +874,10 @@ const LOCK_TEXT: &str = "Made by ethrex clone download, version 1. It deletes th
 /// Change a hash that is stored next to the accounts, in a page that gets a valid checksum again. The check
 /// of all pages and of the root does not find it.
 fn forge_hash(path: &Path) {
-    use ethrex_storage::merkle_audit::{audit_durable, is_wrong_data};
+    use ethrex_storage::{
+        api::Placement,
+        merkle_audit::{audit_durable, is_wrong_data},
+    };
     use ethrexdb::{PAGE_SIZE, PosixFileStore};
     let clean = fs::read(path).unwrap();
     for at in (2 * PAGE_SIZE..clean.len()).step_by(61) {
@@ -896,7 +899,7 @@ fn forge_hash(path: &Path) {
         };
         let pages = PosixFileStore::open_read_only(path).unwrap();
         if db.scrub_all_pages().is_ok()
-            && audit_durable(&db, &pages).is_err_and(|err| is_wrong_data(&err))
+            && audit_durable(&db, &pages, Placement::Required).is_err_and(|err| is_wrong_data(&err))
         {
             return;
         }

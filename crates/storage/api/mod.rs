@@ -494,6 +494,15 @@ pub trait InlineMerkleV2ProofReader: Send + Sync {
     ) -> Result<InlineMerkleV2Proof, StoreError>;
 }
 
+/// What it means if an entry of the state is where the storage engine does not look for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// The state is wrong.
+    Required,
+    /// It is counted and reported.
+    Reported,
+}
+
 /// The state on disk, after [`StorageBackend::audit_state`].
 pub struct AuditedState {
     pub block_number: u64,
@@ -1280,7 +1289,7 @@ pub trait StorageBackend: Debug + Send + Sync {
 
     /// Recompute the state root of the durable state from accounts and slots, and compare every
     /// stored Merkle hash. Blocks can go on meanwhile.
-    fn audit_state(&self) -> Result<Option<AuditedState>, StoreError> {
+    fn audit_state(&self, _: Placement) -> Result<Option<AuditedState>, StoreError> {
         Ok(None)
     }
 

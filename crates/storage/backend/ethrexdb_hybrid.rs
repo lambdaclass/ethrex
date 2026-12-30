@@ -15455,7 +15455,10 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         self.history.scrub_history_records()
     }
 
-    fn audit_state(&self) -> Result<Option<crate::api::AuditedState>, StoreError> {
+    fn audit_state(
+        &self,
+        placement: crate::api::Placement,
+    ) -> Result<Option<crate::api::AuditedState>, StoreError> {
         let state = self.state_store();
         let path = self.verified_op_dir()?.join(ETHREXDB_STATE_FILENAME);
         // Reads past the caches, so it sees what is on disk.
@@ -15466,7 +15469,8 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             return Err(StoreError::Custom("the state was replaced".into()));
         }
         let started = std::time::Instant::now();
-        let (block, audit, codes) = crate::merkle_audit::audit_durable(state.database(), &pages)?;
+        let (block, audit, codes) =
+            crate::merkle_audit::audit_durable(state.database(), &pages, placement)?;
         if replaced() {
             return Err(StoreError::Custom("the state was replaced".into()));
         }

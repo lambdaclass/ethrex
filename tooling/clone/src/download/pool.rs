@@ -365,7 +365,10 @@ impl Pages for Pool {
 #[cfg(test)]
 pub(crate) fn rebuilds(state: &[u8]) -> Result<()> {
     use crate::bundle::Sidecar;
-    use ethrex_storage::state_walk::{Roots, walk};
+    use ethrex_storage::{
+        api::Placement,
+        state_walk::{Roots, walk},
+    };
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("ethrexdb.dat");
     std::fs::write(&path, state)?;
@@ -393,7 +396,7 @@ pub(crate) fn rebuilds(state: &[u8]) -> Result<()> {
     let done = AtomicU64::new(0);
     std::thread::scope(|scope| {
         let checked = scope.spawn(|| {
-            let result = walk(&pool, roots, root, arrivals.stopped());
+            let result = walk(&pool, roots, root, Placement::Required, arrivals.stopped());
             done.store(1, Ordering::Release);
             result
         });
@@ -439,6 +442,7 @@ mod tests {
         read_object,
     };
     use ethrex_storage::{
+        api::Placement,
         leaf_page::{kind, storage_root},
         state_testing::{Damage, old_checks_accept},
         state_walk::{Roots, walk},
@@ -520,7 +524,13 @@ mod tests {
                     let pages = ArrivingPages::open(&path, bytes, &arrivals, pool.clone())?;
                     let db = crate::open_pages(Arc::new(pages))?;
                     let root = db.durable_head().block.state_root;
-                    let result = walk(&*pool, Roots::of(&db, &*pool)?, root, arrivals.stopped());
+                    let result = walk(
+                        &*pool,
+                        Roots::of(&db, &*pool)?,
+                        root,
+                        Placement::Required,
+                        arrivals.stopped(),
+                    );
                     pool.close();
                     result.map(drop)
                 }

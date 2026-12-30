@@ -1,6 +1,7 @@
 //! Recompute the state root from the accounts and slots alone, and compare every Merkle hash that is
 //! stored next to them with the recomputed one. See [`crate::state_walk`] for how, and for all that has to be right.
 use crate::{
+    api::Placement,
     error::StoreError,
     state_walk::{Roots, Stored, WrongState, walk},
 };
@@ -39,10 +40,14 @@ pub fn check_page_count(audit: &ethrexdb::AuditReport) -> Result<(), StoreError>
 /// Check the durable state of `db`, whose pages `store` reads, against the state root that it names, while blocks
 /// go on. The caller has to compare the block with the chain. The last part is the hashes of all bytecode that
 /// accounts have.
+///
+/// Entries in a wrong place prove that a snapshot is bad, which its publisher has checked. In any other database
+/// they are only reported: its contents are right.
 #[allow(clippy::type_complexity)]
 pub fn audit_durable(
     db: &Database,
     store: &dyn PageStore,
+    placement: Placement,
 ) -> Result<(BlockId, MerkleAudit, HashSet<[u8; 32]>), StoreError> {
     if !db.is_format_v6() {
         return Err(StoreError::Custom(format!(
@@ -58,13 +63,23 @@ pub fn audit_durable(
     let (_, block, ..) = snapshot.ring_snapshot_info();
     let never = AtomicBool::new(false);
     let pages = Stored::new(store);
-    let walked =
-        walk(&pages, Roots::in_use(&snapshot), block.state_root, &never).map_err(|err| {
-            match err.downcast_ref::<WrongState>() {
-                Some(why) => StoreError::Custom(format!("{WRONG}{why}")),
-                None => unread(format!("{err:#}")),
-            }
-        })?;
+    let walked = walk(
+        &pages,
+        Roots::in_use(&snapshot),
+        block.state_root,
+        placement,
+        &never,
+    )
+    .map_err(|err| match err.downcast_ref::<WrongState>() {
+        Some(why) => StoreError::Custom(format!("{WRONG}{why}")),
+        None => unread(format!("{err:#}")),
+    })?;
+    if walked.misplaced > 0 {
+        tracing::warn!(
+            entries = walked.misplaced,
+            "The state is right, but some of its entries are where the storage engine does not look for them"
+        );
+    }
     let audit = MerkleAudit {
         accounts: walked.accounts,
         slots: walked.slots,

@@ -5,6 +5,7 @@ use ethrex_common::H256;
 use ethrex_crypto::NativeCrypto;
 use ethrex_storage::{
     Store,
+    api::Placement,
     error::StoreError,
     verification::{Check, Method, Verification},
 };
@@ -302,7 +303,15 @@ fn perform(
     match check {
         Check::Anchor => anchor(store, record),
         Check::Execution => execution(store, number),
-        Check::State => pool.install(|| state(store, number, codes)),
+        Check::State => {
+            // Only a publisher has to answer for where entries are. A mistake in that rule must not cost a
+            // node the state that it has made itself.
+            let placement = match record.method {
+                Method::Clone => Placement::Required,
+                _ => Placement::Reported,
+            };
+            pool.install(|| state(store, number, placement, codes))
+        }
         Check::Structure => {
             pool.install(|| {
                 // The other methods made the history themselves.
@@ -329,13 +338,13 @@ fn perform(
 }
 
 /// The newest state on disk, which has to be the one of block `first` or of a later one.
-fn state(store: &Store, first: u64, codes: Codes) -> Outcome {
+fn state(store: &Store, first: u64, placement: Placement, codes: Codes) -> Outcome {
     // This takes minutes, so look first whether the state on disk can count.
     let on_disk = store.inline_merkle_v2_durable_head_block();
     if !on_disk.is_some_and(|(on_disk, ..)| on_disk >= first) {
         return Ok(None);
     }
-    let checked = match store.check_state() {
+    let checked = match store.check_state(placement) {
         Ok(checked) => checked,
         Err(err) if ethrex_storage::merkle_audit::is_wrong_data(&err) => {
             return Err(Failure::Wrong(err.to_string()));
@@ -438,9 +447,11 @@ pub fn blame_snapshot(datadir: &Path, store: Option<&Store>, error: &str) {
         return;
     }
     warn!("The start failed. Checking the files of the snapshot that it used");
-    let checked = check_files(datadir).and_then(|()| match store.map(Store::check_state) {
-        Some(Err(err)) => Err(err),
-        _ => Ok(()),
+    let checked = check_files(datadir).and_then(|()| {
+        match store.map(|store| store.check_state(Placement::Reported)) {
+            Some(Err(err)) => Err(err),
+            _ => Ok(()),
+        }
     });
     let wrong = match checked {
         Ok(()) => {
@@ -710,8 +721,14 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let mut store = Store::new(tmp.path(), EngineType::EthrexDbPureRust)?;
         store.add_initial_state(Default::default()).await?;
-        assert!(matches!(state(&store, 0, Codes::None), Ok(Some((0, _)))));
-        assert!(matches!(state(&store, 1, Codes::None), Ok(None)));
+        assert!(matches!(
+            state(&store, 0, Placement::Required, Codes::None),
+            Ok(Some((0, _)))
+        ));
+        assert!(matches!(
+            state(&store, 1, Placement::Required, Codes::None),
+            Ok(None)
+        ));
         Ok(())
     }
 

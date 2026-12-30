@@ -24,7 +24,10 @@
 //!
 //! The same pass comes to every page of the trees. So it also finds out whether each page of the file is
 //! used once or free, like `Database::audit_allocator`, which reads all of them again.
-use crate::leaf_page::{kind, raw_value, storage_root};
+use crate::{
+    api::Placement,
+    leaf_page::{kind, raw_value, storage_root},
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use ethrexdb::{
     AccountHash, AccountState, AlignedPage, At, CompactAnchorPrefix, Database, DbKey,
@@ -78,6 +81,27 @@ impl WrongState {
 
 fn wrong(what: impl std::fmt::Display) -> anyhow::Error {
     WrongState(what.to_string()).into()
+}
+
+/// The engine looks for an entry only in one of its two trees, for an anchor only as far down as it makes them,
+/// and for a contract's topmost anchor where the account says. A database that breaks one of these rules has the
+/// right contents, but the engine would not find all of them.
+struct Places {
+    /// How many were wrong, if that is no failure.
+    wrong: Option<AtomicU64>,
+}
+
+impl Places {
+    fn check(&self, is_right: bool, what: impl FnOnce() -> String) -> Result<()> {
+        match &self.wrong {
+            _ if is_right => Ok(()),
+            None => Err(wrong(what())),
+            Some(count) => {
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Where the two trees of a state file start.
@@ -203,6 +227,8 @@ pub struct Walked {
     pub accounts: u64,
     pub slots: u64,
     pub anchors: u64,
+    /// Entries in a place where the engine does not look for them, if that was allowed.
+    pub misplaced: u64,
 }
 
 /// Whether the page has exactly these hashes already.
@@ -307,13 +333,21 @@ impl Owners {
 }
 
 /// Go through the state below `roots`, and give each of its hashes to `pages`. The accounts must have
-/// this state root, and every page of the file one use, unless the database is in use.
+/// this state root, and every page of the file one use, unless the database is in use. With
+/// [`Placement::Reported`], entries in a wrong place are only counted.
 pub fn walk(
     pages: &dyn Pages,
     roots: Roots,
     state_root: H256,
+    placement: Placement,
     stop: &AtomicBool,
 ) -> Result<Walked> {
+    let places = Places {
+        wrong: match placement {
+            Placement::Required => None,
+            Placement::Reported => Some(AtomicU64::new(0)),
+        },
+    };
     let (accounts, slots, anchors) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     let codes = Mutex::new(HashSet::new());
     let owners = Owners::new(roots)?;
@@ -323,19 +357,18 @@ pub fn walk(
         .with_max_len(1)
         .map(|index| {
             let prefix = prefix_from_bucket_index(index, STATE_DEPTH);
-            let mut walker = Walker::new(pages);
+            let mut walker = Walker::new(pages, &places);
             let range = Range::new(prefix)?;
-            let leaves = |tree| Leaves::new(pages, &owners, roots, tree, &range, stop);
+            let leaves = |tree| Leaves::new(pages, &owners, &places, roots, tree, &range, stop);
             // Few entries of each tree are in memory at a time.
             let (mut upper, mut lower) = (leaves(Tree::Upper), leaves(Tree::State));
             let (mut next_upper, mut next_lower) = (upper.next()?, lower.next()?);
             loop {
                 let from_upper = match (&next_upper, &next_lower) {
                     (Some(upper), Some(lower)) => {
-                        ensure!(
-                            upper.key != lower.key,
-                            wrong(format!("{:?} is in both trees", upper.key))
-                        );
+                        places.check(upper.key != lower.key, || {
+                            format!("{:?} is in both trees", upper.key)
+                        })?;
                         upper.key < lower.key
                     }
                     (upper, None) if upper.is_none() => break,
@@ -377,6 +410,7 @@ pub fn walk(
         accounts: accounts.into_inner(),
         slots: slots.into_inner(),
         anchors: anchors.into_inner(),
+        misplaced: places.wrong.map_or(0, AtomicU64::into_inner),
     })
 }
 
@@ -444,6 +478,7 @@ impl Value {
 struct Leaves<'a> {
     pages: &'a dyn Pages,
     owners: &'a Owners,
+    places: &'a Places,
     tree: Tree,
     next_id: u64,
     range: &'a Range,
@@ -478,6 +513,7 @@ impl<'a> Leaves<'a> {
     fn new(
         pages: &'a dyn Pages,
         owners: &'a Owners,
+        places: &'a Places,
         roots: Roots,
         tree: Tree,
         range: &'a Range,
@@ -495,6 +531,7 @@ impl<'a> Leaves<'a> {
         Self {
             pages,
             owners,
+            places,
             tree,
             next_id: roots.next_id,
             range,
@@ -578,8 +615,9 @@ impl<'a> Leaves<'a> {
             if key < self.range.low || key > self.range.high {
                 continue;
             }
-            let value =
-                view.with_value_at(index, |bytes| read_value(&key, Some(self.tree), bytes))?;
+            let value = view.with_value_at(index, |bytes| {
+                read_value(&key, Some((self.tree, self.places)), bytes)
+            })?;
             entries.push(Entry {
                 tree: self.tree,
                 key,
@@ -637,13 +675,12 @@ pub fn read_again(page: &AlignedPage) -> Result<()> {
 /// Keep the value of an account or slot. That of an anchor is read from the page later, with the places of
 /// its hashes. Here it has to be one that the engine understands, also if nothing uses it any more, and in the
 /// right `tree`.
-fn read_value(key: &DbKey, tree: Option<Tree>, bytes: &[u8]) -> Result<Value> {
-    let is_in = |right: Tree| {
-        ensure!(
-            tree.is_none_or(|tree| tree == right),
-            wrong(format!("{key:?} is in the wrong tree"))
-        );
-        Ok(())
+fn read_value(key: &DbKey, tree: Option<(Tree, &Places)>, bytes: &[u8]) -> Result<Value> {
+    let is_in = |right: Tree| match tree {
+        Some((tree, places)) => {
+            places.check(tree == right, || format!("{key:?} is in the wrong tree"))
+        }
+        None => Ok(()),
     };
     let mut value = Value([0; 128], 0);
     match key.tag {
@@ -677,14 +714,15 @@ fn read_value(key: &DbKey, tree: Option<Tree>, bytes: &[u8]) -> Result<Value> {
 
 /// The value of an account or a slot, as far as hashing needs it.
 trait Leaf: Sized {
-    /// Whether an anchor can refer to such an entry on its own page.
-    const HAS_REFERENCES: bool;
+    /// Whether this is the trie of the accounts. Only an anchor there can refer to an entry on its own page, and only
+    /// a topmost one there can summarize its keys without children.
+    const IS_STATE: bool;
 
     fn summary(leaves: &[(NibblePath, Self)]) -> SubtreeSummary;
 }
 
 impl Leaf for AccountState {
-    const HAS_REFERENCES: bool = true;
+    const IS_STATE: bool = true;
 
     fn summary(leaves: &[(NibblePath, Self)]) -> SubtreeSummary {
         compute_summary_from_sorted_accounts(leaves)
@@ -692,7 +730,7 @@ impl Leaf for AccountState {
 }
 
 impl Leaf for U256 {
-    const HAS_REFERENCES: bool = false;
+    const IS_STATE: bool = false;
 
     fn summary(leaves: &[(NibblePath, Self)]) -> SubtreeSummary {
         compute_summary_from_sorted_slots(leaves)
@@ -1065,7 +1103,7 @@ impl<L: Leaf> Trie<L> {
         if anchor.children.is_none() {
             self.keys.clear();
         }
-        let parts = expected(&anchor, &computed, L::HAS_REFERENCES).ok_or_else(|| {
+        let parts = expected(&anchor, &computed, L::IS_STATE).ok_or_else(|| {
             wrong(format!(
                 "the anchor at {:?} does not match its keys",
                 anchor.prefix
@@ -1087,6 +1125,7 @@ impl<L: Leaf> Trie<L> {
     fn anchor(
         &mut self,
         pages: &dyn Pages,
+        places: &Places,
         prefix: NibblePath,
         entry: Entry,
         value: std::ops::Range<usize>,
@@ -1099,29 +1138,32 @@ impl<L: Leaf> Trie<L> {
             None => return Err(bad("has no parent")),
             Some(parent) => {
                 let depth = parent.prefix.len();
-                let expected = || {
-                    let child = prefix.get(depth);
-                    let tree = match parent.beside >> child & 1 == 1 {
-                        true => Tree::State,
-                        false => Tree::Upper,
-                    };
-                    parent.split >> child & 1 == 1 && tree == entry.tree
-                };
+                let child = prefix.get(depth);
                 let expected = parent.children.is_some()
                     && prefix.len() == depth + 1
                     && !parent.anchored
                     && self.keys.is_empty()
-                    && expected();
+                    && parent.split >> child & 1 == 1;
+                let named = match parent.beside >> child & 1 == 1 {
+                    true => Tree::State,
+                    false => Tree::Upper,
+                };
                 if !expected {
                     return Err(bad("is not in its place"));
                 }
                 parent.anchored = true;
+                places.check(named == entry.tree, || {
+                    format!("the anchor at {prefix:?} is not in the tree that its parent names")
+                })?;
             }
         }
         let summary = &entry.page.0[value.clone()];
         let (mut split, mut beside, mut computed) = (0, 0, None);
         match summary.first() {
-            Some(&(GENERAL_CHILDREN | SHORT_CHILDREN)) if prefix.len() < TOO_DEEP => {
+            Some(&(GENERAL_CHILDREN | SHORT_CHILDREN)) if prefix.len() < 64 => {
+                places.check(prefix.len() < TOO_DEEP, || {
+                    format!("the anchor at {prefix:?} is too far down")
+                })?;
                 let children = children(summary).ok_or_else(|| bad("is damaged"))?;
                 for (index, child) in children.into_iter().enumerate() {
                     let tree = tree_of(summary, child);
@@ -1130,8 +1172,11 @@ impl<L: Leaf> Trie<L> {
                 }
                 computed = Some(Box::new([const { SubtreeSummary::Empty }; 16]));
             }
-            Some(0..=2) => {}
-            _ => return Err(bad("is too far down, or of an unknown kind")),
+            // The engine would leave such an anchor behind when it makes one with children in the other tree.
+            Some(0..=2) => places.check(is_top && L::IS_STATE, || {
+                format!("the anchor at {prefix:?} has no children")
+            })?,
+            _ => return Err(bad("is of an unknown kind")),
         }
         self.anchors.push(Anchor {
             prefix,
@@ -1159,11 +1204,11 @@ impl<L: Leaf> Trie<L> {
         if self.top.is_some() || self.keys.last().is_some_and(|(last, _)| *last >= path) {
             return Err(wrong(format!("{path:?} is out of order")));
         }
-        if self.keys.len() == MAX_KEYS {
-            return Err(wrong(format!(
-                "too many keys without an anchor at {path:?}"
-            )));
-        }
+        // A limit of this check, and no proof of anything.
+        ensure!(
+            self.keys.len() < MAX_KEYS,
+            "too many keys without an anchor at {path:?} to check them"
+        );
         self.keys.push((path, leaf));
         Ok(())
     }
@@ -1179,6 +1224,7 @@ impl<L: Leaf> Trie<L> {
 
 struct Walker<'a> {
     pages: &'a dyn Pages,
+    places: &'a Places,
     state: Trie<AccountState>,
     account: Option<Account>,
     walked: Walked,
@@ -1199,9 +1245,10 @@ struct Account {
 }
 
 impl<'a> Walker<'a> {
-    fn new(pages: &'a dyn Pages) -> Self {
+    fn new(pages: &'a dyn Pages, places: &'a Places) -> Self {
         Self {
             pages,
+            places,
             state: Trie::default(),
             account: None,
             walked: Walked::default(),
@@ -1218,7 +1265,7 @@ impl<'a> Walker<'a> {
                 let value = raw_value(&entry.page.0, entry.index).ok_or_else(damaged)?;
                 let is_top = key.path.len() == STATE_DEPTH;
                 self.state
-                    .anchor(self.pages, key.path, entry, value, is_top)
+                    .anchor(self.pages, self.places, key.path, entry, value, is_top)
             }
             KeyTag::FlatAccount => {
                 self.finish_account()?;
@@ -1272,7 +1319,7 @@ impl<'a> Walker<'a> {
                 }
                 account
                     .storage
-                    .anchor(self.pages, path, entry, value, is_top)
+                    .anchor(self.pages, self.places, path, entry, value, is_top)
             }
             KeyTag::StateNode | KeyTag::StorageNode => Err(wrong("a node of an old format")),
         }
@@ -1294,13 +1341,12 @@ impl<'a> Walker<'a> {
             Some(Tree::State) => StorageAnchorLoc::CoLocated,
             Some(Tree::Upper) => StorageAnchorLoc::MerkleTree,
         };
-        ensure!(
-            place == account.says,
-            wrong(format!(
+        self.places.check(place == account.says, || {
+            format!(
                 "account {:?} names a wrong place for its storage anchor",
                 account.hash
-            ))
-        );
+            )
+        })?;
         let kind = kind(&account.page.0, account.index).unwrap_or_default();
         let value = raw_value(&account.page.0, account.index);
         let place = value.and_then(|value| {
@@ -1344,7 +1390,11 @@ impl<'a> Walker<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{leaf_page::seal, state_testing::*};
+    use crate::{
+        leaf_page::seal,
+        merkle_audit::{MerkleAudit, audit_durable},
+        state_testing::*,
+    };
     use ethrexdb::{PAGE_SIZE, PosixFileStore, keccak256};
     use std::{fs, path::Path};
 
@@ -1358,6 +1408,7 @@ mod tests {
             &pages,
             Roots::of(&db, &pages)?,
             root,
+            Placement::Required,
             &AtomicBool::new(false),
         )
     }
@@ -1400,6 +1451,66 @@ mod tests {
         Ok(())
     }
 
+    fn audit(db: &Database, path: &Path) -> Result<MerkleAudit> {
+        let file = PosixFileStore::open_read_only(path)?;
+        Ok(audit_durable(db, &file, Placement::Required)?.1)
+    }
+
+    /// Whatever happens to contracts and accounts, the engine leaves a state that passes with all rules. Leftovers of
+    /// destroyed contracts are part of this.
+    #[test]
+    fn no_history_of_a_database_is_refused() -> Result<()> {
+        for seed in [5, 77_777] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("state.dat");
+            let mut life = Life::new(&path, seed)?;
+            let (mut most, mut least) = (0, u64::MAX);
+            for block in 0..60 {
+                life.live(true)?;
+                let found = audit(&life.db, &path).with_context(|| format!("{seed} {block}"))?;
+                (most, least) = (most.max(found.anchors), least.min(found.anchors));
+                if block % 10 == 9 {
+                    life.db.scrub_all_pages()?;
+                    // A stopped database, with its free pages. Two of them cannot be open at a time.
+                    let copy = dir.path().join("copy.dat");
+                    fs::copy(&path, &copy)?;
+                    walk_file(&copy)?;
+                }
+            }
+            assert!(most > 100 && least < most / 2, "{least} {most}");
+        }
+        Ok(())
+    }
+
+    /// The node goes on while its state is checked.
+    #[test]
+    fn a_database_in_use_can_be_checked() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state.dat");
+        let mut life = Life::new(&path, 99)?;
+        for _ in 0..10 {
+            life.live(true)?;
+        }
+        let db = life.db.clone();
+        let done = AtomicBool::new(false);
+        let checks = std::thread::scope(|scope| {
+            let checks = scope.spawn(|| {
+                let mut checks = 0;
+                while !done.load(Ordering::Relaxed) {
+                    audit(&db, &path)?;
+                    checks += 1;
+                }
+                anyhow::Ok(checks)
+            });
+            let lived = (0..150).try_for_each(|_| life.live(false));
+            done.store(true, Ordering::Relaxed);
+            lived?;
+            checks.join().map_err(|_| anyhow!("crashed"))?
+        })?;
+        assert!(checks > 5, "{checks}");
+        audit(&life.db, &path).map(drop)
+    }
+
     struct Nothing;
 
     impl Pages for Nothing {
@@ -1410,6 +1521,42 @@ mod tests {
         fn hashes(&self, _: &AlignedPage, _: PageId, _: usize, _: Parts) -> Result<()> {
             Ok(())
         }
+    }
+
+    /// Only the topmost anchors of the account trie are there for few keys as well.
+    #[test]
+    fn other_anchors_have_children() -> Result<()> {
+        fn is_accepted<L: Leaf>(depth: usize, is_top: bool) -> Result<bool> {
+            let prefix = NibblePath::from_nibbles(&vec![1; depth]).map_err(wrong)?;
+            let keys: Vec<_> = [0x11, 0x1f]
+                .map(|last| {
+                    let mut hash = [0x11; 32];
+                    hash[31] = last;
+                    (NibblePath::from_h256(&H256(hash)), U256::from_u64(9))
+                })
+                .into();
+            let summary = U256::summary(&keys).encode_v4();
+            assert_eq!(summary[0], 2);
+            let mut page = AlignedPage([0; PAGE_SIZE]);
+            page.0[100..100 + summary.len()].copy_from_slice(&summary);
+            let entry = Entry {
+                tree: Tree::Upper,
+                key: DbKey::flat_storage(AccountHash(H256([0; 32])), SlotHash(H256([0; 32]))),
+                value: Value([0; 128], 0),
+                page: Arc::new(page),
+                id: 2,
+                index: 0,
+            };
+            let place = 100..100 + summary.len();
+            let places = Places { wrong: None };
+            let mut trie = Trie::<L>::default();
+            Ok(trie
+                .anchor(&Nothing, &places, prefix, entry, place, is_top)
+                .is_ok())
+        }
+        assert!(is_accepted::<AccountState>(3, true)?);
+        assert!(!is_accepted::<U256>(0, true)?);
+        Ok(())
     }
 
     /// The engine could not change what is below such an anchor.
@@ -1448,7 +1595,14 @@ mod tests {
             };
             let mut trie = Trie::<U256>::default();
             let place = 100..100 + summary.len();
-            let result = trie.anchor(&Nothing, prefix, entry, place, true);
+            let result = trie.anchor(
+                &Nothing,
+                &Places { wrong: None },
+                prefix,
+                entry,
+                place,
+                true,
+            );
             assert_eq!(result.is_ok(), is_right, "{depth}");
         }
         Ok(())
@@ -1527,8 +1681,9 @@ mod tests {
         let bytes = row.encode();
         assert_eq!(bytes.len(), 115);
         let key = DbKey::flat_account(AccountHash(H256([3; 32])));
-        let value = read_value(&key, Some(Tree::State), &bytes)?;
-        assert!(read_value(&key, Some(Tree::Upper), &bytes).is_err());
+        let strict = Places { wrong: None };
+        let value = read_value(&key, Some((Tree::State, &strict)), &bytes)?;
+        assert!(read_value(&key, Some((Tree::Upper, &strict)), &bytes).is_err());
         assert_eq!(FlatAccountRow::decode(value.bytes())?, row);
         Ok(())
     }

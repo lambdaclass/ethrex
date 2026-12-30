@@ -1013,7 +1013,10 @@ impl StorageBackend for ReadOnlyBackend {
         Err(Self::reject("audit_state_pages"))
     }
 
-    fn audit_state(&self) -> Result<Option<crate::api::AuditedState>, StoreError> {
+    fn audit_state(
+        &self,
+        _: crate::api::Placement,
+    ) -> Result<Option<crate::api::AuditedState>, StoreError> {
         Err(Self::reject("audit_state"))
     }
 }

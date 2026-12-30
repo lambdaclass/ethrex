@@ -9,8 +9,8 @@ use crate::{
     api::{
         AuditedState, BulkAccountIter, BulkSlotIter, CanonicalCheckpointOutcome,
         CanonicalCheckpointRequest, FlatStateSlotOpener, InlineMerkleV2PreviewBranch,
-        InlineMerkleV2Session, SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe,
-        StorageBackend, StorageReadView, StorageWriteBatch, V2CommitOutput,
+        InlineMerkleV2Session, Placement, SaveHotPagesOutcome, SpeculativeBatchResult,
+        SstFilterProbe, StorageBackend, StorageReadView, StorageWriteBatch, V2CommitOutput,
         tables::{
             ACCOUNT_CODE_METADATA, ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES,
             BAD_BLOCKS, BLOCK_ACCESS_LISTS, BLOCK_NUMBERS, BODIES, CANONICAL_BLOCK_HASHES,
@@ -5824,8 +5824,8 @@ impl Store {
     }
 
     /// Check the durable state while blocks go on. It has the state root that the header of its block names.
-    pub fn check_state(&self) -> Result<AuditedState, StoreError> {
-        let Some(state) = self.backend.audit_state()? else {
+    pub fn check_state(&self, placement: Placement) -> Result<AuditedState, StoreError> {
+        let Some(state) = self.backend.audit_state(placement)? else {
             return Err(StoreError::Custom(
                 "this database has no state that can be checked".into(),
             ));

@@ -32,6 +32,10 @@ All checks refer to one block `B`, the snapshot block or the pivot.
    downloads. If that has not ended when the files are complete, and after a snap sync, it happens in the
    background, for the newest state on disk, which was executed on that of `B`. That says as much about
    the state in use: its root is the one in the header of its own canonical block.
+   The code is `ethrex_storage::state_walk`, the same as in a clone. The storage engine also has rules for where
+   an entry has to be: in which of its two trees, and how far down. After a clone a wrong place is a wrong state,
+   as the publisher has checked it. In any other database it is counted and logged, because the contents are right
+   and the node has made it itself.
 3. **Structure.** Page allocation, the bytecode of all accounts and all other that is stored, all headers, and every record of the
    history with its checksum, read from disk past all caches. For a clone also that all headers from genesis
    lead to `B`, and that the stored bodies are the ones of their headers. It runs in the background, unless

@@ -288,3 +288,130 @@ impl Damage {
         Ok(bytes)
     }
 }
+
+/// A database whose contracts grow, shrink, are destroyed and come back, with anchors that appear, move from one
+/// tree to the other, and go.
+pub struct Life {
+    pub db: Arc<Database>,
+    parent: BlockId,
+    seed: u64,
+    /// The numbers of the slots of each contract.
+    contracts: Vec<std::collections::BTreeSet<usize>>,
+    /// Plain accounts close together.
+    accounts: std::collections::BTreeSet<usize>,
+}
+
+impl Life {
+    const CONTRACTS: usize = 12;
+
+    pub fn new(path: &Path, seed: u64) -> Result<Self> {
+        let genesis = BlockId {
+            number: 0,
+            hash: H256([1; 32]),
+            state_root: EMPTY_TRIE_HASH,
+        };
+        let store = Arc::new(PosixFileStore::create_new(path)?);
+        let config = Config::default()
+            .cache_bytes(16 << 20)
+            .async_checkpoint(false);
+        Ok(Self {
+            db: Arc::new(Database::create_v6(store, config, genesis)?),
+            parent: genesis,
+            seed,
+            contracts: vec![Default::default(); Self::CONTRACTS],
+            accounts: Default::default(),
+        })
+    }
+
+    fn contract(number: usize) -> AccountHash {
+        AccountHash(hash("contract", number))
+    }
+
+    fn account(number: usize) -> AccountHash {
+        let mut hash = hash("account", number);
+        hash.0[0] = 0x77;
+        hash.0[1] &= 0x0f;
+        AccountHash(hash)
+    }
+
+    /// One more block, which changes a few contracts and accounts. Then everything is on disk, or only sometimes.
+    pub fn live(&mut self, always_on_disk: bool) -> Result<()> {
+        let number = self.parent.number + 1;
+        let (mut accounts, mut storage, mut wiped) = (Vec::new(), Vec::new(), Vec::new());
+        let state = AccountState {
+            nonce: number,
+            balance: U256::from_u64(number),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: hash("code", 1),
+        };
+        let mut seed = self.seed;
+        let mut random = || random(&mut seed);
+        let first = random() % Self::CONTRACTS;
+        for index in [first, (first + 1 + random() % 5) % Self::CONTRACTS] {
+            let (key, slots) = (Self::contract(index), &mut self.contracts[index]);
+            let mut changes = std::collections::BTreeMap::new();
+            // Sizes on both sides of every limit for anchors.
+            let size = [0, 1, 7, 15, 40, 150, 400, 1_500, 4_000][random() % 9];
+            let action = random() % 5;
+            if action == 0 && !slots.is_empty() {
+                // Destroyed, and perhaps there again in the same block.
+                wiped.push(key);
+                slots.clear();
+            }
+            if action == 0 && random() % 2 == 0 {
+                accounts.push((key, None));
+                continue;
+            }
+            while slots.len() < size {
+                let slot = random() % 100_000;
+                slots.insert(slot);
+                changes.insert(SlotHash(hash("slot", slot)), Some(slot));
+            }
+            while action > 2 && slots.len() > size {
+                let nth = random() % slots.len();
+                let slot = *slots.iter().nth(nth).context("no slot")?;
+                slots.remove(&slot);
+                changes.insert(SlotHash(hash("slot", slot)), None);
+            }
+            accounts.push((key, Some(state)));
+            let value = |slot| U256::from_u64(slot as u64 * number + 1);
+            let changes = changes.into_iter();
+            storage.push((
+                key,
+                changes.map(|(key, slot)| (key, slot.map(value))).collect(),
+            ));
+        }
+        // The accounts come and go as well, up to a few thousand below a few nibbles.
+        let target = [0, 3, 30, 300, 3_000][random() % 5];
+        for _ in 0..random() % 700 {
+            let account = random() % 6_000;
+            let key = Self::account(account);
+            if self.accounts.len() < target && self.accounts.insert(account) {
+                accounts.push((key, Some(state)));
+            } else if self.accounts.len() > target && self.accounts.remove(&account) {
+                accounts.push((key, None));
+            }
+        }
+        let on_disk = always_on_disk || random() % 3 == 0;
+        self.seed = seed;
+        // The last change of an account counts.
+        accounts.reverse();
+        accounts.sort_by_key(|(key, _)| *key);
+        accounts.dedup_by_key(|(key, _)| *key);
+        storage.sort_by_key(|(key, _): &(AccountHash, Vec<_>)| *key);
+        wiped.sort();
+        let update = FlatBlockUpdate {
+            parent: self.parent,
+            block_number: number,
+            block_hash: hash("block", number as usize),
+            accounts,
+            storage,
+            wiped_storages: wiped,
+        };
+        self.parent = self.db.commit_flat_v2(update)?.visible.block;
+        if on_disk {
+            self.db.checkpoint_through(self.parent.hash)?;
+        }
+        Ok(())
+    }
+}

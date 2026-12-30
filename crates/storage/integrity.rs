@@ -493,7 +493,7 @@ fn check_backend(
             if opts.deep {
                 let started = Instant::now();
                 audited = backend
-                    .audit_state()?
+                    .audit_state(crate::api::Placement::Reported)?
                     .map(|state| (state, started.elapsed()));
                 if let Some((state, _)) = &audited
                     && state.state_root != durable

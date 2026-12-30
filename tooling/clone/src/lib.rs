@@ -186,10 +186,10 @@ fn audit_hashes(
     path: &Path,
     db: &Database,
 ) -> std::result::Result<(), ethrex_storage::error::StoreError> {
-    use ethrex_storage::{error::StoreError, merkle_audit::audit_durable};
+    use ethrex_storage::{api::Placement, error::StoreError, merkle_audit::audit_durable};
     let pages = PosixFileStore::open_read_only(path)
         .map_err(|err| StoreError::Custom(format!("cannot read the state file: {err}")))?;
-    audit_durable(db, &pages).map(drop)
+    audit_durable(db, &pages, Placement::Required).map(drop)
 }
 
 fn verify(path: &Path, expected: &Checkpoint) -> Result<()> {
