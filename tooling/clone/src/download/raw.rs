@@ -149,7 +149,7 @@ fn finished<T>(result: Result<T>, stopped: impl Fn() -> bool) -> Result<Option<T
 /// What connects [`check_early`] with the download beside it.
 pub(super) struct Beside<'a> {
     pub(super) arrivals: &'a Arc<Arrivals>,
-    pub(super) pool: Option<&'a Pool>,
+    pub(super) pool: Option<&'a Arc<Pool>>,
     /// Hears when the bytecode has its index.
     pub(super) indexed: Sender<()>,
     /// Gives the store on the complete files.
@@ -185,7 +185,8 @@ pub(super) fn check_early(
     std::thread::scope(|scope| {
         let state = scope.spawn(|| {
             let path = dir.join(ETHREXDB_STATE_FILENAME);
-            let pages = ArrivingPages::open(&path, bytes, arrivals.clone())?;
+            let pages = ArrivingPages::open(&path, bytes, arrivals.clone(), pool.cloned())?;
+            let pool = pool.map(Arc::as_ref);
             check_state(Arc::new(pages), target, pool, arrivals.stopped())
         });
         let history = scope.spawn(|| {

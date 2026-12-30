@@ -392,10 +392,15 @@ pub(super) fn download_with(
                                 continue;
                             }
                             match pool.last() {
-                                Some(number) => get(&chunks[number], true).and_then(|data| {
-                                    let result = pool.replace(number, data.chunk);
-                                    result.map_err(|err| bad(format!("{err:#}")))
-                                }),
+                                Some(number) => match get(&chunks[number], true) {
+                                    Ok(data) => {
+                                        let result = pool.replace(number, data.chunk);
+                                        result.map_err(|err| bad(format!("{err:#}")))
+                                    }
+                                    // It has got its hashes meanwhile, so nobody needs this any more.
+                                    Err(_) if !pool.is_waiting(number) => Ok(()),
+                                    Err(err) => Err(err),
+                                },
                                 None => {
                                     std::thread::sleep(Duration::from_millis(5));
                                     continue;

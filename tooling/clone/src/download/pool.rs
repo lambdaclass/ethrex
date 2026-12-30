@@ -186,6 +186,10 @@ impl Pool {
         self.held() == 0
     }
 
+    pub(super) fn is_waiting(&self, number: usize) -> bool {
+        lock(&self.chunks[number - self.first]).is_some()
+    }
+
     /// Use a chunk that was fetched again, with its hashes, unless it has got them meanwhile. Those that were
     /// computed must be the same: nobody compares them later.
     pub(super) fn replace(&self, number: usize, chunk: Vec<u8>) -> Result<()> {
@@ -374,6 +378,7 @@ mod tests {
     use super::{
         super::{
             BadSnapshot,
+            arrivals::ArrivingPages,
             fetch::{self, Smaller},
             source::{FetchError, Source},
         },
@@ -445,9 +450,7 @@ mod tests {
         let path = dir.path().join("ethrexdb.dat");
         File::create(&path)?;
         let bytes = snapshot.files[0].bytes;
-        let mut pool = Pool::with_limit(&path, bytes, arrivals.clone(), limit)?;
-        // The database of this test has few chunks, and its roots are known.
-        pool.root_chunks = 0;
+        let pool = Arc::new(Pool::with_limit(&path, bytes, arrivals.clone(), limit)?);
         let objects = [snapshot.packed.objects.clone()];
         let smaller = Smaller {
             objects: &objects,
@@ -455,16 +458,18 @@ mod tests {
             slots: snapshot.slots.clone(),
             pool: Some(&pool),
         };
-        let db = crate::open(&snapshot.state)?;
-        let (roots, root) = (
-            Roots::of(&db, &Known::find(&snapshot.state)?)?,
-            db.durable_head().block.state_root,
-        );
         snapshot.source.1.store(0, Ordering::Relaxed);
         std::thread::scope(|scope| {
             let _end = arrivals.guard();
             let walked = scope.spawn(|| match check {
-                true => walk(&pool, roots, root, arrivals.stopped()).map(drop),
+                true => {
+                    // The engine reads the roots of both trees when it opens the database. Their chunk lacks hashes.
+                    let pages =
+                        ArrivingPages::open(&path, bytes, arrivals.clone(), Some(pool.clone()))?;
+                    let db = crate::open_pages(Arc::new(pages))?;
+                    let root = db.durable_head().block.state_root;
+                    walk(&*pool, Roots::of(&db, &*pool)?, root, arrivals.stopped()).map(drop)
+                }
                 false => {
                     arrivals.stop();
                     Ok(())
@@ -488,8 +493,9 @@ mod tests {
         let chunks = snapshot.packed.objects.len();
         let hashes: u64 = snapshot.packed.hashes.iter().map(|packed| packed.1).sum();
         assert!(hashes > 100_000, "{hashes}");
-        // None of them, all without memory for waiting, and all if the check gives up.
-        assert_eq!(download(&snapshot, u64::MAX, true)?, chunks);
+        // None of them but those of the first chunk, all without memory for waiting, and all if the check
+        // gives up.
+        assert_eq!(download(&snapshot, u64::MAX, true)?, chunks + 1);
         assert_eq!(download(&snapshot, 0, true)?, 2 * chunks);
         assert!(download(&snapshot, u64::MAX, false)? > 2 * chunks);
         Ok(())
@@ -618,8 +624,8 @@ mod tests {
     #[test]
     fn a_chunk_with_other_hashes_is_refused() -> Result<()> {
         let mut snapshot = snapshot(|known, page, entries| known.all_of(page, entries))?;
-        let Packed(id, _) = &snapshot.packed.objects[0];
-        snapshot.files[0].chunks[0] = id.clone();
+        let Packed(id, _) = &snapshot.packed.objects[1];
+        snapshot.files[0].chunks[1] = id.clone();
         let err = download(&snapshot, u64::MAX, true).unwrap_err();
         assert!(err.downcast_ref::<BadSnapshot>().is_some(), "{err:#}");
         Ok(())

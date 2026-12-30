@@ -3,7 +3,8 @@
 //! A chunk arrives once its hash was right and it is written. Whoever needs one that has not arrived
 //! waits for it, and the download fetches those first. Since the whole file is needed in the end,
 //! that costs nothing.
-use super::fetch::Chunk;
+use super::{fetch::Chunk, pool::Pool};
+use crate::hashes::Pages;
 use ethrexdb::{
     AlignedPage, IoError, IoStatsSnapshot, PAGE_SIZE, PageId, PageStore, PosixFileStore, ReadBatch,
     WritePage,
@@ -239,11 +240,19 @@ pub(super) struct ArrivingPages {
     bytes: u64,
     first: usize,
     arrivals: Arc<Arrivals>,
+    /// Has the chunks that are not on disk because they lack hashes. The engine needs none of these to open a
+    /// database, but the roots of the trees can be in such a chunk.
+    pool: Option<Arc<Pool>>,
 }
 
 impl ArrivingPages {
     /// Waits for the beginning of the file.
-    pub(super) fn open(path: &Path, bytes: u64, arrivals: Arc<Arrivals>) -> anyhow::Result<Self> {
+    pub(super) fn open(
+        path: &Path,
+        bytes: u64,
+        arrivals: Arc<Arrivals>,
+        pool: Option<Arc<Pool>>,
+    ) -> anyhow::Result<Self> {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let Some(&(first, count)) = arrivals.files.get(name.as_ref()) else {
             anyhow::bail!("{name} is not downloaded");
@@ -255,6 +264,7 @@ impl ArrivingPages {
             bytes,
             first,
             arrivals,
+            pool,
         })
     }
 
@@ -284,11 +294,26 @@ impl PageStore for ArrivingPages {
     }
 
     fn read_pages(&self, ids: &[PageId]) -> Result<ReadBatch, IoError> {
+        if let Some(pool) = &self.pool {
+            let page = |id: &PageId| {
+                let page = pool.page(*id);
+                page.map_err(|err| IoError::Os(io::Error::other(format!("{err:#}"))))
+            };
+            return Ok(ReadBatch {
+                outcomes: ids.iter().map(page).collect(),
+            });
+        }
         self.wait(ids)?;
         self.file.read_pages(ids)
     }
 
     fn read_page_into(&self, id: PageId, dst: &mut AlignedPage) -> Result<(), IoError> {
+        if self.pool.is_some() {
+            for page in self.read_pages(&[id])?.outcomes {
+                dst.0 = page?.0;
+            }
+            return Ok(());
+        }
         self.wait(&[id])?;
         self.file.read_page_into(id, dst)
     }
@@ -298,6 +323,11 @@ impl PageStore for ArrivingPages {
         ids: &[PageId],
         on_page: &mut dyn FnMut(usize, Result<Arc<AlignedPage>, IoError>),
     ) -> Result<(), IoError> {
+        if self.pool.is_some() {
+            let pages = self.read_pages(ids)?.outcomes.into_iter().enumerate();
+            pages.for_each(|(index, page)| on_page(index, page));
+            return Ok(());
+        }
         self.wait(ids)?;
         self.file.read_pages_streaming(ids, on_page)
     }

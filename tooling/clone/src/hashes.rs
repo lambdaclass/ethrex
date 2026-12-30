@@ -382,8 +382,9 @@ struct Entry {
     index: usize,
 }
 
-/// The value of an account or slot takes at most 96 bytes. Those of anchors are read from the page.
-struct Value([u8; 96], usize);
+/// The value of an account takes at most 115 bytes: its generation, three lengths, nonce, balance, storage
+/// root and code hash. That of a slot is shorter, and those of anchors are read from the page.
+struct Value([u8; 128], usize);
 
 impl Value {
     fn bytes(&self) -> &[u8] {
@@ -582,7 +583,7 @@ pub(crate) fn read_again(page: &AlignedPage) -> Result<()> {
 /// Keep the value of an account or slot. That of an anchor is read from the page later, with the places of
 /// its hashes. Here it has to be one that the engine understands, also if nothing uses it any more.
 fn read_value(tag: KeyTag, bytes: &[u8]) -> Result<Value> {
-    let mut value = Value([0; 96], 0);
+    let mut value = Value([0; 128], 0);
     match tag {
         KeyTag::FlatAccount | KeyTag::FlatStorage => {
             let target = value.0.get_mut(..bytes.len()).context("damaged page")?;
@@ -648,13 +649,25 @@ impl Anchor {
     }
 }
 
+/// An anchor with its children, as older versions of the engine wrote it. Each child has the general form
+/// there, without a tag of its own.
+const GENERAL_CHILDREN: u8 = 4;
+/// The same with short forms for most children.
+const SHORT_CHILDREN: u8 = 5;
+
 /// Position of each child's summary in that of an anchor, by its tag.
 fn children(summary: &[u8]) -> Option<[(u8, usize); 16]> {
+    let is_general = *summary.first()? == GENERAL_CHILDREN;
     let mut at = 1 + node_len(summary.get(1..)?)?;
     let mut all = [(0, 0); 16];
     for child in &mut all {
-        let tag = *summary.get(at)?;
-        at += 1;
+        let tag = match is_general {
+            true => 3,
+            false => {
+                at += 1;
+                *summary.get(at - 1)?
+            }
+        };
         *child = (tag, at);
         at += match tag {
             0 => 0,
@@ -789,6 +802,32 @@ impl Expect<'_> {
     }
 }
 
+/// The hashes that an anchor must have if it covers `computed`. None if anything else in it is different.
+fn expected(anchor: &Anchor, computed: &SubtreeSummary, has_references: bool) -> Option<Parts> {
+    let summary = anchor.summary();
+    let mut expect = Expect {
+        page: &anchor.page,
+        has_references,
+        summary,
+        start: anchor.start,
+        parts: Vec::new(),
+    };
+    match &anchor.children {
+        None => expect.plain(0, summary.len(), computed)?,
+        Some(all) => {
+            expect.node(1, computed)?;
+            let (own_path, _) = branch(computed)?;
+            for (child, place) in children(summary)?.into_iter().enumerate() {
+                let mut path = own_path;
+                path.push(child as u8).ok()?;
+                expect.child(place, &path, &all[child])?;
+            }
+        }
+    }
+    let parts = expect.parts;
+    is_read_as(anchor, &parts, computed).then_some(parts)
+}
+
 /// Whether the engine reads the summary of an anchor, with these parts in place, as what was computed.
 fn is_read_as(anchor: &Anchor, parts: &Parts, computed: &SubtreeSummary) -> bool {
     let read = || {
@@ -799,7 +838,9 @@ fn is_read_as(anchor: &Anchor, parts: &Parts, computed: &SubtreeSummary) -> bool
                 .get_mut(at..at + bytes.len())?
                 .copy_from_slice(bytes);
         }
-        if let Some(children_computed) = &anchor.children {
+        if let Some(children_computed) = &anchor.children
+            && summary[0] == SHORT_CHILDREN
+        {
             // The engine resolves references to accounts on the page in the same way before it decodes.
             let mut resolved = summary[..1 + node_len(&summary[1..])?].to_vec();
             for (child, (tag, at)) in children(&summary)?.into_iter().enumerate() {
@@ -941,49 +982,19 @@ impl<L: Leaf> Trie<L> {
         let Some(anchor) = self.anchors.pop() else {
             return Ok(());
         };
-        let summary = anchor.summary();
-        let mut expect = Expect {
-            page: &anchor.page,
-            has_references: L::HAS_REFERENCES,
-            summary,
-            start: anchor.start,
-            parts: Vec::new(),
+        let computed = match &anchor.children {
+            None => L::summary(&self.keys),
+            Some(children) => combine_children(anchor.prefix, children),
         };
-        let mismatch = || {
+        if anchor.children.is_none() {
+            self.keys.clear();
+        }
+        let parts = expected(&anchor, &computed, L::HAS_REFERENCES).ok_or_else(|| {
             wrong(format!(
                 "the anchor at {:?} does not match its keys",
                 anchor.prefix
             ))
-        };
-        let computed = match &anchor.children {
-            None => {
-                let computed = L::summary(&self.keys);
-                self.keys.clear();
-                expect
-                    .plain(0, summary.len(), &computed)
-                    .ok_or_else(mismatch)?;
-                computed
-            }
-            Some(computed) => {
-                let own = combine_children(anchor.prefix, computed);
-                let mut all = || {
-                    expect.node(1, &own)?;
-                    let (own_path, _) = branch(&own)?;
-                    for (child, place) in children(summary)?.into_iter().enumerate() {
-                        let mut path = own_path;
-                        path.push(child as u8).ok()?;
-                        expect.child(place, &path, &computed[child])?;
-                    }
-                    Some(())
-                };
-                all().ok_or_else(mismatch)?;
-                own
-            }
-        };
-        let parts = expect.parts;
-        if !is_read_as(&anchor, &parts, &computed) {
-            return Err(mismatch());
-        }
+        })?;
         pages.hashes(&anchor.page, anchor.id, anchor.index, parts)?;
         match self.anchors.last_mut() {
             Some(parent) => {
@@ -1026,7 +1037,7 @@ impl<L: Leaf> Trie<L> {
         let summary = &entry.page.0[value.clone()];
         let (mut split, mut computed) = (0, None);
         match summary.first() {
-            Some(5) if prefix.len() < 64 => {
+            Some(&(GENERAL_CHILDREN | SHORT_CHILDREN)) if prefix.len() < 64 => {
                 let children = children(summary).ok_or_else(|| bad("is damaged"))?;
                 for (index, child) in children.into_iter().enumerate() {
                     split |= u16::from(is_split(summary, child)) << index;
@@ -1301,6 +1312,78 @@ mod tests {
         db.checkpoint_through(block)?;
         drop(db);
         Ok(fs::read(&path)?)
+    }
+
+    /// Anchors that an older version of the engine wrote have another form, and accounts can have the largest numbers.
+    #[test]
+    fn all_valid_forms_are_accepted() -> Result<()> {
+        let prefix = NibblePath::from_nibbles(&[1, 2, 3]).map_err(wrong)?;
+        let mut keys: Vec<_> = (0..200u64)
+            .map(|number| {
+                let mut hash = keccak256(&number.to_le_bytes());
+                hash.0[0] = 0x12;
+                hash.0[1] = 0x30 | hash.0[1] & 15;
+                (NibblePath::from_h256(&hash), U256::from_u64(number + 1))
+            })
+            .collect();
+        keys.sort_by_key(|(path, _)| *path);
+        // One child without keys, and one with a single one.
+        keys.retain(|(path, _)| path.get(3) != 4);
+        let single = keys.iter().position(|(path, _)| path.get(3) == 9);
+        let single = keys[single.context("no such key")?].0;
+        keys.retain(|(path, _)| path.get(3) != 9 || *path == single);
+        let all: [SubtreeSummary; 16] = std::array::from_fn(|child| {
+            let below = |(path, _): &&(NibblePath, U256)| usize::from(path.get(3)) == child;
+            U256::summary(&keys.iter().filter(below).copied().collect::<Vec<_>>())
+        });
+        let computed = combine_children(prefix, &all);
+        let stored = computed.clone().into_split16(&all);
+        for (tag, summary) in [
+            (GENERAL_CHILDREN, stored.encode()),
+            (SHORT_CHILDREN, stored.encode_v4()),
+        ] {
+            assert_eq!(summary[0], tag);
+            for change in [false, true] {
+                let mut page = AlignedPage([0; PAGE_SIZE]);
+                page.0[100..100 + summary.len()].copy_from_slice(&summary);
+                let split = children(&summary).context("no children")?;
+                assert!(split.iter().all(|child| !is_split(&summary, *child)));
+                let mut children = Box::new(all.clone());
+                if change {
+                    children[9] = SubtreeSummary::Empty;
+                }
+                let anchor = Anchor {
+                    prefix,
+                    page: Arc::new(page),
+                    id: 2,
+                    index: 0,
+                    start: 100,
+                    end: 100 + summary.len(),
+                    children: Some(children),
+                    split: 0,
+                    child: 16,
+                    anchored: false,
+                };
+                let parts = expected(&anchor, &computed, false);
+                assert_eq!(parts.is_some(), !change, "{tag}");
+                assert!(parts.is_none_or(|parts| parts.len() > 14 && has(&anchor.page, &parts)));
+            }
+        }
+
+        let row = FlatAccountRow {
+            storage_generation: u64::MAX,
+            account: AccountState {
+                nonce: u64::MAX,
+                balance: U256([0xff; 32]),
+                storage_root: H256([1; 32]),
+                code_hash: H256([2; 32]),
+            },
+        };
+        let bytes = row.encode();
+        assert_eq!(bytes.len(), 115);
+        let value = read_value(KeyTag::FlatAccount, &bytes)?;
+        assert_eq!(FlatAccountRow::decode(value.bytes())?, row);
+        Ok(())
     }
 
     /// An anchor can name a single account, on its own page or on another one. The engine only reads a page if the

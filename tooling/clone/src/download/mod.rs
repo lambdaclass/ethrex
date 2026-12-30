@@ -790,7 +790,7 @@ fn complete(
             fetch::open(&archive, ETHREXDB_STATE_FILENAME)?;
             let bytes = files[0].bytes;
             let path = archive.join(ETHREXDB_STATE_FILENAME);
-            Some(Pool::new(&path, bytes, arrivals.clone())?)
+            Some(Arc::new(Pool::new(&path, bytes, arrivals.clone())?))
         }
         false => None,
     };
@@ -816,6 +816,7 @@ fn complete(
             })
         });
         let fetched = timed("downloaded", || {
+            let pool = pool.map(Arc::as_ref);
             fetch_all(args, source, staging, contents, limit, &arrivals, pool)
         });
         // Also after a failure, so that no check waits for more.
