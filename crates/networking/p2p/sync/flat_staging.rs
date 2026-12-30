@@ -1615,6 +1615,7 @@ impl SnapFlatStaging {
 
     /// Shutdown-cancellable variant of [`Self::open_fresh`] so open-time trash sweeps and stale
     /// staging resets yield immediately on SIGTERM instead of delaying Tokio shutdown.
+    #[cfg(test)]
     pub fn open_fresh_cancellable(
         root_dir: PathBuf,
         cancel: &tokio_util::sync::CancellationToken,

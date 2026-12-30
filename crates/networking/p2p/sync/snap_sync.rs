@@ -24,7 +24,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::metrics::{CurrentStepValue, METRICS};
 use crate::peer_handler::{
-    BlockRequestOrder, HEADER_LINK_PATIENCE, HeaderChunk, HeaderFetchOutcome, HeaderLoads,
+    BlockRequestOrder, HEADER_LINK_PATIENCE, HeaderFetchOutcome, HeaderLoads, HeaderSlot,
     PeerHandler, PeerHandlerError,
 };
 use crate::peer_table::PeerTableServerProtocol as _;
@@ -203,6 +203,38 @@ impl SnapBlockSyncState {
         self.verified_canonical_anchor = history.verified_canonical_anchor;
         self.verified_contiguous = history.verified_contiguous;
         self.speculative_codes.mark_anchored();
+    }
+
+    /// Drops the last headers of a chain that goes back to genesis, after they turned out to be of another
+    /// one, and keeps the first `kept`. Returns the header that is the last one now, and the number after
+    /// it.
+    async fn step_back(&mut self, kept: usize) -> Result<(H256, u64), SyncError> {
+        let kept = kept.min(self.block_hashes.len());
+        self.block_hashes.truncate(kept);
+        let last = u64::try_from(kept).unwrap_or(u64::MAX);
+        let store = self.store.clone();
+        let hashes = std::mem::take(&mut self.block_hashes);
+        let (hashes, genesis) = tokio::task::spawn_blocking(move || {
+            // Those that stay are the proof for a restart that they were checked.
+            if !store.cut_staged_canonical_hashes(last, &hashes)? {
+                store.discard_staged_canonical_hashes()?;
+                let genesis = store.get_canonical_block_hash_sync(0)?;
+                if let Some(genesis) = genesis.filter(|_| !hashes.is_empty()) {
+                    store.stage_canonical_hashes(1, genesis, &hashes)?;
+                }
+            }
+            Ok::<_, StoreError>((hashes, store.get_canonical_block_hash_sync(0)?))
+        })
+        .await??;
+        self.block_hashes = hashes;
+        let genesis = genesis.ok_or(SyncError::NoLatestCanonical)?;
+        let tip = self.block_hashes.last().copied();
+        self.verified_tip = tip.map(|hash| (last, hash));
+        if tip.is_none() {
+            self.verified_base_parent = None;
+            self.verified_contiguous = false;
+        }
+        Ok((tip.unwrap_or(genesis), last.saturating_add(1)))
     }
 
     /// Installs `chain`, checked from above genesis up to `pivot` and given newest first.
@@ -1276,7 +1308,7 @@ async fn anchored_history(
     // and the next batches use that time.
     let mut fetches = HeaderFetches {
         // Small in tests, so that short chains take several.
-        size: if cfg!(test) { 3 } else { 250_000 },
+        size: if cfg!(test) { 12 } else { 250_000 },
         at_once: 4,
         running: VecDeque::new(),
     };
@@ -1329,7 +1361,7 @@ fn stored_history(store: &Store, last: u64) -> Result<Option<AnchoredHistoryResu
 }
 
 /// The last headers up to the block `target`, which their hashes prove, if a peer has them.
-async fn request_last_headers(peers: &mut PeerHandler, target: H256) -> Option<HeaderChunk> {
+async fn request_last_headers(peers: &mut PeerHandler, target: H256) -> Option<Vec<BlockHeader>> {
     const ATTEMPTS: usize = 8;
     for _ in 0..ATTEMPTS {
         let mut headers = request_headers_below(peers.clone(), target).await;
@@ -1339,32 +1371,73 @@ async fn request_last_headers(peers: &mut PeerHandler, target: H256) -> Option<H
         }
         if !headers.is_empty() {
             headers.reverse();
-            return Some(HeaderChunk {
-                peer_id: H256::zero(),
-                headers,
-            });
+            return Some(headers);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     None
 }
 
-/// Puts the headers of `last` from block `first` on in the place of those in `chunks`.
-fn replace_last_headers(chunks: &mut Vec<HeaderChunk>, last: &HeaderChunk, first: u64) {
-    let mut last = last.clone();
-    last.headers.retain(|header| header.number >= first);
-    let Some(from) = last.headers.first().map(|header| header.number) else {
+/// Requests the headers below those in `last` by their hashes, some at a time, until they meet the chain
+/// `stored`, which begins with block 1. Returns how many headers of that are right, once this is known,
+/// and whether there are any new ones.
+async fn extend_last_headers(
+    peers: &PeerHandler,
+    last: &mut Vec<BlockHeader>,
+    stored: &[H256],
+) -> (Option<usize>, bool) {
+    const REQUESTS: usize = 32;
+    let index = |number: u64| usize::try_from(number).ok()?.checked_sub(1);
+    let is_stored =
+        |number: u64, hash: H256| index(number).and_then(|index| stored.get(index)) == Some(&hash);
+    let mut extended = false;
+    for _ in 0..REQUESTS {
+        let Some(first) = last.first() else {
+            break;
+        };
+        let below = first.number.saturating_sub(1);
+        if below == 0 || is_stored(below, first.parent_hash) {
+            // The first ones may be stored as well.
+            let known = last
+                .iter()
+                .take_while(|header| is_stored(header.number, header.hash()))
+                .count();
+            let right = usize::try_from(below).unwrap_or(usize::MAX);
+            return (Some(right.saturating_add(known)), extended);
+        }
+        let mut headers = request_headers_below(peers.clone(), first.parent_hash).await;
+        if cfg!(test) {
+            headers.truncate(8);
+        }
+        // Down to block 1, as genesis is not one of them.
+        headers.retain(|header| header.number > 0);
+        if headers.is_empty() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        }
+        extended = true;
+        headers.reverse();
+        last.splice(..0, headers);
+    }
+    (None, extended)
+}
+
+/// Puts the headers of `last` from block `first` on in the place of those in `slots`.
+fn replace_last_headers(slots: &mut Vec<HeaderSlot>, last: &[BlockHeader], first: u64) {
+    let last: Vec<_> = last
+        .iter()
+        .filter(|header| header.number >= first)
+        .cloned()
+        .collect();
+    let Some(from) = last.first().map(|header| header.number) else {
         return;
     };
-    for chunk in chunks.iter_mut() {
-        chunk.headers.retain(|header| header.number < from);
-    }
-    chunks.retain(|chunk| !chunk.headers.is_empty());
-    chunks.push(last);
+    slots.retain_mut(|slot| slot.keep_below(from));
+    slots.push(HeaderSlot::new(H256::zero(), last));
 }
 
 async fn anchored_history_from(
-    fetches: &mut HeaderFetches<Option<Vec<HeaderChunk>>>,
+    fetches: &mut HeaderFetches<Option<Vec<HeaderSlot>>>,
     peers: &mut PeerHandler,
     store: &Store,
     head: &BlockHeader,
@@ -1379,7 +1452,12 @@ async fn anchored_history_from(
     const ANCHORED_HEADER_POLL_INTERVAL: Duration = Duration::from_secs(5);
     /// Without any new header for this long the cycle ends. A peer that sends wrong headers or none is
     /// no reason for that, as the state is downloaded meanwhile and would be lost.
-    const HISTORY_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 600 });
+    const HISTORY_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 12 } else { 600 });
+    /// Steps back that count as progress. After them it has to get further than before in time.
+    const MAX_FREE_STEPS_BACK: u32 = 8;
+    /// Slots that wait for later headers to decide about them. More than that only come together if all
+    /// headers are from a single peer, and then there is nobody else to ask.
+    const MAX_UNDECIDED: usize = if cfg!(test) { 40 } else { 4_096 };
 
     let mut state = SnapBlockSyncState::new(store.clone()).with_target(sync_target.clone());
     let mut approved_rev = sync_target.target_rev;
@@ -1402,12 +1480,17 @@ async fn anchored_history_from(
         (parent, next) = (hash, number.saturating_add(1));
         state.install_anchored_history(stored);
     }
-    let mut furthest = next;
+    // The highest header that was linked.
+    let mut furthest = next.saturating_sub(1);
     let mut last_progress = Instant::now();
     let mut attempts = 0u64;
-    let mut unlinked_batches = 0u64;
-    let mut starts_over = 0u8;
-    let mut last_headers: Option<HeaderChunk> = None;
+    let mut unlinked_rounds = 0u64;
+    let mut steps_back = 0u32;
+    let mut last_headers: Option<Vec<BlockHeader>> = None;
+    // From `next` on: headers that are not known to be of the chain yet, and not stored.
+    let mut undecided: Vec<HeaderSlot> = Vec::new();
+    // Whether these have to be linked before others are of use.
+    let mut repair = false;
     struct PendingHeaderWrite {
         retained: Vec<BlockHeader>,
         batch_hashes: Vec<H256>,
@@ -1492,7 +1575,7 @@ async fn anchored_history_from(
     }
 
     enum FetchOutcome {
-        Batch(Option<Vec<HeaderChunk>>),
+        Batch(Option<Vec<HeaderSlot>>),
         Cancelled,
     }
 
@@ -1525,10 +1608,16 @@ async fn anchored_history_from(
         // with fetching the next 500k-header batch from peers (bounded to 1 in-flight batch via
         // cooperative `tx.closed()` + `tokio::join!`: zero detached blocking writes even when
         // account download fails mid-write, strict sequential checkpoints!).
-        fetches
-            .align(next, head.number, |start| start_fetch(peers, start))
-            .await?;
+        let next_fetch = undecided.last().map_or(next, HeaderSlot::end);
+        if !repair {
+            fetches
+                .align(next_fetch, head.number, |start| start_fetch(peers, start))
+                .await?;
+        }
         let fetch_fut = async {
+            if repair {
+                return Ok(FetchOutcome::Batch(Some(Vec::new())));
+            }
             let mut last_downloaded = METRICS.downloaded_headers.get();
             let mut last_progress = Instant::now();
             loop {
@@ -1555,7 +1644,7 @@ async fn anchored_history_from(
                             last_progress = Instant::now();
                         } else if last_progress.elapsed() >= ANCHORED_HEADER_STALL_TIMEOUT {
                             warn!(
-                                next,
+                                next = next_fetch,
                                 target = %target,
                                 stalled_secs = last_progress.elapsed().as_secs(),
                                 "Anchored header download made zero progress; cancelling stalled fetch"
@@ -1587,11 +1676,11 @@ async fn anchored_history_from(
         let Some(batch) = batch_opt else {
             attempts = attempts.saturating_add(1);
             if last_progress.elapsed() >= HISTORY_PATIENCE {
-                warn!(next, target = %target, attempts, "No peer sends the headers");
+                warn!(next = next_fetch, target = %target, attempts, "No peer sends the headers");
                 return Err(SyncError::NoBlockHeaders);
             }
             debug!(
-                next,
+                next = next_fetch,
                 attempts, "Anchored header batch returned empty; retrying"
             );
             tokio::select! {
@@ -1600,26 +1689,35 @@ async fn anchored_history_from(
             }
             continue;
         };
-        let after_batch = batch
-            .last()
-            .and_then(|chunk| chunk.headers.last())
-            .map_or(next, |header| header.number.saturating_add(1));
-        let is_last = after_batch > head.number;
-        let mut chunks = batch;
-        let mut end = None;
-        if is_last {
+        let more = !batch.is_empty();
+        undecided.extend(batch);
+        let after = undecided.last().map_or(next, HeaderSlot::end);
+        let is_last = after > head.number;
+        if is_last && (more || last_headers.is_none()) {
             // By hash, as peers may not serve the head by its number any more after a reorg.
             if last_headers.is_none() {
                 last_headers = request_last_headers(peers, target).await;
             }
             if let Some(last) = &last_headers {
-                replace_last_headers(&mut chunks, last, next);
+                replace_last_headers(&mut undecided, last, next);
             }
-            end = Some(target);
         }
-        let expected = chunks.len();
-        let link =
-            peers.link_header_chunks(chunks, Some(parent), end, &loads, HEADER_LINK_PATIENCE);
+        let end = is_last.then_some(target);
+        let accept_all = undecided.len() > MAX_UNDECIDED;
+        let slots = undecided.len();
+        let link = peers.link_headers(
+            &mut undecided,
+            Some(parent),
+            end,
+            accept_all,
+            &loads,
+            // The end is certain, and what is before it can be found by hash.
+            if is_last {
+                HEADER_LINK_PATIENCE.mul_f64(0.25)
+            } else {
+                HEADER_LINK_PATIENCE
+            },
+        );
         let superseded = async {
             while !sync_target.is_cancelled()
                 && store.fcu_epoch() == sync_target.target_fcu_epoch
@@ -1634,7 +1732,7 @@ async fn anchored_history_from(
             linked = link => linked,
             _ = superseded => return Err(SyncError::TargetSuperseded),
         };
-        let (linked, complete) = match linked {
+        let linked = match linked {
             Err(err) if err.is_recoverable() && last_progress.elapsed() < HISTORY_PATIENCE => {
                 debug!(%err, "Requesting headers again failed");
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1642,49 +1740,79 @@ async fn anchored_history_from(
             }
             linked => linked?,
         };
-        if !complete {
-            unlinked_batches = unlinked_batches.saturating_add(1);
+        repair = !linked.complete;
+        attempts = 0;
+        // Headers that were there before, and had to be dropped, are no progress.
+        let reached_now = linked
+            .headers
+            .last()
+            .map(|header| header.number)
+            .max((linked.complete).then(|| after.saturating_sub(1)));
+        if reached_now.is_some_and(|number| number > furthest) {
+            furthest = reached_now.unwrap_or(furthest);
+            last_progress = Instant::now();
+        }
+        if linked.headers.is_empty() {
+            if linked.complete {
+                continue;
+            }
+            unlinked_rounds = unlinked_rounds.saturating_add(1);
             warn!(
                 next,
                 target = %target,
-                linked = linked.len(),
-                expected,
-                unlinked_batches,
+                slots,
+                unlinked_rounds,
                 "No peer has the headers that belong between those that were downloaded; retrying"
             );
             if last_progress.elapsed() >= HISTORY_PATIENCE {
                 return Err(SyncError::InvalidRangeReceived);
             }
-            // Nobody has a child of the last header that was stored, so that one must be wrong.
-            if linked.is_empty() && unlinked_batches >= 2 && next > 1 && starts_over < 3 {
+            let mut keep = None;
+            if is_last && let Some(last) = &mut last_headers {
+                let (right, extended) = extend_last_headers(peers, last, &state.block_hashes).await;
+                if extended {
+                    last_progress = Instant::now();
+                }
+                if right == Some(state.block_hashes.len()) || (right.is_none() && extended) {
+                    replace_last_headers(&mut undecided, last, next);
+                    continue;
+                }
+                keep = right;
+            }
+            // If nobody has a child of the last header that was stored, that one must be wrong. If there
+            // are some, but they lead nowhere, they may be of the same other chain as the stored ones.
+            let rounds = if linked.follows_parent { 3 } else { 2 };
+            if keep.is_none() && unlinked_rounds >= rounds {
+                let first_step: usize = if cfg!(test) { 8 } else { 256 };
+                let dropped = first_step.saturating_mul(4usize.saturating_pow(steps_back.min(4)));
+                keep = Some(state.block_hashes.len().saturating_sub(dropped));
+            }
+            if let Some(keep) = keep
+                && next > 1
+            {
+                (parent, next) = state.step_back(keep).await?;
                 warn!(
                     next,
-                    "The headers stored so far are not of the chain; starting them over"
+                    "The last headers stored are not of the chain; going back"
                 );
-                starts_over = starts_over.saturating_add(1);
-                unlinked_batches = 0;
-                let store = store.clone();
-                tokio::task::spawn_blocking(move || store.discard_staged_canonical_hashes())
-                    .await??;
-                state =
-                    SnapBlockSyncState::new(state.store.clone()).with_target(sync_target.clone());
-                parent = genesis;
-                next = 1;
-                furthest = 1;
-                last_progress = Instant::now();
+                steps_back = steps_back.saturating_add(1);
+                let steps = u64::from(steps_back);
+                let progress = &mut diagnostics.write().await.phase_progress;
+                progress.insert("header_steps_back".into(), steps);
+                unlinked_rounds = 0;
+                undecided.clear();
+                repair = false;
+                loads.forgive();
+                if !linked.follows_parent && steps_back <= MAX_FREE_STEPS_BACK {
+                    furthest = next;
+                    last_progress = Instant::now();
+                }
             }
             continue;
         }
-        attempts = 0;
-        unlinked_batches = 0;
-        // Headers that were there before, and had to be dropped, are no progress.
-        if after_batch > furthest {
-            furthest = after_batch;
-            last_progress = Instant::now();
-        }
-        let batch: Vec<BlockHeader> = linked.into_iter().flat_map(|chunk| chunk.headers).collect();
+        unlinked_rounds = 0;
         let Some((retained, new_parent, new_next, reached)) =
-            validate_header_batch_toward_target(batch, parent, next, head)
+            validate_header_batch_toward_target(linked.headers, parent, next, head)
         else {
             return Err(SyncError::InvalidRangeReceived);
         };
@@ -2348,10 +2476,11 @@ pub(crate) async fn sync_cycle_snap_with_target(
             .join("manifest.bin")
             .try_exists()
             .map_err(|e| SyncError::FileSystem(format!("check flat staging manifest: {e}")))?;
-        let resumed = manifest_exists || store.get_header_download_checkpoint().await?.is_some();
+        let checkpoint = store.get_header_download_checkpoint().await?.is_some();
+        let resumed = manifest_exists || checkpoint;
         let stored_headers = store.staged_canonical_tip().map(|(number, _)| number);
         // Without rows of its headers, what a checkpoint covers has to be checked first.
-        if !resumed || stored_headers.is_some() {
+        if !checkpoint || stored_headers.is_some() {
             if matches!(
                 resolve_cold_overlap_probe(
                     &store,
@@ -2370,10 +2499,8 @@ pub(crate) async fn sync_cycle_snap_with_target(
                 return Ok(());
             }
             let many_missing = |head: &BlockHeader| {
-                !resumed
-                    || stored_headers.is_some_and(|stored| {
-                        head.number.saturating_sub(stored) >= MISSING_HEADERS_TO_OVERLAP
-                    })
+                let missing = head.number.saturating_sub(stored_headers.unwrap_or(0));
+                !resumed || missing >= MISSING_HEADERS_TO_OVERLAP
             };
             if let Some(head) = probe.filter(|h| eligible_probe(h, sync_head) && many_missing(h)) {
                 let published = run_overlapped_snap_cycle_with_target(
@@ -4542,13 +4669,27 @@ async fn snap1_ethrexdb_direct_sync(
             }
         }
 
+        account_download_ms = u64::try_from(acct_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // Also if headers are missing, or their download has failed, for a restart to go on from here.
+        // Nothing is published before they are complete, and its root is checked then.
+        save_flat_staging_progress(
+            &staging,
+            None,
+            datadir,
+            genesis_hash,
+            pivot_header,
+            &mut storage_accounts,
+            true,
+        )
+        .await?;
+        manifest_saved = true;
+
         // Do NOT block Bulk Storage waiting for `anchored_history` (`0..pivot` historical headers):
         // Bulk Storage writes strictly to isolated `snap1_flat_staging` (leaving incremental
         // header persistence to `anchored_history` while keeping state publication strictly gated
         // until headers reach the anchor). We poll `history`
         // non-blockingly during storage/healing and unconditionally `await` `history` before any
-        // `update_pivot`, first durable manifest on late completion, bytecode reconciliation,
-        // pivot body fetch, or pivot activation.
+        // `update_pivot`, bytecode reconciliation, pivot body fetch, or pivot activation.
         if let Some(rx) = history.as_mut() {
             match rx.try_recv() {
                 Ok(hist) => {
@@ -4561,21 +4702,6 @@ async fn snap1_ethrexdb_direct_sync(
                 }
             }
         }
-
-        account_download_ms = u64::try_from(acct_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-        // Also if headers are missing, for a restart to go on from here. Nothing is published before
-        // they are complete, and its root is checked then.
-        save_flat_staging_progress(
-            &staging,
-            None,
-            datadir,
-            genesis_hash,
-            pivot_header,
-            &mut storage_accounts,
-            true,
-        )
-        .await?;
-        manifest_saved = true;
     }
 
     // Detached speculative background bytecode downloader: bounded, cancellable, and never
@@ -9226,9 +9352,10 @@ async fn fetch_single_block_body(
     store: &Store,
     target: Option<&super::full::SyncTargetGuard>,
 ) -> Result<BlockBody, SyncError> {
-    const MAX_EMPTY_ATTEMPTS: usize = 16;
+    /// All of the state is there by now, so an outage is waited for.
+    const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 8 } else { 600 });
     let headers = [header.clone()];
-    let mut empty_attempts = 0usize;
+    let started = Instant::now();
     loop {
         if let Some(t) = target
             && (t.is_cancelled() || store.fcu_epoch() != t.target_fcu_epoch)
@@ -9241,8 +9368,7 @@ async fn fetch_single_block_body(
         {
             return Ok(body);
         }
-        empty_attempts += 1;
-        if empty_attempts >= MAX_EMPTY_ATTEMPTS {
+        if started.elapsed() >= PATIENCE {
             return Err(SyncError::NoBlocks);
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -11000,8 +11126,8 @@ mod block_sync_state_tests {
         )))
         .unwrap();
         genesis.alloc.clear();
-        // Batches have 3 headers in tests. The last one is full, then has one header, then two.
-        for count in [30u64, 31, 32] {
+        // Batches have 12 headers in tests. The last one is full, then has one header, then two.
+        for count in [36u64, 37, 38] {
             let mut provider = Store::new("", EngineType::InMemory).unwrap();
             let mut store = Store::new("", EngineType::InMemory).unwrap();
             provider.add_initial_state(genesis.clone()).await.unwrap();
@@ -12607,9 +12733,10 @@ mod block_sync_state_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn resolve_cold_overlap_probe_adopts_fresh_head_falls_back_on_timeout_and_honors_cancel_and_epoch()
      {
+        // The time of the paused clock, which does not depend on how busy the machine is.
         use crate::network::P2PContext;
         use crate::peer_table::PeerTableServer;
         use crate::rlpx::initiator::RLPxInitiator;
@@ -12620,6 +12747,7 @@ mod block_sync_state_tests {
         use bytes::Bytes;
         use ethrex_common::types::Genesis;
         use std::net::Ipv4Addr;
+        use tokio::time::Instant;
         use tokio_util::sync::CancellationToken;
         use tokio_util::task::TaskTracker;
 
