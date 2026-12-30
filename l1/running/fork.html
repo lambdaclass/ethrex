@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-775a39a4.js";
+            window.path_to_searchindex_js = "../../searchindex-3bcb6234.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-62f5f761.js"></script>
@@ -180,7 +180,7 @@
 <h1 id="local-fork-mode-ethrex-fork"><a class="header" href="#local-fork-mode-ethrex-fork">Local Fork Mode (<code>ethrex fork</code>)</a></h1>
 <p><code>ethrex fork</code> is a built-in, zero-copy, cryptographically verified Ethereum fork and local development simulator (drop-in Anvil/Hardhat replacement) powered by <strong>EthrexDB</strong> and <strong>LEVM</strong>.</p>
 <ul>
-<li><strong>Zero-copy local datadir mounts (<code>--datadir</code>):</strong> Mounts an existing quiescent <code>EthrexDB</code> or <code>RocksDB</code> datadir strictly read-only (<code>O_RDONLY</code> + shared <code>flock(LOCK_SH | LOCK_NB)</code> on <code>.ethrex_datadir.lock</code> and <code>ethrexdb.dat</code>/<code>ethrexdb.code</code>) with zero bytes copied and zero mutations to disk. On EthrexDB, private copy-on-write <code>StateBranch</code> forks compute real inline Merkle <code>stateRoot</code>s and verifiable <code>eth_getProof</code> witnesses.</li>
+<li><strong>Zero-copy local datadir mounts (<code>--datadir</code>):</strong> Mounts an existing quiescent <code>EthrexDB</code> datadir strictly read-only (<code>O_RDONLY</code> + shared <code>flock(LOCK_SH | LOCK_NB)</code> on <code>.ethrex_datadir.lock</code> and <code>ethrexdb.dat</code>/<code>ethrexdb.code</code>) with zero bytes copied and zero mutations to disk. On EthrexDB, private copy-on-write <code>StateBranch</code> forks compute real inline Merkle <code>stateRoot</code>s and verifiable <code>eth_getProof</code> witnesses.</li>
 <li><strong>Cryptographically verified remote RPC forks (<code>--fork-url</code>):</strong> Verifies remote account and storage state via <code>eth_getProof</code> MPT proofs against the pinned block’s <code>stateRoot</code> (plus <code>keccak256</code> bytecode verification and persistent NVMe caching).</li>
 <li><strong>Instant genesis mode:</strong> Starts immediately with 10 deterministic pre-funded accounts (standard Hardhat/Anvil mnemonic), <code>Multicall3</code> + <code>CREATE2</code> + EIP-4788/2935 predeploys, copy-on-write snapshot DAG, and named branches.</li>
 </ul>
@@ -192,7 +192,7 @@
 </code></pre>
 <p><strong>Zero-copy fork of a synced local datadir (strictly read-only):</strong></p>
 <blockquote>
-<p>Note: Mounting an EthrexDB datadir (<code>ethrexdb.dat</code>) requires building <code>ethrex</code> with <code>--features ethrexdb</code> (e.g. <code>cargo build --release -p ethrex --features ethrexdb</code>). RocksDB datadirs work with default features.</p>
+<p>Note: A build with <code>--no-default-features</code> needs <code>--features ethrexdb</code> to mount a datadir. Datadirs with RocksDB files are refused.</p>
 <p>An EthrexDB datadir holds the state of its durable head only, up to 128 blocks below the canonical head of the node that wrote it. The fork starts at the durable head, the one block <code>--fork-block-number</code> accepts with such a datadir.</p>
 </blockquote>
 <pre><code class="language-sh">ethrex fork --datadir /var/lib/ethrex --port 8545
@@ -254,7 +254,7 @@ cast rpc anvil_reset
 <tbody>
 <tr><td><code>-p, --port &lt;PORT&gt;</code></td><td><code>8545</code></td><td>HTTP/WebSocket JSON-RPC listen port.</td></tr>
 <tr><td><code>--host &lt;IP&gt;</code></td><td><code>127.0.0.1</code></td><td>Bind IP address (non-loopback binds require <code>--auth-token</code> / <code>--auth-token-file</code> unless <code>--insecure-allow-remote</code> is explicitly passed).</td></tr>
-<tr><td><code>--datadir &lt;PATH&gt;</code></td><td>—</td><td>Mount an existing EthrexDB or RocksDB datadir strictly read-only (<code>O_RDONLY</code> + <code>LOCK_SH</code>).</td></tr>
+<tr><td><code>--datadir &lt;PATH&gt;</code></td><td>—</td><td>Mount an existing EthrexDB datadir strictly read-only (<code>O_RDONLY</code> + <code>LOCK_SH</code>).</td></tr>
 <tr><td><code>-f, --fork-url &lt;URL&gt;</code></td><td>—</td><td>Fork remote state over Ethereum JSON-RPC (with <code>eth_getProof</code> MPT verification enabled by default).</td></tr>
 <tr><td><code>--fork-block-number &lt;BLOCK&gt;</code></td><td>latest</td><td>Pin the fork to a specific block number.</td></tr>
 <tr><td><code>--no-verify-rpc</code></td><td><code>false</code></td><td>Disable cryptographic <code>eth_getProof</code> verification on <code>--fork-url</code> (unsafe; only for broken upstream RPCs).</td></tr>
