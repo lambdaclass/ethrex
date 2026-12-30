@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-3bcb6234.js";
+            window.path_to_searchindex_js = "searchindex-cc8dcb9c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-62f5f761.js"></script>
@@ -1723,7 +1723,9 @@ different checkpoints.</p>
 <p>For a persistent standard L2 sequencer with SQL rollup storage, set
 <code>ETHREX_L2_BLOCK_JOURNAL=create</code> to initialize <code>ethrexdb.journal</code>. On subsequent starts,
 use <code>existing</code> to require the file. When unset, the node opens a journal if present and runs
-without one otherwise. The journal can be created on a chain that already has blocks: the node
+without one otherwise. If the start that creates the journal is killed, start again with
+<code>create</code>, which completes the creation. An empty journal is refused otherwise, as it may have lost its
+blocks: restore it from a backup if it was in use before. The journal can be created on a chain that already has blocks: the node
 seals its canonical head first. Back up the journal and rollup database along with the chain.</p>
 <p>The sequencer saves the fee configuration and rollup data, syncs the signed block to the
 journal, then publishes fork choice. Startup checks the database identity and lineage and
@@ -4240,7 +4242,7 @@ the node logs a warning rather than pretending otherwise.</p>
 </ul>
 <p>The newer-database case is easy to reach when the same datadir is shared by binaries built from different branches (for example, an image built from <code>main</code> and one built from a devnet branch): the first newer binary that opens the datadir stamps its own version, and the older one then refuses to open it.</p>
 <h2 id="checking-a-database-offline"><a class="header" href="#checking-a-database-offline">Checking a database offline</a></h2>
-<p><code>ethrex check-db</code> recomputes the state from what is stored and compares it with the chain, like geth’s <code>snapshot verify-state</code> or reth’s <code>db checksum</code>. It opens the database read-only: nothing is written, no migration runs, and a database of another schema version is refused. Run it on a stopped node or on a checkpoint copy of its datadir. On a running node it sees the database as of the moment it opened it, without the newest state the node keeps in memory, so it can report problems that are not there.</p>
+<p><code>ethrex check-db</code> recomputes the state from what is stored and compares it with the chain, like geth’s <code>snapshot verify-state</code> or reth’s <code>db checksum</code>. It opens the database read-only: no data is changed and no migration runs. It only creates the lock file of the datadir if that is missing. A database of a newer schema version is refused. Run it on a stopped node or on a checkpoint copy of its datadir. It takes a shared lock on the datadir, so it stops with an error while a node is running on it.</p>
 <pre><code class="language-sh">ethrex --network mainnet --datadir &lt;DATADIR&gt; check-db
 </code></pre>
 <p>It runs three checks against one snapshot and exits non-zero when any finds a problem, printing the first <code>--max-problems</code> with their path and hashes:</p>
@@ -4253,9 +4255,9 @@ the node logs a warning rather than pretending otherwise.</p>
 <p><code>--accounts-only</code> skips storage, <code>--account-start</code>/<code>--account-end</code> restrict the trie walk to a range of hashed addresses, <code>--skip-trie</code>, <code>--skip-flat</code> and <code>--skip-chain</code> drop a check, and <code>--chain-from</code> starts the chain scan at a given block. On EthrexDB the state checks also read every page of the state file and check that each one is in use exactly once or free. <code>--deep</code> also recomputes the state root from accounts and slots alone and compares every subtree hash stored next to them, and checks the checksums of every index block and record of the chain history. The same checks are available to tests as <code>Store::check_integrity</code> (<code>ethrex_storage::integrity</code>). <code>TABLE_COVERAGE</code> in that module lists, for every table, whether it is checked and how, or why not.</p>
 <p>Mainnet cost is estimated, not measured. The trie walk reads every state node once by point lookup and scans the trie-node, flat and bytecode tables alongside; the flat rebuild is one sequential scan of the flat tables. A 1M-account database (2.7M trie nodes) took 5.4 s cold with 6 workers, which scaled to mainnet’s few billion trie nodes suggests a few hours on NVMe, bound by random reads. Memory stays bounded: one root-to-leaf path per worker, a cache of 256 Ki bytecode hashes and the kept problems. On EthrexDB the state audit also keeps one hash per distinct contract code in memory, so it grows with the number of those and not with accounts or slots. <code>--skip-trie</code> gives the faster flat-only check, and <code>--account-start</code>/<code>--account-end</code> split the walk across runs.</p>
 <h2 id="crash-recovery-and-what-is-tested"><a class="header" href="#crash-recovery-and-what-is-tested">Crash recovery and what is tested</a></h2>
-<p>Every write to the database is one atomic RocksDB batch: the block-data flush (headers, bodies, receipts, transaction lookups, codes and the flushed-blocks marker), the trie commit (trie nodes, flat key-value entries and state-history journal entries), the forkchoice update (canonical hashes, head, safe, finalized and journal pruning) and the flat key-value generator’s chunks. On start, the node re-anchors the head to the highest block whose data is on disk, adopts an interrupted full-sync batch whose state is on disk, unwinds the state of a deep reorg interrupted before its reconciliation commit to the pivot, and replays the blocks between the state on disk and the head.</p>
+<p>The chain history takes every write as one atomic batch in its write-ahead log: the block-data flush (headers, bodies, receipts, transaction lookups, codes and the flushed-blocks marker), the trie commit (trie nodes, flat key-value entries and state-history journal entries, on backends that keep the state in tables), the forkchoice update (canonical hashes, head, safe, finalized and journal pruning) and the flat key-value generator’s chunks. EthrexDB keeps the state in a file of its own and moves it forward with checkpoints: the newest blocks stay in memory, and a checkpoint writes the state of an older canonical block. On start, the node re-anchors the head to the highest block whose data is on disk, adopts an interrupted full-sync batch whose state is on disk, unwinds the state of a deep reorg interrupted before its reconciliation commit to the pivot, and replays the blocks between the state on disk and the head.</p>
 <p><code>cmd/ethrex/tests/storage_crash_matrix.rs</code> aborts the process right before or right after each of those writes, during live import, a deep reorg, a full-sync batch, flat key-value generation and the startup recovery itself, and checks that only the crashed write is on disk, that the offline checker finds the database consistent, that startup reaches the expected head with the expected state, safe and finalized blocks, receipts and transaction lookups, and that the node imports the next blocks. Crash points are defined in <code>ethrex_storage::failpoint</code> and compiled only into tests and the <code>testing</code> feature.</p>
-<p>These are process crashes (a kill, an out-of-memory kill, an abort), not power loss. The node writes with RocksDB’s default <code>sync = false</code> and <code>use_fsync = false</code>: a write that returned is in the operating system’s page cache, which outlives the process but not the machine. After a power loss, RocksDB’s point-in-time recovery drops the unsynced tail of the write-ahead log, so the database should come back as it was at some earlier write, but no test cuts power or drops page-cache writes to check that. Not covered either: genesis initialization, <code>add_blocks</code> without execution, snap-sync checkpoints and pivot publication, trie healing, and the L2 SQL store.</p>
+<p>These are process crashes (a kill, an out-of-memory kill, an abort), not power loss. A write to the chain history that returned is in the operating system’s page cache, which outlives the process but not the machine. Before each checkpoint of the state, the node syncs the bytecodes and the chain history to disk, so that after a power loss the state is not ahead of the chain. Recovery drops an incomplete tail of the write-ahead log, but refuses to open when a part that was synced is damaged. <code>make -C soundness history-power-loss</code> tests the chain history with simulated images that keep what was synced and lose some or all of the last write. The tests of <code>ethrex-storage</code> damage synced parts. No test cuts the power of a machine or controls the write cache of a disk. Not covered either: genesis initialization, <code>add_blocks</code> without execution, snap-sync checkpoints and pivot publication, trie healing, and the L2 SQL store.</p>
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="networking"><a class="header" href="#networking">Networking</a></h1>
 <p>The network crate handles the ethereum networking protocols. This involves:</p>
@@ -5050,9 +5052,8 @@ most recent and largest. Per-block cost drops as it reaches older blocks (recent
 blocks measured ~125 KiB against the ~105 KiB full-range average), so throughput in
 blocks/day rises over the course of a run and an early sample overestimates the
 final total.</p>
-<p>The <a href="#db-observability">DB observability</a> dashboard breaks
-this growth down per column family (<code>bodies</code>, <code>receipts_v2</code>,
-<code>transaction_locations</code>). While filling, it uses spare network and CPU in the
+<p>The <a href="#db-observability">DB observability</a> dashboard shows
+how far the backfill has come and its speed. While filling, it uses spare network and CPU in the
 background; it is rate-limited and yields to chain-head following, so it does not
 slow down block processing.</p>
 <p>State size is unaffected: backfill adds chain history only, and does not change
@@ -5236,11 +5237,11 @@ pub fn verify_range(
 <h4 id="dump-to-file"><a class="header" href="#dump-to-file">Dump to file</a></h4>
 <p>To avoid having all of the accounts in memory, when their size in memory exceeds 64MiB we dump them to a new file.
 These files are a subfolder of the datadir folder called <code>"account_state_snapshots"</code>.
-For an optimization for faster insertion, these are stored ordered in the RocksDB sst file format.</p>
+Each file holds one RLP list of account hashes and account states.</p>
 <h4 id="flowchart"><a class="header" href="#flowchart">Flowchart</a></h4>
 <p><img src="l1/fundamentals/snap_sync/Flow-DownloadAccounts.png" alt="request_account_range flowchart"></p>
 <h3 id="insertion-of-accounts"><a class="header" href="#insertion-of-accounts">Insertion of Accounts</a></h3>
-<p>The sst files in the <code>"account_state_snapshots"</code> subfolder are ingested into a RocksDB database. This provides an ordered array that is used for insertion.</p>
+<p>With EthrexDB, the downloaded accounts and storage slots are staged in files split by key. Each part is then sorted and written, with its Merkle nodes, into a new state file. The node switches to that file only after its state root matches the one of the pivot block. Other backends insert the accounts of the <code>"account_state_snapshots"</code> subfolder into the state trie, one file after another.</p>
 <p><a href="#sorted-trie-insertion">More detailed documentation found in sorted_trie_insert.md</a>.</p>
 <h3 id="downloading-storage-slots"><a class="header" href="#downloading-storage-slots">Downloading Storage Slots</a></h3>
 <p>The download of the storage slots is conceptually similar to the download of accounts, but very different in implementation. The method uses the snap function <a href="https://github.com/ethereum/network-specs/blob/master/execution/snap.md#getstorageranges-0x02"><code>GetStorageRanges</code></a>. This request has the following parameters:</p>
@@ -12238,7 +12239,7 @@ make init-prover-exec
 <tr><td><strong>metrics</strong></td><td>Enables metrics gathering for use with a monitoring stack</td></tr>
 <tr><td><strong>c-kzg</strong></td><td>Enables the c-kzg crate instead of kzg-rs</td></tr>
 <tr><td><strong>ethrexdb</strong></td><td>Enables EthrexDB, the database of the Ethereum state and the chain history</td></tr>
-<tr><td><strong>rollup_storage_sql</strong></td><td>Enables sql as the database for the L2 batch data</td></tr>
+<tr><td>l2-sql</td><td>Enables sql as the database for the L2 batch data</td></tr>
 <tr><td>sp1</td><td>Enables the sp1 backend for the L2 prover</td></tr>
 <tr><td>risc0</td><td>Enables the risc0 backend for the L2 prover</td></tr>
 <tr><td>gpu</td><td>Enables CUDA support for the zk backends risc0 and sp1</td></tr>
@@ -12660,106 +12661,30 @@ docker compose -f docker-compose-metrics.yaml -f docker-compose-metrics-l1.overr
 <p><img src="developers/l1/img/block_building_wip.png" alt="Block building wip"></p>
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="db-observability"><a class="header" href="#db-observability">DB observability</a></h1>
-<p>Ethrex exports granular RocksDB metrics so you can see, continuously and per
-column family, what the on-disk database is made of, how it grows, how the block
-cache and compactions behave, and how far the <a href="#historical-chain-backfill-1">historical chain
-backfill</a> has progressed.</p>
-<p>The metrics are named <code>ethrex_db_*</code> and are published to the same Prometheus
-endpoint as the rest of ethrex’s metrics, so they need no extra wiring — a
-pre-built Grafana dashboard renders them out of the box.</p>
-<h2 id="enabling-it-1"><a class="header" href="#enabling-it-1">Enabling it</a></h2>
-<ol>
-<li>Build with the <code>metrics</code> feature and start the node with <code>--metrics</code> (see
-<a href="#monitoring-and-metrics">Monitoring and metrics</a>). A collector then
-samples the database every 15 s and updates the gauges. It is a no-op for the
-in-memory backend.</li>
-<li><em>(Optional)</em> Set <code>ETHREX_ROCKSDB_STATISTICS=1</code> to enable RocksDB’s internal
-statistics, which populate the block-cache <strong>hit/miss</strong> counters
-(<code>ethrex_db_block_cache_hits_total</code> / <code>_misses_total</code>). This adds a small
-(~1–2%) overhead and is off by default; every other metric works without it.</li>
-</ol>
-<p>The <code>ethrex DB Observability</code> dashboard is provisioned automatically from
-<code>metrics/provisioning/grafana/dashboards/common_dashboards/db_dashboard.json</code>
-alongside the other <a href="#ethrex-l1-performance-dashboard-dec-2025">dashboards</a>.</p>
-<h2 id="metrics-2"><a class="header" href="#metrics-2">Metrics</a></h2>
-<p>All gauges carry the Prometheus <code>instance</code> label; per-column-family gauges also
-carry a <code>cf</code> label (<code>bodies</code>, <code>receipts_v2</code>, <code>transaction_locations</code>, <code>headers</code>,
-<code>account_trie_nodes</code>, <code>storage_trie_nodes</code>, <code>account_flatkeyvalue</code>,
-<code>storage_flatkeyvalue</code>, <code>account_codes</code>, …).</p>
-<h3 id="per-column-family"><a class="header" href="#per-column-family">Per column family</a></h3>
+<p>With metrics on, the node exports three <code>ethrex_db_*</code> gauges about its database. They are published to the same Prometheus endpoint as the rest of ethrex’s metrics. A task updates them once a minute.</p>
 <div class="table-wrapper">
 <table>
 <thead>
 <tr><th>Metric</th><th>Meaning</th></tr>
 </thead>
 <tbody>
-<tr><td><code>ethrex_db_cf_size_bytes</code></td><td>Live SST bytes on disk</td></tr>
-<tr><td><code>ethrex_db_cf_total_sst_bytes</code></td><td>Total SST bytes including not-yet-compacted (space amplification)</td></tr>
-<tr><td><code>ethrex_db_cf_live_data_bytes</code></td><td>Estimated live (logical) data bytes</td></tr>
-<tr><td><code>ethrex_db_cf_num_keys</code></td><td>Estimated number of keys</td></tr>
-<tr><td><code>ethrex_db_cf_num_files</code></td><td>Live SST file count</td></tr>
-<tr><td><code>ethrex_db_cf_blob_bytes</code></td><td>Live blob-file bytes (used by <code>account_codes</code>)</td></tr>
-<tr><td><code>ethrex_db_cf_pending_compaction_bytes</code></td><td>Estimated pending-compaction bytes (write debt)</td></tr>
-<tr><td><code>ethrex_db_cf_memtable_bytes</code></td><td>Current memtable bytes</td></tr>
+<tr><td><code>ethrex_db_block_cache_usage_bytes</code></td><td>Bytes in use in the caches of the chain history (values and index blocks)</td></tr>
+<tr><td><code>ethrex_db_block_cache_capacity_bytes</code></td><td>Capacity of these caches</td></tr>
+<tr><td><code>ethrex_db_backfill_frontier_block</code></td><td>Lowest block with full chain data on disk, i.e. how far the <a href="#historical-chain-backfill-1">history backfill</a> has come</td></tr>
 </tbody>
 </table>
 </div>
-<h3 id="database-wide"><a class="header" href="#database-wide">Database-wide</a></h3>
-<div class="table-wrapper">
-<table>
-<thead>
-<tr><th>Metric</th><th>Meaning</th></tr>
-</thead>
-<tbody>
-<tr><td><code>ethrex_db_total_live_sst_bytes</code></td><td>Total live SST bytes across all column families</td></tr>
-<tr><td><code>ethrex_db_block_cache_usage_bytes</code></td><td>Shared block-cache bytes in use</td></tr>
-<tr><td><code>ethrex_db_block_cache_capacity_bytes</code></td><td>Shared block-cache capacity</td></tr>
-<tr><td><code>ethrex_db_block_cache_pinned_bytes</code></td><td>Block-cache bytes pinned (index/filter blocks)</td></tr>
-<tr><td><code>ethrex_db_running_compactions</code></td><td>Currently running compactions</td></tr>
-<tr><td><code>ethrex_db_block_cache_hits_total</code></td><td>Cumulative block-cache hits (requires <code>ETHREX_ROCKSDB_STATISTICS</code>)</td></tr>
-<tr><td><code>ethrex_db_block_cache_misses_total</code></td><td>Cumulative block-cache misses (requires <code>ETHREX_ROCKSDB_STATISTICS</code>)</td></tr>
-<tr><td><code>ethrex_db_backfill_frontier_block</code></td><td>Lowest block with full chain data on disk (the backfill frontier / <code>earliest_block_number</code>)</td></tr>
-</tbody>
-</table>
-</div>
+<p>To enable them, build with the <code>metrics</code> feature (on by default) and start the node with <code>--metrics</code>. See <a href="#monitoring-and-metrics">Monitoring and metrics</a>.</p>
 <h2 id="the-dashboard"><a class="header" href="#the-dashboard">The dashboard</a></h2>
-<p><code>ethrex DB Observability</code> is organized into five rows:</p>
-<ul>
-<li><strong>Overview</strong> — total DB size, backfill frontier, blocks still above the merge
-floor, running compactions, and total size over time.</li>
-<li><strong>Per-Column-Family Sizes</strong> — stacked composition over time, current size by
-column family, and a per-CF detail table (size, live data, keys, files,
-pending compaction, blob bytes).</li>
-<li><strong>Growth / Deltas Over Time</strong> — total and per-CF growth rate (30 m derivative)
-plus 1 h / 6 h / 24 h size deltas.</li>
-<li><strong>Historical Chain Backfill</strong> — the frontier descending toward the merge floor,
-and the growth of the column families backfill writes into (<code>bodies</code>,
-<code>receipts_v2</code>, <code>transaction_locations</code>).</li>
-<li><strong>Read / Performance Internals</strong> — block-cache usage vs. capacity, hit ratio
-(needs statistics enabled), pending-compaction debt, SST file counts, memtable
-bytes, and running compactions.</li>
-</ul>
-<h2 id="how-it-fits-together"><a class="header" href="#how-it-fits-together">How it fits together</a></h2>
-<pre class="mermaid">flowchart LR
-    rocksdb[(RocksDB)] -- "property reads" --&gt; stats["Store::rocksdb_stats()"]
-    frontier["earliest_block_number"] --&gt; collector
-    stats --&gt; collector["metrics collector&lt;br/&gt;(every 15s)"]
-    collector -- "sets gauges" --&gt; registry["ethrex_db_* gauges"]
-    registry --&gt; endpoint["/metrics endpoint"]
-    endpoint --&gt; prometheus[Prometheus] --&gt; grafana[Grafana dashboard]
-</pre>
-
-<p>The collector reads cheap RocksDB properties (per-column-family sizes/keys/files,
-block cache, compaction counters) via <code>Store::rocksdb_stats()</code> and the backfill
-frontier via <code>earliest_block_number</code>, then updates the <code>ethrex_db_*</code> gauges. The
-gauges register into the Prometheus default registry, so the existing metrics API
-exposes them with no further changes.</p>
+<p>Grafana loads the <code>ethrex DB Observability</code> dashboard from <code>metrics/provisioning/grafana/dashboards/common_dashboards/db_dashboard.json</code>, like the other <a href="#ethrex-l1-performance-dashboard-dec-2025">dashboards</a>.</p>
+<p>It was made for RocksDB, and only the panels that use the three gauges above show data with EthrexDB: those on the backfill frontier, its speed and the time left, and <code>Block Cache Usage vs Capacity</code> (without the pinned bytes). The panels on column family sizes, database growth, compactions, SST files, memtables and the cache hit ratio stay empty, because the node no longer exports their metrics. Use <code>du</code> on the datadir to follow its size.</p>
+<p><code>ETHREX_ROCKSDB_STATISTICS</code> has no effect any more.</p>
 <h2 id="references-6"><a class="header" href="#references-6">References</a></h2>
 <ul>
-<li><a href="#monitoring-and-metrics">Monitoring and metrics</a> — enabling metrics and the Docker monitoring stack.</li>
-<li><a href="#metrics-1">Metrics</a> and <a href="#ethrex-l1-performance-dashboard-dec-2025">Dashboards</a> — the rest of ethrex’s metrics and Grafana dashboards.</li>
-<li><a href="#historical-chain-backfill-1">Historical chain backfill</a> — the feature the frontier metric tracks.</li>
-<li><a href="#databases">Databases</a> — store schema versioning.</li>
+<li><a href="#monitoring-and-metrics">Monitoring and metrics</a>: enabling metrics and the Docker monitoring stack.</li>
+<li><a href="#metrics-1">Metrics</a> and <a href="#ethrex-l1-performance-dashboard-dec-2025">Dashboards</a>: the rest of ethrex’s metrics and Grafana dashboards.</li>
+<li><a href="#historical-chain-backfill-1">Historical chain backfill</a>: the feature the frontier metric tracks.</li>
+<li><a href="#databases">Databases</a>: schema versions, offline checks and crash recovery.</li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="profiling"><a class="header" href="#profiling">Profiling</a></h1>

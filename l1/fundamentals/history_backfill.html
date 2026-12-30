@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-3bcb6234.js";
+            window.path_to_searchindex_js = "../../searchindex-cc8dcb9c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-62f5f761.js"></script>
@@ -427,9 +427,8 @@ most recent and largest. Per-block cost drops as it reaches older blocks (recent
 blocks measured ~125 KiB against the ~105 KiB full-range average), so throughput in
 blocks/day rises over the course of a run and an early sample overestimates the
 final total.</p>
-<p>The <a href="../../developers/l1/db-observability.html">DB observability</a> dashboard breaks
-this growth down per column family (<code>bodies</code>, <code>receipts_v2</code>,
-<code>transaction_locations</code>). While filling, it uses spare network and CPU in the
+<p>The <a href="../../developers/l1/db-observability.html">DB observability</a> dashboard shows
+how far the backfill has come and its speed. While filling, it uses spare network and CPU in the
 background; it is rate-limited and yields to chain-head following, so it does not
 slow down block processing.</p>
 <p>State size is unaffected: backfill adds chain history only, and does not change

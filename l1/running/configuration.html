@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-3bcb6234.js";
+            window.path_to_searchindex_js = "../../searchindex-cc8dcb9c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-62f5f761.js"></script>
@@ -254,7 +254,9 @@ different checkpoints.</p>
 <p>For a persistent standard L2 sequencer with SQL rollup storage, set
 <code>ETHREX_L2_BLOCK_JOURNAL=create</code> to initialize <code>ethrexdb.journal</code>. On subsequent starts,
 use <code>existing</code> to require the file. When unset, the node opens a journal if present and runs
-without one otherwise. The journal can be created on a chain that already has blocks: the node
+without one otherwise. If the start that creates the journal is killed, start again with
+<code>create</code>, which completes the creation. An empty journal is refused otherwise, as it may have lost its
+blocks: restore it from a backup if it was in use before. The journal can be created on a chain that already has blocks: the node
 seals its canonical head first. Back up the journal and rollup database along with the chain.</p>
 <p>The sequencer saves the fee configuration and rollup data, syncs the signed block to the
 journal, then publishes fork choice. Startup checks the database identity and lineage and

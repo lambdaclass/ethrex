@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-3bcb6234.js";
+            window.path_to_searchindex_js = "../../searchindex-cc8dcb9c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-62f5f761.js"></script>
@@ -345,11 +345,11 @@ pub fn verify_range(
 <h4 id="dump-to-file"><a class="header" href="#dump-to-file">Dump to file</a></h4>
 <p>To avoid having all of the accounts in memory, when their size in memory exceeds 64MiB we dump them to a new file.
 These files are a subfolder of the datadir folder called <code>"account_state_snapshots"</code>.
-For an optimization for faster insertion, these are stored ordered in the RocksDB sst file format.</p>
+Each file holds one RLP list of account hashes and account states.</p>
 <h4 id="flowchart"><a class="header" href="#flowchart">Flowchart</a></h4>
 <p><img src="./snap_sync/Flow-DownloadAccounts.png" alt="request_account_range flowchart"></p>
 <h3 id="insertion-of-accounts"><a class="header" href="#insertion-of-accounts">Insertion of Accounts</a></h3>
-<p>The sst files in the <code>"account_state_snapshots"</code> subfolder are ingested into a RocksDB database. This provides an ordered array that is used for insertion.</p>
+<p>With EthrexDB, the downloaded accounts and storage slots are staged in files split by key. Each part is then sorted and written, with its Merkle nodes, into a new state file. The node switches to that file only after its state root matches the one of the pivot block. Other backends insert the accounts of the <code>"account_state_snapshots"</code> subfolder into the state trie, one file after another.</p>
 <p><a href="../../internal/l1/sorted_trie_insert.html">More detailed documentation found in sorted_trie_insert.md</a>.</p>
 <h3 id="downloading-storage-slots"><a class="header" href="#downloading-storage-slots">Downloading Storage Slots</a></h3>
 <p>The download of the storage slots is conceptually similar to the download of accounts, but very different in implementation. The method uses the snap function <a href="https://github.com/ethereum/network-specs/blob/master/execution/snap.md#getstorageranges-0x02"><code>GetStorageRanges</code></a>. This request has the following parameters:</p>

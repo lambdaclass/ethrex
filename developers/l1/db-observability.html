@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-3bcb6234.js";
+            window.path_to_searchindex_js = "../../searchindex-cc8dcb9c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-62f5f761.js"></script>
@@ -178,106 +178,30 @@
                     <main>
                         <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="db-observability"><a class="header" href="#db-observability">DB observability</a></h1>
-<p>Ethrex exports granular RocksDB metrics so you can see, continuously and per
-column family, what the on-disk database is made of, how it grows, how the block
-cache and compactions behave, and how far the <a href="../../l1/fundamentals/history_backfill.html">historical chain
-backfill</a> has progressed.</p>
-<p>The metrics are named <code>ethrex_db_*</code> and are published to the same Prometheus
-endpoint as the rest of ethrex’s metrics, so they need no extra wiring — a
-pre-built Grafana dashboard renders them out of the box.</p>
-<h2 id="enabling-it"><a class="header" href="#enabling-it">Enabling it</a></h2>
-<ol>
-<li>Build with the <code>metrics</code> feature and start the node with <code>--metrics</code> (see
-<a href="../../l1/running/monitoring.html">Monitoring and metrics</a>). A collector then
-samples the database every 15 s and updates the gauges. It is a no-op for the
-in-memory backend.</li>
-<li><em>(Optional)</em> Set <code>ETHREX_ROCKSDB_STATISTICS=1</code> to enable RocksDB’s internal
-statistics, which populate the block-cache <strong>hit/miss</strong> counters
-(<code>ethrex_db_block_cache_hits_total</code> / <code>_misses_total</code>). This adds a small
-(~1–2%) overhead and is off by default; every other metric works without it.</li>
-</ol>
-<p>The <code>ethrex DB Observability</code> dashboard is provisioned automatically from
-<code>metrics/provisioning/grafana/dashboards/common_dashboards/db_dashboard.json</code>
-alongside the other <a href="./dashboards.html">dashboards</a>.</p>
-<h2 id="metrics"><a class="header" href="#metrics">Metrics</a></h2>
-<p>All gauges carry the Prometheus <code>instance</code> label; per-column-family gauges also
-carry a <code>cf</code> label (<code>bodies</code>, <code>receipts_v2</code>, <code>transaction_locations</code>, <code>headers</code>,
-<code>account_trie_nodes</code>, <code>storage_trie_nodes</code>, <code>account_flatkeyvalue</code>,
-<code>storage_flatkeyvalue</code>, <code>account_codes</code>, …).</p>
-<h3 id="per-column-family"><a class="header" href="#per-column-family">Per column family</a></h3>
+<p>With metrics on, the node exports three <code>ethrex_db_*</code> gauges about its database. They are published to the same Prometheus endpoint as the rest of ethrex’s metrics. A task updates them once a minute.</p>
 <div class="table-wrapper">
 <table>
 <thead>
 <tr><th>Metric</th><th>Meaning</th></tr>
 </thead>
 <tbody>
-<tr><td><code>ethrex_db_cf_size_bytes</code></td><td>Live SST bytes on disk</td></tr>
-<tr><td><code>ethrex_db_cf_total_sst_bytes</code></td><td>Total SST bytes including not-yet-compacted (space amplification)</td></tr>
-<tr><td><code>ethrex_db_cf_live_data_bytes</code></td><td>Estimated live (logical) data bytes</td></tr>
-<tr><td><code>ethrex_db_cf_num_keys</code></td><td>Estimated number of keys</td></tr>
-<tr><td><code>ethrex_db_cf_num_files</code></td><td>Live SST file count</td></tr>
-<tr><td><code>ethrex_db_cf_blob_bytes</code></td><td>Live blob-file bytes (used by <code>account_codes</code>)</td></tr>
-<tr><td><code>ethrex_db_cf_pending_compaction_bytes</code></td><td>Estimated pending-compaction bytes (write debt)</td></tr>
-<tr><td><code>ethrex_db_cf_memtable_bytes</code></td><td>Current memtable bytes</td></tr>
+<tr><td><code>ethrex_db_block_cache_usage_bytes</code></td><td>Bytes in use in the caches of the chain history (values and index blocks)</td></tr>
+<tr><td><code>ethrex_db_block_cache_capacity_bytes</code></td><td>Capacity of these caches</td></tr>
+<tr><td><code>ethrex_db_backfill_frontier_block</code></td><td>Lowest block with full chain data on disk, i.e. how far the <a href="../../l1/fundamentals/history_backfill.html">history backfill</a> has come</td></tr>
 </tbody>
 </table>
 </div>
-<h3 id="database-wide"><a class="header" href="#database-wide">Database-wide</a></h3>
-<div class="table-wrapper">
-<table>
-<thead>
-<tr><th>Metric</th><th>Meaning</th></tr>
-</thead>
-<tbody>
-<tr><td><code>ethrex_db_total_live_sst_bytes</code></td><td>Total live SST bytes across all column families</td></tr>
-<tr><td><code>ethrex_db_block_cache_usage_bytes</code></td><td>Shared block-cache bytes in use</td></tr>
-<tr><td><code>ethrex_db_block_cache_capacity_bytes</code></td><td>Shared block-cache capacity</td></tr>
-<tr><td><code>ethrex_db_block_cache_pinned_bytes</code></td><td>Block-cache bytes pinned (index/filter blocks)</td></tr>
-<tr><td><code>ethrex_db_running_compactions</code></td><td>Currently running compactions</td></tr>
-<tr><td><code>ethrex_db_block_cache_hits_total</code></td><td>Cumulative block-cache hits (requires <code>ETHREX_ROCKSDB_STATISTICS</code>)</td></tr>
-<tr><td><code>ethrex_db_block_cache_misses_total</code></td><td>Cumulative block-cache misses (requires <code>ETHREX_ROCKSDB_STATISTICS</code>)</td></tr>
-<tr><td><code>ethrex_db_backfill_frontier_block</code></td><td>Lowest block with full chain data on disk (the backfill frontier / <code>earliest_block_number</code>)</td></tr>
-</tbody>
-</table>
-</div>
+<p>To enable them, build with the <code>metrics</code> feature (on by default) and start the node with <code>--metrics</code>. See <a href="../../l1/running/monitoring.html">Monitoring and metrics</a>.</p>
 <h2 id="the-dashboard"><a class="header" href="#the-dashboard">The dashboard</a></h2>
-<p><code>ethrex DB Observability</code> is organized into five rows:</p>
-<ul>
-<li><strong>Overview</strong> — total DB size, backfill frontier, blocks still above the merge
-floor, running compactions, and total size over time.</li>
-<li><strong>Per-Column-Family Sizes</strong> — stacked composition over time, current size by
-column family, and a per-CF detail table (size, live data, keys, files,
-pending compaction, blob bytes).</li>
-<li><strong>Growth / Deltas Over Time</strong> — total and per-CF growth rate (30 m derivative)
-plus 1 h / 6 h / 24 h size deltas.</li>
-<li><strong>Historical Chain Backfill</strong> — the frontier descending toward the merge floor,
-and the growth of the column families backfill writes into (<code>bodies</code>,
-<code>receipts_v2</code>, <code>transaction_locations</code>).</li>
-<li><strong>Read / Performance Internals</strong> — block-cache usage vs. capacity, hit ratio
-(needs statistics enabled), pending-compaction debt, SST file counts, memtable
-bytes, and running compactions.</li>
-</ul>
-<h2 id="how-it-fits-together"><a class="header" href="#how-it-fits-together">How it fits together</a></h2>
-<pre class="mermaid">flowchart LR
-    rocksdb[(RocksDB)] -- "property reads" --&gt; stats["Store::rocksdb_stats()"]
-    frontier["earliest_block_number"] --&gt; collector
-    stats --&gt; collector["metrics collector&lt;br/&gt;(every 15s)"]
-    collector -- "sets gauges" --&gt; registry["ethrex_db_* gauges"]
-    registry --&gt; endpoint["/metrics endpoint"]
-    endpoint --&gt; prometheus[Prometheus] --&gt; grafana[Grafana dashboard]
-</pre>
-
-<p>The collector reads cheap RocksDB properties (per-column-family sizes/keys/files,
-block cache, compaction counters) via <code>Store::rocksdb_stats()</code> and the backfill
-frontier via <code>earliest_block_number</code>, then updates the <code>ethrex_db_*</code> gauges. The
-gauges register into the Prometheus default registry, so the existing metrics API
-exposes them with no further changes.</p>
+<p>Grafana loads the <code>ethrex DB Observability</code> dashboard from <code>metrics/provisioning/grafana/dashboards/common_dashboards/db_dashboard.json</code>, like the other <a href="./dashboards.html">dashboards</a>.</p>
+<p>It was made for RocksDB, and only the panels that use the three gauges above show data with EthrexDB: those on the backfill frontier, its speed and the time left, and <code>Block Cache Usage vs Capacity</code> (without the pinned bytes). The panels on column family sizes, database growth, compactions, SST files, memtables and the cache hit ratio stay empty, because the node no longer exports their metrics. Use <code>du</code> on the datadir to follow its size.</p>
+<p><code>ETHREX_ROCKSDB_STATISTICS</code> has no effect any more.</p>
 <h2 id="references"><a class="header" href="#references">References</a></h2>
 <ul>
-<li><a href="../../l1/running/monitoring.html">Monitoring and metrics</a> — enabling metrics and the Docker monitoring stack.</li>
-<li><a href="./metrics.html">Metrics</a> and <a href="./dashboards.html">Dashboards</a> — the rest of ethrex’s metrics and Grafana dashboards.</li>
-<li><a href="../../l1/fundamentals/history_backfill.html">Historical chain backfill</a> — the feature the frontier metric tracks.</li>
-<li><a href="../../l1/fundamentals/databases.html">Databases</a> — store schema versioning.</li>
+<li><a href="../../l1/running/monitoring.html">Monitoring and metrics</a>: enabling metrics and the Docker monitoring stack.</li>
+<li><a href="./metrics.html">Metrics</a> and <a href="./dashboards.html">Dashboards</a>: the rest of ethrex’s metrics and Grafana dashboards.</li>
+<li><a href="../../l1/fundamentals/history_backfill.html">Historical chain backfill</a>: the feature the frontier metric tracks.</li>
+<li><a href="../../l1/fundamentals/databases.html">Databases</a>: schema versions, offline checks and crash recovery.</li>
 </ul>
 
                     </main>
