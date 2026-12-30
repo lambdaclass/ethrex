@@ -7523,6 +7523,12 @@ async fn compute_recovered_body_frontier(
     reconcile_frontier(store).await
 }
 
+/// Whether a stored header is the one its key says. The store takes the hash from the key, so
+/// `header.hash()` does not tell.
+fn is_header_of(header: &BlockHeader, hash: H256) -> bool {
+    header.compute_block_hash(&ethrex_common::NativeCrypto) == hash
+}
+
 /// Promotes verified preflight headers staged in `FULLSYNC_HEADERS` into canonical `HEADERS`
 /// in bounded batches after destructive Snap invalidation commits.
 async fn promote_staged_fullsync_headers(
@@ -7537,7 +7543,9 @@ async fn promote_staged_fullsync_headers(
             tokio::task::spawn_blocking(move || -> Result<Vec<BlockHeader>, SyncError> {
                 let mut batch = Vec::new();
                 for (num, hash) in entries {
-                    if store_clone.get_block_header_by_hash(hash)?.is_none()
+                    // One that is damaged is replaced.
+                    let stored = store_clone.get_block_header_by_hash(hash)?;
+                    if !stored.is_some_and(|header| is_header_of(&header, hash))
                         && let Some(hdr) = store_clone.get_fullsync_header_sync(num)?
                         && hdr.hash() == hash
                     {
@@ -7712,18 +7720,16 @@ async fn ensure_contiguous_pivot_chain(
                     if num == 0 {
                         return Ok(LocalBatchOutcome::Invalid);
                     }
-                    let header_opt = match store_clone.get_block_header_by_hash(cur)? {
+                    // A damaged one is asked for again, as the publication would refuse it every
+                    // time.
+                    let stored = store_clone.get_block_header_by_hash(cur)?;
+                    let header_opt = match stored.filter(|header| is_header_of(header, cur)) {
                         Some(hdr) => Some(hdr),
                         None if stage_in_fullsync => store_clone
                             .get_fullsync_header_sync(num)?
-                            .filter(|hdr| hdr.hash() == cur),
+                            .filter(|hdr| is_header_of(hdr, cur)),
                         None => None,
                     };
-                    // The store takes the hash from the key. One that does not match is asked for
-                    // again, as the publication would refuse it every time.
-                    let header_opt = header_opt.filter(|header| {
-                        header.compute_block_hash(&ethrex_common::NativeCrypto) == cur
-                    });
                     let Some(header) = header_opt else {
                         return Ok(LocalBatchOutcome::MissingLocal {
                             chunk,

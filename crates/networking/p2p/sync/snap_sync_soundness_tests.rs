@@ -834,7 +834,7 @@ async fn a_damaged_stored_header_is_asked_for_again() {
     store.add_block_headers(headers.clone()).await.unwrap();
     store.set_snap_sync_active(true);
     let pivot = headers.last().unwrap();
-    let walk = async || {
+    let walk = async |staged| {
         let epoch = store.fcu_epoch();
         let shared = Arc::new(arc_swap::ArcSwap::from_pointee(SyncTargetState {
             rev: 1,
@@ -852,23 +852,48 @@ async fn a_damaged_stored_header_is_asked_for_again() {
             false,
             None,
             None,
-            false,
+            staged,
         )
         .await
         .unwrap()
     };
-    assert_eq!(walk().await.expect("the whole chain").0.len(), 10_000);
+    assert_eq!(walk(false).await.expect("the whole chain").0.len(), 10_000);
 
-    let mut damaged = headers[4_999].clone();
-    let key = damaged.hash();
-    damaged.gas_used = 1;
-    damaged.hash = Default::default();
+    let damage = |index: usize| {
+        let mut damaged = headers[index].clone();
+        let key = damaged.hash();
+        damaged.gas_used = 1;
+        damaged.hash = Default::default();
+        store
+            .write(
+                ethrex_storage::api::tables::HEADERS,
+                key.encode_to_vec(),
+                damaged.encode_to_vec(),
+            )
+            .unwrap();
+        // Also in memory, if the store keeps it there.
+        let stored = store.get_block_header_by_hash(key).unwrap().unwrap();
+        assert_eq!((stored.gas_used, stored.hash()), (1, key));
+    };
+    damage(4_999);
+    assert!(walk(false).await.is_none());
+
+    // On the way from full to snap sync what a peer sent is kept elsewhere until the switch is made.
+    // Then it takes the place of the damaged ones, also of one that the store has in memory.
+    damage(9_990);
     store
-        .write(
-            ethrex_storage::api::tables::HEADERS,
-            key.encode_to_vec(),
-            damaged.encode_to_vec(),
-        )
+        .add_fullsync_batch(vec![headers[4_999].clone(), headers[9_990].clone()])
+        .await
         .unwrap();
-    assert!(walk().await.is_none());
+    let (chain, _) = walk(true).await.expect("the whole chain");
+    assert_eq!(chain.len(), 10_000);
+    promote_staged_fullsync_headers(&store, &chain)
+        .await
+        .unwrap();
+    store.clear_fullsync_headers().await.unwrap();
+    for index in [4_999, 9_990] {
+        let stored = store.get_block_header_by_hash(headers[index].hash());
+        assert_eq!(stored.unwrap().unwrap().gas_used, headers[index].gas_used);
+    }
+    assert_eq!(walk(false).await.expect("the whole chain").0.len(), 10_000);
 }

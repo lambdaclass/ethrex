@@ -5722,6 +5722,7 @@ impl Store {
         // of them before the caller, once this returns, records how far the download got.
         let mut txn = self.backend.begin_write()?;
         let (mut rows, mut bytes) = (0, 0);
+        let mut kept = Vec::new();
 
         for header in block_headers {
             if rows >= canonical_staging::batch_rows() || bytes >= canonical_staging::BATCH_BYTES {
@@ -5730,6 +5731,9 @@ impl Store {
             }
             let block_hash = header.hash();
             let block_number = header.number;
+            if self.recent_headers.get(block_number, &block_hash).is_some() {
+                kept.push((block_number, block_hash));
+            }
             let hash_key = block_hash.encode_to_vec();
             let header_value = BlockHeaderRLP::from(header).into_vec();
 
@@ -5741,6 +5745,10 @@ impl Store {
             bytes += 2 * hash_key.len() + header_value.len() + number_key.len();
         }
         txn.commit()?;
+        // The header that was in the database before can have been a damaged one.
+        for (number, hash) in kept {
+            self.recent_headers.remove(number, &hash);
+        }
         Ok(())
     }
 
@@ -8346,7 +8354,8 @@ impl Store {
                             .fkv_legacy_storage_reads_allowed
                             .store(false, Ordering::SeqCst);
                         store.fkv_complete.store(false, Ordering::SeqCst);
-                        store.fkv_rebuild_required.store(true, Ordering::SeqCst);
+                        store.fkv_rebuild_required
+                            .store(!store.is_inline_merkle_v2(), Ordering::SeqCst);
                         if let Ok(mut lw) = store.last_computed_flatkeyvalue.write() {
                             *lw = Vec::new();
                         }
@@ -8377,7 +8386,8 @@ impl Store {
                             .fkv_legacy_storage_reads_allowed
                             .store(false, Ordering::SeqCst);
                         store.fkv_complete.store(false, Ordering::SeqCst);
-                        store.fkv_rebuild_required.store(true, Ordering::SeqCst);
+                        store.fkv_rebuild_required
+                            .store(!store.is_inline_merkle_v2(), Ordering::SeqCst);
                         store
                             .deep_reorg_marker_active
                             .store(false, Ordering::SeqCst);
