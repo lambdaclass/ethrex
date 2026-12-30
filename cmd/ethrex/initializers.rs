@@ -1862,7 +1862,7 @@ pub async fn init_l1(
     };
     let unread_base = supports_recovery
         && !opts.no_migrate
-        && crate::legacy_datadir::unread_base(&opts.datadir, &datadir)?;
+        && crate::legacy_datadir::unread_base(&opts.datadir, &datadir, legacy_policy)?;
     // The migration refuses these, and an interrupted one has to be resolved first in any case.
     let skip_migration =
         (unread_base || legacy.is_some()) && !opts.datadir.join(MIGRATION_MARKER_FILENAME).exists();

@@ -903,7 +903,7 @@ impl EthrexConfig {
 
         // [storage]
         if let Some(backend) = validated.storage_backend
-            && !is_explicitly_set(matches, "storage_backend")
+            && (!is_explicitly_set(matches, "storage_backend") || is_retired_backend(matches))
         {
             opts.storage_backend = Some(backend);
         }
@@ -1934,6 +1934,11 @@ fn drop_retired_keys(table: &mut toml::Table) {
     }
 }
 
+fn is_retired_backend(matches: &ArgMatches) -> bool {
+    let mut backends = matches.get_raw("storage_backend").into_iter().flatten();
+    backends.any(|raw| raw == "rocksdb")
+}
+
 /// Notes the settings of RocksDB on the command line and in the environment. Returns whether the
 /// storage backend is one, which then counts as not set.
 pub(crate) fn note_retired_options(matches: &ArgMatches) -> bool {
@@ -1942,8 +1947,7 @@ pub(crate) fn note_retired_options(matches: &ArgMatches) -> bool {
             "{RETIRED_CACHE_SIZE} `--rocksdb.block-cache-size` or `ETHREX_ROCKSDB_BLOCK_CACHE_SIZE`, or use `--history.cache-size` for the cache that replaced it"
         ));
     }
-    let mut backends = matches.get_raw("storage_backend").into_iter().flatten();
-    let retired_backend = backends.any(|raw| raw == "rocksdb");
+    let retired_backend = is_retired_backend(matches);
     if retired_backend {
         note_retired_setting(&format!(
             "{RETIRED_BACKEND} `--storage-backend` or `ETHREX_STORAGE_BACKEND`"
@@ -2140,6 +2144,12 @@ mod tests {
         let (cli, _) = CLI::try_parse_from_with_config(args).unwrap();
         assert_eq!(cli.opts.storage_backend, None);
         assert_eq!(cli.opts.history_cache_size, None);
+        // The one in the file still counts then.
+        let file = write_temp_config("[storage]\nbackend = \"ethrexdb\"\n");
+        let path = file.path().to_str().unwrap();
+        let args = ["ethrex", "--config", path, "--storage-backend=rocksdb"];
+        let (cli, _) = CLI::try_parse_from_with_config(args).unwrap();
+        assert_eq!(cli.opts.storage_backend, Some(StorageBackendArg::Ethrexdb));
         let warnings = RETIRED_SETTINGS.lock().unwrap().clone();
         for setting in [
             "`storage.rocksdb_block_cache_size`",

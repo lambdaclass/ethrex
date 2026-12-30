@@ -2095,7 +2095,7 @@ fn preflight_pure_rust_history_entries_for_wipe(datadir: &Path) -> io::Result<()
     Ok(())
 }
 
-fn lock_managed_slabs_before_wipe(
+pub(crate) fn lock_managed_slabs_before_wipe(
     datadir: &Path,
     native_rocks_lock: &ethrex_storage::HistoryLockGuard,
 ) -> Result<Vec<ethrex_storage::LockedManagedSlab>, StoreError> {

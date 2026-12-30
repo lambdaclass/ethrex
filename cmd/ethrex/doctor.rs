@@ -371,23 +371,28 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
         && !in_memory
         && let Some(identity) = expected_identity.as_ref()
     {
-        let plan =
+        let found =
             crate::legacy_datadir::LegacyDatadirPolicy::resolve(&effective_opts.self_heal_config)
                 .and_then(|policy| {
-                    crate::legacy_datadir::plan(&effective_datadir, identity, policy)
+                    let plan = crate::legacy_datadir::plan(&effective_datadir, identity, policy)?;
+                    let base = !effective_opts.no_migrate
+                        && crate::legacy_datadir::unread_base(
+                            &base_datadir,
+                            &effective_datadir,
+                            policy,
+                        )?;
+                    Ok((plan, base))
                 });
-        match plan {
-            Ok(plan) => {
+        match found {
+            Ok((plan, base)) => {
+                unread_base = base;
+
                 legacy_datadir = plan.is_some();
                 config_warnings.extend(plan.map(|plan| plan.describe_plan()));
             }
             Err(err) => config_errors.push(format!("legacy datadir check failed: {err}")),
         }
-        if !effective_opts.no_migrate
-            && crate::legacy_datadir::unread_base(&base_datadir, &effective_datadir)
-                .unwrap_or(false)
-        {
-            unread_base = true;
+        if unread_base {
             config_warnings.push(format!(
                 "{} has a database of an older ethrex that used RocksDB; startup will leave it there and sync again in {}",
                 base_datadir.display(),

@@ -30,9 +30,10 @@ use crate::{
     labs_self_heal::{
         DatadirLock, ExpectedDbIdentity, TRANSITION_MARKER_FILENAME, atomic_write_json,
         detect_existing_datadir_state, env_flag_override, fsync_dir, has_l2_datadir_artifacts,
-        is_wipeable_db_dir, is_wipeable_db_file, now_unix_secs, parse_hex_h256_strict,
-        read_env_utf8_strict, read_storage_meta_checked, read_transition_marker_backends,
-        read_transition_marker_identity, validate_identity_symlinks_for_wipe,
+        is_wipeable_db_dir, is_wipeable_db_file, lock_managed_slabs_before_wipe, now_unix_secs,
+        parse_hex_h256_strict, read_env_utf8_strict, read_storage_meta_checked,
+        read_transition_marker_backends, read_transition_marker_identity,
+        validate_identity_symlinks_for_wipe,
     },
 };
 use ethrex_storage::{MigratingDbState, error::StoreError};
@@ -271,6 +272,13 @@ fn sync_reserve(chain_id: u64, legacy_bytes: u64) -> u64 {
     }
 }
 
+fn refusal(dir: &Path) -> StoreError {
+    StoreError::Custom(format!(
+        "datadir {} has a RocksDB database of an older ethrex, which this release cannot read, and {LEGACY_DATADIR_ENV}=refuse or auto_reset_on_mismatch=false (ETHREX_AUTO_RESET_ON_MISMATCH=0) is set. Nothing was changed by this start. Set {LEGACY_DATADIR_ENV}=auto to sync again, use an empty --datadir, or go back to the older release",
+        dir.display()
+    ))
+}
+
 /// Decides what to do with the legacy database in `dir`. `available` overrides the free space, for
 /// tests.
 fn plan_dir(
@@ -280,10 +288,7 @@ fn plan_dir(
     available: Option<u64>,
 ) -> Result<LegacyDatadir, StoreError> {
     if policy == LegacyDatadirPolicy::Refuse {
-        return Err(StoreError::Custom(format!(
-            "datadir {} has a RocksDB database of an older ethrex, which this release cannot read, and {LEGACY_DATADIR_ENV}=refuse or auto_reset_on_mismatch=false (ETHREX_AUTO_RESET_ON_MISMATCH=0) is set. Nothing was changed by this start. Set {LEGACY_DATADIR_ENV}=auto to sync again, use an empty --datadir, or go back to the older release",
-            dir.display()
-        )));
+        return Err(refusal(dir));
     }
 
     // Everything that names a network has to name this one.
@@ -387,6 +392,8 @@ fn recover_with_space(
         return Ok(());
     }
     let plan = plan_dir(dir, expected, policy, available)?;
+    // Another database may use the bytecode file of this one, which then has to stay.
+    let _slabs = lock_managed_slabs_before_wipe(dir, &native_lock)?;
 
     info!("{}", plan.describe_plan());
     let journal = dir.join(JOURNAL_FILENAME);
@@ -447,6 +454,9 @@ fn recover_with_space(
                 }
             )
         }
+        Action::Delete if plan.resumed => {
+            "it was deleted, which an interrupted start had begun".to_string()
+        }
         Action::Delete if policy == LegacyDatadirPolicy::Delete => {
             format!("it was deleted, as {LEGACY_DATADIR_ENV}=delete is set")
         }
@@ -468,7 +478,11 @@ fn recover_with_space(
 
 /// Whether `base` has a legacy database that an older release would have migrated into its new
 /// subdirectory `datadir`. This release cannot tell its network and leaves it where it is.
-pub fn unread_base(base: &Path, datadir: &Path) -> Result<bool, StoreError> {
+pub fn unread_base(
+    base: &Path,
+    datadir: &Path,
+    policy: LegacyDatadirPolicy,
+) -> Result<bool, StoreError> {
     if base == datadir || !is_real_dir(base) || base.join(MIGRATION_MARKER_FILENAME).exists() {
         return Ok(false);
     }
@@ -494,7 +508,11 @@ pub fn unread_base(base: &Path, datadir: &Path) -> Result<bool, StoreError> {
             return Ok(false);
         }
     }
-    is_legacy(base)
+    let found = is_legacy(base)?;
+    if found && policy == LegacyDatadirPolicy::Refuse {
+        return Err(refusal(base));
+    }
+    Ok(found)
 }
 
 /// Gives the node its key when it starts in the new subdirectory next to an [`unread_base`]. Copied,
@@ -503,11 +521,24 @@ pub fn adopt_base_identity(base: &Path, lock: &DatadirLock) -> Result<(), StoreE
     let datadir = lock.datadir();
     for name in IDENTITY_FILES {
         let (source, target) = (base.join(name), datadir.join(name));
-        if !source.is_file() || fs::symlink_metadata(&target).is_ok() {
+        if fs::symlink_metadata(&target).is_ok() {
             continue;
         }
+        // Only a file that is not there may be skipped, or the node would make a new key: a link
+        // whose target is unavailable for now is an error.
+        match fs::symlink_metadata(&source) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io_error("read", &source, e)),
+            Ok(_) => {}
+        }
+        let content = fs::read(&source).map_err(|e| io_error("read", &source, e))?;
+        if name == "node.key" {
+            secp256k1::SecretKey::from_slice(&content).map_err(|e| {
+                StoreError::Custom(format!("invalid node key {}: {e}", source.display()))
+            })?;
+        }
         let partial = datadir.join(format!(".{name}.partial"));
-        copy_private(&source, &partial, &target).map_err(|e| io_error("copy to", &target, e))?;
+        write_private(&content, &partial, &target).map_err(|e| io_error("copy to", &target, e))?;
     }
     fsync_dir(datadir).map_err(|e| io_error("sync", datadir, e))?;
     warn!(
@@ -520,9 +551,8 @@ pub fn adopt_base_identity(base: &Path, lock: &DatadirLock) -> Result<(), StoreE
     Ok(())
 }
 
-/// Copies `source` to `target` by way of `partial`. Never replaces `target` or follows a link.
-fn copy_private(source: &Path, partial: &Path, target: &Path) -> io::Result<()> {
-    let content = fs::read(source)?;
+/// Writes `target` by way of `partial`. Never replaces `target` or follows a link.
+fn write_private(content: &[u8], partial: &Path, target: &Path) -> io::Result<()> {
     // Left by an interrupted run. This removes a link, not what it points to.
     match fs::remove_file(partial) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -533,7 +563,7 @@ fn copy_private(source: &Path, partial: &Path, target: &Path) -> io::Result<()> 
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(partial)?;
-    io::Write::write_all(&mut file, &content)?;
+    io::Write::write_all(&mut file, content)?;
     file.sync_all()?;
     // Unlike a rename, this fails if the target exists.
     match fs::hard_link(partial, target) {
@@ -603,6 +633,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         write(tmp.path(), names);
         write(tmp.path(), KEPT);
+        fs::write(tmp.path().join("node.key"), [7; 32]).unwrap();
         if let Some(mode) = sync_mode {
             let meta =
                 StorageDatadirMeta::with_identity("ethrexdb", None, Some(&identity(1, mode)));
@@ -799,14 +830,30 @@ mod tests {
         assert_eq!(files(tmp.path()), before);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_bytecode_file_that_another_database_uses_stays() {
+        let tmp = fixture(HYBRID, Some("snap"));
+        let before = files(tmp.path());
+        let slab = fs::File::open(tmp.path().join("ethrexdb.code")).unwrap();
+        let lock = DatadirLock::try_acquire(tmp.path()).unwrap();
+        let recover = || recover_with_space(&lock, &identity(1, "snap"), AUTO, Some(0));
+        slab.try_lock().unwrap();
+        assert!(recover().is_err());
+        assert_eq!(files(tmp.path()), before);
+        slab.unlock().unwrap();
+        recover().unwrap();
+        assert_only_kept(tmp.path());
+    }
+
     #[test]
     fn a_database_from_before_network_subdirectories_is_left_alone() {
         let tmp = fixture(HYBRID, None);
         let (base, datadir) = (tmp.path(), tmp.path().join("mainnet"));
         let before = files(base);
-        assert!(unread_base(base, &datadir).unwrap());
+        assert!(unread_base(base, &datadir, AUTO).unwrap());
         fs::create_dir(&datadir).unwrap();
-        assert!(unread_base(base, &datadir).unwrap());
+        assert!(unread_base(base, &datadir, AUTO).unwrap());
         // A leftover of an interrupted copy must not be followed if it is a link.
         #[cfg(unix)]
         std::os::unix::fs::symlink(base.join("jwt.hex"), datadir.join(".node.key.partial"))
@@ -819,6 +866,20 @@ mod tests {
             assert_eq!(copy.as_ref(), before.get(Path::new(name)), "{name}");
         }
         assert_eq!(after, before);
+        // Neither a refusal nor a key that cannot be read leads to a node with a new key.
+        assert!(unread_base(base, &datadir, LegacyDatadirPolicy::Refuse).is_err());
+        fs::remove_file(datadir.join("node.key")).unwrap();
+        for broken in [true, false] {
+            fs::remove_file(base.join("node.key")).unwrap();
+            if broken {
+                fs::write(base.join("node.key"), "short").unwrap();
+            } else {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink("/nonexistent/key", base.join("node.key")).unwrap();
+            }
+            assert!(adopt_base_identity(base, &lock).is_err());
+            assert!(!datadir.join("node.key").exists());
+        }
         // A key that is there stays.
         fs::write(datadir.join("node.key"), "own key").unwrap();
         adopt_base_identity(base, &lock).unwrap();
@@ -828,10 +889,10 @@ mod tests {
         // It does not matter if the node already has a database in the subdirectory, and belongs to
         // another node if there is a datadir of another network.
         write(&datadir, &["CURRENT"]);
-        assert!(!unread_base(base, &datadir).unwrap());
+        assert!(!unread_base(base, &datadir, AUTO).unwrap());
         let tmp = fixture(HYBRID, None);
         fs::create_dir(tmp.path().join("sepolia")).unwrap();
-        assert!(!unread_base(tmp.path(), &tmp.path().join("mainnet")).unwrap());
+        assert!(!unread_base(tmp.path(), &tmp.path().join("mainnet"), AUTO).unwrap());
     }
 
     #[test]
