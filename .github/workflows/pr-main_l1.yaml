@@ -44,7 +44,6 @@ jobs:
               - 'crates/common/trie/**'
               - 'cmd/ethrex/initializers.rs'
               - 'cmd/ethrex/tests/storage_crash_matrix.rs'
-              - 'cmd/ethrex/tests/random_kill/**'
               # Covered by the storage-integrity harness (.github/soundness-map.toml),
               # whose table-coverage test runs only in this job.
               - 'crates/blockchain/fork_choice.rs'

@@ -2157,6 +2157,7 @@ fn validate_stored_replay_body(
     block_hash: BlockHash,
     block: &ethrex_common::types::Block,
 ) -> Result<(), InvalidForkChoice> {
+    check_stored_header(number, block_hash, &block.header)?;
     if let Err(body_err) = ethrex_common::types::validate_block_body(
         &block.header,
         &block.body,
@@ -2171,6 +2172,42 @@ fn validate_stored_replay_body(
         return Err(InvalidForkChoice::StoreError(StoreError::Custom(format!(
             "corrupted stored side-chain block body #{number} ({block_hash:#x}): {body_err}"
         ))));
+    }
+    Ok(())
+}
+
+/// Checks that a stored header is the one its key says. The store takes the hash from the key, so
+/// `header.hash()` does not tell.
+fn check_stored_header(
+    number: BlockNumber,
+    block_hash: BlockHash,
+    header: &BlockHeader,
+) -> Result<(), InvalidForkChoice> {
+    let computed = header.compute_block_hash(&ethrex_crypto::NativeCrypto);
+    if computed == block_hash && header.number == number {
+        return Ok(());
+    }
+    error!(%number, %block_hash, %computed, found = header.number, "deep-reorg: a stored header is damaged");
+    Err(InvalidForkChoice::StoreError(StoreError::Custom(format!(
+        "corrupted stored header #{number} ({block_hash:#x}): it is #{} ({computed:#x})",
+        header.number
+    ))))
+}
+
+/// Checks the stored headers that the execution of a block reads: its parent, and as many before
+/// that as `BLOCKHASH` reaches. If one is damaged, a block that fails can be valid.
+fn check_stored_ancestors(
+    store: &Store,
+    number: BlockNumber,
+    mut parent_hash: BlockHash,
+) -> Result<(), InvalidForkChoice> {
+    for ancestor in (number.saturating_sub(256)..number).rev() {
+        // Not all are there after a snap sync. The execution fails in another way without them.
+        let Some(header) = store.get_block_header_by_hash(parent_hash)? else {
+            break;
+        };
+        check_stored_header(ancestor, parent_hash, &header)?;
+        parent_hash = header.parent_hash;
     }
     Ok(())
 }
@@ -2216,7 +2253,8 @@ fn run_reorg_replay(
             // on the new chain; normalize PoW ancestors to zero per Engine API.
             let error = map_chain_error_for_fcu(e, engine_latest_valid_hash(store, parent_hash));
             if matches!(error, InvalidForkChoice::InvalidAncestor(_)) {
-                let descendants = replay.map(|(_, hash)| hash).collect();
+                check_stored_ancestors(store, number, parent_hash)?;
+                let descendants = replay.collect();
                 handle.block_on(record_invalid_branch(
                     store,
                     block_hash,
@@ -2250,7 +2288,7 @@ fn run_reorg_replay(
 async fn record_invalid_branch(
     store: &Store,
     bad_block: BlockHash,
-    descendants: Vec<BlockHash>,
+    descendants: Vec<(BlockNumber, BlockHash)>,
     latest_valid: BlockHash,
 ) {
     let recorded = async {
@@ -2258,7 +2296,18 @@ async fn record_invalid_branch(
             warn!(%bad_block, "deep-reorg: a block that was not stashed unexecuted failed its replay; not recording it as invalid");
             return Ok(());
         }
-        let invalid = std::iter::once(bad_block).chain(descendants);
+        let mut invalid = vec![bad_block];
+        for (number, hash) in descendants {
+            // The links were read from the stored headers. After a damaged one they prove nothing.
+            let linked = store.get_block_header_by_hash(hash)?.is_some_and(|header| {
+                check_stored_header(number, hash, &header).is_ok()
+                    && invalid.last() == Some(&header.parent_hash)
+            });
+            if !linked {
+                break;
+            }
+            invalid.push(hash);
+        }
         store
             .set_latest_valid_ancestors(invalid, latest_valid)
             .await?;
@@ -2704,6 +2753,8 @@ mod tests {
 
         // Positive control: intact header + normalized legacy empty withdrawals passes cleanly.
         let mut valid_hdr = hdr;
+        // It remembers the hash that it had with the other transactions.
+        valid_hdr.hash = Default::default();
         valid_hdr.transactions_root = *ethrex_common::constants::EMPTY_TRIE_HASH;
         let mut valid_body = ethrex_common::types::BlockBody {
             transactions: vec![],

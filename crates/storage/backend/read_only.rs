@@ -995,6 +995,14 @@ impl StorageBackend for ReadOnlyBackend {
     fn scrub_code_slab_on_disk(&self) -> Result<(), StoreError> {
         Err(Self::reject("scrub_code_slab_on_disk"))
     }
+
+    fn audit_state_pages(&self, _deep: bool) -> Result<(), StoreError> {
+        Err(Self::reject("audit_state_pages"))
+    }
+
+    fn audit_state(&self) -> Result<Option<crate::api::AuditedState>, StoreError> {
+        Err(Self::reject("audit_state"))
+    }
 }
 
 #[cfg(test)]

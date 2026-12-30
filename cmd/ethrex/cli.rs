@@ -1397,6 +1397,12 @@ If a block of a file fails, the head usually stays where it was. A file that ext
         )]
         skip_chain: bool,
         #[arg(
+            long = "deep",
+            action = ArgAction::SetTrue,
+            help = "Also check every record and index block of the chain history, and the anchors of the state tree. Reads the whole database"
+        )]
+        deep: bool,
+        #[arg(
             long = "chain-from",
             value_name = "NUMBER",
             help = "First block of the canonical chain scan (default: earliest stored block)"
@@ -1986,6 +1992,7 @@ impl Subcommand {
                 skip_trie,
                 skip_flat,
                 skip_chain,
+                deep,
                 chain_from,
                 account_start,
                 account_end,
@@ -1997,6 +2004,7 @@ impl Subcommand {
                     trie: !skip_trie,
                     flat: !skip_flat,
                     chain: !skip_chain,
+                    deep,
                     chain_from,
                     accounts_only,
                     account_range: account_start.zip(account_end),

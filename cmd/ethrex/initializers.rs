@@ -3807,9 +3807,6 @@ async fn regenerate_head_state_inner(
                     "EthrexDB startup replay failed; rewinding chain history canonical pointers to EthrexDB durable head so the CL can replay cleanly"
                 );
                 store.reconcile_v2_head_on_startup(true)?;
-                // If the replay failed in an unclear way, the databases agree again on disk, but
-                // this store would refuse to work with them.
-                store.check_writes_determinate()?;
                 return Ok(());
             }
             return Err(err.into());

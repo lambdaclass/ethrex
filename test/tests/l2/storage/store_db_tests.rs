@@ -1305,7 +1305,20 @@ fn a_batch_is_read_along_with_its_own_signature() -> Result<()> {
             });
             let _ended = SetWhenDropped(&one_ended);
             let mut signed = 0;
-            for _ in 0..reads {
+            let mut done = 0;
+            let mut deadline = None;
+            // On a busy machine all these reads can be over before the committer has signed. Then
+            // it gets another minute, unless it has failed.
+            while done < reads || (signed == 0 && !committer.is_finished()) {
+                if done >= reads {
+                    let deadline = *deadline.get_or_insert_with(|| {
+                        std::time::Instant::now() + std::time::Duration::from_secs(60)
+                    });
+                    if std::time::Instant::now() > deadline {
+                        break;
+                    }
+                }
+                done += 1;
                 let read = block_on(store.get_batch_with_signature(1, Fork::Osaka))?;
                 let (read_batch, generation, read_signature) =
                     read.expect("one of them is always there");

@@ -2094,18 +2094,6 @@ impl SyncError {
         }
     }
 
-    /// The most severe error of `results`, if any. See [`Self::more_severe`].
-    pub(crate) fn worst(results: impl IntoIterator<Item = Result<(), Self>>) -> Result<(), Self> {
-        match results
-            .into_iter()
-            .filter_map(Result::err)
-            .reduce(Self::more_severe)
-        {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
-    }
-
     pub fn is_recoverable(&self) -> bool {
         // PeerHandler delegates to its own classification so that transient
         // peer/network errors retry while structural errors (dead actor,

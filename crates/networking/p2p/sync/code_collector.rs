@@ -291,17 +291,10 @@ async fn flush_bg_candidate_batch(
     store: &Store,
     candidates: &mut Vec<H256>,
     chunk_tx: &mpsc::Sender<Vec<H256>>,
-    stats: &SpeculativeCodeStats,
     cancel: &CancellationToken,
 ) -> Result<bool, SyncError> {
     if candidates.is_empty() || cancel.is_cancelled() {
         candidates.clear();
-        return Ok(false);
-    }
-    if !stats
-        .wait_for_budget(PRE_ANCHOR_CODE_BUDGET_BYTES, cancel)
-        .await
-    {
         return Ok(false);
     }
     let to_check = std::mem::take(candidates);
@@ -335,11 +328,6 @@ async fn flush_bg_candidate_batch(
     }
     Ok(true)
 }
-
-/// Bytes of bytecode one sync cycle stores before the header chain has reached the consensus anchor.
-/// All of Mainnet's bytecode is 18 GB, so this only stops a sync that goes wrong: stored bytecodes
-/// are never deleted.
-const PRE_ANCHOR_CODE_BUDGET_BYTES: u64 = 32 << 30;
 
 /// What the background bytecode download of one sync cycle costs, in bytes of bytecode.
 ///
@@ -379,20 +367,6 @@ impl SpeculativeCodeStats {
     pub(crate) fn record_persisted(&self, bytes: u64) {
         self.buffered.fetch_sub(bytes, Ordering::Relaxed);
         self.persisted.fetch_add(bytes, Ordering::Relaxed);
-    }
-
-    /// Waits while more than `budget` bytes were written before the anchor was reached. Returns
-    /// `false` if cancelled.
-    async fn wait_for_budget(&self, budget: u64, cancel: &CancellationToken) -> bool {
-        while self.persisted_at_anchor.load(Ordering::Relaxed) == 0
-            && self.persisted_bytes() >= budget
-        {
-            tokio::select! {
-                () = cancel.cancelled() => return false,
-                () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
-            }
-        }
-        true
     }
 
     pub fn persisted_bytes(&self) -> u64 {
@@ -456,7 +430,6 @@ impl BackgroundCodeDownloader {
             let producer_store = store.clone();
             let producer_cancel = worker_cancel.clone();
             let producer_verified = Arc::clone(&worker_verified);
-            let producer_stats = Arc::clone(&worker_stats);
             let mut producer_guard = AbortProducerOnDrop::new(tokio::spawn(async move {
                 let mut seen: FxHashSet<H256> = FxHashSet::default();
                 let mut candidates: Vec<H256> = Vec::with_capacity(BG_FILTER_BATCH_SIZE);
@@ -486,7 +459,6 @@ impl BackgroundCodeDownloader {
                             &producer_store,
                             &mut candidates,
                             &chunk_tx,
-                            &producer_stats,
                             &producer_cancel,
                         )
                         .await?
@@ -515,7 +487,6 @@ impl BackgroundCodeDownloader {
                                 &producer_store,
                                 &mut candidates,
                                 &chunk_tx,
-                                &producer_stats,
                                 &producer_cancel,
                             )
                             .await?
@@ -533,7 +504,6 @@ impl BackgroundCodeDownloader {
                         &producer_store,
                         &mut candidates,
                         &chunk_tx,
-                        &producer_stats,
                         &producer_cancel,
                     )
                     .await?
@@ -560,7 +530,6 @@ impl BackgroundCodeDownloader {
                                 &producer_store,
                                 &mut candidates,
                                 &chunk_tx,
-                                &producer_stats,
                                 &producer_cancel,
                             )
                             .await?
@@ -578,7 +547,6 @@ impl BackgroundCodeDownloader {
                                     &producer_store,
                                     &mut candidates,
                                     &chunk_tx,
-                                    &producer_stats,
                                     &producer_cancel,
                                 )
                                 .await?
@@ -592,7 +560,6 @@ impl BackgroundCodeDownloader {
                             &producer_store,
                             &mut candidates,
                             &chunk_tx,
-                            &producer_stats,
                             &producer_cancel,
                         )
                         .await?
@@ -696,30 +663,6 @@ impl BackgroundCodeDownloader {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn bytecodes_wait_for_the_anchor_once_the_budget_is_used_up() {
-        let stats = Arc::new(SpeculativeCodeStats::default());
-        let cancel = CancellationToken::new();
-        assert!(stats.wait_for_budget(10, &cancel).await);
-        stats.record_buffered(10);
-        stats.record_persisted(10);
-        let waiting = |stats: &Arc<SpeculativeCodeStats>, cancel: &CancellationToken| {
-            let (stats, cancel) = (stats.clone(), cancel.clone());
-            tokio::spawn(async move { stats.wait_for_budget(10, &cancel).await })
-        };
-        let cancelled = waiting(&stats, &cancel);
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-        assert!(!cancelled.is_finished());
-        cancel.cancel();
-        assert!(!cancelled.await.unwrap());
-
-        let anchored = waiting(&stats, &CancellationToken::new());
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-        assert!(!anchored.is_finished());
-        stats.mark_anchored();
-        assert!(anchored.await.unwrap());
-    }
     use crate::peer_table::PeerTableServer;
     use crate::snap::client::request_bytecodes_streaming_with_limits;
     use bytes::Bytes;

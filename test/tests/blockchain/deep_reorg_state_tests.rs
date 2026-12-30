@@ -417,6 +417,15 @@ async fn deep_reorg_waits_out_a_witness_execution_only_briefly() {
 
 /// `engine_forkchoiceUpdatedV3` to `head` through the RPC handler; the payload status.
 async fn forkchoice_updated(context: &ethrex_rpc::RpcApiContext, head: H256) -> serde_json::Value {
+    try_forkchoice_updated(context, head)
+        .await
+        .expect("forkchoiceUpdated returns a response")
+}
+
+async fn try_forkchoice_updated(
+    context: &ethrex_rpc::RpcApiContext,
+    head: H256,
+) -> Result<serde_json::Value, ethrex_rpc::utils::RpcErr> {
     use ethrex_rpc::RpcHandler;
     let request: ethrex_rpc::utils::RpcRequest = serde_json::from_value(serde_json::json!({
         "jsonrpc": "2.0",
@@ -434,8 +443,7 @@ async fn forkchoice_updated(context: &ethrex_rpc::RpcApiContext, head: H256) -> 
     .expect("valid forkchoice request");
     ethrex_rpc::engine::fork_choice::ForkChoiceUpdatedV3::call(&request, context.clone())
         .await
-        .expect("forkchoiceUpdated returns a response")["payloadStatus"]
-        .clone()
+        .map(|response| response["payloadStatus"].clone())
 }
 
 /// The head the sync manager was last asked to sync toward (zero if none).
@@ -670,4 +678,50 @@ async fn a_block_held_as_executed_is_not_recorded_as_invalid_by_a_reorg() {
         assert_eq!(recorded, None);
     }
     assert!(store.get_bad_blocks().await.unwrap().is_empty());
+}
+
+/// A stored header that is not the one its key says makes valid blocks fail, the one that has it as well as
+/// those after it. That is a fault of this node, and no reason to reject the branch for good.
+#[tokio::test]
+async fn a_damaged_stored_header_does_not_make_a_branch_invalid() {
+    // The bad block itself, a valid one before it, the block that the branch leaves from, and one before
+    // that. Only the damaged one after the bad block says nothing about it.
+    for damaged in ["bad", "valid", "pivot", "genesis", "last"] {
+        let store = setup_store().await;
+        let branch = bad_branch_off_block_1(&store, true, true).await;
+        let mut header = match damaged {
+            "bad" => branch[2].header.clone(),
+            "valid" => branch[0].header.clone(),
+            "pivot" => store.get_block_header(1).unwrap().unwrap(),
+            "genesis" => store.get_block_header(0).unwrap().unwrap(),
+            _ => branch[4].header.clone(),
+        };
+        let key = header.hash();
+        header.extra_data = b"damaged".as_slice().into();
+        // It still says that this is its hash, so it is stored there, and not kept in memory.
+        store.add_block_headers(vec![header]).await.unwrap();
+        let stored = store.get_block_header_by_hash(key).unwrap().unwrap();
+        assert_eq!(
+            (stored.hash(), &stored.extra_data[..]),
+            (key, &b"damaged"[..])
+        );
+        let context = ethrex_rpc::test_utils::default_context_with_storage(store.clone()).await;
+
+        let response = try_forkchoice_updated(&context, branch.last().unwrap().hash()).await;
+        for (index, block) in branch.iter().enumerate() {
+            let recorded = store.get_latest_valid_ancestor(block.hash()).await.unwrap();
+            let proven = damaged == "last" && (2..4).contains(&index);
+            assert_eq!(
+                recorded,
+                proven.then(|| branch[1].hash()),
+                "{damaged}: block {index}"
+            );
+        }
+        let bad = store.get_bad_blocks().await.unwrap();
+        assert_eq!(bad.len(), usize::from(damaged == "last"), "{damaged}");
+        match response {
+            Ok(status) => assert_eq!((damaged, &status["status"]), ("last", &"INVALID".into())),
+            Err(error) => assert_ne!(damaged, "last", "{error:?}"),
+        }
+    }
 }

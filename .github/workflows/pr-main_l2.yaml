@@ -39,7 +39,6 @@ jobs:
               - "test/tests/l2/**"
               - "cmd/ethrex/tests/l2_revert_batch.rs"
               - "cmd/ethrex/tests/l2_reconstruct.rs"
-              - "cmd/ethrex/tests/random_kill/**"
               - "fixtures/keys/**"
               - "fixtures/genesis/l1.json"
               - "fixtures/genesis/l2.json"
