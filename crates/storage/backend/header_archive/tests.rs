@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use ethrex_common::{Address, Bloom, H256, types::BlockHeader};
@@ -10,9 +11,12 @@ use ethrex_rlp::encode::RLPEncode;
 use crate::api::tables::{BLOCK_NUMBERS, CANONICAL_BLOCK_HASHES, HEADERS};
 use crate::api::{StorageBackend, StorageReadView};
 use crate::backend::pure_rust_history::{
-    CHAIN_HISTORY_SUBDIR, EthrexDbChainHistory, HistorySnapshot, scrub_pure_rust_history,
+    ArchiveOptions, CHAIN_HISTORY_SUBDIR, EthrexDbChainHistory, HistorySnapshot,
+    scrub_pure_rust_history,
 };
 use crate::backend::pure_rust_index::MAX_OPEN_ARCHIVES;
+use crate::error::StoreError;
+use crate::failpoint::{self, CrashPoint, Trigger};
 
 type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -69,6 +73,20 @@ impl Model {
 fn open(dir: &Path) -> EthrexDbChainHistory {
     EthrexDbChainHistory::open_with_sst_tuning_for_test(dir, 1 << 20, 64 * 1024, 64, 16 * 1024)
         .unwrap()
+}
+
+/// Files of up to 200 blocks, so that most tests write several.
+const OPTIONS: ArchiveOptions = ArchiveOptions {
+    window: 200,
+    threads: 2,
+};
+
+fn archive_result(db: &EthrexDbChainHistory, end: u64) -> Result<usize, StoreError> {
+    db.archive_headers_with(end, OPTIONS, &AtomicBool::new(false))
+}
+
+fn archive(db: &EthrexDbChainHistory, end: u64) -> usize {
+    archive_result(db, end).unwrap()
 }
 
 fn header(number: u64, parent_hash: H256, salt: u64) -> BlockHeader {
@@ -151,17 +169,17 @@ fn an_archive_answers_like_the_tables_and_newer_rows_hide_it() {
         let mut model = Model::default();
         let chain = fill(&db, &mut model, first..first + 1_000);
         let number = |at: u64| (first + at).to_le_bytes();
-        assert_eq!(db.archive_headers(first).unwrap(), 0);
+        assert_eq!(archive(&db, first), 0);
         db.flush().unwrap();
         let before = chain_history_bytes(dir.path());
 
         let old_view = db.begin_read().unwrap();
-        assert_eq!(db.archive_headers(first + 900).unwrap(), 900);
+        assert_eq!(archive(&db, first + 900), 900);
         model.check(old_view.as_ref(), "a view from before");
         drop(old_view);
         model.check(db.begin_read().unwrap().as_ref(), "archived");
         db.flush().unwrap();
-        assert_eq!(archives(dir.path()).len(), 1);
+        assert_eq!(archives(dir.path()).len(), 5);
         assert!(chain_history_bytes(dir.path()) < before * 8 / 10);
         db.scrub_history_records().unwrap();
 
@@ -186,11 +204,11 @@ fn an_archive_answers_like_the_tables_and_newer_rows_hide_it() {
         model.check(db.begin_read().unwrap().as_ref(), "opened again");
 
         // The second one starts after the gap.
-        assert_eq!(db.archive_headers(first + 2_550).unwrap(), 550);
+        assert_eq!(archive(&db, first + 2_550), 550);
         db.flush().unwrap();
-        assert_eq!(archives(dir.path()).len(), 2);
-        assert_eq!(db.archive_headers(first + 2_550).unwrap(), 0);
-        model.check(db.begin_read().unwrap().as_ref(), "two archives");
+        assert_eq!(archives(dir.path()).len(), 8);
+        assert_eq!(archive(&db, first + 2_550), 0);
+        model.check(db.begin_read().unwrap().as_ref(), "archives with a gap");
 
         let copy = tempfile::tempdir().unwrap();
         let copy = copy.path().join("copy");
@@ -213,7 +231,7 @@ fn blocks_without_all_their_rows_stay_where_they_are() {
     let chain = fill(&db, &mut model, 0..600);
     model.delete(&db, HEADERS, &chain[200].encode_to_vec());
     model.delete(&db, BLOCK_NUMBERS, &chain[300].encode_to_vec());
-    assert_eq!(db.archive_headers(500).unwrap(), 199);
+    assert_eq!(archive(&db, 500), 199);
     model.check(db.begin_read().unwrap().as_ref(), "after the gaps");
 
     // Long headers stay in the table, and a chain from a high block takes no more memory.
@@ -228,8 +246,8 @@ fn blocks_without_all_their_rows_stay_where_they_are() {
     let number = long.number.to_le_bytes().to_vec();
     rows.push((CANONICAL_BLOCK_HASHES, number, hash.encode_to_vec()));
     model.put(&db, rows);
-    assert_eq!(db.archive_headers(far + 301).unwrap(), 0);
-    assert_eq!(db.archive_headers(far + 300).unwrap(), 300);
+    assert_eq!(archive(&db, far + 301), 0);
+    assert_eq!(archive(&db, far + 300), 300);
     model.check(db.begin_read().unwrap().as_ref(), "far up");
 
     // Deleted ranges stay deleted. Nothing more is archived then, which is not an error.
@@ -241,7 +259,7 @@ fn blocks_without_all_their_rows_stay_where_they_are() {
     tx.commit().unwrap();
     let hashes = model.0.get_mut(CANONICAL_BLOCK_HASHES).unwrap();
     hashes.retain(|key, _| *key < from.to_vec() || *key >= to.to_vec());
-    assert_eq!(db.archive_headers(far + 1_300).unwrap(), 0);
+    assert_eq!(archive(&db, far + 1_300), 0);
     model.check(db.begin_read().unwrap().as_ref(), "a deleted range");
     db.clear_table(HEADERS).unwrap();
     model.0.remove(HEADERS);
@@ -313,8 +331,9 @@ fn a_scan_over_many_archives_finds_everything() {
     let mut model = Model::default();
     let count = MAX_OPEN_ARCHIVES as u64 + 8;
     for at in 0..count {
-        fill(&db, &mut model, at * 10..at * 10 + 10);
-        assert_eq!(db.archive_headers(at * 10 + 10).unwrap(), 10);
+        // With a gap, so that they do not become one.
+        fill(&db, &mut model, at * 20..at * 20 + 10);
+        assert_eq!(archive(&db, at * 20 + 10), 10);
     }
     model.check(db.begin_read().unwrap().as_ref(), "many archives");
     #[cfg(target_os = "linux")]
@@ -339,7 +358,7 @@ fn a_damaged_archive_gives_an_error_or_the_right_row() {
     let db = open(dir.path());
     let mut model = Model::default();
     fill(&db, &mut model, 0..300);
-    assert_eq!(db.archive_headers(300).unwrap(), 300);
+    assert_eq!(archive(&db, 300), 300);
     drop(db);
     let file = &archives(dir.path())[0];
     let good = std::fs::read(file).unwrap();
@@ -378,4 +397,257 @@ fn a_damaged_archive_gives_an_error_or_the_right_row() {
             .as_ref(),
         "good",
     );
+}
+
+#[test]
+fn small_archives_become_part_of_the_next_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(dir.path());
+    let mut model = Model::default();
+    let chain = fill(&db, &mut model, 0..1_000);
+    let mut most = 0;
+    for at in 1..=40u64 {
+        assert!(archive(&db, at * 20) >= 20);
+        db.flush().unwrap();
+        most = most.max(archives(dir.path()).len());
+    }
+    // 800 blocks are four full files, and the ones on the way to the next are 20, 40 and 80 long or so.
+    assert!(most <= 4 + 4, "{most}");
+    model.check(db.begin_read().unwrap().as_ref(), "absorbed");
+    db.scrub_history_records().unwrap();
+
+    // Newer rows for archived blocks: their archives stay, as nothing else can hold those headers.
+    let before = archives(dir.path());
+    let side = header(799, chain[798], 1);
+    let side = side.compute_block_hash(&ethrex_crypto::NativeCrypto);
+    let number = 799u64.to_le_bytes().to_vec();
+    model.put(
+        &db,
+        vec![(CANONICAL_BLOCK_HASHES, number, side.encode_to_vec())],
+    );
+    assert_eq!(archive(&db, 1_000), 200);
+    db.flush().unwrap();
+    let after = archives(dir.path());
+    assert!(before.iter().all(|file| after.contains(file)));
+    model.check(db.begin_read().unwrap().as_ref(), "a changed block");
+    drop(db);
+    db = open(dir.path());
+    model.check(db.begin_read().unwrap().as_ref(), "opened again");
+}
+
+#[test]
+fn blocks_go_on_while_headers_are_archived() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut model = Model::default();
+    let chain = fill(&db, &mut model, 0..3_000);
+    let done = AtomicBool::new(false);
+    let written = std::thread::scope(|scope| {
+        let archiver = scope.spawn(|| {
+            let blocks = archive(&db, 2_900);
+            done.store(true, Ordering::Release);
+            blocks
+        });
+        // Also flushes, which would merge runs of these tables, and changes of old blocks.
+        let mut at = 3_000;
+        while !done.load(Ordering::Acquire) || at < 4_000 {
+            fill(&db, &mut model, at..at + 10);
+            if at % 200 == 0 {
+                db.flush().unwrap();
+                let old = (at % 2_800) as usize;
+                if model.0[HEADERS].contains_key(&chain[old].encode_to_vec()) {
+                    model.delete(&db, HEADERS, &chain[old].encode_to_vec());
+                }
+                let number = (old as u64 + 1).to_le_bytes().to_vec();
+                let other = H256::repeat_byte(at as u8).encode_to_vec();
+                model.put(&db, vec![(CANONICAL_BLOCK_HASHES, number, other)]);
+            }
+            at += 10;
+        }
+        assert_eq!(archiver.join().unwrap(), 2_900);
+        at
+    });
+    model.check(db.begin_read().unwrap().as_ref(), "written meanwhile");
+    // The tables merge again.
+    fill(&db, &mut model, written..written + 1_000);
+    db.flush().unwrap();
+    model.check(db.begin_read().unwrap().as_ref(), "merged");
+    db.scrub_history_records().unwrap();
+    drop(db);
+    model.check(open(dir.path()).begin_read().unwrap().as_ref(), "opened");
+}
+
+fn files(dir: &Path) -> Vec<PathBuf> {
+    let files = std::fs::read_dir(dir.join(CHAIN_HISTORY_SUBDIR)).unwrap();
+    let mut files: Vec<_> = files.map(|file| file.unwrap().path()).collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn a_stopped_or_failed_job_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut model = Model::default();
+    fill(&db, &mut model, 0..1_000);
+    db.flush().unwrap();
+    let index_files = || -> Vec<_> {
+        let files = files(dir.path()).into_iter();
+        files
+            .filter(|file| file.extension().is_some_and(|ext| ext == "sst"))
+            .collect()
+    };
+    let before = index_files();
+    assert!(
+        db.archive_headers_with(900, OPTIONS, &AtomicBool::new(true))
+            .is_err()
+    );
+    assert_eq!(index_files(), before);
+    // The next file that a job writes is there already.
+    let next = before.iter().filter_map(|file| {
+        let name = file.file_stem()?.to_str()?.strip_prefix("idx-")?;
+        name.parse::<u64>().ok()
+    });
+    let next = next.max().unwrap() + 1;
+    let in_the_way: Vec<_> = (next..next + 3 * super::super::pure_rust_history::ARCHIVE_IDS)
+        .step_by(super::super::pure_rust_history::ARCHIVE_IDS as usize)
+        .map(|id| {
+            dir.path()
+                .join(CHAIN_HISTORY_SUBDIR)
+                .join(format!("idx-{id:06}.sst"))
+        })
+        .collect();
+    for file in &in_the_way {
+        std::fs::write(file, b"other").unwrap();
+    }
+    assert!(archive_result(&db, 900).is_err());
+    model.check(db.begin_read().unwrap().as_ref(), "after an error");
+    for file in &in_the_way {
+        let _ = std::fs::remove_file(file);
+    }
+    assert_eq!(archive(&db, 900), 900);
+    model.check(db.begin_read().unwrap().as_ref(), "tried again");
+}
+
+const CRASH_DIR: &str = "ETHREX_HEADER_ARCHIVE_CRASH_DIR";
+const CRASH_AT: &str = "ETHREX_HEADER_ARCHIVE_CRASH_AT";
+
+/// Not a test of its own: archives headers in a datadir with a crash point armed.
+#[test]
+#[ignore = "child process of the crash test"]
+fn archive_child() {
+    let (Some(dir), Ok(point)) = (std::env::var_os(CRASH_DIR), std::env::var(CRASH_AT)) else {
+        return;
+    };
+    let db = open(Path::new(&dir));
+    failpoint::arm(
+        CrashPoint::from_name(&point).unwrap(),
+        Trigger::Nth(1),
+        None,
+    );
+    archive(&db, 900);
+    unreachable!("the job got past {point}");
+}
+
+/// The process dies next to the publication. A power failure may also take whatever was not synced: before
+/// it, that is any part of the new files, which nothing names, and after it, the removal of the old ones.
+#[test]
+fn a_crash_leaves_the_old_files_or_the_new_ones() {
+    let source = tempfile::tempdir().unwrap();
+    let mut model = Model::default();
+    let db = open(source.path());
+    let chain = fill(&db, &mut model, 0..1_000);
+    assert_eq!(archive(&db, 150), 150);
+    model.delete(&db, HEADERS, &chain[950].encode_to_vec());
+    drop(db);
+    for (point, published) in [
+        (CrashPoint::HeaderArchiveBeforePublish, false),
+        (CrashPoint::HeaderArchiveAfterPublish, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        copy_dir(source.path(), dir.path());
+        let test = "backend::header_archive::tests::archive_child";
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", test, "--test-threads=1"])
+            .env(CRASH_DIR, dir.path())
+            .env(CRASH_AT, point.name())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(6), "{}: {status}", point.name());
+        }
+        // The files that no manifest names, by trying without each.
+        let loose: Vec<_> = files(dir.path())
+            .into_iter()
+            .filter(|file| file.extension().is_some_and(|ext| ext == "sst"))
+            .filter(|file| {
+                let copy = tempfile::tempdir().unwrap();
+                copy_dir(dir.path(), copy.path());
+                let name = file.file_name().unwrap();
+                std::fs::remove_file(copy.path().join(CHAIN_HISTORY_SUBDIR).join(name)).unwrap();
+                HistorySnapshot::open(copy.path()).is_ok()
+            })
+            .collect();
+        assert!(!loose.is_empty());
+        for (round, keep) in [Some(100), Some(60), Some(5), Some(0), None]
+            .into_iter()
+            .enumerate()
+        {
+            let image = tempfile::tempdir().unwrap();
+            copy_dir(dir.path(), image.path());
+            for (at, file) in loose.iter().enumerate() {
+                let file = image.path().join(file.strip_prefix(dir.path()).unwrap());
+                match keep {
+                    Some(percent) => {
+                        let len = file.metadata().unwrap().len() * percent / 100;
+                        let file = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+                        file.set_len(len).unwrap();
+                    }
+                    None if at % 2 == 0 => std::fs::remove_file(file).unwrap(),
+                    None => {}
+                }
+            }
+            let context = format!("{} round {round}", point.name());
+            let mut db = open(image.path());
+            model.check(db.begin_read().unwrap().as_ref(), &context);
+            assert_eq!(
+                db.headers_archived_to().unwrap(),
+                if published { 900 } else { 150 }
+            );
+            db.scrub_history_records().unwrap();
+            // Goes on from there, and the loose files are gone.
+            let more = archive(&db, 940);
+            assert!(
+                more >= if published { 40 } else { 790 },
+                "{context}: {more}"
+            );
+            db.flush().unwrap();
+            // The number of one that was lost may be in use again.
+            let step = if keep.is_some() { 1 } else { 2 };
+            for file in loose.iter().skip(step - 1).step_by(step) {
+                let file = image.path().join(file.strip_prefix(dir.path()).unwrap());
+                assert!(!file.exists(), "{context}: {}", file.display());
+            }
+            drop(db);
+            db = open(image.path());
+            model.check(db.begin_read().unwrap().as_ref(), &context);
+        }
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
 }

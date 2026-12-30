@@ -992,6 +992,18 @@ impl StorageBackend for ReadOnlyBackend {
         self.inner.backend_instance_token()
     }
 
+    fn archived_headers_end(&self) -> Result<u64, StoreError> {
+        self.inner.archived_headers_end()
+    }
+
+    fn archive_headers(
+        &self,
+        _end: u64,
+        _stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<usize, StoreError> {
+        Err(Self::reject("archive_headers"))
+    }
+
     fn codes_in_history(
         &self,
         stop: &std::sync::atomic::AtomicBool,

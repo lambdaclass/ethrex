@@ -64,10 +64,10 @@ use crate::api::{
     StorageWriteBatch,
 };
 use crate::backend::chain_history::ChainHistoryStore;
-use crate::backend::header_archive::{self, Table, hash_of_key};
+use crate::backend::header_archive::{self, HeaderArchive, Table, hash_of_key};
 use crate::backend::pure_rust_index::{
     BatchCursor, DEFAULT_SST_BLOCK_CACHE_BYTES, MAX_WAITING_RUNS, SST_TARGET_FILE_BYTES, SstEntry,
-    SstFileIdentity, SstMergeIter, SstMeta, SstReaderPool, SstRun, advance_merge,
+    SstFileIdentity, SstKeyEntry, SstMergeIter, SstMeta, SstReaderPool, SstRun, advance_merge,
     is_key_in_range_deletes, level_for_rows, pending_merges, runs_from_v3, sst_filename,
     table_last_live_key, validate_runs, verify_index_file, write_chunked_ssts,
 };
@@ -2693,9 +2693,137 @@ struct PureRustHistoryInner {
     /// Number of currently live `PureRustReadView` / `PureRustLockedView` snapshots. Dead sealed
     /// segments and dead SST index files are reclaimed only when `active_snapshots == 0`.
     active_snapshots: AtomicUsize,
+    /// Whether header archives are being built. The runs of their tables do not merge meanwhile.
+    archiving: AtomicBool,
     /// Lifetime-scoped exclusive datadir lock guard attached by `Store::open_with_config`, kept
     /// last so `ethrex.lock` is released only after the inner files, writer, and `LOCK` guard drop.
     exclusive_datadir_lock: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+/// SST ids that a build of header archives may use. They are gone if it uses fewer.
+pub(super) const ARCHIVE_IDS: u64 = 1 << 20;
+/// How many rows a build reads between looks at whether it should stop.
+const ROWS_PER_STOP_CHECK: usize = 1 << 14;
+
+/// How [`EthrexDbChainHistory::archive_headers_with`] goes about it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ArchiveOptions {
+    /// Blocks per file at most. Takes up to 100 bytes of memory for each.
+    pub(crate) window: usize,
+    pub(crate) threads: usize,
+}
+
+impl Default for ArchiveOptions {
+    /// Leaves the other cores to block execution.
+    fn default() -> Self {
+        Self {
+            window: 1 << 21,
+            threads: 2,
+        }
+    }
+}
+
+/// Header archives that are written and synced, but in no manifest yet.
+struct HeaderArchives {
+    /// The oldest runs of each table when the archives were built, and what replaces them.
+    replaced: [(Vec<Arc<SstRun>>, Vec<Arc<SstRun>>); 3],
+    files: Vec<(SstMeta, SstFileIdentity)>,
+    blocks: usize,
+}
+
+impl HeaderArchives {
+    /// Puts the archives in the place of the runs that they were built from. Rows that came
+    /// meanwhile are in newer runs, which stay in front and hide the archives' rows as they hid the
+    /// ones of the old runs. Returns `false`, with `index` as it was, if the old runs are not there.
+    fn replace_runs(&self, index: &mut IndexState) -> bool {
+        let tables = Table::ALL.map(|(_, id)| usize::from(id));
+        let are_there = tables
+            .iter()
+            .zip(&self.replaced)
+            .all(|(table, (old, _))| index.tables[*table].runs.ends_with(old));
+        if !are_there {
+            return false;
+        }
+        for (table, (old, new)) in tables.into_iter().zip(&self.replaced) {
+            let runs = &mut Arc::make_mut(&mut index.tables[table]).runs;
+            runs.truncate(runs.len() - old.len());
+            // Levels never decrease from newer to older runs.
+            let level = runs.last().map_or(0, |run| run.level);
+            runs.extend(new.iter().map(|run| {
+                if run.level >= level {
+                    return Arc::clone(run);
+                }
+                let mut run = (**run).clone();
+                run.level = level;
+                Arc::new(run)
+            }));
+        }
+        true
+    }
+}
+
+/// Set for as long as header archives are being built.
+struct Archiving<'a>(&'a AtomicBool);
+
+impl<'a> Archiving<'a> {
+    fn begin(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            .then_some(Self(flag))
+    }
+}
+
+impl Drop for Archiving<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// The canonical block numbers of a table, a bit for each.
+#[derive(Default)]
+struct NumberSet(BTreeMap<u64, Box<[u64; 64]>>);
+
+impl NumberSet {
+    fn insert(&mut self, number: u64) {
+        let bits = self.0.entry(number >> 12).or_insert_with(|| [0; 64].into());
+        bits[(number >> 6) as usize & 63] |= 1 << (number & 63);
+    }
+
+    fn contains(&self, number: u64) -> bool {
+        let bits = self.0.get(&(number >> 12));
+        bits.is_some_and(|bits| bits[(number >> 6) as usize & 63] >> (number & 63) & 1 == 1)
+    }
+
+    /// The last numbers without a gap between them.
+    fn last_stretch(&self) -> Option<std::ops::Range<u64>> {
+        let (high, bits) = self.0.last_key_value()?;
+        let word = bits.iter().rposition(|word| *word != 0)?;
+        let last = (high << 12) + (word as u64) * 64 + u64::from(bits[word].ilog2());
+        let mut first = last;
+        while first > 0 && self.contains(first - 1) {
+            first -= 1;
+        }
+        Some(first..last + 1)
+    }
+}
+
+/// Which rows of a table are in the archives, by their position in it.
+#[derive(Default)]
+struct RowSet(Vec<u64>);
+
+impl RowSet {
+    fn insert(&mut self, row: u64) {
+        let word = (row / 64) as usize;
+        if self.0.len() <= word {
+            self.0.resize(word + 1, 0);
+        }
+        self.0[word] |= 1 << (row % 64);
+    }
+
+    fn contains(&self, row: u64) -> bool {
+        let word = self.0.get((row / 64) as usize);
+        word.is_some_and(|word| word >> (row % 64) & 1 == 1)
+    }
 }
 
 /// Pure-Rust on-disk [`ChainHistoryStore`] implementation (Wave A Stage 2b).
@@ -3330,6 +3458,7 @@ impl EthrexDbChainHistory {
                 #[cfg(test)]
                 index_rows_written: Default::default(),
                 active_snapshots: AtomicUsize::new(0),
+                archiving: AtomicBool::new(false),
                 exclusive_datadir_lock: std::sync::OnceLock::new(),
             }),
         };
@@ -3743,15 +3872,15 @@ impl PureRustHistoryInner {
             .map(drop)
     }
 
-    /// Returns how many blocks went into a new header archive, see [`Self::archive_headers`].
+    /// Returns whether `archives` are in the published manifest, see [`Self::build_header_archives`].
     fn compact_manifest_evicting(
         &self,
         writer: &mut WriterState,
         force_flush_mem: bool,
-        archive_below: Option<u64>,
-    ) -> Result<usize, StoreError> {
+        archives: Option<&HeaderArchives>,
+    ) -> Result<bool, StoreError> {
         let first_id = writer.next_sst_id;
-        let compacted = self.compact_manifest(writer, force_flush_mem, archive_below);
+        let compacted = self.compact_manifest(writer, force_flush_mem, archives);
         if compacted.is_err() {
             // Merges read files that this attempt created and may have unlinked since.
             for sst_id in first_id..writer.next_sst_id {
@@ -3765,11 +3894,16 @@ impl PureRustHistoryInner {
         &self,
         writer: &mut WriterState,
         force_flush_mem: bool,
-        archive_below: Option<u64>,
-    ) -> Result<usize, StoreError> {
+        archives: Option<&HeaderArchives>,
+    ) -> Result<bool, StoreError> {
         writer.check_not_poisoned()?;
         self.history_dir.check_not_tainted_here()?;
-        let mut archived = 0;
+        let mut archived = false;
+        // Merges would replace the runs that the archives are made from.
+        let may_merge = |tid: usize| {
+            !self.archiving.load(Ordering::Acquire)
+                || Table::ALL.iter().all(|(_, id)| usize::from(*id) != tid)
+        };
         let snapshot = {
             let idx = self.index.read().map_err(|_| {
                 StoreError::Custom("chain history index read lock poisoned".to_string())
@@ -3791,7 +3925,7 @@ impl PureRustHistoryInner {
             && writer.dirty_segments.is_empty()
             && !writer.new_dir_entry_needs_sync
             && !needs_flush
-            && archive_below.is_none()
+            && archives.is_none()
         {
             // Even on the clean-manifest fast path, verify the complete recovery dependency set
             // (`LOCK`, `chain_history/` attachment, `format.id`, `manifest.bin`, `durable.bin`,
@@ -3889,7 +4023,9 @@ impl PureRustHistoryInner {
                 let rows_due: u64 = compacted_index
                     .tables
                     .iter()
-                    .flat_map(|tbl| {
+                    .enumerate()
+                    .filter(|(tid, _)| may_merge(*tid))
+                    .flat_map(|(_, tbl)| {
                         pending_merges(&tbl.runs)
                             .into_iter()
                             .map(|merge| merge.rows_due(&tbl.runs))
@@ -3903,6 +4039,7 @@ impl PureRustHistoryInner {
                     .tables
                     .iter()
                     .enumerate()
+                    .filter(|(tid, _)| may_merge(*tid))
                     .flat_map(|(tid, tbl)| {
                         pending_merges(&tbl.runs)
                             .into_iter()
@@ -3930,25 +4067,20 @@ impl PureRustHistoryInner {
                     Arc::make_mut(slot).runs = runs;
                     changed[tid] = true;
                 }
-                if let Some(end) = archive_below {
-                    archived = self.archive_headers(
-                        &mut compacted_index,
-                        end,
-                        &mut next_sst_id,
-                        &mut created_ssts,
-                        &mut created_sst_files,
-                    )?;
-                    if archived > 0 {
-                        for (_, id) in Table::ALL {
-                            changed[usize::from(id)] = true;
-                        }
+                if let Some(archives) = archives
+                    && archives.replace_runs(&mut compacted_index)
+                {
+                    archived = true;
+                    created_ssts.extend(archives.files.iter().cloned());
+                    for (_, id) in Table::ALL {
+                        changed[usize::from(id)] = true;
                     }
                 }
                 for tid in (0..NUM_STORED_TABLES).filter(|&tid| changed[tid]) {
                     compacted_index.table_manifest_bytes[tid] =
                         compacted_index.tables[tid].recompute_manifest_bytes();
                 }
-                if !created_sst_files.is_empty() {
+                if !created_sst_files.is_empty() || archived {
                     self.history_dir.fsync_dir()?;
                 }
                 Ok(())
@@ -4230,31 +4362,27 @@ impl PureRustHistoryInner {
         Ok(archived)
     }
 
-    /// Move the rows of the last stretch of canonical blocks below `end` that has all three of them,
-    /// and is in no archive yet, to a new header archive. Returns how many blocks that are.
+    /// Write the rows of the last stretch of canonical blocks below `end` that has all three of
+    /// them, and is in no archive yet, to new header archives, and what is left of the runs to one
+    /// new run per table. Only reads `index`, whose memtables of these tables are empty, and
+    /// needs no lock. The caller keeps the files of `index` alive, and removes the ones in `names`
+    /// if nothing uses them.
     ///
-    /// The memtables of these tables are empty. Takes about 65 bytes of memory per block of the
-    /// stretch. Does nothing if ranges were deleted since the last archive, as no node does: the
+    /// Archives that are no longer than the blocks after them are written anew together with these,
+    /// so that their number grows with the logarithm of the chain's length.
+    ///
+    /// Does nothing if ranges were deleted since the last archive that stays, as no node does: the
     /// deletions would have to stay between the two archives, where no run can be.
-    fn archive_headers(
+    fn build_header_archives(
         &self,
-        index: &mut IndexState,
+        index: &IndexState,
         end: u64,
+        window: usize,
+        stop: &AtomicBool,
         next_sst_id: &mut u64,
-        created_ssts: &mut Vec<(SstMeta, SstFileIdentity)>,
-        created_names: &mut Vec<String>,
-    ) -> Result<usize, StoreError> {
-        let [headers, numbers, hashes] =
-            Table::ALL.map(|(_, id)| Arc::clone(&index.tables[usize::from(id)]));
-        let tables = [&headers, &numbers, &hashes];
-        let runs = tables.map(|tbl| {
-            let archives = tbl.runs.partition_point(|run| !run.is_archive());
-            tbl.runs.split_at(archives)
-        });
-        let has_archive = runs.iter().any(|(_, archives)| !archives.is_empty());
-        let deletes_ranges = runs
-            .iter()
-            .any(|(newer, _)| newer.iter().any(|run| !run.range_deletes.is_empty()));
+        names: &mut Vec<String>,
+    ) -> Result<Option<HeaderArchives>, StoreError> {
+        let tables = Table::ALL.map(|(_, id)| &index.tables[usize::from(id)]);
         if tables
             .iter()
             .any(|tbl| !tbl.mem.is_empty() || !tbl.range_deletes.is_empty())
@@ -4263,159 +4391,284 @@ impl PureRustHistoryInner {
                 "cannot archive headers before their memtables are flushed".to_string(),
             ));
         }
-        if has_archive && deletes_ranges {
-            tracing::warn!("Ranges of headers were deleted, the others stay as they are");
-            return Ok(0);
+        let runs = tables.map(|tbl| {
+            let archives = tbl.runs.partition_point(|run| !run.is_archive());
+            tbl.runs.split_at(archives)
+        });
+        let mut archives = Vec::new();
+        for file in runs[2].1.iter().flat_map(|run| &run.files) {
+            archives.push(self.ssts.archive(file)?);
         }
-        // Only an archive can hold rows that a remaining tombstone hides.
-        let rows_of = |table: usize| {
-            let (newer, _) = runs[table];
-            let (mem, deletes) = Default::default();
-            SstMergeIter::new(mem, deletes, newer, &self.ssts, None, false, !has_archive)
-        };
+        let first = archives.iter().map(|archive| archive.end()).max();
+        let first = first.unwrap_or(0);
 
-        // The first block that no archive has, and what follows it. Archives go up to a block.
-        let archived = runs[2].1.iter().flat_map(|run| &run.files);
-        let archived = archived.map(|file| Ok(self.ssts.archive(file)?.end()));
-        let first = archived.collect::<Result<Vec<_>, StoreError>>()?;
-        let first = first.into_iter().max().unwrap_or(0);
         let number_of = |key: &[u8]| <[u8; 8]>::try_from(key).ok().map(u64::from_le_bytes);
-        let mut stretch: Vec<u64> = Vec::new();
-        let mut rows = rows_of(2)?;
-        while let Some((key, entry)) = rows.next_entry()? {
+        let mut numbers = NumberSet::default();
+        for row in self.rows_of_run(runs[2].0, 0, stop)? {
+            let (key, entry) = row?;
             if let Some(number) = number_of(&key)
                 && (first..end).contains(&number)
                 && !matches!(entry, SstEntry::Tombstone)
             {
-                stretch.push(number);
+                numbers.insert(number);
             }
         }
-        stretch.sort_unstable();
-        let gap = stretch.windows(2).rposition(|pair| pair[0] + 1 != pair[1]);
-        let stretch = stretch.split_off(gap.map_or(0, |at| at + 1));
-        let len = stretch.len().min(u32::MAX as usize);
-        let Some(&first) = stretch.get(stretch.len() - len) else {
-            return Ok(0);
+        let Some(blocks) = numbers.last_stretch() else {
+            return Ok(None);
         };
-        drop(stretch);
+        drop(numbers);
 
-        let at_of = |number: [u8; 8]| {
-            let at = u64::from_le_bytes(number).checked_sub(first)?;
-            usize::try_from(at).ok().filter(|at| *at < len)
+        // The newest archives that go into the new ones. Each table has the same ones.
+        let is_in_all = |at: usize| {
+            let ids = runs.map(|(_, archives)| archives.get(at).map(|run| run.files[0].sst_id));
+            ids[0].is_some() && ids[0] == ids[1] && ids[1] == ids[2]
         };
-        let mut chain = vec![H256::zero(); len];
-        let mut rows = rows_of(2)?;
-        while let Some((key, entry)) = rows.next_entry()? {
-            if let Ok(number) = <[u8; 8]>::try_from(key.as_ref())
-                && let Some(at) = at_of(number)
-                && let SstEntry::Inline(value) = entry
-                && let Some(hash) = hash_of_key(&value)
-            {
-                chain[at] = hash;
-            }
+        let mut absorbed = 0;
+        let mut from = blocks.start;
+        while let Some(archive) = archives.get(absorbed)
+            && archive.end() == from
+            && from - archive.first() <= blocks.end - from
+            && blocks.end - archive.first() <= window as u64
+            && is_in_all(absorbed)
+        {
+            from = archive.first();
+            absorbed += 1;
         }
-        // Both tables are in the order of the hashes. Gives each header its position in `chain`.
-        let headers_with_position = || {
-            let mut headers = rows_of(0)?;
-            let mut numbers = rows_of(1)?;
-            let mut number = numbers.next_entry()?;
-            let chain = &chain;
-            let mut next = move || {
-                let Some((key, entry)) = headers.next_entry()? else {
-                    return Ok(None);
-                };
-                while number.as_ref().is_some_and(|(other, _)| *other < key) {
-                    number = numbers.next_entry()?;
-                }
-                let position = match &number {
-                    Some((other, SstEntry::Inline(value))) if *other == key => {
-                        let at = <[u8; 8]>::try_from(value.as_ref()).ok().and_then(at_of);
-                        at.filter(|at| {
-                            chain
-                                .get(*at)
-                                .is_some_and(|hash| hash_of_key(&key) == Some(*hash))
-                        })
-                    }
-                    _ => None,
-                };
-                Ok(Some((key, entry, position)))
-            };
-            Ok::<_, StoreError>(std::iter::from_fn(move || next().transpose()))
-        };
-        let mut records: Vec<Option<ValueLoc>> = vec![None; chain.len()];
-        for row in headers_with_position()? {
-            if let (_, SstEntry::Segment(record), Some(at)) = row?
-                && record.len as usize <= header_archive::MAX_HEADER
-            {
-                records[at] = Some(record);
-            }
-        }
-        let start = records
+        let deletes_ranges = runs
             .iter()
-            .rposition(Option::is_none)
-            .map_or(0, |at| at + 1);
-        if start == chain.len() {
-            return Ok(0);
+            .any(|(newer, _)| newer.iter().any(|run| !run.range_deletes.is_empty()));
+        for absorbed in [absorbed, 0] {
+            if absorbed < archives.len() && deletes_ranges {
+                tracing::warn!("Ranges of headers were deleted, the others stay as they are");
+                return Ok(None);
+            }
+            let from = if absorbed > 0 { from } else { blocks.start };
+            let sources = runs.map(|(newer, archives)| (newer.len() + absorbed, newer, archives));
+            let sources = sources.map(|(len, newer, archives)| {
+                let rows: Vec<_> = newer.iter().chain(archives).take(len).cloned().collect();
+                (rows, &archives[absorbed..])
+            });
+            let built = self.write_header_archives(
+                sources,
+                &archives[..absorbed],
+                from..blocks.end,
+                window,
+                stop,
+                next_sst_id,
+                names,
+            )?;
+            // A newer row changed an archived block. That archive stays as it is.
+            if built.is_some() || absorbed == 0 {
+                return Ok(built);
+            }
+        }
+        Ok(None)
+    }
+
+    /// The rows that `runs` hold, without those that newer runs hide. Tombstones are among them if
+    /// there are `older` runs, whose rows they hide.
+    fn rows_of_run<'a>(
+        &self,
+        runs: &[Arc<SstRun>],
+        older: usize,
+        stop: &'a AtomicBool,
+    ) -> Result<impl Iterator<Item = Result<SstKeyEntry, StoreError>> + use<'a>, StoreError> {
+        let (mem, deletes) = Default::default();
+        let rows = SstMergeIter::new(mem, deletes, runs, &self.ssts, None, false, older == 0)?;
+        Ok(rows.enumerate().map(|(at, row)| {
+            if at % ROWS_PER_STOP_CHECK == 0 && stop.load(Ordering::Relaxed) {
+                return Err(StoreError::Custom("archiving headers was stopped".into()));
+            }
+            row
+        }))
+    }
+
+    /// Does the work of [`Self::build_header_archives`] for `blocks`, which all are canonical in
+    /// `sources`: for each table the runs to replace, `absorbed` among them, and the archives that
+    /// stay. Gives nothing if a block of an absorbed archive is not what it was, or no block has all
+    /// rows.
+    #[allow(clippy::too_many_arguments)]
+    fn write_header_archives(
+        &self,
+        sources: [(Vec<Arc<SstRun>>, &[Arc<SstRun>]); 3],
+        absorbed: &[Arc<HeaderArchive>],
+        blocks: std::ops::Range<u64>,
+        window: usize,
+        stop: &AtomicBool,
+        next_sst_id: &mut u64,
+        names: &mut Vec<String>,
+    ) -> Result<Option<HeaderArchives>, StoreError> {
+        #[derive(Clone, Copy)]
+        enum Record {
+            Missing,
+            Segment(ValueLoc),
+            Archived,
+        }
+        /// The rows of a block, by their position in each table.
+        #[derive(Clone, Copy)]
+        struct BlockRows {
+            hash: H256,
+            record: Record,
+            at: [u64; 3],
+        }
+        let rows_of = |table: usize| {
+            let (runs, stay) = &sources[table];
+            self.rows_of_run(runs, stay.len(), stop)
+        };
+        let archive_of = |number: u64| {
+            absorbed
+                .iter()
+                .find(|archive| (archive.first()..archive.end()).contains(&number))
+        };
+        let mut archived = [(); 3].map(|()| RowSet::default());
+        let mut files = Vec::new();
+        let mut new_runs = [(); 3].map(|()| Vec::new());
+        let mut count = 0;
+        let mut left = blocks;
+        while !left.is_empty() {
+            let len = (left.end - left.start).min(window.max(1) as u64) as usize;
+            let first = left.end - len as u64;
+            let at_of = |number: &[u8]| {
+                let number = <[u8; 8]>::try_from(number).ok().map(u64::from_le_bytes)?;
+                let at = usize::try_from(number.checked_sub(first)?).ok()?;
+                (at < len).then_some(at)
+            };
+            let empty = BlockRows {
+                hash: H256::zero(),
+                record: Record::Missing,
+                at: [0; 3],
+            };
+            let mut chain = vec![empty; len];
+            for (row, entry) in (0..).zip(rows_of(2)?) {
+                let (key, entry) = entry?;
+                if let Some(at) = at_of(&key)
+                    && let SstEntry::Inline(value) = entry
+                    && let Some(hash) = hash_of_key(&value)
+                {
+                    chain[at].hash = hash;
+                    chain[at].at[2] = row;
+                }
+            }
+            // Both tables are in the order of the hashes.
+            let mut numbers = (0..).zip(rows_of(1)?);
+            let mut number = numbers.next();
+            for (row, entry) in (0..).zip(rows_of(0)?) {
+                let (key, entry) = entry?;
+                while let Some((_, Ok((other, _)))) = &number
+                    && *other < key
+                {
+                    number = numbers.next();
+                }
+                let (number_row, value) = match number.take() {
+                    Some((_, Err(err))) => return Err(err),
+                    Some((at, Ok((other, SstEntry::Inline(value))))) if other == key => (at, value),
+                    other => {
+                        number = other;
+                        continue;
+                    }
+                };
+                number = numbers.next();
+                let Some(at) =
+                    at_of(&value).filter(|at| hash_of_key(&key) == Some(chain[*at].hash))
+                else {
+                    continue;
+                };
+                let record = match entry {
+                    SstEntry::Segment(record)
+                        if record.len as usize <= header_archive::MAX_HEADER =>
+                    {
+                        Record::Segment(record)
+                    }
+                    SstEntry::Inline(_) if archive_of(first + at as u64).is_some() => {
+                        Record::Archived
+                    }
+                    _ => continue,
+                };
+                chain[at].record = record;
+                chain[at].at[0] = row;
+                chain[at].at[1] = number_row;
+            }
+            let start = chain
+                .iter()
+                .rposition(|block| matches!(block.record, Record::Missing))
+                .map_or(0, |at| at + 1);
+            // All rows of an absorbed archive have to go into the new one, as no other file can hold
+            // its headers.
+            for (at, block) in chain.iter().enumerate() {
+                let number = first + at as u64;
+                if let Some(archive) = archive_of(number)
+                    && (at < start || archive.hash_of(number)? != Some(block.hash))
+                {
+                    return Ok(None);
+                }
+            }
+            if start < len {
+                let blocks = &chain[start..];
+                let sst_id = *next_sst_id;
+                *next_sst_id = sst_id
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::Custom("SST id overflow".to_string()))?;
+                let name = sst_filename(sst_id);
+                let file = self.history_dir.create_new_rw(&name)?;
+                names.push(name);
+                let from = first + start as u64;
+                let read = |at: usize| {
+                    if stop.load(Ordering::Relaxed) {
+                        return Err(StoreError::Custom("archiving headers was stopped".into()));
+                    }
+                    let missing = || StoreError::Custom("a header is missing".to_string());
+                    match blocks[at].record {
+                        Record::Segment(record) => {
+                            Ok(self.segments.read_value(record, false)?.to_vec())
+                        }
+                        Record::Archived => archive_of(from + at as u64)
+                            .ok_or_else(missing)?
+                            .header_of(from + at as u64)?
+                            .ok_or_else(missing),
+                        Record::Missing => Err(missing()),
+                    }
+                };
+                let hashes: Vec<H256> = blocks.iter().map(|block| block.hash).collect();
+                let (metas, identity) = header_archive::write(file, sst_id, from, &hashes, read)?;
+                files.push((metas[0].clone(), identity));
+                for (runs, meta) in new_runs.iter_mut().zip(metas) {
+                    runs.push(Arc::new(SstRun::archive(meta)));
+                }
+                for block in blocks {
+                    for (rows, at) in archived.iter_mut().zip(block.at) {
+                        rows.insert(at);
+                    }
+                }
+                count += blocks.len();
+            }
+            if start > 0 {
+                break;
+            }
+            left.end = first;
+        }
+        if count == 0 {
+            return Ok(None);
         }
 
-        let sst_id = *next_sst_id;
-        *next_sst_id = sst_id
-            .checked_add(1)
-            .ok_or_else(|| StoreError::Custom("SST id overflow".to_string()))?;
-        let name = sst_filename(sst_id);
-        let file = self.history_dir.create_new_rw(&name)?;
-        created_names.push(name);
-        let read = |at: usize| match records[start + at] {
-            Some(record) => Ok(self.segments.read_value(record, false)?.to_vec()),
-            None => Err(StoreError::Custom("a header is missing".to_string())),
-        };
-        let (files, identity) =
-            header_archive::write(file, sst_id, first + start as u64, &chain[start..], read)?;
-        created_ssts.push((files[0].clone(), identity));
-        drop(records);
-
-        // What the archive does not have stays in one run before it.
-        let is_archived =
-            |at: Option<usize>| at.is_some_and(|at| (start..chain.len()).contains(&at));
-        let kept_headers = headers_with_position()?.filter_map(|row| match row {
-            Ok((_, _, at)) if is_archived(at) => None,
-            row => Some(row.map(|(key, entry, _)| (key, entry))),
-        });
-        let kept_numbers = rows_of(1)?.filter(|row| {
-            !row.as_ref().is_ok_and(|(key, entry)| {
-                let SstEntry::Inline(value) = entry else {
-                    return false;
-                };
-                let at = <[u8; 8]>::try_from(value.as_ref()).ok().and_then(at_of);
-                is_archived(at) && at.map(|at| chain[at]) == hash_of_key(key)
-            })
-        });
-        let kept_hashes = rows_of(2)?.filter(|row| {
-            !row.as_ref().is_ok_and(|(key, _)| {
-                is_archived(<[u8; 8]>::try_from(key.as_ref()).ok().and_then(at_of))
-            })
-        });
-        let kept: [Box<dyn Iterator<Item = _>>; 3] = [
-            Box::new(kept_headers),
-            Box::new(kept_numbers),
-            Box::new(kept_hashes),
-        ];
-        let mut replaced = Vec::new();
-        for ((kept, file), (_, archives)) in kept.into_iter().zip(files).zip(runs) {
-            let table = file.table_id;
+        // What the archives do not have stays in one run before them.
+        for (table, (_, id)) in Table::ALL.into_iter().enumerate() {
+            let archived = &archived[table];
+            let kept = (0..)
+                .zip(rows_of(table)?)
+                .filter(|(at, row)| row.is_err() || !archived.contains(*at))
+                .map(|(_, row)| row);
             let written = write_chunked_ssts(
                 &self.history_dir,
-                table,
+                id,
                 next_sst_id,
                 kept,
                 self.sst_target_file_bytes,
             )?;
-            created_names.extend(written.names);
-            created_ssts.extend(written.files.iter().cloned());
-            let mut runs = Vec::with_capacity(archives.len() + 2);
+            names.extend(written.names);
+            files.extend(written.files.iter().cloned());
             if !written.files.is_empty() {
                 let rows = written.files.iter().map(|(file, _)| file.entry_count).sum();
-                runs.push(Arc::new(SstRun {
+                let run = SstRun {
                     level: level_for_rows(rows, self.sst_flush_threshold_entries as u64),
                     files: written
                         .files
@@ -4424,16 +4677,23 @@ impl PureRustHistoryInner {
                         .collect(),
                     seg_extents: written.seg_extents,
                     ..SstRun::default()
-                }));
+                };
+                new_runs[table].insert(0, Arc::new(run));
             }
-            runs.push(Arc::new(SstRun::archive(file)));
-            runs.extend(archives.iter().cloned());
-            replaced.push((usize::from(table), runs));
         }
-        for (table, runs) in replaced {
-            Arc::make_mut(&mut index.tables[table]).runs = runs;
-        }
-        Ok(chain.len() - start)
+        self.history_dir.fsync_dir()?;
+        let mut new_runs = new_runs.into_iter();
+        let replaced = sources.map(|(old, stay)| {
+            let mut new = new_runs.next().unwrap_or_default();
+            new.extend(stay.iter().cloned());
+            let old = old.into_iter().chain(stay.iter().cloned()).collect();
+            (old, new)
+        });
+        Ok(Some(HeaderArchives {
+            replaced,
+            files,
+            blocks: count,
+        }))
     }
 
     fn reclaim_dead_sealed_segments(
@@ -4555,17 +4815,111 @@ impl PureRustHistoryInner {
 }
 
 impl EthrexDbChainHistory {
-    /// Move the headers of canonical blocks below `end` and their entries by number and hash to a
-    /// compact file. Returns how many blocks that are. Older versions cannot open the history then.
+    /// The number after the one of the last block in a header archive.
+    pub(super) fn headers_archived_to(&self) -> Result<u64, StoreError> {
+        let view = self.read_view()?;
+        let numbers = &view.snapshot.tables[usize::from(CANONICAL_BLOCK_HASHES_ID)];
+        let archives = numbers.runs.iter().filter(|run| run.is_archive());
+        let ends = archives
+            .flat_map(|run| &run.files)
+            .map(|file| Ok(view.ssts.archive(file)?.end()));
+        let ends = ends.collect::<Result<Vec<_>, StoreError>>()?;
+        Ok(ends.into_iter().max().unwrap_or(0))
+    }
+
+    /// Move the headers of canonical blocks below `end` and their entries by number and hash to
+    /// compact files. Returns how many blocks went into new files. Older versions cannot open the
+    /// history then.
     ///
-    /// Holds the lock for writes meanwhile, on Mainnet for minutes.
-    pub(crate) fn archive_headers(&self, end: u64) -> Result<usize, StoreError> {
-        let mut writer =
-            self.inner.writer.lock().map_err(|_| {
-                StoreError::Custom("chain history writer lock poisoned".to_string())
+    /// Reads and writes go on meanwhile. The new files are written from a view, and one manifest,
+    /// published like any other, puts them in the place of the old ones. A crash before it leaves
+    /// files that nothing names, which go at the next start. `stop` ends it early, without a change.
+    pub(crate) fn archive_headers_with(
+        &self,
+        end: u64,
+        options: ArchiveOptions,
+        stop: &AtomicBool,
+    ) -> Result<usize, StoreError> {
+        let inner = &self.inner;
+        let lock = || {
+            inner
+                .writer
+                .lock()
+                .map_err(|_| StoreError::Custom("chain history writer lock poisoned".to_string()))
+        };
+        let Some(_archiving) = Archiving::begin(&inner.archiving) else {
+            return Ok(0);
+        };
+        // Whoever holds a view keeps files from being removed, also the ones written below.
+        let (view, mut next_id) = {
+            let mut writer = lock()?;
+            inner.compact_manifest_locked_with_force(&mut writer, true)?;
+            let first_id = writer.next_sst_id;
+            writer.next_sst_id = first_id
+                .checked_add(ARCHIVE_IDS)
+                .ok_or_else(|| StoreError::Custom("SST id overflow".to_string()))?;
+            (self.read_view()?, first_id)
+        };
+        let ids = next_id..next_id + ARCHIVE_IDS;
+        let mut names = Vec::new();
+        let archived = (|| {
+            let threads = rayon::ThreadPoolBuilder::new()
+                .num_threads(options.threads)
+                .thread_name(|at| format!("header-archive-{at}"))
+                .build()
+                .map_err(|e| StoreError::Custom(format!("no threads to archive headers: {e}")))?;
+            let index = &view.snapshot;
+            let built = threads.install(|| {
+                let window = options.window;
+                inner.build_header_archives(index, end, window, stop, &mut next_id, &mut names)
             })?;
-        self.inner
-            .compact_manifest_evicting(&mut writer, true, Some(end))
+            let Some(built) = built else {
+                return Ok(0);
+            };
+            if next_id > ids.end {
+                return Err(StoreError::Custom("too many files of headers".to_string()));
+            }
+            crash_point!(HeaderArchiveBeforePublish, Some(end), || format!(
+                "files={}",
+                names.len()
+            ));
+            let mut writer = lock()?;
+            let published = inner.compact_manifest_evicting(&mut writer, false, Some(&built))?;
+            Ok(if published { built.blocks } else { 0 })
+        })();
+        if matches!(archived, Ok(blocks) if blocks > 0) {
+            crash_point!(HeaderArchiveAfterPublish, Some(end), || format!(
+                "files={}",
+                names.len()
+            ));
+        } else {
+            let writer = lock()?;
+            // Only a restart tells what the manifest says if the writer does not know. And an error
+            // after the publication changes nothing about it.
+            let published = inner
+                .index
+                .read()
+                .map(|index| collect_referenced_ssts(&index));
+            if writer.check_not_poisoned().is_ok()
+                && let Ok(published) = published
+                && !published.keys().any(|sst_id| ids.contains(sst_id))
+            {
+                for sst_id in ids.start..next_id {
+                    inner.ssts.evict_sst(sst_id);
+                }
+                for name in &names {
+                    inner.history_dir.remove_file_if_present(name)?;
+                }
+            }
+        }
+        drop(view);
+        let archived = archived?;
+        if archived > 0 {
+            // Removes the old files, unless somebody still reads them. Later writes try again.
+            let mut writer = lock()?;
+            inner.compact_manifest_locked(&mut writer)?;
+        }
+        Ok(archived)
     }
 
     fn read_view(&self) -> Result<PureRustReadView, StoreError> {
@@ -4636,6 +4990,18 @@ impl PureRustReadView {
 }
 
 impl StorageBackend for EthrexDbChainHistory {
+    fn archived_headers_end(&self) -> Result<u64, StoreError> {
+        self.headers_archived_to()
+    }
+
+    fn archive_headers(
+        &self,
+        end: u64,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<usize, StoreError> {
+        self.archive_headers_with(end, ArchiveOptions::default(), stop)
+    }
+
     fn scrub_history_records(&self) -> Result<(), StoreError> {
         self.read_view()?.scrub(&self.inner.history_dir)
     }

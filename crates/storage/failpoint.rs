@@ -73,11 +73,15 @@ pub enum CrashPoint {
     CanonicalDiscardBeforeWrite,
     /// `canonical_staging::discard`: that batch is written, the marker is still there.
     CanonicalDiscardAfterWrite,
+    /// `archive_headers`: the new files of headers are written and synced, no manifest names them.
+    HeaderArchiveBeforePublish,
+    /// `archive_headers`: the manifest names them, the files that they replace are still there.
+    HeaderArchiveAfterPublish,
 }
 
 impl CrashPoint {
     /// Every point, in write-path order.
-    pub const ALL: [CrashPoint; 20] = [
+    pub const ALL: [CrashPoint; 22] = [
         CrashPoint::CheckpointBeforeWrite,
         CrashPoint::CheckpointAfterWrite,
         CrashPoint::BlockDataBeforeWrite,
@@ -98,6 +102,8 @@ impl CrashPoint {
         CrashPoint::CanonicalStageAfterWrite,
         CrashPoint::CanonicalDiscardBeforeWrite,
         CrashPoint::CanonicalDiscardAfterWrite,
+        CrashPoint::HeaderArchiveBeforePublish,
+        CrashPoint::HeaderArchiveAfterPublish,
     ];
 
     /// The point's name, as used in reports and row names.
@@ -123,6 +129,8 @@ impl CrashPoint {
             CrashPoint::CanonicalStageAfterWrite => "canonical-stage-after-write",
             CrashPoint::CanonicalDiscardBeforeWrite => "canonical-discard-before-write",
             CrashPoint::CanonicalDiscardAfterWrite => "canonical-discard-after-write",
+            CrashPoint::HeaderArchiveBeforePublish => "header-archive-before-publish",
+            CrashPoint::HeaderArchiveAfterPublish => "header-archive-after-publish",
         }
     }
 

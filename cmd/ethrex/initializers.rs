@@ -2876,6 +2876,7 @@ pub async fn init_l1(
             "Verification of the database",
             check,
         );
+        tracker.spawn(crate::old_headers::run(store.clone(), cancel_token.clone()));
     }
 
     let p2p_context = P2PContext::new(

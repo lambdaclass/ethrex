@@ -10,6 +10,8 @@ pub mod initializers;
 #[cfg(feature = "l2")]
 pub mod l2;
 pub mod labs_self_heal;
+#[cfg(feature = "ethrexdb")]
+pub mod old_headers;
 #[cfg(feature = "partial")]
 pub mod partial;
 #[cfg(feature = "ethrexdb")]

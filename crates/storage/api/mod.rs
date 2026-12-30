@@ -1284,6 +1284,21 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(None)
     }
 
+    /// The number after the one of the last block whose header is in a compact file, 0 without one.
+    fn archived_headers_end(&self) -> Result<u64, StoreError> {
+        Ok(0)
+    }
+
+    /// Move the headers of canonical blocks below `end` to compact files, while reads and writes go
+    /// on. Returns how many blocks that are. `stop` ends it early, without a change.
+    fn archive_headers(
+        &self,
+        _end: u64,
+        _stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<usize, StoreError> {
+        Ok(0)
+    }
+
     /// The hashes of all bytecode that is stored outside of the bytecode file. `stop` ends it with an error.
     fn codes_in_history(
         &self,
