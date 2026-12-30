@@ -7976,18 +7976,20 @@ impl StreamingV6BulkCoordinator {
             let scrub_elapsed = scrub_ms_atomic.load(Ordering::Acquire);
             // P1-3 + P1-1: Inspect authoritative non-recoverable staging and CodeSlab scrub
             // errors FIRST so they are never masked by a disposable `SyncError::Store` wrapper.
-            if let Some(staging_err) = burst_staging_err
+            let staging_err = burst_staging_err
                 .lock()
                 .map_err(|_| SyncError::FlatStatePoisoned)?
-                .take()
-            {
-                return Err(staging_err);
-            }
-            if let Some(err) = scrub_err
+                .take();
+            let scrub_err = scrub_err
                 .into_inner()
-                .map_err(|_| SyncError::FlatStatePoisoned)?
-            {
-                return Err(err);
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            match (staging_err, scrub_err) {
+                (Some(staging), Some(scrub)) => {
+                    tracing::error!(%staging, %scrub, "The bytecodes are bad, and the build failed as well");
+                    return Err(SyncError::more_severe(staging, scrub));
+                }
+                (Some(err), None) | (None, Some(err)) => return Err(err),
+                (None, None) => {}
             }
             if let Some(err) = first_err
                 .into_inner()
