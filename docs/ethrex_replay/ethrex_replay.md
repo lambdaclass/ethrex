@@ -71,7 +71,7 @@ Make sure to use the correct versions of these.
 
 ```sh
 curl -L https://risczero.com/install | bash
-rzup install cargo-risczero 3.0.3
+rzup install cargo-risczero 3.2.0
 rzup install risc0-groth16
 rzup install rust
 ```

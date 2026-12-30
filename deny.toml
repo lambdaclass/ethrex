@@ -50,13 +50,6 @@ ignore = [
   { id = "RUSTSEC-2026-0195", reason = "quick-xml via inferno flamegraph rendering of our own heap profiles, no untrusted XML; fix is 0.41 and needs an inferno release" },
   # ruzstd 0.7/0.8 via object <- addr2line/backtrace.
   { id = "RUSTSEC-2026-0344", reason = "ruzstd via object/backtrace, only decompresses debug sections of our own binary; fix is 0.9 and needs an object release" },
-  # zip 2.4 via risc0-circuit-recursion <- risc0-zkvm.
-  { id = "RUSTSEC-2026-0367", reason = "zip 2 via risc0-circuit-recursion, reads only risc0's bundled archives and never extracts to disk; fix is zip 9 and needs a risc0 release" },
-  { id = "RUSTSEC-2026-0368", reason = "zip 2 via risc0-circuit-recursion, reads only risc0's bundled archives and never extracts to disk; fix is zip 9 and needs a risc0 release" },
-  { id = "RUSTSEC-2026-0369", reason = "zip 2 via risc0-circuit-recursion, reads only risc0's bundled archives and never extracts to disk; fix is zip 9 and needs a risc0 release" },
-  { id = "RUSTSEC-2026-0429", reason = "zip 2 via risc0-circuit-recursion, reads only risc0's bundled archives and never extracts to disk; fix is zip 9 and needs a risc0 release" },
-  { id = "RUSTSEC-2026-0545", reason = "zip 2 via risc0-circuit-recursion, reads only risc0's bundled, unencrypted archives; fix is zip 9 and needs a risc0 release" },
-  { id = "RUSTSEC-2026-0548", reason = "zip 2 via risc0-circuit-recursion, reads only risc0's bundled archives and never streams untrusted input; fix is zip 9 and needs a risc0 release" },
   # crypto-bigint 0.5 via elliptic-curve 0.13 <- k256 / alloy-signer. k256
   # on public data (ecrecover in ethrex-crypto) is not affected; these host
   # paths put a long-lived secret key through it
