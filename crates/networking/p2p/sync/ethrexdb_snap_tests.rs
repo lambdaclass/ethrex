@@ -4362,6 +4362,63 @@ async fn headers_of_a_peer_that_is_gone_do_not_stop_the_next_one() {
     assert_eq!(hashes, expected);
 }
 
+/// While the consensus client is still behind, headers up to the block it has already named are downloaded.
+/// That ends when it names a newer one, at any moment, and the sync goes on from what is stored. If peers
+/// disagree the result is the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headers_of_an_early_download_are_used() {
+    let now = current_unix_time();
+    let (chain, other) = (
+        LongChain::new("", now).await,
+        LongChain::new("other", now).await,
+    );
+    let expected: Vec<_> = chain.hashes.iter().map(|(_, hash)| *hash).collect();
+    let mut servers = vec![(&chain.store, None); 4];
+    servers.push((&other.store, None));
+    // The first head is some blocks behind the later one.
+    let early_number = chain.head.number - 20;
+    let early_head = chain.store.get_block_header(early_number).unwrap().unwrap();
+    for (key, stop_at) in [(141u8, 0), (151, 1), (161, 100), (171, early_number - 1)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = chain.open_client(dir.path()).await;
+        store.set_snap_sync_active(true);
+        let mut net = LongChain::connect(&store, key, &servers).await;
+        let stored = || store.staged_canonical_tip().map_or(0, |(number, _)| number);
+        let target =
+            crate::sync::full::SyncTargetGuard::from_epoch(store.fcu_epoch(), early_head.hash());
+        let (tx, until_live) = tokio::sync::oneshot::channel();
+        let diagnostics = Default::default();
+        let early = super::snap_sync::early_history(
+            net.peers.clone(),
+            &store,
+            &early_head,
+            &diagnostics,
+            &target,
+            tx,
+        );
+        let live = async {
+            while stored() < stop_at {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            drop(until_live);
+        };
+        let (ended, ()) =
+            tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(early, live) })
+                .await
+                .expect("it ends");
+        ended.expect("early headers");
+        let early_tip = stored();
+        assert!((stop_at..early_number + 1).contains(&early_tip));
+
+        let download = super::snap_sync::download_history(&mut net.peers, &store, &chain.head);
+        let hashes = tokio::time::timeout(Duration::from_secs(60), download)
+            .await
+            .expect("it ends")
+            .expect("headers");
+        assert_eq!(hashes, expected, "stopped at {stop_at}");
+    }
+}
+
 /// One wrong answer about the first blocks does not end the download if the only peer is right after that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wrong_start_from_the_only_peer_is_requested_again() {

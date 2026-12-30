@@ -1332,12 +1332,24 @@ async fn anchored_history(
 ) -> Result<(), SyncError> {
     // The last answers of a batch take 10 to 20 seconds on a full link, as long as all others together,
     // and the next batches use that time.
-    let mut fetches = HeaderFetches {
+    let fetches = HeaderFetches {
         // Small in tests, so that short chains take several.
         size: if cfg!(test) { 12 } else { 250_000 },
         at_once: 4,
         running: VecDeque::new(),
     };
+    anchored_history_with(fetches, peers, store, head, diagnostics, sync_target, tx).await
+}
+
+async fn anchored_history_with(
+    mut fetches: HeaderFetches<Option<Vec<HeaderSlot>>>,
+    peers: &mut PeerHandler,
+    store: &Store,
+    head: &BlockHeader,
+    diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+    sync_target: &super::full::SyncTargetGuard,
+    tx: tokio::sync::oneshot::Sender<AnchoredHistoryResult>,
+) -> Result<(), SyncError> {
     let result = anchored_history_from(
         &mut fetches,
         peers,
@@ -1349,6 +1361,43 @@ async fn anchored_history(
     )
     .await;
     SyncError::worst([result, fetches.close().await])
+}
+
+/// Downloads headers up to `head` until the receiver of `tx` is dropped, while the consensus client still
+/// follows the chain to its tip. The sync that comes next goes on from them as after a restart, and checks
+/// where they meet its own target.
+pub(super) async fn early_history(
+    mut peers: PeerHandler,
+    store: &Store,
+    head: &BlockHeader,
+    diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+    sync_target: &super::full::SyncTargetGuard,
+    tx: tokio::sync::oneshot::Sender<AnchoredHistoryResult>,
+) -> Result<(), SyncError> {
+    // What runs at the end is lost, so the batches are smaller than later.
+    let fetches = HeaderFetches {
+        size: if cfg!(test) { 12 } else { 64_000 },
+        at_once: 8,
+        running: VecDeque::new(),
+    };
+    let result = anchored_history_with(
+        fetches,
+        &mut peers,
+        store,
+        head,
+        diagnostics,
+        sync_target,
+        tx,
+    )
+    .await;
+    match result {
+        // The next attempt asks for the same headers, and the target is checked by the caller.
+        Err(err) if err.is_recoverable() || matches!(err, SyncError::TargetSuperseded) => {
+            debug!(%err, "Early header download ended");
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 /// Downloads the chain up to `head` and returns its hashes from block 1 on.
@@ -2085,6 +2134,7 @@ async fn resolve_cold_overlap_probe(
     missing_timeout: Duration,
     aging_timeout: Duration,
     retry_interval: Duration,
+    diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
 ) -> Result<ColdOverlapProbeOutcome, SyncError> {
     let is_hard_superseded = |store: &Store, target: &super::full::SyncTargetGuard| -> bool {
         cancel_token.is_cancelled()
@@ -2185,6 +2235,18 @@ async fn resolve_cold_overlap_probe(
             max_wait_secs = aging_timeout.as_secs(),
             "Cold EthrexDB overlap probe received aging head; waiting for live head"
         );
+        // The chain below that head is needed in any case, so its headers use the time.
+        let (early_head, early_target, early_peers) =
+            (aging.clone(), target.clone(), peers.clone());
+        let (tx, until_live) = tokio::sync::oneshot::channel();
+        let early = Box::pin(early_history(
+            early_peers,
+            store,
+            &early_head,
+            diagnostics,
+            &early_target,
+            tx,
+        ));
         let mut phase_err: Option<SyncError> = None;
         let aging_loop = async {
             loop {
@@ -2239,20 +2301,32 @@ async fn resolve_cold_overlap_probe(
             }
             Ok::<(), SyncError>(())
         };
-        tokio::select! {
-            biased;
-            _ = cancel_token.cancelled() => {
-                return Ok(ColdOverlapProbeOutcome::SupersededOrCancelled);
-            }
-            _ = wait_for_fcu_epoch_change(store, target_epoch, &mut epoch_rx) => {
-                return Ok(ColdOverlapProbeOutcome::SupersededOrCancelled);
-            }
-            _ = tokio::time::sleep_until(aging_deadline) => {}
-            res = aging_loop => {
-                if let Err(err) = res {
-                    phase_err = Some(err);
+        let wait = async {
+            let superseded = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => true,
+                _ = wait_for_fcu_epoch_change(store, target_epoch, &mut epoch_rx) => true,
+                _ = tokio::time::sleep_until(aging_deadline) => false,
+                res = aging_loop => {
+                    if let Err(err) = res {
+                        phase_err = Some(err);
+                    }
+                    false
                 }
-            }
+            };
+            // Ends the early download, after a write that has begun.
+            drop(until_live);
+            superseded
+        };
+        let (superseded, early) = tokio::join!(wait, early);
+        if let Err(err) = early {
+            phase_err = Some(match phase_err {
+                Some(other) => SyncError::more_severe(other, err),
+                None => err,
+            });
+        }
+        if superseded {
+            return phase_err.map_or(Ok(ColdOverlapProbeOutcome::SupersededOrCancelled), Err);
         }
         if is_hard_superseded(store, target) {
             return Ok(ColdOverlapProbeOutcome::SupersededOrCancelled);
@@ -2605,6 +2679,7 @@ pub(crate) async fn sync_cycle_snap_with_target(
                     OVERLAP_REPROBE_MAX_WALL_TIME,
                     OVERLAP_AGING_CHECKPOINT_WAIT_MAX_WALL_TIME,
                     OVERLAP_REPROBE_RETRY_INTERVAL,
+                    diagnostics,
                 )
                 .await?,
                 ColdOverlapProbeOutcome::SupersededOrCancelled
@@ -13076,6 +13151,7 @@ mod block_sync_state_tests {
             Duration::from_millis(80),
             Duration::from_secs(2),
             Duration::from_millis(15),
+            &Default::default(),
         )
         .await
         .expect("adopt fresh head");
@@ -13126,6 +13202,7 @@ mod block_sync_state_tests {
             Duration::from_millis(40),
             Duration::from_millis(120),
             Duration::from_millis(20),
+            &Default::default(),
         )
         .await
         .expect("timeout fallback");
@@ -13171,6 +13248,7 @@ mod block_sync_state_tests {
             Duration::from_secs(2),
             Duration::from_secs(5),
             Duration::from_millis(400),
+            &Default::default(),
         )
         .await
         .expect("cancel during aging wait");
@@ -13229,6 +13307,7 @@ mod block_sync_state_tests {
             Duration::from_secs(2),
             Duration::from_secs(5),
             Duration::from_millis(400),
+            &Default::default(),
         )
         .await
         .expect("epoch bump during aging wait");
@@ -13253,6 +13332,7 @@ mod block_sync_state_tests {
             Duration::from_secs(2),
             Duration::from_secs(5),
             Duration::from_millis(400),
+            &Default::default(),
         )
         .await
         .expect("fresh probe with stale epoch");
