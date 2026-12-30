@@ -2302,6 +2302,7 @@ async fn a_node_that_cannot_clone_uses_snap_sync() {
     loop {
         let found = log(&chain, "wrong-state");
         let is_replaced = found.contains("Deleting the downloaded state")
+            && found.contains("the accounts give the state root")
             && found.matches("Auth-RPC server listening on").count() == 2;
         if found.contains("trusted state root") || is_replaced {
             break;
@@ -2639,8 +2640,11 @@ async fn an_older_database_is_verified_on_request() {
     let checks = tokio::spawn(ethrex::verification::run(store.clone(), Default::default()));
     tokio::time::sleep(Duration::from_secs(8)).await;
     assert!(!checks.is_finished() && record(&unreadable).unwrap().failed.is_none());
+    // From here on it does nothing else, such as to look for a reorg, which needs this lock.
+    let guard = store.lock_fcu().await;
     fs::remove_dir(&in_the_way).unwrap();
     let ended = tokio::time::timeout(Duration::from_secs(60), checks).await;
+    drop(guard);
     let reason = ended.unwrap().unwrap().unwrap_err();
     assert!(reason.contains("cannot be read"), "{reason}");
     assert!(record(&unreadable).unwrap().failed.is_some());
