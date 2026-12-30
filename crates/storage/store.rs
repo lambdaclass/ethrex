@@ -5731,8 +5731,11 @@ impl Store {
             }
             let block_hash = header.hash();
             let block_number = header.number;
-            if self.recent_headers.get(block_number, &block_hash).is_some() {
-                kept.push((block_number, block_hash));
+            // One with a damaged number is kept at that height.
+            let recent = self.recent_headers.get(block_number, &block_hash);
+            let by_hash = self.recent_headers.get_by_hash(&block_hash);
+            for header in [recent, by_hash].into_iter().flatten() {
+                kept.push((header.number, block_hash));
             }
             let hash_key = block_hash.encode_to_vec();
             let header_value = BlockHeaderRLP::from(header).into_vec();

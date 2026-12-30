@@ -859,10 +859,11 @@ async fn a_damaged_stored_header_is_asked_for_again() {
     };
     assert_eq!(walk(false).await.expect("the whole chain").0.len(), 10_000);
 
-    let damage = |index: usize| {
+    let damage = |index: usize, number: u64| {
         let mut damaged = headers[index].clone();
         let key = damaged.hash();
         damaged.gas_used = 1;
+        damaged.number = number;
         damaged.hash = Default::default();
         store
             .write(
@@ -875,14 +876,16 @@ async fn a_damaged_stored_header_is_asked_for_again() {
         let stored = store.get_block_header_by_hash(key).unwrap().unwrap();
         assert_eq!((stored.gas_used, stored.hash()), (1, key));
     };
-    damage(4_999);
+    damage(4_999, 5_000);
     assert!(walk(false).await.is_none());
 
     // On the way from full to snap sync what a peer sent is kept elsewhere until the switch is made.
     // Then it takes the place of the damaged ones, also of one that the store has in memory.
-    damage(9_990);
+    damage(9_990, 9_991);
+    damage(9_980, 20_000);
+    let repaired = [4_999, 9_990, 9_980];
     store
-        .add_fullsync_batch(vec![headers[4_999].clone(), headers[9_990].clone()])
+        .add_fullsync_batch(repaired.map(|index| headers[index].clone()).to_vec())
         .await
         .unwrap();
     let (chain, _) = walk(true).await.expect("the whole chain");
@@ -891,9 +894,26 @@ async fn a_damaged_stored_header_is_asked_for_again() {
         .await
         .unwrap();
     store.clear_fullsync_headers().await.unwrap();
-    for index in [4_999, 9_990] {
-        let stored = store.get_block_header_by_hash(headers[index].hash());
-        assert_eq!(stored.unwrap().unwrap().gas_used, headers[index].gas_used);
+    for header in repaired.map(|index| &headers[index]) {
+        let stored = store
+            .get_block_header_by_hash(header.hash())
+            .unwrap()
+            .unwrap();
+        assert_eq!((stored.number, stored.gas_used), (header.number, 0));
     }
     assert_eq!(walk(false).await.expect("the whole chain").0.len(), 10_000);
+
+    // The store does not give the damaged one from memory any more, at whatever height it keeps it.
+    for number in [9_991, 20_000] {
+        let right = &headers[9_990];
+        // So that the right one is not in memory.
+        store.add_block_headers(vec![right.clone()]).await.unwrap();
+        damage(9_990, number);
+        store.add_block_headers(vec![right.clone()]).await.unwrap();
+        let stored = store
+            .get_block_header_by_hash(right.hash())
+            .unwrap()
+            .unwrap();
+        assert_eq!((stored.number, stored.gas_used), (right.number, 0));
+    }
 }

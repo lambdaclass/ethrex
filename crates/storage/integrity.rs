@@ -909,7 +909,7 @@ fn check_native_head(
     sink: &Sink,
     notes: &mut Vec<String>,
 ) -> Result<Option<u64>, StoreError> {
-    /// As far as the node goes back.
+    /// The most blocks of a fork that the node makes canonical.
     const MAX_FORK: usize = 4_096;
     let unavailable = |why: String| {
         sink.report(
@@ -931,7 +931,8 @@ fn check_native_head(
         hash
     };
     let (mut at, mut at_hash) = (number, hash);
-    for _ in 0..MAX_FORK {
+    // The last one is the block that the fork leaves from.
+    for _ in 0..=MAX_FORK {
         let header = match stored_header(view, at_hash)? {
             Some(Ok(header)) if header.number == at => header,
             Some(Ok(header)) => {
@@ -951,8 +952,9 @@ fn check_native_head(
                 header.state_root
             ));
         }
-        if canonical_hash(view, at)? == Some(at_hash) {
-            if at < number || number > durable {
+        // Rows above the head can be left over, and the node ignores them.
+        if at <= durable && canonical_hash(view, at)? == Some(at_hash) {
+            if at < number {
                 notes.push(format!(
                     "the state on disk is that of block {number}, whose chain leaves the canonical \
                      one after block {at}; the node goes back to that block on start"
@@ -3229,6 +3231,28 @@ mod tests {
                 assert_eq!(report.problems.len(), 1, "{report}");
                 assert_eq!(report.problems[0].kind, ProblemKind::HeadStateUnavailable);
             }
+        }
+
+        // What a crash left above the head says nothing. The parent of this one is missing.
+        let mut orphan = child(&chain[3], b"orphan");
+        (orphan.number, orphan.parent_hash) = (5, H256::repeat_byte(1));
+        store.add_block_headers(vec![orphan.clone()]).await.unwrap();
+        let (row, hash) = (5u64.to_le_bytes().to_vec(), orphan.hash().encode_to_vec());
+        store.write(CANONICAL_BLOCK_HASHES, row, hash).unwrap();
+        let report = check(5, orphan.hash(), root, false);
+        assert_eq!(report.problems.len(), 1, "{report}");
+        assert_eq!(report.problems[0].kind, ProblemKind::HeadStateUnavailable);
+
+        // A fork off block 1, as long as the node accepts, and one longer.
+        let mut long = vec![child(&chain[1], b"long")];
+        while long.len() < 4_097 {
+            long.push(child(&long[long.len() - 1], b"long"));
+        }
+        store.add_block_headers(long.clone()).await.unwrap();
+        for (index, accepted) in [(4_095, true), (4_096, false)] {
+            let header = &long[index];
+            let report = check(header.number, header.hash(), root, false);
+            assert_eq!(report.is_consistent(), accepted, "{report}");
         }
 
         // The node executes block 2 again if the state is that of a block before it.
