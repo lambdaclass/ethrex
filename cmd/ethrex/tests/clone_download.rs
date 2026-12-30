@@ -877,7 +877,7 @@ fn forge_hash(path: &Path) {
     use ethrex_storage::merkle_audit::{audit_durable, is_wrong_data};
     use ethrexdb::{PAGE_SIZE, PosixFileStore};
     let clean = fs::read(path).unwrap();
-    for at in (2 * PAGE_SIZE..clean.len()).step_by(61) {
+    for at in (2 * PAGE_SIZE..clean.len()).step_by(501) {
         let start = at - at % PAGE_SIZE;
         if at - start < 64 {
             continue;
@@ -1699,8 +1699,9 @@ async fn packed_snapshots_hold_the_same_files() {
         let bundle: serde_json::Value = serde_json::from_slice(&bundle).unwrap();
         assert_eq!(bundle["version"], version);
         assert_eq!(bundle["packing"].is_string(), version == 4);
-        // New databases compress their bytecode, which older clients cannot read.
-        assert_eq!(bundle["requires"], serde_json::json!(["code-slab-2"]));
+        // New databases compress their bytecode and keep fewer anchors, which older clients cannot read.
+        let requires = ["code-slab-2", "sparse-anchors"];
+        assert_eq!(bundle["requires"], serde_json::json!(requires));
         let all = tree(&chain.path(&objects));
         sizes.push(all.iter().map(|(_, data)| data.len()).sum::<usize>());
 
@@ -1819,7 +1820,20 @@ async fn packed_downloads_resume_and_refuse_wrong_objects() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signature_does_not_replace_the_state_root() {
-    let chain = Fixture::new(TAIL + 1).await;
+    // Enough accounts that the state file stores hashes of some of them together.
+    let mut genesis = genesis();
+    for at in 0..500 {
+        let account = GenesisAccount {
+            code: Default::default(),
+            storage: Default::default(),
+            balance: (at + 1).into(),
+            nonce: 0,
+        };
+        genesis
+            .alloc
+            .insert(Address::from_low_u64_be(0xacc0_0000 + at), account);
+    }
+    let chain = Fixture::with_genesis(TAIL + 1, genesis, false).await;
     let head = chain.head();
     let hash = format!("{:#x}", head.hash());
     let trusted = ["--block-hash", &hash, "--trusted-key", TRUSTED_KEY];

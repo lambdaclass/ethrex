@@ -2723,10 +2723,15 @@ impl Default for ArchiveOptions {
     }
 }
 
+/// The runs of a table, newest first.
+type Runs = Vec<Arc<SstRun>>;
+/// Runs that are to be replaced, and older ones that stay.
+type RunsToReplace<'a> = (Runs, &'a [Arc<SstRun>]);
+
 /// Header archives that are written and synced, but in no manifest yet.
 struct HeaderArchives {
     /// The oldest runs of each table when the archives were built, and what replaces them.
-    replaced: [(Vec<Arc<SstRun>>, Vec<Arc<SstRun>>); 3],
+    replaced: [(Runs, Runs); 3],
     files: Vec<(SstMeta, SstFileIdentity)>,
     blocks: usize,
 }
@@ -4490,7 +4495,7 @@ impl PureRustHistoryInner {
     #[allow(clippy::too_many_arguments)]
     fn write_header_archives(
         &self,
-        sources: [(Vec<Arc<SstRun>>, &[Arc<SstRun>]); 3],
+        sources: [RunsToReplace<'_>; 3],
         absorbed: &[Arc<HeaderArchive>],
         blocks: std::ops::Range<u64>,
         window: usize,
