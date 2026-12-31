@@ -22989,7 +22989,6 @@ mod tests {
     #[tokio::test]
     async fn deferred_code_flush_claims_nothing_early() {
         use crate::Store;
-        use ethrex_common::Bytes;
         use ethrex_common::types::Code;
 
         fn copy_dir(from: &Path) -> tempfile::TempDir {
@@ -23026,8 +23025,12 @@ mod tests {
                 .expect("cut");
         };
         let code = |i: u32, words: usize| {
-            let raw = Bytes::from(i.to_be_bytes().repeat(words));
-            let code = Code::from_bytecode(raw, &ethrex_crypto::NativeCrypto);
+            // The sizes below count on bytecode that does not compress.
+            let mut raw: Vec<u8> = (0..words as u32)
+                .flat_map(|n| keccak256(&[i.to_be_bytes(), n.to_be_bytes()].concat()).0)
+                .collect();
+            raw.truncate(4 * words);
+            let code = Code::from_bytecode(raw.into(), &ethrex_crypto::NativeCrypto);
             (code.hash, code)
         };
         let batch = |from: u32| (from..from + 10).map(|i| code(i, 50)).collect::<Vec<_>>();
