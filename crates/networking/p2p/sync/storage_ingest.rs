@@ -48,6 +48,7 @@ use crate::snap::peer_scheduler::{
 };
 use crate::snap::stall_probe::{StallProbe, Wait};
 use crate::snap::telemetry::SNAP_TELEMETRY;
+use crate::snap::telemetry::WIRE_BYTES;
 use crate::snap::{SnapError, encodable_to_proof};
 use crate::sync::flat_staging::{
     AccountShardReaderCache, SHARD_COUNT, SnapFlatStaging, StreamingV6BulkCoordinator,
@@ -213,9 +214,23 @@ pub struct StorageIngestStats {
     /// caller can proactively refresh to a fresh `0s`-old pivot before streaming EthrexDB v6
     /// shards.
     pub history_ready_for_proactive_refresh: bool,
+    /// Set to `true` when the pivot had that age, but the rest is projected to finish on it.
+    pub kept_aged_pivot: bool,
     /// Remaining work when the round stopped early because storage was projected to
     /// outlive the current pivot but to fit on a refreshed one.
     pub projected_pivot_overrun: Option<Duration>,
+}
+
+/// Share of contract storage in the bytes received since `start`, see
+/// [`WireBytes::storage_and_all`](crate::snap::telemetry::WireBytes::storage_and_all).
+#[allow(clippy::as_conversions)]
+fn storage_share(start: (u64, u64)) -> f64 {
+    let (storage, all) = WIRE_BYTES.storage_and_all();
+    let all = all.saturating_sub(start.1);
+    if all == 0 {
+        return 1.0;
+    }
+    (storage.saturating_sub(start.0) as f64 / all as f64).clamp(0.1, 1.0)
 }
 
 /// Outcome of polling an overlapped [`PendingHistoryBridge`].
@@ -2478,6 +2493,7 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
     let mut last_v6_quiescent_check = Instant::now();
     let mut pending_v6_submissions: Vec<PendingV6Submission> = Vec::new();
     let progress_at_start = disk_cursor.as_deref().map_or(1.0, |c| c.progress());
+    let wire_at_start = WIRE_BYTES.storage_and_all();
     let mut last_overrun_check = Instant::now();
     let mut telemetry_window_start = SNAP_TELEMETRY.snapshot();
     let mut serving_peers: HashSet<H256> = HashSet::new();
@@ -2758,6 +2774,25 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
                                 || !account_storage_roots.accounts_with_storage_root.is_empty()
                                 || slab.active_account_count() > 0)
                         {
+                            let now = current_unix_time();
+                            let progress = disk_cursor.as_deref().map_or(1.0, |c| c.progress());
+                            if crate::sync::snap_sync::rest_fits_on_pivot(
+                                pivot_header.timestamp,
+                                now,
+                                round_start.elapsed(),
+                                progress_at_start,
+                                progress,
+                                storage_share(wire_at_start),
+                            ) {
+                                info!(
+                                    pivot = pivot_header.number,
+                                    pivot_age_s = now.saturating_sub(pivot_header.timestamp),
+                                    progress,
+                                    "Historical headers are complete; keeping the pivot, as bulk storage is projected to finish on it"
+                                );
+                                stats.kept_aged_pivot = true;
+                                continue;
+                            }
                             info!(
                                 pivot = pivot_header.number,
                                 pivot_age_s =
@@ -2789,6 +2824,7 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
                     round_start.elapsed(),
                     progress_at_start,
                     progress,
+                    storage_share(wire_at_start),
                 ) {
                     info!(
                         pivot = pivot_header.number,
@@ -3912,6 +3948,7 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
                 continue;
             }
 
+            let tuning = tuning.hedged_near_the_end(tasks_queue_not_started.len());
             outstanding += 1;
             let worker_peers = peers.clone();
             let task_backup = task.clone();

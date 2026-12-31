@@ -6,6 +6,7 @@
 //!    disk without re-syncing, live block execution, invalid-block rollback, and real 1-block reorg.
 
 use super::{SnapBlockSyncState, SyncDiagnostics, SyncError, snap_sync, snap2};
+use crate::snap::test_faults::{Lie, make_liar};
 use crate::{
     network::{P2PContext, serve_p2p_requests},
     peer_handler::PeerHandler,
@@ -3994,6 +3995,462 @@ async fn multi_interval_bulk_storage_resets_failure_counters_on_verified_progres
     assert_eq!(local_root, storage_root);
 }
 
+/// A chain with some state that takes many batches of headers.
+struct LongChain {
+    genesis: Genesis,
+    store: Store,
+    hashes: Vec<(u64, H256)>,
+    head: BlockHeader,
+}
+
+impl LongChain {
+    const HEAD: u64 = 240;
+    const FORK: u64 = 20;
+
+    /// Chains with the same state, which differ from block [`Self::FORK`] on unless they have the same
+    /// `name`.
+    async fn new(name: &'static str, now: u64) -> Self {
+        let genesis = load_l1_genesis_clean();
+        let code: Bytes = vec![0x60, 0x2a, 0x60, 0x00, 0x55, 0x00].into();
+        let alloc = (1u64..=256)
+            .map(|i| {
+                let account = GenesisAccount {
+                    balance: U256::from(10_000 + i),
+                    nonce: i,
+                    code: code.clone(),
+                    storage: (1u64..=8)
+                        .map(|s| (U256::from(s), U256::from(i * 100 + s)))
+                        .collect(),
+                };
+                (Address::from_low_u64_be(0xc000 + i), account)
+            })
+            .collect();
+        let mut store = Store::new("", EngineType::InMemory).expect("server store");
+        store
+            .add_initial_state(genesis.clone())
+            .await
+            .expect("server genesis");
+        let state_root = store
+            .setup_genesis_state_trie(alloc)
+            .await
+            .expect("server state");
+        let mut parent = genesis.get_block().hash();
+        let mut hashes = Vec::new();
+        let mut blocks = Vec::new();
+        for number in 1..=Self::HEAD {
+            let mut block = genesis.get_block();
+            block.header.parent_hash = parent;
+            block.header.number = number;
+            block.header.timestamp = now - (Self::HEAD - number);
+            block.header.state_root = state_root;
+            if number >= Self::FORK {
+                block.header.extra_data = Bytes::from_static(name.as_bytes());
+            }
+            block.header.hash = Default::default();
+            parent = block.hash();
+            hashes.push((number, parent));
+            blocks.push(block);
+        }
+        let head = blocks.last().expect("a head").header.clone();
+        store.add_blocks(blocks).await.expect("server blocks");
+        store
+            .forkchoice_update(hashes.clone(), Self::HEAD, parent, None, None)
+            .await
+            .expect("server forkchoice");
+        Self {
+            genesis,
+            store,
+            hashes,
+            head,
+        }
+    }
+
+    /// Connects a client to these peers: the store that each has, and what it does wrong. Returns how
+    /// often each did that, as well.
+    async fn connect(
+        store: &Store,
+        first_key: u8,
+        servers: &[(&Store, Option<Lie>)],
+    ) -> LongChainPeers {
+        let mut nodes = Vec::new();
+        let mut tasks = Vec::new();
+        let mut lies = Vec::new();
+        for (key, (provider, lie)) in (first_key..).zip(servers) {
+            let server = p2p_context(key, (*provider).clone());
+            server.blockchain.set_synced();
+            lies.extend(lie.map(|lie| make_liar(&server.blockchain, lie)));
+            nodes.push(server.local_node.clone());
+            tasks.push(tokio::spawn(serve_p2p_requests(server)));
+        }
+        let client = p2p_context(first_key - 1, store.clone());
+        client.blockchain.set_state_sync_needs_trie_nodes(true);
+        let initiator = RLPxInitiator::spawn(client.clone());
+        for node in nodes {
+            while tokio::net::TcpStream::connect(node.tcp_addr())
+                .await
+                .is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            initiator.initiate(node).expect("dial");
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while client.table.peer_count().await.expect("count") < servers.len() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("connect");
+        LongChainPeers {
+            peers: PeerHandler::new(client.table.clone(), initiator),
+            blockchain: client.blockchain.clone(),
+            lies,
+            _client: client,
+            servers: tasks,
+        }
+    }
+
+    /// Runs one cycle, which returns an error where a node would start over. Also returns how often each
+    /// liar lied, and how often the download of the headers went back.
+    async fn sync(
+        &self,
+        store: &Store,
+        datadir: &Path,
+        first_key: u8,
+        servers: &[(&Store, Option<Lie>)],
+    ) -> (Result<(), SyncError>, Vec<usize>, u64) {
+        self.sync_to(&self.head, store, datadir, first_key, servers)
+            .await
+    }
+
+    async fn sync_to(
+        &self,
+        head: &BlockHeader,
+        store: &Store,
+        datadir: &Path,
+        first_key: u8,
+        servers: &[(&Store, Option<Lie>)],
+    ) -> (Result<(), SyncError>, Vec<usize>, u64) {
+        let mut net = Self::connect(store, first_key, servers).await;
+        let diagnostics = Arc::new(RwLock::new(SyncDiagnostics::default()));
+        let sync = Box::pin(super::snap_sync::run_overlapped_snap_cycle(
+            &mut net.peers,
+            net.blockchain.clone(),
+            head.clone(),
+            store,
+            datadir,
+            &diagnostics,
+        ));
+        let result = tokio::time::timeout(Duration::from_secs(120), sync)
+            .await
+            .expect("the cycle ends");
+        let lies = net
+            .lies
+            .iter()
+            .map(|lies| lies.load(std::sync::atomic::Ordering::Relaxed))
+            .collect();
+        let progress = &diagnostics.read().await.phase_progress;
+        let steps_back = progress.get("header_steps_back").copied();
+        (result, lies, steps_back.unwrap_or(0))
+    }
+
+    /// Opens the datadir and syncs as a node does after a restart, cycle after cycle.
+    async fn sync_as_restarted_node(
+        &self,
+        datadir: &Path,
+        first_key: u8,
+        servers: &[(&Store, Option<Lie>)],
+    ) {
+        let store = self.open_client(datadir).await;
+        store
+            .reconcile_v2_head_on_startup(true)
+            .expect("startup reconciliation");
+        let net = Self::connect(&store, first_key, servers).await;
+        let head = self.head.hash();
+        *net.peers.latest_fcu_head.lock().await = head;
+        let diagnostics = Arc::new(RwLock::new(SyncDiagnostics::default()));
+        let mut syncer = super::Syncer::new(
+            net.peers.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            true,
+            crate::sync::SnapVersion::Auto,
+            tokio_util::sync::CancellationToken::new(),
+            net.blockchain.clone(),
+            datadir.to_path_buf(),
+            Arc::clone(&diagnostics),
+        );
+        store.set_snap_sync_active(true);
+        let sync_store = store.clone();
+        let sync = tokio::spawn(async move {
+            loop {
+                syncer.start_sync(head, sync_store.clone()).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+        let published = tokio::time::timeout(Duration::from_secs(90), async {
+            while store.get_latest_block_number().unwrap() < Self::HEAD {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(published.is_ok(), "{:?}", diagnostics.read().await);
+        sync.abort();
+        let _ = sync.await;
+        self.assert_synced(&store).await;
+    }
+
+    async fn open_client(&self, datadir: &Path) -> Store {
+        let mut store = open_hybrid_store(&datadir.join("db"));
+        store
+            .add_initial_state(self.genesis.clone())
+            .await
+            .expect("client genesis");
+        store
+    }
+
+    async fn assert_synced(&self, store: &Store) {
+        assert_eq!(store.get_latest_block_number().expect("latest"), Self::HEAD);
+        for (number, hash) in &self.hashes {
+            let stored = store.get_canonical_block_hash(*number).await.expect("row");
+            assert_eq!(stored, Some(*hash), "block {number}");
+        }
+        assert_eq!(
+            store.verify_inline_merkle_v2().expect("verify"),
+            Some(self.head.state_root)
+        );
+    }
+}
+
+struct LongChainPeers {
+    peers: PeerHandler,
+    blockchain: Arc<Blockchain>,
+    lies: Vec<Arc<std::sync::atomic::AtomicUsize>>,
+    _client: P2PContext,
+    servers: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for LongChainPeers {
+    fn drop(&mut self) {
+        for server in &self.servers {
+            server.abort();
+        }
+    }
+}
+
+/// Peers that send wrong headers, accounts and storage do not end the sync, nor start any of it over:
+/// one makes up headers on top of the real ones, one changes accounts, one slots, and one follows another
+/// chain with the same history and state. One more sends fewer headers than requested.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malicious_peers_do_not_restart_the_sync() {
+    let now = current_unix_time();
+    let (chain, other) = (
+        LongChain::new("", now).await,
+        LongChain::new("other", now).await,
+    );
+    let fork = LongChain::FORK as usize;
+    assert_eq!(chain.hashes[fork - 2], other.hashes[fork - 2]);
+    assert_ne!(chain.hashes[fork - 1], other.hashes[fork - 1]);
+
+    let mut servers = vec![(&chain.store, None); 5];
+    servers.push((&chain.store, Some(Lie::HeadersFrom(1))));
+    servers.push((&chain.store, Some(Lie::Accounts)));
+    servers.push((&chain.store, Some(Lie::Storage)));
+    servers.push((&chain.store, Some(Lie::FewHeaders(2))));
+    servers.push((&other.store, None));
+
+    // Which peers are asked is up to chance, so this goes on until each lie was told.
+    let mut told = [0; 3];
+    let mut runs = 0u8;
+    while told.contains(&0) {
+        assert!(runs < 12, "wrong answers: {told:?}");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = chain.open_client(dir.path()).await;
+        let (result, lies, steps_back) = chain
+            .sync(&store, dir.path(), 101 + runs * 12, &servers)
+            .await;
+        result.expect("no restart");
+        chain.assert_synced(&store).await;
+        assert_eq!(steps_back, 0, "wrong headers were stored");
+        // It is not asked for headers all the time.
+        assert!(lies[0] < 100, "{lies:?}");
+        for (told, lies) in told.iter_mut().zip(lies) {
+            *told += lies;
+        }
+        runs += 1;
+    }
+}
+
+/// If several peers follow the same other chain their headers may even be stored. That costs a few
+/// headers, not the sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peers_that_agree_on_another_chain_do_not_restart_the_sync() {
+    let now = current_unix_time();
+    let (chain, other) = (
+        LongChain::new("", now).await,
+        LongChain::new("other", now).await,
+    );
+    let mut servers = vec![(&chain.store, None); 6];
+    servers.extend([(&other.store, None); 3]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = chain.open_client(dir.path()).await;
+    let (result, _, _) = chain.sync(&store, dir.path(), 61, &servers).await;
+    result.expect("no restart");
+    chain.assert_synced(&store).await;
+}
+
+/// With one or two peers nobody can be outvoted. What the only one sends is taken, and if two disagree the
+/// hash of the head decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headers_arrive_from_very_few_peers() {
+    let now = current_unix_time();
+    let (chain, other) = (
+        LongChain::new("", now).await,
+        LongChain::new("other", now).await,
+    );
+    let expected: Vec<_> = chain.hashes.iter().map(|(_, hash)| *hash).collect();
+    for (key, servers) in [
+        (31, vec![(&chain.store, None)]),
+        (41, vec![(&chain.store, None), (&other.store, None)]),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = chain.open_client(dir.path()).await;
+        let mut net = LongChain::connect(&store, key, &servers).await;
+        let download = super::snap_sync::download_history(&mut net.peers, &store, &chain.head);
+        let hashes = tokio::time::timeout(Duration::from_secs(60), download)
+            .await
+            .expect("it ends")
+            .expect("headers");
+        assert_eq!(hashes, expected, "{} peers", servers.len());
+    }
+}
+
+/// The only peer was on another chain, its headers were stored, and it is gone. The only one there now
+/// is right, also if nobody confirms it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headers_of_a_peer_that_is_gone_do_not_stop_the_next_one() {
+    let now = current_unix_time();
+    let (chain, other) = (
+        LongChain::new("", now).await,
+        LongChain::new("other", now).await,
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = chain.open_client(dir.path()).await;
+    let stored = || store.staged_canonical_tip().map_or(0, |(number, _)| number);
+    {
+        let mut net = LongChain::connect(&store, 51, &[(&other.store, None)]).await;
+        let download = super::snap_sync::download_history(&mut net.peers, &store, &chain.head);
+        let enough = async {
+            while stored() < 100 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            ended = download => panic!("{ended:?}"),
+            _ = enough => {}
+        }
+    }
+    let wrong = store.staged_canonical_tip().expect("headers");
+    assert_eq!(other.hashes[wrong.0 as usize - 1], wrong);
+
+    let mut net = LongChain::connect(&store, 55, &[(&chain.store, None)]).await;
+    let download = super::snap_sync::download_history(&mut net.peers, &store, &chain.head);
+    let hashes = tokio::time::timeout(Duration::from_secs(90), download)
+        .await
+        .expect("it ends")
+        .expect("headers");
+    let expected: Vec<_> = chain.hashes.iter().map(|(_, hash)| *hash).collect();
+    assert_eq!(hashes, expected);
+}
+
+/// One wrong answer about the first blocks does not end the download if the only peer is right after that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrong_start_from_the_only_peer_is_requested_again() {
+    let chain = LongChain::new("", current_unix_time()).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = chain.open_client(dir.path()).await;
+    let servers = [(&chain.store, Some(Lie::WrongStartOnce))];
+    let mut net = LongChain::connect(&store, 58, &servers).await;
+    let download = super::snap_sync::download_history(&mut net.peers, &store, &chain.head);
+    let hashes = tokio::time::timeout(Duration::from_secs(90), download)
+        .await
+        .expect("it ends")
+        .expect("headers");
+    let expected: Vec<_> = chain.hashes.iter().map(|(_, hash)| *hash).collect();
+    assert_eq!(hashes, expected);
+    assert!(net.lies[0].load(std::sync::atomic::Ordering::Relaxed) > 1);
+}
+
+/// A head that nobody has, as after a reorg, says nothing against the headers below it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_head_that_is_gone_does_not_cost_the_other_headers() {
+    let chain = LongChain::new("", current_unix_time()).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = chain.open_client(dir.path()).await;
+    let mut gone = chain.head.clone();
+    gone.extra_data = Bytes::from_static(b"gone");
+    gone.hash = Default::default();
+    let servers = vec![(&chain.store, None); 8];
+    let (result, _, steps_back) = chain.sync_to(&gone, &store, dir.path(), 81, &servers).await;
+    let err = result.expect_err("nobody has the head");
+    assert!(err.is_recoverable(), "a node would stop: {err}");
+    assert_eq!(steps_back, 0);
+    let (number, hash) = store.staged_canonical_tip().expect("headers");
+    assert!(number > LongChain::HEAD - 20, "{number}");
+    assert_eq!(chain.hashes[number as usize - 1], (number, hash));
+
+    // The next cycle, to a head that is there, goes on from them.
+    let (result, _, _) = chain.sync(&store, dir.path(), 91, &servers).await;
+    result.expect("the right head");
+    chain.assert_synced(&store).await;
+}
+
+/// If a sync has to start over all the same, it keeps the accounts and the right headers that it has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_without_the_headers_keeps_the_state() {
+    // A node syncs chains shorter than this without snap sync. It is read once in a process.
+    if std::env::var_os("MIN_FULL_BLOCKS").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .arg("a_restart_without_the_headers_keeps_the_state")
+            .env("MIN_FULL_BLOCKS", "1")
+            .status();
+        assert!(status.expect("the test itself").success());
+        return;
+    }
+    let chain = LongChain::new("", current_unix_time()).await;
+    let crashed = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manifest = dir
+        .path()
+        .join(super::flat_staging::FLAT_STAGING_DIR_NAME)
+        .join("manifest.bin");
+    {
+        // All peers make up the same headers, so some of these are stored as well.
+        let store = chain.open_client(dir.path()).await;
+        let servers = vec![(&chain.store, Some(Lie::HeadersFrom(100))); 8];
+        let (result, _, _) = chain.sync(&store, dir.path(), 141, &servers).await;
+        let err = result.expect_err("nobody has the headers");
+        assert!(err.is_recoverable(), "a node would stop: {err}");
+        assert_eq!(store.get_latest_block_number().expect("latest"), 0);
+        let stored = store.staged_canonical_tip().expect("headers").0;
+        assert!(stored > 50, "{stored}");
+        assert!(manifest.exists());
+        // Its tasks may keep the first database open for a while.
+        store.shutdown().await.expect("shutdown");
+        let copied = std::process::Command::new("cp")
+            .arg("-r")
+            .arg(dir.path().join("."))
+            .arg(crashed.path())
+            .status();
+        assert!(copied.expect("cp").success());
+    }
+
+    // And now none has the right accounts.
+    let servers = vec![(&chain.store, Some(Lie::Accounts)); 8];
+    chain
+        .sync_as_restarted_node(crashed.path(), 161, &servers)
+        .await;
+}
+
 /// Win #1 regression test:
 /// 1. Concurrent anchored header download + flat account download (`run_overlapped_snap_cycle`)
 ///    converges cleanly on a multi-block loopback chain with exact `0..=pivot.number` headers,
@@ -7824,7 +8281,7 @@ async fn streaming_v6_bulk_coordinator_builds_byte_shards_while_siblings_downloa
     let dir = tempfile::tempdir().expect("tempdir");
     let store = Store::new(
         dir.path().join("ethrexdb_stream_siblings"),
-        EngineType::EthrexDbHybrid,
+        EngineType::EthrexDbPureRust,
     )
     .expect("open EthrexDB store");
     let mut staging = SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open");
@@ -7968,8 +8425,8 @@ async fn background_v6_build_reads_uncompacted_runs_of_a_live_shard() {
 
     const RUNS: usize = 30;
     let dir = tempfile::tempdir().expect("tempdir");
-    let store =
-        Store::new(dir.path().join("db"), EngineType::EthrexDbHybrid).expect("open EthrexDB store");
+    let store = Store::new(dir.path().join("db"), EngineType::EthrexDbPureRust)
+        .expect("open EthrexDB store");
     let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
 
     let slots: Vec<(H256, U256)> = (0..RUNS as u64)
@@ -8049,8 +8506,8 @@ async fn background_v6_drain_builds_idle_shards_and_rebuilds_healed_ones() {
 
     const HELD_BACK: u8 = 0x42;
     let dir = tempfile::tempdir().expect("tempdir");
-    let store =
-        Store::new(dir.path().join("db"), EngineType::EthrexDbHybrid).expect("open EthrexDB store");
+    let store = Store::new(dir.path().join("db"), EngineType::EthrexDbPureRust)
+        .expect("open EthrexDB store");
     let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
 
     let slot = keccak(b"slot");
@@ -9548,7 +10005,7 @@ async fn streaming_v6_bulk_coordinator_abort_cleans_staging_and_rejects_missing_
 
     let dir = tempfile::tempdir().expect("tempdir");
     let store_dir = dir.path().join("ethrexdb_stream_abort");
-    let store = Store::new(&store_dir, EngineType::EthrexDbPureRust).expect("open EthrexDB store");
+    let store = Store::new(&store_dir, EngineType::EthrexDbHybrid).expect("open EthrexDB store");
     let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
 
     let missing_code_hash = keccak(b"missing-contract-bytecode");
@@ -9636,7 +10093,7 @@ async fn streaming_v6_bulk_coordinator_drop_and_cancel_hold_cycle_barrier_until_
 
     let dir = tempfile::tempdir().expect("tempdir");
     let store_dir = dir.path().join("ethrexdb_stream_cancel");
-    let store = Store::new(&store_dir, EngineType::EthrexDbPureRust).expect("open EthrexDB store");
+    let store = Store::new(&store_dir, EngineType::EthrexDbHybrid).expect("open EthrexDB store");
     let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
     let (root, _) = staging
         .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
@@ -9694,7 +10151,7 @@ async fn streaming_v6_bulk_coordinator_cancel_during_pause_holds_cycle_barrier_u
 
     let dir = tempfile::tempdir().expect("tempdir");
     let store_dir = dir.path().join("ethrexdb_stream_cancel_pause");
-    let store = Store::new(&store_dir, EngineType::EthrexDbPureRust).expect("open EthrexDB store");
+    let store = Store::new(&store_dir, EngineType::EthrexDbHybrid).expect("open EthrexDB store");
     let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
     let (root, _) = staging
         .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
@@ -9915,7 +10372,7 @@ async fn streaming_v6_finish_rejects_code_slab_corruption_after_reconciliation_t
     let cold_store = Store::new_with_config(&store_dir, EngineType::EthrexDbPureRust, cold_cfg)
         .expect("reopen cold EthrexDB store");
     raw[last_idx] ^= 0xff;
-    std::fs::write(&code_path, &raw).expect("corrupt cold slab");
+    std::fs::write(&code_path, &raw).expect("corrupt code before cold read");
     let cold_staging = staging.clone();
     let cold_res = tokio::task::spawn_blocking(move || {
         let burst = StreamingV6BulkCoordinator::open_burst_only(cold_store, cold_staging, root)?;

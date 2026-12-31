@@ -360,11 +360,12 @@ async fn kill_branches() -> [(char, Vec<Block>); 2] {
     ]
 }
 
-/// As for an operator who asks for a journal until there is one, and then no longer sets the mode.
+/// As for an operator who asks for a journal until there is a complete one, and then no longer sets the mode.
 #[cfg(unix)]
 fn creates_journal(dir: &Path) -> bool {
     let journal = dir.join("ethrexdb.journal");
-    let mode = (!journal.exists()).then_some("create");
+    let complete = std::fs::metadata(&journal).is_ok_and(|file| file.len() > 0);
+    let mode = (!complete).then_some("create");
     ethrex::l2::l2_journal_mode(mode, &journal)
         .expect("journal mode")
         .expect("a journal")

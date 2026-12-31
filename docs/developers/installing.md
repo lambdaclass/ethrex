@@ -32,8 +32,8 @@ the following features can be enabled with `--features <features>`
 |**dev**|Makes the [--dev](./l1/dev-mode.md) flag available|
 |**metrics**|Enables metrics gathering for use with a monitoring stack|
 |**c-kzg**|Enables the c-kzg crate instead of kzg-rs|
-|**ethrexdb**|Enables EthrexDB v6 state and pure-Rust chain history|
-|**rollup_storage_sql**|Enables sql as the database for the L2 batch data|
+|**ethrexdb**|Enables EthrexDB, the database of the Ethereum state and the chain history|
+|l2-sql|Enables sql as the database for the L2 batch data|
 |sp1|Enables the sp1 backend for the L2 prover|
 |risc0|Enables the risc0 backend for the L2 prover|
 |gpu|Enables CUDA support for the zk backends risc0 and sp1|
