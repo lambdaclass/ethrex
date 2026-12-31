@@ -213,10 +213,39 @@ const CRC32C_TABLE: [u32; 256] = {
     table
 };
 
+// Slicing by eight. Row n is the contribution of a byte followed by n zero
+// bytes. Generate the 8 KiB table at compile time from the existing polynomial.
+static CRC32C_SLICES: [[u32; 256]; 8] = {
+    let mut slices = [CRC32C_TABLE; 8];
+    let mut row = 1;
+    while row < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = slices[row - 1][i];
+            slices[row][i] = (prev >> 8) ^ CRC32C_TABLE[(prev & 255) as usize];
+            i += 1;
+        }
+        row += 1;
+    }
+    slices
+};
+
 #[inline]
 pub(crate) fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
     crc = !crc;
-    for &b in data {
+    let (chunks, tail) = data.as_chunks::<8>();
+    for &[a, b, c, d, e, f, g, h] in chunks {
+        let [w, x, y, z] = crc.to_le_bytes();
+        crc = CRC32C_SLICES[7][usize::from(w ^ a)]
+            ^ CRC32C_SLICES[6][usize::from(x ^ b)]
+            ^ CRC32C_SLICES[5][usize::from(y ^ c)]
+            ^ CRC32C_SLICES[4][usize::from(z ^ d)]
+            ^ CRC32C_SLICES[3][usize::from(e)]
+            ^ CRC32C_SLICES[2][usize::from(f)]
+            ^ CRC32C_SLICES[1][usize::from(g)]
+            ^ CRC32C_SLICES[0][usize::from(h)];
+    }
+    for &b in tail {
         let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
         crc = (crc >> 8) ^ CRC32C_TABLE[idx];
     }
@@ -507,7 +536,7 @@ pub(super) struct HistoryDirHandle {
 /// records that the disk does not have, and its own syncs would succeed. EthrexDB does the same for
 /// its bytecode file. The marker is written to storage that just failed, so this process also
 /// remembers ([`TAINTED_DIRS`]).
-const TAINT_FILENAME: &str = "writeback.taint";
+pub const TAINT_FILENAME: &str = "writeback.taint";
 const TAINT_TEXT: &[u8] = b"A write to this chain history may not have reached the disk.\n\
     Stop the node, reboot or remount the file system, check the storage, and then\n\
     delete this file. If the node does not start after that, sync again.\n";
@@ -2000,6 +2029,8 @@ struct SegmentReaderPool {
     history_dir: HistoryDirHandle,
     readers: Mutex<LruCache<u32, Arc<ReadSegment>>>,
     cache: Mutex<BoundedValueCache>,
+    /// Longest value this pool reads. Lower for files that are not trusted.
+    max_value_bytes: u32,
 }
 
 impl SegmentReaderPool {
@@ -2009,6 +2040,7 @@ impl SegmentReaderPool {
             history_dir,
             readers: Mutex::new(LruCache::new(fd_cap)),
             cache: Mutex::new(BoundedValueCache::new(cache_bytes)),
+            max_value_bytes: MAX_RECORD_VALUE_BYTES,
         }
     }
 
@@ -2041,10 +2073,10 @@ impl SegmentReaderPool {
     }
 
     fn read_value(&self, loc: ValueLoc, use_cache: bool) -> Result<Arc<[u8]>, StoreError> {
-        if loc.len > MAX_RECORD_VALUE_BYTES {
+        if loc.len > self.max_value_bytes {
             return Err(StoreError::Custom(format!(
                 "segment record length {} exceeds limit {} in seg-{:06}.dat",
-                loc.len, MAX_RECORD_VALUE_BYTES, loc.seg_id
+                loc.len, self.max_value_bytes, loc.seg_id
             )));
         }
         if use_cache {
@@ -5745,6 +5777,14 @@ pub fn scrub_pure_rust_history(
     inspect_history(datadir, None)
 }
 
+/// [`scrub_pure_rust_history`] of a history that has to exist.
+pub fn verify_pure_rust_history_readonly(
+    datadir: &Path,
+) -> Result<PureRustHistoryHealth, StoreError> {
+    scrub_pure_rust_history(datadir)?
+        .ok_or_else(|| StoreError::Custom("missing pure history".into()))
+}
+
 fn inspect_history(
     datadir: &Path,
     max_segment_bytes: Option<u64>,
@@ -5861,12 +5901,16 @@ fn inspect_history(
 fn is_known_pure_rust_history_entry_name(name: &str) -> bool {
     matches!(
         name,
-        FORMAT_ID_FILENAME
-            | "manifest.bin"
-            | "manifest.bin.tmp"
-            | DURABLE_MARK_FILENAME
-            | "durable.bin.tmp"
-            | TAINT_FILENAME
+        "manifest.bin.tmp" | "durable.bin.tmp" | TAINT_FILENAME
+    ) || is_pure_rust_history_snapshot_file(name)
+}
+
+/// True only for canonical, persistent file basenames in chain_history.
+/// Temporary publication files must never travel with a snapshot.
+pub fn is_pure_rust_history_snapshot_file(name: &str) -> bool {
+    matches!(
+        name,
+        FORMAT_ID_FILENAME | "manifest.bin" | DURABLE_MARK_FILENAME
     ) || is_canonical_u32_name(name, "seg-", ".dat").is_some()
         || is_canonical_u64_name(name, "wal-", ".log").is_some()
         || is_canonical_u64_name(name, "idx-", ".sst").is_some()
@@ -6639,6 +6683,24 @@ fn validate_pure_rust_history_dir_non_unix(
 pub(crate) fn open_pure_rust_history_read_only_view(
     datadir: &Path,
 ) -> Result<Option<Arc<dyn StorageReadView>>, StoreError> {
+    let views = open_history_read_only_views(datadir, [MAX_RECORD_VALUE_BYTES], false)?;
+    Ok(views.map(|[view]| view))
+}
+
+/// Views of history files that are not trusted, one per limit on the size of the values that it
+/// loads. The limit holds however many keys point to the same value.
+pub(crate) fn open_untrusted_history_views<const N: usize>(
+    datadir: &Path,
+    max_value_bytes: [u32; N],
+) -> Result<Option<[Arc<dyn StorageReadView>; N]>, StoreError> {
+    open_history_read_only_views(datadir, max_value_bytes, true)
+}
+
+fn open_history_read_only_views<const N: usize>(
+    datadir: &Path,
+    max_value_bytes: [u32; N],
+    strict: bool,
+) -> Result<Option<[Arc<dyn StorageReadView>; N]>, StoreError> {
     let history_dir = datadir.join(CHAIN_HISTORY_SUBDIR);
     let history_dir_handle = match fs::symlink_metadata(&history_dir) {
         Ok(meta) => {
@@ -6668,19 +6730,18 @@ pub(crate) fn open_pure_rust_history_read_only_view(
             continue;
         }
         let (index, _) = attempt?;
-        let pool = Arc::new(SegmentReaderPool::new(
-            history_dir_handle.clone(),
-            MIN_VALUE_CACHE_BYTES,
-        ));
-        let sst_pool = Arc::new(SstReaderPool::new(
-            history_dir_handle,
-            MIN_VALUE_CACHE_BYTES,
-        ));
-        return Ok(Some(Arc::new(PureRustReadView {
-            owner: None,
-            segments: pool,
-            ssts: sst_pool,
-            snapshot: index,
+        let sst_pool = SstReaderPool::new(history_dir_handle.clone(), MIN_VALUE_CACHE_BYTES);
+        let sst_pool = Arc::new(if strict { sst_pool.strict() } else { sst_pool });
+        return Ok(Some(max_value_bytes.map(|limit| {
+            let mut pool =
+                SegmentReaderPool::new(history_dir_handle.clone(), MIN_VALUE_CACHE_BYTES);
+            pool.max_value_bytes = limit.min(MAX_RECORD_VALUE_BYTES);
+            Arc::new(PureRustReadView {
+                owner: None,
+                segments: Arc::new(pool),
+                ssts: Arc::clone(&sst_pool),
+                snapshot: index.clone(),
+            }) as Arc<dyn StorageReadView>
         })));
     }
     Err(StoreError::Custom(format!(
@@ -9584,7 +9645,6 @@ fn verify_indexed_segment_records(
         verify_segment_records(history_dir, info, refs, context)
     };
     let mut total_live_bytes: u64 = 0;
-
     // Collect & validate every live cold segment reference from BOTH `mem` AND every
     // referenced immutable SST (which simultaneously verifies every SST's Bloom filter,
     // sparse index, and every data block's CRC32C checksum!).
@@ -10237,6 +10297,26 @@ mod tests {
             .into_iter()
             .map(|(id, name)| (id, history_dir.join(name)))
             .collect())
+    }
+
+    #[test]
+    fn crc32c_slices_match_bytewise_for_offsets_tails_and_incremental_updates() {
+        let data: Vec<u8> = (0..=255u8).cycle().take(4104).collect();
+        for offset in 0..8 {
+            for len in (0..=65).chain([255, 256, 257, 4095, 4096]) {
+                let input = &data[offset..offset + len];
+                for seed in [0, 0x1357_9bdf, u32::MAX] {
+                    let expected = !input.iter().fold(!seed, |crc, &byte| {
+                        (crc >> 8) ^ CRC32C_TABLE[usize::from(crc as u8 ^ byte)]
+                    });
+                    assert_eq!(crc32c_update(seed, input), expected);
+                    for split in 0..=len.min(16) {
+                        let (a, b) = input.split_at(split);
+                        assert_eq!(crc32c_update(crc32c_update(seed, a), b), expected);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -12537,6 +12617,22 @@ mod tests {
         drop(ckpt_view);
         drop(ckpt_db);
         drop(db);
+
+        // Full scans flush bounded batches. Damage in the first and last batch must both surface.
+        verify_pure_rust_history_readonly(dir.path()).expect("full scan ok");
+        let seg_path = hdir.join(segment_filename(0));
+        let segment = fs::read(&seg_path).expect("read segment");
+        for offset in [segment.len() / 20, segment.len() - 1] {
+            let mut bad = segment.clone();
+            bad[offset] ^= 0xFF;
+            fs::write(&seg_path, &bad).expect("write corrupt segment");
+            assert!(
+                verify_pure_rust_history_readonly(dir.path()).is_err(),
+                "corruption at {offset} must fail the full scan"
+            );
+        }
+        fs::write(&seg_path, &segment).expect("restore segment");
+        verify_pure_rust_history_readonly(dir.path()).expect("restored segment ok");
 
         // 3. Corrupt 1 byte inside an SST data block -> doctor fails closed!
         let sst_name = fs::read_dir(&hdir)

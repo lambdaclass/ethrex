@@ -2885,13 +2885,17 @@ pub(crate) mod tests {
             Ok(match request.get("method").unwrap().as_str().unwrap() {
                 "eth_blockNumber" => json!("0x1"),
                 "eth_getBlockByNumber" => {
-                    assert_eq!(param(0), "latest");
+                    // Nothing is mined for a block that is asked for by its number.
+                    let number = param(0).as_str().unwrap().strip_prefix("0x");
+                    let index = number.map(|number| usize::from_str_radix(number, 16).unwrap());
                     let header = BlockHeader {
-                        number: 1,
+                        number: u64::try_from(index.unwrap_or(self.latest_block)).unwrap(),
                         ..Default::default()
                     };
-                    let hash = block_hash(self.latest_block);
-                    self.mine();
+                    let hash = block_hash(index.unwrap_or(self.latest_block));
+                    if index.is_none() {
+                        self.mine();
+                    }
                     json!(RpcBlock::build(header, BlockBody::empty(), hash, false).unwrap())
                 }
                 "eth_call" => {

@@ -1271,12 +1271,24 @@ pub struct LastCommittedBatch {
 /// Both are read at the same L1 block: batches can be reverted, and committed again with
 /// other blocks, in between two reads of the latest one. The block is given by its hash, because
 /// the one with its number can change too, or be another one on another node.
+///
+/// Fails if that block is no longer in the chain of L1 afterwards: nodes also answer for the ones
+/// that were reorganized away.
 pub async fn get_last_committed_batch_commitment(
     client: &EthClient,
     on_chain_proposer_address: Address,
 ) -> Result<LastCommittedBatch, EthClientError> {
-    let (number, hash, _) = committed_batch_tip(client, on_chain_proposer_address).await?;
-    committed_batch_at(client, on_chain_proposer_address, number, hash).await
+    let (number, hash, height) = committed_batch_tip(client, on_chain_proposer_address).await?;
+    let commitment = committed_batch_at(client, on_chain_proposer_address, number, hash).await?;
+    let block = client
+        .get_block_by_number(BlockIdentifier::Number(height), false)
+        .await?;
+    if block.hash != hash {
+        return Err(EthClientError::Custom(format!(
+            "L1 block {height} was reorganized while the last committed batch was read"
+        )));
+    }
+    Ok(commitment)
 }
 
 /// Pin a scan of batch commitments to one L1 hash, including the tip number.
