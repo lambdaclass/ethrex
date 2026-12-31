@@ -1756,6 +1756,18 @@ async fn set_sync_block(store: &Store) {
     }
 }
 
+/// An L1 node can also replace a database of a newer release by a new sync.
+pub fn advise_on_newer_l1_database(err: eyre::Report) -> eyre::Report {
+    match err.downcast_ref::<StoreError>() {
+        Some(StoreError::IncompatibleDBVersion { found, expected }) if found > expected => {
+            eyre::eyre!(
+                "{err}. To stay on this version without a backup, sync again in an empty datadir (`ethrex removedb` erases this one)"
+            )
+        }
+        _ => err,
+    }
+}
+
 #[allow(clippy::type_complexity)]
 pub async fn init_l1(
     mut opts: Options,
@@ -2337,10 +2349,7 @@ pub async fn init_l1(
         Ok(store) => store,
         // Written by a newer ethrex. The error says what to do, and the data is intact.
         Err(err @ StoreError::IncompatibleDBVersion { found, expected }) if found > expected => {
-            return Err(eyre::eyre!(
-                "{err}. The database is at {}",
-                datadir.display()
-            ));
+            return Err(err.into());
         }
         Err(err @ StoreError::IncompatibleDBVersion { .. })
         | Err(err @ StoreError::NotFoundDBVersion) => {

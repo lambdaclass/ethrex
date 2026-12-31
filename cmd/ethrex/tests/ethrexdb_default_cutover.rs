@@ -264,13 +264,9 @@ fn a_database_of_a_newer_release_is_refused_with_advice() {
     let newer = ETHREXDB_STORE_SCHEMA_VERSION + 1;
     fs::write(&metadata, format!("{{\"schema_version\":{newer}}}")).unwrap();
     let before = contents(&dir);
-    let assert_advice = |logs: &str| {
-        for part in [
-            &format!("found v{newer}"),
-            "newer ethrex",
-            "backup",
-            "sync again",
-        ] {
+    let assert_advice = |logs: &str, can_sync: bool| {
+        assert_eq!(logs.contains("sync again"), can_sync, "{logs}");
+        for part in [&format!("found v{newer}"), "newer ethrex", "backup"] {
             assert!(logs.contains(part), "{part:?} is not in:\n{logs}");
         }
     };
@@ -278,7 +274,10 @@ fn a_database_of_a_newer_release_is_refused_with_advice() {
     for start in 0..7 {
         let mode = if start % 2 == 0 { "snap" } else { "full" };
         let env = [("ETHREX_MAX_BOOT_FAILURES", "2")];
-        assert_advice(&boot_refused(&base, &jwt, &["--syncmode", mode], &env));
+        assert_advice(
+            &boot_refused(&base, &jwt, &["--syncmode", mode], &env),
+            true,
+        );
         assert!(
             contents(&dir) == before,
             "start {start} changed the datadir"
@@ -291,7 +290,7 @@ fn a_database_of_a_newer_release_is_refused_with_advice() {
         .unwrap();
     assert!(!check.status.success());
     let output = [check.stdout, check.stderr].concat();
-    assert_advice(&String::from_utf8_lossy(&output));
+    assert_advice(&String::from_utf8_lossy(&output), false);
     assert!(contents(&dir) == before, "check-db changed the datadir");
     // The newer release, which is this one here, goes on.
     fs::write(&metadata, own).unwrap();
