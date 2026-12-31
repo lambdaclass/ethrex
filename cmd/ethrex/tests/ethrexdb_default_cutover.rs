@@ -229,6 +229,75 @@ fn default_snap_and_full_reopen_pure_history_without_replacement() {
         assert_eq!(fs::read(jwt).unwrap(), secret);
     }
 }
+
+/// Every file and its content, without locks.
+fn contents(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if name != "LOCK" && !name.ends_with(".lock") {
+                found.insert(path.clone(), fs::read(path).unwrap());
+            }
+        }
+    }
+    found
+}
+
+/// Somebody went back to this release. It says so, says what to do, and leaves the database alone, also
+/// if a supervisor starts it over and over.
+#[test]
+fn a_database_of_a_newer_release_is_refused_with_advice() {
+    let tmp = temp_test_dir("newer");
+    let base = tmp.path().join("data");
+    let dir = base.join("mainnet");
+    fs::create_dir_all(&dir).unwrap();
+    let jwt = tmp.path().join("jwt.hex");
+    write_test_jwt(&jwt);
+    boot(&base, &jwt, &[], &[]);
+    let metadata = dir.join("metadata.json");
+    let own = fs::read(&metadata).unwrap();
+    let newer = ETHREXDB_STORE_SCHEMA_VERSION + 1;
+    fs::write(&metadata, format!("{{\"schema_version\":{newer}}}")).unwrap();
+    let before = contents(&dir);
+    let assert_advice = |logs: &str| {
+        for part in [
+            &format!("found v{newer}"),
+            "newer ethrex",
+            "backup",
+            "sync again",
+        ] {
+            assert!(logs.contains(part), "{part:?} is not in:\n{logs}");
+        }
+    };
+    // More often than the failed starts after which a node gives a database up.
+    for start in 0..7 {
+        let mode = if start % 2 == 0 { "snap" } else { "full" };
+        let env = [("ETHREX_MAX_BOOT_FAILURES", "2")];
+        assert_advice(&boot_refused(&base, &jwt, &["--syncmode", mode], &env));
+        assert!(
+            contents(&dir) == before,
+            "start {start} changed the datadir"
+        );
+    }
+    let check = Command::new(env!("CARGO_BIN_EXE_ethrex"))
+        .args(["--network", "mainnet", "--datadir", base.to_str().unwrap()])
+        .arg("check-db")
+        .output()
+        .unwrap();
+    assert!(!check.status.success());
+    let output = [check.stdout, check.stderr].concat();
+    assert_advice(&String::from_utf8_lossy(&output));
+    assert!(contents(&dir) == before, "check-db changed the datadir");
+    // The newer release, which is this one here, goes on.
+    fs::write(&metadata, own).unwrap();
+    boot(&base, &jwt, &[], &[]);
+}
+
 /// Files of a datadir that an older release used: EthrexDB state with RocksDB history.
 const LEGACY_FILES: [&str; 6] = [
     "CURRENT",
