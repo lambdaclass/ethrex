@@ -1,21 +1,29 @@
-//! Exercise the default node and legacy rejection through the real binary.
+//! Exercise the default node and the recovery of legacy datadirs through the real binary.
 #![cfg(all(unix, target_os = "linux", feature = "ethrexdb", not(feature = "l2")))]
 
 use ethrex_storage::{ETHREXDB_STORE_SCHEMA_VERSION, store::read_store_schema_version};
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     net::TcpListener,
     path::Path,
     process::{Child, Command, Stdio},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
 fn reserve_distinct_ports(count: usize) -> Vec<u16> {
+    // The tests run at the same time, so a port is never given out twice.
+    static USED: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+    let mut used = USED.lock().expect("lock used ports");
     let mut listeners = Vec::with_capacity(count);
     let mut ports = Vec::with_capacity(count);
-    for _ in 0..count {
+    while ports.len() < count {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-        ports.push(listener.local_addr().expect("local_addr").port());
+        let port = listener.local_addr().expect("local_addr").port();
+        if used.insert(port) {
+            ports.push(port);
+        }
         listeners.push(listener);
     }
     drop(listeners);
@@ -41,6 +49,7 @@ fn spawn_ethrex(
         .env_remove("ETHREX_AUTO_RESET_ON_MISMATCH")
         .env_remove("ETHREX_AUTO_RESET_ON_CORRUPT")
         .env_remove("ETHREX_MAX_BOOT_FAILURES")
+        .env_remove("ETHREX_LEGACY_DATADIR")
         .env_remove("ETHREXDB_IO_BACKEND")
         .env_remove("ETHREXDB_DIRECT_IO")
         .env("ETHREXDB_CACHE_BYTES", "67108864")
@@ -220,27 +229,182 @@ fn default_snap_and_full_reopen_pure_history_without_replacement() {
         assert_eq!(fs::read(jwt).unwrap(), secret);
     }
 }
+/// Files of a datadir that an older release used: EthrexDB state with RocksDB history.
+const LEGACY_FILES: [&str; 6] = [
+    "CURRENT",
+    "MANIFEST-000005",
+    "000012.sst",
+    "ethrexdb.dat",
+    "metadata.json",
+    "ethrex_storage_meta.json",
+];
+
+/// Creates such a datadir and returns the content of its JWT secret and its node key.
+fn write_legacy_datadir(dir: &Path) -> (Vec<u8>, Vec<u8>) {
+    fs::create_dir_all(dir).unwrap();
+    for name in LEGACY_FILES {
+        let content = match name {
+            "metadata.json" => r#"{"schema_version":5}"#,
+            "ethrex_storage_meta.json" => {
+                r#"{"backend":"ethrexdb","data_epoch":"ethrexdb-v6-default-1","sync_mode":"snap","chain_id":1}"#
+            }
+            _ => name,
+        };
+        fs::write(dir.join(name), content).unwrap();
+    }
+    let key = vec![7u8; 32];
+    fs::write(dir.join("node.key"), &key).unwrap();
+    (write_test_jwt(&dir.join("jwt.hex")), key)
+}
+
+fn backup_dirs(dir: &Path) -> Vec<std::path::PathBuf> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains("ethrex_legacy_db."))
+        .collect()
+}
+
+const LEGACY_WARNING: &str = "no longer uses RocksDB and cannot read the existing database";
+
+/// An older datadir restarts into a node that syncs, whatever happens to the old database, and
+/// the next start finds nothing left to do.
 #[test]
-fn legacy_datadir_is_never_silently_reinitialized() {
-    let tmp = temp_test_dir("legacy");
+fn a_legacy_datadir_restarts_into_a_new_sync() {
+    // Without the variable, the free disk space decides.
+    for action in ["", "move", "delete"] {
+        let tmp = temp_test_dir("legacy");
+        let base = tmp.path().join("data");
+        let dir = base.join("mainnet");
+        let (secret, key) = write_legacy_datadir(&dir);
+        let jwt = dir.join("jwt.hex");
+        // The settings of the old release are still there.
+        let config = tmp.path().join("ethrex.toml");
+        fs::write(
+            &config,
+            "[storage]\nrocksdb_block_cache_size = 1073741824\n",
+        )
+        .unwrap();
+        let args = [
+            "--config",
+            config.to_str().unwrap(),
+            "--storage-backend",
+            "rocksdb",
+        ];
+        let env = [
+            ("ETHREX_LEGACY_DATADIR", action),
+            ("ETHREX_ROCKSDB_BLOCK_CACHE_SIZE", "1073741824"),
+        ];
+        let logs = boot(&base, &jwt, &args, &env);
+        assert_eq!(logs.matches(LEGACY_WARNING).count(), 1, "{logs}");
+        for setting in [
+            "`storage.rocksdb_block_cache_size`",
+            "`--storage-backend`",
+            "`ETHREX_ROCKSDB_BLOCK_CACHE_SIZE`",
+        ] {
+            assert!(logs.contains(setting), "no warning about {setting}: {logs}");
+        }
+
+        let backups = backup_dirs(&dir);
+        match action {
+            "move" => assert_eq!(backups.len(), 1),
+            "delete" => assert!(backups.is_empty()),
+            _ => assert!(backups.len() <= 1),
+        }
+        for backup in &backups {
+            for name in LEGACY_FILES {
+                assert!(backup.join(name).is_file(), "{name}");
+            }
+            assert_eq!(
+                fs::read(backup.join("ethrexdb.dat")).unwrap(),
+                b"ethrexdb.dat"
+            );
+        }
+        assert!(dir.join("chain_history/manifest.bin").is_file());
+        assert!(!dir.join("CURRENT").exists());
+
+        let state = inode(&dir.join("ethrexdb.dat"));
+        let logs = boot(&base, &jwt, &[], &[]);
+        assert!(!logs.contains(LEGACY_WARNING), "{logs}");
+        assert_eq!(inode(&dir.join("ethrexdb.dat")), state);
+        assert_eq!(backup_dirs(&dir), backups);
+        assert_eq!(fs::read(&jwt).unwrap(), secret);
+        assert_eq!(fs::read(dir.join("node.key")).unwrap(), key);
+    }
+}
+
+/// A node that is killed right after it created `metadata.json` in the empty datadir starts again.
+#[test]
+fn a_datadir_whose_creation_was_interrupted_starts() {
+    let tmp = temp_test_dir("half_created");
     let base = tmp.path().join("data");
     let dir = base.join("mainnet");
     fs::create_dir_all(&dir).unwrap();
     let jwt = dir.join("jwt.hex");
-    let secret = write_test_jwt(&jwt);
-    let current = dir.join("CURRENT");
-    fs::write(&current, b"MANIFEST-000001\n").unwrap();
-    for mode in ["full", "snap"] {
-        for args in [
-            vec!["--syncmode", mode],
-            vec!["--syncmode", mode, "--storage-backend", "rocksdb"],
-        ] {
-            let logs = boot_refused(&base, &jwt, &args, &[]);
-            assert!(logs.to_lowercase().contains("rocksdb"), "{logs}");
-            assert_eq!(fs::read(&current).unwrap(), b"MANIFEST-000001\n");
-            assert_eq!(fs::read(&jwt).unwrap(), secret);
-            assert!(!dir.join("chain_history").exists());
-            assert!(!dir.join("ethrexdb.dat").exists());
+    write_test_jwt(&jwt);
+    boot(&base, &jwt, &[], &[]);
+    for entry in fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if path.is_dir() {
+            fs::remove_dir_all(&path).unwrap();
+        } else if name.starts_with("ethrexdb.") {
+            fs::remove_file(&path).unwrap();
+        }
+    }
+    assert_eq!(schema_version(&dir), Some(ETHREXDB_STORE_SCHEMA_VERSION));
+    assert_backend(&boot(&base, &jwt, &[], &[]), "ethrexdb-pure");
+}
+
+/// A legacy database outside the subdirectory of the network stays, and the node keeps its key.
+#[test]
+fn a_legacy_database_in_the_base_directory_does_not_stop_the_node() {
+    let tmp = temp_test_dir("legacy_base");
+    let base = tmp.path().join("data");
+    let (_, key) = write_legacy_datadir(&base);
+    let jwt = base.join("jwt.hex");
+    for warnings in [1, 0] {
+        let logs = boot(&base, &jwt, &[], &[]);
+        assert_eq!(
+            logs.matches("was left where it is").count(),
+            warnings,
+            "{logs}"
+        );
+        for name in LEGACY_FILES {
+            assert!(base.join(name).is_file(), "{name}");
+        }
+        assert_eq!(fs::read(base.join("mainnet/node.key")).unwrap(), key);
+        assert!(base.join("mainnet/chain_history/manifest.bin").is_file());
+    }
+}
+
+/// A start that cannot work anyway, or that the operator told to refuse, changes nothing.
+#[test]
+fn a_legacy_datadir_is_untouched_by_a_start_that_fails() {
+    let tmp = temp_test_dir("legacy_refused");
+    let base = tmp.path().join("data");
+    let dir = base.join("mainnet");
+    write_legacy_datadir(&dir);
+    let jwt = dir.join("jwt.hex");
+    let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port().to_string();
+    let refuse = [("ETHREX_LEGACY_DATADIR", "refuse")];
+    let bad_env = [("ETHREX_MAX_BOOT_FAILURES", "x")];
+    type Case<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)], &'a str);
+    let cases: [Case; 6] = [
+        (&["--history.cache-size", "0"], &[], "history cache size"),
+        (&["--ipcpath", "/nonexistent/ipc"], &[], "ipc"),
+        (&[], &bad_env, "ETHREX_MAX_BOOT_FAILURES"),
+        (&[], &refuse, "ETHREX_LEGACY_DATADIR=refuse"),
+        (&["--http.port", &port], &[], &port),
+        (&["--p2p.port", "x"], &[], "p2p.port"),
+    ];
+    for (args, env, reason) in cases {
+        let logs = boot_refused(&base, &jwt, args, env);
+        assert!(logs.contains(reason), "{logs}");
+        assert!(backup_dirs(&dir).is_empty());
+        for name in LEGACY_FILES {
+            assert!(dir.join(name).is_file(), "{name} after {reason}");
         }
     }
 }

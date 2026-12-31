@@ -55,7 +55,7 @@ max_queued_txs_per_account = 64
 
 [storage]
 # Persistent default. The alias "ethrexdb" uses the same pure-Rust history.
-# Use a fresh datadir for a node previously backed by RocksDB.
+# A database of an older release that used RocksDB is moved or deleted at startup, and the node syncs again.
 # backend = "ethrexdb-pure"
 # History cache setting in bytes. The SST cache has a separate 16 MiB cap.
 # history_cache_size = 33554432

@@ -8,14 +8,17 @@
 //! 3. Values from the `--config <PATH>` TOML file
 //! 4. Typed defaults
 //!
-//! Every section uses `#[serde(deny_unknown_fields)]` so typos or obsolete keys fail fast at startup.
+//! Every section uses `#[serde(deny_unknown_fields)]` so typos or unknown keys fail fast at startup.
+//! Keys that an older release accepted ([`drop_retired_keys`]) are ignored with a warning instead, so that
+//! an unattended node survives an upgrade.
 
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     fmt::Write as _,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::Once,
+    sync::{Mutex, Once},
 };
 
 use clap::{ArgMatches, parser::ValueSource};
@@ -372,7 +375,8 @@ impl EthrexConfig {
         // Parse as a raw TOML table first so non-table top-level values (such as positional arrays
         // like `runtime = [8, 4]`, which serde's derived struct deserializer otherwise accepts)
         // are rejected cleanly before typed deserialization.
-        let raw_table: toml::Table = toml::from_str(contents).context("failed to parse TOML")?;
+        let mut raw_table: toml::Table =
+            toml::from_str(contents).context("failed to parse TOML")?;
         for (key, value) in &raw_table {
             if !value.is_table() {
                 bail!("invalid top-level entry `{key}`: expected a TOML table section `[{key}]`");
@@ -392,6 +396,7 @@ impl EthrexConfig {
                 }
             }
         }
+        drop_retired_keys(&mut raw_table);
         let config: Self = toml::Value::Table(raw_table)
             .try_into()
             .context("failed to parse TOML")?;
@@ -898,7 +903,7 @@ impl EthrexConfig {
 
         // [storage]
         if let Some(backend) = validated.storage_backend
-            && !is_explicitly_set(matches, "storage_backend")
+            && (!is_explicitly_set(matches, "storage_backend") || is_retired_backend(matches))
         {
             opts.storage_backend = Some(backend);
         }
@@ -1897,6 +1902,60 @@ pub fn emit_deprecated_env_warnings(report: &DeprecatedEnvReport) {
     }
 }
 
+/// Warnings about retired settings, collected while the options are parsed, before logging works.
+static RETIRED_SETTINGS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn note_retired_setting(message: &str) {
+    if let Ok(mut settings) = RETIRED_SETTINGS.lock() {
+        settings.insert(message.to_string());
+    }
+}
+
+const RETIRED_CACHE_SIZE: &str =
+    "the RocksDB block cache size is ignored, since ethrex no longer uses RocksDB. Remove";
+const RETIRED_BACKEND: &str =
+    "storage backend `rocksdb` no longer exists and is ignored; using `ethrexdb-pure`. Remove";
+
+/// Removes the settings of RocksDB from `[storage]`.
+fn drop_retired_keys(table: &mut toml::Table) {
+    let Some(toml::Value::Table(storage)) = table.get_mut("storage") else {
+        return;
+    };
+    if storage.remove("rocksdb_block_cache_size").is_some() {
+        note_retired_setting(&format!(
+            "{RETIRED_CACHE_SIZE} `storage.rocksdb_block_cache_size` from the configuration file, or set `history_cache_size` for the cache that replaced it"
+        ));
+    }
+    if storage.get("backend").and_then(toml::Value::as_str) == Some("rocksdb") {
+        storage.remove("backend");
+        note_retired_setting(&format!(
+            "{RETIRED_BACKEND} `storage.backend` from the configuration file"
+        ));
+    }
+}
+
+fn is_retired_backend(matches: &ArgMatches) -> bool {
+    let mut backends = matches.get_raw("storage_backend").into_iter().flatten();
+    backends.any(|raw| raw == "rocksdb")
+}
+
+/// Notes the settings of RocksDB on the command line and in the environment. Returns whether the
+/// storage backend is one, which then counts as not set.
+pub(crate) fn note_retired_options(matches: &ArgMatches) -> bool {
+    if is_explicitly_set(matches, "retired_rocksdb_block_cache_size") {
+        note_retired_setting(&format!(
+            "{RETIRED_CACHE_SIZE} `--rocksdb.block-cache-size` or `ETHREX_ROCKSDB_BLOCK_CACHE_SIZE`, or use `--history.cache-size` for the cache that replaced it"
+        ));
+    }
+    let retired_backend = is_retired_backend(matches);
+    if retired_backend {
+        note_retired_setting(&format!(
+            "{RETIRED_BACKEND} `--storage-backend` or `ETHREX_STORAGE_BACKEND`"
+        ));
+    }
+    retired_backend
+}
+
 /// Emits structured deprecation warnings for any active legacy `ETHREX_*` / `ETHREXDB_*` env vars
 /// strictly once per process (never spamming hot paths). Call right after initializing tracing.
 pub fn emit_deprecated_env_warnings_once() {
@@ -1904,6 +1963,9 @@ pub fn emit_deprecated_env_warnings_once() {
     EMITTED.call_once(|| {
         let report = inspect_deprecated_env_vars();
         emit_deprecated_env_warnings(&report);
+        for message in RETIRED_SETTINGS.lock().iter().flat_map(|set| set.iter()) {
+            tracing::warn!("{message}");
+        }
     });
 }
 
@@ -2062,6 +2124,44 @@ mod tests {
             baseline.opts.authrpc_max_inflight_body_size
         );
         assert_eq!(from_example.opts.gas_limit, baseline.opts.gas_limit);
+    }
+
+    #[test]
+    fn settings_of_older_releases_are_ignored_with_a_warning() {
+        let file = write_temp_config(
+            "[storage]\nrocksdb_block_cache_size = 1073741824\nbackend = \"rocksdb\"\ncode_cache_size = 5\n",
+        );
+        let path = file.path().to_str().unwrap();
+        let (cli, _) = CLI::try_parse_from_with_config(["ethrex", "--config", path]).unwrap();
+        assert_eq!(cli.opts.storage_backend, None);
+        assert_eq!(cli.opts.history_cache_size, None);
+        assert_eq!(cli.opts.code_cache_size, Some(5));
+        let args = [
+            "ethrex",
+            "--rocksdb.block-cache-size=1073741824",
+            "--storage-backend=rocksdb",
+        ];
+        let (cli, _) = CLI::try_parse_from_with_config(args).unwrap();
+        assert_eq!(cli.opts.storage_backend, None);
+        assert_eq!(cli.opts.history_cache_size, None);
+        // The one in the file still counts then.
+        let file = write_temp_config("[storage]\nbackend = \"ethrexdb\"\n");
+        let path = file.path().to_str().unwrap();
+        let args = ["ethrex", "--config", path, "--storage-backend=rocksdb"];
+        let (cli, _) = CLI::try_parse_from_with_config(args).unwrap();
+        assert_eq!(cli.opts.storage_backend, Some(StorageBackendArg::Ethrexdb));
+        let warnings = RETIRED_SETTINGS.lock().unwrap().clone();
+        for setting in [
+            "`storage.rocksdb_block_cache_size`",
+            "`storage.backend`",
+            "`--rocksdb.block-cache-size`",
+            "`--storage-backend`",
+        ] {
+            assert!(warnings.iter().any(|w| w.contains(setting)), "{setting}");
+        }
+
+        // Other unknown keys still stop startup.
+        assert!(EthrexConfig::from_toml_str("[storage]\nrocksdb_cache = 1\n").is_err());
     }
 
     #[test]
