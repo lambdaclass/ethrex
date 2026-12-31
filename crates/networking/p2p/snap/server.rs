@@ -979,6 +979,9 @@ mod tests {
     #[cfg(feature = "ethrexdb")]
     #[tokio::test]
     async fn ethrexdb_answers_state_requests_like_a_store_with_tries() {
+        use ethrex_common::types::AccountState;
+        use ethrex_trie::Nibbles;
+
         let dir = tempfile::tempdir().expect("tempdir");
         let mut with_tries = Store::new("", EngineType::InMemory).expect("store");
         let mut ethrexdb =
