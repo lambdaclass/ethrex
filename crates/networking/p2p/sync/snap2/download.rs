@@ -53,8 +53,10 @@ use crate::{
     sync::{
         SnapBlockSyncState, SyncDiagnostics, SyncError, block_is_stale,
         code_collector::CodeHashCollector,
+        full::SyncTargetGuard,
         snap2::{
             DownloadCursor, FlatState, HashRange, catch_up, catch_up_exceeds_retention,
+            catchup::unless_superseded,
             cursor::next_hash,
             worker::{
                 AccountRangeOutcome, AccountReply, RangeFailure, StorageRangeOutcome, StorageReply,
@@ -473,6 +475,7 @@ struct LiveNetwork<'a> {
     store: &'a Store,
     block_sync_state: &'a mut SnapBlockSyncState,
     diagnostics: &'a Arc<tokio::sync::RwLock<SyncDiagnostics>>,
+    target: &'a SyncTargetGuard,
 }
 
 impl SnapNetwork for LiveNetwork<'_> {
@@ -584,7 +587,7 @@ impl SnapNetwork for LiveNetwork<'_> {
         from: &BlockHeader,
         to: &BlockHeader,
     ) -> Result<(), SyncError> {
-        catch_up(
+        let catch_up = catch_up(
             self.store,
             self.peers,
             flat,
@@ -592,8 +595,8 @@ impl SnapNetwork for LiveNetwork<'_> {
             from,
             to,
             self.diagnostics,
-        )
-        .await
+        );
+        unless_superseded(self.store, self.target, catch_up).await
     }
 }
 
@@ -729,7 +732,7 @@ impl Progress {
 /// reconstruction must verify against, and the pivot is frozen from the moment
 /// this returns.
 #[allow(clippy::too_many_arguments)]
-pub async fn download_state(
+pub(crate) async fn download_state(
     peers: &mut PeerHandler,
     store: &Store,
     flat: &FlatState,
@@ -739,13 +742,14 @@ pub async fn download_state(
     code_hash_collector: &mut CodeHashCollector,
     datadir: &Path,
     diagnostics: &Arc<tokio::sync::RwLock<SyncDiagnostics>>,
-    cancel_token: &tokio_util::sync::CancellationToken,
+    target: &SyncTargetGuard,
 ) -> Result<BlockHeader, SyncError> {
     let mut network = LiveNetwork {
         peers,
         store,
         block_sync_state,
         diagnostics,
+        target,
     };
     download_state_via(
         &mut network,
@@ -755,7 +759,7 @@ pub async fn download_state(
         code_hash_collector,
         datadir,
         diagnostics,
-        cancel_token,
+        target.cancel_token(),
         &mut Progress::new(),
     )
     .await

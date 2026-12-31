@@ -332,7 +332,9 @@ mod tests {
                 .await
                 .unwrap()
         });
-        arrived.notified().await;
+        tokio::time::timeout(Duration::from_secs(60), arrived.notified())
+            .await
+            .expect("the request arrives");
         stop.cancel();
         assert_eq!(request.await.unwrap(), "done");
         server.await.unwrap().unwrap();
