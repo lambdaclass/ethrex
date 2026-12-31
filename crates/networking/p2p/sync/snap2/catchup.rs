@@ -11,7 +11,7 @@
 //! Every pivot move runs this before the download resumes against the new root,
 //! so the flat state is never more than one pivot behind the range requests.
 
-use std::{future::Future, sync::Arc};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use ethrex_common::{
     H256,
@@ -44,6 +44,11 @@ use crate::{
 ///
 /// [EIP-7928]: https://eips.ethereum.org/EIPS/eip-7928
 pub const MAX_CATCH_UP_BLOCKS: u64 = 3533 * 32;
+
+/// How often and how long a catch-up waits for a peer it can ask, all blocks together. All may be busy or
+/// have just left, and without this the whole partial state would be discarded at once.
+const PEER_WAITS: u32 = 10;
+const PEER_WAIT: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2_000 });
 
 /// Whether rolling the flat state from `from` to `to` would span more blocks
 /// than peers are required to retain access lists for.
@@ -130,6 +135,7 @@ where
         "snap/2 catch-up: rolling flat state forward"
     );
 
+    let mut peer_waits = 0u32;
     for batch in headers.chunks(BAL_REQUEST_BATCH_SIZE) {
         let mut applied = 0usize;
         // Failures since the last block that applied. Every failure concerns the
@@ -155,6 +161,11 @@ where
                     // Every peer not yet tried for this block has been. Ask the
                     // tried ones again, until the retry cap below settles it.
                     None if !tried.is_empty() => tried.clear(),
+                    None if peer_waits < PEER_WAITS => {
+                        peer_waits += 1;
+                        debug!(peer_waits, "No peer to ask for block access lists, waiting");
+                        tokio::time::sleep(PEER_WAIT).await;
+                    }
                     None => {
                         diagnostics.write().await.snap2_peer_failures += 1;
                         return Err(SyncError::Snap2CatchUpStalled(
@@ -327,7 +338,6 @@ mod tests {
         collections::HashMap,
         net::{IpAddr, Ipv4Addr},
         sync::Mutex,
-        time::Duration,
     };
 
     use ethrex_common::{
@@ -678,7 +688,68 @@ mod tests {
                     );
                     assert_eq!(asked.len(), BAL_MAX_RETRIES_PER_BLOCK as usize);
                     assert_eq!(diagnostics.snap2_blocks_replayed, 0);
+                } else {
+                    // Alone, its next answer begins with right lists again.
+                    result.expect("the rest comes with the second answer");
+                    assert_eq!(asked, vec![bad.node_id(); 2]);
+                    assert_eq!(diagnostics.snap2_blocks_replayed, 3);
+                    assert_eq!(diagnostics.snap2_validation_failures, 1);
                 }
+            }
+        }
+    }
+
+    /// Without a peer to ask, the catch-up SHALL wait for one for a limited time before it gives up and the
+    /// partial state is discarded.
+    #[tokio::test]
+    async fn a_catch_up_waits_for_a_peer() {
+        for arrives in [true, false] {
+            let store = Store::new("memory", EngineType::InMemory).expect("in-memory store");
+            let (from, headers, bals) = chain(&store, 3).await;
+            let to = headers.last().expect("chain").clone();
+            let full = node(1);
+            let table = table_with(&store, std::slice::from_ref(&full)).await;
+            let script = HashMap::from([(full.node_id(), Answer::Serve)]);
+            let (_dir, flat) = flat_state();
+            let (cursor, diagnostics) = (DownloadCursor::new(1), diagnostics());
+            let asked = Mutex::new(Vec::new());
+            let requests = std::sync::atomic::AtomicU32::new(0);
+
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                catch_up_via(
+                    &store,
+                    &table,
+                    |pending, exclude| {
+                        let request = requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        // The last one that is still waited for.
+                        let there = arrives && request >= PEER_WAITS;
+                        let answer =
+                            scripted_request(&table, &script, &bals, &asked, pending, exclude);
+                        async move { if there { answer.await } else { Ok(None) } }
+                    },
+                    &flat,
+                    &cursor,
+                    &from,
+                    &to,
+                    &diagnostics,
+                ),
+            )
+            .await
+            .expect("the wait is limited");
+
+            assert_eq!(
+                requests.load(std::sync::atomic::Ordering::Relaxed),
+                PEER_WAITS + 1
+            );
+            if arrives {
+                result.expect("the peer has the lists");
+                assert_eq!(diagnostics.read().await.snap2_blocks_replayed, 3);
+            } else {
+                assert!(
+                    matches!(result, Err(SyncError::Snap2CatchUpStalled(1, _))),
+                    "{result:?}"
+                );
             }
         }
     }
