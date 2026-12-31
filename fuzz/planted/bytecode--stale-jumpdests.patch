@@ -1,0 +1,21 @@
+Planted bug for the bytecode fuzz target (see .github/workflows/pr-daily_fuzz.yaml).
+Recycles an initcode buffer without clearing its jump-destination bitmap, so a jump to
+where the previous initcode had a `JUMPDEST` is taken. The scheduled job applies this and
+requires a short fuzz run to crash here; pull requests only check that it still applies.
+
+Expect: src/bytecode.rs
+Expect: Bytecode check failed:
+
+diff --git a/crates/common/types/account.rs b/crates/common/types/account.rs
+index 9f3cd23766..74e4330748 100644
+--- a/crates/common/types/account.rs
++++ b/crates/common/types/account.rs
+@@ -105,7 +105,7 @@ fn zeroed_bitmap_in(scratch: Option<Arc<[u8]>>, len: usize) -> Arc<[u8]> {
+                 // All of it, not just the first `len` bytes. JUMP trusts the bitmap alone, so
+                 // a bit left past the end of the code would make a jump there valid; and the
+                 // per-opcode scan only writes the bytes that hold a jump destination.
+-                bits.fill(0);
++                let _ = &bits;
+                 return bitmap;
+             }
+             0

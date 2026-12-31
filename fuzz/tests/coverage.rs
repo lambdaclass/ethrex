@@ -682,3 +682,25 @@ mod rpc {
         assert_eq!(named, TX_TYPES.iter().copied().collect());
     }
 }
+
+/// The bytecode seeds pass the target's checks and reach what it is for: jump destinations,
+/// ones hidden in a `PUSH` immediate, and a recycled buffer with a bit to clear.
+#[test]
+fn bytecode_seeds_reach_every_case() {
+    use ethrex_fuzz::bytecode::{BytecodeOutcome, bytecode};
+    let mut reached = BytecodeOutcome::default();
+    for (name, seed) in named_seeds("bytecode") {
+        let outcome = bytecode(&seed).unwrap_or_else(|| panic!("bytecode seed {name} is empty"));
+        reached.jumpdest |= outcome.jumpdest;
+        reached.hidden_jumpdest |= outcome.hidden_jumpdest;
+        reached.stale_bit |= outcome.stale_bit;
+    }
+    assert_eq!(
+        reached,
+        BytecodeOutcome {
+            jumpdest: true,
+            hidden_jumpdest: true,
+            stale_bit: true
+        }
+    );
+}

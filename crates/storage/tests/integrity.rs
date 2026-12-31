@@ -1022,6 +1022,46 @@ async fn replay_gap_needs_bodies() {
     );
 }
 
+/// History checksums are computed eight bytes at a time. One changed bit must be found wherever it
+/// falls in such a group, and in the bytes left over after the last one.
+#[cfg(feature = "ethrexdb")]
+#[tokio::test]
+async fn a_flipped_bit_in_any_byte_of_a_history_record_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let header = {
+        let store = build_store_with(EngineType::EthrexDbPureRust, path, 3, false).await;
+        let header = store.get_block_header(2).unwrap().unwrap().encode_to_vec();
+        store.shutdown().await.unwrap();
+        header
+    };
+    let is_sound = || {
+        ethrex_storage::integrity::check_history_read_only(dir.path(), &opts())
+            .is_ok_and(|report| report.is_consistent())
+    };
+    assert!(is_sound());
+    let segment = dir.path().join("chain_history/seg-000000.dat");
+    let intact = std::fs::read(&segment).unwrap();
+    let start = intact
+        .windows(header.len())
+        .position(|window| window == header)
+        .expect("the header of block 2 in the first segment");
+    // A whole group and one byte more at the start, and a group and the left-over bytes at the end.
+    let end = start + header.len();
+    for (at, bit) in (start..start + 9).chain(end - 15..end).zip((0..8).cycle()) {
+        let mut damaged = intact.clone();
+        damaged[at] ^= 1 << bit;
+        std::fs::write(&segment, &damaged).unwrap();
+        assert!(
+            !is_sound(),
+            "bit {bit} of byte {} is not checked",
+            at - start
+        );
+    }
+    std::fs::write(&segment, &intact).unwrap();
+    assert!(is_sound());
+}
+
 /// The state is that of genesis, so block 1 is executed again on start, also if it changes nothing. Its
 /// state root is the same, and does not hide a wrong body.
 #[cfg(feature = "ethrexdb")]

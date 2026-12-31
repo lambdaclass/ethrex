@@ -160,6 +160,7 @@ requires = [
     "eth_config_seed_reports_the_announced_fork_id",
     "read_only_methods_leave_the_state_unchanged",
     "raw_transaction_seeds_cover_every_type",
+    "bytecode_seeds_reach_every_case",
 ]
 
 [harness.miri-unsafe]
