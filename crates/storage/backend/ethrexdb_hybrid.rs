@@ -16802,9 +16802,10 @@ struct EthrexDbV2Session<'a> {
     spec_limits: SpecLimits,
     /// What is left of [`EAGER_V2_REHASH_SLOTS`].
     rehash_slots_left: usize,
-    /// Pre-materialized [`FlatBlockUpdate`] built in pure memory by [`Self::prepare_finish`]
-    /// while overlapping with Core-0 post-execution validation before `v2_commit_gate`.
-    prepared_update: Option<FlatBlockUpdate>,
+    /// Pre-materialized and indexed [`FlatBlockUpdate`] built in pure memory by
+    /// [`Self::prepare_finish`] while overlapping with Core-0 post-execution validation before
+    /// `v2_commit_gate`.
+    prepared_update: Option<ethrexdb::PreparedBlockUpdate>,
     io_mode: EthrexDbIoMode,
     ira_cold_recommended: Arc<std::sync::atomic::AtomicBool>,
     ira_prev_cache_misses: Arc<AtomicU64>,
@@ -17166,18 +17167,19 @@ impl InlineMerkleV2Session for EthrexDbV2Session<'_> {
 
     fn prepare_finish(&mut self) {
         if self.prepared_update.is_none() {
-            self.prepared_update = Some(self.build_flat_block_update());
+            let update = self.build_flat_block_update();
+            self.prepared_update = Some(self.session.prepare(update));
         }
     }
 
     fn finish(mut self: Box<Self>) -> Result<V2CommitOutput, StoreError> {
         self.fence_guard.verify_current()?;
-        let update = self
-            .prepared_update
-            .take()
-            .unwrap_or_else(|| self.build_flat_block_update());
+        self.prepare_finish();
+        let Some(update) = self.prepared_update.take() else {
+            return Err(StoreError::Custom("block commit was not prepared".into()));
+        };
 
-        let receipt = self.session.finish(update).map_err(map_db_err);
+        let receipt = self.session.finish_prepared(update).map_err(map_db_err);
         note_commit_result(&self.overlay_budget_exhausted, &receipt);
         let receipt = receipt?;
 
