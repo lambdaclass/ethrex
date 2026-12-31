@@ -101,6 +101,7 @@ pub mod reorg_marker;
 #[cfg(feature = "ethrexdb")]
 pub mod repack;
 pub mod rlp;
+pub mod slot_hashes;
 pub mod speculative_block;
 pub mod store;
 pub mod trie;

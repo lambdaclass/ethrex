@@ -577,6 +577,11 @@ pub trait StorageBackend: Debug + Send + Sync {
         None
     }
 
+    /// Shared pure storage-key digests, when the backend uses them.
+    fn slot_hashes(&self) -> Option<&Arc<crate::slot_hashes::SlotHashes>> {
+        None
+    }
+
     /// Returns `true` iff this backend runs Format v2 Unified Inline-Merkle (eliminating
     /// `ACCOUNT_TRIE_NODES` and `STORAGE_TRIE_NODES`, computing Yellow Paper roots directly via
     /// `commit_flat_v2_block`).
