@@ -241,6 +241,22 @@ pub(crate) fn validate_l2_storage_backend_and_datadir(
     Ok(())
 }
 
+/// Take the lock of a datadir that keeps files, before any of its databases is opened.
+///
+/// Its layout and version are checked again under the lock. Another process can have upgraded the
+/// database since the check that came before anything was created.
+pub(crate) fn lock_l2_datadir(
+    datadir: &Path,
+) -> eyre::Result<Option<crate::labs_self_heal::DatadirLock>> {
+    // The SQL rollup store keeps files also next to a chain in memory.
+    if !cfg!(feature = "l2-sql") && crate::utils::is_memory_datadir(datadir) {
+        return Ok(None);
+    }
+    let lock = crate::labs_self_heal::DatadirLock::try_acquire(datadir)?;
+    crate::cli::validate_l2_datadir_layout(datadir, "L2")?;
+    Ok(Some(lock))
+}
+
 /// Whether to use an L2 journal, and if so whether it can be created. Creation is explicit: later
 /// starts find the file, or require it if `mode` is `existing`.
 ///
@@ -363,11 +379,7 @@ pub async fn init_l2(
         &journal,
     )?;
     init_datadir(&opts.node_opts.datadir);
-    let _datadir_lock = if cfg!(feature = "l2-sql") || !crate::utils::is_memory_datadir(&datadir) {
-        Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
-    } else {
-        None
-    };
+    let _datadir_lock = lock_l2_datadir(&datadir)?;
 
     let rollup_store_dir = datadir.join("rollup_store");
 
@@ -736,11 +748,7 @@ pub async fn init_native_rollup_l2(
     )?;
     check_rollup_store_outlives_a_restart(&datadir, ROLLUP_STORE_ENGINE)?;
     init_datadir(&opts.node_opts.datadir);
-    let _datadir_lock = if cfg!(feature = "l2-sql") || !crate::utils::is_memory_datadir(&datadir) {
-        Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
-    } else {
-        None
-    };
+    let _datadir_lock = lock_l2_datadir(&datadir)?;
 
     let network = get_network(&opts.node_opts);
     let genesis = network.get_genesis()?;
@@ -959,6 +967,32 @@ mod tests {
     use ethrex_storage::EngineType;
     use secp256k1::SecretKey;
     use serde_json::{Value, json};
+
+    /// Another process can upgrade the database after the first check of a command, and before it has
+    /// the lock.
+    #[test]
+    fn the_version_is_checked_under_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let known = ethrex_storage::ETHREXDB_STORE_SCHEMA_VERSION;
+        let set_version = |version: u64| {
+            let content = format!("{{\"schema_version\":{version}}}");
+            std::fs::write(dir.path().join("metadata.json"), content).unwrap();
+        };
+        let validate = || validate_l2_storage_backend_and_datadir(None, Some(dir.path()), "L2");
+        std::fs::write(dir.path().join("ethrexdb.dat"), b"state").unwrap();
+        set_version(known);
+        validate().unwrap();
+        drop(lock_l2_datadir(dir.path()).unwrap().expect("a lock"));
+
+        validate().unwrap();
+        set_version(known + 1);
+        let Err(err) = lock_l2_datadir(dir.path()) else {
+            panic!("a newer database was accepted");
+        };
+        assert!(err.to_string().contains("newer ethrex"), "{err}");
+        // The refusal gives the lock back.
+        crate::labs_self_heal::DatadirLock::try_acquire(dir.path()).unwrap();
+    }
 
     #[test]
     fn journal_selection_is_independent_of_the_initial_role() {
