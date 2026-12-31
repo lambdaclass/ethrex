@@ -1942,9 +1942,22 @@ pub async fn init_l1(
     let auto_reset_on_mismatch = storage_policy.auto_reset_on_mismatch;
     let auto_reset_on_corrupt = storage_policy.auto_reset_on_corrupt;
     let max_boot_failures = storage_policy.max_boot_failures;
+    // Building the genesis block hashes every account, which takes minutes for a large genesis,
+    // so its hash is taken from the storage metadata if this same genesis was started before.
+    let genesis_fingerprint = if is_memory_datadir(&datadir) {
+        None
+    } else {
+        genesis
+            .fingerprint()
+            .inspect_err(|err| warn!("Failed to compute the genesis fingerprint: {err}"))
+            .ok()
+    };
+    let expected_genesis_hash = genesis_fingerprint
+        .and_then(|fingerprint| crate::labs_self_heal::recorded_genesis_hash(&datadir, fingerprint))
+        .unwrap_or_else(|| genesis.get_block().hash());
     let expected_identity = crate::labs_self_heal::ExpectedDbIdentity {
         chain_id: genesis.config.chain_id,
-        genesis_hash: genesis.get_block().hash(),
+        genesis_hash: expected_genesis_hash,
         sync_mode: if opts.dev {
             "dev"
         } else if opts.syncmode == SyncMode::Full {
@@ -2334,6 +2347,7 @@ pub async fn init_l1(
         .get_canonical_block_hash(0)
         .await?
         .unwrap_or(expected_identity.genesis_hash);
+    info!("Genesis Block Hash: {actual_genesis_hash:x}");
     let validated_identity = crate::labs_self_heal::ExpectedDbIdentity {
         genesis_hash: actual_genesis_hash,
         sync_mode: crate::labs_self_heal::sync_mode_to_record(
@@ -2352,6 +2366,13 @@ pub async fn init_l1(
             requested_epoch.as_deref(),
             &validated_identity,
         )?;
+        if let Some(fingerprint) = genesis_fingerprint {
+            crate::labs_self_heal::record_genesis_fingerprint(
+                lock,
+                expected_genesis_hash,
+                fingerprint,
+            )?;
+        }
     }
 
     let out_of_band_genesis = actual_genesis_hash != expected_identity.genesis_hash;
