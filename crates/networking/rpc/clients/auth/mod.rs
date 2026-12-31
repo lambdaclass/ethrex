@@ -109,12 +109,7 @@ impl EngineClient {
                 .map_err(ForkChoiceUpdatedError::SerdeJSONError)
                 .map_err(EngineClientError::from),
             RpcResponse::Error(error_response) => {
-                let error_message = if let Some(data) = error_response.error.data {
-                    format!("{}: {:?}", error_response.error.message, data)
-                } else {
-                    error_response.error.message
-                };
-                Err(ForkChoiceUpdatedError::RPCError(error_message).into())
+                Err(ForkChoiceUpdatedError::from(error_response.error).into())
             }
         }
     }
@@ -138,12 +133,7 @@ impl EngineClient {
                 .map_err(ForkChoiceUpdatedError::SerdeJSONError)
                 .map_err(EngineClientError::from),
             RpcResponse::Error(error_response) => {
-                let error_message = if let Some(data) = error_response.error.data {
-                    format!("{}: {:?}", error_response.error.message, data)
-                } else {
-                    error_response.error.message
-                };
-                Err(ForkChoiceUpdatedError::RPCError(error_message).into())
+                Err(ForkChoiceUpdatedError::from(error_response.error).into())
             }
         }
     }

@@ -295,7 +295,7 @@ async fn trace_call_applies_block_overrides_nested_in_config() {
 /// PUSH1 0x2a, PUSH1 0x00, MSTORE, PUSH1 0x20, PUSH1 0x00, RETURN — returns 42.
 const RETURN_42: &str = "0x602a60005260206000f3";
 
-/// `debug_traceCall` with the callTracer (ethrex's default) must emit geth's call
+/// `debug_traceCall` with the callTracer must emit geth's call
 /// frame for the overridden callee. Coverage for the arm the branch's other tests
 /// don't reach; `debug_traceCall` shipped with no callTracer test at all.
 #[tokio::test]
