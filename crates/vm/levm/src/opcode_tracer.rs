@@ -75,16 +75,17 @@ pub struct LevmOpcodeTracer {
     /// Per contract, every storage slot touched by an SLOAD/SSTORE so far in this
     /// transaction, with the most recent value observed. Each SLOAD/SSTORE step has a
     /// snapshot of the map of its contract under its `storage` field, so slots add up
-    /// over the calls into a contract and never mix with those of another one.
+    /// over the calls into a contract and never mix with those of another one. What a frame
+    /// accessed stays here when that frame reverts later, as in geth.
     /// Shared with the steps that have it: a step that leaves the map as it was
     /// takes another reference, and only a step that changes it copies the map.
     ///
     /// `None` when the tracer is disabled — no heap allocation, no `Arc` refcount
     /// bounce in `checkpoint()` / `rollback()` / `drop()`.
     pub cumulative_storage: Option<Arc<BTreeMap<Address, ContractStorage>>>,
-    /// The contract of the step in progress and its map before that step, if it changed. An
-    /// SLOAD or SSTORE that halts its frame did not access the slot.
-    storage_undo: Option<(Address, Option<ContractStorage>)>,
+    /// The slot that the step in progress changed in the map, and its value before, `None` if
+    /// it was not there. An SLOAD or SSTORE that halts its frame did not access the slot.
+    storage_undo: Option<(Address, H256, Option<H256>)>,
     /// Set by the handler of bytes that are no opcode at the fork of the block.
     pub(crate) undefined_opcode: bool,
 }
@@ -161,9 +162,11 @@ impl LevmOpcodeTracer {
         // the limit cap. Lazily initializes the map on the first storage-touching step.
         if let Some((contract, key, value)) = storage_kv {
             let contracts = self.cumulative_storage.get_or_insert_with(Arc::default);
-            let before = contracts.get(&contract);
-            if before.and_then(|slots| slots.get(&key)) != Some(&value) {
-                self.storage_undo = Some((contract, before.cloned()));
+            let before = contracts.get(&contract).and_then(|slots| slots.get(&key));
+            if before != Some(&value) {
+                // Only the slot is kept for the undo: another reference to the map would make
+                // every change copy it, also when no step holds it any more.
+                self.storage_undo = Some((contract, key, before.copied()));
                 let slots = Arc::make_mut(contracts).entry(contract).or_default();
                 Arc::make_mut(slots).insert(key, value);
             }
@@ -276,9 +279,9 @@ impl LevmOpcodeTracer {
     /// actual gas cost, the post-execution refund counter, and any step-level
     /// error string. Called immediately after the opcode handler returns.
     ///
-    /// `refund_after` matches geth's structLogger timing: the refund counter
-    /// shown on an opcode's step is the value *after* the opcode's gas+refund
-    /// accounting has been applied. For opcodes that don't mutate the refund
+    /// `refund_after` is for EIP-3155 traces, where the refund counter of a step is the
+    /// value *after* the opcode's gas+refund accounting has been applied. `debug_trace*`
+    /// gives the one before, which `pre_step_capture` recorded. For opcodes that don't mutate the refund
     /// counter (every opcode except SSTORE and pre-London SELFDESTRUCT) this is
     /// a no-op since the captured pre-op refund already equals the post-op one.
     ///
@@ -287,7 +290,8 @@ impl LevmOpcodeTracer {
     /// updating `last_step_index`, so this still patches the correct parent entry.
     ///
     /// `halted` says that the opcode halted its frame exceptionally. It did not access its slot
-    /// then, so neither this step nor later ones show it.
+    /// then, so later steps do not show it. This step keeps the snapshot with the slot it tried,
+    /// for EIP-3155 traces.
     pub fn finalize_step(
         &mut self,
         gas_cost: u64,
@@ -298,13 +302,14 @@ impl LevmOpcodeTracer {
         let undefined = std::mem::take(&mut self.undefined_opcode);
         let undo = self.storage_undo.take();
         if halted
-            && let Some((contract, before)) = undo
+            && let Some((contract, key, before)) = undo
             && let Some(contracts) = &mut self.cumulative_storage
+            && let Some(slots) = Arc::make_mut(contracts).get_mut(&contract)
         {
-            let contracts = Arc::make_mut(contracts);
+            let slots = Arc::make_mut(slots);
             match before {
-                Some(slots) => contracts.insert(contract, slots),
-                None => contracts.remove(&contract),
+                Some(value) => slots.insert(key, value),
+                None => slots.remove(&key),
             };
         }
         let Some(idx) = self.last_step_index.take() else {
@@ -316,9 +321,6 @@ impl LevmOpcodeTracer {
             log.halted = halted;
             // 0xfe is the one byte that is defined to be invalid.
             log.undefined = undefined && log.op != 0xfe;
-            if halted {
-                log.storage = None;
-            }
             log.error = error.map(str::to_owned);
         }
     }
@@ -518,8 +520,8 @@ mod tests {
         }
     }
 
-    /// The slots of two contracts SHALL NOT mix, and a step that halts its frame SHALL show no
-    /// storage and leave none behind for later steps.
+    /// The slots of two contracts SHALL NOT mix. A step that halts its frame SHALL have the slot
+    /// it tried, for EIP-3155 traces, and leave nothing behind for later steps.
     #[test]
     fn storage_is_kept_per_contract_and_without_halted_steps() {
         let mut tracer = LevmOpcodeTracer::new(OpcodeTracerConfig::default());
@@ -538,8 +540,8 @@ mod tests {
         let expected: [Option<&[(u64, u64)]>; 6] = [
             Some(&[(1, 10)]),
             Some(&[(1, 20)]),
-            None,
-            None,
+            Some(&[(1, 11)]),
+            Some(&[(1, 20), (9, 90)]),
             Some(&[(1, 10), (2, 12)]),
             Some(&[(1, 20), (2, 22)]),
         ];
@@ -548,6 +550,29 @@ mod tests {
                 pairs.map(|pairs| pairs.iter().map(|(k, v)| (slot(*k), slot(*v))).collect());
             assert_eq!(step.storage.as_deref().cloned(), pairs, "step {index}");
         }
+    }
+
+    /// Past the `limit` cap no step holds the map, so a new slot SHALL NOT copy it: a trace of
+    /// many slots would take time in the square of their number.
+    #[test]
+    fn slots_past_the_limit_do_not_copy_the_map() {
+        let mut tracer = LevmOpcodeTracer::new(OpcodeTracerConfig {
+            limit: 1,
+            ..Default::default()
+        });
+        let step = |tracer: &mut LevmOpcodeTracer, n| {
+            capture(tracer, 0x54, Some((slot(n), slot(n))));
+            tracer.finalize_step(100, 0, None, false);
+        };
+        // The first is kept, and the second copies the map that the first one holds.
+        step(&mut tracer, 1);
+        step(&mut tracer, 2);
+        let map: *const _ = slots(&tracer);
+        for n in 3..100 {
+            step(&mut tracer, n);
+            assert!(std::ptr::eq(map, slots(&tracer)), "slot {n}");
+        }
+        assert_eq!(slots(&tracer).len(), 99);
     }
 
     /// A step past the `limit` cap SHALL still update the map later steps embed.

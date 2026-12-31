@@ -489,6 +489,20 @@ fn opcode_name_or_fallback(byte: u8) -> String {
         .unwrap_or_else(|| undefined_opcode_name(byte))
 }
 
+/// The opcodes of EIP-8141, which [`opcode_name`] leaves out: EIP-3155 traces are compared with
+/// those of clients that do not have them.
+fn frame_opcode_name(byte: u8) -> Option<&'static str> {
+    Some(match byte {
+        0xAA => "APPROVE",
+        0xB0 => "TXPARAM",
+        0xB1 => "FRAMEDATALOAD",
+        0xB2 => "FRAMEDATACOPY",
+        0xB3 => "FRAMEPARAM",
+        0xB4 => "SIGPARAM",
+        _ => return None,
+    })
+}
+
 fn undefined_opcode_name(byte: u8) -> String {
     format!("opcode {byte:#x} not defined")
 }
@@ -560,6 +574,8 @@ impl serde::Serialize for StructLoggerStep<'_> {
         // op: string mnemonic, matching geth's wire output (NOT EIP-3155's numeric form).
         let name = if step.undefined {
             undefined_opcode_name(step.op)
+        } else if let Some(name) = frame_opcode_name(step.op) {
+            name.to_owned()
         } else {
             opcode_name_or_fallback(step.op)
         };
@@ -605,7 +621,10 @@ impl serde::Serialize for StructLoggerStep<'_> {
         {
             map.serialize_entry("memory", mem)?;
         }
-        if let Some(storage) = &step.storage {
+        // A step that halted did not access its slot.
+        if let Some(storage) = &step.storage
+            && !step.halted
+        {
             struct Wrap<'a>(&'a BTreeMap<H256, H256>);
             impl serde::Serialize for Wrap<'_> {
                 fn serialize<S: serde::Serializer>(
@@ -784,6 +803,35 @@ mod opcode_step_wire_tests {
             memory: None,
             storage,
             error: None,
+        }
+    }
+
+    /// A step that halted SHALL have no storage and no cost in a struct log, and keep both in an
+    /// EIP-3155 trace. The opcodes of EIP-8141 SHALL have their names where they are defined.
+    #[test]
+    fn halted_and_frame_opcode_steps() {
+        let slots = Arc::new(BTreeMap::from([(H256::zero(), H256::repeat_byte(1))]));
+        let json = |step: &OpcodeStep| {
+            let emit = StructLoggerEmit::default();
+            (
+                serde_json::to_value(StructLoggerStep { step, emit }).unwrap(),
+                serde_json::to_value(Eip3155Step(step)).unwrap(),
+            )
+        };
+        let mut halted = step(0x55, Some(slots));
+        (halted.halted, halted.error) = (true, Some("Out Of Gas".to_owned()));
+        let (rpc, eip3155) = json(&halted);
+        assert!(rpc.get("storage").is_none() && rpc["gasCost"] == 0);
+        assert!(eip3155["storage"].is_object() && eip3155["gasCost"] == "0x64");
+
+        for (byte, name) in [(0xaa, "APPROVE"), (0xb0, "TXPARAM"), (0xb4, "SIGPARAM")] {
+            let mut frame = step(byte, None);
+            assert_eq!(json(&frame).0["op"], name);
+            frame.undefined = true;
+            assert_eq!(
+                json(&frame).0["op"],
+                format!("opcode {byte:#x} not defined")
+            );
         }
     }
 

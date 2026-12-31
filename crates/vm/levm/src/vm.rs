@@ -5704,9 +5704,8 @@ impl<'a> VM<'a> {
             .last_opcode_gas_cost
             .take()
             .unwrap_or_else(|| gas_before_op.saturating_sub(gas_after));
-        // refund-after-op matches geth's structLogger timing: for SSTORE and
-        // (pre-London) SELFDESTRUCT, the refund counter shown is the value
-        // *after* the opcode's accounting applied.
+        // For EIP-3155 traces: for SSTORE and (pre-London) SELFDESTRUCT, the refund
+        // counter *after* the opcode's accounting applied.
         let refund_after = self.substate.refunded_gas;
         let err_str = error.get().map(|e| e.to_string());
         // Not a REVERT that completes, which is no exceptional halt.
