@@ -55,7 +55,10 @@ pub enum StoreError {
         "Cannot migrate the database: its version is unavailable, which means it predates versioning and migrations. A full resync (removedb) is required."
     )]
     NotFoundDBVersion,
-    #[error("Incompatible DB Version: found v{found}, expected v{expected}")]
+    #[error(
+        "Incompatible DB Version: found v{found}, expected v{expected}{}",
+        advice_for_newer_database(*found, *expected)
+    )]
     IncompatibleDBVersion { found: u64, expected: u64 },
     #[error("Migration from v{from} to v{to} failed: {reason}")]
     MigrationFailed { from: u64, to: u64, reason: String },
@@ -111,5 +114,39 @@ impl StoreError {
                 | Self::OverlayBudgetExceeded { .. }
                 | Self::UnsealedCapacityReliefDeferred { .. }
         )
+    }
+}
+
+/// What to do about a database of a newer release. Every command that opens one shows it.
+fn advice_for_newer_database(found: u64, expected: u64) -> &'static str {
+    if found > expected {
+        ". A newer ethrex wrote this database, in a format that this version cannot read. Nothing was \
+         changed. Go back to the newer version and the node goes on without a new sync. To stay on \
+         this version, use a backup of the datadir from before the upgrade, or sync again in an \
+         empty datadir (`ethrex removedb` erases this one)"
+    } else {
+        ""
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_newer_database_comes_with_advice() {
+        let text =
+            |found, expected| StoreError::IncompatibleDBVersion { found, expected }.to_string();
+        let newer = text(6, 5);
+        for part in [
+            "found v6, expected v5",
+            "newer ethrex",
+            "Nothing was changed",
+            "backup",
+            "sync again",
+        ] {
+            assert!(newer.contains(part), "{part:?} is not in {newer:?}");
+        }
+        assert_eq!(text(0, 5), "Incompatible DB Version: found v0, expected v5");
     }
 }

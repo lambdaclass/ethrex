@@ -2687,6 +2687,10 @@ pub async fn check_db(
     opts: ethrex_storage::integrity::IntegrityOptions,
 ) -> eyre::Result<()> {
     if is_memory_datadir(datadir) || !has_valid_db(datadir) {
+        // One of a newer release is there, but not valid for this one.
+        if !is_memory_datadir(datadir) {
+            ethrex_storage::store::inspect_db_schema_version_read_only(datadir)?;
+        }
         return Err(eyre::eyre!("no ethrex database found at {datadir:?}"));
     }
     {
