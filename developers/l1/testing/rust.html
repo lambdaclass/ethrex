@@ -34,7 +34,7 @@
             const path_to_root = "../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../searchindex-b0df801f.js";
+            window.path_to_searchindex_js = "../../../searchindex-d3e4d47b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../../toc-6d9fa405.js"></script>
@@ -212,6 +212,7 @@ libFuzzer, with AddressSanitizer) in <code>fuzz/</code> at the repository root.<
 <tr><td><code>enr</code></td><td>a node record, raw or re-signed with a fixed key, or an <code>enode://</code>/<code>enr:</code> URL</td><td><code>NodeRecord::decode</code>, signature verification, <code>Node::from_enr</code>, the fork-id peer filter; a validly signed record must be the canonical encoding of its content</td></tr>
 <tr><td><code>rpc_request</code></td><td>a JSON-RPC body for the HTTP port or the Auth-RPC port (with and without the raw-JSON <code>engine_newPayload</code> path)</td><td>the node’s request handlers, dispatch and every method’s parameter parsing and handler, over an in-memory chain the node built and executed itself; Auth-RPC must always answer JSON</td></tr>
 <tr><td><code>raw_transaction</code></td><td>the bytes of <code>eth_sendRawTransaction</code></td><td>the RPC method, <code>SendRawTransactionRequest::decode_canonical</code> for every transaction type including the blob network form and EIP-7702 (which must be canonical), the blob bundle checks and <code>Blockchain::validate_transaction</code> (mempool admission)</td></tr>
+<tr><td><code>bytecode</code></td><td>two contract bytecodes</td><td><code>Code</code>: deployed, taken as a call target before and after its scan, and built as initcode in a recycled buffer; its padding and jump destinations must be those of the bytes, by an instruction-by-instruction scan</td></tr>
 </tbody>
 </table>
 </div>
