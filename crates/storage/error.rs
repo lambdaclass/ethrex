@@ -117,13 +117,13 @@ impl StoreError {
     }
 }
 
-/// What to do about a database of a newer release. Every command that opens one shows it.
+/// What to do about a database of a newer release. Every command that opens one shows it. Whether a new
+/// sync can replace it is not known here: an L2 cannot get its state again from peers.
 fn advice_for_newer_database(found: u64, expected: u64) -> &'static str {
     if found > expected {
-        ". A newer ethrex wrote this database, in a format that this version cannot read. Nothing was \
-         changed. Go back to the newer version and the node goes on without a new sync. To stay on \
-         this version, use a backup of the datadir from before the upgrade, or sync again in an \
-         empty datadir (`ethrex removedb` erases this one)"
+        ". A newer ethrex wrote this database, or it has a format that this version cannot read. \
+         Nothing was changed. Use the version that wrote it, which goes on where it stopped, or a \
+         backup of the datadir from before the upgrade"
     } else {
         ""
     }
@@ -143,10 +143,10 @@ mod tests {
             "newer ethrex",
             "Nothing was changed",
             "backup",
-            "sync again",
         ] {
             assert!(newer.contains(part), "{part:?} is not in {newer:?}");
         }
+        assert!(!newer.contains("removedb"), "an L2 cannot sync again");
         assert_eq!(text(0, 5), "Incompatible DB Version: found v0, expected v5");
     }
 }
