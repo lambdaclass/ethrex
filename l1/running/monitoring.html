@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-d3e4d47b.js";
+            window.path_to_searchindex_js = "../../searchindex-0bc1b8c1.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-6d9fa405.js"></script>
@@ -273,13 +273,12 @@ docker compose -f docker-compose-metrics.yaml -f docker-compose-metrics-l1.overr
 </table>
 </div>
 <h3 id="limiting-reorg-depth"><a class="header" href="#limiting-reorg-depth">Limiting reorg depth</a></h3>
-<p>The default ceiling is physical: how far back the node can reconstruct state
-(layer-cache retention plus journal reach), bounded only indirectly by finality
-because finality advances prune the journal. To restrict it further, pass
-<code>--max-reorg-depth &lt;N&gt;</code> when starting ethrex; reorgs deeper than <code>N</code> are rejected
-with <code>-38006 TooDeepReorg</code>. WARNING: <code>--max-reorg-depth 0</code> rejects EVERY reorg —
-including routine 1-2 block reorgs on a healthy network — it does not restore the
-old 128-block cap.</p>
+<p>ethrex aims to keep the last 128 blocks reversible. The exact depth is how far back the
+node can still go: a little more while a checkpoint is pending, and less if recent blocks
+take too much memory. It rejects a deeper reorg with <code>-38006 TooDeepReorg</code> and keeps its
+head. <code>--max-reorg-depth &lt;N&gt;</code> is an additional cap; it cannot make the node go further back.
+WARNING: <code>--max-reorg-depth 0</code> rejects EVERY reorg, including routine 1-2 block reorgs
+on a healthy network.</p>
 <hr>
 <p>For manual setup or more details, see the <a href="https://prometheus.io/docs/introduction/overview/">Prometheus documentation</a> and <a href="https://grafana.com/docs/">Grafana documentation</a>.</p>
 
