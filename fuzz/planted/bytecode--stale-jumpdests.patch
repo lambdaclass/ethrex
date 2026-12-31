@@ -4,7 +4,7 @@ where the previous initcode had a `JUMPDEST` is taken. The scheduled job applies
 requires a short fuzz run to crash here; pull requests only check that it still applies.
 
 Expect: src/bytecode.rs
-Expect: Bytecode check failed:
+Expect: Bytecode check failed: initcode in a recycled buffer: jump destination
 
 diff --git a/crates/common/types/account.rs b/crates/common/types/account.rs
 index 9f3cd23766..74e4330748 100644

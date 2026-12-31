@@ -2,8 +2,13 @@
 //! alone, so both must match the bytes however the value was built, shared or recycled.
 
 use bytes::Bytes;
-use ethrex_common::types::{BYTECODE_PADDING, Code, InitcodeBuffer};
+use ethrex_common::types::{Code, InitcodeBuffer};
 use ethrex_crypto::{NativeCrypto, keccak::keccak_hash};
+
+/// The zero bytes LEVM needs after the code: a `PUSH32` as its last byte reads 32 of them, and
+/// the next instruction is the one after. Not the constant `Code` is built with, which could be
+/// wrong.
+const MIN_PADDING: usize = 33;
 
 /// What an input exercised, for the coverage test.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -43,12 +48,14 @@ fn check(what: &str, code: &Code, bytes: &[u8]) {
     );
     let (real, padding) = code.dispatch_buf().split_at(bytes.len());
     assert!(
-        real == bytes && padding.len() >= BYTECODE_PADDING && padding.iter().all(|&b| b == 0),
+        real == bytes && padding.len() >= MIN_PADDING && padding.iter().all(|&b| b == 0),
         "Bytecode check failed: {what}: padding"
     );
     let expected = jumpdests(bytes);
-    // Past the end too, where nothing is a jump destination.
-    for offset in 0..bytes.len() + 2 * 256 {
+    // Past the end too, where nothing is a jump destination: a recycled bitmap keeps its length,
+    // so all of it is checked.
+    let end = bytes.len().max(code.jumpdests().len() * 8) + 2 * 256;
+    for offset in 0..end {
         assert_eq!(
             code.is_valid_jumpdest(offset),
             expected.get(offset).copied().unwrap_or(false),

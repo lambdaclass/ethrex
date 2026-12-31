@@ -1035,11 +1035,8 @@ async fn a_flipped_bit_in_any_byte_of_a_history_record_is_found() {
         store.shutdown().await.unwrap();
         header
     };
-    let is_sound = || {
-        ethrex_storage::integrity::check_history_read_only(dir.path(), &opts())
-            .is_ok_and(|report| report.is_consistent())
-    };
-    assert!(is_sound());
+    let check = || ethrex_storage::integrity::check_history_read_only(dir.path(), &opts());
+    assert!(check().unwrap().is_consistent());
     let segment = dir.path().join("chain_history/seg-000000.dat");
     let intact = std::fs::read(&segment).unwrap();
     let start = intact
@@ -1052,14 +1049,17 @@ async fn a_flipped_bit_in_any_byte_of_a_history_record_is_found() {
         let mut damaged = intact.clone();
         damaged[at] ^= 1 << bit;
         std::fs::write(&segment, &damaged).unwrap();
+        // The checksum has to find it: the hash of the header would too, but not every record
+        // has one.
+        let found = check().map(|report| report.problems);
         assert!(
-            !is_sound(),
-            "bit {bit} of byte {} is not checked",
+            matches!(&found, Err(error) if error.to_string().contains("CRC32C mismatch")),
+            "the checksum misses bit {bit} of byte {}: {found:?}",
             at - start
         );
     }
     std::fs::write(&segment, &intact).unwrap();
-    assert!(is_sound());
+    assert!(check().unwrap().is_consistent());
 }
 
 /// The state is that of genesis, so block 1 is executed again on start, also if it changes nothing. Its

@@ -560,6 +560,11 @@ fn discovery_seeds(root: &Path, repo: &Path) {
         "shorter-second",
         &[&[224][..], &[0x5b; 70], &[0x60; 10]].concat(),
     );
+    // The only jump destination of the first is far past the end of the second.
+    bytecode.add(
+        "far-stale-bit",
+        &[&[253][..], &[0; 700], &[0x5b], &[0; 50], &[0x5b; 9]].concat(),
+    );
     bytecode.add(
         "delegation",
         &[&[0, 0xef, 0x01, 0x00][..], &[0x5b; 20]].concat(),
