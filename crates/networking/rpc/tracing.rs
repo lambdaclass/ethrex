@@ -126,8 +126,9 @@ impl TraceConfig {
     /// The options of the opcode tracer, from `tracerConfig` if it was asked for by name.
     fn opcode_tracer_config(&self) -> Result<OpcodeTracerConfig, RpcErr> {
         Ok(match (self.tracer, &self.tracer_config) {
+            (None, _) => self.opcode_config.clone(),
             (Some(_), Some(config)) => serde_json::from_value(config.clone())?,
-            _ => self.opcode_config.clone(),
+            (Some(_), None) => OpcodeTracerConfig::default(),
         })
     }
 
@@ -242,7 +243,7 @@ impl RpcHandler for TraceTransactionRequest {
             return Err(RpcErr::BadParams("Expected 1 or 2 params".to_owned()));
         };
         let mut trace_config: TraceConfig = if params.len() == 2 {
-            serde_json::from_str(params[1].get())?
+            serde_json::from_str::<Option<_>>(params[1].get())?.unwrap_or_default()
         } else {
             TraceConfig::default()
         };
@@ -491,7 +492,7 @@ impl RpcHandler for TraceBlockByNumberRequest {
             return Err(RpcErr::BadParams("Expected 1 or 2 params".to_owned()));
         };
         let mut trace_config: TraceConfig = if params.len() == 2 {
-            serde_json::from_str(params[1].get())?
+            serde_json::from_str::<Option<_>>(params[1].get())?.unwrap_or_default()
         } else {
             TraceConfig::default()
         };
@@ -560,7 +561,7 @@ impl RpcHandler for TraceBlockByHashRequest {
             return Err(RpcErr::BadParams("Expected 1 or 2 params".to_owned()));
         };
         let mut trace_config: TraceConfig = if params.len() == 2 {
-            serde_json::from_str(params[1].get())?
+            serde_json::from_str::<Option<_>>(params[1].get())?.unwrap_or_default()
         } else {
             TraceConfig::default()
         };
@@ -1509,9 +1510,30 @@ mod tests {
             parse(named).unwrap().opcode_tracer_config().unwrap().limit,
             3
         );
+        for config in [None, Some(Value::Null), Some(json!({}))] {
+            let mut named = options.clone();
+            named["tracer"] = json!("opcodeTracer");
+            if let Some(config) = config {
+                named["tracerConfig"] = config;
+            }
+            let config = parse(named).unwrap().opcode_tracer_config().unwrap();
+            assert!(!config.enable_memory && !config.disable_stack && config.limit == 0);
+        }
         let call = parse(json!({"tracer": "callTracer", "enableMemory": true})).unwrap();
         assert!(matches!(call.tracer(), TracerType::CallTracer));
         assert!(parse(json!({"tracer": "noSuchTracer"})).is_err());
+
+        // No config, and one that is null, are the same.
+        let null = crate::test_utils::raw_params(&Some(vec![json!(H256::zero()), Value::Null]));
+        let config = TraceTransactionRequest::parse(&null).unwrap().trace_config;
+        assert!(matches!(config.tracer(), TracerType::OpcodeTracer));
+        let config = TraceBlockByHashRequest::parse(&null).unwrap().trace_config;
+        assert!(matches!(config.tracer(), TracerType::OpcodeTracer));
+        let null = crate::test_utils::raw_params(&Some(vec![json!("0x1"), Value::Null]));
+        let config = TraceBlockByNumberRequest::parse(&null)
+            .unwrap()
+            .trace_config;
+        assert!(matches!(config.tracer(), TracerType::OpcodeTracer));
 
         // `debug_traceCall` takes the same options next to its own.
         let call: TraceCallConfig =
