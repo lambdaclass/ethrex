@@ -106,10 +106,13 @@ Never let two publishers use one address, and use an address without other data.
 another chain are refused. If `index.json` or `retired.json` disappeared, nothing is deleted for
 one grace period.
 
-[`publish.sh`](publish.sh) does a whole run: stop the node, pack and sign, start the node, publish.
-The node is down while packing, about 26 minutes for Mainnet. [`systemd/`](systemd) has a service,
-a timer for every 12 hours and an example of the settings file. Adjust the paths, copy the
-settings to `/etc/ethrex-snapshot.env` with mode 0600, and run
+[`publish.sh`](publish.sh) does a whole run: stop the node, repack its database into a copy, start
+the node, pack and sign the copy, publish. Always publish from a repacked database: its state file is
+in key order, which lets clients compute hashes instead of downloading them. Other databases can be
+packed and cloned too, but the download is larger. The node is down while repacking, about 40 minutes
+for a Mainnet database of 191 GB. The work directory needs room for the copy and the snapshot.
+[`systemd/`](systemd) has a service, a timer for every 12 hours and an example of the settings file.
+Adjust the paths, copy the settings to `/etc/ethrex-snapshot.env` with mode 0600, and run
 `systemctl enable --now ethrex-snapshot.timer`. The script needs `bash`, `flock` and the `ethrex`
 binary.
 

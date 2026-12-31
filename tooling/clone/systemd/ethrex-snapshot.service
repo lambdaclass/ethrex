@@ -1,6 +1,6 @@
 # Publish a signed snapshot of a node. See "Publishing on a schedule" in tooling/clone/README.md.
 [Unit]
-Description=Pack, sign and publish an ethrex snapshot
+Description=Repack, pack, sign and publish an ethrex snapshot
 Wants=network-online.target
 After=network-online.target
 
