@@ -19,7 +19,7 @@ Version 6 marks a compact database. It holds the same data as one of version 5 i
 | From an earlier release, all of the savings | Stop the node and run `ethrex repack-db <NEW_DATADIR>`, which writes a compact copy, or sync again. |
 
 > [!WARNING]
-> **There is no way back to an earlier release once a database is compact, and an upgraded node makes its database compact within minutes.** An earlier release then refuses to start, says that a newer ethrex wrote the database, and changes nothing in it. To go back, use a backup of the datadir from before the upgrade, or sync again in an empty datadir. If you may want to go back, make that backup before you upgrade.
+> **There is no way back to an earlier release once a database is compact, and an upgraded node makes its database compact within minutes.** An earlier release then refuses to start with an error and changes nothing in it. Recent ones say `Incompatible DB Version: found v6, expected v5`, v35.0.0 says `invalid persisted storage backend`. To go back, use a backup of the datadir from before the upgrade, or sync again in an empty datadir. If you may want to go back, make that backup before you upgrade.
 
 Databases with RocksDB files cannot be opened. That includes those of earlier releases with the state in EthrexDB and the chain history in RocksDB. An L1 node moves or deletes them at startup and does a [new sync](../running/configuration.md#upgrading-from-v34).
 
