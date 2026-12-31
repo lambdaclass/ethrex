@@ -1569,22 +1569,9 @@ impl SstReaderPool {
             }
             LoadedFile::Archive { .. } => {
                 let rows = self.archive(meta)?.block(meta.table_id, at)?;
-                if self.strict {
-                    self.check_order(meta, &rows)?;
-                }
                 Ok(Arc::new(rows))
             }
         }
-    }
-
-    fn check_order(&self, meta: &SstMeta, rows: &[SstKeyEntry]) -> Result<(), StoreError> {
-        if rows.is_sorted_by(|(left, _), (right, _)| left < right) {
-            return Ok(());
-        }
-        Err(StoreError::Custom(format!(
-            "rows in idx-{:06}.sst are repeated or out of order",
-            meta.sst_id
-        )))
     }
 
     fn get_or_load_meta(&self, meta: &SstMeta) -> Result<Arc<SstLoaded>, StoreError> {

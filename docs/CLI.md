@@ -15,6 +15,7 @@ Commands:
   export              Export blocks in the current chain into a file in rlp encoding
   compute-state-root  Compute the state root from a genesis file
   check-db            Check the database for consistency (run it on a stopped node)
+  repack-db           Write a smaller copy of the database to a new directory
   repl                Interactive REPL for Ethereum JSON-RPC
   doctor              Run read-only host, storage, and configuration health diagnostics
   fork                Zero-copy, cryptographically verified Ethereum fork & local simulator (drop-in Anvil replacement)

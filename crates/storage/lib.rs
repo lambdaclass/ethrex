@@ -126,24 +126,25 @@ pub use store::{
     CONSTRAINED_MEMORY_MAX_BYTES, CapacityReliefOutcome, DATADIR_LOCK_FILENAME,
     DB_COMMIT_THRESHOLD, DEFAULT_HISTORY_CACHE_BYTES, DatadirLayout, DatadirLock, DbIdentity,
     EngineType, EthrexDbConfig, EthrexDbIoBackend, FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES,
-    FLAT_STATE_CACHE_MIN_MEMORY_BYTES, FlatStateCacheBudget, HEADERS_PER_ARCHIVE, HistoryLockGuard, HostMemoryInfo,
-    InlineMerkleV2CapacityRelief, LockedManagedSlab, MAX_TRIE_NODE_RLP_BYTES, MigratingDbState,
-    PersistStats, PersistStatsSnapshot, PersistTelemetryHooks, SpeculativeCodeWarm,
-    SpeculativeCodeWarmOutcome, StateView, Store, StoreConfig, TrieReadContext,
-    TryStateViewOutcome, UpdateBatch, V2StartupReconcileOutcome, VerifiedAccountBatchItem,
-    VerifiedAccountLookup, VerifiedBatchOutcome, VerifiedNodeCache, VerifiedSlotBatchItem,
-    VerifiedSlotLookup, VerifiedStorageOwner, acquire_history_lock_guard, code_cache_size_for,
-    detected_memory_limit_bytes, encode_code, ethrexdb_flat_state_cache_budget_for,
-    flat_state_cache_budget_for, has_canonical_block_1_body_read_only, has_valid_db, hash_address,
-    hash_key, host_memory_info, inspect_datadir_layout, inspect_db_identity_read_only,
-    inspect_db_schema_version_read_only, inspect_history_identity_components_read_only,
-    inspect_history_identity_ignoring_schema_file, inspect_migrating_db_state,
-    is_rocksdb_artifact_filename, is_rocksdb_structural_remnant_error, mentions_exact_lock_path,
-    mentions_lock_status_text, read_chain_id_from_db, read_datadir_regular_file_safe,
-    thread_trie_root_wait_us, try_read_chain_id_from_db, validate_history_genesis_header_read_only,
-    validate_v2_reconcile_head_read_only, verify_datadir_child_no_symlink,
-    verify_dir_path_no_symlink, verify_ethrexdb_head_ancestry_at_latest_read_only,
-    verify_ethrexdb_head_ancestry_read_only, verify_pgo_seed_db_read_only,
+    FLAT_STATE_CACHE_MIN_MEMORY_BYTES, FlatStateCacheBudget, HEADERS_PER_ARCHIVE, HistoryLockGuard,
+    HostMemoryInfo, InlineMerkleV2CapacityRelief, LockedManagedSlab, MAX_TRIE_NODE_RLP_BYTES,
+    MigratingDbState, PersistStats, PersistStatsSnapshot, PersistTelemetryHooks,
+    SpeculativeCodeWarm, SpeculativeCodeWarmOutcome, StateView, Store, StoreConfig,
+    TrieReadContext, TryStateViewOutcome, UpdateBatch, V2StartupReconcileOutcome,
+    VerifiedAccountBatchItem, VerifiedAccountLookup, VerifiedBatchOutcome, VerifiedNodeCache,
+    VerifiedSlotBatchItem, VerifiedSlotLookup, VerifiedStorageOwner, acquire_history_lock_guard,
+    code_cache_size_for, detected_memory_limit_bytes, encode_code,
+    ethrexdb_flat_state_cache_budget_for, flat_state_cache_budget_for,
+    has_canonical_block_1_body_read_only, has_valid_db, hash_address, hash_key, host_memory_info,
+    inspect_datadir_layout, inspect_db_identity_read_only, inspect_db_schema_version_read_only,
+    inspect_history_identity_components_read_only, inspect_history_identity_ignoring_schema_file,
+    inspect_migrating_db_state, is_rocksdb_artifact_filename, is_rocksdb_structural_remnant_error,
+    mentions_exact_lock_path, mentions_lock_status_text, read_chain_id_from_db,
+    read_datadir_regular_file_safe, thread_trie_root_wait_us, try_read_chain_id_from_db,
+    validate_history_genesis_header_read_only, validate_v2_reconcile_head_read_only,
+    verify_datadir_child_no_symlink, verify_dir_path_no_symlink,
+    verify_ethrexdb_head_ancestry_at_latest_read_only, verify_ethrexdb_head_ancestry_read_only,
+    verify_pgo_seed_db_read_only,
 };
 pub use trie_handoff::{HandoffInsertOutcome, PrewarmedTrieHandoff, TrieHandoffOutcome};
 pub use witness_cache::{
@@ -838,24 +839,27 @@ pub fn is_ethrexdb_presence_filename(name: &str) -> bool {
 /// [`ETHREXDB_STORE_SCHEMA_VERSION`] instead.
 pub const STORE_SCHEMA_VERSION: u64 = 4;
 
-/// Schema version of EthrexDB hybrid datadirs, and the newest version this binary knows.
+/// Schema version of compact EthrexDB datadirs, and the newest version this binary knows.
 ///
-/// Their RocksDB companion holds no state trie, so a binary that only knows RocksDB must not
-/// open it. Releases before v35 compare `metadata.json` with their own [`STORE_SCHEMA_VERSION`]
-/// and refuse a newer one with `IncompatibleDBVersion`, so this version must stay above every
-/// RocksDB one.
+/// A compact datadir may have a state file with sparse Merkle anchors, a compressed bytecode file, and
+/// headers in compact files. Releases that do not know these formats compare `metadata.json` with
+/// their own newest version and refuse a newer one with `IncompatibleDBVersion`: they say that a newer
+/// ethrex wrote the database and leave it as it is. So the version has to be on disk before anything
+/// in a new format is (`migrations::mark_compact`), and there is no way back.
+///
+/// New datadirs have it from the start. One of [`ETHREXDB_FIRST_SCHEMA_VERSION`] opens as it is, keeps
+/// its version and stays usable for older releases until something in it becomes compact.
 ///
 /// # Raising it
 ///
-/// The hybrid backend opens this version and [`ETHREXDB_RC_LEGACY_SCHEMA_VERSION`], nothing else.
-/// Raising this constant alone makes it refuse the datadirs of the previous version: nothing
-/// migrates them, and nothing stamps the new version on data in the old format. Raise it when:
-/// - the hybrid format changes. Migrate the previous version and the release-candidate one, which
-///   holds the same data, before the new version is stamped.
-/// - `STORE_SCHEMA_VERSION` reaches it. The two are separate sequences that share `metadata.json`,
-///   so a number means a different format in each. Code that accepts a version must know the
-///   backend first: a RocksDB datadir is only valid up to `STORE_SCHEMA_VERSION`.
-pub const ETHREXDB_STORE_SCHEMA_VERSION: u64 = 5;
+/// - Every older version that still opens has to stay in `store::check_ethrexdb_schema_version`.
+/// - `STORE_SCHEMA_VERSION` is a separate sequence that shares `metadata.json`, so a number means a
+///   different format in each. Code that accepts a version must know the backend first: a RocksDB
+///   datadir is only valid up to `STORE_SCHEMA_VERSION`.
+pub const ETHREXDB_STORE_SCHEMA_VERSION: u64 = 6;
+
+/// Version of the EthrexDB datadirs before the compact ones, from v35.0.0 on.
+pub const ETHREXDB_FIRST_SCHEMA_VERSION: u64 = 5;
 
 /// Version the v35.0.0 release candidates stamped on hybrid datadirs, which was the RocksDB one.
 ///
@@ -864,13 +868,8 @@ pub const ETHREXDB_STORE_SCHEMA_VERSION: u64 = 5;
 pub const ETHREXDB_RC_LEGACY_SCHEMA_VERSION: u64 = 4;
 
 const _: () = assert!(
-    ETHREXDB_STORE_SCHEMA_VERSION > STORE_SCHEMA_VERSION,
+    ETHREXDB_FIRST_SCHEMA_VERSION > STORE_SCHEMA_VERSION,
     "a RocksDB-only binary must see an EthrexDB datadir as newer than itself"
-);
-
-const _: () = assert!(
-    ETHREXDB_STORE_SCHEMA_VERSION == 5,
-    "release-candidate datadirs hold version 5 data: migrate them and version 5 before stamping a newer version"
 );
 
 /// Name of the file storing the metadata about the database.

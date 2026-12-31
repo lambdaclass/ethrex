@@ -2,7 +2,24 @@
 
 Ethrex uses a versioning system to ensure we don't run on invalid data if we restart the node after a breaking change to the DB structure. This system consists of a `STORE_SCHEMA_VERSION` constant, defined in `crates/storage/lib.rs` that must be increased after any breaking change and that is checked every time we start the node.
 
-EthrexDB datadirs have their own version, `ETHREXDB_STORE_SCHEMA_VERSION`, now 5. It is higher than the 4 of RocksDB datadirs, so that a binary that only knows RocksDB, such as v34.0.0, refuses an EthrexDB datadir.
+EthrexDB datadirs have their own version, `ETHREXDB_STORE_SCHEMA_VERSION`, now 6. It is higher than the 4 of RocksDB datadirs, so that a binary that only knows RocksDB, such as v34.0.0, refuses an EthrexDB datadir. Version 5 opens too, see below.
+
+## Compact databases
+
+Version 6 marks a compact database. It holds the same data as one of version 5 in less space: a Mainnet database takes about 125 GiB instead of about 168. Nothing is dropped.
+
+- **State:** fuller pages, and stored Merkle hashes for 64 rows or more instead of 16 or 20. The other hashes are computed when they are needed.
+- **Bytecode:** compressed.
+- **Headers:** those older than the latest 1,024 blocks and finalized are in compact files (`chain_history/idx-*.sst`), with their numbers and hashes.
+
+| Datadir | What happens |
+| --- | --- |
+| New, or synced again | It is compact from the start. |
+| From an earlier release (version 5) | It opens as it is. A few minutes after the start the node moves the old headers to compact files, and block processing goes on meanwhile. The state and bytecode files keep their format. This saves about 7 GiB on Mainnet. |
+| From an earlier release, all of the savings | Stop the node and run `ethrex repack-db <NEW_DATADIR>`, which writes a compact copy, or sync again. |
+
+> [!WARNING]
+> **There is no way back to an earlier release once a database is compact, and an upgraded node makes its database compact within minutes.** An earlier release then refuses to start, says that a newer ethrex wrote the database, and changes nothing in it. To go back, use a backup of the datadir from before the upgrade, or sync again in an empty datadir. If you may want to go back, make that backup before you upgrade.
 
 Databases with RocksDB files cannot be opened. That includes those of earlier releases with the state in EthrexDB and the chain history in RocksDB. An L1 node moves or deletes them at startup and does a [new sync](../running/configuration.md#upgrading-from-v34).
 
@@ -11,10 +28,11 @@ Databases with RocksDB files cannot be opened. That includes those of earlier re
 The version is stored in `metadata.json` inside the datadir and compared with the version of the selected backend before the database is opened:
 
 - **Same version**: the node starts normally.
-- **Database newer than the binary**: the node refuses to start with an `Incompatible DB Version` error and leaves the database untouched. There is no downgrade path, but nothing needs to be erased: start an ethrex build that supports the database's schema version (the one that wrote it, or newer) and the node resumes where it left off. `ethrex removedb` is only needed if you intend to abandon the database and resync from scratch.
+- **Database newer than the binary**: the node refuses to start with an `Incompatible DB Version` error and leaves the database untouched. There is no downgrade path, but nothing needs to be erased: start an ethrex build that supports the database's schema version (the one that wrote it, or newer) and the node resumes where it left off. To stay on the older binary, use a backup from before the upgrade or sync again in an empty datadir. `ethrex removedb` is only needed if you intend to abandon the database and resync from scratch.
+- **Version 5**: the database opens and becomes version 6 when something in it becomes [compact](#compact-databases).
 - **No version file next to an existing database**: the database predates versioning and cannot be migrated; a resync (`ethrex removedb`) is required.
 
-The newer-database case is easy to reach when the same datadir is shared by binaries built from different branches (for example, an image built from `main` and one built from a devnet branch): the first newer binary that opens the datadir stamps its own version, and the older one then refuses to open it.
+The newer-database case is easy to reach when the same datadir is shared by binaries built from different branches (for example, an image built from `main` and one built from a devnet branch): the first newer binary that opens the datadir stamps its own version, at once or when it first writes a new format, and the older one then refuses to open it.
 
 ## Checking a database offline
 

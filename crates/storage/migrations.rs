@@ -10,8 +10,11 @@ use ethrex_rlp::encode::RLPEncode;
 use crate::api::tables::{RECEIPTS, RECEIPTS_V2, TRANSACTION_LOCATIONS};
 use crate::api::{StorageBackend, StorageWriteBatch};
 use crate::error::StoreError;
-use crate::store::receipt_key;
-use crate::{ETHREXDB_STORE_SCHEMA_VERSION, STORE_METADATA_FILENAME, STORE_SCHEMA_VERSION};
+use crate::store::{read_store_schema_version, receipt_key};
+use crate::{
+    ETHREXDB_FIRST_SCHEMA_VERSION, ETHREXDB_STORE_SCHEMA_VERSION, STORE_METADATA_FILENAME,
+    STORE_SCHEMA_VERSION,
+};
 
 use super::store::StoreMetadata;
 
@@ -133,7 +136,31 @@ pub fn run_pending_migrations(
 /// next hybrid open writes it again.
 #[cfg_attr(not(feature = "ethrexdb"), allow(dead_code))]
 pub(crate) fn stamp_ethrexdb_schema_version(db_path: &Path) -> Result<(), StoreError> {
-    write_metadata_version(db_path, ETHREXDB_STORE_SCHEMA_VERSION)
+    write_metadata_version(db_path, ETHREXDB_FIRST_SCHEMA_VERSION)
+}
+
+/// Marks the datadir at `db_path` as a compact one, so that releases that do not know the compact
+/// formats refuse it with a clear error instead of failing on a file.
+///
+/// Call it before anything in a compact format can be read there. A crash right after it leaves an
+/// old database that only this release and later ones open. A directory without `metadata.json` is no
+/// datadir of a [`Store`](crate::Store), and stays as it is.
+#[cfg_attr(not(feature = "ethrexdb"), allow(dead_code))]
+pub(crate) fn mark_compact(db_path: &Path) -> Result<(), StoreError> {
+    // Two callers would share the temporary file.
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    match read_store_schema_version(db_path)? {
+        Some(version) if version < ETHREXDB_STORE_SCHEMA_VERSION => {
+            write_metadata_version(db_path, ETHREXDB_STORE_SCHEMA_VERSION)?;
+            tracing::info!(
+                path = %db_path.display(),
+                "The database becomes compact. Older releases refuse to open it from now on: going back to one needs a new sync or a backup"
+            );
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Writes the schema version to metadata.json using write-to-temp-then-rename

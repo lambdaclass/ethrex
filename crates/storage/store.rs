@@ -4,8 +4,8 @@ use crate::backend::pure_rust_history::{
     CHAIN_HISTORY_SUBDIR, open_pure_rust_history_read_only_view,
 };
 use crate::{
-    ETHREXDB_RC_LEGACY_SCHEMA_VERSION, ETHREXDB_STORE_SCHEMA_VERSION, STORE_METADATA_FILENAME,
-    STORE_SCHEMA_VERSION,
+    ETHREXDB_FIRST_SCHEMA_VERSION, ETHREXDB_RC_LEGACY_SCHEMA_VERSION,
+    ETHREXDB_STORE_SCHEMA_VERSION, STORE_METADATA_FILENAME, STORE_SCHEMA_VERSION,
     api::{
         BulkAccountIter, BulkSlotIter, CanonicalCheckpointOutcome, CanonicalCheckpointRequest,
         FlatStateSlotOpener, InlineMerkleV2PreviewBranch, InlineMerkleV2Session,
@@ -12065,7 +12065,7 @@ impl Store {
                     crate::migrations::stamp_ethrexdb_schema_version(&db_path)?;
                     info!(
                         path = %db_path.display(),
-                        schema_version = engine_schema_version,
+                        schema_version = ETHREXDB_FIRST_SCHEMA_VERSION,
                         "Moved EthrexDB datadir to its own schema version; earlier RocksDB-only releases now refuse to open it"
                     );
                 }
@@ -20638,7 +20638,8 @@ impl Store {
         }
         self.backend.create_checkpoint(path.as_ref())?;
         let schema_version = if self.backend.is_inline_merkle_v2() {
-            ETHREXDB_STORE_SCHEMA_VERSION
+            // The copy has the formats of this one.
+            read_store_schema_version(&self.db_path)?.unwrap_or(ETHREXDB_STORE_SCHEMA_VERSION)
         } else {
             STORE_SCHEMA_VERSION
         };
@@ -27910,7 +27911,10 @@ pub fn check_schema_version(is_ethrexdb: bool, found: u64) -> Result<(), StoreEr
         check_ethrexdb_schema_version(
             found,
             ETHREXDB_STORE_SCHEMA_VERSION,
-            ETHREXDB_RC_LEGACY_SCHEMA_VERSION,
+            &[
+                ETHREXDB_FIRST_SCHEMA_VERSION,
+                ETHREXDB_RC_LEGACY_SCHEMA_VERSION,
+            ],
         )
     } else if (1..=STORE_SCHEMA_VERSION).contains(&found) {
         Ok(())
@@ -27924,7 +27928,7 @@ pub fn check_schema_version(is_ethrexdb: bool, found: u64) -> Result<(), StoreEr
     }
 }
 
-/// [`check_schema_version`] for EthrexDB: only `current` and `rc_legacy` open. The versions are
+/// [`check_schema_version`] for EthrexDB: only `current` and the `older` ones open. The versions are
 /// parameters so that tests can cover the next one.
 ///
 /// An older version is a `Custom` error on purpose. `IncompatibleDBVersion` with `found` below
@@ -27932,16 +27936,16 @@ pub fn check_schema_version(is_ethrexdb: bool, found: u64) -> Result<(), StoreEr
 pub fn check_ethrexdb_schema_version(
     found: u64,
     current: u64,
-    rc_legacy: u64,
+    older: &[u64],
 ) -> Result<(), StoreError> {
-    if found == current || found == rc_legacy {
+    if found == current || older.contains(&found) {
         Ok(())
     } else if found == 0 || found > current {
         Err(StoreError::IncompatibleDBVersion {
             found,
             expected: current,
         })
-    } else if found < rc_legacy {
+    } else if older.iter().all(|older| found < *older) {
         Err(StoreError::Custom(format!(
             "cannot migrate legacy RocksDB schema v{found} directly into EthrexDB hybrid backend; start with a fresh EthrexDB datadir"
         )))
@@ -32287,7 +32291,7 @@ pub fn verify_pgo_seed_db_read_only(
         )));
     }
     match read_store_schema_version(path)? {
-        Some(version) if version == ETHREXDB_STORE_SCHEMA_VERSION => {}
+        Some(version) if check_schema_version(true, version).is_ok() => {}
         other => {
             return Err(StoreError::Custom(format!(
                 "PGO seed DB schema version {other:?} != expected {ETHREXDB_STORE_SCHEMA_VERSION}"
@@ -36919,21 +36923,20 @@ mod schema_version_guard_tests {
     }
 
     #[test]
-    fn ethrexdb_opens_only_its_own_version_and_the_release_candidate_one() {
-        // (found, current, opens). The release candidates stamped 4, now and after any bump.
+    fn ethrexdb_opens_only_the_versions_it_knows() {
+        // (found, current, opens). Version 5 and the 4 of the release candidates stay readable.
         for (found, current, opens) in [
-            (0, 5, false),
-            (3, 5, false),
-            (4, 5, true),
-            (5, 5, true),
-            (6, 5, false),
-            // After a bump, version 5 needs a migration: it must not open as if it were 6.
+            (0, 6, false),
+            (3, 6, false),
             (4, 6, true),
-            (5, 6, false),
+            (5, 6, true),
             (6, 6, true),
             (7, 6, false),
+            // After a bump, version 6 needs a place in the list: it must not open as if it were 7.
+            (6, 7, false),
+            (7, 7, true),
         ] {
-            let result = check_ethrexdb_schema_version(found, current, 4);
+            let result = check_ethrexdb_schema_version(found, current, &[5, 4]);
             assert_eq!(result.is_ok(), opens, "v{found} with current v{current}");
             // An intact older datadir must not look like one that is safe to reset.
             if let Err(StoreError::IncompatibleDBVersion { found, expected }) = result {
@@ -37104,14 +37107,14 @@ mod ethrexdb_schema_version_tests {
     async fn new_datadirs_get_the_version_of_their_backend() {
         let dir = tempfile::tempdir().unwrap();
         create(dir.path(), EngineType::EthrexDbHybrid).await;
-        assert_eq!(version(dir.path()), 5);
+        assert_eq!(version(dir.path()), 6);
         let store = open(dir.path(), EngineType::EthrexDbHybrid).await;
         assert_holds_genesis(&store).await;
-        assert_eq!(version(dir.path()), 5);
+        assert_eq!(version(dir.path()), 6);
 
         let dir = tempfile::tempdir().unwrap();
         create(dir.path(), EngineType::EthrexDbPureRust).await;
-        assert_eq!(version(dir.path()), 5);
+        assert_eq!(version(dir.path()), 6);
     }
 
     #[tokio::test]
@@ -37146,7 +37149,7 @@ mod ethrexdb_schema_version_tests {
     async fn ethrexdb_refuses_unknown_versions() {
         let dir = tempfile::tempdir().unwrap();
         create(dir.path(), EngineType::EthrexDbHybrid).await;
-        for unknown in [0, 3, 6] {
+        for unknown in [0, 3, 7] {
             set_version(dir.path(), unknown);
             let expected = check_schema_version(true, unknown).unwrap_err().to_string();
             for result in [
@@ -37160,23 +37163,31 @@ mod ethrexdb_schema_version_tests {
             }
             assert_eq!(version(dir.path()), unknown, "the version was rewritten");
         }
-        assert_refused_as_newer(Store::new(dir.path(), EngineType::EthrexDbHybrid), 6, 5);
+        assert_refused_as_newer(Store::new(dir.path(), EngineType::EthrexDbHybrid), 7, 6);
 
-        // Control: the refusals changed nothing.
-        set_version(dir.path(), 5);
-        let store = open(dir.path(), EngineType::EthrexDbHybrid).await;
-        assert_holds_genesis(&store).await;
+        // Control: the refusals changed nothing, and both versions open. Neither becomes the other: 5 also
+        // means that older releases can open it.
+        for known in [6, 5] {
+            set_version(dir.path(), known);
+            let store = open(dir.path(), EngineType::EthrexDbHybrid).await;
+            assert_holds_genesis(&store).await;
+            drop(store);
+            assert_holds_genesis(&Store::open_read_only(dir.path()).unwrap()).await;
+            assert_eq!(version(dir.path()), known);
+        }
     }
 
     #[tokio::test]
-    async fn checkpoints_carry_the_version_of_their_backend() {
+    async fn checkpoints_carry_the_version_of_their_source() {
         for (engine, expected) in [
-            (EngineType::EthrexDbHybrid, 5),
+            (EngineType::EthrexDbHybrid, 6),
+            (EngineType::EthrexDbPureRust, 6),
             (EngineType::EthrexDbPureRust, 5),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let mut store = Store::new(dir.path().join("db"), engine).unwrap();
             store.add_initial_state(genesis()).await.unwrap();
+            set_version(&dir.path().join("db"), expected);
             let copy = dir.path().join("copy");
             store.create_checkpoint(&copy).unwrap();
             assert_eq!(version(&copy), expected);

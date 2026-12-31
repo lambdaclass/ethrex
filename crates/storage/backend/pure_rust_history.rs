@@ -4914,6 +4914,8 @@ impl EthrexDbChainHistory {
             }
             #[cfg(test)]
             inner.archive_stage(ArchiveStage::Built)?;
+            // Before the manifest that older releases cannot read.
+            crate::migrations::mark_compact(&inner.datadir)?;
             crash_point!(HeaderArchiveBeforePublish, Some(end), || format!(
                 "files={}",
                 names.len()

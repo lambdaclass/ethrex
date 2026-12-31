@@ -2343,6 +2343,7 @@ pub async fn init_l1(
                 "The database at {} was written by a newer ethrex (schema v{found}) than this binary supports (schema v{expected}). \
                  Downgrading a database is not supported and it has not been modified. \
                  Start an ethrex build that supports schema v{found} or later and the node will resume without resyncing. \
+                 To stay on this one, use a backup of the datadir from before the upgrade, or sync again in an empty datadir. \
                  Only if you intend to abandon this database, erase it with `ethrex removedb` and resync from scratch.",
                 datadir.display()
             ));
@@ -2680,7 +2681,6 @@ pub async fn init_l1(
     if !is_memory_datadir(&datadir) {
         tracker.spawn(crate::old_headers::run(store.clone(), cancel_token.clone()));
     }
-
 
     let p2p_context = P2PContext::new(
         local_p2p_node.clone(),

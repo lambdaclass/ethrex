@@ -75,6 +75,7 @@ See [`soundness/CHANGELOG.md`](./soundness/CHANGELOG.md) for the full detailed s
 
 ### 2026-12-31
 
+- **Databases take about a quarter less space (PR_LINK):** new state files keep fewer Merkle hashes and fuller pages, bytecode is compressed, and old finalized headers move to compact files while the node runs. No data is dropped. A Mainnet database takes about 125 GiB instead of 168. An existing one opens as it is and moves its headers. `ethrex repack-db` writes a copy with all of the savings. **Going back to an earlier release after the upgrade needs a backup of the datadir from before it, or a new sync.** The earlier release refuses the database with an error and does not change it. See [Compact databases](./docs/l1/fundamentals/databases.md#compact-databases).
 - **Storage healing indexes more contracts at the same time ([#8143](https://github.com/lambdaclass/ethrex/pull/8143)):** when the pivot of a snap sync has to change, the memory for this follows that of the host instead of a fixed limit of four contracts. In two Mainnet syncs that were made to heal, one run each, 25 contracts per second were healed instead of 14, not counting the about 30 largest ones. The whole sync took the same time, as healing was less than a minute of it.
 
 ### 2026-12-30

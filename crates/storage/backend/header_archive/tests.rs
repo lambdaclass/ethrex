@@ -153,6 +153,13 @@ fn archives(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// Reads every record of a copy, as the one of an open database is locked.
+fn scrub(dir: &Path) {
+    let copy = tempfile::tempdir().unwrap();
+    copy_dir(dir, copy.path());
+    scrub_pure_rust_history(copy.path()).unwrap().unwrap();
+}
+
 fn chain_history_bytes(dir: &Path) -> u64 {
     let files = std::fs::read_dir(dir.join(CHAIN_HISTORY_SUBDIR)).unwrap();
     files
@@ -181,7 +188,7 @@ fn an_archive_answers_like_the_tables_and_newer_rows_hide_it() {
         db.flush().unwrap();
         assert_eq!(archives(dir.path()).len(), 5);
         assert!(chain_history_bytes(dir.path()) < before * 8 / 10);
-        db.scrub_history_records().unwrap();
+        scrub(dir.path());
 
         // A reorganisation, a rewind and a removed header, in memory, in a run and merged.
         let side = header(first + 100, chain[100], 1);
@@ -433,7 +440,7 @@ fn small_archives_become_part_of_the_next_ones() {
     // 800 blocks are four full files, and the ones on the way to the next are 20, 40 and 80 long or so.
     assert!(most <= 4 + 4, "{most}");
     model.check(db.begin_read().unwrap().as_ref(), "absorbed");
-    db.scrub_history_records().unwrap();
+    scrub(dir.path());
 
     // Newer rows for archived blocks: their archives stay, as nothing else can hold those headers.
     let before = archives(dir.path());
@@ -499,7 +506,7 @@ fn blocks_go_on_while_headers_are_archived() {
     fill(&db, &mut model, 5_000..6_000);
     db.flush().unwrap();
     model.check(db.begin_read().unwrap().as_ref(), "merged");
-    db.scrub_history_records().unwrap();
+    scrub(dir.path());
     drop(db);
     model.check(open(dir.path()).begin_read().unwrap().as_ref(), "opened");
 }
@@ -594,7 +601,7 @@ fn a_change_at_any_point_of_a_job_stays() {
             archive(db, 2_300);
             db.flush().unwrap();
             model.check(db.begin_read().unwrap().as_ref(), &context);
-            db.scrub_history_records().unwrap();
+            scrub(dir.path());
             let copy = tempfile::tempdir().unwrap();
             copy_dir(dir.path(), copy.path());
             model.check(open(copy.path()).begin_read().unwrap().as_ref(), &context);
@@ -645,6 +652,36 @@ fn files_that_a_manifest_names_outlive_an_error() {
     }
     db.flush().unwrap();
     model.check(db.begin_read().unwrap().as_ref(), "the same process");
+}
+
+/// Older releases refuse a datadir by its version, so the new one is there before the first compact file
+/// is, and not without need.
+#[test]
+fn the_datadir_is_marked_before_the_first_archive() {
+    use crate::store::read_store_schema_version;
+    use crate::{ETHREXDB_FIRST_SCHEMA_VERSION as OLD, ETHREXDB_STORE_SCHEMA_VERSION as NEW};
+    let dir = tempfile::tempdir().unwrap();
+    let metadata = format!("{{\"schema_version\":{OLD}}}");
+    std::fs::write(dir.path().join(crate::STORE_METADATA_FILENAME), metadata).unwrap();
+    let version = |dir: &Path| read_store_schema_version(dir).unwrap().unwrap();
+    let db = open(dir.path());
+    let mut model = Model::default();
+    let path = dir.path().to_owned();
+    db.on_archive(Box::new(move |stage| {
+        let manifest = std::fs::read(path.join(CHAIN_HISTORY_SUBDIR).join("manifest.bin")).unwrap();
+        let expected = match stage {
+            ArchiveStage::ViewTaken | ArchiveStage::Built => (OLD, 4),
+            ArchiveStage::Published => (NEW, 5),
+            ArchiveStage::Failed => return Ok(()),
+        };
+        assert_eq!((version(&path), manifest[4]), expected, "{stage:?}");
+        Ok(())
+    }));
+    assert_eq!(archive(&db, 900), 0);
+    assert_eq!(version(dir.path()), OLD);
+    fill(&db, &mut model, 0..1_000);
+    assert_eq!(archive(&db, 900), 900);
+    assert_eq!(version(dir.path()), NEW);
 }
 
 #[test]
@@ -824,7 +861,7 @@ fn a_crash_leaves_the_old_files_or_the_new_ones() {
                 db.headers_archived_to().unwrap(),
                 if published { 900 } else { 150 }
             );
-            db.scrub_history_records().unwrap();
+            scrub(image.path());
             // Goes on from there, and the loose files are gone.
             let more = archive(&db, 940);
             assert!(

@@ -7815,6 +7815,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             // eliminating BOTH the 0-byte `ethrexdb.dat` crash window AND any crash window where
             // `ethrexdb.dat` existed without `ethrexdb.code` (which would skip default CodeSlab
             // activation on restart)!
+            crate::migrations::mark_compact(&dir)?;
             let init_nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
             let init_staging_path = init_dir.join(format!(
                 "{ETHREXDB_STATE_FILENAME}.staging.{}.{init_nonce}",
@@ -8042,6 +8043,10 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 let checked_stamp = code_stamp.zip(index_stamp);
                 (f, pre_len, pre_extent, pre_digest, checked_stamp)
             };
+            // A file that is there keeps its format.
+            if !code_path.try_exists()? {
+                crate::migrations::mark_compact(&dir)?;
+            }
             let st = state_store
                 .attach_code_slab_compressed(&code_path, DEFAULT_CODE_SLAB_CACHE_BYTES)
                 .map_err(map_db_err)?;
@@ -9486,6 +9491,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                     }
                 };
 
+                crate::migrations::mark_compact(&self.dir)?;
                 let build_res = Database::bulk_load_v6_streaming_bounded(
                     staging_store,
                     staging_cfg,
@@ -9558,6 +9564,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 // `V6ShardedBulkSession` path uses explicit 4+4 MiB/worker budgets up to 32
                 // workers (<= 256 MiB total).
                 let bulk_workers = compute_max_bulk_workers().min(16);
+                crate::migrations::mark_compact(&self.dir)?;
                 let bulk_cfg = state_bulk_config().with_workers(bulk_workers);
                 let shard_ranges = source.shard_ranges();
 
@@ -10169,6 +10176,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             .auto_checkpoint(false);
 
         let max_bulk_workers = compute_max_bulk_workers();
+        crate::migrations::mark_compact(&self.dir)?;
         let bulk_cfg = state_bulk_config().with_workers(max_bulk_workers);
         let is_confirmed_utility = crate::store::detected_memory_limit_bytes()
             .is_some_and(|limit| limit > 40 * 1024 * 1024 * 1024);

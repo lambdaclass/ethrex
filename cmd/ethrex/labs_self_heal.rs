@@ -4004,12 +4004,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A schema bump without a migration refuses the previous version. That error must not count as
-    /// corruption, which snap-sync nodes on EthrexDB reset by default.
+    /// An older version without a migration and one of a newer release, as v35 and v36 see a compact
+    /// datadir (6, when they know 5). Neither error may count as corruption, which snap-sync nodes on
+    /// EthrexDB reset by default.
     #[test]
     fn an_older_ethrexdb_schema_version_is_not_resettable_corruption() {
-        for (found, current) in [(3, 5), (5, 6)] {
-            let err = ethrex_storage::store::check_ethrexdb_schema_version(found, current, 4)
+        for (found, current) in [(3, 5), (5, 6), (6, 5)] {
+            let err = ethrex_storage::store::check_ethrexdb_schema_version(found, current, &[4])
                 .unwrap_err();
             assert!(!is_auto_resettable_open_error(&err), "{err}");
         }

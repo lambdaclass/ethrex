@@ -584,7 +584,8 @@ fn recompute_storage_mpt_from_scratch(slots: &BTreeMap<H256, U256>) -> H256 {
 ///    background compaction!) and proves `ACCOUNT_CODES` has `None` for EVERY live `code_hash`.
 /// 2. Queries `ethrexdb_backend.get_raw_code_typed` + `get_pinned_with(ACCOUNT_CODE_METADATA)`
 ///    for EVERY live `code_hash` and asserts exact byte-for-byte, length, and keccak match.
-/// 3. Verifies the managed `ethrexdb.code` file size covers all live bytecodes.
+/// 3. Verifies the managed `ethrexdb.code` file is large enough for a record per live bytecode. Bytecode
+///    is compressed there, so its own length is no lower bound.
 fn assert_codeslab_hash_addressed_residency(
     label: &str,
     ethrexdb_dir: &Path,
@@ -595,10 +596,7 @@ fn assert_codeslab_hash_addressed_residency(
         .begin_locked(ACCOUNT_CODES)
         .unwrap_or_else(|e| panic!("{label}: ethrexdb_backend.begin_locked(ACCOUNT_CODES): {e}"));
 
-    let mut total_live_bytes = 0u64;
     for (&code_hash, expected_bytes) in live_codes {
-        total_live_bytes = total_live_bytes.saturating_add(expected_bytes.len() as u64);
-
         // 1. Prove in-memory MPT `ACCOUNT_CODES` CF holds NONE of the live bytecodes (zero fallback!).
         let serial_mpt_entry = serial_mpt_codes_view
             .get(code_hash.as_bytes())
@@ -656,10 +654,13 @@ fn assert_codeslab_hash_addressed_residency(
 
     let slab_meta = std::fs::metadata(ethrexdb_dir.join(ETHREXDB_CODE_FILENAME))
         .unwrap_or_else(|e| panic!("{label}: stat ethrexdb.code: {e}"));
+    // File header, and per record its header, a tag and at least one byte.
+    let least = 64 + live_codes.len() as u64 * (40 + 4 + 1);
     assert!(
-        slab_meta.len() >= total_live_bytes,
-        "{label}: ethrexdb.code file size ({}) smaller than total live bytecodes ({total_live_bytes})",
-        slab_meta.len()
+        slab_meta.len() >= least,
+        "{label}: ethrexdb.code file size ({}) too small for {} live bytecodes ({least})",
+        slab_meta.len(),
+        live_codes.len()
     );
 }
 

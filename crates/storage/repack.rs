@@ -129,6 +129,7 @@ pub fn repack_datadir(src: &Path, dst: &Path, fill: PageFill) -> Result<RepackRe
         sync_dir(parent)?;
     }
 
+    crate::migrations::mark_compact(dst)?;
     info!("Compressing the bytecode");
     let code_path = dst.join(CODE);
     let code = CodeSlab::open_or_create_compressed(&code_path, 0).map_err(custom)?;
