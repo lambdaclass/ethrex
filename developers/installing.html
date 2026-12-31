@@ -34,10 +34,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-1acf7477.js";
+            window.path_to_searchindex_js = "../searchindex-b0df801f.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-62f5f761.js"></script>
+        <script src="../toc-6d9fa405.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -200,7 +200,7 @@
 <tr><th>Feature</th><th>Description</th></tr>
 </thead>
 <tbody>
-<tr><td><strong>default</strong></td><td>Enables “ethrexdb”, “c-kzg”, “secp256k1”, “metrics”, “jemalloc”, “dev”, “rayon”, “nightly-tco” and “fork”</td></tr>
+<tr><td><strong>default</strong></td><td>Enables <code>ethrexdb</code>, <code>c-kzg</code>, <code>secp256k1</code>, <code>metrics</code>, <code>jemalloc</code>, <code>dev</code>, <code>rayon</code>, <code>nightly-tco</code> and <code>fork</code></td></tr>
 <tr><td>debug</td><td>Enables <a href="../vm/levm/debug.html">debug mode</a> for LEVM</td></tr>
 <tr><td><strong>dev</strong></td><td>Makes the <a href="./l1/dev-mode.html">–dev</a> flag available</td></tr>
 <tr><td><strong>metrics</strong></td><td>Enables metrics gathering for use with a monitoring stack</td></tr>
@@ -215,6 +215,14 @@
 </div>
 <p><strong>Bolded</strong> are features enabled by default</p>
 <p>Additionally the environment variable <code>COMPILE_CONTRACTS</code> can be set to <code>true</code> to enable embedding the solidity contracts used by the rollup, into the binary to enable the <a href="../developers/l2/dev-mode.html">L2 dev mode</a>.</p>
+<h2 id="using-the-nix-dev-shell"><a class="header" href="#using-the-nix-dev-shell">Using the Nix dev shell</a></h2>
+<p>As an alternative to installing the prerequisites by hand, you can use the dev shell in <code>flake.nix</code>. With <a href="https://nixos.org/download/">Nix</a> installed and <a href="https://wiki.nixos.org/wiki/Flakes">flakes</a> enabled, run this from the repository root:</p>
+<pre><code>nix develop
+</code></pre>
+<p>The shell provides the toolchain from <code>rust-toolchain.toml</code>, the native build dependencies and <code>solc</code>. On Linux it also provides a static <code>liburing</code> for the <code>rocksdb-io-uring</code> feature. It is available on <code>x86_64-linux</code>, <code>aarch64-linux</code> and <code>aarch64-darwin</code>.</p>
+<p><code>nix develop .#perf</code> adds <code>llvm-tools</code> (for <code>llvm-profdata</code>) and, on <code>x86_64-linux</code>, LLVM 20 BOLT.</p>
+<p>The shell turns off Nix’s <code>fortify</code> hardening, because it breaks the <code>jemalloc</code> build in unoptimized profiles. This also applies to release builds made inside the shell.</p>
+<p>The shell does not include Docker or the zkVM prover toolchains.</p>
 <h2 id="building-the-docker-image"><a class="header" href="#building-the-docker-image">Building the docker image</a></h2>
 <p>The Dockerfile is located at the root of the repository and can be built by running</p>
 <pre><code>docker build -t ethrex .
