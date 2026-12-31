@@ -75,7 +75,7 @@ See [`soundness/CHANGELOG.md`](./soundness/CHANGELOG.md) for the full detailed s
 
 ### 2026-12-31
 
-- **Storage healing indexes more contracts at the same time ([#8143](https://github.com/lambdaclass/ethrex/pull/8143)):** when the pivot of a snap sync has to change, the memory for this follows that of the host instead of a fixed limit of four contracts. In two Mainnet syncs that were made to heal, one run each, 25 contracts per second were healed instead of 14. The whole sync took the same time, as healing was less than a minute of it.
+- **Storage healing indexes more contracts at the same time ([#8143](https://github.com/lambdaclass/ethrex/pull/8143)):** when the pivot of a snap sync has to change, the memory for this follows that of the host instead of a fixed limit of four contracts. In two Mainnet syncs that were made to heal, one run each, 25 contracts per second were healed instead of 14, not counting the about 30 largest ones. The whole sync took the same time, as healing was less than a minute of it.
 
 ### 2026-12-30
 

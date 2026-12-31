@@ -4329,13 +4329,10 @@ mod tests {
         }
     }
 
-    /// Ten contracts, each the first one of its shard, that take well over 50 ms to scan.
+    /// Ten contracts, each the first one of its shard. Their scan looks more than once whether it is
+    /// cancelled, which it does every 4,096 slots.
     fn contracts_in_ten_shards(staging: &SnapFlatStaging) -> Vec<Vec<(H256, H256)>> {
-        let slots = if cfg!(debug_assertions) {
-            40_000
-        } else {
-            400_000u64
-        };
+        let slots = 10_000u64;
         let mut by_shard = vec![Vec::new(); SHARD_COUNT];
         for (shard, contracts) in by_shard.iter_mut().enumerate().take(10) {
             let account = H256::repeat_byte((shard as u8) << 4);
@@ -4365,7 +4362,23 @@ mod tests {
             .build()
             .unwrap();
         let ready = Arc::new(AtomicUsize::new(0));
+        // Scans wait at their start for as long as the gate is held.
+        let gate = Arc::new(std::sync::RwLock::new(()));
+        let (inside, most_inside) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (started, has_started) = std::sync::mpsc::channel();
+        let _ = staging.on_storage_scan.set(Box::new({
+            let (gate, most_inside) = (Arc::clone(&gate), Arc::clone(&most_inside));
+            move || {
+                let now = inside.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+                most_inside.fetch_max(now, Ordering::AcqRel);
+                let _ = started.send(());
+                drop(gate.read());
+                inside.fetch_sub(1, Ordering::AcqRel);
+            }
+        }));
+        let limit = Duration::from_secs(60);
         std::thread::scope(|scope| {
+            let held = gate.write().unwrap();
             let next_wave = scope.spawn(|| {
                 pool.install(|| {
                     run_storage_prep_batch_blocking(
@@ -4384,13 +4397,23 @@ mod tests {
                     )
                 })
             });
-            std::thread::sleep(Duration::from_millis(20));
-            pool.install(|| (0..2).into_par_iter().for_each(|_| ()));
-            let ready_meanwhile = ready.load(Ordering::Acquire);
+            has_started.recv_timeout(limit).expect("a scan starts");
+            let (answered, answers) = std::sync::mpsc::channel();
+            for _ in 0..2 {
+                let answered = answered.clone();
+                pool.spawn(move || {
+                    let _ = answered.send(());
+                });
+            }
+            for _ in 0..2 {
+                answers.recv_timeout(limit).expect("no thread was free");
+            }
+            assert_eq!(ready.load(Ordering::Acquire), 0);
+            drop(held);
             let out = next_wave.join().unwrap().unwrap();
             assert_eq!(out.actions.len(), 10);
-            assert_eq!(ready_meanwhile, 0, "it waited for a contract");
         });
+        assert!(most_inside.load(Ordering::Acquire) <= 2);
     }
 
     /// A contract whose scan was cancelled is not taken for a large one.
@@ -4400,28 +4423,27 @@ mod tests {
         let staging = SnapFlatStaging::open_fresh(dir.path().join("staging")).unwrap();
         let batches = contracts_in_ten_shards(&staging);
         let cancel = Arc::new(AtomicBool::new(false));
-        let out = std::thread::scope(|scope| {
-            let next_wave = scope.spawn(|| {
-                run_storage_prep_batch_blocking(
-                    &staging,
-                    batches,
-                    Vec::new(),
-                    STORAGE_HEAL_WAVE_SIZE,
-                    HealIndexMemory::MAX_BYTES,
-                    0,
-                    u64::MAX,
-                    Instant::now().checked_add(Duration::from_secs(600)),
-                    Arc::default(),
-                    None,
-                    Some(Arc::clone(&cancel)),
-                    17,
-                )
-            });
-            std::thread::sleep(Duration::from_millis(20));
-            cancel.store(true, Ordering::Release);
-            next_wave.join().unwrap().unwrap()
-        });
-        assert!(out.actions.is_empty(), "it was too late");
+        let _ = staging.on_storage_scan.set(Box::new({
+            let cancel = Arc::clone(&cancel);
+            move || cancel.store(true, Ordering::Release)
+        }));
+        let out = run_storage_prep_batch_blocking(
+            &staging,
+            batches,
+            Vec::new(),
+            STORAGE_HEAL_WAVE_SIZE,
+            HealIndexMemory::MAX_BYTES,
+            0,
+            u64::MAX,
+            Instant::now().checked_add(Duration::from_secs(600)),
+            Arc::default(),
+            None,
+            Some(Arc::clone(&cancel)),
+            17,
+        )
+        .unwrap();
+        assert!(cancel.load(Ordering::Acquire), "no scan started");
+        assert!(out.actions.is_empty());
         assert!(out.deferred_heavy.is_empty());
         let left: usize = out.unprocessed.iter().map(|(_, rest)| rest.len()).sum();
         assert_eq!(left, 10);
