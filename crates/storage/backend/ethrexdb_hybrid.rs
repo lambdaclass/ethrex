@@ -12615,6 +12615,41 @@ impl StorageReadView for EthrexDbHybridReadView {
         Ok(Some(convert_account_proof(proof)))
     }
 
+    fn visit_inline_merkle_v2_accounts_from(
+        &self,
+        first: ethrex_common::H256,
+        visit: &mut dyn FnMut(ethrex_common::H256, ethrex_common::types::AccountState) -> bool,
+    ) -> Result<(), StoreError> {
+        self.state_snap
+            .visit_accounts_in_range(
+                AccountHash(H256(first.0)),
+                AccountHash(H256([0xff; 32])),
+                |account, state| visit(account.0.0.into(), convert_account_state(state)),
+            )
+            .map_err(map_db_err)
+    }
+
+    fn visit_inline_merkle_v2_storage_from(
+        &self,
+        account_hash: ethrex_common::H256,
+        first: ethrex_common::H256,
+        visit: &mut dyn FnMut(ethrex_common::H256, ethrex_common::U256) -> bool,
+    ) -> Result<bool, StoreError> {
+        self.state_snap
+            .visit_storage_in_range(
+                AccountHash(H256(account_hash.0)),
+                SlotHash(H256(first.0)),
+                SlotHash(H256([0xff; 32])),
+                |slot, value| {
+                    visit(
+                        slot.0.0.into(),
+                        ethrex_common::U256::from_big_endian(&value.0),
+                    )
+                },
+            )
+            .map_err(map_db_err)
+    }
+
     fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         if is_ethrexdb_state_table(table) {
             return self

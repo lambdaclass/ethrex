@@ -39,7 +39,7 @@ use crate::{
         message::{EthCapVersion, SnapCapVersion},
         p2p::{
             self, Capability, DisconnectMessage, DisconnectReason, PingMessage, PongMessage,
-            SUPPORTED_ETH_CAPABILITIES, advertised_snap_capabilities_for_store,
+            SUPPORTED_ETH_CAPABILITIES, advertised_snap_capabilities,
         },
         serving_limiter::{BlockingRunError, BlockingServingLimiter},
         snap::{Snap2BlockAccessLists, Snap2GetBlockAccessLists, TrieNodes},
@@ -1751,11 +1751,8 @@ where
     let offer_eth72 = state.blockchain.mempool.blob_sampling_enabled;
     // This allow is because in l2 we mut the capabilities
     // to include the l2 cap
-    let snap_capabilities = advertised_snap_capabilities_for_store(
-        state.blockchain.is_state_sync_active(),
-        state.blockchain.state_sync_needs_trie_nodes(),
-        state.storage.is_inline_merkle_v2(),
-    );
+    let snap_capabilities =
+        advertised_snap_capabilities(state.blockchain.state_sync_needs_trie_nodes());
     #[allow(unused_mut)]
     let mut supported_capabilities: Vec<Capability> = SUPPORTED_ETH_CAPABILITIES
         .iter()
@@ -2314,7 +2311,11 @@ async fn handle_incoming_message(
         METRICS_P2P.inc_incoming_message(message.metric_label());
     }
 
-    // Rate-limit incoming data-serving requests to prevent resource exhaustion.
+    // Rate-limit incoming data-serving requests to prevent resource exhaustion. Snap requests do
+    // not count: a peer that syncs its state sends as many as it gets answers, more than this
+    // limit allows, and it is the useful kind of peer. What they can use is bounded already: a
+    // connection answers one at a time, all of them share `snap_serving_limiter`, and each waits
+    // while a payload is executed.
     let is_data_request = matches!(
         message,
         Message::GetBlockHeaders(_)
@@ -2323,12 +2324,7 @@ async fn handle_incoming_message(
             | Message::GetReceipts69(_)
             | Message::GetReceipts70(_)
             | Message::GetPooledTransactions(_)
-            | Message::GetAccountRange(_)
-            | Message::GetStorageRanges(_)
-            | Message::GetByteCodes(_)
-            | Message::GetTrieNodes(_)
             | Message::GetBlockAccessLists(_)
-            | Message::Snap2GetBlockAccessLists(_)
             | Message::GetCells(_)
     );
     if is_data_request && !state.serve_requests.hit(1, MAX_SERVE_REQUESTS_PER_WINDOW) {
@@ -6164,6 +6160,45 @@ pub(crate) mod tx_announcement_tests {
                 "eth/{eth_version}: got {result:?}"
             );
         }
+    }
+
+    /// A peer that syncs its state asks for far more than the limit on other requests allows, and
+    /// SHALL be answered every time. The limit still holds for those others.
+    #[tokio::test]
+    async fn a_syncing_peer_is_served_past_the_limit_on_other_requests() {
+        let (mut state, mut outbound) = session(71);
+        tokio::spawn(async move { while outbound.recv().await.is_some() {} });
+        let request = || {
+            Message::GetByteCodes(crate::rlpx::snap::GetByteCodes {
+                id: 1,
+                hashes: vec![],
+                bytes: 1024,
+            })
+        };
+        for _ in 0..=MAX_SERVE_REQUESTS_PER_WINDOW {
+            handle_incoming_message(&mut state, request())
+                .await
+                .expect("snap requests are not limited");
+        }
+        assert_eq!(state.serve_requests.count(), 0);
+
+        state
+            .serve_requests
+            .hit(MAX_SERVE_REQUESTS_PER_WINDOW, u64::MAX);
+        let headers = Message::GetBlockHeaders(crate::rlpx::eth::blocks::GetBlockHeaders {
+            id: 1,
+            startblock: crate::rlpx::eth::blocks::HashOrNumber::Number(0),
+            limit: 1,
+            skip: 0,
+            reverse: false,
+        });
+        let result = handle_incoming_message(&mut state, headers).await;
+        assert!(matches!(
+            result,
+            Err(PeerConnectionError::DisconnectSent(
+                DisconnectReason::UselessPeer
+            ))
+        ));
     }
 
     #[tokio::test]

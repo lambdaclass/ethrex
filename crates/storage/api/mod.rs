@@ -1437,6 +1437,32 @@ pub trait StorageReadView: Send + Sync {
         Ok(None)
     }
 
+    /// Gives `visit` the accounts of this view's inline-Merkle state from the hashed address
+    /// `first` on, in the order of their hashes, until it returns `false`.
+    fn visit_inline_merkle_v2_accounts_from(
+        &self,
+        _first: ethrex_common::H256,
+        _visit: &mut dyn FnMut(ethrex_common::H256, ethrex_common::types::AccountState) -> bool,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Custom(
+            "this view reads no inline-Merkle state".to_string(),
+        ))
+    }
+
+    /// Gives `visit` the slots of `account_hash` from the hashed key `first` on, as
+    /// [`Self::visit_inline_merkle_v2_accounts_from`] does the accounts. Returns `false` if the
+    /// state has no such account.
+    fn visit_inline_merkle_v2_storage_from(
+        &self,
+        _account_hash: ethrex_common::H256,
+        _first: ethrex_common::H256,
+        _visit: &mut dyn FnMut(ethrex_common::H256, ethrex_common::U256) -> bool,
+    ) -> Result<bool, StoreError> {
+        Err(StoreError::Custom(
+            "this view reads no inline-Merkle state".to_string(),
+        ))
+    }
+
     /// Returns `true` iff this read view supports the Ira Shared Physical Read Arena.
     fn supports_ira_read_arena(&self) -> bool {
         false

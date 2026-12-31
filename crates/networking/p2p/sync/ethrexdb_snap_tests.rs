@@ -4607,8 +4607,8 @@ async fn overlapped_anchored_headers_and_flat_accounts_converge_and_cancel_clean
         assert_eq!(client_store.inline_merkle_v2_head_root(), Some(state_root));
     }
 
-    // Part B: Unlinked/forged target header fails anchored header validation -> cancels account
-    // download cleanly, NEVER activates state, and destroys flat staging.
+    // Part B: Unlinked/forged target header fails anchored header validation -> the cycle fails,
+    // NEVER activates state, and leaves only staging that a later cycle can resume from.
     {
         let mut forged_head = pivot.header.clone();
         forged_head.extra_data = Bytes::from_static(b"forged-unlinked-head");
@@ -4659,9 +4659,14 @@ async fn overlapped_anchored_headers_and_flat_accounts_converge_and_cancel_clean
             0,
             "failed overlapped sync must NEVER activate state"
         );
+        // The accounts were complete before the headers failed. Staging with a committed manifest
+        // is kept for the next cycle, which checks the state root before it activates anything.
         assert!(
-            !client_dir.join(FLAT_STAGING_DIR_NAME).exists(),
-            "failed overlapped sync must clean up partial flat staging"
+            client_dir
+                .join(FLAT_STAGING_DIR_NAME)
+                .join("manifest.bin")
+                .exists(),
+            "failed overlapped sync must keep only staging that a cycle can resume from"
         );
     }
 
