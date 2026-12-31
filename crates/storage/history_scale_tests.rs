@@ -1432,7 +1432,7 @@ fn bench_mainnet_publication() {
 #[tokio::test]
 async fn a_repacked_chain_has_compact_headers() {
     use crate::integrity::{IntegrityOptions, check_history_read_only};
-    use crate::repack::{PageFill, repack_datadir};
+    use crate::repack::{PageFill, repack_datadir, what_is_not_compact};
 
     fn compact_files(dir: &Path) -> usize {
         let files = std::fs::read_dir(dir.join(crate::CHAIN_HISTORY_SUBDIR)).unwrap();
@@ -1467,12 +1467,16 @@ async fn a_repacked_chain_has_compact_headers() {
 
     repack_datadir(&src, &dst, PageFill::default()).unwrap();
     assert_eq!((compact_files(&src), compact_files(&dst)), (0, 1));
+    let left = "old headers outside of compact files";
+    assert_eq!(what_is_not_compact(&src).unwrap(), [left]);
+    assert_eq!(what_is_not_compact(&dst).unwrap(), [""; 0]);
     let report = check_history_read_only(&dst, &IntegrityOptions::default()).unwrap();
     assert!(report.is_consistent(), "{report}");
 
     let all = headers.len();
     repack_datadir(&dst, &again, PageFill::default()).unwrap();
     assert_eq!(compact_files(&again), 1);
+    assert_eq!(what_is_not_compact(&again).unwrap(), [""; 0]);
     check(&open(&again).await, &headers, all);
     let store = open(&dst).await;
     check(&store, &headers, all);

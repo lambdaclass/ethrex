@@ -13,9 +13,9 @@ use ethrex_common::{
 use ethrex_crypto::NativeCrypto;
 use ethrex_storage::{
     EngineType, Store,
-    ethrexdb::CodeSlab,
+    ethrexdb::{BulkConfig, CodeSlab, Config, Database, PosixFileStore},
     integrity::{IntegrityOptions, check_history_read_only},
-    repack::{PageFill, repack_datadir},
+    repack::{PageFill, repack_datadir, what_is_not_compact},
 };
 
 const CONTRACTS: u64 = 120;
@@ -369,4 +369,84 @@ async fn the_empty_slot_filter_is_carried_over() {
         assert_eq!(loaded.is_some(), with_filter);
         db.shutdown().unwrap();
     }
+}
+
+/// A datadir as an earlier release leaves it: dense anchors, plain bytecode, version 5.
+async fn old_datadir(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    drop(CodeSlab::open_or_create(&dir.join("ethrexdb.code"), 0).unwrap());
+    let mut store = Store::new(dir, EngineType::EthrexDbPureRust).unwrap();
+    store.add_initial_state(genesis()).await.unwrap();
+    store.shutdown().await.unwrap();
+    drop(store);
+    let (state, dense) = (dir.join("ethrexdb.dat"), dir.join("dense"));
+    let source = PosixFileStore::open_read_only(&state).unwrap();
+    let config = Config::default().async_checkpoint(false);
+    let source = Database::open_read_only(std::sync::Arc::new(source), config).unwrap();
+    source.migrate_to_v6(&dense, BulkConfig::default()).unwrap();
+    drop(source);
+    for name in [
+        "ethrexdb.dat.lidx",
+        "ethrexdb.dat.sflt",
+        "ethrexdb.dat.hotpages",
+    ] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+    std::fs::rename(&dense, &state).unwrap();
+    set_version(dir, 5);
+}
+
+fn set_version(dir: &Path, version: u64) {
+    let metadata = format!("{{\"schema_version\":{version}}}");
+    std::fs::write(dir.join("metadata.json"), metadata).unwrap();
+}
+
+fn version(dir: &Path) -> Option<u64> {
+    ethrex_storage::store::read_store_schema_version(dir).unwrap()
+}
+
+#[tokio::test]
+async fn an_old_datadir_opens_keeps_its_formats_and_can_be_repacked() {
+    let dir = tempfile::tempdir().unwrap();
+    let [old, new, again] = ["old", "new", "again"].map(|name| dir.path().join(name));
+    old_datadir(&old).await;
+    let formats = [
+        "old schema version",
+        "dense Merkle anchors",
+        "uncompressed bytecode",
+    ];
+    assert_eq!(what_is_not_compact(&old).unwrap(), formats);
+    let extra = Code::from_bytecode(code_of(CONTRACTS), &NativeCrypto);
+    for restart in 0..3 {
+        let store = Store::new(&old, EngineType::EthrexDbPureRust).unwrap();
+        store.load_initial_state().await.unwrap();
+        assert_holds_genesis(&store).await;
+        if restart == 0 {
+            store.add_account_code(extra.clone()).await.unwrap();
+        }
+        assert_eq!(store.get_account_code(extra.hash).unwrap().unwrap(), extra);
+        store.shutdown().await.unwrap();
+        // So an earlier release can still open it.
+        assert_eq!(version(&old), Some(5));
+        assert_eq!(what_is_not_compact(&old).unwrap(), formats);
+    }
+
+    // Once from the old formats, and once from the compact ones.
+    for (from, to) in [(&old, &new), (&new, &again)] {
+        let before = files(from);
+        repack_datadir(from, to, PageFill::default()).unwrap();
+        assert_eq!(files(from), before, "the source is only read");
+        assert_eq!(version(to), Some(6));
+        assert_eq!(what_is_not_compact(to).unwrap(), [""; 0]);
+        let report = check_history_read_only(to, &IntegrityOptions::default()).unwrap();
+        assert!(report.is_consistent(), "{report}");
+        let store = Store::new(to, EngineType::EthrexDbPureRust).unwrap();
+        store.load_initial_state().await.unwrap();
+        assert_holds_genesis(&store).await;
+        assert_eq!(store.get_account_code(extra.hash).unwrap().unwrap(), extra);
+        store.shutdown().await.unwrap();
+    }
+    // Only the mark is missing.
+    set_version(&again, 5);
+    assert_eq!(what_is_not_compact(&again).unwrap(), ["old schema version"]);
 }

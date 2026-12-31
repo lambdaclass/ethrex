@@ -4847,14 +4847,7 @@ impl EthrexDbChainHistory {
 
     /// The number after the one of the last block in a header archive.
     pub(super) fn headers_archived_to(&self) -> Result<u64, StoreError> {
-        let view = self.read_view()?;
-        let numbers = &view.snapshot.tables[usize::from(CANONICAL_BLOCK_HASHES_ID)];
-        let archives = numbers.runs.iter().filter(|run| run.is_archive());
-        let ends = archives
-            .flat_map(|run| &run.files)
-            .map(|file| Ok(view.ssts.archive(file)?.end()));
-        let ends = ends.collect::<Result<Vec<_>, StoreError>>()?;
-        Ok(ends.into_iter().max().unwrap_or(0))
+        self.read_view()?.archived_headers_end()
     }
 
     /// Move the headers of canonical blocks below `end` and their entries by number and hash to
@@ -7334,6 +7327,25 @@ fn validate_pure_rust_history_dir_non_unix(
 pub(crate) fn open_pure_rust_history_read_only_view(
     datadir: &Path,
 ) -> Result<Option<Arc<dyn StorageReadView>>, StoreError> {
+    let view = open_read_only_view(datadir)?;
+    Ok(view.map(|view| Arc::new(view) as Arc<dyn StorageReadView>))
+}
+
+/// A view of a history and where its header archives end.
+pub(crate) type ViewWithArchives = (Arc<dyn StorageReadView>, u64);
+
+/// The view and [`EthrexDbChainHistory::headers_archived_to`] of a history that no node writes to.
+pub(crate) fn open_read_only_with_archived_end(
+    datadir: &Path,
+) -> Result<Option<ViewWithArchives>, StoreError> {
+    let Some(view) = open_read_only_view(datadir)? else {
+        return Ok(None);
+    };
+    let end = view.archived_headers_end()?;
+    Ok(Some((Arc::new(view), end)))
+}
+
+fn open_read_only_view(datadir: &Path) -> Result<Option<PureRustReadView>, StoreError> {
     let history_dir = datadir.join(CHAIN_HISTORY_SUBDIR);
     let history_dir_handle = match fs::symlink_metadata(&history_dir) {
         Ok(meta) => {
@@ -7371,12 +7383,12 @@ pub(crate) fn open_pure_rust_history_read_only_view(
             history_dir_handle,
             MIN_VALUE_CACHE_BYTES,
         ));
-        return Ok(Some(Arc::new(PureRustReadView {
+        return Ok(Some(PureRustReadView {
             owner: None,
             segments: pool,
             ssts: sst_pool,
             snapshot: index,
-        })));
+        }));
     }
     Err(StoreError::Custom(format!(
         "read-only view open on {} exhausted retries under concurrent manifest rotation",
@@ -7509,6 +7521,18 @@ struct PureRustReadView {
     segments: Arc<SegmentReaderPool>,
     ssts: Arc<SstReaderPool>,
     snapshot: IndexState,
+}
+
+impl PureRustReadView {
+    fn archived_headers_end(&self) -> Result<u64, StoreError> {
+        let numbers = &self.snapshot.tables[usize::from(CANONICAL_BLOCK_HASHES_ID)];
+        let archives = numbers.runs.iter().filter(|run| run.is_archive());
+        let ends = archives
+            .flat_map(|run| &run.files)
+            .map(|file| Ok(self.ssts.archive(file)?.end()));
+        let ends = ends.collect::<Result<Vec<_>, StoreError>>()?;
+        Ok(ends.into_iter().max().unwrap_or(0))
+    }
 }
 
 impl Drop for PureRustReadView {

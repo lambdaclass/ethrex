@@ -8,25 +8,32 @@
 //! repair when it starts is refused, because the copy would lose the trace of it.
 
 use std::ffi::OsStr;
-#[cfg(unix)]
-use std::fs::File;
-use std::fs::{DirBuilder, OpenOptions};
-use std::io::ErrorKind;
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use ethrexdb::{BulkConfig, CodeSlab, Config, Database, PosixFileStore};
+use ethrexdb::code_slab::Encoding;
+use ethrexdb::page::{AlignedPage, RootPage};
+use ethrexdb::{AnchorDensity, BulkConfig, CodeSlab, Config, Database, PosixFileStore};
 use tracing::info;
 
 use crate::api::{StorageBackend, tables::CHAIN_DATA};
 use crate::backend::ethrexdb_hybrid::{
     STATE_PAGE_FILL, bind_repacked_code_slab, state_bulk_config, verify_code_slab_floor_readonly,
 };
-use crate::backend::pure_rust_history::{ArchiveOptions, EthrexDbChainHistory};
+use crate::backend::pure_rust_history::{
+    ArchiveOptions, EthrexDbChainHistory, open_read_only_with_archived_end,
+};
 use crate::error::StoreError;
-use crate::store::{RECENT_HEADERS, chain_data_key, decode_block_number};
+use crate::store::{
+    HEADERS_PER_ARCHIVE, RECENT_HEADERS, chain_data_key, decode_block_number,
+    read_store_schema_version,
+};
 use crate::utils::ChainDataIndex;
-use crate::{CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, Store, StoreConfig};
+use crate::{
+    CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_STORE_SCHEMA_VERSION, Store, StoreConfig,
+};
 
 const STATE: &str = "ethrexdb.dat";
 const CODE: &str = "ethrexdb.code";
@@ -166,6 +173,58 @@ pub fn repack_datadir(src: &Path, dst: &Path, fill: PageFill) -> Result<RepackRe
     info!(?report, "Wrote the new datadir");
     drop(mounted);
     Ok(report)
+}
+
+/// What in a datadir has not the compact format that [`repack_datadir`] writes, for messages. Empty if
+/// everything has.
+///
+/// Only reads. No node may run on the datadir. It looks at the formats, not at how full the state's
+/// pages are or whether they are in the order of their keys, which blocks change over time.
+pub fn what_is_not_compact(datadir: &Path) -> Result<Vec<&'static str>, StoreError> {
+    let mut found = Vec::new();
+    if read_store_schema_version(datadir)? != Some(ETHREXDB_STORE_SCHEMA_VERSION) {
+        found.push("old schema version");
+    }
+
+    let mut state = File::open(datadir.join(STATE))?;
+    let mut densities = Vec::new();
+    for slot in 0..2 {
+        let mut page = AlignedPage::zeroed();
+        state.read_exact(&mut page.0)?;
+        if RootPage::decode_with_major(&page, slot).is_ok() {
+            densities.push(RootPage::anchor_density(&page));
+        }
+    }
+    match densities.as_slice() {
+        [] => return Err(custom("the state file has no valid root page")),
+        all if all.contains(&AnchorDensity::Dense) => found.push("dense Merkle anchors"),
+        _ => {}
+    }
+
+    let mut header = [0; 12];
+    File::open(datadir.join(CODE))?.read_exact(&mut header)?;
+    let [.., a, b, c, d] = header;
+    let version = u32::from_le_bytes([a, b, c, d]);
+    match Encoding::from_version(version) {
+        Some(Encoding::Tagged) => {}
+        Some(Encoding::Raw) => found.push("uncompressed bytecode"),
+        None => {
+            return Err(custom(format!(
+                "unknown version {version} of the bytecode file"
+            )));
+        }
+    }
+
+    let (history, archived) = open_read_only_with_archived_end(datadir)?
+        .ok_or_else(|| custom("the datadir has no chain history"))?;
+    let head = chain_data_key(ChainDataIndex::LatestBlockNumber);
+    let head = history.get(CHAIN_DATA, &head)?.map(decode_block_number);
+    // A node moves headers once enough of them are old and final, so some are always left.
+    let left = head.transpose()?.unwrap_or(0).saturating_sub(archived);
+    if left >= 2 * RECENT_HEADERS + HEADERS_PER_ARCHIVE {
+        found.push("old headers outside of compact files");
+    }
+    Ok(found)
 }
 
 /// Moves the headers of the canonical blocks of `datadir` to a compact file, except the newest ones.
