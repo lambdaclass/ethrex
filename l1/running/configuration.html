@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-cc8dcb9c.js";
+            window.path_to_searchindex_js = "../../searchindex-1acf7477.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-62f5f761.js"></script>
@@ -245,11 +245,43 @@ combined usage and capacity of both caches.</p>
 staging currently holds the download in memory. Inline nodes can serve bytecode and block access
 lists. They return empty account ranges, storage ranges and trie node responses to snap peers.</p>
 <h3 id="upgrading-from-v34"><a class="header" href="#upgrading-from-v34">Upgrading from v34</a></h3>
-<p>Use a fresh datadir and resync if the old directory contains RocksDB files. This includes older
-hybrid installations that already have an <code>ethrexdb.dat</code> file. Switching flags cannot convert
-that history. Keep the original directory for rollback with the matching older binary.
-Preserve the node key and JWT secret when moving to the new directory. Never mix files from
-different checkpoints.</p>
+<p>This release has no RocksDB, so it can neither open nor convert a database that used it. That includes
+older EthrexDB datadirs with the chain history in RocksDB, the default of v35. A node that starts on one
+takes the old database out of the way and syncs again without help:</p>
+<ul>
+<li><strong>It is moved</strong> to <code>ethrex_legacy_db.&lt;unix time&gt;/</code> inside the datadir. Delete that directory once you do
+not need it.</li>
+<li><strong>It is deleted instead if the disk has no room for it next to a new sync</strong>, because a node that fills its
+disk stops as well. This needs 320 GiB of free space on Mainnet, as a snap sync peaks at about 300 GiB.
+Other networks need twice the size of the old database plus 20 GiB, at most 320 GiB.</li>
+<li><strong>It is only deleted if it records that it is from a snap sync of the same network</strong>, and the node snap
+syncs again. All others are moved whatever the space, as peers may not have the history of a full sync.
+That includes databases from v34 and earlier, which did not record the sync mode. The disk may then fill
+up during the new sync.</li>
+<li><strong>An old database outside the subdirectory of the network</strong>, directly in <code>--datadir</code>, stays where it is. The
+node key is copied to the subdirectory.</li>
+</ul>
+<p>The node logs one warning with what it did. It only touches the database files of ethrex. The node key,
+the JWT secret, peers, logs and unknown files stay. If the start is interrupted, the next one finishes the job.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th><code>ETHREX_LEGACY_DATADIR</code></th><th>Effect</th></tr>
+</thead>
+<tbody>
+<tr><td>unset or <code>auto</code></td><td>As above.</td></tr>
+<tr><td><code>move</code></td><td>Always move the old database.</td></tr>
+<tr><td><code>delete</code></td><td>Always delete it, also the history of a full sync.</td></tr>
+<tr><td><code>refuse</code></td><td>Stop with an error and change nothing. Also the effect of <code>auto_reset_on_mismatch = false</code> if this variable is unset.</td></tr>
+</tbody>
+</table>
+</div>
+<p>To go back to the older release, stop the node, remove the new database (<code>ethrex removedb</code>) and move the
+files from the backup directory back. L2 datadirs with RocksDB files are refused, not replaced: an L2
+cannot sync its state again from peers. They need the older release, v36.0.0-rc.2 or earlier.</p>
+<p>These settings of older releases are ignored with a warning: <code>rocksdb_block_cache_size</code> in <code>ethrex.toml</code>,
+<code>--rocksdb.block-cache-size</code>, <code>ETHREX_ROCKSDB_BLOCK_CACHE_SIZE</code>, the storage backend <code>rocksdb</code>, and
+<code>--snap-version 2</code>. The cache that replaced the one of RocksDB has its own setting, <code>history_cache_size</code>.</p>
 <h3 id="optional-l2-sequencer-journal"><a class="header" href="#optional-l2-sequencer-journal">Optional L2 sequencer journal</a></h3>
 <p>For a persistent standard L2 sequencer with SQL rollup storage, set
 <code>ETHREX_L2_BLOCK_JOURNAL=create</code> to initialize <code>ethrexdb.journal</code>. On subsequent starts,
