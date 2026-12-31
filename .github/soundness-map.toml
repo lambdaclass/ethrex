@@ -203,6 +203,7 @@ harness = [
     "crates/storage/failpoint.rs",
     "crates/storage/tests/integrity.rs",
     "cmd/ethrex/tests/storage_crash_matrix.rs",
+    "cmd/ethrex/tests/random_kill/mod.rs",
 ]
 run = "cargo test -p ethrex --test storage_crash_matrix"
 runs_in = ".github/workflows/pr-main_l1.yaml"

@@ -244,12 +244,25 @@ pub(crate) fn validate_l2_storage_backend_and_datadir(
 /// Whether to use an L2 journal, and if so whether it can be created. Creation is explicit: later
 /// starts find the file, or require it if `mode` is `existing`.
 ///
-fn l2_journal_mode(mode: Option<&str>, journal: &Path) -> eyre::Result<Option<bool>> {
+/// An empty file is what a start that was killed while it created the journal leaves, but also what is left
+/// of a journal that lost its blocks. Only the operator can tell the two apart.
+pub fn l2_journal_mode(mode: Option<&str>, journal: &Path) -> eyre::Result<Option<bool>> {
     let create = match mode {
         Some("create") => true,
         Some("existing") => false,
-        None if journal.try_exists()? => false,
-        None => return Ok(None),
+        None => match std::fs::symlink_metadata(journal) {
+            Ok(metadata) => {
+                if metadata.is_file() && metadata.len() == 0 {
+                    return Err(eyre::eyre!(
+                        "the block journal {} is empty. If the start that created it was interrupted, start with ETHREX_L2_BLOCK_JOURNAL=create. If it was in use before, restore it from a backup: it may have blocks that the database lacks",
+                        journal.display()
+                    ));
+                }
+                false
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        },
         Some(_) => {
             return Err(eyre::eyre!(
                 "ETHREX_L2_BLOCK_JOURNAL must be create or existing"
@@ -961,7 +974,11 @@ mod tests {
         );
         assert!(l2_journal_mode(Some("other"), &journal).is_err());
         assert_eq!(l2_journal_mode(None, &journal).unwrap(), None);
+        // Its creation was interrupted.
         std::fs::write(&journal, "").unwrap();
+        let err = l2_journal_mode(None, &journal).unwrap_err().to_string();
+        assert!(err.contains("ETHREX_L2_BLOCK_JOURNAL=create"), "{err}");
+        std::fs::write(&journal, "contents").unwrap();
         assert_eq!(l2_journal_mode(None, &journal).unwrap(), Some(false));
     }
 

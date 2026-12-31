@@ -1739,14 +1739,14 @@
       },
       {
         "current": {},
-        "definition": "label_values(ethrex_db_total_live_sst_bytes, instance)",
+        "definition": "label_values(ethrex_db_backfill_frontier_block, instance)",
         "includeAll": false,
         "multi": false,
         "name": "instance",
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(ethrex_db_total_live_sst_bytes, instance)",
+          "query": "label_values(ethrex_db_backfill_frontier_block, instance)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 2,

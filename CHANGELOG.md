@@ -73,6 +73,14 @@ See [`soundness/CHANGELOG.md`](./soundness/CHANGELOG.md) for the full detailed s
 
 ## Perf
 
+### 2026-12-31
+
+- **Storage healing indexes more contracts at the same time ([#8143](https://github.com/lambdaclass/ethrex/pull/8143)):** when the pivot of a snap sync has to change, the memory for this follows that of the host instead of a fixed limit of four contracts. In two Mainnet syncs that were made to heal, one run each, 25 contracts per second were healed instead of 14, not counting the about 30 largest ones. The whole sync took the same time, as healing was less than a minute of it.
+
+### 2026-12-30
+
+- **Snap sync downloads faster and survives bad peers ([#8138](https://github.com/lambdaclass/ethrex/pull/8138)):** header batches download at the same time, peers are asked as fast as they answer, an aged pivot is kept if storage finishes on it, and checks run beside the download. Headers that do not fit are requested from other peers instead of starting the sync over. Cold Mainnet syncs on 1 Gbps took 1,268 s to 1,308 s, against 1,838 s before.
+
 ### 2026-12-29
 
 - **Snap sync overlaps more of its work with the download ([#8116](https://github.com/lambdaclass/ethrex/pull/8116)):** EthrexDB v6 shards are built by byte during bulk storage, the pivot rotates early when storage would outlive it, contract storage and bytecodes download during the state heal, and the header chain is validated beside the final build. Two cold Mainnet syncs on 1 Gbps took 1,815 s and 1,775 s, against 2,085 s and 2,557 s for the base.

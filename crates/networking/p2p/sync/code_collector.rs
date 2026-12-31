@@ -291,10 +291,17 @@ async fn flush_bg_candidate_batch(
     store: &Store,
     candidates: &mut Vec<H256>,
     chunk_tx: &mpsc::Sender<Vec<H256>>,
+    stats: &SpeculativeCodeStats,
     cancel: &CancellationToken,
 ) -> Result<bool, SyncError> {
     if candidates.is_empty() || cancel.is_cancelled() {
         candidates.clear();
+        return Ok(false);
+    }
+    if !stats
+        .wait_for_budget(PRE_ANCHOR_CODE_BUDGET_BYTES, cancel)
+        .await
+    {
         return Ok(false);
     }
     let to_check = std::mem::take(candidates);
@@ -328,6 +335,11 @@ async fn flush_bg_candidate_batch(
     }
     Ok(true)
 }
+
+/// Bytes of bytecode one sync cycle stores before the header chain has reached the consensus anchor.
+/// All of Mainnet's bytecode is 18 GB, so this only stops a sync that goes wrong: stored bytecodes
+/// are never deleted.
+const PRE_ANCHOR_CODE_BUDGET_BYTES: u64 = 32 << 30;
 
 /// What the background bytecode download of one sync cycle costs, in bytes of bytecode.
 ///
@@ -369,6 +381,20 @@ impl SpeculativeCodeStats {
         self.persisted.fetch_add(bytes, Ordering::Relaxed);
     }
 
+    /// Waits while more than `budget` bytes were written before the anchor was reached. Returns
+    /// `false` if cancelled.
+    async fn wait_for_budget(&self, budget: u64, cancel: &CancellationToken) -> bool {
+        while self.persisted_at_anchor.load(Ordering::Relaxed) == 0
+            && self.persisted_bytes() >= budget
+        {
+            tokio::select! {
+                () = cancel.cancelled() => return false,
+                () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+            }
+        }
+        true
+    }
+
     pub fn persisted_bytes(&self) -> u64 {
         self.persisted.load(Ordering::Relaxed)
     }
@@ -394,6 +420,8 @@ pub struct BackgroundCodeDownloader {
     verified_codes: Arc<VerifiedCodeSet>,
     stats: Arc<SpeculativeCodeStats>,
     handle: Option<JoinHandle<Result<u64, SyncError>>>,
+    /// See [`Self::accompany`].
+    companion: Option<JoinHandle<Result<(), SyncError>>>,
 }
 
 impl Drop for BackgroundCodeDownloader {
@@ -430,6 +458,7 @@ impl BackgroundCodeDownloader {
             let producer_store = store.clone();
             let producer_cancel = worker_cancel.clone();
             let producer_verified = Arc::clone(&worker_verified);
+            let producer_stats = Arc::clone(&worker_stats);
             let mut producer_guard = AbortProducerOnDrop::new(tokio::spawn(async move {
                 let mut seen: FxHashSet<H256> = FxHashSet::default();
                 let mut candidates: Vec<H256> = Vec::with_capacity(BG_FILTER_BATCH_SIZE);
@@ -459,6 +488,7 @@ impl BackgroundCodeDownloader {
                             &producer_store,
                             &mut candidates,
                             &chunk_tx,
+                            &producer_stats,
                             &producer_cancel,
                         )
                         .await?
@@ -487,6 +517,7 @@ impl BackgroundCodeDownloader {
                                 &producer_store,
                                 &mut candidates,
                                 &chunk_tx,
+                                &producer_stats,
                                 &producer_cancel,
                             )
                             .await?
@@ -504,6 +535,7 @@ impl BackgroundCodeDownloader {
                         &producer_store,
                         &mut candidates,
                         &chunk_tx,
+                        &producer_stats,
                         &producer_cancel,
                     )
                     .await?
@@ -530,6 +562,7 @@ impl BackgroundCodeDownloader {
                                 &producer_store,
                                 &mut candidates,
                                 &chunk_tx,
+                                &producer_stats,
                                 &producer_cancel,
                             )
                             .await?
@@ -547,6 +580,7 @@ impl BackgroundCodeDownloader {
                                     &producer_store,
                                     &mut candidates,
                                     &chunk_tx,
+                                    &producer_stats,
                                     &producer_cancel,
                                 )
                                 .await?
@@ -560,6 +594,7 @@ impl BackgroundCodeDownloader {
                             &producer_store,
                             &mut candidates,
                             &chunk_tx,
+                            &producer_stats,
                             &producer_cancel,
                         )
                         .await?
@@ -602,6 +637,7 @@ impl BackgroundCodeDownloader {
             verified_codes,
             stats,
             handle: Some(handle),
+            companion: None,
         }
     }
 
@@ -629,12 +665,35 @@ impl BackgroundCodeDownloader {
     pub async fn cancel_and_drain(mut self) -> Result<u64, SyncError> {
         self.cancel.cancel();
         let _ = self.tx.take();
-        if let Some(handle) = self.handle.as_mut() {
+        let codes = if let Some(handle) = self.handle.as_mut() {
             let res = handle.await;
             self.handle = None;
-            res?
+            res.map_err(SyncError::from).flatten()
         } else {
             Ok(0)
+        };
+        match (codes, self.join_companion().await) {
+            (Ok(count), Ok(())) => Ok(count),
+            (Err(err), Ok(())) | (Ok(_), Err(err)) => Err(err),
+            (Err(codes), Err(companion)) => {
+                error!(%codes, %companion, "The bytecode download and the work beside it failed");
+                Err(SyncError::more_severe(codes, companion))
+            }
+        }
+    }
+
+    /// Ties `task` to the sync cycle: whichever way the cycle ends, it waits for the task and
+    /// reports its failure, see [`Self::cancel_and_drain`] and [`Self::fail_with`].
+    pub(crate) fn accompany(&mut self, task: JoinHandle<Result<(), SyncError>>) {
+        debug_assert!(self.companion.is_none());
+        self.companion = Some(task);
+    }
+
+    /// Waits for the task given to [`Self::accompany`], if it was not waited for yet.
+    pub(crate) async fn join_companion(&mut self) -> Result<(), SyncError> {
+        match self.companion.take() {
+            Some(task) => task.await?,
+            None => Ok(()),
         }
     }
 
@@ -663,6 +722,30 @@ impl BackgroundCodeDownloader {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn bytecodes_wait_for_the_anchor_once_the_budget_is_used_up() {
+        let stats = Arc::new(SpeculativeCodeStats::default());
+        let cancel = CancellationToken::new();
+        assert!(stats.wait_for_budget(10, &cancel).await);
+        stats.record_buffered(10);
+        stats.record_persisted(10);
+        let waiting = |stats: &Arc<SpeculativeCodeStats>, cancel: &CancellationToken| {
+            let (stats, cancel) = (stats.clone(), cancel.clone());
+            tokio::spawn(async move { stats.wait_for_budget(10, &cancel).await })
+        };
+        let cancelled = waiting(&stats, &cancel);
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        assert!(!cancelled.is_finished());
+        cancel.cancel();
+        assert!(!cancelled.await.unwrap());
+
+        let anchored = waiting(&stats, &CancellationToken::new());
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        assert!(!anchored.is_finished());
+        stats.mark_anchored();
+        assert!(anchored.await.unwrap());
+    }
     use crate::peer_table::PeerTableServer;
     use crate::snap::client::request_bytecodes_streaming_with_limits;
     use bytes::Bytes;
@@ -799,6 +882,7 @@ pub(crate) mod tests {
             verified_codes: Arc::new(VerifiedCodeSet::new()),
             stats: Default::default(),
             handle: Some(tokio::spawn(async { result })),
+            companion: None,
         }
     }
 
@@ -825,6 +909,35 @@ pub(crate) mod tests {
             .fail_with(SyncError::NoBlockHeaders)
             .await;
         assert!(matches!(reported, SyncError::NoBlockHeaders), "{reported}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_companion_is_reported_however_the_cycle_ends() {
+        let with_companion = |codes, companion: Result<(), SyncError>| {
+            let mut download = finished_download(codes);
+            download.accompany(tokio::spawn(async {
+                tokio::task::yield_now().await;
+                companion
+            }));
+            download
+        };
+        let poisoned = || Err(SyncError::FlatStatePoisoned);
+        let ended = with_companion(Ok(3), poisoned()).cancel_and_drain().await;
+        assert!(matches!(ended, Err(SyncError::FlatStatePoisoned)));
+        for codes in [Ok(3), Err(SyncError::NoBlockHeaders)] {
+            let reported = with_companion(codes, poisoned())
+                .fail_with(SyncError::TargetSuperseded)
+                .await;
+            assert!(
+                matches!(reported, SyncError::FlatStatePoisoned),
+                "{reported}"
+            );
+        }
+        let mut download = with_companion(Ok(3), poisoned());
+        assert!(download.join_companion().await.is_err());
+        assert_eq!(download.cancel_and_drain().await.unwrap(), 3);
+        let ended = with_companion(Ok(3), Ok(())).cancel_and_drain().await;
+        assert_eq!(ended.unwrap(), 3);
     }
 
     #[test]
