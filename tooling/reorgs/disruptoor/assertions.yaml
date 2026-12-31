@@ -16,7 +16,7 @@
 
 id: deep-reorg-assertions
 name: "Deep reorg: partition-driven 100-slot fork validation"
-# 100 slots partition + 30 slots heal + overhead; 12s/slot -> ~1560s + margin
+# 100 slots partition + 30 slots heal + overhead; 6s/slot -> ~780s + margin
 timeout: 60m
 
 tasks:
@@ -79,7 +79,7 @@ tasks:
   # Step 3: let both halves build their own forks for ~100 slots
   # -------------------------------------------------------------------------
   - name: wait_for_slot
-    title: "Wait 100 slots while partition holds (~20 min)"
+    title: "Wait 100 slots while partition holds (~10 min)"
     timeout: 50m
     config:
       # Poll from current slot; wait an additional 100 slots

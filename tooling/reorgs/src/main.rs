@@ -477,7 +477,7 @@ async fn test_storage_slots_reorg(simulator: Arc<Mutex<Simulator>>) {
     assert_eq!(value_slot1, slot_value1);
 }
 
-/// How many blocks ethrex can revert. It answers a deeper reorg with `-38006`, as the engine API
+/// How many blocks ethrex can revert once its background checkpoint is done. It answers a deeper reorg with `-38006`, as the engine API
 /// asks for (`forkchoiceUpdatedV1`, point 6). Finalized blocks never revert, so on a live network
 /// such a reorg takes more than 128 blocks without finality.
 const REORG_LIMIT: usize = 128;
@@ -688,6 +688,7 @@ async fn test_deep_reorg_beyond_128(simulator: Arc<Mutex<Simulator>>) {
         .await;
     info!(depth = 150, "Asking for a reorg beyond the limit");
     node0.expect_reorg_refused(&chain_b, false).await;
+    node0.expect_reorg_refused(&fork.common, false).await;
     fork.assert_follows(node0, &chain_a, &[EFFECT_A, EFFECT_C])
         .await;
 
@@ -695,6 +696,9 @@ async fn test_deep_reorg_beyond_128(simulator: Arc<Mutex<Simulator>>) {
     let ancestor = chain_a.up_to(chain_a.len() - 1 - REORG_LIMIT);
     node0.wait_until_state_is_gone(ancestor.len() - 2).await;
     info!(depth = REORG_LIMIT, "Reorg as deep as the limit");
+    node0.update_forkchoice(&ancestor).await;
+    fork.assert_follows(node0, &ancestor, &[EFFECT_A]).await;
+    // The node may include the reverted transactions again, so only the head is known here.
     let chain_c = node0.extend_chain(ancestor.with_salt(2), 5).await;
-    fork.assert_follows(node0, &chain_c, &[EFFECT_A]).await;
+    assert_eq!(node0.head_hash().await, chain_c.tip_hash());
 }

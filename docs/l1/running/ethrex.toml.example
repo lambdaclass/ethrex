@@ -34,7 +34,7 @@ no_migrate = false
 skip_genesis_validation = false
 # Precompute execution witnesses on `engine_newPayload` once synced.
 precompute_witnesses = false
-# Optional operator cap on maximum reorg depth (0 rejects every reorg; omit for the default of 128 blocks, which it cannot raise).
+# Optional operator cap on maximum reorg depth (0 rejects every reorg; omit to go as far back as the node can, usually 128 blocks).
 # max_reorg_depth = 64
 
 [mempool]

@@ -27,9 +27,11 @@ use ethrex_rpc::{
         fork_choice::{ForkChoiceState, PayloadAttributesV3},
         payload::{ExecutionPayload, PayloadStatus, PayloadValidationStatus},
     },
+    utils::{RpcRequest, RpcResponse},
 };
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -129,6 +131,9 @@ impl Simulator {
             format!("--syncmode={:?}", opts.syncmode).to_lowercase(),
             "--force".to_string(),
             "--mempool.min-tip=0".to_string(),
+            // The nodes send from one account on competing chains. A transaction that spreads to
+            // the other node could end up on both chains.
+            "--mempool.private".to_string(),
         ])
         .stdin(Stdio::null())
         .stdout(logs_file.try_clone().unwrap())
@@ -141,8 +146,9 @@ impl Simulator {
         let child = cmd.spawn().expect("Failed to start ethrex process");
 
         let logs_file = File::open(&logs_file_path).expect("Failed to open logs file");
+        // The first start on a CI runner that has just built the binary can take several seconds.
         let enode =
-            tokio::time::timeout(Duration::from_secs(5), wait_for_initialization(logs_file))
+            tokio::time::timeout(Duration::from_secs(60), wait_for_initialization(logs_file))
                 .await
                 .expect("node initialization timed out");
         self.enodes.push(enode);
@@ -288,18 +294,22 @@ impl Node {
         );
     }
 
-    /// Waits until the node no longer has the state of block `number`. Blocks that are too old to
-    /// revert are written to disk in the background, so the limit is exact only after that.
+    /// Waits until the node answers that it no longer has the state of block `number`. Blocks that
+    /// are too old to revert are written to disk in the background, so the limit is exact only
+    /// after that.
     pub async fn wait_until_state_is_gone(&self, number: usize) {
-        let block = BlockIdentifier::Number(number as u64);
+        /// `RpcErr::PrunedHistoryUnavailable`
+        const PRUNED: i32 = 4444;
+
+        let params = vec![json!(H160::zero()), json!(format!("{number:#x}"))];
+        let request = RpcRequest::new("eth_getBalance", Some(params));
         let gone = async {
-            while self
-                .rpc_client
-                .get_balance(H160::zero(), block.clone())
-                .await
-                .is_ok()
-            {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            loop {
+                match self.rpc_client.send_request(request.clone()).await.unwrap() {
+                    RpcResponse::Success(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                    RpcResponse::Error(answer) if answer.error.code == PRUNED => break,
+                    RpcResponse::Error(answer) => panic!("unexpected error: {:?}", answer.error),
+                }
             }
         };
         tokio::time::timeout(Duration::from_secs(30), gone)
