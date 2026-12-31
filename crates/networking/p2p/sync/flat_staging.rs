@@ -1452,6 +1452,9 @@ pub struct SnapFlatStaging {
     /// Lets background builders behave as if the file descriptors only sufficed for this many runs.
     #[cfg(all(test, feature = "ethrexdb"))]
     pub(crate) max_runs_by_descriptors: AtomicUsize,
+    /// Called at the start of every storage scan that can be cancelled.
+    #[cfg(test)]
+    pub(crate) on_storage_scan: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Runs a storage shard may have before some are merged, see [`MANY_STORAGE_RUNS_PER_SHARD`].
     pub(crate) storage_run_limit: usize,
     instance_id: u64,
@@ -1670,6 +1673,8 @@ impl SnapFlatStaging {
         Ok(Self {
             #[cfg(all(test, feature = "ethrexdb"))]
             max_runs_by_descriptors: AtomicUsize::new(usize::MAX),
+            #[cfg(test)]
+            on_storage_scan: std::sync::OnceLock::new(),
             storage_run_limit: storage_run_limit(process_nofile_soft_limit()),
             instance_id: NEXT_STAGING_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             root_dir,
@@ -1843,6 +1848,8 @@ impl SnapFlatStaging {
         Ok(Some(Self {
             #[cfg(all(test, feature = "ethrexdb"))]
             max_runs_by_descriptors: AtomicUsize::new(usize::MAX),
+            #[cfg(test)]
+            on_storage_scan: std::sync::OnceLock::new(),
             storage_run_limit: storage_run_limit(process_nofile_soft_limit()),
             instance_id: NEXT_STAGING_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             root_dir,
@@ -5233,6 +5240,10 @@ impl SnapFlatStaging {
     ) -> Result<StorageIndexBuildOutcome, SyncError> {
         if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Ok(StorageIndexBuildOutcome::PrepBudgetExceeded);
+        }
+        #[cfg(test)]
+        if let Some(on_scan) = self.on_storage_scan.get() {
+            on_scan();
         }
         let depth = max_cache_depth.min(STORAGE_HASH_CACHE_DEPTH);
         let shard = shard_for_account(account_hash);
