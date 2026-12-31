@@ -119,3 +119,10 @@ path = "fuzz_targets/raw_transaction.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "bytecode"
+path = "fuzz_targets/bytecode.rs"
+test = false
+doc = false
+bench = false

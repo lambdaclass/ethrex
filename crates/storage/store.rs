@@ -9681,6 +9681,10 @@ impl Store {
         )
     }
 
+    pub fn slot_hashes(&self) -> Option<&Arc<crate::slot_hashes::SlotHashes>> {
+        self.backend.slot_hashes()
+    }
+
     /// Returns `true` iff the underlying storage backend runs Format v2 Unified Inline-Merkle.
     #[inline]
     pub fn is_inline_merkle_v2(&self) -> bool {
@@ -25133,7 +25137,10 @@ impl StateView {
             && pinned.storage_flat_trusted
             && !pinned.pinned_root.overlay_serves()
         {
-            let hashed_key = hash_key_fixed(&storage_key);
+            let hashed_key = self.store.slot_hashes().map_or_else(
+                || hash_key_fixed(&storage_key),
+                |table| table.digest(&storage_key),
+            );
             if self.store.is_inline_merkle_v2() {
                 let io_start = ethrex_common::utils::backend_read_metrics::is_active()
                     .then(std::time::Instant::now);

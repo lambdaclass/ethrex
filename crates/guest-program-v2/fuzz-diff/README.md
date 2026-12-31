@@ -325,6 +325,7 @@ run must print when it catches that bug, so it is caught for its own reason and 
 | Patch | The bug | What the quick run must report |
 |---|---|---|
 | `levm-mulmod-gas-off-by-one.patch` | LEVM charges MULMOD 9 gas, not 8 | `first gas divergence: MULMOD (0x09)` |
+| `levm-called-delegate-code.patch` | a call that is first to load an EIP-7702 delegate's code runs nothing | `levm PUSH0 at pc 43 depth 1, spec PUSH32 at pc 0 depth 2` |
 | `levm-import-block-gas.patch` | sequential import reports one more block gas | `build and import differ on block_gas` |
 | `levm-import-receipt-success.patch` | sequential import's receipt says a halted transaction succeeded | `the receipt's success bit` |
 | `levm-import-no-bal.patch` | sequential import drops its block access list | `produced no block access list` |

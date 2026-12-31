@@ -1,8 +1,9 @@
 //! Shared code for the fuzz targets. This file holds the RLP and RLPx targets' tables (which
 //! types a selector byte decodes as: every one ethrex decodes from bytes a peer controls,
 //! directly in an eth/snap message or nested inside one); [`discovery`] and [`rpc`] hold the
-//! discovery, JSON-RPC and raw-transaction targets.
+//! discovery, JSON-RPC and raw-transaction targets, and [`bytecode`] the bytecode one.
 
+pub mod bytecode;
 pub mod discovery;
 pub mod rpc;
 

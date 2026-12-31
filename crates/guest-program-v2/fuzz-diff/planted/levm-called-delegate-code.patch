@@ -1,0 +1,18 @@
+Expect: levm PUSH0 at pc 43 depth 1, spec PUSH32 at pc 0 depth 2
+
+LEVM runs nothing when a CALL is what first loads the code an EIP-7702 account delegates to.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/system.rs b/crates/vm/levm/src/opcode_handlers/system.rs
+index de6b188d86..5e0bbef74f 100644
+--- a/crates/vm/levm/src/opcode_handlers/system.rs
++++ b/crates/vm/levm/src/opcode_handlers/system.rs
+@@ -156,7 +156,8 @@ fn resolve_call_delegation_split(
+             let code = match db.codes.entry(ch) {
+                 std::collections::hash_map::Entry::Occupied(entry) => &*entry.into_mut(),
+                 std::collections::hash_map::Entry::Vacant(entry) => {
+-                    insert_call_target(entry, db.store.as_ref())?
++                    insert_call_target(entry, db.store.as_ref())?;
++                    return Ok(None);
+                 }
+             };
+             Ok((!code.is_empty()).then_some(ch))

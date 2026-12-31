@@ -539,6 +539,36 @@ fn discovery_seeds(root: &Path, repo: &Path) {
     let mut text = vec![2];
     text.extend_from_slice(enode.as_bytes());
     enr.add("url-enode", &text);
+
+    // bytecode: where to cut the bytes in two codes (of 256), then the bytes.
+    let bytecode = Seeds::new(root, "bytecode");
+    bytecode.add("jumpdest", &[0, 0x60, 0x03, 0x56, 0x5b, 0x00]);
+    let push32 = [&[0x7f][..], &[0x5b; 32]].concat();
+    bytecode.add(
+        "hidden-jumpdest",
+        &[&[0, 0x60, 0x5b, 0x5b][..], &push32, &[0x5b, 0x00]].concat(),
+    );
+    bytecode.add(
+        "truncated-push",
+        &[128, 0x5b, 0x7f, 0x5b, 0x5b, 0x5b, 0x61, 0x00, 0x5b],
+    );
+    bytecode.add(
+        "stale-bit",
+        &[&[128][..], &[0x5b; 40], &[0x00; 40]].concat(),
+    );
+    bytecode.add(
+        "shorter-second",
+        &[&[224][..], &[0x5b; 70], &[0x60; 10]].concat(),
+    );
+    // The only jump destination of the first is far past the end of the second.
+    bytecode.add(
+        "far-stale-bit",
+        &[&[253][..], &[0; 700], &[0x5b], &[0; 50], &[0x5b; 9]].concat(),
+    );
+    bytecode.add(
+        "delegation",
+        &[&[0, 0xef, 0x01, 0x00][..], &[0x5b; 20]].concat(),
+    );
 }
 
 /// Parameters, as a JSON array, for one seed request to `method`, built from the values of

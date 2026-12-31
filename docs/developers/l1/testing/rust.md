@@ -39,6 +39,7 @@ libFuzzer, with AddressSanitizer) in `fuzz/` at the repository root.
 | `enr` | a node record, raw or re-signed with a fixed key, or an `enode://`/`enr:` URL | `NodeRecord::decode`, signature verification, `Node::from_enr`, the fork-id peer filter; a validly signed record must be the canonical encoding of its content |
 | `rpc_request` | a JSON-RPC body for the HTTP port or the Auth-RPC port (with and without the raw-JSON `engine_newPayload` path) | the node's request handlers, dispatch and every method's parameter parsing and handler, over an in-memory chain the node built and executed itself; Auth-RPC must always answer JSON |
 | `raw_transaction` | the bytes of `eth_sendRawTransaction` | the RPC method, `SendRawTransactionRequest::decode_canonical` for every transaction type including the blob network form and EIP-7702 (which must be canonical), the blob bundle checks and `Blockchain::validate_transaction` (mempool admission) |
+| `bytecode` | two contract bytecodes | `Code`: deployed, taken as a call target before and after its scan, and built as initcode in a recycled buffer; its padding and jump destinations must be those of the bytes, by an instruction-by-instruction scan |
 
 The RLPx and discovery targets reach code behind the MAC, ECIES, hash, signature and
 AES-GCM checks through the `fuzzing` feature of `ethrex-p2p`, which exposes sessions,
