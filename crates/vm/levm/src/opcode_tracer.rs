@@ -1,11 +1,14 @@
 use bytes::Bytes;
 use ethrex_common::{
-    H256, U256,
+    Address, H256, U256,
     tracing::{MemoryChunk, OpcodeStep, OpcodeTraceResult},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// The slots of one contract that a trace has seen, with their latest values.
+type ContractStorage = Arc<BTreeMap<H256, H256>>;
 
 /// Configuration for the per-opcode (EIP-3155) tracer.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -35,7 +38,7 @@ pub(crate) struct OpcodeTracerCheckpoint {
     gas_used: u64,
     last_opcode_gas_cost: Option<u64>,
     last_step_index: Option<usize>,
-    cumulative_storage: Option<Arc<BTreeMap<H256, H256>>>,
+    cumulative_storage: Option<Arc<BTreeMap<Address, ContractStorage>>>,
 }
 
 /// Per-opcode (EIP-3155) tracer, emitted under the de-facto cross-client
@@ -69,20 +72,21 @@ pub struct LevmOpcodeTracer {
     /// steps (e.g. fused JUMPDEST) push directly without touching this index,
     /// preserving the parent opcode's pending finalize target.
     pub last_step_index: Option<usize>,
-    /// Cumulative map of every storage slot touched by an SLOAD/SSTORE so far in
-    /// this transaction, with the most recent value observed. Each
-    /// SLOAD/SSTORE-bearing step embeds a snapshot of this map under its
-    /// `storage` field, matching geth's structLogger behavior of accumulating
-    /// touched slots across the trace rather than emitting only the slot just
-    /// accessed. Empty until the first SLOAD/SSTORE; not reset between call
-    /// frames (consistent with how slot keys are indexed — by slot only, not by
-    /// `(address, slot)` — so cross-frame frame isolation is a separate concern).
-    /// Shared with the steps that embed it: a step that leaves the map as it was
+    /// Per contract, every storage slot touched by an SLOAD/SSTORE so far in this
+    /// transaction, with the most recent value observed. Each SLOAD/SSTORE step has a
+    /// snapshot of the map of its contract under its `storage` field, so slots add up
+    /// over the calls into a contract and never mix with those of another one.
+    /// Shared with the steps that have it: a step that leaves the map as it was
     /// takes another reference, and only a step that changes it copies the map.
     ///
     /// `None` when the tracer is disabled — no heap allocation, no `Arc` refcount
     /// bounce in `checkpoint()` / `rollback()` / `drop()`.
-    pub cumulative_storage: Option<Arc<BTreeMap<H256, H256>>>,
+    pub cumulative_storage: Option<Arc<BTreeMap<Address, ContractStorage>>>,
+    /// The contract of the step in progress and its map before that step, if it changed. An
+    /// SLOAD or SSTORE that halts its frame did not access the slot.
+    storage_undo: Option<(Address, Option<ContractStorage>)>,
+    /// Set by the handler of bytes that are no opcode at the fork of the block.
+    pub(crate) undefined_opcode: bool,
 }
 
 impl LevmOpcodeTracer {
@@ -98,6 +102,8 @@ impl LevmOpcodeTracer {
             last_opcode_gas_cost: None,
             last_step_index: None,
             cumulative_storage: None,
+            storage_undo: None,
+            undefined_opcode: false,
         }
     }
 
@@ -113,6 +119,8 @@ impl LevmOpcodeTracer {
             last_opcode_gas_cost: None,
             last_step_index: None,
             cumulative_storage: Some(Arc::default()),
+            storage_undo: None,
+            undefined_opcode: false,
         }
     }
 
@@ -144,15 +152,20 @@ impl LevmOpcodeTracer {
         memory_view: &[u8],
         mem_size: u64,
         return_data: &Bytes,
-        storage_kv: Option<(H256, H256)>,
+        storage_kv: Option<(Address, H256, H256)>,
     ) {
+        self.undefined_opcode = false;
+        self.storage_undo = None;
         // Update the cumulative storage map BEFORE the limit check so that the
         // observed slot value is preserved even when a later step is dropped by
         // the limit cap. Lazily initializes the map on the first storage-touching step.
-        if let Some((key, value)) = storage_kv {
-            let map = self.cumulative_storage.get_or_insert_with(Arc::default);
-            if map.get(&key) != Some(&value) {
-                Arc::make_mut(map).insert(key, value);
+        if let Some((contract, key, value)) = storage_kv {
+            let contracts = self.cumulative_storage.get_or_insert_with(Arc::default);
+            let before = contracts.get(&contract);
+            if before.and_then(|slots| slots.get(&key)) != Some(&value) {
+                self.storage_undo = Some((contract, before.cloned()));
+                let slots = Arc::make_mut(contracts).entry(contract).or_default();
+                Arc::make_mut(slots).insert(key, value);
             }
         }
 
@@ -183,10 +196,13 @@ impl LevmOpcodeTracer {
         // SLOAD/SSTORE steps embed the cumulative map rather than the single slot
         // they touched, as structLogger output does. Building the step without it
         // and sharing the snapshot here spares a single-slot map per step.
-        if storage_kv.is_some()
-            && let Some(ref map) = self.cumulative_storage
+        if let Some((contract, ..)) = storage_kv
+            && let Some(slots) = self
+                .cumulative_storage
+                .as_ref()
+                .and_then(|c| c.get(&contract))
         {
-            log.storage = Some(Arc::clone(map));
+            log.storage = Some(Arc::clone(slots));
         }
 
         self.last_step_index = Some(self.logs.len());
@@ -231,6 +247,8 @@ impl LevmOpcodeTracer {
         self.last_opcode_gas_cost = checkpoint.last_opcode_gas_cost;
         self.last_step_index = checkpoint.last_step_index;
         self.cumulative_storage = checkpoint.cumulative_storage;
+        self.storage_undo = None;
+        self.undefined_opcode = false;
     }
 
     /// Removes the uncommitted pre-step entry captured for an instruction whose execution was
@@ -267,13 +285,40 @@ impl LevmOpcodeTracer {
     /// No-op when the most recent `pre_step_capture` did not push (limit reached).
     /// Synthesized entries (e.g. fused JUMPDEST) push directly into `logs` without
     /// updating `last_step_index`, so this still patches the correct parent entry.
-    pub fn finalize_step(&mut self, gas_cost: u64, refund_after: u64, error: Option<&str>) {
+    ///
+    /// `halted` says that the opcode halted its frame exceptionally. It did not access its slot
+    /// then, so neither this step nor later ones show it.
+    pub fn finalize_step(
+        &mut self,
+        gas_cost: u64,
+        refund_after: u64,
+        error: Option<&str>,
+        halted: bool,
+    ) {
+        let undefined = std::mem::take(&mut self.undefined_opcode);
+        let undo = self.storage_undo.take();
+        if halted
+            && let Some((contract, before)) = undo
+            && let Some(contracts) = &mut self.cumulative_storage
+        {
+            let contracts = Arc::make_mut(contracts);
+            match before {
+                Some(slots) => contracts.insert(contract, slots),
+                None => contracts.remove(&contract),
+            };
+        }
         let Some(idx) = self.last_step_index.take() else {
             return;
         };
         if let Some(log) = self.logs.get_mut(idx) {
             log.gas_cost = gas_cost;
             log.refund = refund_after;
+            log.halted = halted;
+            // 0xfe is the one byte that is defined to be invalid.
+            log.undefined = undefined && log.op != 0xfe;
+            if halted {
+                log.storage = None;
+            }
             log.error = error.map(str::to_owned);
         }
     }
@@ -346,7 +391,7 @@ pub fn build_step(
     return_data: &Bytes,
     storage_kv: Option<(H256, H256)>,
 ) -> OpcodeStep {
-    // Stack: Some(vec) when capture enabled; None when disabled (emits JSON null).
+    // Stack: Some(vec) when capture enabled; None when disabled.
     let stack = if !cfg.disable_stack {
         Some(stack_view.to_vec())
     } else {
@@ -398,6 +443,9 @@ pub fn build_step(
         depth,
         return_data: return_data_field,
         refund,
+        refund_before: refund,
+        halted: false,
+        undefined: false,
         stack,
         memory,
         storage,
@@ -414,8 +462,14 @@ mod tests {
         H256::from_low_u64_be(n)
     }
 
+    /// The slots of the zero address that `tracer` has seen.
+    fn slots(tracer: &LevmOpcodeTracer) -> &BTreeMap<H256, H256> {
+        &tracer.cumulative_storage.as_ref().unwrap()[&Address::zero()]
+    }
+
     /// Records one step of `opcode` touching `storage_kv`, as the dispatch loop does.
     fn capture(tracer: &mut LevmOpcodeTracer, opcode: u8, storage_kv: Option<(H256, H256)>) {
+        let storage_kv = storage_kv.map(|(key, value)| (Address::zero(), key, value));
         tracer.pre_step_capture(0, opcode, 100, 1, 0, &[], &[], 0, &Bytes::new(), storage_kv);
     }
 
@@ -464,6 +518,38 @@ mod tests {
         }
     }
 
+    /// The slots of two contracts SHALL NOT mix, and a step that halts its frame SHALL show no
+    /// storage and leave none behind for later steps.
+    #[test]
+    fn storage_is_kept_per_contract_and_without_halted_steps() {
+        let mut tracer = LevmOpcodeTracer::new(OpcodeTracerConfig::default());
+        let (one, two) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        let mut step = |contract, key, value, halted: bool| {
+            let kv = Some((contract, slot(key), slot(value)));
+            tracer.pre_step_capture(0, 0x55, 100, 1, 0, &[], &[], 0, &Bytes::new(), kv);
+            tracer.finalize_step(1, 0, halted.then_some("Out Of Gas"), halted);
+        };
+        step(one, 1, 10, false);
+        step(two, 1, 20, false);
+        step(one, 1, 11, true);
+        step(two, 9, 90, true);
+        step(one, 2, 12, false);
+        step(two, 2, 22, false);
+        let expected: [Option<&[(u64, u64)]>; 6] = [
+            Some(&[(1, 10)]),
+            Some(&[(1, 20)]),
+            None,
+            None,
+            Some(&[(1, 10), (2, 12)]),
+            Some(&[(1, 20), (2, 22)]),
+        ];
+        for (index, (step, pairs)) in tracer.take_result().steps.iter().zip(expected).enumerate() {
+            let pairs =
+                pairs.map(|pairs| pairs.iter().map(|(k, v)| (slot(*k), slot(*v))).collect());
+            assert_eq!(step.storage.as_deref().cloned(), pairs, "step {index}");
+        }
+    }
+
     /// A step past the `limit` cap SHALL still update the map later steps embed.
     #[test]
     fn steps_past_the_limit_still_update_the_map() {
@@ -473,7 +559,7 @@ mod tests {
         });
         capture(&mut tracer, 0x54, Some((slot(1), slot(10))));
         capture(&mut tracer, 0x55, Some((slot(2), slot(20))));
-        assert_eq!(tracer.cumulative_storage.as_ref().map_or(0, |m| m.len()), 2);
+        assert_eq!(slots(&tracer).len(), 2);
         assert_eq!(tracer.take_result().steps.len(), 1);
     }
 
@@ -492,29 +578,20 @@ mod tests {
 
         capture(&mut tracer, 0x54, Some((slot(1), slot(10))));
         assert_eq!(tracer.logs.len(), 1);
-        assert_eq!(tracer.cumulative_storage.as_ref().unwrap().len(), 1);
+        assert_eq!(slots(&tracer).len(), 1);
 
         let cp = tracer.checkpoint();
 
         capture(&mut tracer, 0x55, Some((slot(2), slot(20))));
         capture(&mut tracer, 0x54, Some((slot(3), slot(30))));
         assert_eq!(tracer.logs.len(), 3);
-        assert_eq!(tracer.cumulative_storage.as_ref().unwrap().len(), 3);
+        assert_eq!(slots(&tracer).len(), 3);
 
         tracer.rollback(cp);
         assert_eq!(tracer.logs.len(), 1);
-        assert_eq!(tracer.cumulative_storage.as_ref().unwrap().len(), 1);
-        assert_eq!(
-            tracer.cumulative_storage.as_ref().unwrap().get(&slot(1)),
-            Some(&slot(10))
-        );
-        assert!(
-            !tracer
-                .cumulative_storage
-                .as_ref()
-                .unwrap()
-                .contains_key(&slot(2))
-        );
+        assert_eq!(slots(&tracer).len(), 1);
+        assert_eq!(slots(&tracer).get(&slot(1)), Some(&slot(10)));
+        assert!(!slots(&tracer).contains_key(&slot(2)));
     }
 
     #[test]

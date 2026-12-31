@@ -5709,8 +5709,10 @@ impl<'a> VM<'a> {
         // *after* the opcode's accounting applied.
         let refund_after = self.substate.refunded_gas;
         let err_str = error.get().map(|e| e.to_string());
+        // Not a REVERT that completes, which is no exceptional halt.
+        let halted = error.get().is_some_and(|error| !error.is_revert_opcode());
         self.opcode_tracer
-            .finalize_step(gas_cost, refund_after, err_str.as_deref());
+            .finalize_step(gas_cost, refund_after, err_str.as_deref(), halted);
     }
 
     /// Returns `true` if any `Rc` or `Weak` clone of `self.current_call_frame.memory.buffer`
@@ -6425,7 +6427,7 @@ impl<'a> VM<'a> {
         self.current_call_frame.memory.live_bytes()
     }
 
-    /// Pre-reads the storage key/value for the current SLOAD or SSTORE opcode.
+    /// Pre-reads the contract, storage key and value for the current SLOAD or SSTORE opcode.
     ///
     /// Returns `None` when:
     /// - `cfg.disable_storage` is set, or
@@ -6436,7 +6438,7 @@ impl<'a> VM<'a> {
     ///
     /// For SLOAD: key = `stack.top`; value = the *current* stored value read from the DB.
     /// For SSTORE: key = `stack.top`, value = `stack[top-1]` (the new value being written).
-    pub fn read_storage_for_trace(&mut self, opcode: u8) -> Option<(H256, H256)> {
+    pub fn read_storage_for_trace(&mut self, opcode: u8) -> Option<(Address, H256, H256)> {
         const SLOAD: u8 = 0x54;
         const SSTORE: u8 = 0x55;
 
@@ -6460,12 +6462,12 @@ impl<'a> VM<'a> {
             // a zero value would be indistinguishable from a legitimate never-written slot.
             let v = self.get_storage_value(addr, key).ok()?;
             let value = BigEndianHash::from_uint(&v);
-            Some((key, value))
+            Some((addr, key, value))
         } else {
             // SSTORE: need two stack elements (second from top = stack[top-1]).
             let value_u256 = *self.current_call_frame.stack.as_slice().get(1)?;
             let value = BigEndianHash::from_uint(&value_u256);
-            Some((key, value))
+            Some((addr, key, value))
         }
     }
 }
