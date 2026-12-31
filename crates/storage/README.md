@@ -28,12 +28,11 @@ let info = store.get_account_info(block_number, address)?;
 
 ## Deep-reorg cap and metrics
 
-By default the maximum reorg depth is physical: how far back the node can reconstruct
-state (in-memory layer retention plus the reverse-diff journal's reach). It is bounded
-only indirectly by finality, because finality advances prune the journal. To restrict
-this further, pass `--max-reorg-depth <N>` on the CLI; reorgs deeper than `N` are
-rejected with `-38006 TooDeepReorg`. NOTE: `--max-reorg-depth 0` rejects EVERY reorg,
-including routine 1-2 block reorgs — it does not restore the old 128-block cap.
+ethrex keeps the last 128 blocks reversible. It rejects a deeper reorg with
+`-38006 TooDeepReorg` and keeps its head. Finalized blocks never revert, so such a reorg
+takes more than 128 blocks without finality. `--max-reorg-depth <N>` lowers the limit; it
+cannot raise it. NOTE: `--max-reorg-depth 0` rejects EVERY reorg, including routine 1-2
+block reorgs.
 
 The following Prometheus metrics are exposed under `ethrex_reorg_*` /
 `ethrex_deep_reorg_*`:

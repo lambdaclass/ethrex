@@ -113,13 +113,11 @@ Ethrex tracks fork-choice reorg activity through 8 Prometheus metrics under the
 
 ### Limiting reorg depth
 
-The default ceiling is physical: how far back the node can reconstruct state
-(layer-cache retention plus journal reach), bounded only indirectly by finality
-because finality advances prune the journal. To restrict it further, pass
-`--max-reorg-depth <N>` when starting ethrex; reorgs deeper than `N` are rejected
-with `-38006 TooDeepReorg`. WARNING: `--max-reorg-depth 0` rejects EVERY reorg —
-including routine 1-2 block reorgs on a healthy network — it does not restore the
-old 128-block cap.
+ethrex keeps the last 128 blocks reversible. It rejects a deeper reorg with
+`-38006 TooDeepReorg` and keeps its head. Finalized blocks never revert, so such a
+reorg takes more than 128 blocks without finality. `--max-reorg-depth <N>` lowers the
+limit; it cannot raise it. WARNING: `--max-reorg-depth 0` rejects EVERY reorg,
+including routine 1-2 block reorgs on a healthy network.
 
 ---
 

@@ -21,10 +21,11 @@ use ethrex_p2p::snap::constants::PEER_REPLY_TIMEOUT;
 use ethrex_p2p::sync::SyncMode;
 use ethrex_rpc::{
     EngineClient, EthClient,
+    clients::auth::errors::{EngineClientError, ForkChoiceUpdatedError},
     types::{
         block_identifier::{BlockIdentifier, BlockTag},
         fork_choice::{ForkChoiceState, PayloadAttributesV3},
-        payload::{ExecutionPayload, PayloadValidationStatus},
+        payload::{ExecutionPayload, PayloadStatus, PayloadValidationStatus},
     },
 };
 use nix::sys::signal::{self, Signal};
@@ -268,6 +269,52 @@ impl Node {
         .expect("timed out waiting for node to sync");
     }
 
+    /// Asks for a reorg to the tip of `chain`, and to build on it if `build`. It must be refused
+    /// with `-38006: Too deep reorg`; any other answer, `SYNCING` included, fails the test.
+    pub async fn expect_reorg_refused(&self, chain: &Chain, build: bool) {
+        let attributes = build.then(|| chain.get_next_payload_attributes());
+        let answer = self
+            .engine_client
+            .engine_forkchoice_updated_v3(chain.get_fork_choice_state(), attributes)
+            .await;
+        assert!(
+            matches!(
+                answer,
+                Err(EngineClientError::FailedDuringForkChoiceUpdate(
+                    ForkChoiceUpdatedError::TooDeepReorg(_)
+                ))
+            ),
+            "expected -38006, got {answer:?}"
+        );
+    }
+
+    /// Waits until the node no longer has the state of block `number`. Blocks that are too old to
+    /// revert are written to disk in the background, so the limit is exact only after that.
+    pub async fn wait_until_state_is_gone(&self, number: usize) {
+        let block = BlockIdentifier::Number(number as u64);
+        let gone = async {
+            while self
+                .rpc_client
+                .get_balance(H160::zero(), block.clone())
+                .await
+                .is_ok()
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), gone)
+            .await
+            .expect("the node still has a state that should be too old");
+    }
+
+    pub async fn head_hash(&self) -> H256 {
+        self.rpc_client
+            .get_block_by_number(BlockIdentifier::Tag(BlockTag::Latest), false)
+            .await
+            .unwrap()
+            .hash
+    }
+
     pub async fn build_payload(&self, mut chain: Chain) -> Chain {
         let fork_choice_state = chain.get_fork_choice_state();
         let mut payload_attributes = chain.get_next_payload_attributes();
@@ -342,15 +389,14 @@ impl Node {
     /// touching `Chain` bookkeeping. Use when a test needs to feed blocks built
     /// on another node into this node ; for the common "build then notify on
     /// the same node" flow, prefer [`Self::notify_new_payload`].
-    pub async fn submit_block(&self, block: &Block) {
+    pub async fn submit_block(&self, block: &Block) -> PayloadStatus {
         let execution_payload = ExecutionPayload::from_block(block.clone(), None);
         let commitments = vec![];
         let parent_beacon_block_root = block.header.parent_beacon_block_root.unwrap();
-        let _payload_status = self
-            .engine_client
+        self.engine_client
             .engine_new_payload_v4(execution_payload, commitments, parent_beacon_block_root)
             .await
-            .unwrap();
+            .unwrap()
     }
 
     pub async fn notify_new_payload(&self, chain: &Chain) {
@@ -563,6 +609,18 @@ impl Chain {
             safe_height: self.safe_height,
             salt: self.salt,
         }
+    }
+
+    pub fn tip_hash(&self) -> H256 {
+        *self.block_hashes.last().unwrap()
+    }
+
+    /// This chain up to the block at `height`.
+    pub fn up_to(&self, height: usize) -> Self {
+        let mut chain = self.fork();
+        chain.block_hashes.truncate(height + 1);
+        chain.blocks.truncate(height + 1);
+        chain
     }
 
     /// Returns this chain with its salt replaced, so subsequent `build_payload`

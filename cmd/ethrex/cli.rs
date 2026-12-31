@@ -1104,7 +1104,7 @@ pub struct Options {
     #[arg(
         long = "max-reorg-depth",
         value_name = "MAX_REORG_DEPTH",
-        help = "Optional operator override for the maximum reorg depth. Omit for finality-bounded cap. Set to 0 to disable deep reorgs entirely. Set to d to reject reorgs of depth > d.",
+        help = "Optional operator override for the maximum reorg depth. Omit for the default of 128 blocks, which it can lower but not raise. Set to 0 to reject every reorg. Set to d to reject reorgs of depth > d.",
         help_heading = "Node options",
         env = "ETHREX_MAX_REORG_DEPTH"
     )]

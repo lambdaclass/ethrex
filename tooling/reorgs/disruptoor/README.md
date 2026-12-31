@@ -1,8 +1,9 @@
 # Deep-reorg Kurtosis scenario
 
 This directory contains the Kurtosis enclave config and assertoor task spec
-for driving a deep reorg (>128 blocks) on a live EL+CL network and validating
-that ethrex converges correctly.
+for driving a deep reorg on a live EL+CL network and validating that ethrex
+converges correctly. The partition lasts 100 slots: ethrex reverts at most 128
+blocks and answers a deeper reorg with `-38006`.
 
 ## Known limitation: this harness does not reliably hit the deep-reorg path
 
@@ -16,8 +17,9 @@ cargo run -- deep_reorg_side_chain_replay /abs/path/target/release/ethrex
 ```
 
 Those drive `engine_newPayload` + `forkchoiceUpdated` directly and gate on the
-node returning `VALID` at a head 150/200 blocks deep, so they reach the code
-under test every run. Use this harness only for live-network sanity checks.
+node applying a reorg of exactly 128 blocks and refusing a deeper one, so they
+reach the code under test every run. Use this harness only for live-network
+sanity checks.
 
 Why the partition harness is unreliable, observed end to end:
 
@@ -39,7 +41,7 @@ to be the longer one) and a CL that re-peers cleanly after a heal.
 | File | Purpose |
 |---|---|
 | `network-partition-deep-reorg.yaml` | Kurtosis enclave manifest (4 EL/CL pairs + disruptoor) |
-| `assertions.yaml` | Assertoor task spec: partition, wait 200 slots, heal, assert |
+| `assertions.yaml` | Assertoor task spec: partition, wait 100 slots, heal, assert |
 
 ## Installing Kurtosis
 
@@ -88,5 +90,5 @@ you may need to adjust:
 
 - `validator_count` per participant (affects finalization speed)
 - `seconds_per_slot` (12 s is mainnet; lower for faster iteration locally)
-- Partition duration (`minSlotDelta: 200` in `assertions.yaml`)
+- Partition duration (`minSlotDelta: 100` in `assertions.yaml`)
 - Service names passed to disruptoor (inspect with `kurtosis service ls deep-reorg`)
