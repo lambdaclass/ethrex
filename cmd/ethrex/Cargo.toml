@@ -12,6 +12,7 @@ build = "build.rs"
 [dependencies]
 ethrex-blockchain.workspace = true
 ethrex-common.workspace = true
+ethrex-clone = { path = "../../tooling/clone", optional = true, features = ["datadir"] }
 ethrex-config.workspace = true
 ethrex-crypto = { workspace = true, default-features = true }
 ethrex-dev = { path = "../../crates/blockchain/dev", optional = true }
@@ -113,7 +114,7 @@ c-kzg = [
   "ethrex-rpc/c-kzg",
 ]
 metrics = ["ethrex-blockchain/metrics", "ethrex-l2?/metrics", "ethrex-p2p/metrics"]
-ethrexdb = ["ethrex-storage/ethrexdb", "ethrex-p2p/ethrexdb", "ethrex-blockchain/ethrexdb", "ethrex-fork?/ethrexdb"]
+ethrexdb = ["dep:ethrex-clone", "ethrex-storage/ethrexdb", "ethrex-p2p/ethrexdb", "ethrex-blockchain/ethrexdb", "ethrex-fork?/ethrexdb"]
 jemalloc = ["dep:tikv-jemallocator"]
 jemalloc_profiling = [
   "jemalloc",
@@ -168,6 +169,8 @@ axum.workspace = true
 ethrex-blockchain = { workspace = true, features = ["testing"] }
 ethrex-storage = { workspace = true, features = ["testing"] }
 ethrex-trie.workspace = true
+ring = "0.17"
+sha2.workspace = true
 tempfile.workspace = true
 
 [lints]

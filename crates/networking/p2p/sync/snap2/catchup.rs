@@ -11,7 +11,7 @@
 //! Every pivot move runs this before the download resumes against the new root,
 //! so the flat state is never more than one pivot behind the range requests.
 
-use std::{future::Future, sync::Arc};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use ethrex_common::{
     H256,
@@ -21,6 +21,7 @@ use ethrex_common::{
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_storage::Store;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -29,6 +30,8 @@ use crate::{
     snap::constants::{BAL_MAX_RETRIES_PER_BLOCK, BAL_REQUEST_BATCH_SIZE},
     sync::{
         SyncDiagnostics, SyncError,
+        full::SyncTargetGuard,
+        snap_sync::wait_for_fcu_epoch_change,
         snap2::{DownloadCursor, FlatState, apply_bal_flat},
     },
 };
@@ -44,6 +47,12 @@ use crate::{
 ///
 /// [EIP-7928]: https://eips.ethereum.org/EIPS/eip-7928
 pub const MAX_CATCH_UP_BLOCKS: u64 = 3533 * 32;
+
+/// How long a catch-up waits for a peer it can ask, all blocks together, and the pause between two attempts.
+/// All may be busy or have just left, and without this the whole partial state would be discarded at once.
+/// The time of requests that no peer answered counts too.
+const PEER_PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 1_000 } else { 20_000 });
+const PEER_WAIT: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 2_000 });
 
 /// Whether rolling the flat state from `from` to `to` would span more blocks
 /// than peers are required to retain access lists for.
@@ -82,6 +91,24 @@ pub async fn catch_up(
         diagnostics,
     )
     .await
+}
+
+/// `work`, given up at once when the sync is cancelled or another chain is chosen. The state it worked on is
+/// discarded then, so it may stop between any two blocks.
+pub(super) async fn unless_superseded(
+    store: &Store,
+    target: &SyncTargetGuard,
+    work: impl Future<Output = Result<(), SyncError>>,
+) -> Result<(), SyncError> {
+    let mut epoch = store.subscribe_fcu_epoch();
+    tokio::select! {
+        biased;
+        () = target.cancel_token().cancelled() => Err(SyncError::TargetSuperseded),
+        () = wait_for_fcu_epoch_change(store, target.target_fcu_epoch, &mut epoch) => {
+            Err(SyncError::TargetSuperseded)
+        }
+        result = work => result,
+    }
 }
 
 /// What one request step yields: the entries in request order and the peer
@@ -130,6 +157,7 @@ where
         "snap/2 catch-up: rolling flat state forward"
     );
 
+    let mut waited = Duration::ZERO;
     for batch in headers.chunks(BAL_REQUEST_BATCH_SIZE) {
         let mut applied = 0usize;
         // Failures since the last block that applied. Every failure concerns the
@@ -150,17 +178,27 @@ where
 
             let (response, peer_id) = loop {
                 diagnostics.write().await.snap2_bal_requests_sent += 1;
+                let asked_at = Instant::now();
                 match request_bals(pending.clone(), tried.clone()).await? {
                     Some(served) => break served,
                     // Every peer not yet tried for this block has been. Ask the
                     // tried ones again, until the retry cap below settles it.
-                    None if !tried.is_empty() => tried.clear(),
+                    None if !tried.is_empty() => {
+                        waited += asked_at.elapsed();
+                        tried.clear();
+                    }
                     None => {
-                        diagnostics.write().await.snap2_peer_failures += 1;
-                        return Err(SyncError::Snap2CatchUpStalled(
-                            batch[applied].number,
-                            "no peer could serve block access lists".to_string(),
-                        ));
+                        waited += asked_at.elapsed();
+                        if waited >= PEER_PATIENCE {
+                            diagnostics.write().await.snap2_peer_failures += 1;
+                            return Err(SyncError::Snap2CatchUpStalled(
+                                batch[applied].number,
+                                "no peer could serve block access lists".to_string(),
+                            ));
+                        }
+                        debug!(?waited, "No peer to ask for block access lists, waiting");
+                        tokio::time::sleep(PEER_WAIT).await;
+                        waited += PEER_WAIT;
                     }
                 }
             };
@@ -210,32 +248,39 @@ where
                 };
 
                 // A list that is malformed is as bad as one with the wrong hash:
-                // the peer served data it should not have. Charged the same way,
-                // or the peer would stay best ranked and serve it again after
-                // the restart this error causes.
-                let malformed = bal
+                // the peer served data it should not have. It is charged the same way,
+                // and nothing of the list is applied, so the block is asked for again,
+                // from another peer.
+                let wrong = bal
                     .validate_ordering()
                     .map_err(|err| format!("bad ordering: {err}"))
                     .and_then(|()| {
                         validate_bal_code_sizes(&bal, AMSTERDAM_MAX_CODE_SIZE)
                             .map_err(|err| format!("bad code size: {err}"))
+                    })
+                    .and_then(|()| {
+                        let expected = header
+                            .block_access_list_hash
+                            .unwrap_or(*EMPTY_BLOCK_ACCESS_LIST_HASH);
+                        let actual = bal.compute_hash(&NativeCrypto);
+                        if actual == expected {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "access list hash {actual:?} does not match header {expected:?}"
+                            ))
+                        }
                     });
-                if let Err(reason) = malformed {
+                if let Err(reason) = wrong {
                     let _ = peer_table.record_critical_failure(peer_id);
                     diagnostics.write().await.snap2_validation_failures += 1;
-                    return Err(SyncError::Snap2CatchUpStalled(header.number, reason));
-                }
-                let expected = header
-                    .block_access_list_hash
-                    .unwrap_or(*EMPTY_BLOCK_ACCESS_LIST_HASH);
-                let actual = bal.compute_hash(&NativeCrypto);
-                if actual != expected {
-                    let _ = peer_table.record_critical_failure(peer_id);
-                    diagnostics.write().await.snap2_validation_failures += 1;
-                    return Err(SyncError::Snap2CatchUpStalled(
-                        header.number,
-                        format!("access list hash {actual:?} does not match header {expected:?}"),
-                    ));
+                    tried.push(peer_id);
+                    attempts += 1;
+                    if attempts >= BAL_MAX_RETRIES_PER_BLOCK {
+                        return Err(SyncError::Snap2CatchUpStalled(header.number, reason));
+                    }
+                    warn!(%peer_id, block = header.number, %reason, "Peer sent a wrong block access list, requesting it from another peer");
+                    break;
                 }
 
                 let stats = apply_bal_flat(flat, cursor, store, &bal)?;
@@ -320,7 +365,6 @@ mod tests {
         collections::HashMap,
         net::{IpAddr, Ipv4Addr},
         sync::Mutex,
-        time::Duration,
     };
 
     use ethrex_common::{
@@ -349,6 +393,10 @@ mod tests {
         Serve,
         /// Every requested list, then one entry more than was asked for.
         Oversized,
+        /// This many right lists, then those of other blocks.
+        WrongAfter(usize),
+        /// This many right lists, then ones with their accounts out of order.
+        MalformedAfter(usize),
     }
 
     type Chain = (
@@ -454,6 +502,20 @@ mod tests {
                 .iter()
                 .map(|hash| bals.get(hash).cloned())
                 .chain([None])
+                .collect(),
+            Answer::WrongAfter(right) | Answer::MalformedAfter(right) => pending
+                .iter()
+                .enumerate()
+                .map(|(index, hash)| {
+                    if index < right {
+                        return bals.get(hash).cloned();
+                    }
+                    let account = |address| AccountChanges::new(Address::from_low_u64_be(address));
+                    Some(BlockAccessList::from_accounts(match script[&peer_id] {
+                        Answer::WrongAfter(_) => vec![account(0xbad)],
+                        _ => vec![account(2), account(1)],
+                    }))
+                })
                 .collect(),
         };
         Ok(Some((reply, peer_id)))
@@ -584,6 +646,178 @@ mod tests {
         let diagnostics = diagnostics.read().await;
         assert_eq!(diagnostics.snap2_peer_failures, 1);
         assert_eq!(diagnostics.snap2_blocks_replayed, 3);
+    }
+
+    /// A wrong or malformed list SHALL not end the catch-up, which would discard the whole partial
+    /// state: the lists before it stay applied, its peer is charged, and another peer is asked for
+    /// that block. If all that can be asked send wrong ones it SHALL stop at the retry cap.
+    #[tokio::test]
+    async fn a_wrong_list_is_requested_from_another_peer() {
+        for bad_answer in [
+            Answer::WrongAfter(0),
+            Answer::WrongAfter(2),
+            Answer::MalformedAfter(0),
+            Answer::MalformedAfter(2),
+        ] {
+            for served in [true, false] {
+                let store = Store::new("memory", EngineType::InMemory).expect("in-memory store");
+                let (from, headers, bals) = chain(&store, 3).await;
+                let to = headers.last().expect("chain").clone();
+                let (bad, full) = (node(1), node(2));
+                let mut nodes = vec![bad.clone()];
+                if served {
+                    nodes.push(full.clone());
+                }
+                let table = table_with(&store, &nodes).await;
+                for _ in 0..10 {
+                    table.record_success(bad.node_id()).expect("score");
+                }
+                let script =
+                    HashMap::from([(bad.node_id(), bad_answer), (full.node_id(), Answer::Serve)]);
+                let (_dir, flat) = flat_state();
+                let (cursor, diagnostics) = (DownloadCursor::new(1), diagnostics());
+                let asked = Mutex::new(Vec::new());
+
+                let result = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    catch_up_via(
+                        &store,
+                        &table,
+                        |pending, exclude| {
+                            scripted_request(&table, &script, &bals, &asked, pending, exclude)
+                        },
+                        &flat,
+                        &cursor,
+                        &from,
+                        &to,
+                        &diagnostics,
+                    ),
+                )
+                .await
+                .expect("the catch-up must not loop");
+
+                let asked = asked.into_inner().expect("asked");
+                let diagnostics = diagnostics.read().await;
+                if served {
+                    result.expect("the other peer has the lists");
+                    assert_eq!(asked, vec![bad.node_id(), full.node_id()]);
+                    assert_eq!(diagnostics.snap2_blocks_replayed, 3);
+                    assert_eq!(diagnostics.snap2_validation_failures, 1);
+                    let score = table.get_score(bad.node_id()).await.expect("score");
+                    assert_eq!(score, MIN_SCORE_CRITICAL);
+                } else if matches!(
+                    bad_answer,
+                    Answer::WrongAfter(0) | Answer::MalformedAfter(0)
+                ) {
+                    assert!(
+                        matches!(result, Err(SyncError::Snap2CatchUpStalled(1, _))),
+                        "{result:?}"
+                    );
+                    assert_eq!(asked.len(), BAL_MAX_RETRIES_PER_BLOCK as usize);
+                    assert_eq!(diagnostics.snap2_blocks_replayed, 0);
+                } else {
+                    // Alone, its next answer begins with right lists again.
+                    result.expect("the rest comes with the second answer");
+                    assert_eq!(asked, vec![bad.node_id(); 2]);
+                    assert_eq!(diagnostics.snap2_blocks_replayed, 3);
+                    assert_eq!(diagnostics.snap2_validation_failures, 1);
+                }
+            }
+        }
+    }
+
+    /// How a catch-up of three blocks goes when no peer answers its first `unanswered` requests, each after
+    /// `delay`, and how many requests it made.
+    async fn catch_up_without_peers(
+        unanswered: u32,
+        delay: Duration,
+        stop: impl FnOnce(&Store, &SyncTargetGuard),
+    ) -> (Result<(), SyncError>, u32, u64) {
+        let store = Store::new("memory", EngineType::InMemory).expect("in-memory store");
+        let (from, headers, bals) = chain(&store, 3).await;
+        let to = headers.last().expect("chain").clone();
+        let full = node(1);
+        let table = table_with(&store, std::slice::from_ref(&full)).await;
+        let script = HashMap::from([(full.node_id(), Answer::Serve)]);
+        let (_dir, flat) = flat_state();
+        let (cursor, diagnostics) = (DownloadCursor::new(1), diagnostics());
+        let asked = Mutex::new(Vec::new());
+        let requests = std::sync::atomic::AtomicU32::new(0);
+        let target = SyncTargetGuard::from_epoch(store.fcu_epoch(), to.hash());
+        let first_request = tokio::sync::Notify::new();
+
+        let work = catch_up_via(
+            &store,
+            &table,
+            |pending, exclude| {
+                let there =
+                    requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= unanswered;
+                first_request.notify_one();
+                let answer = scripted_request(&table, &script, &bals, &asked, pending, exclude);
+                async move {
+                    if there {
+                        return answer.await;
+                    }
+                    tokio::time::sleep(delay).await;
+                    Ok(None)
+                }
+            },
+            &flat,
+            &cursor,
+            &from,
+            &to,
+            &diagnostics,
+        );
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(unless_superseded(&store, &target, work), async {
+                first_request.notified().await;
+                stop(&store, &target);
+            })
+        })
+        .await
+        .expect("the wait is limited");
+        let replayed = diagnostics.read().await.snap2_blocks_replayed;
+        (result, requests.into_inner(), replayed)
+    }
+
+    /// Without a peer to ask, the catch-up SHALL wait for one for a limited time before it gives up and the
+    /// partial state is discarded. Requests that time out SHALL use up that time as well.
+    #[tokio::test]
+    async fn a_catch_up_waits_for_a_peer() {
+        let (result, requests, replayed) =
+            catch_up_without_peers(2, Duration::ZERO, |_, _| {}).await;
+        result.expect("the peer has the lists");
+        assert_eq!((requests, replayed), (3, 3));
+
+        for (delay, most) in [(Duration::ZERO, 11), (PEER_PATIENCE, 1)] {
+            let (result, requests, _) = catch_up_without_peers(u32::MAX, delay, |_, _| {}).await;
+            assert!(
+                matches!(result, Err(SyncError::Snap2CatchUpStalled(1, _))),
+                "{result:?}"
+            );
+            assert!((1..=most).contains(&requests), "{requests} requests");
+        }
+    }
+
+    /// A catch-up that waits for its peers SHALL end at once when the sync is cancelled or another chain is
+    /// chosen.
+    #[tokio::test]
+    async fn a_waiting_catch_up_ends_with_its_sync() {
+        let hour = Duration::from_secs(3_600);
+        let stops: [fn(&Store, &SyncTargetGuard); 2] = [
+            |_, target| target.cancel_token().cancel(),
+            |store, _| {
+                store.bump_fcu_epoch();
+            },
+        ];
+        for stop in stops {
+            let (result, requests, _) = catch_up_without_peers(u32::MAX, hour, stop).await;
+            assert!(
+                matches!(result, Err(SyncError::TargetSuperseded)),
+                "{result:?}"
+            );
+            assert_eq!(requests, 1);
+        }
     }
 
     /// A new pivot that is the old one SHALL need no catch-up. A different

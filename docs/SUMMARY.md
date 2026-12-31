@@ -32,6 +32,7 @@
   - [Crate Map](./l1/architecture/crate_map.md)
   - [Mempool](./l1/architecture/mempool.md)
   - [In-node Quotes and Block Building](./l1/architecture/quotes_and_building.md)
+  - [Downloading clone snapshots](./l1/architecture/clone_download.md)
 - [Fundamentals](./l1/fundamentals/README.md)
   - [Metrics]()
   - [Logs]()

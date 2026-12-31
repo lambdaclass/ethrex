@@ -275,9 +275,8 @@ blocks measured ~125 KiB against the ~105 KiB full-range average), so throughput
 blocks/day rises over the course of a run and an early sample overestimates the
 final total.
 
-The [DB observability](../../developers/l1/db-observability.md) dashboard breaks
-this growth down per column family (`bodies`, `receipts_v2`,
-`transaction_locations`). While filling, it uses spare network and CPU in the
+The [DB observability](../../developers/l1/db-observability.md) dashboard shows
+how far the backfill has come and its speed. While filling, it uses spare network and CPU in the
 background; it is rate-limited and yields to chain-head following, so it does not
 slow down block processing.
 

@@ -305,9 +305,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = CancellationToken::new();
+        // Stopped before the request has arrived, the server would close an idle connection.
+        let arrived = std::sync::Arc::new(tokio::sync::Notify::new());
+        let in_handler = arrived.clone();
         let slow = Router::new().route(
             "/",
-            post(|| async {
+            post(move || async move {
+                in_handler.notify_one();
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 "done"
             }),
@@ -328,7 +332,9 @@ mod tests {
                 .await
                 .unwrap()
         });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::timeout(Duration::from_secs(60), arrived.notified())
+            .await
+            .expect("the request arrives");
         stop.cancel();
         assert_eq!(request.await.unwrap(), "done");
         server.await.unwrap().unwrap();

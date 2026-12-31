@@ -50,7 +50,8 @@ use crate::{
 pub enum StorageBackendArg {
     Ethrexdb,
     #[default]
-    #[value(name = "ethrexdb-pure")]
+    // `rocksdb` was a backend of older releases. It is ignored with a warning.
+    #[value(name = "ethrexdb-pure", alias = "rocksdb")]
     EthrexdbPure,
 }
 
@@ -277,6 +278,9 @@ impl CLI {
         matches: &clap::ArgMatches,
     ) -> eyre::Result<(Self, Option<RuntimeConfig>)> {
         let mut cli = Self::from_arg_matches(matches)?;
+        if crate::config::note_retired_options(matches) {
+            cli.opts.storage_backend = None;
+        }
 
         // For `ethrex doctor`, capture any `--config` validation errors into `DoctorConfigStatus`
         // rather than failing before `doctor` runs, so `ethrex doctor --json` always emits a
@@ -423,6 +427,8 @@ impl CLI {
         match &cli.command {
             #[cfg(feature = "fork")]
             Some(Subcommand::Fork(_)) => {}
+            #[cfg(feature = "ethrexdb")]
+            Some(Subcommand::Clone(_)) => {}
             #[cfg(feature = "partial")]
             Some(Subcommand::PartialStatefulNode(psn_cmd)) => {
                 validate_effective_options(&psn_cmd.opts)?;
@@ -482,7 +488,7 @@ pub struct Options {
         long = "storage-backend",
         value_name = "BACKEND",
         value_enum,
-        help = "Use ethrexdb-pure (default) for EthrexDB v6 and pure-Rust chain history. The ethrexdb alias selects the same format. Legacy datadirs require a fresh sync.",
+        help = "Use ethrexdb-pure (default) for EthrexDB v6 and pure-Rust chain history. The ethrexdb alias selects the same format. Databases of older releases that used RocksDB are replaced with a fresh sync.",
         help_heading = "Storage options",
         env = "ETHREX_STORAGE_BACKEND"
     )]
@@ -495,6 +501,14 @@ pub struct Options {
         env = "ETHREX_HISTORY_CACHE_SIZE"
     )]
     pub history_cache_size: Option<usize>,
+    /// Setting of older releases, ignored with a warning.
+    #[arg(
+        long = "rocksdb.block-cache-size",
+        value_name = "BYTES",
+        hide = true,
+        env = "ETHREX_ROCKSDB_BLOCK_CACHE_SIZE"
+    )]
+    pub retired_rocksdb_block_cache_size: Option<String>,
     #[arg(
         long = "code-cache-size",
         value_name = "BYTES",
@@ -1203,6 +1217,7 @@ impl Default for Options {
             datadir: Default::default(),
             storage_backend: None,
             history_cache_size: None,
+            retired_rocksdb_block_cache_size: None,
             code_cache_size: None,
             syncmode: Default::default(),
             snap_version: Default::default(),
@@ -1305,6 +1320,7 @@ If a block of a file fails, the head usually stays where it was. A file that ext
         )]
         with_bal: Option<String>,
     },
+    #[cfg(feature = "ethrexdb")]
     #[command(
         name = "pgo-train",
         hide = true,
@@ -1490,6 +1506,9 @@ If a block of a file fails, the head usually stays where it was. A file that ext
         about = "Zero-copy, cryptographically verified Ethereum fork & local simulator (drop-in Anvil replacement)"
     )]
     Fork(crate::fork::ForkCommand),
+    /// Pack, verify or restore an offline EthrexDB snapshot.
+    #[cfg(feature = "ethrexdb")]
+    Clone(ethrex_clone::CloneCommand),
     #[cfg(feature = "partial")]
     #[command(
         name = "partial-stateful-node",
@@ -1499,8 +1518,56 @@ If a block of a file fails, the head usually stays where it was. A file that ext
     PartialStatefulNode(crate::partial::PartialCommand),
 }
 
+/// Run `ethrex clone` with this binary's networks and the data epoch that a new node with these
+/// settings would get.
+#[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+pub fn run_clone(
+    command: ethrex_clone::CloneCommand,
+    self_heal: &crate::config::SelfHealConfig,
+) -> eyre::Result<()> {
+    use crate::labs_self_heal::{
+        requested_data_epoch_from_env_or_config, resolve_l1_storage_policy_with_config,
+    };
+    let (policy_config, epoch_config) = (self_heal.clone(), self_heal.clone());
+    let host = ethrex_clone::Host {
+        network: |name| {
+            let network = Network::from(name);
+            Ok((network.get_genesis()?, network.datadir_suffix()))
+        },
+        data_epoch: Box::new(move |datadir| {
+            let mode = SyncMode::Snap;
+            let policy = resolve_l1_storage_policy_with_config(
+                datadir,
+                false,
+                None,
+                &mode,
+                false,
+                &policy_config,
+            )?;
+            Ok(policy.data_epoch)
+        }),
+        requested_epoch: Box::new(move || {
+            Ok(requested_data_epoch_from_env_or_config(&epoch_config)?)
+        }),
+    };
+    command.run_with(host).map_err(|err| eyre::eyre!("{err:#}"))
+}
+
+/// Other systems have only the commands that need neither.
+#[cfg(all(feature = "ethrexdb", not(target_os = "linux")))]
+pub fn run_clone(
+    command: ethrex_clone::CloneCommand,
+    _self_heal: &crate::config::SelfHealConfig,
+) -> eyre::Result<()> {
+    command.run().map_err(|err| eyre::eyre!("{err:#}"))
+}
+
 impl Subcommand {
     pub async fn run(self, opts: &Options) -> eyre::Result<()> {
+        #[cfg(feature = "ethrexdb")]
+        if let Self::Clone(command) = self {
+            return run_clone(command, &opts.self_heal_config);
+        }
         let network = get_network(opts);
         // For subcommands that touch a network-suffixed datadir, parse and validate `genesis`
         // ONCE up front and derive `effective_datadir` strictly from that validated object BEFORE
@@ -1948,6 +2015,7 @@ impl Subcommand {
                 )
                 .await?;
             }
+            #[cfg(feature = "ethrexdb")]
             Subcommand::PgoTrain { dir, chain, phase } => {
                 let genesis = network.get_genesis()?;
                 crate::pgo_train::run_pgo_train(&dir, &chain, genesis, phase).await?;
@@ -2040,6 +2108,8 @@ impl Subcommand {
             Subcommand::L2(command) => command.run(opts.storage_backend).await?,
             #[cfg(feature = "fork")]
             Subcommand::Fork(command) => command.run().await?,
+            #[cfg(feature = "ethrexdb")]
+            Subcommand::Clone(_) => unreachable!("handled before tracing/datadir init"),
             #[cfg(feature = "partial")]
             Subcommand::PartialStatefulNode(command) => command.run().await?,
         }
@@ -2136,7 +2206,8 @@ pub(crate) fn validate_l2_datadir_layout(datadir: &Path, role: &str) -> eyre::Re
                 .try_exists()?
         {
             return Err(eyre::eyre!(
-                "legacy or interrupted {role} datadir {}",
+                "{role} datadir {} has RocksDB files or an interrupted reset of an older ethrex release, which this release cannot read. \
+                 Nothing was changed. An L2 cannot sync its state again from peers, so go back to the older release (v36.0.0-rc.2 or earlier) to use this datadir",
                 datadir.display()
             ));
         }
@@ -2688,6 +2759,14 @@ pub async fn check_db(
     if is_memory_datadir(datadir) || !has_valid_db(datadir) {
         return Err(eyre::eyre!("no ethrex database found at {datadir:?}"));
     }
+    #[cfg(not(feature = "ethrexdb"))]
+    {
+        let _ = opts;
+        Err(eyre::eyre!(
+            "check-db needs a binary built with the `ethrexdb` feature"
+        ))
+    }
+    #[cfg(feature = "ethrexdb")]
     {
         info!("Checking database at {datadir:?} (read-only)");
         let path = datadir.to_path_buf();

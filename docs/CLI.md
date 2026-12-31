@@ -18,6 +18,7 @@ Commands:
   repl                Interactive REPL for Ethereum JSON-RPC
   doctor              Run read-only host, storage, and configuration health diagnostics
   fork                Zero-copy, cryptographically verified Ethereum fork & local simulator (drop-in Anvil replacement)
+  clone               Pack, verify or restore an offline EthrexDB snapshot
   help                Print this message or the help of the given subcommand(s)
 
 Options:
@@ -263,7 +264,7 @@ P2P options:
 
 Storage options:
       --storage-backend <BACKEND>
-          Use ethrexdb-pure (default) for EthrexDB v6 and pure-Rust chain history. The ethrexdb alias selects the same format. Legacy datadirs require a fresh sync.
+          Use ethrexdb-pure (default) for EthrexDB v6 and pure-Rust chain history. The ethrexdb alias selects the same format. Databases of older releases that used RocksDB are replaced with a fresh sync.
           
           [env: ETHREX_STORAGE_BACKEND=]
           [possible values: ethrexdb, ethrexdb-pure]
