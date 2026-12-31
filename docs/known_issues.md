@@ -42,7 +42,7 @@ and `eth_getTransactionByBlockNumberAndIndex` that find a transaction, and the
 `daily_hive_report.yaml` runs the same pin without that list, so they show as failures there.
 
 **Why:** ethrex gives `blockTimestamp` on transaction objects, which execution-apis now
-requires. The pinned recordings predate it and are compared byte for byte, as in the section
+requires. The pinned recordings predate it, and an extra key is a mismatch, as in the section
 above.
 
 **Coverage:** `transactions_serialize_as_with_the_transaction_flattened` in

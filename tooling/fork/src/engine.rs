@@ -3460,6 +3460,7 @@ fn mine_one_block_locked(
             Arc::new(ForkTxLocation {
                 block_number: next_number,
                 block_hash,
+                block_timestamp: header.timestamp,
                 tx_index: tx_idx,
                 tx,
                 sender,

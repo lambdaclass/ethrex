@@ -395,10 +395,12 @@ impl RawRpcHandler for GetTransactionByBlockNumberAndIndexRequest {
     }
 }
 
-/// The timestamp of block `hash`, whose transaction was just read.
+/// The timestamp of block `hash`, whose transaction was just read. The store keeps the header of
+/// every body it has, so a missing one is an error rather than a transaction without a timestamp.
 fn block_timestamp(storage: &Store, hash: BlockHash) -> Result<Option<u64>, RpcErr> {
     let header = storage.get_block_header_by_hash(hash)?;
-    Ok(header.map(|header| header.timestamp))
+    let header = header.ok_or_else(|| RpcErr::Internal(format!("no header of block {hash:#x}")))?;
+    Ok(Some(header.timestamp))
 }
 
 /// The transaction at `index` of block `block_hash`, number `number`, serialized as the
@@ -513,18 +515,28 @@ impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
             Some(number) => number,
             _ => return Ok(None),
         };
-        // The transaction is read from the canonical block at the hash's height.
-        let Some((_, tx)) =
-            canonical_transaction_at(&context.storage, block_number, self.transaction_index)
-                .await?
-        else {
-            return Ok(None);
+        let storage = &context.storage;
+        let found = storage
+            .get_transaction_by_location(self.block, self.transaction_index as u64)
+            .await?;
+        let tx = match found {
+            Some(tx) => tx,
+            // Tells pruned history from an index past the last transaction.
+            None if storage.get_canonical_block_hash_sync(block_number)? == Some(self.block) => {
+                match canonical_transaction_at(storage, block_number, self.transaction_index)
+                    .await?
+                {
+                    Some((block_hash, tx)) if block_hash == self.block => tx,
+                    _ => return Ok(None),
+                }
+            }
+            None => return Ok(None),
         };
         let tx = RpcTransaction::build(
             tx,
             Some(block_number),
             Some(self.block),
-            block_timestamp(&context.storage, self.block)?,
+            block_timestamp(storage, self.block)?,
             Some(self.transaction_index),
         )?;
         Ok(Some(tx))
@@ -533,10 +545,8 @@ impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
 
 impl RawRpcHandler for GetTransactionByBlockHashAndIndexRequest {
     /// [`TypedRpcHandler::handle_typed`]'s transaction serialized. A hash canonical at its
-    /// height names the block `handle_typed` reads the transaction from, and its result is
-    /// kept by that hash and the index; any other hash, or a transaction not found that
-    /// way, is answered as `handle_typed` answers it, never kept, since that reads the
-    /// canonical block at the hash's height, which a reorg can change.
+    /// height has its result kept by that hash and the index; any other hash, or a
+    /// transaction not found that way, is answered as `handle_typed` answers it, never kept.
     ///
     /// A kept transaction is answered before any await; any other is answered in a boxed
     /// future, so a kept one is answered without allocating it.
@@ -2256,61 +2266,116 @@ mod simulation_gas_cap_tests {
 #[cfg(test)]
 mod block_timestamp_tests {
     use crate::response::RpcOutput;
-    use crate::rpc::dispatch_public_request;
-    use crate::test_utils::{add_legacy_tx_blocks, context_without_p2p, setup_store};
+    use crate::rpc::{dispatch_public_request, map_http_requests};
+    use crate::test_utils::{
+        TestContext, context_without_p2p, legacy_tx_for_test, setup_store, test_header,
+    };
+    use crate::types::transaction::RpcTransaction;
     use crate::utils::RpcRequest;
+    use ethrex_common::types::{Block, BlockBody, BlockHeader};
+    use ethrex_crypto::NativeCrypto;
     use serde_json::{Value, json};
 
-    /// Every method that returns a transaction of a block SHALL give the block's timestamp with
-    /// it, in the typed answer and in the serialized one that is kept.
+    /// Block `number` with two transactions and a timestamp that no other block here has.
+    fn block(number: u64, timestamp: u64) -> Block {
+        let header = BlockHeader {
+            timestamp,
+            ..test_header(number)
+        };
+        let transactions = [timestamp, timestamp + 1].map(legacy_tx_for_test);
+        Block::new(
+            header,
+            BlockBody {
+                transactions: transactions.to_vec(),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Asks for `method`, and checks that the typed answer and the serialized one are the same.
+    async fn ask(context: &TestContext, method: &str, params: Value) -> Value {
+        let request: RpcRequest = serde_json::from_value(
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+        )
+        .unwrap();
+        let typed = map_http_requests(&request, (*context).clone())
+            .await
+            .unwrap();
+        let answer = dispatch_public_request(&request, context).await.unwrap();
+        let RpcOutput::Raw(raw) = answer else {
+            panic!("{method}: expected a serialized result");
+        };
+        assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), typed);
+        typed
+    }
+
+    /// Every method that returns a transaction of a block SHALL give the transaction of the
+    /// block that was asked for, with that block's timestamp. By hash that can be a block which
+    /// is not canonical.
     #[tokio::test]
     async fn transactions_have_the_timestamp_of_their_block() {
         let store = setup_store().await;
-        add_legacy_tx_blocks(&store, 2, 2).await;
-        let header = store.get_block_header(2).unwrap().unwrap();
-        assert_ne!(header.timestamp, 0);
-        let timestamp = json!(format!("{:#x}", header.timestamp));
-        let context = context_without_p2p(store);
-        let ask = async |method: &str, params: Value| -> Value {
-            let request: RpcRequest = serde_json::from_value(
-                json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
-            )
+        let (first, second, sibling) = (block(1, 1000), block(2, 2000), block(2, 3000));
+        for block in [&first, &second, &sibling] {
+            store.add_block(block.clone()).await.unwrap();
+        }
+        store
+            .forkchoice_update(vec![(1, first.hash())], 2, second.hash(), None, None)
+            .await
             .unwrap();
-            let typed = crate::rpc::map_http_requests(&request, context.clone())
-                .await
-                .unwrap();
-            let RpcOutput::Raw(raw) = dispatch_public_request(&request, &context).await.unwrap()
-            else {
-                panic!("{method}: expected a serialized result");
-            };
-            assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), typed);
-            typed
-        };
+        let context = context_without_p2p(store);
 
-        let hash = json!(header.hash());
-        let mut found = vec![
-            ask(
-                "eth_getTransactionByBlockNumberAndIndex",
-                json!(["0x2", "0x1"]),
-            )
-            .await,
-            ask(
-                "eth_getTransactionByBlockHashAndIndex",
-                json!([hash, "0x1"]),
-            )
-            .await,
-        ];
-        found.push(ask("eth_getTransactionByHash", json!([found[0]["hash"]])).await);
-        for (method, block) in [
-            ("eth_getBlockByNumber", json!("0x2")),
-            ("eth_getBlockByHash", hash),
-        ] {
-            let block = ask(method, json!([block, true])).await;
-            found.extend(block["transactions"].as_array().unwrap().clone());
+        for (block, canonical) in [(&first, true), (&second, true), (&sibling, false)] {
+            let number = json!(format!("{:#x}", block.header.number));
+            let (hash, index) = (json!(block.hash()), json!("0x1"));
+            let expected = &block.body.transactions[1];
+            let mut found = vec![
+                ask(
+                    &context,
+                    "eth_getTransactionByBlockHashAndIndex",
+                    json!([hash, index]),
+                )
+                .await,
+            ];
+            if canonical {
+                let method = "eth_getTransactionByBlockNumberAndIndex";
+                found.push(ask(&context, method, json!([number, index])).await);
+                let tx_hash = json!([expected.hash(&NativeCrypto)]);
+                found.push(ask(&context, "eth_getTransactionByHash", tx_hash).await);
+                for (method, block) in [
+                    ("eth_getBlockByNumber", &number),
+                    ("eth_getBlockByHash", &hash),
+                ] {
+                    let block = ask(&context, method, json!([block, true])).await;
+                    found.push(block["transactions"][1].clone());
+                }
+            }
+            for transaction in found {
+                assert_eq!(transaction["hash"], json!(expected.hash(&NativeCrypto)));
+                assert_eq!(transaction["blockHash"], hash);
+                let timestamp = format!("{:#x}", block.header.timestamp);
+                assert_eq!(transaction["blockTimestamp"], json!(timestamp));
+            }
+            // Past the last transaction.
+            let method = "eth_getTransactionByBlockHashAndIndex";
+            let none = ask(&context, method, json!([hash, "0x2"]));
+            assert_eq!(none.await, Value::Null);
         }
-        assert_eq!(found.len(), 7);
-        for transaction in found {
-            assert_eq!(transaction["blockTimestamp"], timestamp, "{transaction}");
-        }
+    }
+
+    /// The answer of a client that has no `blockTimestamp` SHALL still be read.
+    #[test]
+    fn transactions_without_a_timestamp_are_read() {
+        let tx = legacy_tx_for_test(1);
+        let block_hash = Some(block(1, 1000).hash());
+        let tx = RpcTransaction::build(tx, Some(1), block_hash, Some(1000), Some(0)).unwrap();
+        let mut answer = serde_json::to_value(&tx).unwrap();
+        assert_eq!(answer["blockTimestamp"], json!("0x3e8"));
+        answer.as_object_mut().unwrap().remove("blockTimestamp");
+        let read: RpcTransaction = serde_json::from_value(answer).unwrap();
+        assert_eq!(
+            serde_json::to_value(&read).unwrap()["blockTimestamp"],
+            Value::Null
+        );
     }
 }

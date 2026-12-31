@@ -57,8 +57,8 @@ failed_logs_root="${results_dir}/failed_logs"
 rm -rf "${failed_logs_root}"
 mkdir -p "${failed_logs_root}"
 
-# Tests excluded from the failure count (substring match against test case
-# name).
+# Tests excluded from the failure count, by their whole name. Hive adds the
+# client to it: "eth_getLogs/no-topics (ethrex)".
 #
 # The rpc-compat corpus is pinned to execution-apis d08382ae. The pin cannot
 # move: later revisions carry a pre-merge test chain, which ethrex does not
@@ -104,7 +104,7 @@ KNOWN_EXCLUDED_TESTS=(
 # Build a jq filter that excludes the known-excluded tests.
 exclude_filter='true'
 for pattern in "${KNOWN_EXCLUDED_TESTS[@]}"; do
-  exclude_filter="${exclude_filter} and (.name | contains(\"${pattern}\") | not)"
+  exclude_filter="${exclude_filter} and (.name | . != \"${pattern}\" and (startswith(\"${pattern} (\") | not))"
 done
 
 for json_file in "${json_files[@]}"; do

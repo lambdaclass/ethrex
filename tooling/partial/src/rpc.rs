@@ -377,9 +377,7 @@ fn transaction(node: &Node, hash: H256) -> Result<Value, RpcErr> {
         SubmittedTx::Located(located) => (
             Some(located.block.number),
             Some(located.block.hash),
-            node.header(BlockSel::Hash(located.block.hash))
-                .ok()
-                .map(|header| header.header().timestamp),
+            Some(located.block_timestamp),
             usize::try_from(located.index).ok(),
         ),
     };
