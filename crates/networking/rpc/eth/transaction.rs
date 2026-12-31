@@ -2252,3 +2252,65 @@ mod simulation_gas_cap_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod block_timestamp_tests {
+    use crate::response::RpcOutput;
+    use crate::rpc::dispatch_public_request;
+    use crate::test_utils::{add_legacy_tx_blocks, context_without_p2p, setup_store};
+    use crate::utils::RpcRequest;
+    use serde_json::{Value, json};
+
+    /// Every method that returns a transaction of a block SHALL give the block's timestamp with
+    /// it, in the typed answer and in the serialized one that is kept.
+    #[tokio::test]
+    async fn transactions_have_the_timestamp_of_their_block() {
+        let store = setup_store().await;
+        add_legacy_tx_blocks(&store, 2, 2).await;
+        let header = store.get_block_header(2).unwrap().unwrap();
+        assert_ne!(header.timestamp, 0);
+        let timestamp = json!(format!("{:#x}", header.timestamp));
+        let context = context_without_p2p(store);
+        let ask = async |method: &str, params: Value| -> Value {
+            let request: RpcRequest = serde_json::from_value(
+                json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+            )
+            .unwrap();
+            let typed = crate::rpc::map_http_requests(&request, context.clone())
+                .await
+                .unwrap();
+            let RpcOutput::Raw(raw) = dispatch_public_request(&request, &context).await.unwrap()
+            else {
+                panic!("{method}: expected a serialized result");
+            };
+            assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), typed);
+            typed
+        };
+
+        let hash = json!(header.hash());
+        let mut found = vec![
+            ask(
+                "eth_getTransactionByBlockNumberAndIndex",
+                json!(["0x2", "0x1"]),
+            )
+            .await,
+            ask(
+                "eth_getTransactionByBlockHashAndIndex",
+                json!([hash, "0x1"]),
+            )
+            .await,
+        ];
+        found.push(ask("eth_getTransactionByHash", json!([found[0]["hash"]])).await);
+        for (method, block) in [
+            ("eth_getBlockByNumber", json!("0x2")),
+            ("eth_getBlockByHash", hash),
+        ] {
+            let block = ask(method, json!([block, true])).await;
+            found.extend(block["transactions"].as_array().unwrap().clone());
+        }
+        assert_eq!(found.len(), 7);
+        for transaction in found {
+            assert_eq!(transaction["blockTimestamp"], timestamp, "{transaction}");
+        }
+    }
+}

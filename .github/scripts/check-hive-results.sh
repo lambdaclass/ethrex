@@ -77,6 +77,23 @@ KNOWN_EXCLUDED_TESTS=(
   "eth_getTransactionReceipt/get-access-list"
   "eth_getTransactionReceipt/get-blob-tx"
   "eth_getTransactionReceipt/get-dynamic-fee"
+  # Cases whose recorded response contains at least one full transaction. The pin also
+  # predates `blockTimestamp` there.
+  "eth_getBlockByHash/get-block-by-hash"
+  "eth_getBlockByNumber/get-block-eip7685-requests"
+  "eth_getBlockByNumber/get-block-n"
+  "eth_getBlockByNumber/get-finalized"
+  "eth_getBlockByNumber/get-latest"
+  "eth_getBlockByNumber/get-safe"
+  "eth_getTransactionByBlockHashAndIndex/get-block-n"
+  "eth_getTransactionByBlockNumberAndIndex/get-block-n"
+  "eth_getTransactionByHash/get-access-list"
+  "eth_getTransactionByHash/get-blob-tx"
+  "eth_getTransactionByHash/get-dynamic-fee"
+  "eth_getTransactionByHash/get-legacy-create"
+  "eth_getTransactionByHash/get-legacy-input"
+  "eth_getTransactionByHash/get-legacy-tx"
+  "eth_getTransactionByHash/get-setcode-tx"
   # Cases that send a storage key that does not decode. The pin records geth's
   # -32000; execution-apis#712 re-recorded them as -32602 (Invalid params),
   # which is what ethrex returns.
