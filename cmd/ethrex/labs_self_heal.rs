@@ -7,7 +7,8 @@
 //! mid-wipe `SIGKILL`s always resume cleanly on the next startup, and strictly preserve node
 //! identity, secrets, configuration, and application logs (`jwt.hex`, `node.key`, `nodekey`,
 //! `node_config.json`, `peers*`, `ethrex_*.log`, `.ethrex_datadir.lock`):
-//! - Fresh persistent nodes use `ethrexdb-pure`. Legacy RocksDB files are refused.
+//! - Fresh persistent nodes use `ethrexdb-pure`. Startup moves or deletes databases that used
+//!   RocksDB before it gets here (see [`crate::legacy_datadir`]). What is left of them is refused.
 //! - Default L1 snap sync uses [`COMPILED_DATA_EPOCH`]. Opt out of the reset to another epoch with
 //!   `ETHREX_AUTO_RESET_ON_MISMATCH=0`. Corrupt databases are deleted only with
 //!   `ETHREX_AUTO_RESET_ON_CORRUPT=1`.
@@ -196,7 +197,7 @@ pub fn read_env_utf8_strict(var: &str) -> Result<Option<String>, StoreError> {
     }
 }
 
-fn env_flag_override(var: &str) -> Result<Option<bool>, StoreError> {
+pub(crate) fn env_flag_override(var: &str) -> Result<Option<bool>, StoreError> {
     let raw = read_env_utf8_strict(var)?;
     parse_env_bool_override(var, raw.as_deref())
 }
@@ -1438,20 +1439,22 @@ pub fn normalize_storage_backend_name(raw: Option<&str>) -> Result<&'static str,
         None => Ok("ethrexdb-pure"),
         Some(v) if v.eq_ignore_ascii_case("ethrexdb") => Ok("ethrexdb-pure"),
         Some(v) if v.eq_ignore_ascii_case("ethrexdb-pure") => Ok("ethrexdb-pure"),
+        // Ignored with a warning, see `config::note_retired_options`.
+        Some(v) if v.eq_ignore_ascii_case("rocksdb") => Ok("ethrexdb-pure"),
         Some(other) => Err(StoreError::Custom(format!(
             "unknown storage backend '{other}'; expected 'ethrexdb' or 'ethrexdb-pure'"
         ))),
     }
 }
 
-fn now_unix_secs() -> u64 {
+pub(crate) fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-fn fsync_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn fsync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         File::open(dir)?.sync_all()
@@ -1463,7 +1466,7 @@ fn fsync_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+pub(crate) fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1765,7 +1768,7 @@ fn is_protected_operator_filename(name: &str) -> bool {
                 .is_some_and(is_two_dot_separated_digits)
 }
 
-fn is_wipeable_db_file(name: &str) -> bool {
+pub(crate) fn is_wipeable_db_file(name: &str) -> bool {
     // Preserve `<datadir>/LOCK` (the native RocksDB writer lock inode) alongside
     // `.ethrex_datadir.lock` and `.ethrex_transition_in_progress` so our held
     // `HistoryLockGuard` maintains continuous OS-enforced ownership throughout the wipe
@@ -1810,7 +1813,7 @@ fn is_wipeable_db_file(name: &str) -> bool {
         || ethrex_storage::is_rocksdb_artifact_filename(name)
 }
 
-fn is_wipeable_db_dir(name: &str) -> bool {
+pub(crate) fn is_wipeable_db_dir(name: &str) -> bool {
     if is_l2_artifact_name(name) {
         return false;
     }
@@ -1995,7 +1998,7 @@ fn ensure_identity_symlink_hops_outside_wipe_targets(
 
 /// Validates ALL protected operator identity/secret filenames (`node.key`, `nodekey`, `jwt.hex`,
 /// `jwtsecret`, `node_config.json`) do not traverse wipeable or explicit-L2 datadir paths.
-fn validate_identity_symlinks_for_wipe(datadir: &Path) -> io::Result<()> {
+pub(crate) fn validate_identity_symlinks_for_wipe(datadir: &Path) -> io::Result<()> {
     for identity_name in [
         "node.key",
         "nodekey",
@@ -2092,7 +2095,7 @@ fn preflight_pure_rust_history_entries_for_wipe(datadir: &Path) -> io::Result<()
     Ok(())
 }
 
-fn lock_managed_slabs_before_wipe(
+pub(crate) fn lock_managed_slabs_before_wipe(
     datadir: &Path,
     native_rocks_lock: &ethrex_storage::HistoryLockGuard,
 ) -> Result<Vec<ethrex_storage::LockedManagedSlab>, StoreError> {
@@ -2370,6 +2373,14 @@ pub fn read_transition_marker_backends(
     Ok((src, target))
 }
 
+/// Chain ID and genesis hash that an interrupted transition is about.
+pub(crate) fn read_transition_marker_identity(
+    datadir: &Path,
+) -> Result<(Option<u64>, Option<String>), StoreError> {
+    let marker = read_transition_marker_strict(datadir)?;
+    Ok((marker.target_chain_id, marker.target_genesis_hash))
+}
+
 /// Returns `true` when `datadir` and the current `expected_sync_mode` are eligible for automatic
 /// corruption/crash-loop resets (strictly `"snap"` mode on a non-full/non-dev datadir).
 ///
@@ -2394,7 +2405,7 @@ pub fn is_corrupt_reset_eligible_for_datadir(
     Ok(true)
 }
 
-fn parse_hex_h256_strict(raw: &str) -> Result<ethrex_common::H256, StoreError> {
+pub(crate) fn parse_hex_h256_strict(raw: &str) -> Result<ethrex_common::H256, StoreError> {
     raw.trim()
         .parse::<ethrex_common::H256>()
         .map_err(|e| StoreError::Custom(format!("invalid H256 '{raw}': {e}")))
