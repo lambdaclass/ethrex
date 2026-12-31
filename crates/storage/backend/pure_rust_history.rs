@@ -2191,6 +2191,8 @@ struct WriterState {
     /// `true` when dead sealed segment reclamation was deferred due to active snapshots so a
     /// subsequent clean `flush()` retries reclamation once snapshots drop.
     pending_segment_reclaim: bool,
+    /// Wait for the readers from before they were found.
+    dead_files: DeadFiles,
     next_seq: u64,
     /// Latched on any ambiguous durability/rollback failure so subsequent writes, `sync_wal()`,
     /// `flush()`, or checkpoints fail closed instead of reporting false durability.
@@ -2659,9 +2661,10 @@ struct PureRustHistoryInner {
     /// Rows written to index files, including the ones a later merge replaced.
     #[cfg(test)]
     index_rows_written: std::sync::atomic::AtomicU64,
-    /// Number of currently live `PureRustReadView` / `PureRustLockedView` snapshots. Dead sealed
-    /// segments and dead SST index files are reclaimed only when `active_snapshots == 0`.
-    active_snapshots: AtomicUsize,
+    /// Who reads. Files that no manifest names any more go once nobody can read them.
+    readers: Readers,
+    /// SST ids of files that a job is writing, and that no manifest names yet.
+    unpublished: Mutex<Option<std::ops::Range<u64>>>,
     /// Whether header archives are being built. The runs of their tables do not merge meanwhile.
     archiving: AtomicBool,
     #[cfg(test)]
@@ -2757,6 +2760,15 @@ impl HeaderArchives {
             }));
         }
         true
+    }
+}
+
+/// Ends the protection of files that a job wrote: the manifest names them, or they are gone.
+struct Unpublished<'a>(&'a Mutex<Option<std::ops::Range<u64>>>);
+
+impl Drop for Unpublished<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -3446,6 +3458,7 @@ impl EthrexDbChainHistory {
                     manifest_clean,
                     pending_segment_reclaim: recovery.has_unreferenced_sealed_segments
                         || recovery.has_unreferenced_ssts,
+                    dead_files: DeadFiles::default(),
                     next_seq,
                     poisoned: None,
                 }),
@@ -3455,7 +3468,8 @@ impl EthrexDbChainHistory {
                 sst_target_file_bytes: sst_target_file_bytes.max(4096),
                 #[cfg(test)]
                 index_rows_written: Default::default(),
-                active_snapshots: AtomicUsize::new(0),
+                readers: Readers::default(),
+                unpublished: Mutex::default(),
                 archiving: AtomicBool::new(false),
                 #[cfg(test)]
                 archive_hook: Default::default(),
@@ -3938,9 +3952,8 @@ impl PureRustHistoryInner {
             ) {
                 return Err(writer.poison(err.to_string()));
             }
-            if writer.pending_segment_reclaim && self.active_snapshots.load(Ordering::Acquire) == 0
-            {
-                self.reclaim_dead_sealed_segments(&snapshot, writer)?;
+            if writer.pending_segment_reclaim {
+                self.reclaim_dead_files(&snapshot, writer)?;
                 self.history_dir.fsync_dir()?;
             }
             return Ok(archived);
@@ -4361,10 +4374,8 @@ impl PureRustHistoryInner {
         }
 
         // 6. Reclaim completely unreferenced sealed segments (`seg_id < active_seg_id`) AND dead
-        //    compacted `idx-*.sst` files when no read snapshots are currently open.
-        if self.active_snapshots.load(Ordering::Acquire) == 0 {
-            self.reclaim_dead_sealed_segments(&compacted_index, writer)?;
-        }
+        //    compacted `idx-*.sst` files that no reader can use any more.
+        self.reclaim_dead_files(&compacted_index, writer)?;
 
         self.history_dir.fsync_dir()?;
         Ok(archived)
@@ -4720,11 +4731,44 @@ impl PureRustHistoryInner {
         self.archive_hook.get().map_or(Ok(()), |hook| hook(stage))
     }
 
-    fn reclaim_dead_sealed_segments(
+    /// Removes files that the index has not named since before the oldest reader began, and finds the
+    /// ones that it does not name now. These go in a later call, unless nobody reads. The manifest on
+    /// disk has to be the one of `snapshot`.
+    fn reclaim_dead_files(
         &self,
         snapshot: &IndexState,
         writer: &mut WriterState,
     ) -> Result<(), StoreError> {
+        self.remove_dead_files(writer)?;
+        if !writer.dead_files.is_empty() {
+            writer.dead_files.more = true;
+            return Ok(());
+        }
+        let unpublished = self.unpublished.lock().unwrap_or_else(|e| e.into_inner());
+        let referenced_segs = collect_referenced_segments(snapshot);
+        let referenced_ssts = collect_referenced_ssts(snapshot);
+        let segments = self.history_dir.list_segment_files()?.into_iter();
+        let ssts = self.history_dir.list_sst_files()?.into_iter();
+        let is_unpublished = |id: &u64| unpublished.as_ref().is_some_and(|ids| ids.contains(id));
+        writer.dead_files = DeadFiles {
+            segments: segments
+                .map(|(id, _)| id)
+                .filter(|id| *id < writer.active_seg_id && !referenced_segs.contains(id))
+                .collect(),
+            ssts: ssts
+                .map(|(id, _)| id)
+                .filter(|id| !referenced_ssts.contains_key(id) && !is_unpublished(id))
+                .collect(),
+            ..DeadFiles::default()
+        };
+        drop(unpublished);
+        writer.pending_segment_reclaim = !writer.dead_files.is_empty();
+        self.remove_dead_files(writer)
+    }
+
+    /// Removes the files found by an earlier call of [`Self::reclaim_dead_files`] if all readers from
+    /// before it are done. No manifest names them, so this does not depend on the one on disk.
+    fn remove_dead_files(&self, writer: &mut WriterState) -> Result<(), StoreError> {
         // Also retry removal of any superseded WALs (`wid < writer.active_wal_id`) left behind by
         // an earlier transient cleanup error during compaction.
         for (wid, wname) in self.history_dir.list_wal_files()? {
@@ -4732,9 +4776,18 @@ impl PureRustHistoryInner {
                 let _ = self.history_dir.remove_owned_temp_file_if_present(&wname)?;
             }
         }
-        let referenced_segs = collect_referenced_segments(snapshot);
+        if writer.dead_files.is_empty() || !self.readers.earlier_are_done() {
+            return Ok(());
+        }
+        if !writer.dead_files.parted {
+            self.readers.part();
+            writer.dead_files.parted = true;
+            if !self.readers.earlier_are_done() {
+                return Ok(());
+            }
+        }
         for (seg_id, sname) in self.history_dir.list_segment_files()? {
-            if seg_id < writer.active_seg_id && !referenced_segs.contains(&seg_id) {
+            if writer.dead_files.segments.contains(&seg_id) {
                 let expected_id = writer
                     .known_seg_identities
                     .get(&seg_id)
@@ -4783,9 +4836,8 @@ impl PureRustHistoryInner {
             }
         }
         // Reclaim dead unreferenced immutable SST index files (`idx-*.sst`).
-        let referenced_ssts = collect_referenced_ssts(snapshot);
         for (sst_id, sname) in self.history_dir.list_sst_files()? {
-            if !referenced_ssts.contains_key(&sst_id) {
+            if writer.dead_files.ssts.contains(&sst_id) {
                 let expected_id = writer
                     .known_sst_identities
                     .get(&sst_id)
@@ -4833,7 +4885,8 @@ impl PureRustHistoryInner {
                 writer.known_sst_identities.remove(&sst_id);
             }
         }
-        writer.pending_segment_reclaim = false;
+        writer.pending_segment_reclaim = writer.dead_files.more;
+        writer.dead_files = DeadFiles::default();
         Ok(())
     }
 }
@@ -4873,7 +4926,7 @@ impl EthrexDbChainHistory {
         let Some(_archiving) = Archiving::begin(&inner.archiving) else {
             return Ok(0);
         };
-        // Whoever holds a view keeps files from being removed, also the ones written below.
+        // Whoever holds a view keeps the files that it names.
         let (view, mut next_id) = {
             let mut writer = lock()?;
             inner.compact_manifest_locked_with_force(&mut writer, true)?;
@@ -4881,8 +4934,11 @@ impl EthrexDbChainHistory {
             writer.next_sst_id = first_id
                 .checked_add(ARCHIVE_IDS)
                 .ok_or_else(|| StoreError::Custom("SST id overflow".to_string()))?;
+            let unpublished = first_id..writer.next_sst_id;
+            *inner.unpublished.lock().unwrap_or_else(|e| e.into_inner()) = Some(unpublished);
             (self.read_view()?, first_id)
         };
+        let _unpublished = Unpublished(&inner.unpublished);
         #[cfg(test)]
         inner.archive_stage(ArchiveStage::ViewTaken)?;
         let ids = next_id..next_id + ARCHIVE_IDS;
@@ -4939,9 +4995,8 @@ impl EthrexDbChainHistory {
         drop(view);
         let archived = archived?;
         if archived > 0 {
-            // Removes the old files, unless somebody still reads them. Later writes try again.
-            let mut writer = lock()?;
-            inner.compact_manifest_locked(&mut writer)?;
+            // What somebody still reads goes in a later call.
+            self.remove_replaced_files()?;
         }
         Ok(archived)
     }
@@ -4949,11 +5004,11 @@ impl EthrexDbChainHistory {
     fn read_view(&self) -> Result<PureRustReadView, StoreError> {
         // Increment active snapshot count BEFORE cloning the index so concurrent compaction
         // cannot reclaim any sealed segment referenced by this snapshot.
-        self.inner.active_snapshots.fetch_add(1, Ordering::AcqRel);
+        let group = self.inner.readers.enter();
         let snapshot = match self.inner.index.read() {
             Ok(guard) => guard.clone(),
             Err(_) => {
-                self.inner.active_snapshots.fetch_sub(1, Ordering::AcqRel);
+                self.inner.readers.leave(group);
                 return Err(StoreError::Custom(
                     "chain history read lock poisoned".to_string(),
                 ));
@@ -4962,7 +5017,7 @@ impl EthrexDbChainHistory {
         Ok(PureRustReadView {
             segments: Arc::clone(&self.inner.segments),
             ssts: Arc::clone(&self.inner.ssts),
-            owner: Some(Arc::clone(&self.inner)),
+            owner: Some((Arc::clone(&self.inner), group)),
             snapshot,
         })
     }
@@ -4979,6 +5034,23 @@ impl StorageBackend for EthrexDbChainHistory {
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<usize, StoreError> {
         self.archive_headers_with(end, ArchiveOptions::default(), stop)
+    }
+
+    fn remove_replaced_files(&self) -> Result<bool, StoreError> {
+        let mut writer =
+            self.inner.writer.lock().map_err(|_| {
+                StoreError::Custom("chain history writer lock poisoned".to_string())
+            })?;
+        writer.check_not_poisoned()?;
+        if writer.pending_segment_reclaim {
+            self.inner.remove_dead_files(&mut writer)?;
+            self.inner.history_dir.fsync_dir()?;
+        }
+        // What a crash left behind, or what came after the files that are gone now.
+        if writer.pending_segment_reclaim && writer.dead_files.is_empty() {
+            self.inner.compact_manifest_locked(&mut writer)?;
+        }
+        Ok(writer.pending_segment_reclaim)
     }
 
     fn db_stats(&self) -> Option<crate::api::StorageStats> {
@@ -5023,8 +5095,7 @@ impl StorageBackend for EthrexDbChainHistory {
         let TableRoute::Stored(table_id) = route_table(table)? else {
             return Ok(false);
         };
-        self.inner.active_snapshots.fetch_add(1, Ordering::AcqRel);
-        let _guard = SnapshotCounterGuard(&self.inner.active_snapshots);
+        let _guard = ReaderGuard::new(&self.inner.readers);
         let tbl = {
             let idx =
                 self.inner.index.read().map_err(|_| {
@@ -5055,8 +5126,7 @@ impl StorageBackend for EthrexDbChainHistory {
         let TableRoute::Stored(table_id) = route_table(table)? else {
             return Ok(false);
         };
-        self.inner.active_snapshots.fetch_add(1, Ordering::AcqRel);
-        let _guard = SnapshotCounterGuard(&self.inner.active_snapshots);
+        let _guard = ReaderGuard::new(&self.inner.readers);
         let tbl = {
             let idx =
                 self.inner.index.read().map_err(|_| {
@@ -5091,13 +5161,13 @@ impl StorageBackend for EthrexDbChainHistory {
         table_name: &'static str,
     ) -> Result<Box<dyn StorageLockedView>, StoreError> {
         let route = route_table(table_name)?;
-        self.inner.active_snapshots.fetch_add(1, Ordering::AcqRel);
+        let group = self.inner.readers.enter();
         let table_opt = match route {
             TableRoute::EmptyNoOp => None,
             TableRoute::Stored(tid) => match self.inner.index.read() {
                 Ok(idx) => Some(Arc::clone(&idx.tables[tid])),
                 Err(_) => {
-                    self.inner.active_snapshots.fetch_sub(1, Ordering::AcqRel);
+                    self.inner.readers.leave(group);
                     return Err(StoreError::Custom(
                         "chain history read lock poisoned".to_string(),
                     ));
@@ -5106,6 +5176,7 @@ impl StorageBackend for EthrexDbChainHistory {
         };
         Ok(Box::new(PureRustLockedView {
             owner: Arc::clone(&self.inner),
+            group,
             table: table_opt,
         }))
     }
@@ -5821,6 +5892,7 @@ impl ChainHistoryStore for EthrexDbChainHistory {
     }
 
     fn has_existing_chain_history(&self) -> Result<bool, StoreError> {
+        let _guard = ReaderGuard::new(&self.inner.readers);
         let snapshot = {
             let idx =
                 self.inner.index.read().map_err(|_| {
@@ -7396,11 +7468,71 @@ fn open_read_only_view(datadir: &Path) -> Result<Option<PureRustReadView>, Store
     )))
 }
 
-struct SnapshotCounterGuard<'a>(&'a AtomicUsize);
+/// Counts the readers of a history in two groups: the ones that began before the last call of
+/// [`Self::part`], and the ones since.
+///
+/// A node that follows the chain always has some reader, so "nobody reads" may never be true. But every
+/// reader ends some time, and whoever begins after an index was replaced only sees the new one.
+#[derive(Default)]
+struct Readers {
+    counts: [AtomicUsize; 2],
+    current: AtomicUsize,
+}
 
-impl Drop for SnapshotCounterGuard<'_> {
+impl Readers {
+    /// Has to come before the reader clones the index. A reader that is slow here may count in the older
+    /// group. It gets the new index then, and only delays the next removal.
+    fn enter(&self) -> usize {
+        let group = self.current.load(Ordering::Acquire) & 1;
+        self.counts[group].fetch_add(1, Ordering::AcqRel);
+        group
+    }
+
+    fn leave(&self, group: usize) {
+        self.counts[group].fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Whether everybody from before the last [`Self::part`] is done.
+    fn earlier_are_done(&self) -> bool {
+        let earlier = (self.current.load(Ordering::Acquire) + 1) & 1;
+        self.counts[earlier].load(Ordering::Acquire) == 0
+    }
+
+    /// New readers count in the other group from here on. That has to be empty
+    /// ([`Self::earlier_are_done`]), or a reader from before would count as a new one.
+    fn part(&self) {
+        self.current.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+struct ReaderGuard<'a>(&'a Readers, usize);
+
+impl<'a> ReaderGuard<'a> {
+    fn new(readers: &'a Readers) -> Self {
+        Self(readers, readers.enter())
+    }
+}
+
+impl Drop for ReaderGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.leave(self.1);
+    }
+}
+
+/// Files that no manifest names, and that only readers from before a certain time can use.
+#[derive(Default)]
+struct DeadFiles {
+    segments: HashSet<u32>,
+    ssts: HashSet<u64>,
+    /// Whether [`Readers::part`] came after they were found.
+    parted: bool,
+    /// Whether there may be others by now.
+    more: bool,
+}
+
+impl DeadFiles {
+    fn is_empty(&self) -> bool {
+        self.segments.is_empty() && self.ssts.is_empty()
     }
 }
 
@@ -7516,8 +7648,9 @@ impl StorageWriteBatch for PureRustWriteBatch {
 }
 
 struct PureRustReadView {
-    /// Retains exclusive datadir lock ownership for live snapshots (`None` for standalone read-only views).
-    owner: Option<Arc<PureRustHistoryInner>>,
+    /// Retains exclusive datadir lock ownership for live snapshots (`None` for standalone read-only views),
+    /// with the group in [`Readers`].
+    owner: Option<(Arc<PureRustHistoryInner>, usize)>,
     segments: Arc<SegmentReaderPool>,
     ssts: Arc<SstReaderPool>,
     snapshot: IndexState,
@@ -7537,8 +7670,8 @@ impl PureRustReadView {
 
 impl Drop for PureRustReadView {
     fn drop(&mut self) {
-        if let Some(ref owner) = self.owner {
-            owner.active_snapshots.fetch_sub(1, Ordering::AcqRel);
+        if let Some((owner, group)) = &self.owner {
+            owner.readers.leave(*group);
         }
     }
 }
@@ -7762,12 +7895,13 @@ impl StorageReadView for PureRustReadView {
 struct PureRustLockedView {
     /// Retains exclusive datadir lock ownership and segment/SST pools for the locked view's lifetime.
     owner: Arc<PureRustHistoryInner>,
+    group: usize,
     table: Option<Arc<TableIndex>>,
 }
 
 impl Drop for PureRustLockedView {
     fn drop(&mut self) {
-        self.owner.active_snapshots.fetch_sub(1, Ordering::AcqRel);
+        self.owner.readers.leave(self.group);
     }
 }
 

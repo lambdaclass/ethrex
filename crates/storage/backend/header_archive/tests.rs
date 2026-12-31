@@ -609,6 +609,97 @@ fn a_change_at_any_point_of_a_job_stays() {
     }
 }
 
+/// As on a node that follows the chain: at every moment somebody reads.
+#[test]
+fn replaced_files_go_although_there_is_always_a_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut model = Model::default();
+    // Views read these, and never the log, which every flush replaces.
+    let files = |dir: &Path| -> Vec<PathBuf> {
+        let mut files = files(dir);
+        files.retain(|f| !f.file_name().unwrap().to_str().unwrap().starts_with("wal"));
+        files
+    };
+    fill(&db, &mut model, 0..1_000);
+    db.flush().unwrap();
+    let before = files(dir.path());
+    let first = db.begin_snapshot_read().unwrap();
+    assert_eq!(archive(&db, 900), 900);
+    let replaced = |after: Vec<PathBuf>| before.iter().filter(|f| !after.contains(f)).count();
+    let kept = files(dir.path());
+    assert_eq!(replaced(kept.clone()), 0, "the first reader needs them all");
+
+    let second = db.begin_locked(HEADERS).unwrap();
+    assert!(db.remove_replaced_files().unwrap());
+    assert_eq!(files(dir.path()), kept);
+    model.check(first.as_ref(), "from before");
+    drop(first);
+    // The second one began after the switch.
+    assert!(!db.remove_replaced_files().unwrap());
+    assert!(replaced(files(dir.path())) > 0);
+    model.check(db.begin_read().unwrap().as_ref(), "after");
+    drop(second);
+
+    // Once more, so that both groups of readers have had their turn.
+    let third = db.begin_snapshot_read().unwrap();
+    fill(&db, &mut model, 2_000..3_000);
+    assert!(archive(&db, 2_900) > 0);
+    let fourth = db.begin_snapshot_read().unwrap();
+    let kept = files(dir.path());
+    assert!(db.remove_replaced_files().unwrap());
+    assert_eq!(files(dir.path()), kept);
+    // Files that were replaced while others waited for the third one wait for the fourth one too.
+    drop(third);
+    db.remove_replaced_files().unwrap();
+    model.check(fourth.as_ref(), "the fourth one");
+    let fifth = db.begin_snapshot_read().unwrap();
+    drop(fourth);
+    assert!(!db.remove_replaced_files().unwrap());
+    assert!(files(dir.path()).len() < kept.len());
+    model.check(fifth.as_ref(), "the last one");
+    scrub(dir.path());
+}
+
+/// Readers come and go on several threads while files are replaced all the time.
+#[test]
+fn readers_never_miss_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut model = Model::default();
+    let chain = fill(&db, &mut model, 0..300);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for thread in 0..6 {
+            let (db, chain, done) = (&db, &chain, &done);
+            scope.spawn(move || {
+                let mut at = thread * 37;
+                while !done.load(Ordering::Acquire) {
+                    let view = db.begin_snapshot_read().unwrap();
+                    for _ in 0..20 {
+                        at = (at + 101) % chain.len();
+                        let key = chain[at].encode_to_vec();
+                        assert!(view.get(HEADERS, &key).unwrap().is_some());
+                    }
+                }
+            });
+        }
+        for round in 0..40 {
+            let from = 1_000 + round * 50;
+            fill(&db, &mut model, from..from + 50);
+            if round % 4 == 0 {
+                archive(&db, from);
+            }
+            db.flush().unwrap();
+            db.remove_replaced_files().unwrap();
+        }
+        done.store(true, Ordering::Release);
+    });
+    assert!(!db.remove_replaced_files().unwrap());
+    model.check(db.begin_read().unwrap().as_ref(), "after");
+    scrub(dir.path());
+}
+
 /// An error after the publication, and then changes that the index has and the manifest does not. The
 /// manifest still names the new files, so they have to be there after a crash.
 #[test]

@@ -15344,6 +15344,11 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         self.history.archive_headers(end, stop)
     }
 
+    fn remove_replaced_files(&self) -> Result<bool, StoreError> {
+        self.ensure_writable("remove_replaced_files")?;
+        self.history.remove_replaced_files()
+    }
+
     fn verify_live_account_code(&self) -> Result<(), StoreError> {
         let existing_store = self.state_store();
         let mut seen = std::collections::HashSet::new();

@@ -5690,6 +5690,12 @@ impl Store {
         self.backend.archive_headers(end, stop)
     }
 
+    /// Remove history files that others have replaced, if whoever could read them is done. Returns
+    /// whether some are left for a later call.
+    pub fn remove_replaced_files(&self) -> Result<bool, StoreError> {
+        self.backend.remove_replaced_files()
+    }
+
     /// Block until the persist worker has fully processed all previously-sent
     /// `Block` messages (staged, trie-layer built, flushed, evicted).
     ///

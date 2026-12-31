@@ -1004,6 +1004,10 @@ impl StorageBackend for ReadOnlyBackend {
         Err(Self::reject("archive_headers"))
     }
 
+    fn remove_replaced_files(&self) -> Result<bool, StoreError> {
+        Err(Self::reject("remove_replaced_files"))
+    }
+
     fn scrub_code_slab_on_disk(&self) -> Result<(), StoreError> {
         Err(Self::reject("scrub_code_slab_on_disk"))
     }
