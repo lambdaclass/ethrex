@@ -32,7 +32,8 @@ use crate::store::{
 };
 use crate::utils::ChainDataIndex;
 use crate::{
-    CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_STORE_SCHEMA_VERSION, Store, StoreConfig,
+    CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_FIRST_SCHEMA_VERSION,
+    ETHREXDB_STORE_SCHEMA_VERSION, Store, StoreConfig,
 };
 
 const STATE: &str = "ethrexdb.dat";
@@ -48,7 +49,8 @@ const REBUILT: [&str; 7] = [
     "ethrexdb.hotpages",
 ];
 /// Empty files, created anew: closing a copy's source would release the lock held on it.
-const LOCKS: [&str; 2] = ["LOCK", DATADIR_LOCK_FILENAME];
+const LOCKS: [&str; 2] = [HISTORY_LOCK, DATADIR_LOCK_FILENAME];
+const HISTORY_LOCK: &str = "LOCK";
 /// Left in a datadir, or its parent, while startup moves a database into its network's folder.
 const MIGRATION_MARKER: &str = ".ethrex_migration_in_progress";
 /// The node's `l3hot64m` empty-slot filter.
@@ -98,7 +100,20 @@ pub fn repack_datadir(src: &Path, dst: &Path, fill: PageFill) -> Result<RepackRe
     // Shared locks on the datadir, its state and bytecode, so that no node starts on the source. The
     // mount also refuses unfinished sync and an unknown schema, and writes nothing.
     let (mounted, _) = Store::open_read_only_strict_with_config(src, StoreConfig::default(), None)?;
-    // The mount reads the history without a lock of its own. This is the one its writers take.
+    let version = read_store_schema_version(src)?;
+    if !version.is_some_and(|version| {
+        (ETHREXDB_FIRST_SCHEMA_VERSION..=ETHREXDB_STORE_SCHEMA_VERSION).contains(&version)
+    }) {
+        return refuse(format!("{} has no supported schema version", src.display()));
+    }
+    // The mount reads the history without a lock of its own. This is the one its writers take, and
+    // taking it would make the file.
+    if !src.join(HISTORY_LOCK).try_exists()? {
+        return refuse(format!(
+            "{} has no {HISTORY_LOCK} file, as a fresh clone; start and stop the node once",
+            src.display()
+        ));
+    }
     let _history = crate::acquire_history_lock_guard(src)?;
     let entries = entries_to_copy(src)?;
     if mounted.pending_l2_rewind()?.is_some() {

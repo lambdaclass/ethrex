@@ -1582,7 +1582,11 @@ impl SstReaderPool {
                 self.read_block(meta, block.offset, block.len, fill_cache)
             }
             LoadedFile::Archive { .. } => {
-                let rows = self.archive(meta)?.block(meta.table_id, at)?;
+                let max_bytes = match self.strict {
+                    true => MAX_STRICT_BLOCK_BYTES as usize,
+                    false => usize::MAX,
+                };
+                let rows = self.archive(meta)?.block(meta.table_id, at, max_bytes)?;
                 Ok(Arc::new(rows))
             }
         }

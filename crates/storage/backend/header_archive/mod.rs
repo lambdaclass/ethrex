@@ -562,9 +562,26 @@ impl HeaderArchive {
         })
     }
 
-    /// The rows of a block, in the order of their keys.
-    pub(super) fn block(&self, table: u8, block: usize) -> Result<Vec<SstKeyEntry>, StoreError> {
+    /// The rows of a block, in the order of their keys. An error if they take more than `max_bytes`, or if
+    /// a hash is not where it belongs, so that no row comes twice.
+    pub(super) fn block(
+        &self,
+        table: u8,
+        block: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<SstKeyEntry>, StoreError> {
         let table = Table::of(table)?;
+        let mut left = max_bytes;
+        let mut take = |row: &SstKeyEntry| {
+            let value = match &row.1 {
+                SstEntry::Inline(value) => value.len(),
+                _ => 0,
+            };
+            left = left
+                .checked_sub(row.0.len() + value)
+                .ok_or_else(|| self.damaged("too many rows in block", block as u64))?;
+            Ok::<_, StoreError>(())
+        };
         if table == Table::Hashes {
             let low = u64::from((block as u16).swap_bytes());
             let behind = low.wrapping_sub(self.footer.first) & 0xffff;
@@ -575,22 +592,29 @@ impl HeaderArchive {
             numbers.sort_unstable_by_key(|number| number.swap_bytes());
             let rows = numbers.into_iter().filter_map(|number| {
                 let hash = self.hash(self.position(number)?);
-                Some(hash.map(|hash| {
-                    (
-                        number.to_le_bytes().into(),
-                        SstEntry::Inline(hash_key(&hash)),
-                    )
+                Some(hash.and_then(|hash| {
+                    let key: Box<[u8]> = number.to_le_bytes().into();
+                    let row = (key, SstEntry::Inline(hash_key(&hash)));
+                    take(&row)?;
+                    Ok(row)
                 }))
             });
             return rows.collect();
         }
-        let rows = self.bucket(block)?.into_iter().map(|(_, at)| {
+        let mut last = None;
+        let rows = self.bucket(block)?.into_iter().map(|(rest, at)| {
             let hash = self.hash(at)?;
+            if bucket(&hash, self.tables.bucket_bits) != (block, rest) || last >= Some(hash) {
+                return Err(self.damaged("bucket", block as u64));
+            }
+            last = Some(hash);
             let value: Box<[u8]> = match table {
                 Table::Headers => self.header(at, &hash)?.into(),
                 _ => self.number(at).to_le_bytes().into(),
             };
-            Ok((hash_key(&hash), SstEntry::Inline(value)))
+            let row = (hash_key(&hash), SstEntry::Inline(value));
+            take(&row)?;
+            Ok(row)
         });
         rows.collect()
     }

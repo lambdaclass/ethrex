@@ -27913,11 +27913,39 @@ impl StoreMetadata {
 
 const MAX_STORE_METADATA_BYTES: u64 = 1024 * 1024;
 
+#[cfg(unix)]
+fn read_opened_store_metadata(file: std::fs::File) -> Result<String, StoreError> {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt;
+    let fmeta = file.metadata()?;
+    let file = park_fd_if_active_process_lock_inode((fmeta.dev(), fmeta.ino()), file)?;
+    if !fmeta.file_type().is_file() {
+        return Err(StoreError::Custom(
+            "store schema path exists but is not a file".to_string(),
+        ));
+    }
+    if fmeta.len() > MAX_STORE_METADATA_BYTES {
+        return Err(StoreError::Custom(
+            "store metadata file exceeds maximum size".to_string(),
+        ));
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_STORE_METADATA_BYTES + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_STORE_METADATA_BYTES {
+        return Err(StoreError::Custom(
+            "store metadata file grew past maximum size".to_string(),
+        ));
+    }
+    let s = String::from_utf8(raw)
+        .map_err(|e| StoreError::Custom(format!("store metadata file is not valid UTF-8: {e}")))?;
+    Ok(s)
+}
+
 /// Reads `<datadir>/metadata.json` safely without following symlinks and (on Unix) without
 /// closing any descriptor that aliases an active same-process datadir `LOCK` inode (which would
 /// silently release this process's POSIX `fcntl` lock on that `LOCK` inode).
 fn read_store_metadata_file_safe(metadata_path: &Path) -> Result<Option<String>, StoreError> {
-    use std::io::Read as _;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -27946,33 +27974,11 @@ fn read_store_metadata_file_safe(metadata_path: &Path) -> Result<Option<String>,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err.into()),
         };
-        let fmeta = file.metadata()?;
-        let file = park_fd_if_active_process_lock_inode((fmeta.dev(), fmeta.ino()), file)?;
-        if !fmeta.file_type().is_file() {
-            return Err(StoreError::Custom(
-                "store schema path exists but is not a file".to_string(),
-            ));
-        }
-        if fmeta.len() > MAX_STORE_METADATA_BYTES {
-            return Err(StoreError::Custom(
-                "store metadata file exceeds maximum size".to_string(),
-            ));
-        }
-        let mut raw = Vec::new();
-        file.take(MAX_STORE_METADATA_BYTES + 1)
-            .read_to_end(&mut raw)?;
-        if raw.len() as u64 > MAX_STORE_METADATA_BYTES {
-            return Err(StoreError::Custom(
-                "store metadata file grew past maximum size".to_string(),
-            ));
-        }
-        let s = String::from_utf8(raw).map_err(|e| {
-            StoreError::Custom(format!("store metadata file is not valid UTF-8: {e}"))
-        })?;
-        Ok(Some(s))
+        read_opened_store_metadata(file).map(Some)
     }
     #[cfg(not(unix))]
     {
+        use std::io::Read as _;
         let meta = match std::fs::symlink_metadata(metadata_path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -28014,6 +28020,22 @@ pub fn read_store_schema_version(path: &Path) -> Result<Option<u64>, StoreError>
         return Ok(None);
     };
     let metadata: StoreMetadata = serde_json::from_str(&file_contents)?;
+    Ok(Some(metadata.schema_version))
+}
+
+/// [`read_store_schema_version`] of the directory that is open as `dir`.
+#[cfg(unix)]
+pub(crate) fn read_store_schema_version_in(
+    dir: &impl rustix::fd::AsFd,
+) -> Result<Option<u64>, StoreError> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match openat(dir, STORE_METADATA_FILENAME, flags, Mode::empty()) {
+        Ok(file) => file,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(err) => return Err(std::io::Error::from(err).into()),
+    };
+    let metadata: StoreMetadata = serde_json::from_str(&read_opened_store_metadata(file.into())?)?;
     Ok(Some(metadata.schema_version))
 }
 
@@ -37176,6 +37198,12 @@ mod ethrexdb_schema_version_tests {
         genesis
     }
 
+    /// As before version 6. Opening a compressed bytecode file makes a datadir one of version 6.
+    async fn create_with_plain_bytecode(dir: &Path) {
+        drop(ethrexdb::CodeSlab::open_or_create(&dir.join("ethrexdb.code"), 0).unwrap());
+        create(dir, EngineType::EthrexDbHybrid).await;
+    }
+
     async fn create(dir: &Path, engine: EngineType) {
         let mut store = Store::new(dir, engine).unwrap();
         store.add_initial_state(genesis()).await.unwrap();
@@ -37238,7 +37266,7 @@ mod ethrexdb_schema_version_tests {
     #[tokio::test]
     async fn an_ethrexdb_datadir_at_version_4_moves_to_5_with_its_data() {
         let dir = tempfile::tempdir().unwrap();
-        create(dir.path(), EngineType::EthrexDbHybrid).await;
+        create_with_plain_bytecode(dir.path()).await;
         set_version(dir.path(), 4);
 
         // A read-only mount leaves the marker alone.
@@ -37266,7 +37294,7 @@ mod ethrexdb_schema_version_tests {
     #[tokio::test]
     async fn ethrexdb_refuses_unknown_versions() {
         let dir = tempfile::tempdir().unwrap();
-        create(dir.path(), EngineType::EthrexDbHybrid).await;
+        create_with_plain_bytecode(dir.path()).await;
         for unknown in [0, 3, 7] {
             set_version(dir.path(), unknown);
             let expected = check_schema_version(true, unknown).unwrap_err().to_string();

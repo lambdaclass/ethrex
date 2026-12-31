@@ -252,6 +252,7 @@ manifest names in `requires` what a client has to know to use its files:
 | `sparse-anchors` | A state file with fewer stored Merkle hashes |
 | `code-slab-3` | A bytecode file with compressed bytecode |
 | `history-5` | A chain history with old headers in compact files |
+| `schema-6` | Any database of schema version 6 |
 
 A client stops at a name that it does not know, before it downloads anything else, and says that it
 has to be updated. Releases from before this field refuse a manifest that has it. A snapshot whose

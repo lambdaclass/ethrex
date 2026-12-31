@@ -8070,8 +8070,9 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 let checked_stamp = code_stamp.zip(index_stamp);
                 (f, pre_len, pre_extent, pre_digest, checked_stamp)
             };
-            // A file that is there keeps its format.
-            if !code_path.try_exists()? {
+            // A file with something in it keeps its format, and may come from elsewhere. The empty one
+            // that was made above becomes a compressed one.
+            if pre_attach_len == 0 || is_compressed_code_slab(&pinned_code_file)? {
                 crate::migrations::mark_compact(&dir)?;
             }
             let st = state_store
@@ -11884,6 +11885,14 @@ fn verify_code_slab_file_identity_and_extent(
     Ok(())
 }
 
+fn is_compressed_code_slab(file: &std::fs::File) -> Result<bool, StoreError> {
+    let mut header = [0; 12];
+    crate::backend::pure_rust_history::pread_exact_at(file, 0, &mut header)?;
+    let [.., a, b, c, d] = header;
+    let encoding = ethrexdb::code_slab::Encoding::from_version(u32::from_le_bytes([a, b, c, d]));
+    Ok(encoding == Some(ethrexdb::code_slab::Encoding::Tagged))
+}
+
 /// Authenticate a managed slab against history in the locked offline snapshot.
 /// Return true if every byte is already covered by the verified durable prefix.
 pub(crate) fn verify_snapshot_code_floor(
@@ -15390,6 +15399,14 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<usize, StoreError> {
         self.ensure_writable("archive_headers")?;
+        // Without it the compact files would not be announced to older releases.
+        if crate::store::read_store_schema_version(&self.dir)?.is_none() {
+            return Err(StoreError::Custom(format!(
+                "{} has no {}",
+                self.dir.display(),
+                crate::STORE_METADATA_FILENAME
+            )));
+        }
         self.history.archive_headers(end, stop)
     }
 
@@ -19698,6 +19715,49 @@ mod tests {
             let b = crate::store::ethrexdb_flat_state_cache_budget_for(Some(pair[1]));
             assert!(a.slot_bytes <= b.slot_bytes);
             assert!(a.account_bytes <= b.account_bytes);
+        }
+    }
+
+    /// Bytecode can move to a file of its own later than the datadir was made, and that file can be one
+    /// from elsewhere. Older releases go by the version alone.
+    #[test]
+    fn a_compressed_code_slab_marks_an_old_datadir() {
+        use crate::store::read_store_schema_version;
+        use crate::{ETHREXDB_FIRST_SCHEMA_VERSION as OLD, ETHREXDB_STORE_SCHEMA_VERSION as NEW};
+        for (existing, expected) in [(None, NEW), (Some(true), NEW), (Some(false), OLD)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let open = |slab: &str| {
+                EthrexDbHybridBackend::open_with_code_slab_env(
+                    dir.path(),
+                    16 * 1024 * 1024,
+                    Some(slab.to_string()),
+                    None,
+                )
+                .map(drop)
+            };
+            open("0").expect("open without a code slab");
+            let metadata = format!("{{\"schema_version\":{OLD}}}");
+            std::fs::write(dir.path().join(crate::STORE_METADATA_FILENAME), metadata)
+                .expect("write");
+            open("0").expect("open again");
+            assert_eq!(
+                read_store_schema_version(dir.path()).expect("read"),
+                Some(OLD)
+            );
+            let code = dir.path().join(ETHREXDB_CODE_FILENAME);
+            match existing {
+                Some(true) => drop(CodeSlab::open_or_create_compressed(&code, 0).expect("slab")),
+                Some(false) => drop(CodeSlab::open_or_create(&code, 0).expect("slab")),
+                None => {}
+            }
+            open("1").expect("open with a code slab");
+            assert_eq!(
+                read_store_schema_version(dir.path()).expect("read"),
+                Some(expected),
+                "{existing:?}"
+            );
+            let slab = CodeSlab::open_read_only(&code, 0).expect("slab");
+            assert_eq!(slab.is_compressed(), expected == NEW);
         }
     }
 

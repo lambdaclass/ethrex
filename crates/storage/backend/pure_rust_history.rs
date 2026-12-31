@@ -2223,8 +2223,7 @@ struct WriterState {
     /// `true` when dead sealed segment reclamation was deferred due to active snapshots so a
     /// subsequent clean `flush()` retries reclamation once snapshots drop.
     pending_segment_reclaim: bool,
-    /// Wait for the readers from before they were found.
-    dead_files: DeadFiles,
+    dead: DeadBatches,
     next_seq: u64,
     /// Latched on any ambiguous durability/rollback failure so subsequent writes, `sync_wal()`,
     /// `flush()`, or checkpoints fail closed instead of reporting false durability.
@@ -3490,7 +3489,7 @@ impl EthrexDbChainHistory {
                     manifest_clean,
                     pending_segment_reclaim: recovery.has_unreferenced_sealed_segments
                         || recovery.has_unreferenced_ssts,
-                    dead_files: DeadFiles::default(),
+                    dead: DeadBatches::default(),
                     next_seq,
                     poisoned: None,
                 }),
@@ -4763,163 +4762,235 @@ impl PureRustHistoryInner {
         self.archive_hook.get().map_or(Ok(()), |hook| hook(stage))
     }
 
-    /// Removes files that the index has not named since before the oldest reader began, and finds the
-    /// ones that it does not name now. These go in a later call, unless nobody reads. The manifest on
+    fn lock_writer(&self) -> Result<std::sync::MutexGuard<'_, WriterState>, StoreError> {
+        let writer = self.writer.lock();
+        writer.map_err(|_| StoreError::Custom("chain history writer lock poisoned".to_string()))
+    }
+
+    /// Removes the dead files that no reader can use, and does not hold up writers meanwhile. Returns
+    /// whether some are left for a later call.
+    fn remove_dead_files(&self) -> Result<bool, StoreError> {
+        let mut writer = self.lock_writer()?;
+        writer.check_not_poisoned()?;
+        // What a crash left behind, or an error. Otherwise the next flush looks for it.
+        if writer.pending_segment_reclaim && !writer.dead.is_pending() && writer.manifest_clean {
+            let index = self.index.read();
+            let index = index
+                .map_err(|_| StoreError::Custom("chain history read lock poisoned".to_string()))?
+                .clone();
+            self.find_dead_files(&index, &mut writer)?;
+        }
+        while let Some(files) = self.take_removable(&mut writer, true) {
+            let known = KnownFiles::of(&files, &writer);
+            drop(writer);
+            let removed = self
+                .remove_files(&files, &known)
+                .and_then(|()| self.history_dir.fsync_dir());
+            writer = self.lock_writer()?;
+            self.finish_removal(files, removed, &mut writer)?;
+        }
+        Ok(writer.pending_segment_reclaim)
+    }
+
+    /// Finds the files that nothing names any more, and removes what no reader can use. The manifest on
     /// disk has to be the one of `snapshot`.
     fn reclaim_dead_files(
         &self,
         snapshot: &IndexState,
         writer: &mut WriterState,
     ) -> Result<(), StoreError> {
-        self.remove_dead_files(writer)?;
-        if !writer.dead_files.is_empty() {
-            writer.dead_files.more = true;
-            return Ok(());
+        // If this fails, the next flush looks again.
+        writer.pending_segment_reclaim = true;
+        self.find_dead_files(snapshot, writer)?;
+        self.remove_old_wals(writer)?;
+        while let Some(files) = self.take_removable(writer, !writer.dead.are_removed_elsewhere) {
+            let removed = self.remove_files(&files, &KnownFiles::of(&files, writer));
+            self.finish_removal(files, removed, writer)?;
         }
-        let unpublished = self.unpublished.lock().unwrap_or_else(|e| e.into_inner());
-        let referenced_segs = collect_referenced_segments(snapshot);
-        let referenced_ssts = collect_referenced_ssts(snapshot);
-        let segments = self.history_dir.list_segment_files()?.into_iter();
-        let ssts = self.history_dir.list_sst_files()?.into_iter();
-        let is_unpublished = |id: &u64| unpublished.as_ref().is_some_and(|ids| ids.contains(id));
-        writer.dead_files = DeadFiles {
-            segments: segments
-                .map(|(id, _)| id)
-                .filter(|id| *id < writer.active_seg_id && !referenced_segs.contains(id))
-                .collect(),
-            ssts: ssts
-                .map(|(id, _)| id)
-                .filter(|id| !referenced_ssts.contains_key(id) && !is_unpublished(id))
-                .collect(),
-            ..DeadFiles::default()
-        };
-        drop(unpublished);
-        writer.pending_segment_reclaim = !writer.dead_files.is_empty();
-        self.remove_dead_files(writer)
+        Ok(())
     }
 
-    /// Removes the files found by an earlier call of [`Self::reclaim_dead_files`] if all readers from
-    /// before it are done. No manifest names them, so this does not depend on the one on disk.
-    fn remove_dead_files(&self, writer: &mut WriterState) -> Result<(), StoreError> {
-        // Also retry removal of any superseded WALs (`wid < writer.active_wal_id`) left behind by
-        // an earlier transient cleanup error during compaction.
-        for (wid, wname) in self.history_dir.list_wal_files()? {
-            if wid < writer.active_wal_id {
-                let _ = self.history_dir.remove_owned_temp_file_if_present(&wname)?;
-            }
-        }
-        if writer.dead_files.is_empty() || !self.readers.earlier_are_done() {
-            return Ok(());
-        }
-        if !writer.dead_files.parted {
-            self.readers.part();
-            writer.dead_files.parted = true;
-            if !self.readers.earlier_are_done() {
-                return Ok(());
-            }
-        }
-        for (seg_id, sname) in self.history_dir.list_segment_files()? {
-            if writer.dead_files.segments.contains(&seg_id) {
-                let expected_id = writer
+    fn find_dead_files(
+        &self,
+        snapshot: &IndexState,
+        writer: &mut WriterState,
+    ) -> Result<(), StoreError> {
+        let segments = self.history_dir.list_segment_files()?;
+        let ssts = self.history_dir.list_sst_files()?;
+        let named_segments = collect_referenced_segments(snapshot);
+        let named_ssts = collect_referenced_ssts(snapshot);
+        let unpublished = self.unpublished.lock().unwrap_or_else(|e| e.into_inner());
+        let dead = &writer.dead;
+        let is_known = |known: &dyn Fn(&DeadFiles) -> bool| {
+            known(&dead.first) || dead.going.as_ref().is_some_and(known)
+        };
+        let mut found = DeadFiles::default();
+        for (id, _) in segments {
+            if id < writer.active_seg_id
+                && !named_segments.contains(&id)
+                && !is_known(&|files| files.segments.contains(&id))
+            {
+                found.bytes += writer
                     .known_seg_identities
-                    .get(&seg_id)
-                    .and_then(|(id, _)| *id);
-                let mut f =
-                    self.history_dir
-                        .open_ro_nofollow_regular(&sname, false, expected_id)?;
-                #[cfg(unix)]
-                {
-                    use rustix::fs::{FlockOperation, flock};
-                    flock(&f, FlockOperation::NonBlockingLockExclusive).map_err(|e| {
-                        StoreError::Custom(format!(
-                            "refusing to reclaim actively locked segment {}: {e}",
-                            self.history_dir.entry_display(&sname).display()
-                        ))
-                    })?;
-                }
-                let flen = f
-                    .metadata()
-                    .map_err(|e| {
-                        StoreError::Custom(format!(
-                            "failed fstat segment {} before reclaim: {e}",
-                            self.history_dir.entry_display(&sname).display()
-                        ))
-                    })?
-                    .len();
-                if flen >= 8 {
-                    let mut magic = [0u8; 8];
-                    f.read_exact(&mut magic).map_err(|e| {
-                        StoreError::Custom(format!(
-                            "failed reading header of segment {} before reclaim: {e}",
-                            self.history_dir.entry_display(&sname).display()
-                        ))
-                    })?;
-                    if &magic == b"EDBCODE1" {
-                        return Err(StoreError::Custom(format!(
-                            "refusing to reclaim segment {} containing primary EDBCODE1 slab data",
-                            self.history_dir.entry_display(&sname).display()
-                        )));
-                    }
-                }
-                self.segments.evict_segment(seg_id);
-                self.history_dir.remove_file_if_present(&sname)?;
-                drop(f);
-                writer.known_seg_identities.remove(&seg_id);
+                    .get(&id)
+                    .map_or(0, |file| file.1);
+                found.segments.insert(id);
             }
         }
-        // Reclaim dead unreferenced immutable SST index files (`idx-*.sst`).
-        for (sst_id, sname) in self.history_dir.list_sst_files()? {
-            if writer.dead_files.ssts.contains(&sst_id) {
-                let expected_id = writer
+        for (id, _) in ssts {
+            if !named_ssts.contains_key(&id)
+                && !unpublished.as_ref().is_some_and(|ids| ids.contains(&id))
+                && !is_known(&|files| files.ssts.contains(&id))
+            {
+                found.bytes += writer
                     .known_sst_identities
-                    .get(&sst_id)
-                    .and_then(|(id, _)| *id);
-                let mut f =
-                    self.history_dir
-                        .open_ro_nofollow_regular(&sname, false, expected_id)?;
-                #[cfg(unix)]
-                {
-                    use rustix::fs::{FlockOperation, flock};
-                    flock(&f, FlockOperation::NonBlockingLockExclusive).map_err(|e| {
-                        StoreError::Custom(format!(
-                            "refusing to reclaim actively locked SST {}: {e}",
-                            self.history_dir.entry_display(&sname).display()
-                        ))
-                    })?;
-                }
-                let flen = f
-                    .metadata()
-                    .map_err(|e| {
-                        StoreError::Custom(format!(
-                            "failed fstat SST {} before reclaim: {e}",
-                            self.history_dir.entry_display(&sname).display()
-                        ))
-                    })?
-                    .len();
-                if flen >= 8 {
-                    let mut magic = [0u8; 8];
-                    f.read_exact(&mut magic).map_err(|e| {
-                        StoreError::Custom(format!(
-                            "failed reading header of SST {} before reclaim: {e}",
-                            self.history_dir.entry_display(&sname).display()
-                        ))
-                    })?;
-                    if &magic == b"EDBCODE1" {
-                        return Err(StoreError::Custom(format!(
-                            "refusing to reclaim SST {} containing primary EDBCODE1 slab data",
-                            self.history_dir.entry_display(&sname).display()
-                        )));
-                    }
-                }
-                self.ssts.evict_sst(sst_id);
-                self.history_dir.remove_file_if_present(&sname)?;
-                drop(f);
-                writer.known_sst_identities.remove(&sst_id);
+                    .get(&id)
+                    .map_or(0, |file| file.1);
+                found.ssts.insert(id);
             }
         }
-        writer.pending_segment_reclaim = writer.dead_files.more;
-        writer.dead_files = DeadFiles::default();
+        drop(unpublished);
+        // What was here before is dead still, so it is in what was found.
+        writer.dead.next = found;
+        writer.pending_segment_reclaim = writer.dead.is_pending();
         Ok(())
+    }
+
+    /// Superseded logs that an earlier error left behind.
+    fn remove_old_wals(&self, writer: &WriterState) -> Result<(), StoreError> {
+        for (id, name) in self.history_dir.list_wal_files()? {
+            if id < writer.active_wal_id {
+                let _ = self.history_dir.remove_owned_temp_file_if_present(&name)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The oldest batch, if no reader can use its files. Whoever takes it has to remove them and to call
+    /// [`Self::finish_removal`]. Without `any_size` a large one stays.
+    fn take_removable(&self, writer: &mut WriterState, any_size: bool) -> Option<DeadFiles> {
+        let dead = &mut writer.dead;
+        if dead.going.is_some() {
+            return None;
+        }
+        if dead.first.is_empty() {
+            dead.first = std::mem::take(&mut dead.next);
+        }
+        if dead.first.is_empty() || !self.readers.earlier_are_done() {
+            return None;
+        }
+        if !dead.first.parted {
+            self.readers.part();
+            dead.first.parted = true;
+            if !self.readers.earlier_are_done() {
+                return None;
+            }
+        }
+        if !any_size && dead.first.bytes > MAX_REMOVED_BY_WRITER {
+            return None;
+        }
+        let files = std::mem::take(&mut dead.first);
+        dead.going = Some(DeadFiles {
+            segments: files.segments.clone(),
+            ssts: files.ssts.clone(),
+            ..DeadFiles::default()
+        });
+        Some(files)
+    }
+
+    fn finish_removal(
+        &self,
+        files: DeadFiles,
+        removed: Result<(), StoreError>,
+        writer: &mut WriterState,
+    ) -> Result<(), StoreError> {
+        writer.dead.going = None;
+        match &removed {
+            Ok(()) => {
+                for id in &files.segments {
+                    writer.known_seg_identities.remove(id);
+                }
+                for id in &files.ssts {
+                    writer.known_sst_identities.remove(id);
+                }
+            }
+            // For the next call. Nothing took the place of this batch while it was going.
+            Err(_) => writer.dead.first = files,
+        }
+        writer.pending_segment_reclaim = writer.dead.is_pending();
+        removed
+    }
+
+    /// Needs no lock: nothing names these files, and no reader is left that could open one.
+    fn remove_files(&self, files: &DeadFiles, known: &KnownFiles) -> Result<(), StoreError> {
+        for (id, name) in self.history_dir.list_segment_files()? {
+            if files.segments.contains(&id) {
+                let file = self.open_dead_file(&name, known.segments.get(&id).copied())?;
+                self.segments.evict_segment(id);
+                self.history_dir.remove_file_if_present(&name)?;
+                drop(file);
+            }
+        }
+        for (id, name) in self.history_dir.list_sst_files()? {
+            if files.ssts.contains(&id) {
+                let file = self.open_dead_file(&name, known.ssts.get(&id).copied())?;
+                self.ssts.evict_sst(id);
+                self.history_dir.remove_file_if_present(&name)?;
+                drop(file);
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes sure that a file is the one that is meant, that no other process uses it, and that it is no
+    /// file of bytecode.
+    fn open_dead_file(&self, name: &str, known: Option<(u64, u64)>) -> Result<File, StoreError> {
+        let shown = self.history_dir.entry_display(name);
+        let failed = |what: &str, err: &dyn std::fmt::Display| {
+            StoreError::Custom(format!("{what} {} before reclaim: {err}", shown.display()))
+        };
+        let mut file = self
+            .history_dir
+            .open_ro_nofollow_regular(name, false, known)?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{FlockOperation, flock};
+            flock(&file, FlockOperation::NonBlockingLockExclusive)
+                .map_err(|e| failed("refusing to reclaim: failed locking", &e))?;
+        }
+        let len = file
+            .metadata()
+            .map_err(|e| failed("failed fstat", &e))?
+            .len();
+        if len >= 8 {
+            let mut magic = [0u8; 8];
+            file.read_exact(&mut magic)
+                .map_err(|e| failed("failed reading header of", &e))?;
+            if &magic == b"EDBCODE1" {
+                return Err(StoreError::Custom(format!(
+                    "refusing to reclaim {} containing primary EDBCODE1 slab data",
+                    shown.display()
+                )));
+            }
+        }
+        Ok(file)
+    }
+}
+
+/// The inodes of dead files, if they are known.
+struct KnownFiles {
+    segments: FxHashMap<u32, (u64, u64)>,
+    ssts: FxHashMap<u64, (u64, u64)>,
+}
+
+impl KnownFiles {
+    fn of(files: &DeadFiles, writer: &WriterState) -> Self {
+        let segment = |id: &u32| Some((*id, writer.known_seg_identities.get(id)?.0?));
+        let sst = |id: &u64| Some((*id, writer.known_sst_identities.get(id)?.0?));
+        Self {
+            segments: files.segments.iter().filter_map(segment).collect(),
+            ssts: files.ssts.iter().filter_map(sst).collect(),
+        }
     }
 }
 
@@ -4928,6 +4999,11 @@ impl EthrexDbChainHistory {
     #[cfg(test)]
     pub(super) fn on_archive(&self, hook: ArchiveHook) {
         assert!(self.inner.archive_hook.set(hook).is_ok());
+    }
+
+    #[cfg(test)]
+    pub(super) fn sst_files_in_use(&self) -> usize {
+        collect_referenced_ssts(&self.inner.index.read().unwrap()).len()
     }
 
     /// The number after the one of the last block in a header archive.
@@ -4996,6 +5072,10 @@ impl EthrexDbChainHistory {
             #[cfg(test)]
             inner.archive_stage(ArchiveStage::Built)?;
             // Before the manifest that older releases cannot read.
+            // In the directory that gets it, even if that was renamed meanwhile.
+            #[cfg(unix)]
+            crate::migrations::mark_compact_in(inner._lock_guard.datadir_fd(), &inner.datadir)?;
+            #[cfg(not(unix))]
             crate::migrations::mark_compact(&inner.datadir)?;
             crash_point!(HeaderArchiveBeforePublish, Some(end), || format!(
                 "files={}",
@@ -5028,7 +5108,7 @@ impl EthrexDbChainHistory {
         let archived = archived?;
         if archived > 0 {
             // What somebody still reads goes in a later call.
-            self.remove_replaced_files()?;
+            inner.remove_dead_files()?;
         }
         Ok(archived)
     }
@@ -5069,20 +5149,9 @@ impl StorageBackend for EthrexDbChainHistory {
     }
 
     fn remove_replaced_files(&self) -> Result<bool, StoreError> {
-        let mut writer =
-            self.inner.writer.lock().map_err(|_| {
-                StoreError::Custom("chain history writer lock poisoned".to_string())
-            })?;
-        writer.check_not_poisoned()?;
-        if writer.pending_segment_reclaim {
-            self.inner.remove_dead_files(&mut writer)?;
-            self.inner.history_dir.fsync_dir()?;
-        }
-        // What a crash left behind, or what came after the files that are gone now.
-        if writer.pending_segment_reclaim && writer.dead_files.is_empty() {
-            self.inner.compact_manifest_locked(&mut writer)?;
-        }
-        Ok(writer.pending_segment_reclaim)
+        let inner = &self.inner;
+        inner.lock_writer()?.dead.are_removed_elsewhere = true;
+        inner.remove_dead_files()
     }
 
     fn db_stats(&self) -> Option<crate::api::StorageStats> {
@@ -7448,9 +7517,11 @@ pub(crate) fn open_pure_rust_history_read_only_view(
 }
 
 /// A view of a history and where its header archives end.
+#[cfg(feature = "ethrexdb")]
 pub(crate) type ViewWithArchives = (Arc<dyn StorageReadView>, u64);
 
 /// The view and [`EthrexDbChainHistory::headers_archived_to`] of a history that no node writes to.
+#[cfg(feature = "ethrexdb")]
 pub(crate) fn open_read_only_with_archived_end(
     datadir: &Path,
 ) -> Result<Option<ViewWithArchives>, StoreError> {
@@ -7582,10 +7653,10 @@ impl Drop for ReaderGuard<'_> {
 struct DeadFiles {
     segments: HashSet<u32>,
     ssts: HashSet<u64>,
+    /// How much they hold, as far as is known.
+    bytes: u64,
     /// Whether [`Readers::part`] came after they were found.
     parted: bool,
-    /// Whether there may be others by now.
-    more: bool,
 }
 
 impl DeadFiles {
@@ -7593,6 +7664,28 @@ impl DeadFiles {
         self.segments.is_empty() && self.ssts.is_empty()
     }
 }
+
+/// The dead files of a history. A batch goes once the readers from before it are done.
+#[derive(Default)]
+struct DeadBatches {
+    /// Waits for its readers.
+    first: DeadFiles,
+    /// Found while the first one waited. All that is dead now and in no other batch.
+    next: DeadFiles,
+    /// Somebody removes these without the writer lock.
+    going: Option<DeadFiles>,
+    /// Whether somebody calls [`StorageBackend::remove_replaced_files`] now and then.
+    are_removed_elsewhere: bool,
+}
+
+impl DeadBatches {
+    fn is_pending(&self) -> bool {
+        self.going.is_some() || !self.first.is_empty() || !self.next.is_empty()
+    }
+}
+
+/// A writer removes no more than this, as blocks wait for it, if somebody else does.
+const MAX_REMOVED_BY_WRITER: u64 = if cfg!(test) { 1 } else { 64 << 20 };
 
 struct PureRustWriteBatch {
     inner: Arc<PureRustHistoryInner>,

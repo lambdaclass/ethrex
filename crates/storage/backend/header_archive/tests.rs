@@ -700,6 +700,165 @@ fn readers_never_miss_a_file() {
     scrub(dir.path());
 }
 
+/// A file that cannot be removed holds up its own batch and no other.
+#[cfg(unix)]
+#[test]
+fn an_error_while_files_go_loses_none() {
+    use rustix::fs::{FlockOperation, flock};
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut model = Model::default();
+    fill(&db, &mut model, 0..1_000);
+    db.flush().unwrap();
+    let before = files(dir.path());
+    let locked = before
+        .iter()
+        .find(|file| file.extension().is_some_and(|kind| kind == "sst"));
+    let locked = std::fs::File::open(locked.unwrap()).unwrap();
+    flock(&locked, FlockOperation::NonBlockingLockExclusive).unwrap();
+    assert!(
+        archive_result(&db, 900).is_err(),
+        "the headers moved, but one file has to stay"
+    );
+    // More files are dead now, while the first ones still are.
+    fill(&db, &mut model, 1_000..2_000);
+    let _ = archive_result(&db, 1_900);
+    assert!(db.remove_replaced_files().is_err());
+    model.check(db.begin_read().unwrap().as_ref(), "meanwhile");
+    drop(locked);
+    assert!(!db.remove_replaced_files().unwrap());
+    let named = db.sst_files_in_use();
+    let there = files(dir.path());
+    let there = there
+        .iter()
+        .filter(|file| file.extension().is_some_and(|kind| kind == "sst"));
+    assert_eq!(there.count(), named, "nothing is left over");
+    model.check(db.begin_read().unwrap().as_ref(), "after");
+    scrub(dir.path());
+}
+
+/// Blocks wait for whoever holds the writer lock, so a flush leaves much work to the node's own task.
+#[test]
+fn a_flush_leaves_large_files_to_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut model = Model::default();
+    fill(&db, &mut model, 0..1_000);
+    assert!(!db.remove_replaced_files().unwrap());
+    let reader = db.begin_snapshot_read().unwrap();
+    assert_eq!(archive(&db, 900), 900);
+    let kept = files(dir.path()).len();
+    drop(reader);
+    fill(&db, &mut model, 2_000..2_010);
+    db.flush().unwrap();
+    assert!(files(dir.path()).len() >= kept);
+    let wal =
+        |dir: &Path| std::fs::read(dir.join(CHAIN_HISTORY_SUBDIR).join("manifest.bin")).unwrap();
+    fill(&db, &mut model, 2_010..2_020);
+    let manifest = wal(dir.path());
+    assert!(!db.remove_replaced_files().unwrap());
+    assert!(files(dir.path()).len() < kept);
+    assert_eq!(
+        wal(dir.path()),
+        manifest,
+        "it does no other work under the lock"
+    );
+    model.check(db.begin_read().unwrap().as_ref(), "after");
+}
+
+/// The files go through open directories, so the version has to follow them.
+#[cfg(unix)]
+#[test]
+fn a_renamed_datadir_is_marked_where_it_is() {
+    use crate::store::read_store_schema_version;
+    use crate::{ETHREXDB_FIRST_SCHEMA_VERSION as OLD, ETHREXDB_STORE_SCHEMA_VERSION as NEW};
+    let base = tempfile::tempdir().unwrap();
+    let (dir, renamed) = (base.path().join("before"), base.path().join("after"));
+    std::fs::create_dir(&dir).unwrap();
+    let metadata = format!("{{\"schema_version\":{OLD}}}");
+    std::fs::write(dir.join(crate::STORE_METADATA_FILENAME), metadata).unwrap();
+    let db = open(&dir);
+    fill(&db, &mut Model::default(), 0..1_000);
+    let (from, to) = (dir.clone(), renamed.clone());
+    db.on_archive(Box::new(move |stage| {
+        if stage == ArchiveStage::Built {
+            std::fs::rename(&from, &to).unwrap();
+        }
+        Ok(())
+    }));
+    let moved = archive_result(&db, 900);
+    drop(db);
+    let manifest = std::fs::read(renamed.join(CHAIN_HISTORY_SUBDIR).join("manifest.bin")).unwrap();
+    let version = read_store_schema_version(&renamed).unwrap();
+    assert!(
+        manifest[4] == 4 || version == Some(NEW),
+        "{moved:?}: {version:?}"
+    );
+    assert!(!dir.exists());
+}
+
+fn one_archive(dir: &Path, headers: &[BlockHeader]) -> super::HeaderArchive {
+    let hashes: Vec<H256> = headers
+        .iter()
+        .map(|header| header.compute_block_hash(&ethrex_crypto::NativeCrypto))
+        .collect();
+    let path = dir.join("archive");
+    let file = std::fs::File::create_new(&path).unwrap();
+    let read = |at: usize| Ok(headers[at].encode_to_vec());
+    let (metas, _) = super::write(file, 1, headers[0].number, &hashes, read).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    super::HeaderArchive::open(file, &metas[0]).unwrap()
+}
+
+/// What a stranger's file can make a reader load at once, and that no row comes twice.
+#[test]
+fn blocks_of_rows_are_bounded_and_ordered() {
+    use std::io::{Seek, SeekFrom, Write};
+    let table = |name| {
+        super::Table::ALL
+            .iter()
+            .find(|(table, _)| *table == name)
+            .unwrap()
+            .1
+    };
+    let (by_hash, numbers) = (table(super::Table::Headers), table(super::Table::Numbers));
+    let dir = tempfile::tempdir().unwrap();
+    let long: Vec<BlockHeader> = (0..400)
+        .map(|number| BlockHeader {
+            extra_data: Bytes::from(vec![number as u8; 3_000]),
+            ..header(number, H256::zero(), 0)
+        })
+        .collect();
+    let archive = one_archive(dir.path(), &long);
+    assert_eq!(archive.block(by_hash, 0, usize::MAX).unwrap().len(), 400);
+    assert!(archive.block(by_hash, 0, 1 << 20).is_err());
+    assert_eq!(archive.block(numbers, 0, 1 << 20).unwrap().len(), 400);
+
+    let dir = tempfile::tempdir().unwrap();
+    let headers: Vec<_> = (0..40)
+        .map(|number| header(number, H256::zero(), 0))
+        .collect();
+    let mut archive = one_archive(dir.path(), &headers);
+    let good = archive.read(0, 40 * super::HASH_ENTRY).unwrap();
+    // An entry twice, and one with the start of a hash that is not the one of its block.
+    let mut twice = good.clone();
+    twice.copy_within(0..super::HASH_ENTRY, super::HASH_ENTRY);
+    let mut wrong = good.clone();
+    wrong.copy_within(3..super::HASH_ENTRY, super::HASH_ENTRY + 3);
+    for (entries, valid) in [(good, true), (twice, false), (wrong, false)] {
+        archive.file.seek(SeekFrom::Start(0)).unwrap();
+        archive.file.write_all(&entries).unwrap();
+        archive.tables.buckets[0].1 = super::crc32c(&entries);
+        for table in [by_hash, numbers] {
+            assert_eq!(archive.block(table, 0, usize::MAX).is_ok(), valid);
+        }
+    }
+}
+
 /// An error after the publication, and then changes that the index has and the manifest does not. The
 /// manifest still names the new files, so they have to be there after a crash.
 #[test]

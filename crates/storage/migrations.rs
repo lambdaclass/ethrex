@@ -10,7 +10,9 @@ use ethrex_rlp::encode::RLPEncode;
 use crate::api::tables::{RECEIPTS, RECEIPTS_V2, TRANSACTION_LOCATIONS};
 use crate::api::{StorageBackend, StorageWriteBatch};
 use crate::error::StoreError;
-use crate::store::{read_store_schema_version, receipt_key};
+#[cfg(not(unix))]
+use crate::store::read_store_schema_version;
+use crate::store::receipt_key;
 use crate::{
     ETHREXDB_FIRST_SCHEMA_VERSION, ETHREXDB_STORE_SCHEMA_VERSION, STORE_METADATA_FILENAME,
     STORE_SCHEMA_VERSION,
@@ -147,20 +149,68 @@ pub(crate) fn stamp_ethrexdb_schema_version(db_path: &Path) -> Result<(), StoreE
 /// datadir of a [`Store`](crate::Store), and stays as it is.
 #[cfg_attr(not(feature = "ethrexdb"), allow(dead_code))]
 pub(crate) fn mark_compact(db_path: &Path) -> Result<(), StoreError> {
-    // Two callers would share the temporary file.
-    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    match read_store_schema_version(db_path)? {
-        Some(version) if version < ETHREXDB_STORE_SCHEMA_VERSION => {
-            write_metadata_version(db_path, ETHREXDB_STORE_SCHEMA_VERSION)?;
-            tracing::info!(
-                path = %db_path.display(),
-                "The database becomes compact. Older releases refuse to open it from now on: going back to one needs a new sync or a backup"
-            );
-            Ok(())
-        }
-        _ => Ok(()),
+    #[cfg(unix)]
+    {
+        mark_compact_in(&std::fs::File::open(db_path)?, db_path)
     }
+    #[cfg(not(unix))]
+    {
+        let _marking = MARKING.lock().unwrap_or_else(|e| e.into_inner());
+        if read_store_schema_version(db_path)?.is_some_and(is_older) {
+            write_metadata_version(db_path, ETHREXDB_STORE_SCHEMA_VERSION)?;
+            tell_marked(db_path);
+        }
+        Ok(())
+    }
+}
+
+/// Two callers would share the temporary file.
+#[cfg_attr(not(feature = "ethrexdb"), allow(dead_code))]
+static MARKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg_attr(not(feature = "ethrexdb"), allow(dead_code))]
+fn is_older(version: u64) -> bool {
+    version < ETHREXDB_STORE_SCHEMA_VERSION
+}
+
+#[cfg_attr(not(feature = "ethrexdb"), allow(dead_code))]
+fn tell_marked(db_path: &Path) {
+    tracing::info!(
+        path = %db_path.display(),
+        "The database becomes compact. Older releases refuse to open it from now on: going back to one needs a new sync or a backup"
+    );
+}
+
+/// [`mark_compact`] for the directory that is open as `dir`, whatever its path is by now. `db_path` is
+/// only for messages.
+#[cfg(unix)]
+#[cfg_attr(not(feature = "ethrexdb"), allow(dead_code))]
+pub(crate) fn mark_compact_in(
+    dir: &impl rustix::fd::AsFd,
+    db_path: &Path,
+) -> Result<(), StoreError> {
+    use rustix::fs::{Mode, OFlags, fsync, openat, renameat};
+    let _marking = MARKING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(version) = crate::store::read_store_schema_version_in(dir)? else {
+        return Ok(());
+    };
+    if !is_older(version) {
+        return Ok(());
+    }
+    let tmp = format!("{STORE_METADATA_FILENAME}.tmp");
+    let metadata = StoreMetadata::new(ETHREXDB_STORE_SCHEMA_VERSION);
+    // As `File::create` does.
+    let flags =
+        OFlags::CREATE | OFlags::WRONLY | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file =
+        openat(dir, &tmp, flags, Mode::from_raw_mode(0o666)).map_err(std::io::Error::from)?;
+    let mut file = std::fs::File::from(file);
+    file.write_all(serde_json::to_string_pretty(&metadata)?.as_bytes())?;
+    file.sync_all()?;
+    renameat(dir, &tmp, dir, STORE_METADATA_FILENAME).map_err(std::io::Error::from)?;
+    fsync(dir).map_err(std::io::Error::from)?;
+    tell_marked(db_path);
+    Ok(())
 }
 
 /// Writes the schema version to metadata.json using write-to-temp-then-rename

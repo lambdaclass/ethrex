@@ -144,7 +144,7 @@ async fn databases_of_both_versions_are_cloned() {
         (
             "new",
             6,
-            serde_json::json!(["code-slab-3", "sparse-anchors"]),
+            serde_json::json!(["code-slab-3", "sparse-anchors", "schema-6"]),
         ),
     ] {
         let dir = cwd.join(source);

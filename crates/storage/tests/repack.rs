@@ -203,6 +203,17 @@ async fn whatever_a_start_would_repair_is_refused() {
 
     std::fs::write(&index, &before[&index]).unwrap();
 
+    // A mount takes a missing version for one of a history alone.
+    let metadata = src.join("metadata.json");
+    std::fs::remove_file(&metadata).unwrap();
+    refused("no schema version");
+    std::fs::write(&metadata, &before[&metadata]).unwrap();
+    // As in a fresh clone. The run must not make the file.
+    std::fs::remove_file(src.join("LOCK")).unwrap();
+    refused("no history lock");
+    assert!(!src.join("LOCK").exists());
+    std::fs::write(src.join("LOCK"), []).unwrap();
+
     let history = src.join("chain_history");
     std::fs::rename(&history, dir.path().join("away")).unwrap();
     refused("no history");

@@ -528,7 +528,7 @@ pub(super) fn pack_dir(
         anchor,
         state_manifest,
         files,
-        requires: requires::of_files(source)?,
+        requires: requires::of_datadir(source)?,
     })?;
     ensure!(
         data.len() as u64 <= MAX_MANIFEST,

@@ -5,7 +5,10 @@
 //! downloads anything. Clients from before this field refuse any manifest that has it, for the same
 //! effect. Files that every client can read need nothing, and their manifests are as before.
 use anyhow::{Context, Result, bail};
-use ethrex_storage::{CHAIN_HISTORY_SUBDIR, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME};
+use ethrex_storage::{
+    CHAIN_HISTORY_SUBDIR, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME,
+    store::read_store_schema_version,
+};
 use ethrexdb::{
     code_slab::Encoding,
     page::{PAGE_SIZE, ROOT_FEATURE_V6_SPARSE_ANCHORS},
@@ -22,9 +25,21 @@ const CODE_SLAB_3: &str = "code-slab-3";
 const HISTORY_5: &str = "history-5";
 /// The state file keeps fewer Merkle anchors.
 const SPARSE_ANCHORS: &str = "sparse-anchors";
-const KNOWN: &[&str] = &[CODE_SLAB_3, HISTORY_5, SPARSE_ANCHORS];
+/// The database has schema version 6, with or without compact files so far.
+const SCHEMA_6: &str = "schema-6";
+const KNOWN: &[&str] = &[CODE_SLAB_3, HISTORY_5, SPARSE_ANCHORS, SCHEMA_6];
 
-/// What the files in a datadir need.
+/// What a client has to know to use a datadir.
+pub(crate) fn of_datadir(dir: &Path) -> Result<Vec<String>> {
+    let mut needs = of_files(dir)?;
+    // A node that stopped right before its first compact file leaves only the version.
+    if read_store_schema_version(dir)?.is_some_and(|version| version >= 6) {
+        needs.push(SCHEMA_6.to_owned());
+    }
+    Ok(needs)
+}
+
+/// What the files in a datadir need, apart from its schema version.
 pub(crate) fn of_files(dir: &Path) -> Result<Vec<String>> {
     let mut needs = Vec::new();
     if let Some([.., a, b, c, d]) = start::<12>(&dir.join(ETHREXDB_CODE_FILENAME))? {
@@ -121,6 +136,19 @@ mod tests {
         std::fs::write(&path, b"EDB")?;
         assert!(of_files(dir.path()).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn the_version_alone_is_a_need() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert!(of_datadir(dir.path())?.is_empty());
+        for (version, needs) in [(5, vec![]), (6, vec![SCHEMA_6])] {
+            let metadata = format!("{{\"schema_version\":{version}}}");
+            std::fs::write(dir.path().join("metadata.json"), metadata)?;
+            assert_eq!(of_datadir(dir.path())?, needs);
+            assert!(of_files(dir.path())?.is_empty());
+        }
+        check(&of_datadir(dir.path())?)
     }
 
     #[test]
