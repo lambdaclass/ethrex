@@ -31,6 +31,7 @@
   - [Sync State Machine](./l1/architecture/sync_state_machine.md)
   - [Crate Map](./l1/architecture/crate_map.md)
   - [Mempool](./l1/architecture/mempool.md)
+  - [Downloading clone snapshots](./l1/architecture/clone_download.md)
 - [Fundamentals](./l1/fundamentals/README.md)
   - [Metrics]()
   - [Logs]()

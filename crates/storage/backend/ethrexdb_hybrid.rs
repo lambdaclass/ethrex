@@ -6366,6 +6366,7 @@ static NEXT_HYBRID_BACKEND_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct EthrexDbHybridBackend<H: ChainHistoryStore = EthrexDbChainHistory> {
     backend_instance_id: u64,
+    slot_hashes: Arc<crate::slot_hashes::SlotHashes>,
     dir: PathBuf,
     /// Opaque per-instance ownership token verified before finalizing a [`EthrexDbShardedBulkSession`]
     /// or activating a [`StagedEthrexDbPivot`] so cross-backend handoffs fail closed.
@@ -6899,12 +6900,33 @@ impl EthrexDbHybridBackend<HistorySnapshot> {
             if non_empty { Some(candidate) } else { None }
         };
 
+        // Routine Fork and RPC mounts must not hash the entire slab. The
+        // attached index supplies cheap extent/count checks. Snapshot capture
+        // additionally authenticates the persisted digest under this same lock.
+        let (floor_bytes, floor_codes, floor_digest) = history
+            .begin_read()?
+            .get(MISC_VALUES, CODE_SLAB_FLOOR_META_KEY)?
+            .map(|raw| decode_code_slab_floor(&raw))
+            .transpose()?
+            .unwrap_or_default();
+        if resolved_code_path.is_none() && (floor_bytes != 0 || floor_codes != 0) {
+            return Err(StoreError::Custom(
+                "missing CodeSlab required by durable floor".into(),
+            ));
+        }
+
         let mut code_slab_enabled = false;
         let mut code_slab_path = None;
         if let Some(slab_path) = resolved_code_path {
             let stats = state_store
                 .attach_code_slab_read_only(&slab_path, DEFAULT_CODE_SLAB_CACHE_BYTES)
                 .map_err(map_db_err)?;
+            if stats.data_bytes < floor_bytes || stats.num_codes < floor_codes {
+                return Err(StoreError::Custom(format!(
+                    "CodeSlab below durable floor: {} bytes / {} codes, expected at least {floor_bytes} bytes / {floor_codes} codes",
+                    stats.data_bytes, stats.num_codes
+                )));
+            }
             if stats.truncated_tail_bytes > 0 {
                 return Err(StoreError::Custom(format!(
                     "EthrexDB CodeSlab {} has {} truncated tail bytes (persisted={}); start and cleanly shut down the node to recover before mounting read-only",
@@ -6942,6 +6964,7 @@ impl EthrexDbHybridBackend<HistorySnapshot> {
         );
 
         Ok(Self {
+            slot_hashes: Arc::default(),
             backend_instance_id: NEXT_HYBRID_BACKEND_ID.fetch_add(1, Ordering::Relaxed),
             op_dir: dir.clone(),
             #[cfg(unix)]
@@ -6964,7 +6987,11 @@ impl EthrexDbHybridBackend<HistorySnapshot> {
             code_slab_op_path: code_slab_path.clone(),
             code_slab_ro_file: None,
             code_slab_write_lock: Arc::new(std::sync::RwLock::new(())),
-            persisted_code_slab_floor: Mutex::new((0, 0, [0u8; 32])),
+            persisted_code_slab_floor: Mutex::new((
+                floor_bytes,
+                floor_codes,
+                floor_digest.unwrap_or_default(),
+            )),
             confirmed_flushed_code_slab: Arc::new(Mutex::new((0, 0, [0u8; 32]))),
             unconfirmed_code_bytes: Default::default(),
             code_slab_path,
@@ -8365,6 +8392,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         let page_cache_capacity_frames = state_store.database().cache_stats().capacity_frames;
 
         Ok(Self {
+            slot_hashes: Arc::default(),
             backend_instance_id: NEXT_HYBRID_BACKEND_ID.fetch_add(1, Ordering::Relaxed),
             dir,
             instance_token: Arc::new(()),
@@ -8778,10 +8806,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 512,
                 Default::default(),
             ),
-            slot_hash_cache: ethrex_common::seeded_hash::SeededHashMap::with_capacity_and_hasher(
-                1024,
-                Default::default(),
-            ),
+            slot_hashes: Arc::clone(&self.slot_hashes),
             order: Vec::with_capacity(512),
             wave_dirty: Vec::with_capacity(64),
             batch_accts: Vec::with_capacity(64),
@@ -11769,6 +11794,25 @@ fn verify_code_slab_file_identity_and_extent(
     Ok(())
 }
 
+/// Authenticate a managed slab against history in the locked offline snapshot.
+/// Return true if every byte is already covered by the verified durable prefix.
+pub(crate) fn verify_snapshot_code_floor(
+    view: &dyn StorageReadView,
+    path: &Path,
+) -> Result<bool, StoreError> {
+    let Some(raw) = view.get(MISC_VALUES, CODE_SLAB_FLOOR_META_KEY)? else {
+        return Ok(false);
+    };
+    let (bytes, codes, digest) = decode_code_slab_floor(&raw)?;
+    verify_code_slab_durable_prefix_readonly(path, bytes, codes, digest)?;
+    Ok(bytes != 0
+        && path
+            .metadata()
+            .map_err(|e| StoreError::Custom(format!("failed to stat snapshot slab: {e}")))?
+            .len()
+            == bytes)
+}
+
 /// Bytes read ahead while a bytecode file is checked.
 const CODE_READ_BYTES: usize = 1024 * 1024;
 
@@ -14559,6 +14603,11 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
     }
 
     #[inline]
+    fn slot_hashes(&self) -> Option<&Arc<crate::slot_hashes::SlotHashes>> {
+        Some(&self.slot_hashes)
+    }
+
+    #[inline]
     fn is_inline_merkle_v2(&self) -> bool {
         self.state_store().database().is_format_v2()
     }
@@ -17034,11 +17083,9 @@ struct EthrexDbV2Session<'a> {
     block_number: u64,
     block_hash: H256,
     per_acct: FxHashMap<AccountHash, V2SessionDelta>,
-    /// Per-session Keccak caches avoiding redundant `hash_address` / `hash_slot` recomputation
-    /// across hot contracts (Coinbase/USDT/USDC/WETH/pools) and common storage slots across
-    /// ~100+ streamed batches per block.
+    /// Address hashes stay local to the session. Slot hashes are shared with reads.
     addr_hash_cache: ethrex_common::seeded_hash::SeededHashMap<ethrex_common::Address, AccountHash>,
-    slot_hash_cache: ethrex_common::seeded_hash::SeededHashMap<ethrex_common::H256, SlotHash>,
+    slot_hashes: Arc<crate::slot_hashes::SlotHashes>,
     order: Vec<AccountHash>,
     wave_dirty: Vec<AccountHash>,
     batch_accts: Vec<AccountHash>,
@@ -17112,10 +17159,7 @@ impl EthrexDbV2Session<'_> {
             }
 
             for &(raw_slot, val) in batch.storage_slice(upd) {
-                let slot_hash = *self
-                    .slot_hash_cache
-                    .entry(raw_slot)
-                    .or_insert_with(|| hash_slot(&raw_slot.0));
+                let slot_hash = SlotHash(H256(self.slot_hashes.digest(&raw_slot)));
                 let opt = if val.is_zero() {
                     None
                 } else {
@@ -17158,7 +17202,6 @@ impl EthrexDbV2Session<'_> {
         // heap memory during post-gate merkleization.
         let _ = std::mem::take(&mut self.wave_dirty);
         let _ = std::mem::take(&mut self.addr_hash_cache);
-        let _ = std::mem::take(&mut self.slot_hash_cache);
 
         FlatBlockUpdate {
             parent: self.parent,
@@ -17359,10 +17402,7 @@ impl InlineMerkleV2Session for EthrexDbV2Session<'_> {
             }
 
             for (&raw_slot, &val) in &upd.added_storage {
-                let slot_hash = *self
-                    .slot_hash_cache
-                    .entry(raw_slot)
-                    .or_insert_with(|| hash_slot(&raw_slot.0));
+                let slot_hash = SlotHash(H256(self.slot_hashes.digest(&raw_slot)));
                 let opt = if val.is_zero() {
                     None
                 } else {

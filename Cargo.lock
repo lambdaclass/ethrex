@@ -3714,6 +3714,7 @@ dependencies = [
  "clap",
  "directories 5.0.1",
  "ethrex-blockchain",
+ "ethrex-clone",
  "ethrex-common",
  "ethrex-config",
  "ethrex-crypto",
@@ -3744,9 +3745,11 @@ dependencies = [
  "rand 0.8.8",
  "rayon",
  "reqwest 0.12.28",
+ "ring",
  "secp256k1 0.30.0",
  "serde",
  "serde_json",
+ "sha2",
  "spawned-concurrency",
  "spawned-rt",
  "tempfile",
@@ -3840,6 +3843,33 @@ dependencies = [
  "ethrex-crypto",
  "ethrex-levm",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "ethrex-clone"
+version = "35.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ethrex-common",
+ "ethrex-crypto",
+ "ethrex-rlp",
+ "ethrex-storage",
+ "ethrexdb",
+ "hex",
+ "hmac",
+ "pem",
+ "quick-xml",
+ "rayon",
+ "reqwest 0.12.28",
+ "ring",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -9576,6 +9606,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "958f21e8e7ceb5a1aa7fa87fab28e7c75976e0bfe7e23ff069e0a260f894067d"
 dependencies = [
  "memchr",
+ "serde",
 ]
 
 [[package]]

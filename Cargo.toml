@@ -32,6 +32,7 @@ members = [
   "tooling/history_validator",
   "tooling/partial",
   "tooling/fork",
+  "tooling/clone",
   "tooling/gigagas-bench",
   "tooling/verified-rpc",
   "tooling/archive-lite",

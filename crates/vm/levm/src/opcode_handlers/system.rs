@@ -64,6 +64,18 @@ fn peek_delegation_cold<'db>(
     Ok((None, Some((auth_address, access_cost))))
 }
 
+/// Localize a ready target only on its first insertion in the VM. Direct
+/// targets and resolved EIP-7702 delegates share this path. Neither a cached
+/// handle nor a pending JUMPDEST scan is copied here.
+#[inline]
+fn insert_call_target<'db>(
+    entry: std::collections::hash_map::VacantEntry<'db, H256, Code>,
+    store: &dyn Database,
+) -> Result<&'db Code, InternalError> {
+    let code = store.get_account_code(*entry.key())?;
+    Ok(entry.insert(code.into_call_target()))
+}
+
 /// Cold path for uncached CALL target code loading from `store` into `db.codes`.
 #[cold]
 #[inline(never)]
@@ -73,8 +85,7 @@ fn peek_code_vacant_cold<'db>(
     substate: &Substate,
     fork: Fork,
 ) -> Result<PeekCodeRef<'db>, VMError> {
-    let code = store.get_account_code(*entry.key())?;
-    let code_ref = entry.insert(code);
+    let code_ref = insert_call_target(entry, store)?;
     if !code_might_be_delegation(code_ref.code()) {
         return Ok(((!code_ref.is_empty()).then_some(code_ref), None));
     }
@@ -140,7 +151,14 @@ fn resolve_call_delegation_split(
     };
     match auth_code_hash {
         Some(ch) => {
-            let code = GeneralizedDatabase::get_code_split(&mut db.codes, db.store.as_ref(), ch)?;
+            // Resolve exactly one delegation. Do not interpret the delegate's
+            // own code as another indicator or charge another account access.
+            let code = match db.codes.entry(ch) {
+                std::collections::hash_map::Entry::Occupied(entry) => &*entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    insert_call_target(entry, db.store.as_ref())?
+                }
+            };
             Ok((!code.is_empty()).then_some(ch))
         }
         None => Ok(None),

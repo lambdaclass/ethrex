@@ -1839,7 +1839,11 @@ pub fn generate_for(target: Target, fork: CaseFork, seed: u64, index: u64) -> Ca
         .iter()
         .enumerate()
         .map(|(index, _)| {
-            if index == 2 && generator.rng.chance(60) {
+            if index == 1 && generator.rng.chance(20) {
+                // An account delegated to a neighbour, so that a CALL, not the transaction, is
+                // what first loads a delegate's code (LEVM's `resolve_call_delegation_split`).
+                designator(&contract(2))
+            } else if index == 2 && generator.rng.chance(60) {
                 self_caller(generator.rng.chance(30))
             } else {
                 generator.callee_program(1)

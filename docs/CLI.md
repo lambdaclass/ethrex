@@ -18,6 +18,7 @@ Commands:
   repl                Interactive REPL for Ethereum JSON-RPC
   doctor              Run read-only host, storage, and configuration health diagnostics
   fork                Zero-copy, cryptographically verified Ethereum fork & local simulator (drop-in Anvil replacement)
+  clone               Pack, verify or restore an offline EthrexDB snapshot
   help                Print this message or the help of the given subcommand(s)
 
 Options:
