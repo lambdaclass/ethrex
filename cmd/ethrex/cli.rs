@@ -2141,7 +2141,10 @@ pub(crate) fn validate_l2_datadir_layout(datadir: &Path, role: &str) -> eyre::Re
                 datadir.display()
             ));
         }
-        // Before anything is written next to it, or the databases of a development chain are erased.
+    }
+    // Before anything is written next to it, or the databases of a development chain are erased. A
+    // directory called `memory` counts as well: the SQL rollup store keeps files there.
+    if datadir.try_exists()? {
         let expected = ethrex_storage::ETHREXDB_STORE_SCHEMA_VERSION;
         if let Some(found) = ethrex_storage::store::read_store_schema_version(datadir)?
             && found > expected
@@ -4689,13 +4692,21 @@ mod tests {
     #[test]
     fn an_l2_datadir_of_a_newer_release_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let metadata = dir.path().join("metadata.json");
-        std::fs::write(dir.path().join("ethrexdb.dat"), b"state").unwrap();
+        for name in ["l2", "memory"] {
+            let dir = dir.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            check_versions(&dir);
+        }
+    }
+
+    fn check_versions(dir: &Path) {
+        let metadata = dir.join("metadata.json");
+        std::fs::write(dir.join("ethrexdb.dat"), b"state").unwrap();
         let known = ethrex_storage::ETHREXDB_STORE_SCHEMA_VERSION;
         for (version, opens) in [(known, true), (known + 1, false)] {
             let content = format!("{{\"schema_version\":{version}}}");
             std::fs::write(&metadata, &content).unwrap();
-            let result = validate_l2_datadir_layout(dir.path(), "L2");
+            let result = validate_l2_datadir_layout(dir, "L2");
             assert_eq!(result.is_ok(), opens, "v{version}");
             if let Err(err) = result {
                 let err = err.to_string();
