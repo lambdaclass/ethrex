@@ -352,6 +352,7 @@ impl TypedRpcHandler for GetTransactionByBlockNumberAndIndexRequest {
             tx,
             Some(block_number),
             Some(block_hash),
+            block_timestamp(&context.storage, block_hash)?,
             Some(self.transaction_index),
         )?;
         Ok(Some(tx))
@@ -394,6 +395,12 @@ impl RawRpcHandler for GetTransactionByBlockNumberAndIndexRequest {
     }
 }
 
+/// The timestamp of block `hash`, whose transaction was just read.
+fn block_timestamp(storage: &Store, hash: BlockHash) -> Result<Option<u64>, RpcErr> {
+    let header = storage.get_block_header_by_hash(hash)?;
+    Ok(header.map(|header| header.timestamp))
+}
+
 /// The transaction at `index` of block `block_hash`, number `number`, serialized as the
 /// transaction getters answer it, from the result cache or read, built and kept there;
 /// `None` when the block has no body or no such transaction, which is not kept. On a miss
@@ -415,8 +422,14 @@ async fn serialized_transaction(
         else {
             return Ok(None);
         };
-        let transaction =
-            RpcTransaction::build(transaction, Some(number), Some(block_hash), Some(index))?;
+        let timestamp = block_timestamp(&storage, block_hash)?;
+        let transaction = RpcTransaction::build(
+            transaction,
+            Some(number),
+            Some(block_hash),
+            timestamp,
+            Some(index),
+        )?;
         block::serialize_result(&transaction).map(Some)
     })
     .await?;
@@ -511,6 +524,7 @@ impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
             tx,
             Some(block_number),
             Some(self.block),
+            block_timestamp(&context.storage, self.block)?,
             Some(self.transaction_index),
         )?;
         Ok(Some(tx))
@@ -606,6 +620,7 @@ impl TypedRpcHandler for GetTransactionByHashRequest {
                 tx,
                 Some(block_number),
                 Some(block_hash),
+                block_timestamp(storage, block_hash)?,
                 Some(index as usize),
             )?
         } else {
@@ -616,7 +631,7 @@ impl TypedRpcHandler for GetTransactionByHashRequest {
             else {
                 return Ok(None);
             };
-            RpcTransaction::build(tx, None, None, None)?
+            RpcTransaction::build(tx, None, None, None, None)?
         };
         Ok(Some(transaction))
     }
@@ -643,7 +658,7 @@ impl RawRpcHandler for GetTransactionByHashRequest {
                 .blockchain
                 .mempool
                 .get_transaction_by_hash(self.transaction_hash)?
-                .map(|tx| RpcTransaction::build(tx, None, None, None))
+                .map(|tx| RpcTransaction::build(tx, None, None, None, None))
                 .transpose()?;
             return RpcOutput::serialize(&transaction);
         };
