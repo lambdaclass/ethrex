@@ -4391,8 +4391,7 @@ mod canonic_encoding {
 
 mod serde_impl {
     use ethereum_types::H160;
-    use serde::Deserialize;
-    use serde::{Deserializer, de::Error};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
     use serde_json::Value;
     use std::{collections::HashMap, str::FromStr};
 
@@ -4643,7 +4642,13 @@ mod serde_impl {
         where
             S: serde::Serializer,
         {
-            let mut struct_serializer = serializer.serialize_struct("Eip1559Transaction", 14)?;
+            self.serialize_rpc(serializer, self.max_fee_per_gas)
+        }
+    }
+
+    impl EIP1559Transaction {
+        pub fn serialize_rpc<S: Serializer>(&self, s: S, price: U256) -> Result<S::Ok, S::Error> {
+            let mut struct_serializer = s.serialize_struct("Eip1559Transaction", 14)?;
             struct_serializer.serialize_field("type", &TxType::EIP1559)?;
             struct_serializer.serialize_field("nonce", &format!("{:#x}", self.nonce))?;
             struct_serializer.serialize_field("to", &self.to)?;
@@ -4656,8 +4661,7 @@ mod serde_impl {
             )?;
             struct_serializer
                 .serialize_field("maxFeePerGas", &format!("{:#x}", self.max_fee_per_gas))?;
-            struct_serializer
-                .serialize_field("gasPrice", &format!("{:#x}", self.max_fee_per_gas))?;
+            struct_serializer.serialize_field("gasPrice", &price)?;
             struct_serializer.serialize_field(
                 "accessList",
                 &self
@@ -4681,7 +4685,13 @@ mod serde_impl {
         where
             S: serde::Serializer,
         {
-            let mut struct_serializer = serializer.serialize_struct("Eip4844Transaction", 15)?;
+            self.serialize_rpc(serializer, self.max_fee_per_gas)
+        }
+    }
+
+    impl EIP4844Transaction {
+        pub fn serialize_rpc<S: Serializer>(&self, s: S, price: U256) -> Result<S::Ok, S::Error> {
+            let mut struct_serializer = s.serialize_struct("Eip4844Transaction", 15)?;
             struct_serializer.serialize_field("type", &TxType::EIP4844)?;
             struct_serializer.serialize_field("nonce", &format!("{:#x}", self.nonce))?;
             struct_serializer.serialize_field("to", &self.to)?;
@@ -4694,8 +4704,7 @@ mod serde_impl {
             )?;
             struct_serializer
                 .serialize_field("maxFeePerGas", &format!("{:#x}", self.max_fee_per_gas))?;
-            struct_serializer
-                .serialize_field("gasPrice", &format!("{:#x}", self.max_fee_per_gas))?;
+            struct_serializer.serialize_field("gasPrice", &price)?;
             struct_serializer.serialize_field(
                 "maxFeePerBlobGas",
                 &format!("{:#x}", self.max_fee_per_blob_gas),
@@ -4725,7 +4734,13 @@ mod serde_impl {
         where
             S: serde::Serializer,
         {
-            let mut struct_serializer = serializer.serialize_struct("Eip7702Transaction", 15)?;
+            self.serialize_rpc(serializer, self.max_fee_per_gas)
+        }
+    }
+
+    impl EIP7702Transaction {
+        pub fn serialize_rpc<S: Serializer>(&self, s: S, price: U256) -> Result<S::Ok, S::Error> {
+            let mut struct_serializer = s.serialize_struct("Eip7702Transaction", 15)?;
             struct_serializer.serialize_field("type", &TxType::EIP7702)?;
             struct_serializer.serialize_field("nonce", &format!("{:#x}", self.nonce))?;
             struct_serializer.serialize_field("to", &self.to)?;
@@ -4738,8 +4753,7 @@ mod serde_impl {
             )?;
             struct_serializer
                 .serialize_field("maxFeePerGas", &format!("{:#x}", self.max_fee_per_gas))?;
-            struct_serializer
-                .serialize_field("gasPrice", &format!("{:#x}", self.max_fee_per_gas))?;
+            struct_serializer.serialize_field("gasPrice", &price)?;
             struct_serializer.serialize_field(
                 "accessList",
                 &self

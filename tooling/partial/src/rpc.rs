@@ -380,7 +380,13 @@ fn transaction(node: &Node, hash: H256) -> Result<Value, RpcErr> {
             usize::try_from(located.index).ok(),
         ),
     };
-    let rpc = RpcTransaction::build(submitted.tx().clone(), block_number, block_hash, index)?;
+    let mut rpc = RpcTransaction::build(submitted.tx().clone(), block_number, block_hash, index)?;
+    if let Some(hash) = block_hash
+        && rpc.needs_base_fee()
+    {
+        let header = node.header(BlockSel::Hash(hash)).map_err(to_rpc)?;
+        rpc.set_base_fee(header.header().base_fee_per_gas);
+    }
     serde_json::to_value(rpc).map_err(|e| RpcErr::Internal(e.to_string()))
 }
 
