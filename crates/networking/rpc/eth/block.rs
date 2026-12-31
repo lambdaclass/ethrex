@@ -644,7 +644,7 @@ fn null_output() -> RpcOutput {
 
 /// The canonical hash of block `number`. A number without one below the earliest block with
 /// history is pruned history, as reading its body would report.
-async fn canonical_hash_at(
+pub(crate) async fn canonical_hash_at(
     storage: &Store,
     number: Option<BlockNumber>,
 ) -> Result<Option<BlockHash>, RpcErr> {

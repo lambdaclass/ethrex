@@ -443,35 +443,40 @@ async fn serialized_transaction(
     Ok(json)
 }
 
-/// The transaction at `index` of canonical block `number`, with the block's hash, decoding
-/// only that transaction of the body; `None` when there is no such block or transaction.
+/// The transaction at `index` of block `hash`, whose number is `number`, canonical or not,
+/// decoding only that transaction of the body; `None` past its last transaction. Every read is
+/// by the hash, so a reorg meanwhile cannot make it another block's.
 ///
-/// A miss is read again through [`block::get_block_body`], whose whole body tells a
-/// missing body from an index past its last transaction: a body missing below the earliest
-/// block with history is pruned history, as the by-index getters always reported it.
+/// A body missing below the earliest block with history is pruned history. Backfill may have
+/// stored it and lowered that block since the first read, so it is looked for again.
+async fn transaction_of_block(
+    storage: &Store,
+    number: BlockNumber,
+    hash: BlockHash,
+    index: usize,
+) -> Result<Option<Transaction>, RpcErr> {
+    let found = match storage.get_block_transactions_at(hash, vec![index]).await? {
+        Some(found) => Some(found),
+        None => {
+            block::ensure_history_retained(storage, number).await?;
+            storage.get_block_transactions_at(hash, vec![index]).await?
+        }
+    };
+    Ok(found.and_then(|(_, transactions)| transactions.into_iter().next().flatten()))
+}
+
+/// The transaction at `index` of canonical block `number`, with the block's hash; `None` when
+/// there is no such block or transaction. See [`transaction_of_block`].
 async fn canonical_transaction_at(
     storage: &Store,
     number: BlockNumber,
     index: usize,
 ) -> Result<Option<(BlockHash, Transaction)>, RpcErr> {
-    if let Some(block_hash) = storage.get_canonical_block_hash_sync(number)?
-        && let Some(transaction) = storage
-            .get_transaction_by_location(block_hash, index as u64)
-            .await?
-    {
-        return Ok(Some((block_hash, transaction)));
-    }
-    let Some(body) = block::get_block_body(storage, number).await? else {
+    let Some(hash) = block::canonical_hash_at(storage, Some(number)).await? else {
         return Ok(None);
     };
-    let Some(header) = storage.get_block_header(number)? else {
-        return Ok(None);
-    };
-    Ok(body
-        .transactions
-        .into_iter()
-        .nth(index)
-        .map(|transaction| (header.hash(), transaction)))
+    let transaction = transaction_of_block(storage, number, hash, index).await?;
+    Ok(transaction.map(|transaction| (hash, transaction)))
 }
 
 impl RpcHandler for GetTransactionByBlockHashAndIndexRequest {
@@ -516,21 +521,10 @@ impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
             _ => return Ok(None),
         };
         let storage = &context.storage;
-        let found = storage
-            .get_transaction_by_location(self.block, self.transaction_index as u64)
-            .await?;
-        let tx = match found {
-            Some(tx) => tx,
-            // Tells pruned history from an index past the last transaction.
-            None if storage.get_canonical_block_hash_sync(block_number)? == Some(self.block) => {
-                match canonical_transaction_at(storage, block_number, self.transaction_index)
-                    .await?
-                {
-                    Some((block_hash, tx)) if block_hash == self.block => tx,
-                    _ => return Ok(None),
-                }
-            }
-            None => return Ok(None),
+        let Some(tx) =
+            transaction_of_block(storage, block_number, self.block, self.transaction_index).await?
+        else {
+            return Ok(None);
         };
         let tx = RpcTransaction::build(
             tx,
@@ -2271,7 +2265,7 @@ mod block_timestamp_tests {
         TestContext, context_without_p2p, legacy_tx_for_test, setup_store, test_header,
     };
     use crate::types::transaction::RpcTransaction;
-    use crate::utils::RpcRequest;
+    use crate::utils::{RpcErr, RpcRequest};
     use ethrex_common::types::{Block, BlockBody, BlockHeader};
     use ethrex_crypto::NativeCrypto;
     use serde_json::{Value, json};
@@ -2360,6 +2354,42 @@ mod block_timestamp_tests {
             let method = "eth_getTransactionByBlockHashAndIndex";
             let none = ask(&context, method, json!([hash, "0x2"]));
             assert_eq!(none.await, Value::Null);
+        }
+    }
+
+    /// A block whose body is pruned SHALL be reported as pruned history by its hash, canonical or
+    /// not, and by its number.
+    #[tokio::test]
+    async fn transactions_of_pruned_blocks_are_pruned_history() {
+        let store = setup_store().await;
+        let (pruned, sibling, second) = (block(1, 1000), block(1, 1500), block(2, 2000));
+        let headers = [&pruned, &sibling].map(|block| block.header.clone());
+        store.add_block_headers(headers.to_vec()).await.unwrap();
+        store.add_block(second.clone()).await.unwrap();
+        store
+            .forkchoice_update(vec![(1, pruned.hash())], 2, second.hash(), None, None)
+            .await
+            .unwrap();
+        store.update_earliest_block_number(2).await.unwrap();
+        let context = context_without_p2p(store);
+        let by_hash = "eth_getTransactionByBlockHashAndIndex";
+        for (method, params) in [
+            (by_hash, json!([pruned.hash(), "0x0"])),
+            (by_hash, json!([sibling.hash(), "0x0"])),
+            (
+                "eth_getTransactionByBlockNumberAndIndex",
+                json!(["0x1", "0x0"]),
+            ),
+        ] {
+            let request: RpcRequest = serde_json::from_value(
+                json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+            )
+            .unwrap();
+            let answer = dispatch_public_request(&request, &context).await;
+            assert!(
+                matches!(answer, Err(RpcErr::PrunedHistoryUnavailable(_))),
+                "{method} {params}"
+            );
         }
     }
 

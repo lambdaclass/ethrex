@@ -2343,6 +2343,7 @@ impl ForkEngine {
                     "nonce": format!("0x{:x}", pt.tx.nonce()),
                     "gas": format!("0x{:x}", pt.tx.gas_limit()),
                     "value": format!("{:#x}", pt.tx.value()),
+                    "blockTimestamp": Value::Null,
                 }),
             );
         }
