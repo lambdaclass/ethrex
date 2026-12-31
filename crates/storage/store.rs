@@ -28157,11 +28157,14 @@ pub fn inspect_migrating_db_state(path: &Path) -> Result<MigratingDbState, Store
             path.display()
         )));
     }
-    let expected_max_version = if layout.has_ethrexdb_files || layout.has_any_pure_rust() {
-        ETHREXDB_STORE_SCHEMA_VERSION
-    } else {
-        STORE_SCHEMA_VERSION
-    };
+    // Without RocksDB files it may be an EthrexDB datadir whose creation was interrupted right after
+    // `metadata.json`.
+    let expected_max_version =
+        if layout.has_ethrexdb_files || layout.has_any_pure_rust() || !layout.has_rocksdb_files {
+            ETHREXDB_STORE_SCHEMA_VERSION
+        } else {
+            STORE_SCHEMA_VERSION
+        };
     match read_store_schema_version(path)? {
         Some(v) if (1..=expected_max_version).contains(&v) => {
             if layout.has_existing_db_artifacts() {

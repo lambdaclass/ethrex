@@ -1843,10 +1843,44 @@ pub async fn init_l1(
         }
     }
 
+    let expected_identity = crate::labs_self_heal::ExpectedDbIdentity {
+        chain_id: genesis.config.chain_id,
+        genesis_hash: genesis.get_block().hash(),
+        sync_mode: if opts.dev {
+            "dev"
+        } else if opts.syncmode == SyncMode::Full {
+            "full"
+        } else {
+            "snap"
+        },
+    };
+
+    // A database of an older release that this one cannot read. It is taken out of the way below,
+    // after everything else that could stop this start was checked, so what comes before that
+    // treats the datadir as empty.
+    let supports_recovery = cfg!(feature = "ethrexdb") && !is_memory_datadir(&datadir);
+    let legacy_policy =
+        crate::legacy_datadir::LegacyDatadirPolicy::resolve(&opts.self_heal_config)?;
+    let legacy = if supports_recovery {
+        crate::legacy_datadir::plan(&datadir, &expected_identity, legacy_policy)?
+    } else {
+        None
+    };
+    let unread_base = supports_recovery
+        && !opts.no_migrate
+        && crate::legacy_datadir::unread_base(&opts.datadir, &datadir, legacy_policy)?;
+    // The migration refuses these, and an interrupted one has to be resolved first in any case.
+    let skip_migration =
+        (unread_base || legacy.is_some()) && !opts.datadir.join(MIGRATION_MARKER_FILENAME).exists();
+
     // Serialize any base->network datadir migration under an exclusive lock on `opts.datadir`
     // BEFORE creating the network subdirectory `datadir` (creating `datadir` first would make
     // `migrate_datadir_if_needed` skip migrating an existing unsuffixed database).
-    if !is_memory_datadir(&datadir) && opts.datadir != datadir && opts.datadir.exists() {
+    if !is_memory_datadir(&datadir)
+        && opts.datadir != datadir
+        && opts.datadir.exists()
+        && !skip_migration
+    {
         let _base_migration_lock = crate::labs_self_heal::DatadirLock::try_acquire(&opts.datadir)?;
         migrate_datadir_if_needed_with_chain_id(
             &opts.datadir,
@@ -1934,8 +1968,14 @@ pub async fn init_l1(
     }
     ethrex_storage::validate_ethrexdb_io_config(&opts.ethrexdb_config)?;
 
+    // Does not exist, which counts as empty.
+    let assessed_datadir = if legacy.is_some() {
+        datadir.join(".ethrex_empty")
+    } else {
+        datadir.clone()
+    };
     let storage_policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
-        &datadir,
+        &assessed_datadir,
         is_memory_datadir(&datadir),
         opts.storage_backend
             .map(crate::cli::StorageBackendArg::as_str),
@@ -1948,23 +1988,14 @@ pub async fn init_l1(
     let auto_reset_on_mismatch = storage_policy.auto_reset_on_mismatch;
     let auto_reset_on_corrupt = storage_policy.auto_reset_on_corrupt;
     let max_boot_failures = storage_policy.max_boot_failures;
-    let expected_identity = crate::labs_self_heal::ExpectedDbIdentity {
-        chain_id: genesis.config.chain_id,
-        genesis_hash: genesis.get_block().hash(),
-        sync_mode: if opts.dev {
-            "dev"
-        } else if opts.syncmode == SyncMode::Full {
-            "full"
-        } else {
-            "snap"
-        },
-    };
 
     if !is_memory_datadir(&datadir) && requested_backend == "ethrexdb-pure" {
+        // The RocksDB backends could do Snap/2, so a node may still ask for it.
         if opts.snap_version == ethrex_p2p::sync::SnapVersion::V2 {
-            return Err(eyre::eyre!(
-                "storage backend 'ethrexdb-pure' does not yet support --snap-version 2 (Snap/2 staging is memory-only); use --snap-version auto or --snap-version 1"
-            ));
+            warn!(
+                "Ignoring --snap-version 2: storage backend 'ethrexdb-pure' does not support it yet (Snap/2 staging is memory-only); using snap/1"
+            );
+            opts.snap_version = ethrex_p2p::sync::SnapVersion::V1;
         }
         if opts.snap_version == ethrex_p2p::sync::SnapVersion::Auto {
             info!(
@@ -1983,7 +2014,9 @@ pub async fn init_l1(
     // history metadata lookups when a wipe is pending, while ALWAYS validating configured I/O
     // capabilities, external CodeSlab headers/locks, `.cidx`/`.cidx.tmp` index paths, and
     // identity collisions BEFORE any destructive deletion occurs.
-    let pending_pre_open_wipe = if !is_memory_datadir(&datadir) {
+    let pending_pre_open_wipe = if legacy.is_some() {
+        true
+    } else if !is_memory_datadir(&datadir) {
         matches!(
             crate::labs_self_heal::assess_datadir_transition_readonly(
                 &datadir,
@@ -2156,11 +2189,12 @@ pub async fn init_l1(
     // loading, execution warmup, and head reconciliation — so consensus-client `engine_newPayload`
     // calls never hang in a stagnant kernel TCP accept queue during startup.
     let needs_early_prebind = datadir_lock.is_some()
-        && crate::labs_self_heal::prepare_datadir_may_wipe(
-            &datadir,
-            requested_backend,
-            requested_epoch.as_deref(),
-        )?;
+        && (legacy.is_some()
+            || crate::labs_self_heal::prepare_datadir_may_wipe(
+                &datadir,
+                requested_backend,
+                requested_epoch.as_deref(),
+            )?);
     let mut prebound_rpc = if needs_early_prebind {
         Some(bind_prebound_rpc().await?)
     } else {
@@ -2192,6 +2226,14 @@ pub async fn init_l1(
         drop((udp_probe, tcp_probe));
     }
 
+    if let Some(ref lock) = datadir_lock {
+        if legacy.is_some() {
+            crate::legacy_datadir::recover(lock, &expected_identity, legacy_policy)?;
+        }
+        if unread_base {
+            crate::legacy_datadir::adopt_base_identity(&opts.datadir, lock)?;
+        }
+    }
     let prepare_outcome = if let Some(ref lock) = datadir_lock {
         crate::labs_self_heal::prepare_datadir_for_l1_policy_checked(
             lock,
@@ -3215,9 +3257,9 @@ pub fn migrate_datadir_if_needed(
     }
 }
 
-const MIGRATION_MARKER_FILENAME: &str = ".ethrex_migration_in_progress";
+pub(crate) const MIGRATION_MARKER_FILENAME: &str = ".ethrex_migration_in_progress";
 
-fn is_network_datadir_suffix_name(name: &str) -> bool {
+pub(crate) fn is_network_datadir_suffix_name(name: &str) -> bool {
     Network::all_datadir_suffixes().contains(&name)
         || name
             .strip_prefix("chain-")

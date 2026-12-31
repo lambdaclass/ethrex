@@ -4,7 +4,7 @@ Ethrex uses a versioning system to ensure we don't run on invalid data if we res
 
 EthrexDB datadirs have their own version, `ETHREXDB_STORE_SCHEMA_VERSION`, now 5. It is higher than the 4 of RocksDB datadirs, so that a binary that only knows RocksDB, such as v34.0.0, refuses an EthrexDB datadir.
 
-Datadirs with RocksDB files are refused and left as they are. That includes those of earlier releases with the state in EthrexDB and the chain history in RocksDB. They need a [new sync](../running/configuration.md#upgrading-from-v34).
+Databases with RocksDB files cannot be opened. That includes those of earlier releases with the state in EthrexDB and the chain history in RocksDB. An L1 node moves or deletes them at startup and does a [new sync](../running/configuration.md#upgrading-from-v34).
 
 ## Schema version checks at startup
 
