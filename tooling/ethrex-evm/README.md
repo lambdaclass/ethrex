@@ -71,7 +71,6 @@ deliberate or harmless:
 | `opName` of `0x44` | `DIFFICULTY` | `PREVRANDAO` |
 | `error` | geth's messages, and a faulting step printed twice (goevmlab merges them) | LEVM's messages, printed once |
 | `gasCost` of a faulting step | the cost the opcode would have charged | the gas actually taken, often 0 |
-| `gasCost` on Amsterdam when state gas spills into regular gas | the regular cost only | all gas taken from `gas` |
 | end line `gasUsed` | gas used by the call frame | gas used by the transaction (EIP-3155) |
 | end lines | one per call frame | one per transaction |
 | `--run`, `--dump`, `--bench`, `--human` | supported | not supported |
