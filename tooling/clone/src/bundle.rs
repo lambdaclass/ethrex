@@ -919,6 +919,12 @@ mod tests {
             "chain_history/wal-0000000.log",
             "node.key",
             "jwt.hex",
+            "node_config.json",
+            "warm_start_keys.bin",
+            // A wrong filter hides slots, so only a node's own state may make one.
+            "ethrexdb.dat.sflt",
+            "ethrexdb.dat.lidx",
+            "ethrexdb.dat.hotpages",
             "LOCK",
             "LOG",
             "OPTIONS-000001",
@@ -1004,6 +1010,15 @@ mod tests {
             "idx-000002.sst",
         ] {
             fs::write(history.join(name), b"test")?;
+        }
+        // `repack-db` copies these too.
+        for name in [
+            "node.key",
+            "jwt.hex",
+            "node_config.json",
+            "ethrexdb.dat.sflt",
+        ] {
+            fs::write(tmp.path().join(name), b"private")?;
         }
         assert_eq!(
             sidecars(tmp.path())?,
