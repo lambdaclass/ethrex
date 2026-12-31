@@ -3888,11 +3888,16 @@ async fn sequential_snap(
     .await?;
     // Recovery committed and kept the offer, so dropping it withdraws nothing.
     drop(snap2_offer);
-    // Peers without snap cannot serve what comes next. Rotate them once snap-recovery escalation
-    // commits, so slots open for snap peers even if the peer table is full, unless the snap/2 peer
-    // wait already did.
+    // Rotate the peers that cannot serve what comes next once snap-recovery escalation commits, so
+    // slots open for others even if the peer table is full, unless the snap/2 peer wait already
+    // did. Healing the trie takes snap/1, and a node that was synced may have negotiated snap/2
+    // with every peer it has.
     if store.is_inline_merkle_v2() && uncommitted_escalation && !peers_rotated_for_snap {
-        let _ = peers.peer_table.disconnect_non_snap_peers();
+        let _ = if desired_needs_trie_nodes {
+            peers.peer_table.disconnect_non_snap1_peers()
+        } else {
+            peers.peer_table.disconnect_non_snap_peers()
+        };
     }
 
     let single_pivot_hash = deferred_single_pivot_header.as_ref().map(|h| h.hash());

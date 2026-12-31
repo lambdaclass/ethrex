@@ -416,14 +416,12 @@ mod tests {
     use crate::rlpx::snap::Snap2GetBlockAccessLists;
     use crate::snap::encodable_to_proof;
     use ethrex_common::types::{
-        AccountState, AccountUpdate, Code, Genesis, GenesisAccount,
-        block_access_list::BlockAccessList,
+        AccountUpdate, Code, Genesis, GenesisAccount, block_access_list::BlockAccessList,
     };
     use ethrex_common::{Address, H256, U256};
     use ethrex_crypto::NativeCrypto;
     use ethrex_crypto::keccak::keccak_hash;
     use ethrex_storage::{EngineType, StoreConfig};
-    use ethrex_trie::Nibbles;
     use std::collections::BTreeMap;
     use std::sync::{
         Arc, Barrier,

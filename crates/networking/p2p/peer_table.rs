@@ -625,6 +625,10 @@ pub trait PeerTableServerProtocol: Send + Sync {
     fn mark_knows_us(&self, node_id: H256) -> Result<(), ActorError>;
     fn prune_table(&self) -> Result<(), ActorError>;
     fn disconnect_non_snap_peers(&self) -> Result<(), ActorError>;
+    /// Disconnects every connected peer that did not negotiate snap/1, including peers that
+    /// negotiated snap/2, which has no trie nodes, so a sync that heals the trie can fill their
+    /// slots.
+    fn disconnect_non_snap1_peers(&self) -> Result<(), ActorError>;
     /// Binds a live predicate (typically `|| blockchain.is_state_sync_active()`) controlling the
     /// 25% (min 1) snap-peer slot reserve so the reserve tracks the exact same condition as RLPx
     /// `Hello` snap capability advertisement with zero mode-transition lag or drift.
@@ -1181,6 +1185,16 @@ impl PeerTableServer {
         _ctx: &Context<Self>,
     ) {
         let to_disconnect = self.take_connected_peers_without(negotiated_snap);
+        Self::request_disconnect(to_disconnect).await;
+    }
+
+    #[send_handler]
+    async fn handle_disconnect_non_snap1_peers(
+        &mut self,
+        _msg: peer_table_server_protocol::DisconnectNonSnap1Peers,
+        _ctx: &Context<Self>,
+    ) {
+        let to_disconnect = self.take_connected_peers_without(negotiated_snap1);
         Self::request_disconnect(to_disconnect).await;
     }
 
@@ -2767,6 +2781,11 @@ fn negotiated_snap(negotiated: &[Capability]) -> bool {
     negotiated.iter().any(|cap| cap.protocol() == "snap")
 }
 
+/// Whether a peer negotiated snap/1. One that also knows snap/2 did not, if both were offered.
+fn negotiated_snap1(negotiated: &[Capability]) -> bool {
+    negotiated.contains(&Capability::snap(1))
+}
+
 /// Whether a peer negotiated snap/2.
 fn negotiated_snap2(negotiated: &[Capability]) -> bool {
     negotiated.contains(&Capability::snap(2))
@@ -2945,6 +2964,43 @@ mod tests {
         assert!(!table.already_tried_peers.contains(&snap1_only));
 
         assert_eq!(rotated(&mut table, negotiated_snap), vec![eth_only]);
+    }
+
+    /// A synced node offers snap/1 and snap/2, so all of its peers may have negotiated snap/2.
+    /// When it has to recover with snap/1 and the table is full, their slots SHALL become free.
+    #[tokio::test]
+    async fn the_snap1_rotation_empties_a_table_full_of_snap2_peers() {
+        let mut table = table_with(FixedAnswer(true));
+        let mut add = |seed, snap| {
+            let (id, contact) = dummy_contact(seed);
+            let negotiated = vec![Capability::eth(71), Capability::snap(snap)];
+            let mut peer = PeerData::new(
+                contact.node,
+                None,
+                Some(PeerConnection::unestablished()),
+                vec![Capability::snap(1), Capability::snap(2)],
+                None,
+            );
+            peer.negotiated_capabilities = negotiated;
+            table.peers.insert(id, peer);
+            table.already_tried_peers.insert(id);
+            id
+        };
+        let snap1 = add(1, 1);
+        for seed in 2..=10 {
+            add(seed, 2);
+        }
+        assert_eq!(table.peers.len(), table.target_peers);
+        assert!(
+            table
+                .take_connected_peers_without(negotiated_snap)
+                .is_empty()
+        );
+        let rotated = table.take_connected_peers_without(negotiated_snap1);
+        assert_eq!(rotated.len(), 9);
+        assert!(rotated.iter().all(|(id, _)| *id != snap1));
+        // They can be dialled again, and then negotiate snap/1.
+        assert_eq!(table.already_tried_peers.len(), 1);
     }
 
     /// Measure the Spawned call, selection and permit return together. The

@@ -4456,8 +4456,8 @@ async fn a_restart_without_the_headers_keeps_the_state() {
 ///    converges cleanly on a multi-block loopback chain with exact `0..=pivot.number` headers,
 ///    exact EthrexDB v6 `state_root`, `verify_inline_merkle_v2()`, and cleaned staging.
 /// 2. When header download fails (unlinked / mismatched target head), overlapped sync aborts
-///    promptly, NEVER activates state (`get_latest_block_number() == 0`), and cleans up
-///    `snap1_flat_staging` with zero leaked tasks or partial staging remnants.
+///    promptly, NEVER activates state (`get_latest_block_number() == 0`), and leaks
+///    no tasks. It keeps `snap1_flat_staging`, which is complete here, for the next cycle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn overlapped_anchored_headers_and_flat_accounts_converge_and_cancel_cleanly() {
     use super::flat_staging::FLAT_STAGING_DIR_NAME;
