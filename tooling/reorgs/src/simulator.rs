@@ -21,14 +21,17 @@ use ethrex_p2p::snap::constants::PEER_REPLY_TIMEOUT;
 use ethrex_p2p::sync::SyncMode;
 use ethrex_rpc::{
     EngineClient, EthClient,
+    clients::auth::errors::{EngineClientError, ForkChoiceUpdatedError},
     types::{
         block_identifier::{BlockIdentifier, BlockTag},
         fork_choice::{ForkChoiceState, PayloadAttributesV3},
-        payload::{ExecutionPayload, PayloadValidationStatus},
+        payload::{ExecutionPayload, PayloadStatus, PayloadValidationStatus},
     },
+    utils::{RpcRequest, RpcResponse},
 };
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -128,6 +131,9 @@ impl Simulator {
             format!("--syncmode={:?}", opts.syncmode).to_lowercase(),
             "--force".to_string(),
             "--mempool.min-tip=0".to_string(),
+            // The nodes send from one account on competing chains. A transaction that spreads to
+            // the other node could end up on both chains.
+            "--mempool.private".to_string(),
         ])
         .stdin(Stdio::null())
         .stdout(logs_file.try_clone().unwrap())
@@ -140,8 +146,9 @@ impl Simulator {
         let child = cmd.spawn().expect("Failed to start ethrex process");
 
         let logs_file = File::open(&logs_file_path).expect("Failed to open logs file");
+        // The first start on a CI runner that has just built the binary can take several seconds.
         let enode =
-            tokio::time::timeout(Duration::from_secs(5), wait_for_initialization(logs_file))
+            tokio::time::timeout(Duration::from_secs(60), wait_for_initialization(logs_file))
                 .await
                 .expect("node initialization timed out");
         self.enodes.push(enode);
@@ -268,6 +275,56 @@ impl Node {
         .expect("timed out waiting for node to sync");
     }
 
+    /// Asks for a reorg to the tip of `chain`, and to build on it if `build`. It must be refused
+    /// with `-38006: Too deep reorg`; any other answer, `SYNCING` included, fails the test.
+    pub async fn expect_reorg_refused(&self, chain: &Chain, build: bool) {
+        let attributes = build.then(|| chain.get_next_payload_attributes());
+        let answer = self
+            .engine_client
+            .engine_forkchoice_updated_v3(chain.get_fork_choice_state(), attributes)
+            .await;
+        assert!(
+            matches!(
+                answer,
+                Err(EngineClientError::FailedDuringForkChoiceUpdate(
+                    ForkChoiceUpdatedError::TooDeepReorg(_)
+                ))
+            ),
+            "expected -38006, got {answer:?}"
+        );
+    }
+
+    /// Waits until the node answers that it no longer has the state of block `number`. Blocks that
+    /// are too old to revert are written to disk in the background, so the limit is exact only
+    /// after that.
+    pub async fn wait_until_state_is_gone(&self, number: usize) {
+        /// `RpcErr::PrunedHistoryUnavailable`
+        const PRUNED: i32 = 4444;
+
+        let params = vec![json!(H160::zero()), json!(format!("{number:#x}"))];
+        let request = RpcRequest::new("eth_getBalance", Some(params));
+        let gone = async {
+            loop {
+                match self.rpc_client.send_request(request.clone()).await.unwrap() {
+                    RpcResponse::Success(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                    RpcResponse::Error(answer) if answer.error.code == PRUNED => break,
+                    RpcResponse::Error(answer) => panic!("unexpected error: {:?}", answer.error),
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), gone)
+            .await
+            .expect("the node still has a state that should be too old");
+    }
+
+    pub async fn head_hash(&self) -> H256 {
+        self.rpc_client
+            .get_block_by_number(BlockIdentifier::Tag(BlockTag::Latest), false)
+            .await
+            .unwrap()
+            .hash
+    }
+
     pub async fn build_payload(&self, mut chain: Chain) -> Chain {
         let fork_choice_state = chain.get_fork_choice_state();
         let mut payload_attributes = chain.get_next_payload_attributes();
@@ -342,15 +399,14 @@ impl Node {
     /// touching `Chain` bookkeeping. Use when a test needs to feed blocks built
     /// on another node into this node ; for the common "build then notify on
     /// the same node" flow, prefer [`Self::notify_new_payload`].
-    pub async fn submit_block(&self, block: &Block) {
+    pub async fn submit_block(&self, block: &Block) -> PayloadStatus {
         let execution_payload = ExecutionPayload::from_block(block.clone(), None);
         let commitments = vec![];
         let parent_beacon_block_root = block.header.parent_beacon_block_root.unwrap();
-        let _payload_status = self
-            .engine_client
+        self.engine_client
             .engine_new_payload_v4(execution_payload, commitments, parent_beacon_block_root)
             .await
-            .unwrap();
+            .unwrap()
     }
 
     pub async fn notify_new_payload(&self, chain: &Chain) {
@@ -563,6 +619,18 @@ impl Chain {
             safe_height: self.safe_height,
             salt: self.salt,
         }
+    }
+
+    pub fn tip_hash(&self) -> H256 {
+        *self.block_hashes.last().unwrap()
+    }
+
+    /// This chain up to the block at `height`.
+    pub fn up_to(&self, height: usize) -> Self {
+        let mut chain = self.fork();
+        chain.block_hashes.truncate(height + 1);
+        chain.blocks.truncate(height + 1);
+        chain
     }
 
     /// Returns this chain with its salt replaced, so subsequent `build_payload`

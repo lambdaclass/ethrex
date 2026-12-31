@@ -1,3 +1,5 @@
+use crate::utils::RpcErrorMetadata;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("Error deserializing config from env: {0}")]
@@ -56,6 +58,9 @@ pub enum ForkChoiceUpdatedError {
     SerdeJSONError(#[from] serde_json::Error),
     #[error("{0}")]
     RPCError(String),
+    /// `-38006`: the reorg is deeper than the node can go. Its head did not move.
+    #[error("{0}")]
+    TooDeepReorg(String),
     #[error("{0}")]
     ParseIntError(#[from] std::num::ParseIntError),
     #[error("{0}")]
@@ -84,4 +89,17 @@ pub enum NewPayloadError {
     RPCError(String),
     #[error("{0}")]
     ParseIntError(#[from] std::num::ParseIntError),
+}
+
+impl From<RpcErrorMetadata> for ForkChoiceUpdatedError {
+    fn from(error: RpcErrorMetadata) -> Self {
+        let message = match error.data {
+            Some(data) => format!("{}: {data:?}", error.message),
+            None => error.message,
+        };
+        match error.code {
+            -38006 => Self::TooDeepReorg(message),
+            _ => Self::RPCError(message),
+        }
+    }
 }
