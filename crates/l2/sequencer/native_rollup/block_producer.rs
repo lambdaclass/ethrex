@@ -3153,9 +3153,8 @@ mod tests {
             advance_calldata(Bytes::from(inputs[index].clone()), l1_messages).unwrap()
         };
 
-        // Old states go with a checkpoint, on a thread that gives way to any block that is executed
-        // in this process, those of other tests too.
-        let sealed = (blocks.len() - DB_COMMIT_THRESHOLD) as u64;
+        // Old states go with a checkpoint, on a thread of its own that can be late.
+        let sealed = u64::try_from(blocks.len() - DB_COMMIT_THRESHOLD).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while store
                 .inline_merkle_v2_durable_head_block()
