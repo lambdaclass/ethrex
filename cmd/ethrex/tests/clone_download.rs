@@ -1,0 +1,1869 @@
+//! Download snapshots from a local server, honest and hostile ones, and let a real node catch up
+//! from the result.
+#![cfg(all(target_os = "linux", feature = "ethrexdb", not(feature = "l2")))]
+
+use bytes::Bytes;
+use ethrex::labs_self_heal::{COMPILED_DATA_EPOCH, read_storage_meta_checked};
+use ethrex_blockchain::{
+    Blockchain,
+    fork_choice::apply_fork_choice_with_deep_reorg,
+    payload::{BuildPayloadArgs, create_payload},
+};
+use ethrex_common::{
+    Address, H256, U256,
+    types::{
+        Block, BlockBody, Code, EIP1559Transaction, Genesis, GenesisAccount, Receipt, Transaction,
+        TxKind,
+    },
+    utils::keccak,
+};
+use ethrex_rlp::encode::RLPEncode;
+use ethrex_rpc::{
+    EngineClient,
+    types::{fork_choice::ForkChoiceState, payload::PayloadValidationStatus},
+};
+use ethrex_storage::{EngineType, Store, ethrexdb};
+use secp256k1::{Message, SECP256K1, SecretKey};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    net::{TcpListener, TcpStream},
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const CHUNK: usize = 8 * 1024 * 1024;
+/// The snapshot's block, the blocks the source holds beyond it, and the tip to catch up to.
+const SNAPSHOT: usize = 40;
+const TAIL: usize = 43;
+const TIP: usize = 300;
+
+fn genesis() -> Genesis {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/genesis/perf-ci.json"
+    );
+    let mut genesis = Genesis::try_from(Path::new(fixture)).unwrap();
+    let account = |code, balance| GenesisAccount {
+        code,
+        storage: Default::default(),
+        balance,
+        nonce: 0,
+    };
+    genesis
+        .alloc
+        .insert(sender(), account(Bytes::new(), U256::one() << 100));
+    // Store the block number at itself: NUMBER DUP1 SSTORE.
+    genesis.alloc.insert(
+        Address::repeat_byte(0x42),
+        account(Bytes::from_static(&[0x43, 0x80, 0x55, 0x00]), U256::zero()),
+    );
+    genesis
+}
+
+fn key() -> SecretKey {
+    SecretKey::from_slice(&[7; 32]).unwrap()
+}
+
+fn sender() -> Address {
+    let public = key().public_key(SECP256K1).serialize_uncompressed();
+    Address::from_slice(&keccak(&public[1..]).as_bytes()[12..])
+}
+
+fn signed(chain_id: u64, nonce: u64, to: TxKind, data: Vec<u8>) -> Transaction {
+    let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+        chain_id,
+        nonce,
+        max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+        max_fee_per_gas: U256::from(100_000_000_000u64),
+        gas_limit: 200_000,
+        to,
+        data: data.into(),
+        ..Default::default()
+    });
+    let (payload, _) = tx.signing_payload().unwrap().unwrap();
+    let (id, signature) = SECP256K1
+        .sign_ecdsa_recoverable(&Message::from_digest(keccak(&payload).0), &key())
+        .serialize_compact();
+    let Transaction::EIP1559Transaction(inner) = &mut tx else {
+        unreachable!()
+    };
+    inner.signature_r = U256::from_big_endian(&signature[..32]);
+    inner.signature_s = U256::from_big_endian(&signature[32..]);
+    inner.signature_y_parity = U256::from(i32::from(id) as u64);
+    tx
+}
+
+/// Runtime code that is unique per block and has a jump destination: `PUSH4 n; JUMPDEST; STOP`.
+fn runtime(number: u64) -> Vec<u8> {
+    let mut code = vec![0x63];
+    code.extend_from_slice(&(number as u32).to_be_bytes());
+    code.extend_from_slice(&[0x5b, 0x00]);
+    code
+}
+
+/// Extend the chain in `store` up to `to`. Each block writes a slot and deploys a contract.
+async fn extend(store: &Store, blocks: &mut Vec<Block>, to: usize) {
+    let chain = Arc::new(Blockchain::default_with_store(store.clone()));
+    let config = store.get_chain_config();
+    while blocks.len() < to {
+        let parent = match blocks.last() {
+            Some(block) => block.header.clone(),
+            None => store.get_block_header(0).unwrap().unwrap(),
+        };
+        let number = parent.number + 1;
+        let code = runtime(number);
+        let mut init = vec![
+            0x60,
+            code.len() as u8,
+            0x80,
+            0x60,
+            9,
+            0x5f,
+            0x39,
+            0x5f,
+            0xf3,
+        ];
+        init.extend_from_slice(&code);
+        let nonce = 2 * (number - 1);
+        let to_contract = TxKind::Call(Address::repeat_byte(0x42));
+        let txs = vec![
+            signed(config.chain_id, nonce, to_contract, vec![]),
+            signed(config.chain_id, nonce + 1, TxKind::Create, init),
+        ];
+        let args = BuildPayloadArgs {
+            parent: parent.hash(),
+            timestamp: parent.timestamp + 12,
+            fee_recipient: Address::repeat_byte(1),
+            random: H256::zero(),
+            withdrawals: Some(vec![]),
+            beacon_root: Some(H256::repeat_byte(1)),
+            slot_number: None,
+            version: 3,
+            elasticity_multiplier: 2,
+            gas_ceil: parent.gas_limit,
+        };
+        let payload = create_payload(&args, store, Bytes::new()).unwrap();
+        let block = chain
+            .build_payload_with_transactions(payload, txs)
+            .unwrap()
+            .payload;
+        chain.add_block(block.clone()).unwrap();
+        apply_fork_choice_with_deep_reorg(&chain, block.hash(), H256::zero(), H256::zero())
+            .await
+            .unwrap();
+        blocks.push(block);
+    }
+}
+
+struct Fixture {
+    tmp: tempfile::TempDir,
+    genesis: Genesis,
+    blocks: Vec<Block>,
+}
+
+impl Fixture {
+    /// `source` holds a durable snapshot block and a replay tail. `peer` holds the whole chain.
+    async fn new(tip: usize) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let genesis = genesis();
+        fs::write(
+            tmp.path().join("genesis.json"),
+            serde_json::to_vec(&genesis).unwrap(),
+        )
+        .unwrap();
+        let mut blocks = Vec::new();
+        for (name, sealed, to) in [("source", SNAPSHOT, TAIL), ("peer/chain-1729", 0, tip)] {
+            let dir = tmp.path().join(name);
+            let mut store = Store::new(&dir, EngineType::EthrexDbPureRust).unwrap();
+            store.add_initial_state(genesis.clone()).await.unwrap();
+            if name != "source" {
+                // The same chain again. Building is deterministic.
+                blocks.clear();
+            }
+            if sealed > 0 {
+                extend(&store, &mut blocks, sealed).await;
+                store.flush_all_cfs().unwrap();
+            }
+            extend(&store, &mut blocks, to).await;
+            store.shutdown().await.unwrap();
+            fs::File::create(dir.join(".ethrex_datadir.lock")).unwrap();
+        }
+        Self {
+            tmp,
+            genesis,
+            blocks,
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.tmp.path().join(name)
+    }
+
+    fn head(&self) -> &Block {
+        &self.blocks[SNAPSHOT - 1]
+    }
+
+    fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_ethrex"))
+            .current_dir(self.tmp.path())
+            .env_clear()
+            .env("HOME", self.tmp.path())
+            .env("ETHREXDB_IO_BACKEND", "posix")
+            .envs(env.iter().copied())
+            .arg("clone")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn download(&self, server: &str, destination: &str, extra: &[&str]) -> Output {
+        let args = [
+            &["download", server, destination][..],
+            &["--network", "genesis.json", "--max-age-days", "100000"],
+            extra,
+        ];
+        self.run(&args.concat(), &[])
+    }
+
+    /// Copy the source, let `change` damage it, and publish the result like an attacker would:
+    /// without any of the checks in `pack-dir`, but with correct hashes.
+    async fn forge<F: Future<Output = ()>>(
+        &self,
+        name: &str,
+        change: impl FnOnce(PathBuf) -> F,
+    ) -> String {
+        let dir = self.path(name);
+        copy_tree(&self.path("source"), &dir);
+        change(dir.clone()).await;
+        let objects = self.path(&format!("{name}-objects"));
+        fs::create_dir(&objects).unwrap();
+        let put = |data: &[u8]| {
+            let id = hex::encode(Sha256::digest(data));
+            fs::write(objects.join(&id), data).unwrap();
+            id
+        };
+        let chunked = |path: PathBuf| {
+            let data = fs::read(path).unwrap();
+            (data.len(), data.chunks(CHUNK).map(put).collect::<Vec<_>>())
+        };
+        let header = &self.head().header;
+        let checkpoint = serde_json::json!({
+            "block_number": header.number,
+            "block_hash": format!("{:#x}", header.hash()),
+            "state_root": format!("{:#x}", header.state_root),
+        });
+        let (bytes, chunks) = chunked(dir.join("ethrexdb.dat"));
+        let state = serde_json::json!({
+            "version": 1, "checkpoint": checkpoint, "bytes": bytes, "chunks": chunks,
+        });
+        let mut files = Vec::new();
+        for entry in fs::read_dir(dir.join("chain_history")).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            files.push(format!("chain_history/{name}"));
+        }
+        files.push("metadata.json".into());
+        if dir.join("ethrexdb.code").exists() {
+            files.push("ethrexdb.code".into());
+        }
+        let files: Vec<_> = files
+            .into_iter()
+            .filter(|name| !name.ends_with(".tmp"))
+            .map(|name| {
+                let (bytes, chunks) = chunked(dir.join(&name));
+                serde_json::json!({"name": name, "bytes": bytes, "chunks": chunks})
+            })
+            .collect();
+        let bundle = serde_json::json!({
+            "version": 3,
+            "anchor": {
+                "chain_id": self.genesis.config.chain_id,
+                "genesis_hash": format!("{:#x}", self.genesis.get_block().hash()),
+                "checkpoint": checkpoint,
+            },
+            "state_manifest": put(state.to_string().as_bytes()),
+            "files": files,
+        });
+        let index = serde_json::json!({"version": 1, "snapshots": [{
+            "manifest": put(bundle.to_string().as_bytes()),
+            "header": format!("0x{}", hex::encode(header.encode_to_vec())),
+            "bytes": 1,
+        }]});
+        fs::write(objects.join("index.json"), index.to_string()).unwrap();
+        serve(objects)
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Serve the files of a directory.
+fn serve(dir: PathBuf) -> String {
+    respond(move |path| fs::read(dir.join(path.trim_start_matches('/'))).ok())
+}
+
+fn respond(answer: impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let answer = Arc::new(answer);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (stream, answer) = (stream.unwrap(), answer.clone());
+            std::thread::spawn(move || {
+                let _ = answer_one(stream, answer.as_ref());
+            });
+        }
+    });
+    address
+}
+
+fn answer_one(
+    mut stream: TcpStream,
+    answer: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let mut header = String::new();
+    while reader.read_line(&mut header)? > 2 {
+        header.clear();
+    }
+    let (status, body) = match answer(line.split(' ').nth(1).unwrap_or_default()) {
+        Some(body) => ("200 OK", body),
+        None => ("404 Not Found", vec![]),
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(&body)
+}
+
+/// A beacon node that has finalized `blocks`, one per slot.
+fn beacon(genesis_time: u64, blocks: &[Block]) -> String {
+    let headers: Vec<_> = blocks.iter().map(|block| block.header.clone()).collect();
+    respond(move |path| {
+        let value = match path {
+            "/eth/v1/beacon/genesis" => {
+                serde_json::json!({"data": {"genesis_time": genesis_time.to_string()}})
+            }
+            "/eth/v1/config/spec" => serde_json::json!({"data": {"SECONDS_PER_SLOT": "12"}}),
+            "/eth/v1/beacon/headers/finalized" => serde_json::json!({
+                "data": {"header": {"message": {"slot": headers.len().to_string()}}}
+            }),
+            path => {
+                let slot = path.strip_prefix("/eth/v1/beacon/blinded_blocks/")?;
+                let header = headers.get(slot.parse::<usize>().ok()?.checked_sub(1)?)?;
+                serde_json::json!({
+                    "finalized": true,
+                    "execution_optimistic": true,
+                    "data": {"message": {"slot": slot, "body": {"execution_payload_header": {
+                        "block_hash": format!("{:#x}", header.hash()),
+                        "block_number": header.number.to_string(),
+                        "state_root": format!("{:#x}", header.state_root),
+                    }}}},
+                })
+            }
+        };
+        Some(value.to_string().into_bytes())
+    })
+}
+
+fn text(output: &Output) -> String {
+    String::from_utf8_lossy(&[&output.stdout[..], &output.stderr].concat()).into_owned()
+}
+
+fn succeeded(output: Output) -> serde_json::Value {
+    assert!(output.status.success(), "{}", text(&output));
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn failed(output: Output, reason: &str) {
+    let text = text(&output);
+    assert!(!output.status.success(), "{text}");
+    let mut reasons = reason.split('|');
+    assert!(
+        reasons.any(|reason| text.contains(reason)),
+        "expected {reason:?} in {text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_builds_a_node_that_catches_up() {
+    let chain = Fixture::new(TIP).await;
+    let head = chain.head();
+    // Records that an honest publisher's node may well have, and that must stay behind.
+    {
+        let store = Store::new(chain.path("source"), EngineType::EthrexDbPureRust).unwrap();
+        let next = chain.blocks[TAIL].hash();
+        store
+            .set_latest_valid_ancestor(next, head.hash())
+            .await
+            .unwrap();
+        let mut side = chain.blocks[10].clone();
+        side.header.extra_data = Bytes::from_static(b"side");
+        side.header.hash = Default::default();
+        store
+            .add_block_header(
+                side.header.compute_block_hash(&ethrex_crypto::NativeCrypto),
+                side.header,
+            )
+            .await
+            .unwrap();
+        store.shutdown().await.unwrap();
+    }
+    let args = ["pack-dir", "source", "objects", "--index"];
+    let packed = chain.run(&args, &[]);
+    assert!(packed.status.success(), "{}", text(&packed));
+    let before = tree(&chain.path("source"));
+    let server = serve(chain.path("objects"));
+    let node = beacon(chain.genesis.timestamp, &chain.blocks);
+
+    // Neither a wrong hash, a beacon node on another chain, nor an old block is accepted, and
+    // nothing is left behind.
+    let wrong = format!("{:#x}", chain.blocks[5].hash());
+    failed(
+        chain.download(&server, "node/chain-1729", &["--block-hash", &wrong]),
+        "No such file or directory",
+    );
+    fs::create_dir(chain.path("node")).unwrap();
+    failed(
+        chain.download(&server, "node/chain-1729", &["--block-hash", &wrong]),
+        "no snapshot that can be used",
+    );
+    let shifted = beacon(chain.genesis.timestamp, &chain.blocks[1..]);
+    failed(
+        chain.download(&server, "node/chain-1729", &["--beacon-url", &shifted]),
+        "NOT ON THE CHAIN",
+    );
+    failed(
+        chain.download(
+            &server,
+            "node/chain-1729",
+            &["--beacon-url", &node, "--max-age-days", "7"],
+        ),
+        "days old",
+    );
+    failed(
+        chain.download(
+            &server,
+            "node/chain-1729",
+            &["--beacon-url", &node, "--max-size-gb", "0"],
+        ),
+        "--max-size-gb",
+    );
+    assert_eq!(fs::read_dir(chain.path("node")).unwrap().count(), 0);
+
+    let args = ["--beacon-url", &node, "--require-history-from", "0"];
+    let result = succeeded(chain.download(&server, "node/chain-1729", &args));
+    assert_eq!(result["block_number"], SNAPSHOT);
+    assert_eq!(result["history_from"], 0);
+    assert_eq!(tree(&chain.path("source")), before);
+    assert_eq!(fs::read_dir(chain.path("node")).unwrap().count(), 1);
+    failed(
+        chain.download(&server, "node/chain-1729", &["--beacon-url", &node]),
+        "destination already exists",
+    );
+
+    let datadir = chain.path("node/chain-1729");
+    let record = read_storage_meta_checked(&datadir).unwrap().unwrap();
+    assert_eq!(record.sync_mode.as_deref(), Some("snap"));
+    assert_eq!(record.data_epoch.as_deref(), Some(COMPILED_DATA_EPOCH));
+    assert_eq!(record.chain_id, Some(chain.genesis.config.chain_id));
+    {
+        let store = Store::open_read_only(&datadir).unwrap();
+        assert_eq!(store.get_latest_block_header().hash(), head.hash());
+        assert_eq!(store.get_earliest_block_number_sync().unwrap(), 0);
+        for block in &chain.blocks[..SNAPSHOT] {
+            let hash = block.hash();
+            let body = store.get_block_body_by_hash(hash).await.unwrap();
+            assert_eq!(body.as_ref(), Some(&block.body));
+            assert_eq!(store.get_receipts_for_block(&hash).await.unwrap().len(), 2);
+            for (index, tx) in block.body.transactions.iter().enumerate() {
+                let tx = tx.hash(&ethrex_crypto::NativeCrypto);
+                assert_eq!(
+                    store.get_transaction_location(tx).await.unwrap(),
+                    Some((block.header.number, hash, index as u64))
+                );
+            }
+            let slot = H256::from_low_u64_be(block.header.number);
+            assert_eq!(
+                store
+                    .get_storage_at(SNAPSHOT as u64, Address::repeat_byte(0x42), slot)
+                    .unwrap(),
+                Some(U256::from(block.header.number))
+            );
+        }
+        for left_behind in &chain.blocks[SNAPSHOT..TAIL] {
+            let hash = left_behind.hash();
+            assert!(store.get_block_header_by_hash(hash).unwrap().is_none());
+            assert!(store.get_block_body_by_hash(hash).await.unwrap().is_none());
+        }
+        let next = chain.blocks[TAIL].hash();
+        assert_eq!(store.get_latest_valid_ancestor(next).await.unwrap(), None);
+    }
+    catch_up(&chain).await;
+}
+
+fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(tree(&path));
+        } else {
+            let data = fs::read(&path).unwrap();
+            files.push((path, data));
+        }
+    }
+    files.sort();
+    files
+}
+
+struct Node(Child, u16);
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+/// Start `ethrex` as an operator would and wait for its enode.
+fn start(chain: &Fixture, datadir: &str, extra: &[String]) -> (Node, String) {
+    let (auth, http, p2p) = (free_port(), free_port(), free_port());
+    let log = chain.path(&format!("{datadir}.log"));
+    let file = fs::File::create(&log).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_ethrex"))
+        .current_dir(chain.tmp.path())
+        .env_clear()
+        .env("HOME", chain.tmp.path())
+        .env("ETHREXDB_IO_BACKEND", "posix")
+        .args(["--network", "genesis.json", "--datadir", datadir])
+        .args(["--authrpc.jwtsecret", "jwt.hex", "--p2p.addr", "127.0.0.1"])
+        .args([
+            format!("--authrpc.port={auth}"),
+            format!("--http.port={http}"),
+            format!("--p2p.port={p2p}"),
+            format!("--discovery.port={p2p}"),
+        ])
+        .args(extra)
+        .stdout(file.try_clone().unwrap())
+        .stderr(file)
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut node = Node(child, auth);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let text = fs::read_to_string(&log).unwrap();
+        if text.contains("Auth-RPC server listening on")
+            && let Some(at) = text.find("enode://")
+        {
+            let enode = text[at..].split_whitespace().next().unwrap();
+            return (node, enode.trim_matches('"').to_owned());
+        }
+        assert!(
+            Instant::now() < deadline && node.0.try_wait().unwrap().is_none(),
+            "node did not start: {text}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Start the downloaded node with default settings, tell it the head like a consensus client,
+/// and let it fetch and execute the missing blocks from another node.
+async fn catch_up(chain: &Fixture) {
+    let secret = Bytes::from(vec![5; 32]);
+    fs::write(chain.path("jwt.hex"), hex::encode(&secret)).unwrap();
+    let hash = |number: usize| chain.blocks[number - 1].hash();
+    let state = |head| ForkChoiceState {
+        head_block_hash: head,
+        safe_block_hash: hash(SNAPSHOT),
+        finalized_block_hash: hash(SNAPSHOT),
+    };
+    let update = async |node: &Node, head| {
+        EngineClient::new(&format!("http://127.0.0.1:{}", node.1), secret.clone())
+            .engine_forkchoice_updated_v3(state(head), None)
+            .await
+            .unwrap()
+            .payload_status
+            .status
+    };
+    let (peer, enode) = start(chain, "peer", &["--syncmode=full".into()]);
+    assert_eq!(
+        update(&peer, hash(TIP)).await,
+        PayloadValidationStatus::Valid
+    );
+    let (node, _) = start(chain, "node", &[format!("--bootnodes={enode}")]);
+    let started = Instant::now();
+    while update(&node, hash(TIP)).await != PayloadValidationStatus::Valid {
+        if started.elapsed() > Duration::from_secs(120) {
+            let log = fs::read_to_string(chain.path("node.log")).unwrap();
+            panic!("the downloaded node did not catch up:\n{log}");
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let log = fs::read_to_string(chain.path("node.log")).unwrap();
+    assert!(log.contains("switching to full sync"), "{log}");
+    println!(
+        "caught up {} blocks in {:.1?}",
+        TIP - SNAPSHOT,
+        started.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hostile_snapshots_change_nothing() {
+    let chain = Fixture::new(TAIL + 1).await;
+    let head = chain.head();
+    let trusted = format!("{:#x}", head.hash());
+    let anchor = ["--block-hash", trusted.as_str()];
+    let open = |dir: PathBuf| Store::new(dir, EngineType::EthrexDbPureRust).unwrap();
+
+    // The forging itself works: an unchanged copy is accepted.
+    let server = chain.forge("honest", async |_| {}).await;
+    succeeded(chain.download(&server, "from-honest", &anchor));
+
+    // A different state under the trusted root, with a valid superblock.
+    let server = chain
+        .forge("state", async |dir| {
+            let path = dir.join("ethrexdb.dat");
+            fs::remove_file(&path).unwrap();
+            forge_state(&path, head);
+        })
+        .await;
+    failed(chain.download(&server, "from-state", &anchor), "is invalid");
+    // It is not tried again.
+    failed(
+        chain.download(&server, "from-state", &anchor),
+        "rejected by an earlier run",
+    );
+    // Unless asked to forget that.
+    let again = [&anchor[..], &["--discard-partial"]].concat();
+    failed(chain.download(&server, "from-state", &again), "is invalid");
+    assert!(!chain.path("from-state").exists());
+
+    // A header that hides under the hash of the real one.
+    let server = chain
+        .forge("header", async |dir| {
+            let store = open(dir);
+            let mut header = chain.blocks[20].header.clone();
+            header.gas_used += 1;
+            store
+                .add_block_header(chain.blocks[20].hash(), header)
+                .await
+                .unwrap();
+            store.shutdown().await.unwrap();
+        })
+        .await;
+    failed(
+        chain.download(&server, "from-header", &anchor),
+        "only 39 of 40 headers lead from genesis",
+    );
+
+    // Block data that does not match. At the head it is fatal, below it ends the history.
+    let wrong_body = |number: usize| {
+        let (hash, body) = (
+            chain.blocks[number - 1].hash(),
+            chain.blocks[0].body.clone(),
+        );
+        async move |dir: PathBuf| {
+            let store = open(dir);
+            store.add_block_body(hash, body).await.unwrap();
+            store.shutdown().await.unwrap();
+        }
+    };
+    let server = chain.forge("head-body", wrong_body(SNAPSHOT)).await;
+    failed(
+        chain.download(&server, "from-head-body", &anchor),
+        "body does not match its header",
+    );
+    let server = chain.forge("old-body", wrong_body(15)).await;
+    let result = succeeded(chain.download(&server, "from-old-body", &anchor));
+    assert_eq!(result["history_from"], 16);
+    let server = chain
+        .forge("receipt", async |dir| {
+            let store = open(dir);
+            let hash = chain.blocks[29].hash();
+            let mut receipts = store.get_receipts_for_block(&hash).await.unwrap();
+            let forged = Receipt {
+                succeeded: !receipts[1].succeeded,
+                ..receipts.remove(1)
+            };
+            store.add_receipt(hash, 1, forged).await.unwrap();
+            store.shutdown().await.unwrap();
+        })
+        .await;
+    let strict = [&anchor[..], &["--require-history-from", "1"]].concat();
+    failed(
+        chain.download(&server, "from-receipt", &strict),
+        "from block 31 on",
+    );
+    let result = succeeded(chain.download(&server, "from-receipt", &anchor));
+    assert_eq!(result["history_from"], 31);
+    {
+        let store = Store::open_read_only(chain.path("from-receipt")).unwrap();
+        assert_eq!(store.get_earliest_block_number_sync().unwrap(), 31);
+        let old = chain.blocks[29].hash();
+        assert!(store.get_block_header_by_hash(old).unwrap().is_some());
+        assert_eq!(
+            store.get_block_body_by_hash(old).await.unwrap(),
+            None::<BlockBody>
+        );
+        assert!(store.get_receipts_for_block(&old).await.unwrap().is_empty());
+    }
+
+    // Bytecode outside the slab, with jump destinations that the hash does not cover.
+    let code = runtime(25);
+    let code_hash = keccak(&code);
+    let server = chain
+        .forge("jumps", async |dir| {
+            let store = open(dir.clone());
+            let mut codes = Vec::new();
+            store
+                .visit_inline_merkle_v2_accounts(&mut |_, account| {
+                    codes.push(account.code_hash);
+                    Ok(())
+                })
+                .unwrap();
+            let codes: Vec<_> = codes
+                .into_iter()
+                .filter_map(|hash| store.get_account_code(hash).unwrap())
+                .collect();
+            store.shutdown().await.unwrap();
+            drop(store);
+            forge_codes(&dir, codes, code_hash);
+        })
+        .await;
+    succeeded(chain.download(&server, "from-jumps", &anchor));
+    let store = Store::open_read_only(chain.path("from-jumps")).unwrap();
+    let imported = store.get_account_code(code_hash).unwrap().unwrap();
+    assert_eq!(imported.code(), &code[..]);
+    assert_eq!(imported.jumpdests()[..], Code::compute_jumpdests(&code)[..]);
+    assert_ne!(imported.jumpdests()[..], [0u8; 1][..]);
+    drop(store);
+
+    // Missing bytecode.
+    let server = chain
+        .forge("no-code", async |dir| {
+            fs::remove_file(dir.join("ethrexdb.code")).unwrap()
+        })
+        .await;
+    failed(
+        chain.download(&server, "from-no-code", &anchor),
+        "is missing or wrong",
+    );
+
+    // Files that no manifest may name.
+    for name in ["../escape", "node.key", "/etc/passwd"] {
+        let objects = chain.path("honest-objects");
+        let index: serde_json::Value =
+            serde_json::from_slice(&fs::read(objects.join("index.json")).unwrap()).unwrap();
+        let id = index["snapshots"][0]["manifest"].as_str().unwrap();
+        let mut bundle: serde_json::Value =
+            serde_json::from_slice(&fs::read(objects.join(id)).unwrap()).unwrap();
+        bundle["files"][0]["name"] = name.into();
+        let data = bundle.to_string();
+        let id = hex::encode(Sha256::digest(&data));
+        let mut index = index.clone();
+        index["snapshots"][0]["manifest"] = id.clone().into();
+        let server = respond(move |path| match path {
+            "/index.json" => Some(index.to_string().into_bytes()),
+            path if path[1..] == id => Some(data.clone().into_bytes()),
+            path => fs::read(objects.join(&path[1..])).ok(),
+        });
+        failed(
+            chain.download(&server, "from-names", &anchor),
+            "invalid or duplicate file name",
+        );
+    }
+    assert!(!chain.path("from-names").exists());
+}
+
+/// What a download writes into the lock of its staging directory.
+const LOCK_TEXT: &str = "Made by ethrex clone download, version 1. It deletes this directory.\n";
+
+/// Change a hash that is stored next to the accounts, in a page that gets a valid checksum again. The check
+/// of all pages and of the root does not find it.
+fn forge_hash(path: &Path) {
+    use ethrex_storage::merkle_audit::{audit_durable, is_wrong_data};
+    use ethrexdb::{PAGE_SIZE, PosixFileStore};
+    let clean = fs::read(path).unwrap();
+    for at in (2 * PAGE_SIZE..clean.len()).step_by(61) {
+        let start = at - at % PAGE_SIZE;
+        if at - start < 64 {
+            continue;
+        }
+        let mut damaged = clean.clone();
+        damaged[at] ^= 1;
+        let page: &mut [u8; PAGE_SIZE] =
+            (&mut damaged[start..start + PAGE_SIZE]).try_into().unwrap();
+        let crc = ethrexdb::page::page_crc32c(page, 8);
+        page[8..12].copy_from_slice(&crc.to_le_bytes());
+        fs::write(path, damaged).unwrap();
+        let store = PosixFileStore::open_read_only(path).unwrap();
+        let config = ethrexdb::Config::default().async_checkpoint(false);
+        let Ok(db) = ethrexdb::Database::open_read_only(Arc::new(store), config) else {
+            continue;
+        };
+        let pages = PosixFileStore::open_read_only(path).unwrap();
+        if db.scrub_all_pages().is_ok()
+            && audit_durable(&db, &pages).is_err_and(|err| is_wrong_data(&err))
+        {
+            return;
+        }
+    }
+    panic!("no stored hash found");
+}
+
+/// Another state whose superblock claims to be the trusted block's.
+fn forge_state(path: &Path, block: &Block) {
+    use ethrexdb::{AccountHash, H256 as DbHash, SlotHash};
+    let header = &block.header;
+    let account = ethrexdb::AccountState {
+        nonce: 1,
+        balance: ethrexdb::U256::ZERO,
+        storage_root: ethrexdb::EMPTY_TRIE_HASH,
+        code_hash: ethrexdb::EMPTY_KECCAK_HASH,
+    };
+    let accounts = [Ok::<_, ethrexdb::BulkError>((
+        AccountHash(DbHash([1; 32])),
+        account,
+    ))];
+    ethrexdb::EthrexStateStore::bulk_load_v6_streaming_bounded_path(
+        path,
+        ethrexdb::Config::default(),
+        header.number,
+        DbHash(header.hash().0),
+        None,
+        ethrexdb::BulkConfig::default(),
+        accounts,
+        |_| {
+            Ok(std::iter::empty::<
+                Result<(SlotHash, ethrexdb::U256), ethrexdb::BulkError>,
+            >())
+        },
+    )
+    .unwrap();
+    forge_roots(path, |root| root.state_root = DbHash(header.state_root.0));
+}
+
+/// Change the superblocks of a state file and give them valid checksums again.
+fn forge_roots(path: &Path, change: impl Fn(&mut ethrexdb::page::RootPage)) {
+    use ethrexdb::page::RootPage;
+    let mut file = fs::read(path).unwrap();
+    let mut forged = false;
+    for slot in 0..2 {
+        let mut page = ethrexdb::page::AlignedPage::zeroed();
+        let range = slot * ethrexdb::PAGE_SIZE..(slot + 1) * ethrexdb::PAGE_SIZE;
+        page.0.copy_from_slice(&file[range.clone()]);
+        if let Ok((mut root, major)) = RootPage::decode_with_major(&page, slot as u64) {
+            change(&mut root);
+            file[range].copy_from_slice(&root.encode_with_major(major).unwrap().0);
+            forged = true;
+        }
+    }
+    assert!(forged);
+    fs::write(path, file).unwrap();
+}
+
+/// Move all bytecode from the slab into history rows, and give one an empty jump table.
+fn forge_codes(dir: &Path, codes: Vec<Code>, target: H256) {
+    use ethrex_storage::{
+        api::{StorageBackend, tables::ACCOUNT_CODES},
+        backend::pure_rust_history::EthrexDbChainHistory,
+        store::encode_code,
+    };
+    fs::remove_file(dir.join("ethrexdb.code")).unwrap();
+    let history = EthrexDbChainHistory::open(dir, 1024 * 1024).unwrap();
+    let mut tx = history.begin_write().unwrap();
+    for code in codes {
+        let code = if code.hash == target {
+            Code::from_parts_unchecked(target, code.code(), vec![0u8; 1].into())
+        } else {
+            code
+        };
+        tx.put(ACCOUNT_CODES, code.hash.as_bytes(), &encode_code(&code))
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    history.flush().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupted_downloads_continue() {
+    let chain = Fixture::new(TAIL + 1).await;
+    let trusted = format!("{:#x}", chain.head().hash());
+    let anchor = ["--block-hash", trusted.as_str(), "--jobs", "1"];
+    let server = chain.forge("honest", async |_| {}).await;
+    let objects = chain.path("honest-objects");
+    let staging = chain.path(".ethrex-clone-download-copy");
+
+    // Kill the client while a server holds back the sixth object after the manifests.
+    let (dir, served) = (objects.clone(), std::sync::atomic::AtomicUsize::new(0));
+    let stalling = respond(move |path| {
+        if served.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 8 {
+            std::thread::sleep(Duration::from_secs(600));
+        }
+        fs::read(dir.join(&path[1..])).ok()
+    });
+    let mut client = Command::new(env!("CARGO_BIN_EXE_ethrex"))
+        .current_dir(chain.tmp.path())
+        .args(["clone", "download", &stalling, "copy"])
+        .args(["--network", "genesis.json", "--max-age-days", "100000"])
+        .args(anchor)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let archive = staging.join("archive");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let present = || {
+        let files = if archive.exists() {
+            tree(&archive)
+        } else {
+            vec![]
+        };
+        files.iter().filter(|(_, data)| !data.is_empty()).count()
+    };
+    while present() < 5 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Another process may not join in.
+    failed(
+        chain.download(&server, "copy", &anchor),
+        "another download into this destination is running",
+    );
+    client.kill().unwrap();
+    client.wait().unwrap();
+    assert!(!chain.path("copy").exists());
+
+    // A failing server leaves the partial download in place.
+    let dir = objects;
+    let broken = respond(move |path| match path {
+        "/index.json" => fs::read(dir.join("index.json")).ok(),
+        _ => None,
+    });
+    failed(chain.download(&broken, "copy", &anchor), "404");
+    assert!(present() >= 5);
+
+    // The snapshot left the index: say so, and only start over when told to.
+    let empty = respond(|_| Some(br#"{"version":1,"snapshots":[]}"#.to_vec()));
+    failed(
+        chain.download(&empty, "copy", &anchor),
+        "it is no longer in the index",
+    );
+
+    // Damage a finished file. Only that and the missing objects are fetched again.
+    let (path, mut data) = tree(&archive)
+        .into_iter()
+        .find(|(path, data)| path.ends_with("ethrexdb.dat") && !data.is_empty())
+        .unwrap();
+    data[5_000] ^= 1;
+    fs::write(path, data).unwrap();
+    let output = chain.download(&server, "copy", &anchor);
+    let log = text(&output);
+    assert!(log.contains("resuming snapshot"), "{log}");
+    let line = log
+        .lines()
+        .find(|line| line.contains("bytes fetched"))
+        .unwrap();
+    let mut numbers = line.split(' ').filter_map(|word| word.parse::<u64>().ok());
+    assert!(numbers.next().unwrap() < numbers.next().unwrap(), "{line}");
+    succeeded(output);
+    assert!(!staging.exists());
+
+    // A crash right after publishing leaves only the archive to remove.
+    fs::create_dir_all(&archive).unwrap();
+    fs::write(staging.join("lock"), LOCK_TEXT).unwrap();
+    let private = fs::Permissions::from_mode(0o700);
+    fs::set_permissions(&staging, private.clone()).unwrap();
+    failed(
+        chain.download(&server, "copy", &anchor),
+        "destination already exists",
+    );
+    // Only the directory that was being published counts, not another in its place.
+    let published = fs::metadata(chain.path("copy")).unwrap();
+    let marker = |directory: String| {
+        let request = serde_json::json!({
+            "genesis": format!("{:#x}", chain.genesis.get_block().hash()),
+            "config": chain.genesis.config, "max_age_days": 100_000, "max_size_gb": 1_024,
+            "block_hash": trusted, "beacon_urls": [], "manifest": null,
+            "trusted_key": null, "deep_verify": false, "require_history_from": null,
+            "data_epoch": null,
+        });
+        let marker = serde_json::json!({
+            "directory": directory, "request": request, "result": {"block_number": SNAPSHOT},
+        });
+        fs::write(staging.join("publishing"), marker.to_string()).unwrap();
+    };
+    marker("1:1".into());
+    failed(
+        chain.download(&server, "copy", &anchor),
+        "destination already exists",
+    );
+    marker(format!("{}:{}", published.dev(), published.ino()));
+    // It says nothing about other requirements.
+    let args = ["download", &server, "copy", "--network", "genesis.json"];
+    let args = [&args[..], &["--max-age-days", "100000"], &anchor].concat();
+    let output = chain.run(&args, &[("ETHREX_DATA_EPOCH", "e2")]);
+    failed(output, "with other options");
+    let other = format!("{:#x}", chain.blocks[5].hash());
+    let refused = |request: &[&str]| {
+        let output = chain.download(&server, "copy", request);
+        failed(output, "with other options");
+    };
+    refused(&["--block-hash", &other]);
+    refused(&["--block-hash", &trusted, "--trusted-key", TRUSTED_KEY]);
+    refused(&["--block-hash", &trusted, "--require-history-from", "1"]);
+    refused(&["--block-hash", &trusted, "--max-size-gb", "0"]);
+    // The chain ID is not part of the genesis hash.
+    let path = chain.path("genesis.json");
+    let original = fs::read(&path).unwrap();
+    let mut changed: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    changed["config"]["chainId"] = 1_730.into();
+    fs::write(&path, changed.to_string()).unwrap();
+    refused(&anchor);
+    fs::write(&path, original).unwrap();
+    let result = succeeded(chain.download(&server, "copy", &anchor));
+    assert_eq!(result["block_number"], SNAPSHOT);
+    assert!(!staging.exists() && chain.path("copy").exists());
+
+    // A resumed directory may not lead elsewhere, or be open to others.
+    fs::remove_dir_all(chain.path("copy")).unwrap();
+    let outside = chain.path("outside");
+    fs::create_dir_all(outside.join("chain_history")).unwrap();
+    fs::write(outside.join("precious"), "data").unwrap();
+    let before = tree(&outside);
+    let prepare = |change: &dyn Fn(&Path)| {
+        let _ = fs::remove_dir_all(&staging);
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("lock"), LOCK_TEXT).unwrap();
+        fs::set_permissions(&staging, private.clone()).unwrap();
+        change(&staging);
+    };
+    let link = |to: &str, at: PathBuf| std::os::unix::fs::symlink(outside.join(to), at).unwrap();
+    for change in [
+        &(|dir: &Path| link("", dir.join("archive"))) as &dyn Fn(&Path),
+        &|dir| {
+            fs::create_dir(dir.join("archive")).unwrap();
+            link("chain_history", dir.join("archive/chain_history"));
+        },
+        &|dir| {
+            fs::create_dir(dir.join("archive")).unwrap();
+            fs::hard_link(outside.join("precious"), dir.join("archive/ethrexdb.dat")).unwrap();
+        },
+        &|dir| {
+            let open = fs::Permissions::from_mode(0o777);
+            fs::set_permissions(dir, open).unwrap();
+        },
+    ] {
+        for extra in [&[][..], &["--trusted-key", TRUSTED_KEY]] {
+            prepare(change);
+            sign(&chain, "honest", 7);
+            let args = [&anchor[..], extra].concat();
+            failed(
+                chain.download(&server, "copy", &args),
+                " of yours|is a link",
+            );
+            assert_eq!(tree(&outside), before);
+        }
+    }
+    fs::remove_dir_all(&staging).unwrap();
+    fs::create_dir(&staging).unwrap();
+    fs::set_permissions(&staging, private.clone()).unwrap();
+    // Nor may it be someone else's, whether the download gets anywhere or not.
+    for lock in [None, Some(""), Some("data"), Some(&LOCK_TEXT[..9])] {
+        fs::write(staging.join("precious"), "data").unwrap();
+        if let Some(text) = lock {
+            fs::write(staging.join("lock"), text).unwrap();
+        }
+        let before = tree(&staging);
+        for url in ["http://127.0.0.1:1", server.as_str()] {
+            failed(chain.download(url, "copy", &anchor), "is in the way");
+            assert_eq!(tree(&staging), before);
+        }
+        let _ = fs::remove_file(staging.join("lock"));
+    }
+    fs::remove_file(staging.join("precious")).unwrap();
+    // Nor may its lock be the one of another directory.
+    fs::create_dir(chain.path("other")).unwrap();
+    fs::write(chain.path("other/lock"), "").unwrap();
+    fs::hard_link(chain.path("other/lock"), staging.join("lock")).unwrap();
+    failed(chain.download(&server, "copy", &anchor), "is in the way");
+    assert_eq!(fs::read(chain.path("other/lock")).unwrap(), b"");
+    fs::remove_file(staging.join("lock")).unwrap();
+    // One that was killed while it made the lock is no obstacle.
+    fs::write(staging.join("lock"), &LOCK_TEXT[..9]).unwrap();
+    let nothing = respond(|_| None);
+    failed(chain.download(&nothing, "copy", &anchor), "404");
+    assert!(!staging.exists());
+    fs::create_dir(&staging).unwrap();
+    fs::set_permissions(&staging, private.clone()).unwrap();
+
+    // Starting over on request.
+    fs::write(staging.join("lock"), LOCK_TEXT).unwrap();
+    fs::create_dir_all(staging.join("archive")).unwrap();
+    fs::write(staging.join("manifest"), "ab".repeat(32)).unwrap();
+    let args = [&anchor[..], &["--discard-partial"]].concat();
+    succeeded(chain.download(&server, "copy", &args));
+}
+
+/// CRC32C, which guards the history files against accidents but not against attackers.
+fn crc(data: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for b in data {
+        c ^= *b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                (c >> 1) ^ 0x82F6_3B78
+            } else {
+                c >> 1
+            };
+        }
+    }
+    !c
+}
+
+type Row = (Vec<u8>, Vec<u8>);
+
+/// Move the rows of `table` from the manifest to a crafted SST: `change` picks the rows, in any
+/// order, and how often the sparse index names the one data block.
+fn craft(dir: &Path, table: usize, change: impl FnOnce(Vec<Row>) -> (Vec<Row>, usize)) {
+    let path = dir.join("chain_history/manifest.bin");
+    let raw = fs::read(&path).unwrap();
+    let body = &raw[..raw.len() - 4];
+    assert_eq!(crc(body).to_le_bytes(), raw[raw.len() - 4..]);
+    let u32_at = |at: usize| u32::from_le_bytes(body[at..at + 4].try_into().unwrap());
+    let u64_at = |at: usize| u64::from_le_bytes(body[at..at + 8].try_into().unwrap());
+    let id = u64_at(32);
+    let mut at = 40;
+    let mut start = at;
+    let mut rows = Vec::new();
+    for current in 0..=table {
+        start = at;
+        rows.clear();
+        let count = u64_at(at);
+        assert_eq!(
+            (u32_at(at + 8), u32_at(at + 12)),
+            (0, 0),
+            "table {current} has runs"
+        );
+        at += 16;
+        for _ in 0..count {
+            let klen = u32_at(at) as usize;
+            let key = body[at + 4..at + 4 + klen].to_vec();
+            at += 4 + klen;
+            let len = match body[at] {
+                1 => 5 + u32_at(at + 1) as usize,
+                2 => 21,
+                _ => 1,
+            };
+            rows.push((key, body[at..at + len].to_vec()));
+            at += len;
+        }
+    }
+    let (rows, repeats) = change(rows);
+    let mut block = Vec::new();
+    let mut extents = std::collections::BTreeMap::<u32, u64>::new();
+    for (key, entry) in &rows {
+        block.extend((key.len() as u32).to_le_bytes());
+        block.extend(key);
+        block.extend(entry);
+        if entry[0] == 2 {
+            let seg = u32::from_le_bytes(entry[1..5].try_into().unwrap());
+            let end = u64::from_le_bytes(entry[5..13].try_into().unwrap())
+                + u32::from_le_bytes(entry[13..17].try_into().unwrap()) as u64;
+            let slot = extents.entry(seg).or_default();
+            *slot = end.max(*slot);
+        }
+    }
+    block.extend(crc(&block).to_le_bytes());
+    let mut file = block.clone();
+    let end = file.len() as u64;
+    let min = rows.iter().map(|r| &r.0).min().unwrap().clone();
+    let max = rows.iter().map(|r| &r.0).max().unwrap().clone();
+    let mut index = Vec::new();
+    for _ in 0..repeats {
+        index.extend((min.len() as u32).to_le_bytes());
+        index.extend(&min);
+        index.extend(0u64.to_le_bytes());
+        index.extend((block.len() as u32).to_le_bytes());
+    }
+    index.extend(crc(&index).to_le_bytes());
+    file.extend(&index);
+    let mut footer = Vec::new();
+    footer.extend(b"EDBI");
+    footer.extend(2u32.to_le_bytes());
+    footer.extend(id.to_le_bytes());
+    footer.extend((table as u32).to_le_bytes());
+    footer.extend(0u32.to_le_bytes());
+    footer.extend((rows.len() as u64).to_le_bytes());
+    footer.extend(end.to_le_bytes());
+    footer.extend(end.to_le_bytes());
+    footer.extend(0u32.to_le_bytes());
+    footer.extend(0u32.to_le_bytes());
+    footer.extend(end.to_le_bytes());
+    footer.extend((index.len() as u32).to_le_bytes());
+    footer.extend((repeats as u32).to_le_bytes());
+    footer.extend(0u32.to_le_bytes());
+    let footer_crc = crc(&footer);
+    footer.extend(footer_crc.to_le_bytes());
+    assert_eq!(footer.len(), 80);
+    file.extend(&footer);
+    fs::write(dir.join(format!("chain_history/idx-{id:06}.sst")), &file).unwrap();
+
+    let mut out = body[..32].to_vec();
+    out.extend((id + 1).to_le_bytes());
+    out.extend(&body[40..start]);
+    out.extend(0u64.to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    out.extend(1u32.to_le_bytes());
+    out.extend([0u8, 0, 0]);
+    out.extend(0u32.to_le_bytes());
+    out.extend(1u32.to_le_bytes());
+    out.extend(id.to_le_bytes());
+    out.push(table as u8);
+    out.extend((file.len() as u64).to_le_bytes());
+    out.extend(footer_crc.to_le_bytes());
+    out.extend((rows.len() as u64).to_le_bytes());
+    out.push(0);
+    for key in [&min, &max] {
+        out.extend((key.len() as u32).to_le_bytes());
+        out.extend(key);
+    }
+    out.extend((extents.len() as u32).to_le_bytes());
+    for (seg, end) in extents {
+        out.extend(seg.to_le_bytes());
+        out.extend(end.to_le_bytes());
+    }
+    out.extend(&body[at..]);
+    out.extend(crc(&out).to_le_bytes());
+    fs::write(path, out).unwrap();
+}
+
+/// Table numbers in the history files.
+const HEADER_ROWS: usize = 0;
+const CANONICAL_ROWS: usize = 3;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crafted_index_files_are_refused() {
+    let chain = Fixture::new(TAIL + 1).await;
+    let trusted = format!("{:#x}", chain.head().hash());
+    let anchor = ["--block-hash", trusted.as_str()];
+    let compact = |dir: &Path| {
+        use ethrex_storage::{
+            api::StorageBackend, backend::pure_rust_history::EthrexDbChainHistory,
+        };
+        let history = EthrexDbChainHistory::open(dir, 1024 * 1024).unwrap();
+        history.flush().unwrap();
+    };
+    // The crafting works: the same rows in a new file are accepted.
+    let server = chain
+        .forge("moved", async |dir| {
+            compact(&dir);
+            craft(&dir, HEADER_ROWS, |rows| (rows, 1));
+        })
+        .await;
+    succeeded(chain.download(&server, "from-moved", &anchor));
+
+    // Leave out one header and repeat another, so that their number is right.
+    let missing = chain.blocks[19].hash().encode_to_vec();
+    let twice = chain.blocks[9].hash().encode_to_vec();
+    // Repeated rows can be apart or side by side. Without any, the count is what is wrong.
+    for (name, copies, apart) in [
+        ("hidden-apart", 2, true),
+        ("hidden-beside", 2, false),
+        ("missing", 1, false),
+    ] {
+        let server = chain
+            .forge(name, async |dir| {
+                compact(&dir);
+                craft(&dir, HEADER_ROWS, |rows| {
+                    let mut out = Vec::new();
+                    for row in rows {
+                        if row.0 == missing {
+                            continue;
+                        }
+                        out.push(row.clone());
+                        if copies == 2 && row.0 == twice {
+                            if apart {
+                                let filler = [&twice[..], &[0]].concat();
+                                out.push((filler, vec![1, 1, 0, 0, 0, 0x80]));
+                            }
+                            out.push(row);
+                        }
+                    }
+                    (out, 1)
+                });
+            })
+            .await;
+        let reason = if copies == 2 {
+            "are repeated or out of order"
+        } else {
+            "only 39 of 40 headers"
+        };
+        failed(
+            chain.download(&server, &format!("from-{name}"), &anchor),
+            reason,
+        );
+    }
+
+    // Name the same rows over and over, for a small file that never seems to end.
+    let server = chain
+        .forge("endless", async |dir| {
+            compact(&dir);
+            craft(&dir, CANONICAL_ROWS, |rows| {
+                // One scan reads all numbers that agree in the lowest byte.
+                let row = |n: u64| ((7 + 256 * n).to_le_bytes().to_vec(), rows[0].1.clone());
+                ((0..1_000).map(row).collect(), 100_000)
+            });
+        })
+        .await;
+    let started = Instant::now();
+    failed(
+        chain.download(&server, "from-endless", &anchor),
+        "is repeated, out of order or oversized",
+    );
+    assert!(started.elapsed() < Duration::from_secs(20));
+
+    // The same with deleted rows, which readers drop before anyone sees them, and one block of
+    // rows that is far larger than any the node writes.
+    let server = chain
+        .forge("deleted", async |dir| {
+            compact(&dir);
+            craft(&dir, CANONICAL_ROWS, |mut rows| {
+                let first = rows[0].0.clone();
+                rows.insert(0, (first, vec![3]));
+                (rows, 1)
+            });
+        })
+        .await;
+    failed(
+        chain.download(&server, "from-deleted", &anchor),
+        "are repeated or out of order",
+    );
+    let server = chain
+        .forge("large", async |dir| {
+            compact(&dir);
+            craft(&dir, CANONICAL_ROWS, |rows| {
+                let row = |n: u64| ((7 + 256 * n).to_le_bytes().to_vec(), rows[0].1.clone());
+                let mut rows: Vec<_> = (0..40_000).map(row).collect();
+                rows.sort();
+                (rows, 1)
+            });
+        })
+        .await;
+    failed(
+        chain.download(&server, "from-large", &anchor),
+        "is repeated, out of order or oversized",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_faults_do_not_condemn_a_snapshot() {
+    let chain = Fixture::new(TAIL + 1).await;
+    let trusted = format!("{:#x}", chain.head().hash());
+    let anchor = ["--block-hash", trusted.as_str()];
+    let common = ["--network", "genesis.json", "--max-age-days", "100000"];
+    let server = chain.forge("honest", async |_| {}).await;
+
+    // A setting that would put the bytecode elsewhere.
+    let args = [&["download", &server, "copy"][..], &common, &anchor].concat();
+    let slab = [("ETHREXDB_CODE_SLAB_PATH", "/tmp/elsewhere.code")];
+    failed(chain.run(&args, &slab), "unset ETHREXDB_CODE_SLAB_PATH");
+    assert!(!chain.path(".ethrex-clone-download-copy").exists());
+
+    succeeded(chain.run(&args, &[]));
+
+    // Networks have names, and the snapshot has to be for the one asked for.
+    let named = |name| {
+        let args = ["download", &server, "named", "--network", name];
+        chain.run(&[&args[..], &common[2..], &anchor].concat(), &[])
+    };
+    failed(named("mainnet"), "for another block, chain or format");
+    failed(named("no-such-network"), "--network");
+
+    // The epoch that the node would use is recorded.
+    let args = [&["download", &server, "epoch"][..], &common, &anchor].concat();
+    succeeded(chain.run(&args, &[("ETHREX_DATA_EPOCH", "e1")]));
+    let record = read_storage_meta_checked(&chain.path("epoch"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.data_epoch.as_deref(), Some("e1"));
+
+    // A problem with the local files stops the client, and the next run carries on.
+    let staging = chain.path(".ethrex-clone-download-local");
+    let args = [&["download", &server, "local"][..], &common, &anchor].concat();
+    fs::create_dir(&staging).unwrap();
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(staging.join("lock"), LOCK_TEXT).unwrap();
+    fs::create_dir(staging.join("build")).unwrap();
+    fs::write(staging.join("build/file"), "").unwrap();
+    fs::set_permissions(staging.join("build"), fs::Permissions::from_mode(0o500)).unwrap();
+    failed(chain.run(&args, &[]), "Permission denied");
+    fs::set_permissions(staging.join("build"), fs::Permissions::from_mode(0o700)).unwrap();
+    let output = chain.run(&args, &[]);
+    assert!(!staging.exists(), "{}", text(&output));
+    succeeded(output);
+
+    // Damage that came with the snapshot is its own fault, and does not trap the client.
+    let bad = chain
+        .forge("damaged", async |dir| {
+            let mut data = fs::read(dir.join("ethrexdb.code")).unwrap();
+            data[0] ^= 1;
+            fs::write(dir.join("ethrexdb.code"), data).unwrap();
+        })
+        .await;
+    failed(chain.download(&bad, "damaged-copy", &anchor), "is invalid");
+    succeeded(chain.download(&server, "damaged-copy", &anchor));
+
+    // Text from the host cannot control the terminal.
+    let escape =
+        respond(|_| Some(br#"{"version":1,"snapshots":[],"\u001b[2Jclone: done":1}"#.to_vec()));
+    let output = chain.download(&escape, "escape", &anchor);
+    failed(output.clone(), "malformed snapshot index");
+    assert!(!text(&output).contains("\u{1b}[2J"));
+
+    // A proxy never sees requests that stay on this machine.
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = seen.clone();
+    let proxy = respond(move |_| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        None
+    });
+    let node = beacon(chain.genesis.timestamp, &chain.blocks);
+    let trust = ["--beacon-url", node.as_str()];
+    let args = [&["download", &server, "proxied"][..], &common, &trust].concat();
+    succeeded(chain.run(&args, &[("http_proxy", &proxy), ("all_proxy", &proxy)]));
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// Example key of RFC 8410, section 10.3.
+const SIGNING_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC
+-----END PRIVATE KEY-----
+";
+const TRUSTED_KEY: &str = "19bf44096984cdfe8541bac167dc3b96c85086aa30b6b6cb0c5c38ad703166e1";
+
+/// Sign the snapshot that `forge` published as `name`, as a publisher whose checks failed would.
+fn sign(chain: &Fixture, name: &str, history_from: u64) {
+    sign_as(chain, name, |statement| {
+        statement["history_from"] = history_from.into();
+    });
+}
+
+fn sign_as(chain: &Fixture, name: &str, change: impl FnOnce(&mut serde_json::Value)) {
+    let objects = chain.path(&format!("{name}-objects"));
+    let index = fs::read(objects.join("index.json")).unwrap();
+    let index: serde_json::Value = serde_json::from_slice(&index).unwrap();
+    let manifest = index["snapshots"][0]["manifest"].as_str().unwrap();
+    let seed = "d4ee72dbf913584ad5b6d8f1f769f8ad3afe7c28cbf1d4fbe097a88f44755842";
+    let seed = hex::decode(seed).unwrap();
+    let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+    let mut statement = serde_json::json!({
+        "manifest": manifest, "history_from": 0, "chain_config": chain.genesis.config,
+        "data_epoch": COMPILED_DATA_EPOCH,
+    });
+    change(&mut statement);
+    let signature = key.sign(format!("ethrex clone snapshot v2\n{statement}").as_bytes());
+    let path = objects.join(format!("{manifest}.sig"));
+    fs::write(path, format!("{}\n{statement}\n", hex::encode(signature))).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_snapshots_are_used_as_they_are() {
+    let chain = Fixture::new(TIP).await;
+    let head = format!("{:#x}", chain.head().hash());
+    fs::write(chain.path("key.pem"), SIGNING_KEY).unwrap();
+    let pack = |extra: &[&str]| {
+        let args = [&["pack-dir", "source", "objects", "--index"], extra].concat();
+        chain.run(&args, &[])
+    };
+    fs::set_permissions(chain.path("key.pem"), fs::Permissions::from_mode(0o644)).unwrap();
+    failed(pack(&["--signing-key", "key.pem"]), "chmod 600");
+    assert!(!chain.path("objects").exists());
+    fs::set_permissions(chain.path("key.pem"), fs::Permissions::from_mode(0o600)).unwrap();
+
+    // What a node writes that was started with an explicit storage backend.
+    let record = serde_json::json!({
+        "backend": "ethrexdb-pure", "data_epoch": null, "sync_mode": "snap",
+        "chain_id": chain.genesis.config.chain_id,
+        "genesis_hash": format!("{:#x}", chain.genesis.get_block().hash()),
+    });
+    let path = chain.path("source/ethrex_storage_meta.json");
+    fs::write(path, record.to_string()).unwrap();
+
+    // Without a signature by that key there is no silent return to the slow way.
+    let packed = pack(&[]);
+    assert!(packed.status.success(), "{}", text(&packed));
+    let server = serve(chain.path("objects"));
+    let anchor = ["--block-hash", head.as_str()];
+    let trusted = [&anchor[..], &["--trusted-key", TRUSTED_KEY]].concat();
+    fs::create_dir(chain.path("node")).unwrap();
+    let copy = "node/chain-1729";
+    failed(chain.download(&server, copy, &trusted), "no signature");
+    let packed = pack(&["--signing-key", "key.pem"]);
+    assert!(packed.status.success(), "{}", text(&packed));
+    assert!(text(&packed).contains(TRUSTED_KEY));
+    let other = "11".repeat(32);
+    let wrong = [&anchor[..], &["--trusted-key", &other]].concat();
+    failed(chain.download(&server, copy, &wrong), "not signed with");
+    // The signature does not replace the finalized block.
+    let elsewhere = format!("{:#x}", chain.blocks[5].hash());
+    let wrong = ["--block-hash", &elsewhere, "--trusted-key", TRUSTED_KEY];
+    failed(
+        chain.download(&server, copy, &wrong),
+        "not the block given with --block-hash",
+    );
+    assert_eq!(fs::read_dir(chain.path("node")).unwrap().count(), 0);
+
+    // An earlier attempt was cut short and left more than the snapshot has.
+    let manifest = String::from_utf8(packed.stdout.clone()).unwrap();
+    let staging = chain.path("node/.ethrex-clone-download-chain-1729");
+    let stray = staging.join("archive/chain_history/seg-009999.dat");
+    fs::create_dir_all(stray.parent().unwrap()).unwrap();
+    fs::write(&stray, b"stray").unwrap();
+    fs::write(staging.join("lock"), LOCK_TEXT).unwrap();
+    fs::write(staging.join("archive/ethrex_storage_meta.json"), b"{}").unwrap();
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(staging.join("manifest"), manifest.trim()).unwrap();
+
+    let result = succeeded(chain.download(&server, copy, &trusted));
+    assert_eq!(result["block_number"], SNAPSHOT);
+    assert_eq!(result["history_from"], 0);
+    assert!(!staging.exists());
+    let datadir = chain.path(copy);
+    let mode = fs::metadata(&datadir).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    let contents = |dir: &Path| -> Vec<_> {
+        tree(dir)
+            .into_iter()
+            .map(|(path, data)| (path.strip_prefix(dir).unwrap().to_owned(), data))
+            .filter(|(path, _)| {
+                let name = path.to_str().unwrap();
+                let history = name.starts_with("chain_history/") && !name.ends_with(".tmp");
+                history || ["ethrexdb.code", "metadata.json"].contains(&name)
+            })
+            .collect()
+    };
+    let (copied, original) = (contents(&datadir), contents(&chain.path("source")));
+    let names = |files: &[(PathBuf, Vec<u8>)]| -> Vec<_> {
+        files.iter().map(|(path, _)| path.clone()).collect()
+    };
+    assert_eq!(names(&copied), names(&original));
+    assert!(copied == original, "history or bytecode differ");
+    let record = read_storage_meta_checked(&datadir).unwrap().unwrap();
+    assert_eq!(record.sync_mode.as_deref(), Some("snap"));
+    // As it was, and the node keeps it.
+    assert_eq!(record.data_epoch, None);
+    catch_up(&chain).await;
+    let record = read_storage_meta_checked(&datadir).unwrap().unwrap();
+    assert_eq!(record.data_epoch, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signature_does_not_replace_the_state_root() {
+    let chain = Fixture::new(TAIL + 1).await;
+    let head = chain.head();
+    let hash = format!("{:#x}", head.hash());
+    let trusted = ["--block-hash", &hash, "--trusted-key", TRUSTED_KEY];
+    let server = chain.forge("honest", async |_| {}).await;
+    sign(&chain, "honest", 7);
+    let deep = [&trusted[..], &["--deep-verify"]].concat();
+    succeeded(chain.download(&server, "from-deep", &deep));
+    let result = succeeded(chain.download(&server, "from-honest", &trusted));
+    let record = read_storage_meta_checked(&chain.path("from-honest"));
+    let epoch = record.unwrap().unwrap().data_epoch;
+    assert_eq!(epoch.as_deref(), Some(COMPILED_DATA_EPOCH));
+    // As signed, whatever the files say.
+    assert_eq!(result["history_from"], 7);
+    let wanted = [&trusted[..], &["--require-history-from", "6"]].concat();
+    failed(
+        chain.download(&server, "from-later", &wanted),
+        "from block 7 on, not from 6",
+    );
+
+    let server = chain
+        .forge("state", async |dir| {
+            let path = dir.join("ethrexdb.dat");
+            fs::remove_file(&path).unwrap();
+            forge_state(&path, head);
+        })
+        .await;
+    sign(&chain, "state", 0);
+    let output = chain.download(&server, "from-state", &trusted);
+    assert!(text(&output).contains("is invalid"), "{}", text(&output));
+    failed(output, "state root");
+    assert!(!chain.path("from-state").exists());
+
+    // Nor is a wrong hash next to right accounts, which only spoils the roots of later blocks.
+    let server = chain
+        .forge("hashes", async |dir| forge_hash(&dir.join("ethrexdb.dat")))
+        .await;
+    sign(&chain, "hashes", 0);
+    let output = chain.download(&server, "from-hashes", &deep);
+    assert!(text(&output).contains("is invalid"), "{}", text(&output));
+    failed(output, "wrong state data");
+    assert!(!chain.path("from-hashes").exists());
+    copy_tree(&chain.path("source"), &chain.path("spoiled"));
+    forge_hash(&chain.path("spoiled/ethrexdb.dat"));
+    let output = chain.run(&["pack-dir", "spoiled", "spoiled-objects"], &[]);
+    failed(output, "wrong state data");
+
+    // An unfinished rewind must not reach the new node either.
+    let server = chain
+        .forge("rewind", async |dir| {
+            let store = Store::new(dir, EngineType::EthrexDbPureRust).unwrap();
+            let header = chain.head().header.clone();
+            store.begin_l2_rewind(1, &header).unwrap();
+            store.shutdown().await.unwrap();
+        })
+        .await;
+    sign(&chain, "rewind", 0);
+    failed(
+        chain.download(&server, "from-rewind", &trusted),
+        "unfinished L2 rewind",
+    );
+    assert!(!chain.path("from-rewind").exists());
+}
+
+/// A wrong receipt is not something to sign.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_checked_history_is_signed() {
+    let chain = Fixture::new(TAIL + 1).await;
+    fs::write(chain.path("key.pem"), SIGNING_KEY).unwrap();
+    fs::set_permissions(chain.path("key.pem"), fs::Permissions::from_mode(0o600)).unwrap();
+    let damage = async |number: usize| {
+        let store = Store::new(chain.path("source"), EngineType::EthrexDbPureRust).unwrap();
+        let hash = chain.blocks[number - 1].hash();
+        let mut receipts = store.get_receipts_for_block(&hash).await.unwrap();
+        receipts[0].cumulative_gas_used += 1;
+        store.add_receipts(hash, receipts).await.unwrap();
+        store.shutdown().await.unwrap();
+    };
+    let signatures = |objects: &str| {
+        let files = fs::read_dir(chain.path(objects)).unwrap();
+        let names = files.map(|file| file.unwrap().path());
+        let found: Vec<_> = names
+            .filter(|path| path.extension().is_some_and(|end| end == "sig"))
+            .collect();
+        found
+    };
+    damage(30).await;
+    let args = ["--signing-key", "key.pem"];
+    let packed = chain.run(&[&["pack-dir", "source", "old"], &args[..]].concat(), &[]);
+    assert!(packed.status.success(), "{}", text(&packed));
+    let signature = fs::read_to_string(&signatures("old")[0]).unwrap();
+    let statement: serde_json::Value =
+        serde_json::from_str(signature.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(statement["history_from"], 31);
+    assert_eq!(statement["data_epoch"], serde_json::Value::Null);
+
+    damage(SNAPSHOT).await;
+    failed(
+        chain.run(&[&["pack-dir", "source", "new"], &args[..]].concat(), &[]),
+        "clients need the body and receipts",
+    );
+    assert!(signatures("new").is_empty());
+}
+
+/// A publisher can make mistakes, hold damaged files, or lose the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_files_are_checked_all_the_same() {
+    let chain = Fixture::new(TAIL + 1).await;
+    let hash = format!("{:#x}", chain.head().hash());
+    let trusted = ["--block-hash", &hash, "--trusted-key", TRUSTED_KEY];
+    let open = |dir: PathBuf| Store::new(dir, EngineType::EthrexDbPureRust).unwrap();
+    // Only what surely contradicts the block is deleted.
+    let refused = |server: &str, name: &str, reason: &str, sure: bool| {
+        sign(&chain, name, 0);
+        let destination = format!("from-{name}");
+        let output = chain.download(server, &destination, &trusted);
+        assert!(text(&output).contains(reason), "{name}: {}", text(&output));
+        failed(output, if sure { "is invalid" } else { "was kept" });
+        assert!(!chain.path(&destination).exists());
+        let archive = format!(".ethrex-clone-download-{destination}/archive");
+        assert_eq!(chain.path(&archive).exists(), !sure);
+    };
+
+    // A page that nobody owns. The accounts and slots are all right.
+    let server = chain
+        .forge("allocator", async |dir| {
+            let path = dir.join("ethrexdb.dat");
+            let mut file = fs::read(&path).unwrap();
+            file.resize(file.len() + ethrexdb::PAGE_SIZE, 0);
+            fs::write(&path, file).unwrap();
+            let pages = fs::metadata(&path).unwrap().len() / ethrexdb::PAGE_SIZE as u64;
+            forge_roots(&path, |root| {
+                assert!(root.next_id < pages);
+                root.next_id = pages;
+            });
+        })
+        .await;
+    refused(&server, "allocator", "leaked/unaccounted page", false);
+
+    let server = chain
+        .forge("code", async |dir| {
+            let path = dir.join("ethrexdb.code");
+            let mut file = fs::read(&path).unwrap();
+            let last = file.iter().rposition(|byte| *byte != 0).unwrap();
+            file[last] ^= 1;
+            fs::write(path, file).unwrap();
+        })
+        .await;
+    refused(&server, "code", "odeSlab", false);
+
+    let server = chain
+        .forge("header", async |dir| {
+            let store = open(dir);
+            let mut header = chain.blocks[20].header.clone();
+            header.gas_used += 1;
+            store
+                .add_block_header(chain.blocks[20].hash(), header)
+                .await
+                .unwrap();
+            store.shutdown().await.unwrap();
+        })
+        .await;
+    refused(&server, "header", "headers lead from genesis", false);
+
+    let server = chain
+        .forge("receipt", async |dir| {
+            let store = open(dir);
+            let hash = chain.blocks[29].hash();
+            let mut receipts = store.get_receipts_for_block(&hash).await.unwrap();
+            receipts[0].cumulative_gas_used += 1;
+            store.add_receipts(hash, receipts).await.unwrap();
+            store.shutdown().await.unwrap();
+        })
+        .await;
+    refused(&server, "receipt", "it is good from 31 only", true);
+
+    // What cannot fit this node is refused before the download.
+    let server = chain.forge("other", async |_| {}).await;
+    let early = |reason: &str| {
+        failed(chain.download(&server, "from-other", &trusted), reason);
+        assert!(!chain.path(".ethrex-clone-download-from-other").exists());
+    };
+    sign_as(&chain, "other", |statement| {
+        statement["chain_config"]["pragueTime"] = 9_999_999_999u64.into();
+    });
+    early("another chain configuration");
+    sign_as(&chain, "other", |statement| {
+        statement["data_epoch"] = "older".into();
+    });
+    early("data epoch");
+    // No epoch is fine, unless the node's settings ask for one.
+    sign_as(&chain, "other", |statement| {
+        statement["data_epoch"] = serde_json::Value::Null;
+    });
+    let args = [
+        &[
+            "download",
+            &server,
+            "from-other",
+            "--network",
+            "genesis.json",
+        ][..],
+        &["--max-age-days", "100000"],
+        &trusted,
+    ]
+    .concat();
+    let output = chain.run(&args, &[("ETHREX_DATA_EPOCH", COMPILED_DATA_EPOCH)]);
+    failed(output, "data epoch");
+    assert!(!chain.path(".ethrex-clone-download-from-other").exists());
+
+    // The settings file counts as well, and the environment comes first, as for the node.
+    fs::write(
+        chain.path("ethrex.toml"),
+        "[storage.self_heal]\ndata_epoch = \"from-file\"\n",
+    )
+    .unwrap();
+    let with_file = |args: &[&str], epoch: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ethrex"));
+        command
+            .current_dir(chain.tmp.path())
+            .env_clear()
+            .env("HOME", chain.tmp.path())
+            .env("ETHREXDB_IO_BACKEND", "posix")
+            .args(["--config", "ethrex.toml", "clone"])
+            .args(args);
+        if let Some(epoch) = epoch {
+            command.env("ETHREX_DATA_EPOCH", epoch);
+        }
+        command.output().unwrap()
+    };
+    failed(with_file(&args, None), "this node uses Some(\"from-file\")");
+    let output = with_file(&args, Some("from-env"));
+    failed(output, "this node uses Some(\"from-env\")");
+    let common = &args[3..args.len() - 2];
+    for (name, epoch) in [("from-file", None), ("from-env", Some("from-env"))] {
+        let rebuild = [&["download", &server, name], common].concat();
+        succeeded(with_file(&rebuild, epoch));
+        let record = read_storage_meta_checked(&chain.path(name))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.data_epoch.as_deref(), Some(name));
+    }
+    sign_as(&chain, "other", |statement| {
+        statement["data_epoch"] = "from-file".into();
+    });
+    succeeded(with_file(&args, None));
+    fs::remove_dir_all(chain.path("from-other")).unwrap();
+    sign(&chain, "other", SNAPSHOT as u64 + 1);
+    early("checked no history");
+}
+
+/// Too few file handles look like damaged files. The download must survive that at any point.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lack_of_file_handles_keeps_a_signed_download() {
+    let chain = Fixture::new(TAIL + 1).await;
+    let hash = format!("{:#x}", chain.head().hash());
+    let server = chain.forge("honest", async |_| {}).await;
+    sign(&chain, "honest", 0);
+    let staging = chain.path(".ethrex-clone-download-copy");
+    let mut failed_checks = 0;
+    for limit in (12..1_024).step_by(4) {
+        let output = Command::new("bash")
+            .args(["-c", "ulimit -n $0 && exec \"$@\"", &limit.to_string()])
+            .args([env!("CARGO_BIN_EXE_ethrex"), "clone", "download", &server])
+            .args(["copy", "--network", "genesis.json", "--jobs", "1"])
+            .args(["--max-age-days", "100000", "--block-hash", &hash])
+            .args(["--trusted-key", TRUSTED_KEY])
+            .current_dir(chain.tmp.path())
+            .env("ETHREXDB_IO_BACKEND", "posix")
+            .output()
+            .unwrap();
+        if output.status.success() {
+            assert!(failed_checks > 0, "no limit made the checks fail");
+            return;
+        }
+        let text = text(&output);
+        assert!(!text.contains("is invalid"), "limit {limit}: {text}");
+        assert!(!staging.join("rejected").exists(), "limit {limit}");
+        failed_checks += usize::from(text.contains("but checking them failed"));
+    }
+    panic!("the download never succeeded");
+}

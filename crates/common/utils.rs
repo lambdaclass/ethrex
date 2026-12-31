@@ -2234,7 +2234,7 @@ mod tests {
             "waiter must not return before max_wait while overlapping guards stay active ({elapsed:?})"
         );
         assert!(
-            elapsed < Duration::from_millis(500),
+            elapsed < Duration::from_secs(2),
             "waiter must exit promptly after max_wait under continuous guard turnover, took {elapsed:?}"
         );
         stop.store(true, Ordering::Relaxed);

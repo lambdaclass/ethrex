@@ -14,6 +14,7 @@ pub mod legacy_datadir;
 pub mod old_headers;
 #[cfg(feature = "partial")]
 pub mod partial;
+#[cfg(feature = "ethrexdb")]
 pub mod pgo_train;
 pub mod utils;
 

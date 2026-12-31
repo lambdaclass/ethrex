@@ -427,6 +427,8 @@ impl CLI {
         match &cli.command {
             #[cfg(feature = "fork")]
             Some(Subcommand::Fork(_)) => {}
+            #[cfg(feature = "ethrexdb")]
+            Some(Subcommand::Clone(_)) => {}
             #[cfg(feature = "partial")]
             Some(Subcommand::PartialStatefulNode(psn_cmd)) => {
                 validate_effective_options(&psn_cmd.opts)?;
@@ -1305,6 +1307,7 @@ If a block of a file fails, the head usually stays where it was. A file that ext
         )]
         with_bal: Option<String>,
     },
+    #[cfg(feature = "ethrexdb")]
     #[command(
         name = "pgo-train",
         hide = true,
@@ -1512,6 +1515,9 @@ If a block of a file fails, the head usually stays where it was. A file that ext
         about = "Zero-copy, cryptographically verified Ethereum fork & local simulator (drop-in Anvil replacement)"
     )]
     Fork(crate::fork::ForkCommand),
+    /// Pack, verify or restore an offline EthrexDB snapshot.
+    #[cfg(feature = "ethrexdb")]
+    Clone(ethrex_clone::CloneCommand),
     #[cfg(feature = "partial")]
     #[command(
         name = "partial-stateful-node",
@@ -1521,8 +1527,56 @@ If a block of a file fails, the head usually stays where it was. A file that ext
     PartialStatefulNode(crate::partial::PartialCommand),
 }
 
+/// Run `ethrex clone` with this binary's networks and the data epoch that a new node with these
+/// settings would get.
+#[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+pub fn run_clone(
+    command: ethrex_clone::CloneCommand,
+    self_heal: &crate::config::SelfHealConfig,
+) -> eyre::Result<()> {
+    use crate::labs_self_heal::{
+        requested_data_epoch_from_env_or_config, resolve_l1_storage_policy_with_config,
+    };
+    let (policy_config, epoch_config) = (self_heal.clone(), self_heal.clone());
+    let host = ethrex_clone::Host {
+        network: |name| {
+            let network = Network::from(name);
+            Ok((network.get_genesis()?, network.datadir_suffix()))
+        },
+        data_epoch: Box::new(move |datadir| {
+            let mode = SyncMode::Snap;
+            let policy = resolve_l1_storage_policy_with_config(
+                datadir,
+                false,
+                None,
+                &mode,
+                false,
+                &policy_config,
+            )?;
+            Ok(policy.data_epoch)
+        }),
+        requested_epoch: Box::new(move || {
+            Ok(requested_data_epoch_from_env_or_config(&epoch_config)?)
+        }),
+    };
+    command.run_with(host).map_err(|err| eyre::eyre!("{err:#}"))
+}
+
+/// Other systems have only the commands that need neither.
+#[cfg(all(feature = "ethrexdb", not(target_os = "linux")))]
+pub fn run_clone(
+    command: ethrex_clone::CloneCommand,
+    _self_heal: &crate::config::SelfHealConfig,
+) -> eyre::Result<()> {
+    command.run().map_err(|err| eyre::eyre!("{err:#}"))
+}
+
 impl Subcommand {
     pub async fn run(self, opts: &Options) -> eyre::Result<()> {
+        #[cfg(feature = "ethrexdb")]
+        if let Self::Clone(command) = self {
+            return run_clone(command, &opts.self_heal_config);
+        }
         let network = get_network(opts);
         // For subcommands that touch a network-suffixed datadir, parse and validate `genesis`
         // ONCE up front and derive `effective_datadir` strictly from that validated object BEFORE
@@ -1971,6 +2025,7 @@ impl Subcommand {
                 )
                 .await?;
             }
+            #[cfg(feature = "ethrexdb")]
             Subcommand::PgoTrain { dir, chain, phase } => {
                 let genesis = network.get_genesis()?;
                 crate::pgo_train::run_pgo_train(&dir, &chain, genesis, phase).await?;
@@ -2071,6 +2126,8 @@ impl Subcommand {
             Subcommand::L2(command) => command.run(opts.storage_backend).await?,
             #[cfg(feature = "fork")]
             Subcommand::Fork(command) => command.run().await?,
+            #[cfg(feature = "ethrexdb")]
+            Subcommand::Clone(_) => unreachable!("handled before tracing/datadir init"),
             #[cfg(feature = "partial")]
             Subcommand::PartialStatefulNode(command) => command.run().await?,
         }
@@ -2735,6 +2792,14 @@ pub async fn check_db(
         }
         return Err(eyre::eyre!("no ethrex database found at {datadir:?}"));
     }
+    #[cfg(not(feature = "ethrexdb"))]
+    {
+        let _ = opts;
+        Err(eyre::eyre!(
+            "check-db needs a binary built with the `ethrexdb` feature"
+        ))
+    }
+    #[cfg(feature = "ethrexdb")]
     {
         info!("Checking database at {datadir:?} (read-only)");
         let path = datadir.to_path_buf();

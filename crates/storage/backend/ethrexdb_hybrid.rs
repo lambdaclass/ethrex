@@ -6960,12 +6960,33 @@ impl EthrexDbHybridBackend<HistorySnapshot> {
             if non_empty { Some(candidate) } else { None }
         };
 
+        // Routine Fork and RPC mounts must not hash the entire slab. The
+        // attached index supplies cheap extent/count checks. Snapshot capture
+        // additionally authenticates the persisted digest under this same lock.
+        let (floor_bytes, floor_codes, floor_digest) = history
+            .begin_read()?
+            .get(MISC_VALUES, CODE_SLAB_FLOOR_META_KEY)?
+            .map(|raw| decode_code_slab_floor(&raw))
+            .transpose()?
+            .unwrap_or_default();
+        if resolved_code_path.is_none() && (floor_bytes != 0 || floor_codes != 0) {
+            return Err(StoreError::Custom(
+                "missing CodeSlab required by durable floor".into(),
+            ));
+        }
+
         let mut code_slab_enabled = false;
         let mut code_slab_path = None;
         if let Some(slab_path) = resolved_code_path {
             let stats = state_store
                 .attach_code_slab_read_only(&slab_path, DEFAULT_CODE_SLAB_CACHE_BYTES)
                 .map_err(map_db_err)?;
+            if stats.data_bytes < floor_bytes || stats.num_codes < floor_codes {
+                return Err(StoreError::Custom(format!(
+                    "CodeSlab below durable floor: {} bytes / {} codes, expected at least {floor_bytes} bytes / {floor_codes} codes",
+                    stats.data_bytes, stats.num_codes
+                )));
+            }
             if stats.truncated_tail_bytes > 0 {
                 return Err(StoreError::Custom(format!(
                     "EthrexDB CodeSlab {} has {} truncated tail bytes (persisted={}); start and cleanly shut down the node to recover before mounting read-only",
@@ -7025,7 +7046,11 @@ impl EthrexDbHybridBackend<HistorySnapshot> {
             code_slab_op_path: code_slab_path.clone(),
             code_slab_ro_file: None,
             code_slab_write_lock: Arc::new(std::sync::RwLock::new(())),
-            persisted_code_slab_floor: Mutex::new((0, 0, [0u8; 32])),
+            persisted_code_slab_floor: Mutex::new((
+                floor_bytes,
+                floor_codes,
+                floor_digest.unwrap_or_default(),
+            )),
             confirmed_flushed_code_slab: Arc::new(Mutex::new((0, 0, [0u8; 32]))),
             unconfirmed_code_bytes: Default::default(),
             code_slab_path,
@@ -11857,6 +11882,25 @@ fn verify_code_slab_file_identity_and_extent(
         }
     }
     Ok(())
+}
+
+/// Authenticate a managed slab against history in the locked offline snapshot.
+/// Return true if every byte is already covered by the verified durable prefix.
+pub(crate) fn verify_snapshot_code_floor(
+    view: &dyn StorageReadView,
+    path: &Path,
+) -> Result<bool, StoreError> {
+    let Some(raw) = view.get(MISC_VALUES, CODE_SLAB_FLOOR_META_KEY)? else {
+        return Ok(false);
+    };
+    let (bytes, codes, digest) = decode_code_slab_floor(&raw)?;
+    verify_code_slab_durable_prefix_readonly(path, bytes, codes, digest)?;
+    Ok(bytes != 0
+        && path
+            .metadata()
+            .map_err(|e| StoreError::Custom(format!("failed to stat snapshot slab: {e}")))?
+            .len()
+            == bytes)
 }
 
 /// Bytes read ahead while a bytecode file is checked.

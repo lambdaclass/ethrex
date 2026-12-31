@@ -95,6 +95,7 @@ mod layering;
 #[cfg(feature = "ethrexdb")]
 pub mod merkle_audit;
 pub mod migrations;
+pub mod offline_import;
 mod recent_headers;
 pub mod reorg_marker;
 #[cfg(feature = "ethrexdb")]
@@ -109,10 +110,11 @@ pub mod witness_cache;
 
 pub use api::{SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe, StorageStats};
 pub use backend::pure_rust_history::{
-    CHAIN_HISTORY_SUBDIR, PureRustHistoryHealth, TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR,
-    inspect_pure_rust_history_readonly, is_pure_rust_history_init_dirname,
+    CHAIN_HISTORY_SUBDIR, PureRustHistoryHealth, TAINT_FILENAME as HISTORY_TAINT_FILENAME,
+    TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR, inspect_pure_rust_history_readonly,
+    is_pure_rust_history_init_dirname, is_pure_rust_history_snapshot_file,
     validate_pure_rust_history_dir_for_wipe, validate_pure_rust_history_dir_readonly,
-    validate_pure_rust_init_staging_readonly,
+    validate_pure_rust_init_staging_readonly, verify_pure_rust_history_readonly,
 };
 pub use backend::read_only::ReadOnlyBackend;
 #[cfg(feature = "ethrexdb")]
@@ -129,8 +131,8 @@ pub use store::{
     FLAT_STATE_CACHE_MIN_MEMORY_BYTES, FlatStateCacheBudget, HEADERS_PER_ARCHIVE, HistoryLockGuard,
     HostMemoryInfo, InlineMerkleV2CapacityRelief, LockedManagedSlab, MAX_TRIE_NODE_RLP_BYTES,
     MigratingDbState, PersistStats, PersistStatsSnapshot, PersistTelemetryHooks,
-    SpeculativeCodeWarm, SpeculativeCodeWarmOutcome, StateView, Store, StoreConfig,
-    TrieReadContext, TryStateViewOutcome, UpdateBatch, V2StartupReconcileOutcome,
+    STORAGE_META_FILENAME, SpeculativeCodeWarm, SpeculativeCodeWarmOutcome, StateView, Store,
+    StoreConfig, TrieReadContext, TryStateViewOutcome, UpdateBatch, V2StartupReconcileOutcome,
     VerifiedAccountBatchItem, VerifiedAccountLookup, VerifiedBatchOutcome, VerifiedNodeCache,
     VerifiedSlotBatchItem, VerifiedSlotLookup, VerifiedStorageOwner, acquire_history_lock_guard,
     code_cache_size_for, detected_memory_limit_bytes, encode_code,
