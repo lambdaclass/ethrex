@@ -2048,7 +2048,7 @@ enum ColdOverlapProbeOutcome {
     SupersededOrCancelled,
 }
 
-async fn wait_for_fcu_epoch_change(
+pub(super) async fn wait_for_fcu_epoch_change(
     store: &Store,
     expected_epoch: u64,
     rx: &mut ethrex_storage::store::FcuEpochSubscription,
@@ -7820,7 +7820,7 @@ async fn snap2_sync(
         &mut code_hash_collector,
         datadir,
         diagnostics,
-        target.cancel_token(),
+        target,
     )
     .await
     {
