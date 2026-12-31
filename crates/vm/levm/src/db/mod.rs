@@ -285,17 +285,13 @@ const MAX_DEPLOYED_CODE_SIZE_BYTES: u64 = 65_536;
 /// Accounts for:
 /// - `33` bytes of `BYTECODE_PADDING` appended by `Code::from_parts_unchecked`,
 /// - `ceil((logical_len + 33) / 8)` bytes for the jumpdest bitmap,
-/// - `size_of::<H256>() + size_of::<Bytes>() + size_of::<Arc<[u8]>>()` struct overhead.
+/// - the Code handle and its shared payload.
 #[inline]
 pub(crate) fn estimate_resident_code_size(logical_len: u64) -> u64 {
     const BYTECODE_PADDING_BYTES: u64 = 33;
     let padded = logical_len.saturating_add(BYTECODE_PADDING_BYTES);
-    let header = u64::try_from(
-        std::mem::size_of::<H256>()
-            .saturating_add(std::mem::size_of::<Bytes>())
-            .saturating_add(std::mem::size_of::<Arc<[u8]>>()),
-    )
-    .unwrap_or(128);
+    let header =
+        u64::try_from(std::mem::size_of::<Code>().saturating_add(Code::DATA_BYTES)).unwrap_or(128);
     padded
         .saturating_add(padded.div_ceil(8))
         .saturating_add(header)
@@ -978,11 +974,11 @@ pub fn code_heap_bytes(code: &Code) -> usize {
             alloc_size_bound(len).saturating_add(BYTES_CONTROL_OVERHEAD)
         }
     };
-    let lazy_wrapper_bytes = alloc_size_bound(code.lazy_jumpdests_wrapper_bytes());
+    let payload_bytes = alloc_size_bound(Code::DATA_BYTES);
     let jumpdests_bytes =
         alloc_size_bound(ARC_HEADER_BYTES.saturating_add(code.jumpdests_size_bound()));
     bytecode_bytes
-        .saturating_add(lazy_wrapper_bytes)
+        .saturating_add(payload_bytes)
         .saturating_add(jumpdests_bytes)
 }
 

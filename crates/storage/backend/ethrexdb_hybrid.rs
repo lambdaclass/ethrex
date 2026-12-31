@@ -6366,6 +6366,7 @@ static NEXT_HYBRID_BACKEND_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct EthrexDbHybridBackend<H: ChainHistoryStore = EthrexDbChainHistory> {
     backend_instance_id: u64,
+    slot_hashes: Arc<crate::slot_hashes::SlotHashes>,
     dir: PathBuf,
     /// Opaque per-instance ownership token verified before finalizing a [`EthrexDbShardedBulkSession`]
     /// or activating a [`StagedEthrexDbPivot`] so cross-backend handoffs fail closed.
@@ -6963,6 +6964,7 @@ impl EthrexDbHybridBackend<HistorySnapshot> {
         );
 
         Ok(Self {
+            slot_hashes: Arc::default(),
             backend_instance_id: NEXT_HYBRID_BACKEND_ID.fetch_add(1, Ordering::Relaxed),
             op_dir: dir.clone(),
             #[cfg(unix)]
@@ -8390,6 +8392,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         let page_cache_capacity_frames = state_store.database().cache_stats().capacity_frames;
 
         Ok(Self {
+            slot_hashes: Arc::default(),
             backend_instance_id: NEXT_HYBRID_BACKEND_ID.fetch_add(1, Ordering::Relaxed),
             dir,
             instance_token: Arc::new(()),
@@ -8803,10 +8806,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 512,
                 Default::default(),
             ),
-            slot_hash_cache: ethrex_common::seeded_hash::SeededHashMap::with_capacity_and_hasher(
-                1024,
-                Default::default(),
-            ),
+            slot_hashes: Arc::clone(&self.slot_hashes),
             order: Vec::with_capacity(512),
             wave_dirty: Vec::with_capacity(64),
             batch_accts: Vec::with_capacity(64),
@@ -14568,6 +14568,11 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
     }
 
     #[inline]
+    fn slot_hashes(&self) -> Option<&Arc<crate::slot_hashes::SlotHashes>> {
+        Some(&self.slot_hashes)
+    }
+
+    #[inline]
     fn is_inline_merkle_v2(&self) -> bool {
         self.state_store().database().is_format_v2()
     }
@@ -17043,11 +17048,9 @@ struct EthrexDbV2Session<'a> {
     block_number: u64,
     block_hash: H256,
     per_acct: FxHashMap<AccountHash, V2SessionDelta>,
-    /// Per-session Keccak caches avoiding redundant `hash_address` / `hash_slot` recomputation
-    /// across hot contracts (Coinbase/USDT/USDC/WETH/pools) and common storage slots across
-    /// ~100+ streamed batches per block.
+    /// Address hashes stay local to the session. Slot hashes are shared with reads.
     addr_hash_cache: ethrex_common::seeded_hash::SeededHashMap<ethrex_common::Address, AccountHash>,
-    slot_hash_cache: ethrex_common::seeded_hash::SeededHashMap<ethrex_common::H256, SlotHash>,
+    slot_hashes: Arc<crate::slot_hashes::SlotHashes>,
     order: Vec<AccountHash>,
     wave_dirty: Vec<AccountHash>,
     batch_accts: Vec<AccountHash>,
@@ -17121,10 +17124,7 @@ impl EthrexDbV2Session<'_> {
             }
 
             for &(raw_slot, val) in batch.storage_slice(upd) {
-                let slot_hash = *self
-                    .slot_hash_cache
-                    .entry(raw_slot)
-                    .or_insert_with(|| hash_slot(&raw_slot.0));
+                let slot_hash = SlotHash(H256(self.slot_hashes.digest(&raw_slot)));
                 let opt = if val.is_zero() {
                     None
                 } else {
@@ -17167,7 +17167,6 @@ impl EthrexDbV2Session<'_> {
         // heap memory during post-gate merkleization.
         let _ = std::mem::take(&mut self.wave_dirty);
         let _ = std::mem::take(&mut self.addr_hash_cache);
-        let _ = std::mem::take(&mut self.slot_hash_cache);
 
         FlatBlockUpdate {
             parent: self.parent,
@@ -17368,10 +17367,7 @@ impl InlineMerkleV2Session for EthrexDbV2Session<'_> {
             }
 
             for (&raw_slot, &val) in &upd.added_storage {
-                let slot_hash = *self
-                    .slot_hash_cache
-                    .entry(raw_slot)
-                    .or_insert_with(|| hash_slot(&raw_slot.0));
+                let slot_hash = SlotHash(H256(self.slot_hashes.digest(&raw_slot)));
                 let opt = if val.is_zero() {
                     None
                 } else {

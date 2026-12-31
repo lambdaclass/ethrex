@@ -180,6 +180,7 @@ jobs:
           - enr
           - rpc_request
           - raw_transaction
+          - bytecode
     defaults:
       run:
         working-directory: fuzz
@@ -253,6 +254,7 @@ jobs:
           - enr--unsorted-keys
           - rpc_request--get-balance-params
           - raw_transaction--eip7702-trailing-fields
+          - bytecode--stale-jumpdests
     defaults:
       run:
         working-directory: fuzz
