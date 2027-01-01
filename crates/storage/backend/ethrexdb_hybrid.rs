@@ -11813,8 +11813,8 @@ pub(crate) fn verify_snapshot_code_floor(
             == bytes)
 }
 
-/// Bytes read ahead while a bytecode file is checked.
-const CODE_READ_BYTES: usize = 1024 * 1024;
+/// Bytes of a bytecode file that are checked while the next ones are read.
+const CODE_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 
 /// `(offset, length)` by code hash.
 type CodeEntries = FxHashMap<[u8; 32], (u64, u32)>;
@@ -11839,110 +11839,187 @@ impl CodeRecords {
         }
     }
 
-    /// Checks the length, CRC32C and hash of every record from `self.offset`, where `reader` has to
-    /// be, up to `end`, where a record has to end. Stops at the first bad one, with `self.offset` at
-    /// its start, and says what is wrong with it. I/O errors are returned as errors.
+    /// Checks the length, CRC32C and hash of every record from `self.offset` up to `end`, where a
+    /// record has to end. Stops at the first bad one, with `self.offset` at its start, and says what
+    /// is wrong with it. I/O errors are returned as errors.
     ///
-    /// Reading is sequential, but the records are hashed on all cores: Mainnet has 18 GB of them.
+    /// Mainnet has 18 GB of them, and a node cannot answer before they are checked. So the next
+    /// chunk is read while the records of this one are hashed, both on all cores.
     fn check_up_to(
         &mut self,
-        reader: &mut impl std::io::Read,
+        file: &std::fs::File,
         code_path: &Path,
         end: u64,
     ) -> Result<Option<&'static str>, StoreError> {
-        const REC_HEADER_LEN: usize = 40;
-        const MAX_CODE_LEN: usize = 16 * 1024 * 1024;
-        const BATCH_BYTES: usize = 64 * 1024 * 1024;
-        struct Record {
-            hash: [u8; 32],
-            len: u32,
-            crc: u32,
-            start: usize,
-        }
-        let mut payloads: Vec<u8> = Vec::new();
-        let mut batch: Vec<Record> = Vec::new();
-        let mut bad_header = None;
-        while bad_header.is_none() && self.offset < end {
-            payloads.clear();
-            batch.clear();
-            let mut next = self.offset;
-            while next < end && payloads.len() < BATCH_BYTES {
-                let remaining = end - next;
-                if remaining < REC_HEADER_LEN as u64 {
-                    bad_header = Some("truncated record header");
-                    break;
-                }
-                let io_error = |what: &str, e: std::io::Error| {
-                    StoreError::Custom(format!(
-                        "failed reading CodeSlab {} record {what} at offset {next}: {e}",
-                        code_path.display()
-                    ))
-                };
-                let mut header = [0u8; REC_HEADER_LEN];
-                reader
-                    .read_exact(&mut header)
-                    .map_err(|e| io_error("header", e))?;
-                let mut hash = [0u8; 32];
-                hash.copy_from_slice(&header[..32]);
-                let len = u32::from_le_bytes([header[32], header[33], header[34], header[35]]);
-                let crc = u32::from_le_bytes([header[36], header[37], header[38], header[39]]);
-                let bytes = len as usize;
-                if bytes == 0
-                    || bytes > MAX_CODE_LEN
-                    || REC_HEADER_LEN as u64 + u64::from(len) > remaining
-                {
-                    bad_header = Some("corrupt record length");
-                    break;
-                }
-                if hash == ethrex_common::constants::EMPTY_KECCAK_HASH.0 {
-                    bad_header = Some("unexpected EMPTY_KECCAK_HASH record");
-                    break;
-                }
-                let start = payloads.len();
-                payloads.resize(start + bytes, 0);
-                reader
-                    .read_exact(&mut payloads[start..])
-                    .map_err(|e| io_error("payload", e))?;
-                batch.push(Record {
-                    hash,
-                    len,
-                    crc,
-                    start,
-                });
-                next += REC_HEADER_LEN as u64 + u64::from(len);
-            }
-            let bad = batch
-                .par_iter()
-                .enumerate()
-                .filter_map(|(index, record)| {
-                    let payload = &payloads[record.start..record.start + record.len as usize];
-                    let crc = crate::backend::pure_rust_history::crc32c(&record.hash);
-                    let crc = crate::backend::pure_rust_history::crc32c_update(
-                        crc,
-                        &record.len.to_le_bytes(),
-                    );
-                    if crate::backend::pure_rust_history::crc32c_update(crc, payload) != record.crc
-                    {
-                        return Some((index, "corrupt record CRC32C"));
-                    }
-                    (ethrex_common::utils::keccak(payload).0 != record.hash)
-                        .then_some((index, "corrupt record keccak256"))
-                })
-                .min_by_key(|(index, _)| *index);
-            for record in &batch[..bad.map_or(batch.len(), |(index, _)| index)] {
-                self.entries
-                    .entry(record.hash)
-                    .or_insert((self.offset, record.len));
-                self.digest =
-                    code_slab_digest_step(self.digest, self.offset, record.hash, record.len);
-                self.offset += REC_HEADER_LEN as u64 + u64::from(record.len);
-            }
-            if let Some((_, what)) = bad {
-                return Ok(Some(what));
-            }
-        }
-        Ok(bad_header)
+        self.check_in_chunks(file, code_path, end, CODE_CHUNK_BYTES)
     }
+
+    fn check_in_chunks(
+        &mut self,
+        file: &std::fs::File,
+        code_path: &Path,
+        end: u64,
+        chunk_bytes: usize,
+    ) -> Result<Option<&'static str>, StoreError> {
+        let read = |offset: u64, at_least: usize, buffer: &mut Vec<u8>| {
+            read_code_chunk(file, offset, end, chunk_bytes.max(at_least), buffer).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed reading CodeSlab {} at offset {offset}: {e}",
+                    code_path.display()
+                ))
+            })
+        };
+        let (mut chunk, mut ahead) = (Vec::new(), Vec::new());
+        read(self.offset, 0, &mut chunk)?;
+        while self.offset < end {
+            let found = CodeChunk::parse(&chunk, self.offset, end);
+            if found.bad_header.is_some() {
+                return Ok(self
+                    .check_records(&chunk, &found.records)
+                    .or(found.bad_header));
+            }
+            let (bad, next) = rayon::join(
+                || self.check_records(&chunk, &found.records),
+                || read(found.end, found.next_record_bytes, &mut ahead),
+            );
+            // The error first: a caller may cut the file off at a bad record, which it must not do
+            // to a file that cannot be read.
+            next?;
+            if bad.is_some() {
+                return Ok(bad);
+            }
+            std::mem::swap(&mut chunk, &mut ahead);
+        }
+        Ok(None)
+    }
+
+    /// Checks the next records, which are in `chunk`, and adds the ones before the first bad one.
+    fn check_records(&mut self, chunk: &[u8], records: &[CodeRecord]) -> Option<&'static str> {
+        use crate::backend::pure_rust_history::{crc32c, crc32c_update};
+        let bad = records
+            .par_iter()
+            .enumerate()
+            .filter_map(|(index, record)| {
+                let payload = &chunk[record.start..record.start + record.len as usize];
+                let crc = crc32c_update(crc32c(&record.hash), &record.len.to_le_bytes());
+                if crc32c_update(crc, payload) != record.crc {
+                    return Some((index, "corrupt record CRC32C"));
+                }
+                (ethrex_common::utils::keccak(payload).0 != record.hash)
+                    .then_some((index, "corrupt record keccak256"))
+            })
+            .min_by_key(|(index, _)| *index);
+        for record in &records[..bad.map_or(records.len(), |(index, _)| index)] {
+            self.entries
+                .entry(record.hash)
+                .or_insert((self.offset, record.len));
+            self.digest = code_slab_digest_step(self.digest, self.offset, record.hash, record.len);
+            self.offset += CodeChunk::REC_HEADER_LEN as u64 + u64::from(record.len);
+        }
+        bad.map(|(_, what)| what)
+    }
+}
+
+/// One record of a bytecode file, with its payload at `start` in a chunk.
+struct CodeRecord {
+    hash: [u8; 32],
+    len: u32,
+    crc: u32,
+    start: usize,
+}
+
+/// The records that are whole in a chunk of a bytecode file.
+struct CodeChunk {
+    records: Vec<CodeRecord>,
+    /// Where they end in the file.
+    end: u64,
+    /// What is wrong with the header behind them, if anything.
+    bad_header: Option<&'static str>,
+    /// Bytes of the record behind them as far as known, which the next chunk has to hold.
+    next_record_bytes: usize,
+}
+
+impl CodeChunk {
+    const REC_HEADER_LEN: usize = 40;
+    const MAX_CODE_LEN: usize = 16 * 1024 * 1024;
+
+    /// `chunk` is at `offset` in the file, and the records go up to `file_end`.
+    fn parse(chunk: &[u8], offset: u64, file_end: u64) -> Self {
+        let mut found = Self {
+            records: Vec::new(),
+            end: offset,
+            bad_header: None,
+            next_record_bytes: 0,
+        };
+        let mut at = 0;
+        while found.end < file_end {
+            let remaining = file_end - found.end;
+            if remaining < Self::REC_HEADER_LEN as u64 {
+                found.bad_header = Some("truncated record header");
+                break;
+            }
+            let Some((header, rest)) = chunk[at..].split_first_chunk::<{ Self::REC_HEADER_LEN }>()
+            else {
+                found.next_record_bytes = Self::REC_HEADER_LEN;
+                break;
+            };
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&header[..32]);
+            let len = u32::from_le_bytes([header[32], header[33], header[34], header[35]]);
+            let crc = u32::from_le_bytes([header[36], header[37], header[38], header[39]]);
+            let bytes = len as usize;
+            if bytes == 0
+                || bytes > Self::MAX_CODE_LEN
+                || Self::REC_HEADER_LEN as u64 + u64::from(len) > remaining
+            {
+                found.bad_header = Some("corrupt record length");
+                break;
+            }
+            if hash == ethrex_common::constants::EMPTY_KECCAK_HASH.0 {
+                found.bad_header = Some("unexpected EMPTY_KECCAK_HASH record");
+                break;
+            }
+            if rest.len() < bytes {
+                found.next_record_bytes = Self::REC_HEADER_LEN + bytes;
+                break;
+            }
+            let start = at + Self::REC_HEADER_LEN;
+            found.records.push(CodeRecord {
+                hash,
+                len,
+                crc,
+                start,
+            });
+            at = start + bytes;
+            found.end += Self::REC_HEADER_LEN as u64 + u64::from(len);
+        }
+        found
+    }
+}
+
+/// Fills `buffer` with the `bytes` at `offset` of a bytecode file, or fewer up to `end`, on all cores.
+fn read_code_chunk(
+    file: &std::fs::File,
+    offset: u64,
+    end: u64,
+    bytes: usize,
+    buffer: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    const PART_BYTES: usize = 2 * 1024 * 1024;
+    let left = usize::try_from(end.saturating_sub(offset)).unwrap_or(usize::MAX);
+    buffer.resize(bytes.min(left), 0);
+    // Elsewhere a read moves the position that all handles of the file share.
+    #[cfg(unix)]
+    let parts = buffer.par_chunks_mut(PART_BYTES).enumerate();
+    #[cfg(not(unix))]
+    let mut parts = buffer.chunks_mut(PART_BYTES).enumerate();
+    parts.try_for_each(|(index, part)| {
+        crate::backend::pure_rust_history::pread_exact_at(
+            file,
+            offset + (index * PART_BYTES) as u64,
+            part,
+        )
+    })
 }
 
 /// What tells that nobody wrote to a file: every write changes its times.
@@ -12091,7 +12168,7 @@ fn verify_code_slab_durable_prefix_readonly(
             // Entries of an earlier check are of no use from here on.
             CheckedCodeSlab::lock().take();
             let may_keep = stamp.is_some_and(CodeSlabStamp::is_settled);
-            let mut br = BufReader::with_capacity(CODE_READ_BYTES, &file);
+            let mut br = BufReader::new(&file);
             let mut hdr = [0u8; CODE_HEADER_LEN];
             br.read_exact(&mut hdr).map_err(|e| {
                 StoreError::Custom(format!(
@@ -12120,15 +12197,15 @@ fn verify_code_slab_durable_prefix_readonly(
                     code_path.display()
                 )));
             }
+            drop(br);
             let mut records = CodeRecords::new(CODE_HEADER_LEN as u64, floor_codes);
-            if let Some(bad) = records.check_up_to(&mut br, code_path, floor_bytes)? {
+            if let Some(bad) = records.check_up_to(&file, code_path, floor_bytes)? {
                 return Err(StoreError::Custom(format!(
                     "persisted CodeSlab {} {bad} inside durable floor at offset {}; refusing destructive open",
                     code_path.display(),
                     records.offset
                 )));
             }
-            drop(br);
             info!(
                 bytes = floor_bytes,
                 codes = records.entries.len(),
@@ -12267,16 +12344,7 @@ fn prepare_verified_code_slab_index_before_attach(
         }
         _ => CodeRecords::new(CODE_HEADER_LEN as u64, floor_codes),
     };
-    let mut reader = &*pinned_code_file;
-    reader.seek(SeekFrom::Start(records.offset)).map_err(|e| {
-        StoreError::Custom(format!(
-            "failed seeking CodeSlab {} to {}: {e}",
-            code_path.display(),
-            records.offset
-        ))
-    })?;
-    let mut br = BufReader::with_capacity(CODE_READ_BYTES, reader);
-    if let Some(bad) = records.check_up_to(&mut br, code_path, strict_prefix_end)? {
+    if let Some(bad) = records.check_up_to(pinned_code_file, code_path, strict_prefix_end)? {
         return Err(StoreError::Custom(format!(
             "persisted CodeSlab {} {bad} inside durable prefix at offset {}",
             code_path.display(),
@@ -12301,8 +12369,7 @@ fn prepare_verified_code_slab_index_before_attach(
         }
     }
     // A bad record behind the durable prefix is a torn tail, cut off below. I/O errors are not.
-    let _ = records.check_up_to(&mut br, code_path, pre_len)?;
-    drop(br);
+    let _ = records.check_up_to(pinned_code_file, code_path, pre_len)?;
     let CodeRecords {
         offset,
         digest,
@@ -22320,6 +22387,139 @@ mod tests {
         assert!(check().is_err());
         assert!(prepare().is_err());
         assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes);
+    }
+
+    /// Wherever the chunks end, the records and the first bad one are those of the file.
+    #[test]
+    #[cfg(unix)]
+    fn a_bytecode_file_is_checked_alike_in_chunks_of_any_size() {
+        use ethrexdb::{CodeSlab, H256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ethrexdb.code");
+        let codes: Vec<Vec<u8>> = (0..60u32)
+            .map(|i| i.to_le_bytes().repeat(1 + i as usize * 7 % 50))
+            .collect();
+        {
+            let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+            for code in &codes {
+                slab.put(H256(ethrex_common::utils::keccak(code).0), code)
+                    .unwrap();
+            }
+            slab.sync_and_save_index().unwrap();
+        }
+        let intact = std::fs::read(&path).unwrap();
+        let end = intact.len() as u64;
+        // The records by the definition: 64 bytes of header, then hash, length, CRC32C and payload.
+        let (mut starts, mut digests, mut next) = (vec![64u64], vec![[0u8; 32]], 64);
+        for code in &codes {
+            let hash = ethrex_common::utils::keccak(code).0;
+            let digest =
+                code_slab_digest_step(digests[digests.len() - 1], next, hash, code.len() as u32);
+            digests.push(digest);
+            next += 40 + code.len() as u64;
+            starts.push(next);
+        }
+        assert_eq!(next, end);
+
+        let check = |bytes: &[u8], end: u64, chunk: usize| {
+            std::fs::write(&path, bytes).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            let mut records = CodeRecords::new(64, 0);
+            let bad = records.check_in_chunks(&file, &path, end, chunk);
+            (bad, records)
+        };
+        for chunk in [
+            1,
+            39,
+            40,
+            41,
+            64,
+            100,
+            239,
+            240,
+            241,
+            1000,
+            4096,
+            CODE_CHUNK_BYTES,
+        ] {
+            let (bad, records) = check(&intact, end, chunk);
+            assert_eq!(bad.unwrap(), None);
+            assert_eq!(
+                (records.offset, records.digest),
+                (end, digests[codes.len()])
+            );
+            assert_eq!(records.entries.len(), codes.len());
+            for (code, start) in codes.iter().zip(&starts) {
+                let entry = records.entries[&ethrex_common::utils::keccak(code).0];
+                assert_eq!(entry, (*start, code.len() as u32));
+            }
+            for index in [0, 1, 7, 8, 31, 58, 59] {
+                let start = starts[index] as usize;
+                // A bit of the hash, the lowest and the highest byte of the length, the checksum, and
+                // the first and last byte of the payload.
+                let last = start + 39 + codes[index].len();
+                for at in [start, start + 32, start + 35, start + 36, start + 40, last] {
+                    let mut damaged = intact.clone();
+                    damaged[at] ^= 1;
+                    // A second bad record behind it does not hide the first.
+                    damaged[end as usize - 1] ^= 2;
+                    let (bad, records) = check(&damaged, end, chunk);
+                    assert!(bad.unwrap().is_some(), "byte {at} in chunks of {chunk}");
+                    assert_eq!(
+                        (records.offset, records.digest, records.entries.len()),
+                        (starts[index], digests[index], index),
+                        "byte {at} in chunks of {chunk}"
+                    );
+                }
+            }
+            // Cut in a header and in a payload: bad when the file ends there, an error when it should
+            // go on.
+            for cut in [starts[30] + 39, starts[30] + 41] {
+                let (bad, records) = check(&intact[..cut as usize], cut, chunk);
+                assert!(bad.unwrap().is_some());
+                assert_eq!((records.offset, records.digest), (starts[30], digests[30]));
+                let (bad, _) = check(&intact[..cut as usize], end, chunk);
+                assert!(bad.is_err());
+            }
+        }
+        // A bad record does not hide that the bytes read ahead of it cannot be read, or the caller
+        // would cut off a file that it cannot read.
+        let chunk = (starts[10] - 64) as usize;
+        let mut damaged = intact[..starts[11] as usize].to_vec();
+        damaged[starts[5] as usize + 40] ^= 1;
+        let (bad, _) = check(&damaged, end, chunk);
+        assert!(bad.is_err(), "{bad:?}");
+        // The same record in a file that can be read is a bad record.
+        let mut damaged = intact;
+        damaged[starts[5] as usize + 40] ^= 1;
+        let (bad, records) = check(&damaged, end, chunk);
+        assert!(bad.unwrap().is_some());
+        assert_eq!(records.offset, starts[5]);
+    }
+
+    /// Chunks of more than one part, which several threads read.
+    #[test]
+    #[cfg(unix)]
+    fn a_bytecode_file_of_many_parts_is_read_in_order() {
+        use std::os::unix::fs::FileExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create_new(dir.path().join("code")).unwrap();
+        let bytes: Vec<u8> = (0..9 * 1024 * 1024u32 / 4)
+            .flat_map(|i| i.wrapping_mul(0x9E37_79B9).to_le_bytes())
+            .collect();
+        file.write_all_at(&bytes, 0).unwrap();
+        let file = std::fs::File::open(dir.path().join("code")).unwrap();
+        let end = bytes.len() as u64;
+        let mut buffer = Vec::new();
+        for (offset, length) in [(0, 9 << 20), (64, 5 << 20), (1_234_567, 64 << 20)] {
+            read_code_chunk(&file, offset, end, length, &mut buffer).unwrap();
+            let from = offset as usize;
+            let to = (from + length).min(bytes.len());
+            assert!(buffer == bytes[from..to], "{length} bytes at {offset}");
+        }
+        assert!(read_code_chunk(&file, 0, end + 1, 64 << 20, &mut buffer).is_err());
     }
 
     #[test]
