@@ -22,7 +22,7 @@ use crate::{
         block::{get_block_body, no_blob_base_fee, pruned_history, run_scan},
         capabilities::oldest_block_with_receipts,
     },
-    response::RpcOutput,
+    response::{HexQuantity, RpcOutput},
     rpc::{RawRpcHandler, RpcApiContext, RpcHandler, record_rpc_call},
     types::block_identifier::BlockIdentifier,
     utils::{RpcErr, RpcRequest, parse_json_hex},
@@ -57,11 +57,11 @@ pub struct FeeHistoryRequest {
 #[serde(rename_all = "camelCase")]
 pub struct FeeHistoryResponse {
     pub oldest_block: String,
-    pub base_fee_per_gas: Vec<String>,
-    pub base_fee_per_blob_gas: Vec<String>,
+    pub base_fee_per_gas: Vec<HexQuantity>,
+    pub base_fee_per_blob_gas: Vec<U256>,
     pub gas_used_ratio: Vec<f64>,
     pub blob_gas_used_ratio: Vec<f64>,
-    pub reward: Vec<Vec<String>>,
+    pub reward: Vec<Vec<U256>>,
 }
 
 // Implemented by reading:
@@ -470,8 +470,6 @@ fn fee_history_response(
     let fork = config.get_fork(end_header.timestamp);
     let (next_base_fee_per_gas, next_base_fee_per_blob_gas) =
         project_next_block_base_fee_values(end_header, blob_schedule, fork, gas_ceil)?;
-    let u64_to_hex_str = |x: u64| format!("0x{x:x}");
-    let u256_to_hex_str = |x: U256| format!("{x:#x}");
     let reward = if reward_percentiles.is_empty() {
         Vec::new()
     } else {
@@ -480,25 +478,21 @@ fn fee_history_response(
             .map(|entry| {
                 let fees = entry.sorted_priority_fees.as_deref().unwrap_or_default();
                 rewards_at_percentiles(fees, reward_percentiles)
-                    .into_iter()
-                    .map(u256_to_hex_str)
-                    .collect()
             })
             .collect()
     };
     Ok(FeeHistoryResponse {
-        oldest_block: u64_to_hex_str(oldest_block),
+        oldest_block: format!("0x{oldest_block:x}"),
         base_fee_per_gas: entries
             .iter()
             .map(|entry| entry.base_fee_per_gas)
             .chain(std::iter::once(next_base_fee_per_gas))
-            .map(u64_to_hex_str)
+            .map(HexQuantity)
             .collect(),
         base_fee_per_blob_gas: entries
             .iter()
             .map(|entry| entry.base_fee_per_blob_gas)
             .chain(std::iter::once(next_base_fee_per_blob_gas))
-            .map(u256_to_hex_str)
             .collect(),
         gas_used_ratio: entries.iter().map(|entry| entry.gas_used_ratio).collect(),
         blob_gas_used_ratio: entries
@@ -649,21 +643,13 @@ impl FeeHistoryScan {
             }
         }
 
-        let u64_to_hex_str = |x: u64| format!("0x{x:x}");
-        let u256_to_hex_str = |x: U256| format!("{x:#x}");
         Ok(Ok(FeeHistoryResponse {
-            oldest_block: u64_to_hex_str(oldest_block),
-            base_fee_per_gas: base_fee_per_gas.into_iter().map(u64_to_hex_str).collect(),
-            base_fee_per_blob_gas: base_fee_per_blob_gas
-                .into_iter()
-                .map(u256_to_hex_str)
-                .collect(),
+            oldest_block: format!("0x{oldest_block:x}"),
+            base_fee_per_gas: base_fee_per_gas.into_iter().map(HexQuantity).collect(),
+            base_fee_per_blob_gas,
             gas_used_ratio,
             blob_gas_used_ratio,
-            reward: reward
-                .into_iter()
-                .map(|v| v.into_iter().map(u256_to_hex_str).collect())
-                .collect(),
+            reward,
         }))
     }
 }
@@ -881,6 +867,8 @@ mod tests {
                     value["baseFeePerGas"][index],
                     format!("{:#x}", header.base_fee_per_gas.unwrap_or_default())
                 );
+                let blob_fee = blob_base_fee(&header, &storage.get_chain_config()).unwrap();
+                assert_eq!(value["baseFeePerBlobGas"][index], format!("{blob_fee:#x}"));
                 assert_eq!(
                     value["gasUsedRatio"][index],
                     header.gas_used as f64 / header.gas_limit as f64
