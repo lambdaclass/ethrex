@@ -21,7 +21,7 @@ use crate::{
     opcode_handlers::OpcodeHandler,
     precompiles,
     utils::{address_to_word, word_to_address, *},
-    vm::{Substate, VM},
+    vm::{Substate, VM, VMType},
 };
 use bytes::Bytes;
 use ethrex_common::seeded_hash::SeededHashMap;
@@ -127,8 +127,16 @@ fn peek_code_ref_split<'db>(
 /// delegation check, account load, and delegate code load live once in `.text.unlikely`.
 /// Returns `Some(code_hash)` (already loaded into `db.codes`) when the delegate has non-empty
 /// bytecode, releasing `&mut db` so the caller keeps only a disjoint borrow of `db.codes`.
+///
+/// A delegate that is an active precompile runs empty code: see [`is_active_fork_precompile`].
+///
+/// [`is_active_fork_precompile`]: precompiles::is_active_fork_precompile
 #[cold]
 #[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "out-of-line disjoint-borrow helper for CALL-family handlers"
+)]
 fn resolve_call_delegation_split(
     db: &mut GeneralizedDatabase,
     current_call_frame: &CallFrame,
@@ -136,6 +144,8 @@ fn resolve_call_delegation_split(
     static_cost: u64,
     auth_address: Address,
     access_cost: u64,
+    fork: Fork,
+    vm_type: VMType,
 ) -> Result<Option<H256>, VMError> {
     let total_cost = static_cost
         .checked_add(access_cost)
@@ -150,6 +160,16 @@ fn resolve_call_delegation_split(
         auth_acc.has_code().then_some(auth_acc.info.code_hash)
     };
     match auth_code_hash {
+        Some(_)
+            if precompiles::is_active_fork_precompile(
+                &auth_address,
+                fork,
+                vm_type,
+                db.precompile_moves.as_deref(),
+            ) =>
+        {
+            Ok(None)
+        }
         Some(ch) => {
             // Resolve exactly one delegation. Do not interpret the delegate's
             // own code as another indicator or charge another account access.
@@ -315,6 +335,8 @@ impl OpcodeHandler for OpCallHandler {
                 static_cost,
                 auth_address,
                 access_cost,
+                fork,
+                vm.vm_type,
             )?;
             delegate_hash.and_then(|ch| vm.db.codes.get(&ch))
         } else {
@@ -548,6 +570,8 @@ impl OpcodeHandler for OpCallCodeHandler {
                 static_cost,
                 auth_address,
                 access_cost,
+                fork,
+                vm.vm_type,
             )?;
             delegate_hash.and_then(|ch| vm.db.codes.get(&ch))
         } else {
@@ -717,6 +741,8 @@ impl OpcodeHandler for OpDelegateCallHandler {
                 static_cost,
                 auth_address,
                 access_cost,
+                fork,
+                vm.vm_type,
             )?;
             delegate_hash.and_then(|ch| vm.db.codes.get(&ch))
         } else {
@@ -874,6 +900,8 @@ impl OpcodeHandler for OpStaticCallHandler {
                 static_cost,
                 auth_address,
                 access_cost,
+                fork,
+                vm.vm_type,
             )?;
             delegate_hash.and_then(|ch| vm.db.codes.get(&ch))
         } else {
