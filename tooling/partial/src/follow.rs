@@ -353,9 +353,11 @@ impl Follower {
                             let header = body.header().clone();
                             self.searched.insert(header.hash());
                             self.shared.update(|state| {
-                                state
-                                    .txs_mut()
-                                    .locate((&header).into(), &body.body().transactions);
+                                state.txs_mut().locate(
+                                    (&header).into(),
+                                    header.header().timestamp,
+                                    &body.body().transactions,
+                                );
                             });
                         }
                     }
@@ -769,10 +771,11 @@ mod tests {
         let receipt = h.node.receipt(hash).expect("receipt verified");
         assert!(receipt.receipt().succeeded);
         assert_eq!(receipt.block().number, 1);
-        assert!(matches!(
-            h.node.transaction(hash),
-            Some(crate::txbook::SubmittedTx::Located(_))
-        ));
+        let Some(crate::txbook::SubmittedTx::Located(located)) = h.node.transaction(hash) else {
+            panic!("the transaction is in a block");
+        };
+        assert_ne!(located.block_timestamp, 0);
+        assert_eq!(located.block_timestamp, receipt.block_timestamp());
         // A transaction for another chain is refused before anything else is checked.
         let wrong_chain = ethrex_common::types::Transaction::EIP1559Transaction(
             ethrex_common::types::EIP1559Transaction {

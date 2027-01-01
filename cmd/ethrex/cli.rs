@@ -1117,7 +1117,7 @@ pub struct Options {
     #[arg(
         long = "max-reorg-depth",
         value_name = "MAX_REORG_DEPTH",
-        help = "Optional operator override for the maximum reorg depth. Omit for finality-bounded cap. Set to 0 to disable deep reorgs entirely. Set to d to reject reorgs of depth > d.",
+        help = "Optional operator override for the maximum reorg depth. By default the node goes as far back as it can, usually 128 blocks; this can only lower that. Set to 0 to reject every reorg. Set to d to reject reorgs of depth > d.",
         help_heading = "Node options",
         env = "ETHREX_MAX_REORG_DEPTH"
     )]
@@ -2212,6 +2212,17 @@ pub(crate) fn validate_l2_datadir_layout(datadir: &Path, role: &str) -> eyre::Re
             ));
         }
     }
+    // Before anything is written next to it, or the databases of a development chain are erased. A
+    // directory called `memory` counts as well: the SQL rollup store keeps files there.
+    if datadir.try_exists()? {
+        let expected = ethrex_storage::ETHREXDB_STORE_SCHEMA_VERSION;
+        if let Some(found) = ethrex_storage::store::read_store_schema_version(datadir)?
+            && found > expected
+        {
+            let err = StoreError::IncompatibleDBVersion { found, expected };
+            return Err(eyre::eyre!("{role} datadir {}: {err}", datadir.display()));
+        }
+    }
     Ok(())
 }
 
@@ -2757,6 +2768,10 @@ pub async fn check_db(
     opts: ethrex_storage::integrity::IntegrityOptions,
 ) -> eyre::Result<()> {
     if is_memory_datadir(datadir) || !has_valid_db(datadir) {
+        // One of a newer release is there, but not valid for this one.
+        if !is_memory_datadir(datadir) {
+            ethrex_storage::store::inspect_db_schema_version_read_only(datadir)?;
+        }
         return Err(eyre::eyre!("no ethrex database found at {datadir:?}"));
     }
     #[cfg(not(feature = "ethrexdb"))]
@@ -4747,6 +4762,39 @@ mod tests {
             assert_eq!(store.get_latest_block_number().unwrap(), 0);
             import_chain(&store, &blockchain, blocks).await.unwrap();
             assert_eq!(store.get_latest_block_number().unwrap(), 100);
+        }
+    }
+
+    /// Every way to open an L2 datadir comes through this check, also the one that erases the databases
+    /// of a development chain, and `revert-batch`, which writes to the rollup store first.
+    #[test]
+    fn an_l2_datadir_of_a_newer_release_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["l2", "memory"] {
+            let dir = dir.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            check_versions(&dir);
+        }
+    }
+
+    fn check_versions(dir: &Path) {
+        let metadata = dir.join("metadata.json");
+        std::fs::write(dir.join("ethrexdb.dat"), b"state").unwrap();
+        let known = ethrex_storage::ETHREXDB_STORE_SCHEMA_VERSION;
+        for (version, opens) in [(known, true), (known + 1, false)] {
+            let content = format!("{{\"schema_version\":{version}}}");
+            std::fs::write(&metadata, &content).unwrap();
+            let result = validate_l2_datadir_layout(dir, "L2");
+            assert_eq!(result.is_ok(), opens, "v{version}");
+            if let Err(err) = result {
+                let err = err.to_string();
+                assert!(
+                    err.contains("newer ethrex") && err.contains("backup"),
+                    "{err}"
+                );
+                assert!(!err.contains("sync again"), "{err}");
+            }
+            assert_eq!(std::fs::read_to_string(&metadata).unwrap(), content);
         }
     }
 

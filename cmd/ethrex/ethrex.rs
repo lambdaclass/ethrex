@@ -452,7 +452,9 @@ async fn async_main(
         blockchain,
         p2p_context,
         resolved_backend,
-    ) = init_l1(opts, Some(log_filter_handler)).await?;
+    ) = init_l1(opts, Some(log_filter_handler))
+        .await
+        .map_err(ethrex::initializers::advise_on_newer_l1_database)?;
 
     log_global_allocator();
 

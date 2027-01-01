@@ -3,7 +3,7 @@
 # Flow:
 #   1. Wait for stable head (~10 slots post-genesis)
 #   2. Partition the network: ethrex node vs 3-node majority (via disruptoor)
-#   3. Wait ~200 slots; both halves build independent forks
+#   3. Wait ~100 slots; both halves build independent forks
 #   4. Heal the partition (clear disruptoor state)
 #   5. Wait ~30 slots for re-convergence
 #   6. Assert ethrex accepted the deep reorg (metrics + head check)
@@ -15,8 +15,8 @@
 # triggered via .github/workflows/deep_reorg.yaml (workflow_dispatch only).
 
 id: deep-reorg-assertions
-name: "Deep reorg: partition-driven 200-slot fork validation"
-# 200 slots partition + 30 slots heal + overhead; 12s/slot -> ~2760s + margin
+name: "Deep reorg: partition-driven 100-slot fork validation"
+# 100 slots partition + 30 slots heal + overhead; 6s/slot -> ~780s + margin
 timeout: 60m
 
 tasks:
@@ -76,14 +76,14 @@ tasks:
         echo "Partition applied."
 
   # -------------------------------------------------------------------------
-  # Step 3: let both halves build their own forks for ~200 slots
+  # Step 3: let both halves build their own forks for ~100 slots
   # -------------------------------------------------------------------------
   - name: wait_for_slot
-    title: "Wait 200 slots while partition holds (~40 min)"
+    title: "Wait 100 slots while partition holds (~10 min)"
     timeout: 50m
     config:
-      # Poll from current slot; wait an additional 200 slots
-      minSlotDelta: 200
+      # Poll from current slot; wait an additional 100 slots
+      minSlotDelta: 100
 
   # -------------------------------------------------------------------------
   # Step 4: heal the partition

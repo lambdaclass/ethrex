@@ -123,11 +123,9 @@ for i in "${!RPC_NAMES[@]}"; do
     out="$OUT_DIR/${svc}.json"
 
     # Per-client tracer config:
-    # geth/besu/reth/erigon default to the structLogger (opcode-level) tracer when
-    # no `tracer` is set in params. ethrex's RPC default is `callTracer` instead
-    # (call-frame level), so we have to opt into the opcode tracer explicitly.
-    # The named tracer "opcodeTracer" exists only on ethrex; passing it to geth
-    # would error with "unknown tracer". Hence the conditional.
+    # Every client uses the structLogger (opcode-level) tracer when no `tracer` is set. ethrex
+    # before #8147 used `callTracer` then, so it is asked for the opcode tracer by name. That
+    # name exists only on ethrex; geth would answer "unknown tracer". Hence the conditional.
     if [[ "$svc" == *"-ethrex-"* ]]; then
         tracer_cfg='{"tracer":"opcodeTracer"}'
     else

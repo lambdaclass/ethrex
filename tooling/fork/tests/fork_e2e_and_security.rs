@@ -129,6 +129,34 @@ async fn e2e_anvil_parity_superpowers_and_security_gates() {
     )
     .await;
     let tx_hash = send_res["result"].as_str().expect("tx hash").to_string();
+    // Every way to get the transaction gives the timestamp of its block.
+    let get = async |method: &str, params| {
+        rpc_post(&client, &url, method, params).await["result"].clone()
+    };
+    let tx = get("eth_getTransactionByHash", json!([tx_hash])).await;
+    let (number, hash, index) = (
+        &tx["blockNumber"],
+        &tx["blockHash"],
+        &tx["transactionIndex"],
+    );
+    let block = get("eth_getBlockByNumber", json!([number, true])).await;
+    assert!(block["timestamp"].is_string());
+    assert_eq!(tx["blockTimestamp"], block["timestamp"]);
+    for same in [
+        get(
+            "eth_getTransactionByBlockNumberAndIndex",
+            json!([number, index]),
+        )
+        .await,
+        get(
+            "eth_getTransactionByBlockHashAndIndex",
+            json!([hash, index]),
+        )
+        .await,
+        block["transactions"][0].clone(),
+    ] {
+        assert_eq!(same, tx);
+    }
     let receipt = rpc_post(&client, &url, "eth_getTransactionReceipt", json!([tx_hash])).await;
     assert_eq!(receipt["result"]["status"], "0x1");
 

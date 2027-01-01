@@ -228,17 +228,23 @@ pub struct OpcodeStep {
     pub depth: u32,
     /// Return data from the previous sub-call.
     pub return_data: bytes::Bytes,
-    /// Gas refund counter.
+    /// Gas refund counter after this opcode, as EIP-3155 traces have it.
     pub refund: u64,
+    /// Gas refund counter before this opcode, as `debug_trace*` has it.
+    pub refund_before: u64,
+    /// Whether this opcode halted its frame exceptionally. A REVERT that completes did not.
+    pub halted: bool,
+    /// Whether the fork of the block has no opcode with this byte.
+    pub undefined: bool,
     /// `Some(vec)` when stack capture is enabled (bottom-first); `None` when disabled.
-    /// Each format serializer decides how to render `None`: structLogger emits JSON null,
+    /// Each format serializer decides how to render `None`: structLogger leaves it out,
     /// EIP-3155 emits `[]` (per spec's "MUST initialize to empty array" rule).
     pub stack: Option<Vec<U256>>,
     /// `Some(chunks)` when memory capture is enabled; `None` when disabled (field omitted).
     pub memory: Option<Vec<MemoryChunk>>,
     /// `Some(map)` at SLOAD/SSTORE steps when storage capture is enabled; `None`
-    /// otherwise. The map is a cumulative snapshot of every slot touched by an
-    /// SLOAD/SSTORE so far in the transaction — matching geth's structLogger.
+    /// otherwise. The map is a cumulative snapshot of every slot of the contract touched
+    /// by an SLOAD/SSTORE so far in the transaction, up to and including this step.
     /// The tracer maintains this in `LevmOpcodeTracer::cumulative_storage`; steps between
     /// two changes to it share one snapshot instead of each holding a copy.
     pub storage: Option<Arc<BTreeMap<H256, H256>>>,
@@ -271,14 +277,13 @@ pub struct OpcodeTraceResult {
 ///
 /// Known opcodes → their uppercase name (`"PUSH1"`, `"ADD"`, `"INVALID"` for
 /// 0xFE). Unassigned bytes → `None`; callers wanting the conventional unknown
-/// string should fall back to `format!("opcode 0x{:02x} not defined", byte)`.
+/// string should fall back to `format!("opcode {:#x} not defined", byte)`.
 ///
 /// The table is **fork-agnostic by design**, matching geth's
 /// `core/vm/opcodes.go::opCodeToString` (also a flat 256-entry table). Fork
-/// validity is enforced at *dispatch* via the VM's per-fork opcode table:
-/// e.g. byte `0x5F` (PUSH0) halts pre-Shanghai with `InvalidOpcode` before
-/// the tracer ever emits a step for it, so the name lookup never fires for
-/// invalid-for-this-fork bytes in practice.
+/// validity is enforced at *dispatch* via the VM's per-fork opcode table. A step
+/// whose byte is no opcode at its fork, such as `0x5F` (PUSH0) before Shanghai, is
+/// marked with [`OpcodeStep::undefined`].
 pub fn opcode_name(byte: u8) -> Option<&'static str> {
     match byte {
         0x00 => Some("STOP"),
@@ -481,7 +486,25 @@ fn serialize_storage_map<S: serde::Serializer>(
 fn opcode_name_or_fallback(byte: u8) -> String {
     opcode_name(byte)
         .map(str::to_owned)
-        .unwrap_or_else(|| format!("opcode 0x{byte:02x} not defined"))
+        .unwrap_or_else(|| undefined_opcode_name(byte))
+}
+
+/// The opcodes of EIP-8141, which [`opcode_name`] leaves out: EIP-3155 traces are compared with
+/// those of clients that do not have them.
+fn frame_opcode_name(byte: u8) -> Option<&'static str> {
+    Some(match byte {
+        0xAA => "APPROVE",
+        0xB0 => "TXPARAM",
+        0xB1 => "FRAMEDATALOAD",
+        0xB2 => "FRAMEDATACOPY",
+        0xB3 => "FRAMEPARAM",
+        0xB4 => "SIGPARAM",
+        _ => return None,
+    })
+}
+
+fn undefined_opcode_name(byte: u8) -> String {
+    format!("opcode {byte:#x} not defined")
 }
 
 // ─── Wire format: geth-RPC structLogger ───────────────────────────────────
@@ -494,12 +517,12 @@ fn opcode_name_or_fallback(byte: u8) -> String {
 //   - No separate `opName` field.
 //   - `gas`, `gasCost`, `refund`: decimal JSON numbers, not `"0xN"` hex strings.
 //
-// `stack` is serialized as JSON `null` when capture is disabled — also a divergence
-// from EIP-3155, which mandates `[]` — but it matches geth's RPC behavior so we
-// preserve it on this code path.
+//   - `refund` is the counter before the step, and a step that halts its frame has an `error`
+//     and a `gasCost` of 0. A REVERT that completes has neither.
+//   - `stack`, `memory`, `returnData` and `storage` are left out when they are disabled or, but
+//     for the stack, empty.
 //
-// Verified against geth and besu on a kurtosis localnet via `debug_traceTransaction`:
-// byte-for-byte identical to the StructLogger output.
+// The rules are those of `StructLog` in execution-apis (`src/schemas/opcode-tracer.yaml`).
 
 /// Controls which always-populated per-step fields the structLogger wire format emits.
 ///
@@ -544,79 +567,64 @@ impl serde::Serialize for StructLoggerStep<'_> {
         let step = self.step;
         let emit = self.emit;
 
-        // pc, op, gas, gasCost, depth, stack are always emitted (6 base fields).
-        let mut field_count = 6;
-        if emit.mem_size {
-            field_count += 1;
-        }
-        if emit.return_data {
-            field_count += 1;
-        }
-        if emit.refund || step.refund != 0 {
-            field_count += 1;
-        }
-        if step.error.is_some() {
-            field_count += 1;
-        }
-        if step.memory.is_some() {
-            field_count += 1;
-        }
-        if step.storage.is_some() {
-            field_count += 1;
-        }
-
-        let mut map = serializer.serialize_map(Some(field_count))?;
+        // Fields without content are left out, so the length is not given.
+        let mut map = serializer.serialize_map(None)?;
 
         map.serialize_entry("pc", &step.pc)?;
         // op: string mnemonic, matching geth's wire output (NOT EIP-3155's numeric form).
-        map.serialize_entry("op", &opcode_name_or_fallback(step.op))?;
+        let name = if step.undefined {
+            undefined_opcode_name(step.op)
+        } else if let Some(name) = frame_opcode_name(step.op) {
+            name.to_owned()
+        } else {
+            opcode_name_or_fallback(step.op)
+        };
+        map.serialize_entry("op", &name)?;
         // gas/gasCost/refund: decimal JSON numbers, matching geth's wire output.
         map.serialize_entry("gas", &step.gas)?;
-        map.serialize_entry("gasCost", &step.gas_cost)?;
+        // An opcode that halts its frame takes all of its gas, so no cost is given for it.
+        let gas_cost = if step.halted { 0 } else { step.gas_cost };
+        map.serialize_entry("gasCost", &gas_cost)?;
         map.serialize_entry("depth", &step.depth)?;
 
-        // stack: JSON null when disabled, array of `"0xN"` hex strings when enabled.
-        // Matches geth's RPC behavior; diverges from EIP-3155's "MUST be []" rule.
-        struct StackSerializer<'a>(&'a Option<Vec<U256>>);
+        // stack: an array of `"0xN"` hex strings, left out when disabled.
+        struct StackSerializer<'a>(&'a [U256]);
         impl serde::Serialize for StackSerializer<'_> {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                use serde::ser::SerializeSeq;
-                match self.0 {
-                    None => serializer.serialize_none(),
-                    Some(vec) => {
-                        let mut seq = serializer.serialize_seq(Some(vec.len()))?;
-                        for v in vec {
-                            seq.serialize_element(&geth_uint256_hex(v))?;
-                        }
-                        seq.end()
-                    }
-                }
+                serializer.collect_seq(self.0.iter().map(geth_uint256_hex))
             }
         }
-        map.serialize_entry("stack", &StackSerializer(&step.stack))?;
+        if let Some(stack) = &step.stack {
+            map.serialize_entry("stack", &StackSerializer(stack))?;
+        }
 
         if emit.mem_size {
             map.serialize_entry("memSize", &step.mem_size)?;
         }
-        if emit.return_data {
+        if emit.return_data && !step.return_data.is_empty() {
             map.serialize_entry(
                 "returnData",
                 &format!("0x{}", hex::encode(&step.return_data)),
             )?;
         }
-        // `refund` is omitempty-for-zero in geth's wire output: always emitted when
-        // non-zero; emitted-when-zero only when the caller forces it via `emit.refund`.
-        if emit.refund || step.refund != 0 {
-            map.serialize_entry("refund", &step.refund)?;
+        // `refund` is left out when zero, unless the caller forces it via `emit.refund`.
+        if emit.refund || step.refund_before != 0 {
+            map.serialize_entry("refund", &step.refund_before)?;
         }
 
-        if let Some(err) = &step.error {
-            map.serialize_entry("error", err)?;
+        if step.halted {
+            let error = step.error.as_deref().unwrap_or("execution halted");
+            map.serialize_entry("error", error)?;
         }
-        if let Some(mem) = &step.memory {
+        if let Some(mem) = &step.memory
+            && !mem.is_empty()
+        {
             map.serialize_entry("memory", mem)?;
         }
-        if let Some(storage) = &step.storage {
+        // A step that halted did not access its slot.
+        if let Some(storage) = &step.storage
+            && !step.halted
+        {
             struct Wrap<'a>(&'a BTreeMap<H256, H256>);
             impl serde::Serialize for Wrap<'_> {
                 fn serialize<S: serde::Serializer>(
@@ -788,10 +796,42 @@ mod opcode_step_wire_tests {
             depth: 1,
             return_data: Bytes::new(),
             refund: 0,
+            refund_before: 0,
+            halted: false,
+            undefined: false,
             stack: Some(vec![U256::from(1)]),
             memory: None,
             storage,
             error: None,
+        }
+    }
+
+    /// A step that halted SHALL have no storage and no cost in a struct log, and keep both in an
+    /// EIP-3155 trace. The opcodes of EIP-8141 SHALL have their names where they are defined.
+    #[test]
+    fn halted_and_frame_opcode_steps() {
+        let slots = Arc::new(BTreeMap::from([(H256::zero(), H256::repeat_byte(1))]));
+        let json = |step: &OpcodeStep| {
+            let emit = StructLoggerEmit::default();
+            (
+                serde_json::to_value(StructLoggerStep { step, emit }).unwrap(),
+                serde_json::to_value(Eip3155Step(step)).unwrap(),
+            )
+        };
+        let mut halted = step(0x55, Some(slots));
+        (halted.halted, halted.error) = (true, Some("Out Of Gas".to_owned()));
+        let (rpc, eip3155) = json(&halted);
+        assert!(rpc.get("storage").is_none() && rpc["gasCost"] == 0);
+        assert!(eip3155["storage"].is_object() && eip3155["gasCost"] == "0x64");
+
+        for (byte, name) in [(0xaa, "APPROVE"), (0xb0, "TXPARAM"), (0xb4, "SIGPARAM")] {
+            let mut frame = step(byte, None);
+            assert_eq!(json(&frame).0["op"], name);
+            frame.undefined = true;
+            assert_eq!(
+                json(&frame).0["op"],
+                format!("opcode {byte:#x} not defined")
+            );
         }
     }
 

@@ -33,6 +33,8 @@ pub struct PendingTx {
 pub struct Located {
     /// The block it was found in.
     pub block: BlockNumHash,
+    /// The timestamp of that block.
+    pub block_timestamp: u64,
     /// Its index in that block.
     pub index: u64,
     /// Recovered sender.
@@ -256,7 +258,12 @@ impl TxBook {
 
     /// Matches pending transactions against the transactions of a verified block. Returns
     /// the hashes located.
-    pub fn locate(&mut self, block: BlockNumHash, transactions: &[Transaction]) -> Vec<H256> {
+    pub fn locate(
+        &mut self,
+        block: BlockNumHash,
+        block_timestamp: u64,
+        transactions: &[Transaction],
+    ) -> Vec<H256> {
         let mut found = Vec::new();
         for (index, tx) in transactions.iter().enumerate() {
             let hash = tx.hash(&NativeCrypto);
@@ -269,6 +276,7 @@ impl TxBook {
             };
             self.insert_located(Located {
                 block,
+                block_timestamp,
                 index,
                 sender: pending.sender,
                 nonce: pending.nonce,
