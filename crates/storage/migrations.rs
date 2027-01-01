@@ -196,6 +196,8 @@ pub(crate) fn mark_compact_in(
     if !is_older(version) {
         return Ok(());
     }
+    // Any other version is that of a database which this release cannot open.
+    crate::store::check_schema_version(true, version)?;
     write_metadata_version_in(dir, ETHREXDB_STORE_SCHEMA_VERSION)?;
     tell_marked(db_path);
     Ok(())
@@ -218,7 +220,10 @@ pub(crate) fn leave_legacy_version_in(dir: &impl rustix::fd::AsFd) -> Result<boo
 /// [`write_metadata_version`] to the directory that is open as `dir`.
 #[cfg(unix)]
 #[cfg_attr(not(feature = "ethrexdb"), allow(dead_code))]
-fn write_metadata_version_in(dir: &impl rustix::fd::AsFd, version: u64) -> Result<(), StoreError> {
+pub(crate) fn write_metadata_version_in(
+    dir: &impl rustix::fd::AsFd,
+    version: u64,
+) -> Result<(), StoreError> {
     use rustix::fs::{Mode, OFlags, fsync, openat, renameat};
     let tmp = format!("{STORE_METADATA_FILENAME}.tmp");
     // As `File::create` does.

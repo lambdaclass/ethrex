@@ -33,7 +33,7 @@ use crate::store::{
 use crate::utils::ChainDataIndex;
 use crate::{
     CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_FIRST_SCHEMA_VERSION,
-    ETHREXDB_STORE_SCHEMA_VERSION, Store, StoreConfig,
+    ETHREXDB_STORE_SCHEMA_VERSION, STORE_METADATA_FILENAME, Store, StoreConfig,
 };
 
 const STATE: &str = "ethrexdb.dat";
@@ -97,6 +97,7 @@ pub fn repack_datadir(src: &Path, dst: &Path, fill: PageFill) -> Result<RepackRe
         return refuse(format!("{} overlaps {}", dst.display(), src.display()));
     }
 
+    let source_dir = File::open(src)?;
     // Shared locks on the datadir, its state and bytecode, so that no node starts on the source. The
     // mount also refuses unfinished sync and an unknown schema, and writes nothing.
     let (mounted, _) = Store::open_read_only_strict_with_config(src, StoreConfig::default(), None)?;
@@ -136,24 +137,28 @@ pub fn repack_datadir(src: &Path, dst: &Path, fill: PageFill) -> Result<RepackRe
 
     // Fails if it exists, so two runs never share one.
     create_private_dir(dst)?;
+    let out = Output::new(dst)?;
     info!("Copying the chain history");
     for name in entries {
+        // The output has its own version since `Output::new`.
+        if name == STORE_METADATA_FILENAME {
+            continue;
+        }
         if LOCKS.iter().any(|lock| name == *lock) {
-            create_file(&dst.join(&name))?.sync_all()?;
+            create_file(&out.files.join(&name))?.sync_all()?;
         } else if name == CHAIN_HISTORY_SUBDIR {
-            copy_history(&src.join(&name), &dst.join(&name))?;
+            copy_history(&src.join(&name), &out.files.join(&name))?;
         } else {
-            copy_file(&src.join(&name), &dst.join(&name))?;
+            copy_file(&src.join(&name), &out.files.join(&name))?;
         }
     }
-    sync_dir(dst)?;
+    sync_dir(&out.files)?;
     if let Some(parent) = dst.parent() {
         sync_dir(parent)?;
     }
 
-    crate::migrations::mark_compact(dst)?;
     info!("Compressing the bytecode");
-    let code_path = dst.join(CODE);
+    let code_path = out.files.join(CODE);
     let code = CodeSlab::open_or_create_compressed(&code_path, 0).map_err(custom)?;
     let stats = code
         .bulk_load(codes.iter().map(|&hash| {
@@ -170,17 +175,21 @@ pub fn repack_datadir(src: &Path, dst: &Path, fill: PageFill) -> Result<RepackRe
         ));
     }
     drop(code);
-    bind_repacked_code_slab(dst, &code_path)?;
+    bind_repacked_code_slab(&out.history()?, &code_path)?;
 
     info!("Compacting the headers");
-    let headers = archive_headers(dst)?;
+    let headers = archive_headers(&out.history()?)?;
     info!(headers, "Compacted the headers");
 
     info!("Rewriting the state");
-    let state_path = dst.join(STATE);
+    let state_path = out.files.join(STATE);
     let state = source.migrate_to_v6(&state_path, bulk).map_err(custom)?;
     let source_filter = filter_path(&src.join(STATE));
     build_filter(&source, &source_filter, &state_path, FILTER_BYTES)?;
+    out.check_path()?;
+    if !is_same_dir(src, &source_dir)? {
+        return refuse(format!("{} was moved meanwhile", src.display()));
+    }
     let report = RepackReport {
         state: (state.source_bytes, state.target_bytes),
         code: (source_code.stats().data_bytes, stats.data_bytes),
@@ -242,9 +251,87 @@ pub fn what_is_not_compact(datadir: &Path) -> Result<Vec<&'static str>, StoreErr
     Ok(found)
 }
 
-/// Moves the headers of the canonical blocks of `datadir` to a compact file, except the newest ones.
-fn archive_headers(datadir: &Path) -> Result<usize, StoreError> {
-    let history = EthrexDbChainHistory::open(datadir, 0)?;
+/// The new datadir. Everything goes to the directory that was made, even if that is renamed meanwhile and
+/// its path leads elsewhere.
+struct Output {
+    path: PathBuf,
+    /// Where to make files. On Linux by the descriptor of `dir`.
+    files: PathBuf,
+    dir: File,
+}
+
+impl Output {
+    /// `path` was just made. It gets its version before anything else, so that no older release opens what
+    /// comes after that.
+    fn new(path: &Path) -> Result<Self, StoreError> {
+        let dir = File::open(path)?;
+        #[cfg(target_os = "linux")]
+        let files = {
+            use std::os::fd::AsRawFd;
+            PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let files = path.to_owned();
+        if std::fs::read_dir(&files)?.next().is_some() {
+            return refuse(format!("{} is not empty", path.display()));
+        }
+        #[cfg(unix)]
+        crate::migrations::write_metadata_version_in(&dir, ETHREXDB_STORE_SCHEMA_VERSION)?;
+        #[cfg(not(unix))]
+        crate::store::init_metadata_file(path, ETHREXDB_STORE_SCHEMA_VERSION)?;
+        let path = path.to_owned();
+        Ok(Self { path, files, dir })
+    }
+
+    fn check_path(&self) -> Result<(), StoreError> {
+        match is_same_dir(&self.path, &self.dir)? {
+            true => Ok(()),
+            false => refuse(format!("{} was moved meanwhile", self.path.display())),
+        }
+    }
+
+    /// The history keeps to the directory that it opens, so that has to be this one.
+    fn history(&self) -> Result<EthrexDbChainHistory, StoreError> {
+        let history = EthrexDbChainHistory::open(&self.path, 0)?;
+        #[cfg(unix)]
+        {
+            use crate::backend::chain_history::ChainHistoryStore;
+            use std::os::unix::fs::MetadataExt;
+            let open = history.pinned_datadir_fd().map(rustix::fs::fstat);
+            let ours = self.dir.metadata()?;
+            #[allow(clippy::unnecessary_cast)] // Other systems have other types.
+            let is_ours = |stat: rustix::fs::Stat| {
+                (stat.st_dev as u64, stat.st_ino as u64) == (ours.dev(), ours.ino())
+            };
+            if !open
+                .transpose()
+                .map_err(std::io::Error::from)?
+                .is_some_and(is_ours)
+            {
+                return refuse(format!("{} was moved meanwhile", self.path.display()));
+            }
+        }
+        Ok(history)
+    }
+}
+
+/// Whether `path` still leads to the directory that is open as `dir`.
+fn is_same_dir(path: &Path, dir: &File) -> Result<bool, StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (by_path, open) = (std::fs::metadata(path)?, dir.metadata()?);
+        Ok((by_path.dev(), by_path.ino()) == (open.dev(), open.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, dir);
+        Ok(true)
+    }
+}
+
+/// Moves the headers of the canonical blocks of `history` to a compact file, except the newest ones.
+fn archive_headers(history: &EthrexDbChainHistory) -> Result<usize, StoreError> {
     let head = chain_data_key(ChainDataIndex::LatestBlockNumber);
     let Some(head) = history.begin_read()?.get(CHAIN_DATA, &head)? else {
         return Ok(0);
@@ -546,5 +633,35 @@ mod tests {
         std::fs::remove_file(filter_path(&dst)).unwrap();
         build_filter(&foreign, &dir.path().join("foreign.sflt"), &dst, SMALL).unwrap();
         assert!(!filter_path(&dst).exists());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::unwrap_used)]
+mod output_tests {
+    use super::*;
+
+    /// Everything goes to the directory that the run made, which has its version from the start.
+    #[test]
+    fn the_output_is_the_directory_that_was_made() {
+        let base = tempfile::tempdir().unwrap();
+        let (path, moved) = (base.path().join("new"), base.path().join("moved"));
+        create_private_dir(&path).unwrap();
+        let out = Output::new(&path).unwrap();
+        drop(out.history().unwrap());
+        out.check_path().unwrap();
+
+        std::fs::rename(&path, &moved).unwrap();
+        create_private_dir(&path).unwrap();
+        create_file(&out.files.join(CODE)).unwrap();
+        assert!(moved.join(CODE).exists() && !path.join(CODE).exists());
+        assert_eq!(
+            read_store_schema_version(&moved).unwrap(),
+            Some(ETHREXDB_STORE_SCHEMA_VERSION)
+        );
+        assert_eq!(read_store_schema_version(&path).unwrap(), None);
+        assert!(out.history().is_err());
+        assert!(out.check_path().is_err());
+        assert!(Output::new(&moved).is_err(), "not empty");
     }
 }

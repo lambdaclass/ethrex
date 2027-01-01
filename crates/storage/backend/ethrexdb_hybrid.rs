@@ -3518,13 +3518,15 @@ fn decode_code_slab_floor(raw: &[u8]) -> Result<(u64, u64, Option<[u8; 32]>), St
 
 /// Bind the history of `datadir` to its own bytecode file `code_path`, which an offline tool wrote
 /// and synced, and record the file as durable. A node only opens a file that matches the record.
-pub(crate) fn bind_repacked_code_slab(datadir: &Path, code_path: &Path) -> Result<(), StoreError> {
+pub(crate) fn bind_repacked_code_slab(
+    history: &EthrexDbChainHistory,
+    code_path: &Path,
+) -> Result<(), StoreError> {
     let stats = CodeSlab::open_read_only(code_path, 0)
         .map_err(map_db_err)?
         .stats();
     let file = std::fs::File::open(code_path)?;
     let digest = advance_code_slab_digest_from_fd(&file, code_path, 0, [0; 32], stats.data_bytes)?;
-    let history = EthrexDbChainHistory::open(datadir, 0)?;
     let mut tx = history.begin_write()?;
     tx.put(
         MISC_VALUES,
@@ -7108,6 +7110,18 @@ impl EthrexDbHybridBackend<EthrexDbChainHistory> {
         Self::open_with_history_and_config(path, block_cache_size, ethrexdb_cfg)
     }
 
+    /// [`Self::open_with_config`] of a datadir that has this schema version. An error, before anything of a
+    /// database is made there, if the directory that it opens has another one: the version was read by
+    /// the path, and that can lead elsewhere by now.
+    pub(crate) fn open_with_version(
+        path: impl AsRef<Path>,
+        block_cache_size: usize,
+        ethrexdb_cfg: &crate::store::EthrexDbConfig,
+        version: u64,
+    ) -> Result<Self, StoreError> {
+        Self::open_checked(path, block_cache_size, ethrexdb_cfg, Some(version))
+    }
+
     /// Opens a backend whose unsealed window and overlay budget are small enough for a test to
     /// exhaust.
     #[cfg(any(test, feature = "testing"))]
@@ -7149,6 +7163,7 @@ impl EthrexDbHybridBackend<EthrexDbChainHistory> {
             code_slab_env,
             env_code_slab_path_raw,
             &crate::store::EthrexDbConfig::default(),
+            None,
         )
     }
 }
@@ -7224,6 +7239,15 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         block_cache_size: usize,
         ethrexdb_cfg: &crate::store::EthrexDbConfig,
     ) -> Result<Self, StoreError> {
+        Self::open_checked(path, block_cache_size, ethrexdb_cfg, None)
+    }
+
+    fn open_checked(
+        path: impl AsRef<Path>,
+        block_cache_size: usize,
+        ethrexdb_cfg: &crate::store::EthrexDbConfig,
+        version: Option<u64>,
+    ) -> Result<Self, StoreError> {
         let code_slab_env = std::env::var("ETHREXDB_CODE_SLAB")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -7249,6 +7273,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             code_slab_env,
             env_code_slab_path_raw,
             ethrexdb_cfg,
+            version,
         )
     }
 
@@ -7258,10 +7283,20 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         code_slab_env: Option<String>,
         env_code_slab_path_raw: Option<String>,
         ethrexdb_cfg: &crate::store::EthrexDbConfig,
+        version: Option<u64>,
     ) -> Result<Self, StoreError> {
         // The sidecar sizes its own block caches within `block_cache_size` (see
         // `archival_sidecar_block_cache_bytes`).
         let history = Arc::new(H::open_archival_sidecar(path, block_cache_size)?);
+        if let Some(version) = version {
+            let found = schema_version_of(&*history, path)?;
+            if found != Some(version) {
+                return Err(StoreError::Custom(format!(
+                    "{} changed while it was opened: its schema version was {version} and is {found:?}",
+                    path.display()
+                )));
+            }
+        }
         Self::open_with_owned_history_and_code_slab_env(
             path,
             history,
@@ -10288,11 +10323,13 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 self.dir.display()
             )));
         }
+        // What comes last is dropped first if this fails: the session, the guard that removes its file,
+        // and then the descriptor that the file's path needs.
         let EthrexDbShardedBulkSession {
-            session,
-            staging_path,
-            staging_guard,
             origin_dir_fd,
+            staging_guard,
+            staging_path,
+            session,
             ..
         } = session_handle;
 
@@ -19812,6 +19849,28 @@ mod tests {
         }
     }
 
+    /// The path can lead to another directory than the one whose version was checked.
+    #[test]
+    fn a_directory_without_the_checked_version_gets_no_database() {
+        use crate::{ETHREXDB_FIRST_SCHEMA_VERSION as OLD, ETHREXDB_STORE_SCHEMA_VERSION as NEW};
+        for found in [None, Some(3), Some(OLD)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let metadata = dir.path().join(crate::STORE_METADATA_FILENAME);
+            let content = found.map(|version| format!("{{\"schema_version\":{version}}}"));
+            if let Some(content) = &content {
+                std::fs::write(&metadata, content).expect("write");
+            }
+            let config = crate::store::EthrexDbConfig::default();
+            let opened =
+                EthrexDbHybridBackend::open_with_version(dir.path(), 1 << 24, &config, NEW);
+            assert!(opened.is_err(), "{found:?}");
+            for file in [ETHREXDB_STATE_FILENAME, ETHREXDB_CODE_FILENAME] {
+                assert!(!dir.path().join(file).exists(), "{found:?}: {file}");
+            }
+            assert_eq!(std::fs::read_to_string(&metadata).ok(), content);
+        }
+    }
+
     /// The files go to the directory that is open. Another one can have its path by then.
     #[cfg(target_os = "linux")]
     #[test]
@@ -22038,6 +22097,7 @@ mod tests {
             None,
             None,
             &crate::store::EthrexDbConfig::default(),
+            None,
         )
         .expect("open EthrexDbPureRustBackend");
         assert!(
@@ -22054,6 +22114,7 @@ mod tests {
                 Some("0".to_string()),
                 None,
                 &crate::store::EthrexDbConfig::default(),
+                None,
             )
             .expect("open disabled pure-Rust backend");
             assert!(!disabled_backend.code_slab_enabled);
@@ -22065,6 +22126,7 @@ mod tests {
                 None,
                 None,
                 &crate::store::EthrexDbConfig::default(),
+                None,
             )
             .expect("reopen disabled pure-Rust backend");
             assert!(
@@ -22288,6 +22350,7 @@ mod tests {
                 None,
                 None,
                 &crate::store::EthrexDbConfig::default(),
+                None,
             )
             .expect("cold reopen EthrexDbPureRustBackend");
             assert_eq!(

@@ -12112,6 +12112,8 @@ impl Store {
 
         #[cfg(feature = "ethrexdb")]
         let mut exclusive_datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>> = None;
+        #[cfg(feature = "ethrexdb")]
+        let mut checked_version = engine_schema_version;
 
         if engine_type != EngineType::InMemory {
             // Pre-lock fail-fast validation (never creates `.ethrex_datadir.lock` on rejected dirs).
@@ -12136,6 +12138,10 @@ impl Store {
             let version = read_store_schema_version(&db_path)?;
             if let Some(v) = version {
                 check_schema_version(engine_type.is_ethrexdb(), v)?;
+                #[cfg(feature = "ethrexdb")]
+                {
+                    checked_version = v;
+                }
             }
             match version {
                 None if layout.has_existing_db_artifacts() => {
@@ -12168,18 +12174,15 @@ impl Store {
         match engine_type {
             #[cfg(feature = "ethrexdb")]
             EngineType::EthrexDbHybrid | EngineType::EthrexDbPureRust => {
-                let mut hybrid = EthrexDbHybridBackend::open_with_config(
+                // The checks above went by the path. What counts is the directory that this opens.
+                let mut hybrid = EthrexDbHybridBackend::open_with_version(
                     &path,
                     config.history_cache_size,
                     &config.ethrexdb,
+                    checked_version,
                 )?;
                 if let Some(lock) = exclusive_datadir_lock {
                     hybrid.set_exclusive_datadir_lock(lock);
-                }
-                // The checks above went by the path. What counts is the directory that is open now.
-                match hybrid.schema_version()? {
-                    Some(version) => check_schema_version(true, version)?,
-                    None => return Err(StoreError::NotFoundDBVersion),
                 }
                 if hybrid.leave_legacy_version()? {
                     info!(
