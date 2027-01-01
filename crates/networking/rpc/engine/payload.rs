@@ -2360,6 +2360,8 @@ async fn handle_new_payload_v1_v2(
 
     if matches!(syncer.sync_mode(), SyncMode::Snap | SyncMode::Witness) {
         debug!("Snap/witness background sync in progress, skipping local DB newPayload validation");
+        // Only for a node that prepares its start while it downloads a snapshot.
+        context.storage.hold_block(&block);
         return Ok(PayloadStatus::syncing());
     }
 

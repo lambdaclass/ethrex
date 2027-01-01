@@ -23,7 +23,7 @@ use ethrex_rlp::encode::RLPEncode;
 use ethrex_rpc::{
     EngineClient,
     types::{
-        fork_choice::ForkChoiceState,
+        fork_choice::{ForkChoiceState, PayloadAttributesV3},
         payload::{ExecutionPayload, PayloadValidationStatus},
     },
 };
@@ -2269,18 +2269,47 @@ async fn a_node_prepares_its_start_during_the_download() {
                 "only the engine API is open"
             );
             let syncing = PayloadValidationStatus::Syncing;
+            let client = EngineClient::new(&format!("http://127.0.0.1:{auth}"), secret.clone());
+            let send = async |block: Block| {
+                let root = block.header.parent_beacon_block_root.unwrap();
+                let payload = ExecutionPayload::from_block(block, None);
+                let answer = client.engine_new_payload_v3(payload, vec![], root).await;
+                answer.unwrap().status
+            };
+            // It has the parent of the first block, and its state. Not even that is executed, and nothing
+            // is built on it. A block with a wrong state root gets no other answer.
+            let first = chain.blocks[0].clone();
+            let mut wrong = first.clone();
+            wrong.header.state_root = H256::repeat_byte(1);
+            wrong.header.hash = Default::default();
+            assert_eq!(send(first.clone()).await, syncing);
+            assert_eq!(send(wrong).await, syncing);
+            let state = ForkChoiceState {
+                head_block_hash: first.hash(),
+                safe_block_hash: H256::zero(),
+                finalized_block_hash: H256::zero(),
+            };
+            let attributes = PayloadAttributesV3 {
+                timestamp: first.header.timestamp + 12,
+                prev_randao: H256::zero(),
+                suggested_fee_recipient: Address::repeat_byte(1),
+                withdrawals: Some(vec![]),
+                parent_beacon_block_root: Some(H256::zero()),
+            };
+            let answer = client
+                .engine_forkchoice_updated_v3(state, Some(attributes))
+                .await;
+            let answer = answer.unwrap();
+            assert_eq!(answer.payload_status.status, syncing);
+            assert!(answer.payload_id.is_none());
+
             assert_eq!(update(auth, hash(last_of_peer)).await.unwrap(), syncing);
             until("no blocks", &|log| {
                 log.contains("All blocks since the snapshot are there")
             })
             .await;
-            let client = EngineClient::new(&format!("http://127.0.0.1:{auth}"), secret.clone());
             for number in last_of_peer + 1..=TIP {
-                let block = chain.blocks[number - 1].clone();
-                let root = block.header.parent_beacon_block_root.unwrap();
-                let payload = ExecutionPayload::from_block(block, None);
-                let answer = client.engine_new_payload_v3(payload, vec![], root).await;
-                assert_eq!(answer.unwrap().status, syncing);
+                assert_eq!(send(chain.blocks[number - 1].clone()).await, syncing);
             }
             assert_eq!(update(auth, hash(TIP)).await.unwrap(), syncing);
             let found = log(&chain, "node");

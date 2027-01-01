@@ -261,7 +261,7 @@ fn check_state_deeply(dir: &Path, target: &Target<'_>) -> Result<()> {
 }
 
 /// The same check as during a download. A weaker one here would accept what that has refused.
-fn check_complete_state(dir: &Path, target: &Target<'_>) -> Result<()> {
+pub(super) fn check_complete_state(dir: &Path, target: &Target<'_>) -> Result<()> {
     let path = dir.join(ETHREXDB_STATE_FILENAME);
     let file = Arc::new(PosixFileStore::open_read_only_shared_lock(&path)?);
     let stop = AtomicBool::new(false);

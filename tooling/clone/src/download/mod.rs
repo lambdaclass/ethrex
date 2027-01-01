@@ -907,8 +907,8 @@ fn complete(
         }
         // Nothing speaks for another look before snap sync.
         Some(Err(err)) if optimistic && err.downcast_ref::<BadSnapshot>().is_some() => Err(err),
-        // The node does the checks again, and tells wrong data from local trouble. So only what it needs
-        // to start is tried once more.
+        // The node does the other checks again, and tells wrong data from local trouble. So only what it needs
+        // to start is tried once more, and the state is checked below.
         Some(Err(err)) if optimistic => {
             eprintln!("clone: the snapshot could not be used, trying once more: {err:#}");
             checked = raw::Checked::default();
@@ -937,6 +937,15 @@ fn complete(
             })
         }
     };
+    // A node executes on this state from its first second. So whatever kept the check beside the download from
+    // ending well, without it there is no start.
+    let result = result.and_then(|first| {
+        if optimistic && !checked.state {
+            raw::check_complete_state(&build, &target)?;
+            checked.state = true;
+        }
+        Ok(first)
+    });
     let first = match result {
         Ok(first) => first,
         Err(err) => return Err(explain(err, staging, &archive, files, &chosen.manifest)),

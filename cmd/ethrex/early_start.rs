@@ -3,8 +3,9 @@
 //!
 //! The consensus client needs an execution client to sync, if only one that answers `SYNCING`. Peers have
 //! to be found, and the blocks since the snapshot have to be fetched. None of this needs the state. So a
-//! second, small node does it: it has the genesis block in memory, the same identity and the same ports, and it
-//! never executes, builds or syncs anything. When the snapshot is checked and in place, it hands over the head,
+//! second, small node does it: it has the genesis block in memory, the same identity and the same ports. It is a
+//! node in snap sync whose sync never begins. In that mode the engine API answers every block and every head
+//! with `SYNCING` before anything could execute, choose or build a block. When the snapshot is checked and in place, it hands over the head,
 //! the blocks and the peers, and ends. The node then executes the blocks like any others.
 use crate::{
     cli::Options,
@@ -20,7 +21,7 @@ use crate::{
 use ethrex_blockchain::{BlockchainOptions, BlockchainType};
 use ethrex_common::{
     H256,
-    types::{Block, BlockNumber, Genesis},
+    types::{Block, BlockHeader, BlockNumber, Genesis},
 };
 use ethrex_config::networks::Network;
 use ethrex_p2p::{
@@ -33,8 +34,7 @@ use ethrex_p2p::{
     sync_manager::SyncManager,
     types::{LocalNode, SharedLocalNode},
 };
-use ethrex_rlp::encode::RLPEncode;
-use ethrex_rpc::{PreboundRpcListeners, RpcRole, bind_listener};
+use ethrex_rpc::{AuthRpcShutdownHandle, PreboundRpcListeners, RpcRole, bind_listener};
 use ethrex_storage::{EngineType, Store};
 use std::{
     any::Any,
@@ -47,14 +47,14 @@ use tokio::runtime::Runtime;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, info, warn};
 
-/// Limits for the blocks that wait in memory: a bit more than a day of them, as snapshots are not older, and
-/// so many bytes. The node fetches the rest itself.
+/// Limits for the blocks that wait in memory, whoever sent them: a bit more than a day of them, as snapshots are not
+/// older, and so many bytes as RLP. The node fetches the rest itself.
 const MAX_BLOCKS: usize = 8_192;
 const MAX_BYTES: usize = 1 << 30;
 /// Bodies to ask one peer for.
 const BODIES: usize = 64;
 const PAUSE: Duration = Duration::from_secs(1);
-/// For the small node to let go of its ports.
+/// For the small node to end what it is doing and to let go of its ports.
 const END: Duration = Duration::from_secs(5);
 
 pub(crate) struct EarlyStart {
@@ -66,7 +66,7 @@ pub(crate) struct EarlyStart {
     network: Option<Runtime>,
     ports: [SocketAddr; 2],
     engine: CancellationToken,
-    engine_done: CancellationToken,
+    engine_end: Option<AuthRpcShutdownHandle>,
     /// As long as this exists, no sync begins.
     _no_sync: Box<dyn Any + Send + Sync>,
 }
@@ -92,7 +92,19 @@ impl EarlyStart {
         (p2p_bind, p2p_external): (IpAddr, IpAddr),
         authrpc: SocketAddr,
     ) -> eyre::Result<Self> {
+        // The secret is made below if it is missing. A directory for it may be in the datadir, which only gets
+        // files while it is replaced.
+        let secret = Path::new(&opts.authrpc_jwtsecret);
+        let has_place = secret
+            .parent()
+            .is_none_or(|dir| dir.as_os_str().is_empty() || dir.is_dir());
+        eyre::ensure!(
+            has_place,
+            "there is no directory for the JWT secret {} yet",
+            secret.display()
+        );
         let mut store = Store::new("", EngineType::InMemory)?;
+        store.collect_blocks(MAX_BLOCKS, MAX_BYTES);
         store.add_initial_state(genesis).await?;
         let blockchain = init_blockchain(
             store.clone(),
@@ -164,11 +176,10 @@ impl EarlyStart {
         };
 
         let engine = CancellationToken::new();
-        // From here on, everything ends when this is dropped. In full sync, blocks without a known parent are
-        // kept, and answered with `SYNCING`.
+        // From here on, everything ends when this is dropped.
         let syncer = SyncManager::new(
             peers.clone(),
-            &SyncMode::Full,
+            &SyncMode::Snap,
             engine.clone(),
             blockchain.clone(),
             store.clone(),
@@ -191,7 +202,7 @@ impl EarlyStart {
             network: Some(runtime),
             ports,
             engine: engine.clone(),
-            engine_done: CancellationToken::new(),
+            engine_end: None,
             _no_sync: no_sync,
         };
         // Only the consensus client is served. The public server is part of the RPC stack, so it gets a port
@@ -231,7 +242,7 @@ impl EarlyStart {
             },
         )
         .await?;
-        early.engine_done = bound.authrpc_shutdown_handle().done_token();
+        early.engine_end = Some(bound.authrpc_shutdown_handle());
         tokio::spawn(async move {
             if let Err(err) = bound.serve().await {
                 warn!("The engine API ended before the snapshot was there: {err}");
@@ -278,102 +289,108 @@ impl EarlyStart {
     /// Close the engine API. The blocks stay until this is dropped.
     pub(crate) async fn stop_engine(&self) {
         self.engine.cancel();
-        if tokio::time::timeout(END, self.engine_done.cancelled())
-            .await
-            .is_err()
+        if let Some(end) = &self.engine_end
+            && tokio::time::timeout(END, end.wait()).await.is_err()
         {
             warn!("The engine API did not close in time");
         }
     }
 
-    /// Give `store` the blocks up to the last head that the consensus client named, as far down as they are
-    /// there. Returns that head, unless it is only a block that was sent: nobody has said that it is the head.
+    /// Give `store` the blocks up to the last head that the consensus client has named in a forkchoice update, as
+    /// far down as they are there. Returns that head. Without one nothing is handed over, and neither if a
+    /// request could still be running, which could name a newer one.
     pub(crate) async fn hand_over(&self, store: &Store) -> eyre::Result<Option<H256>> {
-        let Some((head, is_named)) = self.peers.sync_target() else {
+        let has_ended = self
+            .engine_end
+            .as_ref()
+            .is_some_and(AuthRpcShutdownHandle::drained_cleanly);
+        let target = self.peers.sync_target().filter(|(_, is_named)| *is_named);
+        let Some((head, _)) = target.filter(|_| has_ended) else {
+            info!(has_ended, "No head and no blocks from before the start");
             return Ok(None);
         };
-        let (mut hash, mut blocks) = (head, Vec::new());
+        let (mut held, mut chain) = (self.store.take_held_blocks(), HashMap::new());
+        let mut hash = head;
         while !store.is_canonical_sync(hash)?
-            && let Some(block) = self.store.get_pending_block(hash).await?
+            && let Some(block) = held.remove(&hash)
         {
-            hash = block.header.parent_hash;
-            blocks.push(block);
+            let parent = block.header.parent_hash;
+            chain.insert(hash, block);
+            hash = parent;
         }
         info!(
             ?head,
-            blocks = blocks.len(),
+            blocks = chain.len(),
             complete = store.is_canonical_sync(hash)?,
             "Blocks that were fetched meanwhile"
         );
-        store.hold_blocks(blocks);
-        Ok(is_named.then_some(head))
+        store.hold_blocks(chain);
+        Ok(Some(head))
     }
+}
+
+/// The first block that is missing on the way from `hash` down to `base`, if there is one. Also counts the ones
+/// that are there.
+fn first_missing(store: &Store, mut hash: H256, base: BlockNumber) -> (Option<H256>, usize) {
+    let mut count = 0;
+    while let Some((number, parent)) = store.held_link(hash) {
+        count += 1;
+        if number <= base.saturating_add(1) {
+            return (None, count);
+        }
+        hash = parent;
+    }
+    (Some(hash), count)
 }
 
 /// Keep fetching what is missing between `base` and the head that the consensus client named last, newest first.
 /// So what is there always reaches up to the head. All of it follows from the hash of the head: peers
-/// cannot send another header or body.
+/// cannot send another header or body. Ends when the store has no more room.
 async fn fetch_blocks(store: Store, mut peers: PeerHandler, base: BlockNumber) {
-    // Number and parent of the blocks that are there, and how many bytes were fetched.
-    let mut known: HashMap<H256, (BlockNumber, H256)> = HashMap::new();
-    let (mut bytes, mut is_announced) = (0, false);
+    let mut is_announced = false;
     loop {
         tokio::time::sleep(PAUSE).await;
-        let Some((mut hash, _)) = peers.sync_target() else {
+        let Some((head, _)) = peers.sync_target() else {
             continue;
         };
-        let is_complete = loop {
-            match known.get(&hash) {
-                Some((number, _)) if *number <= base.saturating_add(1) => break true,
-                Some((_, parent)) => hash = *parent,
-                // The consensus client may have sent it.
-                None => match store.get_pending_block(hash).await {
-                    Ok(Some(block)) => {
-                        known.insert(hash, (block.header.number, block.header.parent_hash));
-                    }
-                    _ => break false,
-                },
+        let (missing, count) = first_missing(&store, head, base);
+        let Some(missing) = missing else {
+            if !is_announced {
+                is_announced = true;
+                info!(blocks = count, "All blocks since the snapshot are there");
             }
-        };
-        if is_complete && !is_announced {
-            is_announced = true;
-            info!(
-                blocks = known.len(),
-                "All blocks since the snapshot are there"
-            );
-        }
-        if is_complete || known.len() >= MAX_BLOCKS || bytes >= MAX_BYTES {
             continue;
-        }
+        };
         let order = BlockRequestOrder::NewToOld;
         let Ok(HeaderFetchOutcome::Headers(mut headers)) =
-            peers.request_block_headers_from_hash(hash, order).await
+            peers.request_block_headers_from_hash(missing, order).await
         else {
             continue;
         };
         // None are left if the consensus client is behind the snapshot.
         headers.retain(|header| header.number > base);
-        headers.truncate(MAX_BLOCKS.saturating_sub(known.len()));
-        let mut left = headers.as_slice();
-        while !left.is_empty() && bytes < MAX_BYTES {
-            let part = &left[..left.len().min(BODIES)];
-            let bodies = match peers.request_block_bodies(part).await {
-                Ok(Some(bodies)) if !bodies.is_empty() => bodies,
-                _ => break,
-            };
-            left = left.get(bodies.len()..).unwrap_or_default();
-            for (header, body) in part.iter().cloned().zip(bodies) {
-                let entry = (header.number, header.parent_hash);
-                let block = Block { header, body };
-                let hash = block.hash();
-                bytes += block.length();
-                if let Err(err) = store.add_pending_block(block) {
-                    warn!("Could not keep a block: {err}");
-                    return;
-                }
-                known.insert(hash, entry);
+        if !fetch_bodies(&store, &mut peers, &headers).await {
+            info!("No room for more blocks. The node fetches the others after its start");
+            return;
+        }
+        debug!(head_to_gap = count, "Blocks since the snapshot");
+    }
+}
+
+/// Returns whether the store still has room.
+async fn fetch_bodies(store: &Store, peers: &mut PeerHandler, mut left: &[BlockHeader]) -> bool {
+    while !left.is_empty() {
+        let part = &left[..left.len().min(BODIES)];
+        let bodies = match peers.request_block_bodies(part).await {
+            Ok(Some(bodies)) if !bodies.is_empty() => bodies,
+            _ => return true,
+        };
+        left = left.get(bodies.len()..).unwrap_or_default();
+        for (header, body) in part.iter().cloned().zip(bodies) {
+            if !store.hold_block(&Block { header, body }) {
+                return false;
             }
         }
-        debug!(blocks = known.len(), bytes, "Blocks since the snapshot");
     }
+    true
 }

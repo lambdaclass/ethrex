@@ -60,20 +60,21 @@ also for a snap sync. Set `--snapshot.snap-sync-seconds` if you have measured it
 
 The download takes minutes, and a start needs more than the database: a consensus client that is at the head, peers,
 and the blocks since the snapshot. None of that needs the state. So a small node in the same process prepares it
-(`cmd/ethrex/early_start.rs`). It has the node's key and ports, and in memory the genesis block, and it cannot sync,
-execute or build anything.
+(`cmd/ethrex/early_start.rs`). It has the node's key and ports, and in memory the genesis block. It is a node in snap
+sync whose sync never begins, so it cannot execute, choose or build a block.
 
-- It opens the engine API, but not the public RPC ports. Every payload and every forkchoice update is answered with
-  `SYNCING`, as by any node that syncs. With that a consensus client can sync to the head.
+- It opens the engine API, but not the public RPC ports. Well-formed payloads and forkchoice updates are answered with
+  `SYNCING`, as by any node in snap sync. With that a consensus client can sync to the head.
 - It looks for peers, and keeps those that it found for the start.
 - It fetches the blocks between the snapshot and the head that the consensus client has named, and keeps the ones that
-  the consensus client sends: at most 8,192 blocks and 1 GiB, in memory. They follow from the hash of the head, so a
-  peer cannot send others.
+  the consensus client sends: together at most 8,192 blocks and 1 GiB as RLP, in memory. What peers send follows from the
+  hash of the head, so they cannot send others.
 
 When the datadir is in place, the small node closes its P2P ports. Its engine API stays open until the node has opened
-the database and needs the address. Then the node gets the head and the blocks. It executes them like any others, and it vouches for
-nothing before the [verification gate](./verification_gate.md) opens. If the blocks do not reach down to the
-snapshot, it fetches the rest from peers. If anything of this fails, the start only takes longer.
+the database and needs the address. Then the node gets the head of the last forkchoice update, and the blocks that lead
+to it. Without one, or if a request did not end in time, it gets nothing and waits for the next update. It executes the
+blocks like any others, and it vouches for nothing before the [verification gate](./verification_gate.md) opens. If they
+do not reach down to the snapshot, it fetches the rest from peers. If anything of this fails, the start only takes longer.
 
 ## Finality
 

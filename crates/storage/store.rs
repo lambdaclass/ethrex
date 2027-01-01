@@ -4930,7 +4930,7 @@ pub struct Store {
     /// an earlier retry succeeded.
     canonical_wal_finalize_lock: Arc<Mutex<()>>,
     /// See [`Self::hold_blocks`].
-    held_blocks: Arc<RwLock<HashMap<BlockHash, Block>>>,
+    held_blocks: Arc<RwLock<HeldBlocks>>,
     /// Storage backend (InMemory or EthrexDB).
     pub(crate) backend: Arc<dyn StorageBackend>,
     /// `true` when `backend` may use copy-on-write in-memory snapshots (`EngineType::InMemory`),
@@ -5172,6 +5172,16 @@ pub struct Store {
     /// [`Store::fail_account_state_reads`]. Not compiled into production builds.
     #[cfg(any(test, feature = "testing"))]
     injected_account_read_failure: Arc<Mutex<Option<(Address, usize)>>>,
+}
+
+/// Blocks that wait in memory for a state, see [`Store::collect_blocks`].
+#[derive(Debug, Default)]
+struct HeldBlocks {
+    blocks: HashMap<BlockHash, Block>,
+    /// Their size as RLP.
+    bytes: usize,
+    /// The most blocks and bytes to collect.
+    limit: (usize, usize),
 }
 
 #[derive(Debug, Default)]
@@ -7082,27 +7092,69 @@ impl Store {
         self.write(PENDING_BLOCKS, block_hash.as_bytes().to_vec(), block_value)
     }
 
-    /// Keep blocks that were fetched before this database was there, so that a sync finds them as pending ones.
-    /// They are only in memory, and nobody has executed them. [`Self::release_held_blocks`] forgets them.
-    pub fn hold_blocks(&self, blocks: impl IntoIterator<Item = Block>) {
-        let mut held = self.held_blocks.write().unwrap_or_else(|e| e.into_inner());
-        held.extend(blocks.into_iter().map(|block| (block.hash(), block)));
+    /// From now on, [`Self::hold_block`] takes blocks: at most so many, and so many bytes of them as RLP.
+    ///
+    /// This is for a node that has no state yet and only collects what it will need. Nobody executes these
+    /// blocks here.
+    pub fn collect_blocks(&self, max_blocks: usize, max_bytes: usize) {
+        self.held_blocks_mut().limit = (max_blocks, max_bytes);
+    }
+
+    /// Keep a block in memory, if this store [collects](Self::collect_blocks) them and has room. Returns whether
+    /// it is there now.
+    pub fn hold_block(&self, block: &Block) -> bool {
+        // All but a node that starts from a snapshot end here.
+        if self.held_blocks_ref().limit.0 == 0 {
+            return false;
+        }
+        let (hash, bytes) = (block.hash(), block.length());
+        let mut held = self.held_blocks_mut();
+        if held.blocks.contains_key(&hash) {
+            return true;
+        }
+        let has_room =
+            held.blocks.len() < held.limit.0 && held.bytes.saturating_add(bytes) <= held.limit.1;
+        if has_room {
+            held.bytes += bytes;
+            held.blocks.insert(hash, block.clone());
+        }
+        has_room
+    }
+
+    /// Number and parent of a held block.
+    pub fn held_link(&self, hash: BlockHash) -> Option<(BlockNumber, BlockHash)> {
+        let held = self.held_blocks_ref();
+        let header = &held.blocks.get(&hash)?.header;
+        Some((header.number, header.parent_hash))
+    }
+
+    /// The highest number among the held blocks.
+    pub fn last_held_block(&self) -> Option<BlockNumber> {
+        let held = self.held_blocks_ref();
+        held.blocks.values().map(|block| block.header.number).max()
+    }
+
+    /// Take all held blocks out, and take no more.
+    pub fn take_held_blocks(&self) -> HashMap<BlockHash, Block> {
+        std::mem::take(&mut *self.held_blocks_mut()).blocks
+    }
+
+    /// Keep blocks that were collected before this database was there, so that a sync finds them as pending ones.
+    /// They are only in memory. [`Self::take_held_blocks`] ends that.
+    pub fn hold_blocks(&self, blocks: HashMap<BlockHash, Block>) {
+        self.held_blocks_mut().blocks = blocks;
     }
 
     fn held_block(&self, hash: BlockHash) -> Option<Block> {
-        let held = self.held_blocks.read().unwrap_or_else(|e| e.into_inner());
-        held.get(&hash).cloned()
+        self.held_blocks_ref().blocks.get(&hash).cloned()
     }
 
-    /// The highest number among them.
-    pub fn last_held_block(&self) -> Option<BlockNumber> {
-        let held = self.held_blocks.read().unwrap_or_else(|e| e.into_inner());
-        held.values().map(|block| block.header.number).max()
+    fn held_blocks_ref(&self) -> std::sync::RwLockReadGuard<'_, HeldBlocks> {
+        self.held_blocks.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn release_held_blocks(&self) {
-        let mut held = self.held_blocks.write().unwrap_or_else(|e| e.into_inner());
-        *held = Default::default();
+    fn held_blocks_mut(&self) -> std::sync::RwLockWriteGuard<'_, HeldBlocks> {
+        self.held_blocks.write().unwrap_or_else(|e| e.into_inner())
     }
 
     pub async fn get_pending_block(
@@ -49724,5 +49776,45 @@ mod snapshot_history_tests {
             err.to_string().contains("invalid snapshot body #4"),
             "{err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod held_block_tests {
+    use super::*;
+
+    /// A store that does not collect keeps nothing. One that does keeps to both of its limits, whatever it is
+    /// given, and a sync finds what it kept as pending blocks.
+    #[tokio::test]
+    async fn held_blocks_keep_to_their_limits() {
+        let block = |number| Block {
+            header: BlockHeader {
+                number,
+                ..Default::default()
+            },
+            body: BlockBody::default(),
+        };
+        let store = Store::new("", EngineType::InMemory).expect("store");
+        assert!(!store.hold_block(&block(1)));
+        assert!(store.take_held_blocks().is_empty());
+
+        let size = block(1).length();
+        for (limit, kept) in [((3, usize::MAX), 3), ((100, 2 * size), 2)] {
+            store.collect_blocks(limit.0, limit.1);
+            for number in 1..=9 {
+                assert_eq!(store.hold_block(&block(number)), number <= kept);
+                // The same one again takes no room.
+                assert_eq!(store.hold_block(&block(number)), number <= kept);
+            }
+            assert_eq!(store.last_held_block(), Some(kept));
+            let (hash, parent) = (block(kept).hash(), H256::zero());
+            assert_eq!(store.held_link(hash), Some((kept, parent)));
+            let found = store.get_pending_block(hash).await.expect("read");
+            assert_eq!(found, Some(block(kept)));
+            assert_eq!(store.take_held_blocks().len() as u64, kept);
+            assert!(!store.hold_block(&block(1)), "it has stopped collecting");
+            let found = store.get_pending_block(hash).await.expect("read");
+            assert_eq!(found, None);
+        }
     }
 }

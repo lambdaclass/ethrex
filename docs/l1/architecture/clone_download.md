@@ -222,7 +222,8 @@ node's verification gate and `check-db --deep` use the same code for the state, 
 gate checks the use of pages by itself, since a running node changes it.
 
 `ethrex clone download` waits for all of them. A node that starts with `--syncmode auto` always waits for the check of
-the state, as it executes nothing on a state that was not checked. Once the files are also complete, belong to the
+the state, as it executes nothing on a state that was not checked. If that check fails for a local reason, it is done
+once more on the complete files, and without success there is a snap sync instead. Once the files are also complete, belong to the
 trusted block, have a replay tail that it can execute, and are synced to disk, it gives the other checks 30
 more seconds. What is not done then it does behind the [verification gate](./verification_gate.md).
 

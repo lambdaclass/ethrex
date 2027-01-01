@@ -3097,7 +3097,7 @@ fn forget_held_blocks_later(store: &Store, tracker: &TaskTracker, cancel_token: 
                 break;
             }
         }
-        store.release_held_blocks();
+        store.take_held_blocks();
     });
 }
 
