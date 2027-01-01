@@ -6,8 +6,8 @@
 //! one person asks for never plays a part in the routes of another.
 
 use crate::{
-    Kind, NEXT_SEARCH, Pool, QuoteEngine, QuoteError, Snapshot, WETH, as_erc20, ask::NextBlock,
-    hex, next_header, swap::Bench, uniswap, view_at,
+    Kind, NEXT_SEARCH, Pool, QuoteEngine, QuoteError, Snapshot, State, WETH, as_erc20,
+    ask::NextBlock, hex, next_header, swap::Bench, uniswap, view_at,
 };
 use ethrex_common::{Address, H160, H256};
 use std::{
@@ -35,13 +35,13 @@ pub(crate) const EXTRA_TRIED: usize = 900;
 type Pair = (Address, Address);
 
 /// The two tokens in the order of [`Pairs`].
-fn ordered(a: Address, b: Address) -> Pair {
+pub(crate) fn ordered(a: Address, b: Address) -> Pair {
     let (a, b) = (as_erc20(a), as_erc20(b));
     (a.min(b), a.max(b))
 }
 
 /// The token pairs followed: each in order, and ETH as WETH.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Pairs {
     list: Vec<Pair>,
     set: HashSet<Pair>,
@@ -88,13 +88,64 @@ struct Times {
     searched: u64,
 }
 
+/// Blocks for which what has no pool is not looked up again. A new pool shows a little late.
+const BARREN: u64 = 10;
+/// Remembered at most.
+const MAX_BARREN: usize = 65_536;
+
 #[derive(Default)]
-pub(crate) struct Asked(HashMap<Entry, Times>);
+pub(crate) struct Asked {
+    followed: HashMap<Entry, Times>,
+    /// What had no pool, and the block at which it was looked up. Anybody can name tokens that do
+    /// not exist, and two that do often have no pool of their own.
+    barren: HashMap<Entry, u64>,
+    /// What lasting subscriptions are on, and how many of them. These are not dropped.
+    held: HashMap<Entry, usize>,
+}
+
+/// Keeps tokens followed until it is dropped. See [`QuoteEngine::hold`].
+pub struct Held {
+    engine: Arc<QuoteEngine>,
+    entries: HashSet<Entry>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut asked = self.engine.asked.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in &self.entries {
+            if let Some(times) = asked.held.get_mut(entry) {
+                *times -= 1;
+                if *times == 0 {
+                    asked.held.remove(entry);
+                }
+            }
+        }
+    }
+}
+
+impl Asked {
+    fn is_barren(&self, entry: &Entry, block: u64) -> bool {
+        let looked = self.barren.get(entry);
+        looked.is_some_and(|at| block.abs_diff(*at) < BARREN)
+    }
+
+    fn note_barren(&mut self, entry: Entry, block: u64) {
+        if self.barren.len() >= MAX_BARREN {
+            self.barren.retain(|_, at| block.abs_diff(*at) < BARREN);
+            if self.barren.len() >= MAX_BARREN {
+                self.barren.clear();
+            }
+        }
+        self.barren.insert(entry, block);
+    }
+}
+
+pub(crate) type Identity = (Address, H256, Address, Address);
 
 /// What makes two pools the same, whatever their state.
-pub(crate) fn identity(pool: &Pool) -> (Address, H256, Address, Address) {
+pub(crate) fn identity(pool: &Pool) -> Identity {
     let id = match pool.kind {
-        Kind::V4 { id, .. } => id,
+        Kind::V4 { id, .. } | Kind::Ekubo { id, .. } => id,
         _ => H256::zero(),
     };
     (pool.address, id, pool.token0, pool.token1)
@@ -120,8 +171,16 @@ impl QuoteEngine {
         self.core.iter().map(|core| ordered(a, *core)).collect()
     }
 
-    /// Whether the snapshot already has the pools to route between two tokens. If not, and it
-    /// follows any token, [`Self::follow_tokens`] gets them.
+    /// Whether there is nothing to look up for an entry as of a block: it is followed, or had no pool
+    /// a moment ago.
+    fn settled(asked: &Asked, entry: &Entry, block: u64) -> bool {
+        let followed = asked.followed.get(entry);
+        followed.is_some_and(|times| block.abs_diff(times.searched) < NEXT_SEARCH)
+            || asked.is_barren(entry, block)
+    }
+
+    /// Whether the snapshot already has the pools to route between two tokens, or there were none a
+    /// moment ago. If not, and it follows any token, [`Self::follow_tokens`] gets them.
     pub fn follows(&self, a: Address, b: Address) -> bool {
         let Some(snapshot) = self.snapshot().filter(|_| self.any) else {
             return true;
@@ -129,15 +188,34 @@ impl QuoteEngine {
         let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
         let mut all = true;
         for entry in self.entries(a, b) {
-            match asked.0.get_mut(&entry) {
-                Some(times) => {
-                    times.asked = Instant::now();
-                    all &= snapshot.number.abs_diff(times.searched) < NEXT_SEARCH;
-                }
-                None => all = false,
+            all &= Self::settled(&asked, &entry, snapshot.number);
+            if let Some(times) = asked.followed.get_mut(&entry) {
+                times.asked = Instant::now();
             }
         }
         all
+    }
+
+    /// Keeps the tokens of some pairs from being dropped once they are followed. `None` if too many
+    /// are held already: half of the room stays for what is asked for once. Without that, more
+    /// subscriptions than there is room for would push out each other's tokens over and over.
+    pub fn hold(self: &Arc<Self>, pairs: &[(Address, Address)]) -> Option<Held> {
+        let pairs = pairs.iter().filter(|_| self.any);
+        let entries: HashSet<_> = pairs.flat_map(|(a, b)| self.entries(*a, *b)).collect();
+        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        let new = entries.iter().filter(|e| !asked.held.contains_key(e));
+        let new = new.count();
+        if new > 0 && asked.held.len() + new > self.max_asked.div_ceil(2) {
+            return None;
+        }
+        for entry in &entries {
+            *asked.held.entry(*entry).or_default() += 1;
+        }
+        drop(asked);
+        Some(Held {
+            engine: Arc::clone(self),
+            entries,
+        })
     }
 
     /// Looks up the pools of two tokens that are not followed yet, or not looked up for an hour,
@@ -153,16 +231,65 @@ impl QuoteEngine {
             return Ok(());
         };
         let known = &mut *guard;
-        let header = self.header(&snapshot)?;
+        let pairs = known.pairs.clone();
+        let done = self.look_up(a, b, &snapshot, known);
+        if done.is_err() {
+            // As if nobody had asked.
+            known.pairs = pairs;
+            known.probed.keep(&known.pairs);
+        }
+        if let Some(snapshot) = done? {
+            // They are out, so what goes wrong from here on takes nothing back.
+            self.ready_for_builder(&snapshot, known)?;
+        }
+        debug!(?a, ?b, took = ?started.elapsed(), "Tokens followed");
+        Ok(())
+    }
+
+    /// Publishes the pools of two tokens, and only then tells that they are followed. Gives the
+    /// snapshot if there is a new one.
+    fn look_up(
+        &self,
+        a: Address,
+        b: Address,
+        snapshot: &Arc<Snapshot>,
+        known: &mut crate::Known,
+    ) -> Result<Option<Arc<Snapshot>>, QuoteError> {
+        let header = self.header(snapshot)?;
         let view = view_at(&self.store, &header)?;
         let mut next = NextBlock::after(&self.store, &header)?;
         let mut pools = snapshot.pools.clone();
         let mut have: HashSet<_> = pools.iter().map(identity).collect();
         let mut added = 0;
+        // Others only get to know once the pools are there for them.
+        let mut looked = Vec::new();
         let time = next_header(&header).timestamp;
-        for entry in self.entries(a, b) {
+        let mut entries = self.entries(a, b);
+        {
+            let asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+            entries.retain(|entry| !Self::settled(&asked, entry, snapshot.number));
+        }
+        for entry in entries {
             let pairs = self.pairs_of(entry);
             let mut found = uniswap(&view, &mut next, &pairs, known)?;
+            // That chose anew among the pools that anybody can make. Others of these pairs have to
+            // go, or there would be more than the most.
+            let id = |pool: &Pool| match (&pool.kind, &pool.state) {
+                (Kind::V4 { .. }, State::V3(_)) | (Kind::Ekubo { .. }, _) => pool.name(),
+                _ => None,
+            };
+            let (ours, chosen) = (Pairs::new(&pairs), found.iter().filter_map(id));
+            let chosen: HashSet<H256> = chosen.collect();
+            let before = pools.len();
+            pools.retain(|pool| {
+                let stays = id(pool).is_none_or(|id| chosen.contains(&id))
+                    || !ours.has(pool.token0, pool.token1);
+                if !stays {
+                    have.remove(&identity(pool));
+                }
+                stays
+            });
+            added += before - pools.len();
             found.extend(known.curve.listed(&view, time, &pairs, &pools)?);
             found.extend(known.curve.search(&view, time, &pairs, &pools)?);
             found.extend(known.fluid.listed(&mut next, &view, &pairs)?);
@@ -172,52 +299,76 @@ impl QuoteEngine {
             pools.extend(found);
             // An address without pools must not push out a token that has some.
             let on = |pool: &Pool| pairs.contains(&ordered(pool.token0, pool.token1));
-            let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
-            if pools.iter().any(on) || known.probed.trades(on) {
+            let any = pools.iter().any(on) || known.probed.trades(on);
+            if any {
                 known.pairs.add(&pairs);
+            } else {
+                known.pairs.drop(&pairs);
+            }
+            looked.push((entry, any));
+        }
+        // Only those that came with these tokens. Others have had their time in this block.
+        if known.probed.untried() {
+            let bench = Bench::new(self, &header)?;
+            let now = Snapshot::new(snapshot.number, snapshot.hash, pools, &self.core);
+            let fresh = known.probed.refresh(&bench, &mut next, &view, &now, true)?;
+            pools = now.pools;
+            for pool in fresh {
+                pools.retain(|old| identity(old) != identity(&pool));
+                pools.push(pool);
+                added += 1;
+            }
+        }
+        // One that made room for these is not followed any more.
+        let before = pools.len();
+        pools.retain(|pool| known.probed.has(pool));
+        added += before - pools.len();
+        // Held until the snapshot is out, so that nobody is told of pools that are not in it yet.
+        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        for (entry, any) in looked {
+            asked.barren.remove(&entry);
+            if any {
                 let times = Times {
                     asked: Instant::now(),
                     searched: snapshot.number,
                 };
-                asked.0.insert(entry, times);
+                asked.followed.insert(entry, times);
             } else {
-                asked.0.remove(&entry);
-                known.pairs.drop(&pairs);
+                asked.followed.remove(&entry);
+                asked.note_barren(entry, snapshot.number);
             }
         }
-        let bench = Bench::new(self, &header)?;
-        let now = Snapshot::new(snapshot.number, snapshot.hash, pools, &self.core);
-        let fresh = known.probed.refresh(&bench, &mut next, &view, &now)?;
-        let mut pools = now.pools;
-        for pool in fresh {
-            pools.retain(|old| identity(old) != identity(&pool));
-            pools.push(pool);
-            added += 1;
-        }
-        if self.forget(known) {
-            pools.retain(|pool| known.pairs.has(pool.token0, pool.token1));
+        if self.forget(&mut asked, known) {
+            pools.retain(|pool| {
+                let stays = known.pairs.has(pool.token0, pool.token1);
+                if !stays {
+                    known.let_go(pool);
+                }
+                stays
+            });
         } else if added == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let complete = snapshot.complete();
         let snapshot = Snapshot::new(snapshot.number, snapshot.hash, pools, &self.core);
         snapshot.complete.store(complete, Ordering::Release);
-        self.publish(&Arc::new(snapshot));
-        debug!(?a, ?b, added, took = ?started.elapsed(), "Tokens followed");
-        Ok(())
+        let snapshot = Arc::new(snapshot);
+        self.publish(&snapshot);
+        Ok(Some(snapshot))
     }
 
     /// Drops what was asked for longest ago, down to [`MAX_ASKED`]. Tells if it dropped any.
-    fn forget(&self, known: &mut crate::Known) -> bool {
-        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
-        if asked.0.len() <= self.max_asked {
+    fn forget(&self, asked: &mut Asked, known: &mut crate::Known) -> bool {
+        if asked.followed.len() <= self.max_asked {
             return false;
         }
-        let mut by_age: Vec<(Instant, Entry)> =
-            asked.0.iter().map(|(e, times)| (times.asked, *e)).collect();
+        let excess = asked.followed.len() - self.max_asked;
+        let free = asked.followed.iter();
+        let free = free.filter(|(entry, _)| !asked.held.contains_key(entry));
+        let mut by_age: Vec<(Instant, Entry)> = free.map(|(e, times)| (times.asked, *e)).collect();
         by_age.sort_unstable();
-        for (_, entry) in &by_age[..by_age.len() - self.max_asked] {
-            asked.0.remove(entry);
+        for (_, entry) in by_age.iter().take(excess) {
+            asked.followed.remove(entry);
             known.pairs.drop(&self.pairs_of(*entry));
         }
         known.probed.keep(&known.pairs);

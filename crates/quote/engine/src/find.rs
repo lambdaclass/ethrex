@@ -1,15 +1,16 @@
 //! Finds pools that are followed by trying swaps in them, by asking the registries on chain:
 //! Curve's for the pools that [`crate::curve`] leaves out, and Maverick's. Balancer V2 has none
-//! that tells pools by token, so its busiest pools are named here.
+//! that tells pools by token. Some of its pools are named here, and the others show when they trade.
 
 use crate::{Kind, WETH, ask::NextBlock, hex};
 use bytes::Bytes;
-use ethrex_common::{Address, H160, U256};
+use ethrex_common::{Address, H160, H256, U256, types::Log};
+use std::collections::BTreeSet;
 
 /// Curve's registry of its registries.
 const CURVE: Address = H160(hex(b"f98b45fa17de75fb1ad0e7afd971b0ca00e379fc"));
 const MAVERICK: Address = H160(hex(b"0a7e848aca42d879ef06507fca0e7b33a0a63c1e"));
-const BALANCER: Address = H160(hex(b"ba12222222228d8ba445958a75a0704d566bf2c8"));
+pub(crate) const BALANCER: Address = H160(hex(b"ba12222222228d8ba445958a75a0704d566bf2c8"));
 
 /// `find_pools_for_coins(address,address)`, `coins(uint256)`, and `gamma()`, which only pools
 /// for tokens of unequal value have.
@@ -18,6 +19,13 @@ const COINS: [u8; 4] = hex(b"c6610657");
 const GAMMA: [u8; 4] = hex(b"b1373929");
 /// `lookup(address,address,uint256,uint256)`.
 const LOOKUP: [u8; 4] = hex(b"e262790d");
+/// `keccak("Swap(bytes32,address,address,uint256,uint256)")`: the vault names the pool and the two
+/// tokens.
+const BALANCER_SWAP: H256 = H256(hex(
+    b"2170c741c41531aec20e7c107c24eecfdd15e69c9bb0a8dd37b1840b9e0b207b",
+));
+/// Pairs of tokens that Balancer's pools were seen to trade, at most.
+const MAX_SEEN: usize = 10_000;
 /// `getPoolTokens(bytes32)`.
 const POOL_TOKENS: [u8; 4] = hex(b"f94d4668");
 
@@ -40,10 +48,55 @@ const MOST: usize = 6;
 /// A pool this many times smaller than the largest of its pair is not worth following.
 const TOO_SMALL: f64 = 1_000.0;
 const MAX_COINS: usize = 8;
+/// Pools whose balances a token may not tell before no more are asked about.
+const MOST_SILENT: usize = 8;
 /// Maverick pools listed per pair.
 const MAX_LISTED: u64 = 100;
 
 type Found = (Address, [Address; 2], Kind);
+
+/// Balancer's pools that traded, each with two of its tokens.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Traded(BTreeSet<(Address, Address, Address)>);
+
+impl Traded {
+    /// Takes note of a swap in Balancer's vault. Gives the pool if it was not known to trade the
+    /// two tokens.
+    pub fn note(
+        &mut self,
+        log: &Log,
+        any: bool,
+        wanted: impl Fn(Address, Address) -> bool,
+    ) -> Option<Found> {
+        let [event, id, sold, bought] = log.topics[..] else {
+            return None;
+        };
+        if log.address != BALANCER || event != BALANCER_SWAP {
+            return None;
+        }
+        let pool = Address::from_slice(&id.0[..20]);
+        let (sold, bought) = (Address::from(sold), Address::from(bought));
+        let tokens = [sold.min(bought), sold.max(bought)];
+        // Somebody may ask for its tokens later. Those of our pairs have room of their own.
+        let room = match wanted(tokens[0], tokens[1]) {
+            true => 2 * MAX_SEEN,
+            false if any => MAX_SEEN,
+            false => 0,
+        };
+        if self.0.len() >= room {
+            return None;
+        }
+        let new = self.0.insert((tokens[0], tokens[1], pool));
+        new.then_some((pool, tokens, Kind::Balancer))
+    }
+
+    pub fn between(&self, a: Address, b: Address) -> impl Iterator<Item = Found> {
+        let (a, b) = (a.min(b), a.max(b));
+        let all = (a, b, Address::zero())..=(a, b, Address::repeat_byte(0xff));
+        let pools = self.0.range(all);
+        pools.map(|(a, b, pool)| (*pool, [*a, *b], Kind::Balancer))
+    }
+}
 
 /// The pools for a pair. `followed` tells those that need no trying.
 pub(crate) fn pools(
@@ -120,15 +173,24 @@ fn balancer(next: &mut NextBlock, pair: (Address, Address)) -> Vec<Found> {
 /// The pools that hold most of the pair's tokens.
 fn largest(next: &mut NextBlock, pools: Vec<Address>, pair: (Address, Address)) -> Vec<Address> {
     let mut sizes: Vec<(f64, Address)> = Vec::new();
+    let mut silent = 0;
     for pool in pools {
         let mut held = |token| {
-            let tokens = next.balance(token, pool).unwrap_or_default() as f64;
+            let tokens = next.balance(token, pool)? as f64;
             // Some pools wrap their ETH only when they pay it out.
             let ether = (token == WETH).then(|| next.ether(pool)).flatten();
-            tokens + ether.unwrap_or_default() as f64
+            Some(tokens + ether.unwrap_or_default() as f64)
+        };
+        let (Some(one), Some(other)) = (held(pair.0), held(pair.1)) else {
+            // Some balances are more than we count. But a token that tells none may take long not to.
+            silent += 1;
+            if silent == MOST_SILENT {
+                break;
+            }
+            continue;
         };
         // As in a pool of the two alone. Tokens have different units, which this leaves in all.
-        let size = (held(pair.0) * held(pair.1)).sqrt();
+        let size = (one * other).sqrt();
         if size > 0.0 {
             sizes.push((size, pool));
         }
@@ -181,6 +243,32 @@ fn addresses(answer: Answer) -> Vec<Address> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn learns_of_balancer_pools_by_their_swaps() {
+        let token = Address::from_low_u64_be;
+        let mut id = H256::repeat_byte(3);
+        id.0[..20].copy_from_slice(&token(9).0);
+        let swap = |address, sold: u64, bought: u64| Log {
+            address,
+            topics: vec![BALANCER_SWAP, id, token(sold).into(), token(bought).into()],
+            data: Bytes::new(),
+        };
+        let note = |traded: &mut Traded, log: &Log| traded.note(log, false, |a, _| a == token(1));
+        let mut traded = Traded::default();
+        let pool = (token(9), [token(1), token(2)], Kind::Balancer);
+        assert_eq!(note(&mut traded, &swap(token(5), 2, 1)), None);
+        assert_eq!(note(&mut traded, &swap(BALANCER, 2, 1)), Some(pool));
+        assert_eq!(note(&mut traded, &swap(BALANCER, 1, 2)), None);
+        assert!(note(&mut traded, &swap(BALANCER, 1, 3)).is_some());
+        // Others only where any token may be asked for.
+        let other = swap(BALANCER, 4, 3);
+        assert_eq!(note(&mut traded, &other), None);
+        assert!(traded.note(&other, true, |_, _| false).is_some());
+        let between = |a, b| traded.between(token(a), token(b)).collect::<Vec<_>>();
+        assert_eq!(between(2, 1), [pool]);
+        assert_eq!(between(2, 3), []);
+    }
 
     #[test]
     fn reads_lists_and_refuses_odd_ones() {

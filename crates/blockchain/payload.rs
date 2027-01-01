@@ -863,7 +863,7 @@ impl PayloadBuildContext {
             .get_block_header_by_hash(payload.header.parent_hash)
             .map_err(|e| EvmError::DB(e.to_string()))?
             .ok_or_else(|| EvmError::DB("parent header not found".to_string()))?;
-        let vm_db = StoreVmDatabase::new_with_block_hash_cache(
+        let vm_db = StoreVmDatabase::new_with_unshared_state_view_and_block_hash_cache(
             storage.clone(),
             parent_header,
             block_hash_cache,
@@ -1977,7 +1977,7 @@ impl Blockchain {
                     // AND hold `state_task` through eviction, registry insertion, speculative
                     // spawn, and `tx.send(Some(Ok(())))` (all synchronous O(1) ops, zero
                     // `.await`s) so publication is 100% linearizable with `BaselineWaiterGuard::drop`.
-                    let evicted = {
+                    let (evicted, missed) = {
                         let mut tracker_guard = worker_tracker_task.lock().await;
                         let mut payloads = self_task.payloads.lock().await;
                         let owns_reservation = tracker_guard
@@ -2035,6 +2035,7 @@ impl Blockchain {
                         let cancel_token = CancellationToken::new();
                         let already_superseded =
                             is_parent_superseded(&self_task.storage, parent_hash);
+                        let build = cancel_token.clone();
 
                         if already_superseded {
                             // Canonical head already moved off `parent_hash` while baseline built:
@@ -2082,16 +2083,26 @@ impl Blockchain {
                                     arrival_seq: baseline_entry_id,
                                     parent_hash,
                                     cancel: cancel_token,
-                                    latest: empty_arc,
+                                    latest: Arc::clone(&empty_arc),
                                     frozen: false,
                                 }),
                             ),
                         );
                         let _ = tx.send(Some(Ok(())));
                         drop(st);
-                        evicted
+                        // Under the `payloads` lock, so that a better block of the worker above
+                        // cannot come before this one.
+                        let missed = if already_superseded {
+                            None
+                        } else {
+                            self_task
+                                .built_blocks
+                                .publish(&empty_arc, &build, slot_deadline)
+                        };
+                        (evicted, missed)
                     };
                     drop(evicted);
+                    drop(missed);
                 });
 
                 tracker_guard
@@ -2282,6 +2293,7 @@ impl Blockchain {
                     // replace it when the new candidate achieves `block_value >= existing`.
                     // Keep the rebuild loop running when a lower-value candidate is skipped so
                     // a later, higher-value rebuild can still upgrade the payload.
+                    let mut missed = None;
                     let (keep_running, discarded) = {
                         let mut guard = self.payloads.lock().await;
                         if let Some((_, PayloadOrTask::Task(task))) =
@@ -2296,6 +2308,11 @@ impl Blockchain {
                                 && !is_parent_superseded(&self.storage, task.parent_hash)
                             {
                                 if should_replace_candidate(&task.latest, &built_arc) {
+                                    missed = self.built_blocks.publish(
+                                        &built_arc,
+                                        &task.cancel,
+                                        slot_deadline,
+                                    );
                                     let prev = std::mem::replace(&mut task.latest, built_arc);
                                     (true, Some(prev))
                                 } else {
@@ -2315,6 +2332,7 @@ impl Blockchain {
                         }
                     };
                     drop(discarded);
+                    drop(missed);
                     if !keep_running {
                         break;
                     }

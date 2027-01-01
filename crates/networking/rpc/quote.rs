@@ -1,18 +1,19 @@
 //! `quote_*`: swap quotes from the node's own pool engine (`--quote.pairs`, `--quote.any`).
 
+use crate::eth::{RpcEvmClass, acquire_rpc_evm_permit, spawn_rpc_evm_blocking};
 use crate::subscription_manager::{SubscriptionManagerProtocol, subscription_notification};
 use crate::{RpcApiContext, RpcErr, RpcHandler};
 use ethrex_common::{Address, H256, U256, types::MempoolTransaction};
 use ethrex_crypto::NativeCrypto;
 use ethrex_quote_engine::{
-    Ahead, Exchange, Feed, Kind, MAKERS, Order, Pool, QuoteEngine, Route, SWAP_GAS, Snapshot,
+    Ahead, Exchange, Feed, Held, Kind, MAKERS, Order, Pool, QuoteEngine, Route, SWAP_GAS, Snapshot,
     State, SwapError,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 use spawned_concurrency::error::ActorError;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::mpsc::Sender;
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc::Sender};
 
 /// The gas that `legCost` is the cost of.
 const LEG_GAS: f64 = 120_000.0;
@@ -42,6 +43,7 @@ fn describe(pool: &Pool) -> Value {
         } => 2_500,
         Kind::V2 { .. } => 3_000,
         Kind::V3 { fee, .. } | Kind::V4 { fee, .. } | Kind::Fluid { fee } => fee,
+        Kind::Ekubo { fee, .. } => (fee as f64 / 2f64.powi(64) * 1e6).round() as u32,
         _ => 0,
     };
     let mut described = json!({
@@ -57,7 +59,22 @@ fn describe(pool: &Pool) -> Value {
     }
     if pool.kind == Kind::Maker {
         let maker = MAKERS.iter().find(|(_, address)| *address == pool.address);
-        described["maker"] = json!(maker.map(|(name, _)| name));
+        // Others of the feed go by their address.
+        let name = maker.map_or_else(|| format!("{:#x}", pool.address), |m| m.0.to_owned());
+        described["maker"] = json!(name);
+    }
+    if let Kind::Ekubo {
+        id,
+        spacing,
+        extension,
+        fee,
+    } = pool.kind
+    {
+        described["id"] = json!(id);
+        described["tickSpacing"] = json!(spacing);
+        described["extension"] = json!(extension);
+        // As the contract takes it, in parts of 2^64.
+        described["fee"] = json!(format!("{fee:#x}"));
     }
     if let Kind::V4 {
         id, spacing, hooks, ..
@@ -116,7 +133,7 @@ impl RpcHandler for ExactInputRequest {
 /// and through other tokens where that pays. Legs come in an order that can be executed. A
 /// `borrowed` leg spends a token before it is in hand, so it takes a flash loan or flash swap.
 /// ETH (address zero, in V4 and Fluid pools) and WETH count as one token, so a leg may need wrapping first.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RouteRequest {
     token_in: Address,
@@ -140,10 +157,8 @@ async fn ahead(
     after: Option<&After>,
     makers: bool,
 ) -> Result<Option<Arc<Ahead>>, RpcErr> {
+    one_state(after, makers)?;
     match after {
-        Some(_) if makers => Err(RpcErr::BadParams(
-            "give after or makers, not both".to_owned(),
-        )),
         Some(after) => after.run(context).await.map(Some),
         None if makers => Ok(engine(context)?.makers()),
         None => Ok(None),
@@ -176,9 +191,30 @@ fn gas_cost(
             })?;
             Ok(wei * worth)
         }
-        (Some(_), Some(_)) => Err(RpcErr::BadParams(
-            "give legCost or gasPrice, not both".to_owned(),
+        (Some(_), Some(_)) => one_cost(leg_cost, gas_price).map(|()| 0.0),
+    }
+}
+
+/// Both tell the same.
+fn one_cost(leg_cost: Option<U256>, gas_price: Option<U256>) -> Result<(), RpcErr> {
+    if leg_cost.is_some() && gas_price.is_some() {
+        let reason = "give legCost or gasPrice, not both";
+        return Err(RpcErr::BadParams(reason.to_owned()));
+    }
+    for (cost, name) in [(leg_cost, "legCost"), (gas_price, "gasPrice")] {
+        cost.map(|cost| in_128_bits(cost, name)).transpose()?;
+    }
+    Ok(())
+}
+
+/// One state to quote on, with no more transactions than allowed.
+fn one_state(after: Option<&After>, makers: bool) -> Result<(), RpcErr> {
+    match after {
+        Some(_) if makers => Err(RpcErr::BadParams(
+            "give after or makers, not both".to_owned(),
         )),
+        Some(after) => after.check(),
+        None => Ok(()),
     }
 }
 
@@ -198,12 +234,122 @@ enum Pending {
     Pending,
 }
 
+/// Transactions that one request can name.
+const MAX_AFTER: usize = 64;
+
+/// Turns for one kind of work, and how many may wait for one. Those that come then are turned away
+/// at once, so that nobody waits behind a crowd.
+struct Turns {
+    at_once: Semaphore,
+    here: Semaphore,
+}
+
+impl Turns {
+    const fn new(at_once: usize, waiting: usize) -> Self {
+        Self {
+            at_once: Semaphore::const_new(at_once),
+            here: Semaphore::const_new(at_once + waiting),
+        }
+    }
+
+    async fn next(&'static self) -> Result<Turn, RpcErr> {
+        let busy = || RpcErr::ServerError("too many requests for quotes of this kind".to_owned());
+        let here = self.here.try_acquire().map_err(|_| busy())?;
+        let turn = tokio::time::timeout(QUEUE, self.at_once.acquire()).await;
+        let turn = turn.map_err(|_| busy())?;
+        Ok(Turn {
+            _turn: turn.map_err(|e| RpcErr::Internal(e.to_string()))?,
+            _here: here,
+        })
+    }
+}
+
+/// Lasts until it is dropped.
+struct Turn {
+    _turn: SemaphorePermit<'static>,
+    _here: SemaphorePermit<'static>,
+}
+
+/// One request at a time looks up new tokens: they would wait for each other in the engine, and with
+/// them the update for the next block.
+static LOOK_UP: Turns = Turns::new(1, 64);
+/// Requests that ask a maker at once. They mostly wait for a network, and run a contract once or
+/// twice, so they take no slot of those that run contracts all along. Others do without.
+static ASK_MAKER: Semaphore = Semaphore::const_new(2);
+/// Requests that run pending transactions. They wait for their turn before they take a slot that
+/// requests of other kinds need too. One is enough for `pending`, as all of them share an answer.
+static RUN_PENDING: Turns = Turns::new(1, 64);
+static RUN_THESE: Turns = Turns::new(2, 8);
+/// Searches for a route. They mostly take less than a millisecond, but hundreds of pools can make it
+/// many, so they stay off the threads that answer everybody.
+static SEARCH: Turns = Turns::new(8, 1_024);
+/// Subscriptions that work out what to tell at once. There can be thousands, and each does after
+/// every block, on threads that the engine API needs too.
+static TELL: Semaphore = Semaphore::const_new(4);
+/// How long to wait for a turn.
+const QUEUE: Duration = Duration::from_secs(5);
+
+/// Runs what is too long for an async thread, in one of the slots that all public requests share
+/// which run contracts. They leave the engine API its threads.
+async fn run_heavy<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, RpcErr> + Send + 'static,
+) -> Result<T, RpcErr> {
+    let permit = acquire_rpc_evm_permit(RpcEvmClass::Heavy, None, "quote queue timeout").await?;
+    spawn_rpc_evm_blocking(permit, work).await
+}
+
+/// [`run_heavy`] with such a turn. The work keeps it until it is done, also if the request is
+/// dropped before.
+async fn run_in_turn<T: Send + 'static>(
+    turn: Turn,
+    work: impl FnOnce() -> Result<T, RpcErr> + Send + 'static,
+) -> Result<T, RpcErr> {
+    run_heavy(move || {
+        let _turn = turn;
+        work()
+    })
+    .await
+}
+
+/// Keeps the tokens of a subscription followed for as long as it lasts.
+fn hold(engine: &Arc<QuoteEngine>, pairs: &[(Address, Address)]) -> Result<Held, RpcErr> {
+    let held = engine.hold(pairs);
+    held.ok_or_else(|| RpcErr::ServerError("subscriptions are on too many tokens".to_owned()))
+}
+
+/// The turn to look up tokens. It does nothing if all is `settled` once its turn comes.
+async fn look_up(
+    settled: impl FnOnce() -> bool,
+    work: impl FnOnce() -> Result<(), RpcErr> + Send + 'static,
+) -> Result<(), RpcErr> {
+    let turn = LOOK_UP.next().await?;
+    if settled() {
+        return Ok(());
+    }
+    run_in_turn(turn, work).await
+}
+
 impl After {
+    fn check(&self) -> Result<(), RpcErr> {
+        match self {
+            Self::These(hashes) if hashes.len() > MAX_AFTER => Err(RpcErr::BadParams(format!(
+                "after takes at most {MAX_AFTER} transactions"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// Runs the transactions, which can take some hundred milliseconds.
     async fn run(&self, context: &RpcApiContext) -> Result<Arc<Ahead>, RpcErr> {
+        self.check()?;
         let engine = engine(context)?;
         let blockchain = Arc::clone(&context.blockchain);
         let after = self.clone();
+        let of = match self {
+            Self::Pending(_) => &RUN_PENDING,
+            Self::These(_) => &RUN_THESE,
+        };
+        let turn = of.next().await?;
         let run = move || match after {
             Self::Pending(_) => engine
                 .after_mempool(&blockchain.mempool)
@@ -228,9 +374,7 @@ impl After {
                     .map_err(|e| RpcErr::ServerError(e.to_string()))
             }
         };
-        tokio::task::spawn_blocking(run)
-            .await
-            .map_err(|e| RpcErr::Internal(e.to_string()))?
+        run_in_turn(turn, run).await
     }
 }
 
@@ -247,12 +391,16 @@ async fn follow(engine: &Arc<QuoteEngine>, a: Address, b: Address) -> Result<(),
     if engine.follows(a, b) {
         return Ok(());
     }
-    let engine = Arc::clone(engine);
-    // It reads the state and runs contracts, which is too long for an async thread.
-    tokio::task::spawn_blocking(move || engine.follow_tokens(a, b))
-        .await
-        .map_err(|e| RpcErr::Internal(e.to_string()))?
-        .map_err(|e| RpcErr::Internal(e.to_string()))
+    let worker = Arc::clone(engine);
+    // Somebody before may have asked for the same. If not, this reads the state and runs contracts.
+    look_up(
+        || engine.follows(a, b),
+        move || {
+            let done = worker.follow_tokens(a, b);
+            done.map_err(|e| RpcErr::Internal(e.to_string()))
+        },
+    )
+    .await
 }
 
 fn describe_legs(snapshot: &Snapshot, route: &Route) -> Vec<Value> {
@@ -281,14 +429,20 @@ impl RpcHandler for RouteRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        // Before any work is done for it.
+        self.amount()?;
+        one_cost(self.leg_cost, self.gas_price)?;
+        one_state(self.after.as_ref(), self.makers)?;
         follow(&engine(&context)?, self.token_in, self.token_out).await?;
         let ahead = ahead(&context, self.after.as_ref(), self.makers).await?;
         let snapshot = match &ahead {
             Some(ahead) => Arc::clone(&ahead.snapshot),
             None => snapshot(&context)?,
         };
+        let turn = SEARCH.next().await?;
         let route = self
-            .find(&snapshot)?
+            .find_apart(turn, &snapshot)
+            .await?
             .ok_or_else(|| RpcErr::ServerError("no route can fill this swap".to_string()))?;
         let mut answer = describe_route(&snapshot, &route);
         if let Some(ahead) = ahead.filter(|_| self.after.is_some()) {
@@ -299,11 +453,29 @@ impl RpcHandler for RouteRequest {
 }
 
 impl RouteRequest {
-    fn find(&self, snapshot: &Snapshot) -> Result<Option<Route>, RpcErr> {
-        let amount = in_128_bits(self.amount_in, "amountIn")?;
-        if amount == 0 {
-            return Err(RpcErr::BadParams("amountIn is zero".to_owned()));
+    fn amount(&self) -> Result<u128, RpcErr> {
+        match in_128_bits(self.amount_in, "amountIn")? {
+            0 => Err(RpcErr::BadParams("amountIn is zero".to_owned())),
+            amount => Ok(amount),
         }
+    }
+
+    /// [`Self::find`] on a thread of its own, which keeps `turn` until it is done.
+    async fn find_apart<T: Send + 'static>(
+        &self,
+        turn: T,
+        snapshot: &Arc<Snapshot>,
+    ) -> Result<Option<Route>, RpcErr> {
+        let (request, snapshot) = (self.clone(), Arc::clone(snapshot));
+        let found = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            request.find(&snapshot)
+        });
+        found.await.map_err(|e| RpcErr::Internal(e.to_string()))?
+    }
+
+    fn find(&self, snapshot: &Snapshot) -> Result<Option<Route>, RpcErr> {
+        let amount = self.amount()?;
         let gas_price = gas_cost(snapshot, self.token_out, self.leg_cost, self.gas_price)?;
         Ok(snapshot.route(self.token_in, self.token_out, amount, gas_price))
     }
@@ -353,9 +525,13 @@ pub(crate) async fn subscribe_route(
         after: None,
         makers: false,
     };
-    follow(&engine(context)?, request.token_in, request.token_out).await?;
     // Bad requests fail here rather than in silence later.
-    request.find(&*snapshot(context)?)?;
+    request.amount()?;
+    one_cost(request.leg_cost, request.gas_price)?;
+    let held = hold(&engine(context)?, &[(request.token_in, request.token_out)])?;
+    follow(&engine(context)?, request.token_in, request.token_out).await?;
+    let turn = SEARCH.next().await?;
+    request.find_apart(turn, &snapshot(context)?).await?;
     let (Some(engine), Some(ws)) = (context.quotes.clone(), context.ws.as_ref()) else {
         return Err(RpcErr::Internal("quotes are off".to_owned()));
     };
@@ -365,50 +541,63 @@ pub(crate) async fn subscribe_route(
         Ok(None) => return Ok(Ok(None)),
         Err(error) => return Ok(Err(error)),
     };
-    let mut changes = engine.changes();
-    // Tell the current route at once.
-    changes.mark_changed();
     let subscription = id.clone();
     tokio::spawn(async move {
-        let mut told: Option<Option<Route>> = None;
-        loop {
-            tokio::select! {
-                () = stop.cancelled() => return,
-                () = sender.closed() => return,
-                changed = changes.changed() => if changed.is_err() { return },
-            }
-            // Its tokens stay followed as long as it lasts.
-            if let Err(error) = follow(&engine, request.token_in, request.token_out).await {
-                tracing::debug!(%error, "Tokens of a subscription not followed");
-            }
-            let Some(snapshot) = engine.snapshot() else {
-                continue;
-            };
-            // Tenths of a millisecond: not worth another thread.
-            let Ok(route) = request.find(&snapshot) else {
-                continue;
-            };
-            if told
-                .as_ref()
-                .is_some_and(|told| !differs(told.as_ref(), route.as_ref(), min_change))
-            {
-                continue;
-            }
-            let answer = match &route {
-                Some(route) => describe_route(&snapshot, route),
-                None => json!({
-                    "blockNumber": format!("{:#x}", snapshot.number),
-                    "blockHash": snapshot.hash,
-                    "amountOut": null,
-                    "legs": [],
-                }),
-            };
-            // A client that is behind gets the next change instead, whatever it is.
-            let notification = subscription_notification(&subscription, &answer.to_string());
-            told = sender.try_send(notification).is_ok().then_some(route);
+        let _held = held;
+        tokio::select! {
+            () = stop.cancelled() => {}
+            () = sender.closed() => {}
+            () = tell_routes(&engine, &request, min_change, &subscription, &sender) => {}
         }
     });
     Ok(Ok(Some(id)))
+}
+
+/// Sends the route, and again what it changes to, for as long as the engine runs.
+async fn tell_routes(
+    engine: &Arc<QuoteEngine>,
+    request: &RouteRequest,
+    min_change: u32,
+    subscription: &str,
+    sender: &Sender<String>,
+) {
+    let mut changes = engine.changes();
+    // Tell the current route at once.
+    changes.mark_changed();
+    let mut told: Option<Option<Route>> = None;
+    while changes.changed().await.is_ok() {
+        // Its tokens stay followed as long as it lasts.
+        if let Err(error) = follow(engine, request.token_in, request.token_out).await {
+            tracing::debug!(%error, "Tokens of a subscription not followed");
+        }
+        let Some(snapshot) = engine.snapshot() else {
+            continue;
+        };
+        let Ok(turn) = TELL.acquire().await else {
+            return;
+        };
+        let Ok(route) = request.find_apart(turn, &snapshot).await else {
+            continue;
+        };
+        if told
+            .as_ref()
+            .is_some_and(|told| !differs(told.as_ref(), route.as_ref(), min_change))
+        {
+            continue;
+        }
+        let answer = match &route {
+            Some(route) => describe_route(&snapshot, route),
+            None => json!({
+                "blockNumber": format!("{:#x}", snapshot.number),
+                "blockHash": snapshot.hash,
+                "amountOut": null,
+                "legs": [],
+            }),
+        };
+        // A client that is behind gets the next change instead, whatever it is.
+        let notification = subscription_notification(subscription, &answer.to_string());
+        told = sender.try_send(notification).is_ok().then_some(route);
+    }
 }
 
 /// Pairs that one `quotePools` subscription can name.
@@ -441,6 +630,7 @@ pub(crate) async fn subscribe_pools(
         return Err(RpcErr::BadParams(reason));
     }
     let engine = engine(context)?;
+    let held = hold(&engine, &request.pairs)?;
     for (a, b) in &request.pairs {
         follow(&engine, *a, *b).await?;
     }
@@ -455,6 +645,7 @@ pub(crate) async fn subscribe_pools(
     };
     let subscription = id.clone();
     tokio::spawn(async move {
+        let _held = held;
         tokio::select! {
             () = stop.cancelled() => {}
             () = sender.closed() => {}
@@ -488,8 +679,12 @@ async fn stream_pools(
             let Some(snapshot) = engine.snapshot() else {
                 break;
             };
+            let Ok(turn) = TELL.acquire().await else {
+                return;
+            };
             // Up to some milliseconds for hundreds of pools at once.
             let told = tokio::task::spawn_blocking(move || {
+                let _turn = turn;
                 let update = feed.next(&snapshot);
                 (update.map(|update| serde_json::to_string(&update)), feed)
             });
@@ -562,6 +757,14 @@ pub struct SwapRequest {
     slippage_bps: u32,
     /// Unix time. 20 minutes if not given.
     deadline: Option<u64>,
+    /// The transaction's `maxPriorityFeePerGas`, in wei. Some pools charge more to those that pay a
+    /// tip, so the run pays it too.
+    #[serde(default)]
+    priority_fee: U256,
+    /// Ask the maker of `--quote.euclid` for a signed order too, if its prices look better than the
+    /// best route. It learns the trade, the sender and the recipient then.
+    #[serde(default)]
+    requests: bool,
 }
 
 fn usual_slippage() -> u32 {
@@ -577,6 +780,12 @@ impl RpcHandler for SwapRequest {
         if request.slippage_bps > 10_000 {
             return Err(RpcErr::BadParams("slippageBps is over 10000".to_owned()));
         }
+        if request.requests && request.after.is_some() {
+            // An order is run on the head's state, so the two could not be compared.
+            return Err(RpcErr::BadParams(
+                "give after or requests, not both".to_owned(),
+            ));
+        }
         Ok(request)
     }
 
@@ -585,6 +794,11 @@ impl RpcHandler for SwapRequest {
         if amount_in == 0 {
             return Err(RpcErr::BadParams("amountIn is zero".to_owned()));
         }
+        // All of this before any work is done for it.
+        one_cost(self.leg_cost, self.gas_price)?;
+        one_state(self.after.as_ref(), self.makers)?;
+        let tip = u64::try_from(self.priority_fee)
+            .map_err(|_| RpcErr::BadParams("priorityFee is too large".to_owned()))?;
         follow(&engine(&context)?, self.token_in, self.token_out).await?;
         let ahead = ahead(&context, self.after.as_ref(), self.makers).await?;
         let current = match &ahead {
@@ -601,18 +815,31 @@ impl RpcHandler for SwapRequest {
             recipient: self.recipient,
             slippage: self.slippage_bps,
             deadline: self.deadline,
+            tip,
         };
         let engine = engine(&context)?;
         let transactions = ahead.as_ref().map(|ahead| ahead.transactions);
         let transactions = transactions.filter(|_| self.after.is_some());
-        // It runs transactions, which is too long for an async thread.
-        let swap = tokio::task::spawn_blocking(move || match ahead {
-            Some(ahead) => engine.swap_after(&order, &ahead),
-            None => engine.swap(&order),
+        // It runs transactions.
+        let finder = Arc::clone(&engine);
+        let mut swap = run_heavy(move || {
+            Ok(match ahead {
+                Some(ahead) => finder.swap_after(&order, &ahead),
+                None => finder.swap(&order),
+            })
         })
-        .await
-        .map_err(|e| RpcErr::Internal(e.to_string()))?
-        .map_err(|e| match e {
+        .await?;
+        if self.requests
+            && let Ok(asking) = ASK_MAKER.try_acquire()
+        {
+            let asked = tokio::task::spawn_blocking(move || {
+                // Until it is done, even if the request is dropped before.
+                let _asking = asking;
+                engine.or_by_request(&order, swap)
+            });
+            swap = asked.await.map_err(|e| RpcErr::Internal(e.to_string()))?;
+        }
+        let swap = swap.map_err(|e| match e {
             SwapError::Quote(e) => RpcErr::Internal(e.to_string()),
             e => RpcErr::ServerError(e.to_string()),
         })?;
@@ -630,6 +857,14 @@ impl RpcHandler for SwapRequest {
             "legs": describe_legs(&swap.snapshot, &swap.route),
             "makerPrices": uses_makers(&swap.snapshot, &swap.route),
         });
+        if let Some(filled) = &swap.filled {
+            // Our router has no part in it.
+            answer["routerDeployed"] = Value::Null;
+            answer["order"] = json!({
+                "maker": filled.maker,
+                "until": filled.until,
+            });
+        }
         if let Some(transactions) = transactions {
             answer["transactionsAhead"] = json!(transactions);
         }
@@ -698,6 +933,50 @@ mod tests {
         assert!(!differs(Some(&a), Some(&b), 5));
     }
 
+    /// Beyond those at work and a few who wait, nobody has to wait to hear that it is too much.
+    #[tokio::test]
+    async fn a_crowd_is_turned_away_at_once() {
+        static FEW: Turns = Turns::new(1, 2);
+        let first = FEW.next().await.unwrap();
+        let waiting: Vec<_> = (0..2).map(|_| tokio::spawn(FEW.next())).collect();
+        tokio::task::yield_now().await;
+        let started = std::time::Instant::now();
+        assert!(FEW.next().await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(first);
+        // Each of these lets go of its turn at once.
+        for turn in waiting {
+            assert!(turn.await.unwrap().is_ok());
+        }
+        assert!(FEW.next().await.is_ok());
+    }
+
+    /// A look-up whose request is gone goes on, and the next one waits for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_request_keeps_its_turn_until_the_work_is_done() {
+        let (started, wait) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let first = tokio::spawn(look_up(
+            || false,
+            move || {
+                started.send(()).unwrap();
+                let _ = finished.recv();
+                Ok(())
+            },
+        ));
+        tokio::task::spawn_blocking(move || wait.recv().unwrap())
+            .await
+            .unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let next = look_up(|| false, || Ok(()));
+        tokio::pin!(next);
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut next).await;
+        assert!(early.is_err(), "two look-ups at once");
+        finish.send(()).unwrap();
+        next.await.unwrap();
+    }
+
     #[test]
     fn swaps_need_someone_to_pay_and_sane_numbers() {
         let one = Address::repeat_byte(1);
@@ -719,6 +998,9 @@ mod tests {
         assert!(with("after", json!("pending")).is_ok());
         assert!(with("after", json!([H256::zero()])).is_ok());
         assert!(with("after", json!("latest")).is_err());
+        let after = |count| After::These(vec![H256::zero(); count]).check();
+        assert!(after(MAX_AFTER).is_ok() && after(MAX_AFTER + 1).is_err());
         assert!(with("makers", json!(true)).unwrap().makers);
+        assert!(with("requests", json!(true)).unwrap().requests);
     }
 }

@@ -7,7 +7,7 @@ use crate::{Kind, Pool, Snapshot, State, as_erc20, asked::identity};
 use ethrex_common::{Address, H256};
 use ethrex_quote::{
     V3Pool,
-    stream::{self, About, Added, Changed, Update, V4Key},
+    stream::{self, About, Added, Changed, EkuboKey, Update, V4Key},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -25,9 +25,9 @@ pub struct Feed {
     /// Tells only of the pools that routes between the two tokens of each pair can use. Of all
     /// if there are none.
     pairs: Vec<(Address, Address)>,
-    told: HashMap<Identity, State>,
-    /// Numbers given so far. A pool that comes back gets its old one.
-    numbers: HashMap<Identity, u32>,
+    /// By the numbers they were given. One that comes back gets another.
+    told: HashMap<Identity, (u32, State)>,
+    next: u32,
     /// The block told of last, and whether that was complete.
     block: Option<(H256, bool)>,
 }
@@ -62,7 +62,7 @@ impl Feed {
             }
             let identity = identity(pool);
             let told = self.told.get(&identity);
-            let Some(state) = change(told, &pool.state) else {
+            let Some(state) = change(told.map(|told| &told.1), &pool.state) else {
                 seen.insert(identity);
                 continue;
             };
@@ -75,27 +75,26 @@ impl Feed {
             if !seen.insert(identity) {
                 continue;
             }
-            let next = self.numbers.len() as u32;
-            let number = *self.numbers.entry(identity).or_insert(next);
+            let number = told.map_or(self.next, |told| told.0);
             if told.is_some() {
                 update.changed.push(Changed {
                     pool: number,
                     state,
                 });
             } else {
+                self.next = self.next.wrapping_add(1);
                 update.added.push(Added {
                     pool: number,
                     about: pool.about(),
                     state,
                 });
             }
-            self.told.insert(identity, pool.state.clone());
+            self.told.insert(identity, (number, pool.state.clone()));
         }
-        let numbers = &self.numbers;
-        self.told.retain(|identity, _| {
+        self.told.retain(|identity, (number, _)| {
             let stays = seen.contains(identity);
             if !stays {
-                update.removed.extend(numbers.get(identity));
+                update.removed.push(*number);
             }
             stays
         });
@@ -137,6 +136,20 @@ fn change(old: Option<&State>, new: &State) -> Option<stream::State> {
             return None;
         }
         (_, State::Sampled(new)) => stream::State::Sampled(new.samples()),
+        (old, State::Ekubo(new)) => {
+            let mut state = stream::Ekubo::from(new);
+            if let Some(State::Ekubo(old)) = old
+                && (Arc::ptr_eq(old.ticks(), new.ticks()) || old.ticks() == new.ticks())
+            {
+                state.ticks = None;
+                let mut before = stream::Ekubo::from(old);
+                before.ticks = None;
+                if before == state {
+                    return None;
+                }
+            }
+            stream::State::Ekubo(state)
+        }
         (old, State::V3(new)) => {
             let mut state = stream::V3::from(new);
             if let Some(State::V3(old)) = old {
@@ -207,6 +220,20 @@ impl Pool {
             gas: self.gas(),
             token_indexes: match self.kind {
                 Kind::Curve { tokens } | Kind::CurveTried { tokens, .. } => Some(tokens),
+                _ => None,
+            },
+            ekubo: match self.kind {
+                Kind::Ekubo {
+                    id,
+                    fee,
+                    spacing,
+                    extension,
+                } => Some(EkuboKey {
+                    id: id.0,
+                    fee,
+                    tick_spacing: spacing,
+                    extension: extension.0,
+                }),
                 _ => None,
             },
             v4: match self.kind {

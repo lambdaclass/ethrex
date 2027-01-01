@@ -7,7 +7,10 @@
 
 use crate::{
     Ahead, Exchange, Kind, Pool, QuoteEngine, QuoteError, Snapshot, V4_MANAGER, as_erc20,
-    ask::next_header, hex,
+    ask::next_header,
+    building::quietly,
+    ekubo, hex, pinned, pinned_apart,
+    request::{Filled, Signed},
 };
 use bytes::Bytes;
 use ethrex_blockchain::vm::{
@@ -27,6 +30,7 @@ use ethrex_vm::{DynVmDatabase, Evm, ExecutionResult, VmDatabase, backends::Execu
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, LazyLock},
+    time::{Duration, Instant},
 };
 
 /// Built by `contracts/build.sh`.
@@ -49,6 +53,8 @@ const CONVERTER: u8 = 8;
 const BALANCER: u8 = 9;
 const MAVERICK: u8 = 10;
 const CURVE_UNEQUAL: u8 = 11;
+const EKUBO: u8 = 12;
+const EKUBO_V2: u8 = 13;
 const FORWARD: u8 = 0x80;
 const LOAN: u8 = 0x40;
 /// Marks two routes, the second for when the first does not work out.
@@ -70,14 +76,22 @@ static ROUTER: LazyLock<(Address, (H256, Code))> = LazyLock::new(|| {
 /// Sends the test when the caller does not say who will send the swap.
 const SOMEONE: Address = H160(hex(b"00000000000000000000000000000000005e11e2"));
 /// The most a transaction may take.
-const GAS: u64 = POST_OSAKA_GAS_LIMIT_CAP;
+pub(crate) const GAS: u64 = POST_OSAKA_GAS_LIMIT_CAP;
+/// How long the search for a swap that works may go on. Pools and tokens that fail are tried one by
+/// one, and anybody can make hundreds that take all the gas they get. Mostly the first one works.
+const LONGEST: Duration = Duration::from_secs(if cfg!(debug_assertions) { 60 } else { 3 });
+/// The most that a token may take to answer a question. A balance is a few reads.
+pub(crate) const ANSWER_GAS: u64 = 500_000;
+/// Slots that are tried for the one that an answer goes by. Anybody can write a token that reads
+/// thousands.
+const MOST_READ: usize = 32;
 /// What a swap takes whatever its route: the transaction, and moving the tokens in and out.
 /// Measured.
 pub const SWAP_GAS: u64 = 90_000;
 /// Routes tried, each without the pools that failed before.
 const TRIES: usize = 4;
 /// Seconds a swap stays good if the caller does not say.
-const PATIENCE: u64 = 20 * 60;
+pub(crate) const PATIENCE: u64 = 20 * 60;
 
 /// The router's address, whether or not it is deployed there.
 pub fn router() -> Address {
@@ -99,6 +113,9 @@ pub struct Order {
     pub slippage: u32,
     /// Unix time.
     pub deadline: Option<u64>,
+    /// What the transaction will pay a builder for each unit of gas, in wei. Some pools charge more
+    /// for it. Only the test runs know: the search goes by the fees without a tip.
+    pub tip: u64,
 }
 
 /// A transaction, and what it did when tried on the state of `snapshot`.
@@ -117,6 +134,9 @@ pub struct Swap {
     pub gas_limit: u64,
     /// What runs instead in a block without the makers' prices.
     pub fallback: Option<Fallback>,
+    /// The maker whose signed order this fills, at its contract instead of the router. There is no
+    /// route then.
+    pub filled: Option<Filled>,
     /// The router still has to be deployed.
     pub undeployed: bool,
     /// What the sender still lacks: tokens, and leave for the router to take them. Only known
@@ -165,6 +185,13 @@ impl QuoteEngine {
     /// As [`Self::swap`], after the transactions that `ahead` has run. If that is the prices of
     /// market makers, the swap also has a route for blocks without them.
     pub fn swap_after(&self, order: &Order, ahead: &Ahead) -> Result<Swap, SwapError> {
+        if let Some(built) = &ahead.built {
+            return quietly(|| {
+                let snapshot = Arc::clone(&ahead.snapshot);
+                let bench = Bench::in_block(self, &self.header(&snapshot)?, ahead, built)?;
+                self.swap_on(order, snapshot, &bench, built.timestamp)
+            });
+        }
         let snapshot = Arc::clone(&ahead.snapshot);
         let swap = self.swap_from(order, snapshot, ahead.changes.clone(), ahead.time)?;
         let Some(without) = &ahead.without_makers else {
@@ -217,10 +244,14 @@ impl QuoteEngine {
         let data = call(order, spare.min_out, to, deadline, &legs);
         // The first route may use up all it gets before it fails.
         let gas_limit = u64::from(most) + spare.gas_limit;
+        if gas_limit > GAS {
+            // No transaction may take that much.
+            return Ok(spare);
+        }
         let run = |changes| {
             let bench = Bench::after(self, &header, changes, ahead.time)?;
             let (token, amount) = (order.token_in, order.amount_in);
-            bench.run(token, amount, sender, data.clone(), gas_limit)
+            bench.run(token, amount, sender, data.clone(), gas_limit, order.tip)
         };
         let (Ok((with, gas)), Ok((without, fallback_gas))) =
             (run(ahead.changes.clone())?, run(Vec::new())?)
@@ -260,12 +291,24 @@ impl QuoteEngine {
     ) -> Result<Swap, SwapError> {
         let header = self.header(&snapshot)?;
         let bench = Bench::after(self, &header, changes, time)?;
+        self.swap_on(order, snapshot, &bench, header.timestamp)
+    }
+
+    /// `now` is what a swap without a deadline of its own counts from.
+    fn swap_on(
+        &self,
+        order: &Order,
+        snapshot: Arc<Snapshot>,
+        bench: &Bench,
+        now: u64,
+    ) -> Result<Swap, SwapError> {
         let sender = order.sender.unwrap_or(SOMEONE);
-        let deadline = order.deadline.unwrap_or(header.timestamp + PATIENCE);
+        let deadline = order.deadline.unwrap_or(now + PATIENCE);
         let mut left_out = Vec::new();
         let mut reason = String::new();
         let mut tries = 0;
-        while tries < TRIES {
+        let started = Instant::now();
+        while tries < TRIES && started.elapsed() < LONGEST {
             let route = snapshot
                 .route_without(
                     order.token_in,
@@ -299,11 +342,12 @@ impl QuoteEngine {
                 deadline,
                 &legs,
             );
-            match bench.run(order.token_in, order.amount_in, sender, data.clone(), GAS)? {
+            let (token, amount) = (order.token_in, order.amount_in);
+            match bench.run(token, amount, sender, data.clone(), GAS, order.tip)? {
                 Ok((amount_out, gas)) => {
                     let lacks = match order.sender {
                         Some(sender) => {
-                            Some(bench.lacks(order.token_in, order.amount_in, sender)?)
+                            Some(bench.lacks(order.token_in, order.amount_in, sender, router())?)
                         }
                         None => None,
                     };
@@ -317,6 +361,7 @@ impl QuoteEngine {
                         gas,
                         gas_limit: (gas + gas / 2).min(GAS),
                         fallback: None,
+                        filled: None,
                         undeployed: bench.undeployed(),
                         lacks,
                         snapshot,
@@ -327,6 +372,9 @@ impl QuoteEngine {
             // Find the pools to blame: those that fail alone too.
             let before = left_out.len();
             for leg in &route.legs {
+                if started.elapsed() >= LONGEST {
+                    return Err(SwapError::Failed(reason));
+                }
                 let pool = &snapshot.pools[leg.pool];
                 let (sold, bought) = sides(pool, leg.zero_for_one);
                 let (sold, bought) = (as_erc20(sold), as_erc20(bought));
@@ -349,7 +397,7 @@ impl QuoteEngine {
                 let least = keep(leg.amount_out, order.slippage);
                 let data = call(&part, least, SOMEONE, deadline, &legs);
                 if !matches!(
-                    bench.run(sold, leg.amount_in, SOMEONE, data, GAS),
+                    bench.run(sold, leg.amount_in, SOMEONE, data, GAS, order.tip),
                     Ok(Ok(_))
                 ) {
                     left_out.push(leg.pool);
@@ -419,6 +467,10 @@ fn encode(pools: &[Pool], route: &Route, token_in: Address, amount_in: u128) -> 
                 hooks,
                 ..
             } => (V4, fee, spacing as u32, hooks),
+            Kind::Ekubo { extension, .. } => {
+                let old = pool.address == ekubo::CORE_V2;
+                (if old { EKUBO_V2 } else { EKUBO }, 0, 0, extension)
+            }
             Kind::Curve { .. } => {
                 let (from, to) = pool.turned(leg.zero_for_one)?;
                 (CURVE, from as u32, to as u32, Address::zero())
@@ -449,7 +501,18 @@ fn encode(pools: &[Pool], route: &Route, token_in: Address, amount_in: u128) -> 
         let direction = if leg.zero_for_one { FORWARD } else { 0 };
         let loan = if leg.borrowed { LOAN } else { 0 };
         legs.push(kind | direction | loan);
-        legs.extend(pool.address.0);
+        legs.extend(match pool.kind {
+            Kind::Ekubo { fee, spacing, .. } => {
+                // The contract is always the same, so the rest of the settings goes there.
+                let marked = spacing != 0 && kind == EKUBO;
+                let ranges = if marked { 1 << 31 } else { 0 };
+                let mut place = [0; 20];
+                place[..8].copy_from_slice(&fee.to_be_bytes());
+                place[8..12].copy_from_slice(&(ranges | spacing.unsigned_abs()).to_be_bytes());
+                place
+            }
+            _ => pool.address.0,
+        });
         legs.extend(sold.0);
         legs.extend(bought.0);
         legs.extend(leg.amount_in.to_be_bytes());
@@ -488,8 +551,9 @@ fn selector(signature: &str) -> [u8; 4] {
 pub(crate) struct Bench<'a> {
     engine: &'a QuoteEngine,
     state: ReplayedVmDatabase<StoreVmDatabase>,
-    head: u64,
     next: BlockHeader,
+    /// It has changes that are in no block yet.
+    ahead: bool,
 }
 
 type Overrides = BTreeMap<Address, StateOverride>;
@@ -508,18 +572,44 @@ impl<'a> Bench<'a> {
     ) -> Result<Self, QuoteError> {
         let mut next = next_header(head);
         next.timestamp = time.unwrap_or(next.timestamp);
-        let state = StoreVmDatabase::new(engine.store.clone(), head.clone())
-            .map_err(|_| QuoteError::StateUnavailable(head.number))?;
+        let state = pinned(&engine.store, head)?;
         Ok(Self {
+            ahead: !changes.is_empty(),
             engine,
             state: ReplayedVmDatabase::new(state, changes),
-            head: head.number,
             next,
         })
     }
 
+    /// In a block that the node has built, after its transactions.
+    pub fn in_block(
+        engine: &'a QuoteEngine,
+        head: &BlockHeader,
+        ahead: &Ahead,
+        built: &BlockHeader,
+    ) -> Result<Self, QuoteError> {
+        Ok(Self {
+            engine,
+            state: ReplayedVmDatabase::new(
+                pinned_apart(&engine.store, head)?,
+                ahead.changes.clone(),
+            ),
+            next: built.clone(),
+            ahead: true,
+        })
+    }
+
+    fn overlaid(
+        &self,
+        overrides: Overrides,
+    ) -> OverlaidVmDatabase<ReplayedVmDatabase<StoreVmDatabase>> {
+        // Blocks from this one on have no hash yet. Its parent has one.
+        let first = self.next.number;
+        OverlaidVmDatabase::new(self.state.clone(), Arc::new(overrides), first)
+    }
+
     fn vm(&self, overrides: Overrides) -> Evm {
-        let state = OverlaidVmDatabase::new(self.state.clone(), Arc::new(overrides), self.head);
+        let state = self.overlaid(overrides);
         Evm::new_for_l1(state, Arc::new(NativeCrypto))
     }
 
@@ -532,23 +622,63 @@ impl<'a> Bench<'a> {
         sender: Address,
         data: Bytes,
         gas: u64,
+        tip: u64,
     ) -> Result<Result<(u128, u64), String>, SwapError> {
-        let (overrides, mut tx) = self.prepare(token, amount, sender, data)?;
+        let (overrides, tx) = self.prepare(token, amount, sender, data)?;
+        Ok(self.execute(overrides, tx, gas, tip, 32))
+    }
+
+    /// Fills a maker's order from `sender`, lent what it takes as in [`Self::run`].
+    pub fn fill(
+        &self,
+        order: &Order,
+        sender: Address,
+        signed: &Signed,
+    ) -> Result<Result<(u128, u64), String>, SwapError> {
+        let (token, amount) = (order.token_in, order.amount_in);
+        let (overrides, tx) =
+            self.prepare_at(signed.to, token, amount, sender, signed.data.clone())?;
+        // What was paid, what was taken, and which order it was.
+        Ok(self.execute(overrides, tx, GAS, order.tip, 96))
+    }
+
+    /// The first number of an answer that is `size` bytes long, and the gas.
+    fn execute(
+        &self,
+        mut overrides: Overrides,
+        mut tx: GenericTransaction,
+        gas: u64,
+        tip: u64,
+        size: usize,
+    ) -> Result<(u128, u64), String> {
         tx.gas = Some(gas);
+        if tip > 0 {
+            // Contracts tell the tip from the gas price, which then has to be paid.
+            let base = self.next.base_fee_per_gas.unwrap_or_default();
+            let price = U256::from(base) + U256::from(tip);
+            tx.gas_price = price;
+            let purse = overrides.entry(tx.from).or_default();
+            purse.balance = Some(tx.value + price * U256::from(gas));
+        }
         let done =
             self.vm(overrides)
                 .simulate_tx_from_generic(&tx, &self.next, ExecutionGasCap::Lifted);
-        Ok(match done {
+        match done {
             Ok(ExecutionResult::Success {
                 output, gas_used, ..
-            }) if output.len() == 32 => Ok((U256::from_big_endian(&output).low_u128(), gas_used)),
+            }) if output.len() == size => {
+                let first = U256::from_big_endian(&output[..32]);
+                u128::try_from(first)
+                    .map(|out| (out, gas_used))
+                    .map_err(|_| "too much".to_owned())
+            }
             Ok(ExecutionResult::Success { .. }) => Err("no answer".to_owned()),
             Ok(ExecutionResult::Revert { output, .. }) => {
                 Err(format!("reverted with 0x{}", hex::encode(output)))
             }
             Ok(ExecutionResult::Halt { reason, .. }) => Err(reason),
             Err(error) => Err(error.to_string()),
-        })
+        }
     }
 
     /// What a run needs: the router and the sender's tokens in place, and the call.
@@ -560,15 +690,28 @@ impl<'a> Bench<'a> {
         data: Bytes,
     ) -> Result<(Overrides, GenericTransaction), SwapError> {
         let (router, code) = &*ROUTER;
-        let mut overrides = Overrides::new();
+        let (mut overrides, tx) = self.prepare_at(*router, token, amount, sender, data)?;
         overrides.entry(*router).or_default().code = Some(code.clone());
+        Ok((overrides, tx))
+    }
+
+    /// The same for any contract that takes the token from its caller.
+    fn prepare_at(
+        &self,
+        to: Address,
+        token: Address,
+        amount: u128,
+        sender: Address,
+        data: Bytes,
+    ) -> Result<(Overrides, GenericTransaction), SwapError> {
+        let mut overrides = Overrides::new();
         // Gas is free here, so ETH is only needed to be sold.
         overrides.entry(sender).or_default().balance = Some(value(token, amount));
         if !token.is_zero() {
             let mut slots = BTreeMap::new();
             for question in [
                 question("balanceOf(address)", &[sender]),
-                question("allowance(address,address)", &[sender, *router]),
+                question("allowance(address,address)", &[sender, to]),
             ] {
                 slots.insert(self.slot(token, question)?, U256::from(amount));
             }
@@ -576,7 +719,7 @@ impl<'a> Bench<'a> {
         }
         let tx = GenericTransaction {
             from: sender,
-            to: TxKind::Call(*router),
+            to: TxKind::Call(to),
             value: value(token, amount),
             input: data,
             gas: Some(GAS),
@@ -600,7 +743,7 @@ impl<'a> Bench<'a> {
     pub fn sampler(&self, pool: &Pool, zero_for_one: bool) -> Option<Sampler> {
         let (overrides, mut tx) = self.alone(pool, zero_for_one, MOST).ok()?;
         tx.gas = Some(SWAP_GAS + SAMPLE_GAS);
-        let state = OverlaidVmDatabase::new(self.state.clone(), Arc::new(overrides), self.head);
+        let state = self.overlaid(overrides);
         let state: DynVmDatabase = Box::new(state);
         Some(Sampler {
             state: Arc::new(CachingDatabase::new(Arc::new(state), true)),
@@ -617,9 +760,11 @@ impl<'a> Bench<'a> {
     /// The storage that a swap in one pool goes by, whether or not it succeeds, without what
     /// only the test needs.
     pub fn reads(&self, pool: &Pool, zero_for_one: bool, amount: u128) -> Vec<(Address, H256)> {
-        let Ok((overrides, tx)) = self.alone(pool, zero_for_one, amount) else {
+        let Ok((overrides, mut tx)) = self.alone(pool, zero_for_one, amount) else {
             return Vec::new();
         };
+        // As for the samples themselves.
+        tx.gas = Some(SWAP_GAS + SAMPLE_GAS);
         let lent = overrides.clone();
         let Ok((_, list, _)) = self.vm(overrides).create_access_list(&tx, &self.next) else {
             return Vec::new();
@@ -640,51 +785,60 @@ impl<'a> Bench<'a> {
     /// they keep balances, so this looks at what the answer reads.
     fn slot(&self, token: Address, question: Bytes) -> Result<H256, SwapError> {
         let key = (token, question.clone());
-        let mut slots = self.engine.slots.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = slots.get(&key) {
-            return Ok(*slot);
-        }
+        let slots = || self.engine.slots.lock().unwrap_or_else(|e| e.into_inner());
         let tx = GenericTransaction {
             to: TxKind::Call(token),
             input: question,
-            gas: Some(GAS),
+            gas: Some(ANSWER_GAS),
             ..Default::default()
         };
-        let odd = || SwapError::OddToken(token);
-        let read = self
-            .vm(Overrides::new())
-            .create_access_list(&tx, &self.next)
-            .map_err(|_| odd())?;
-        let of_token = read.1.into_iter().filter(|(address, _)| *address == token);
-        let marker = U256::from(0x5e11_e2f0_0d5e_u64);
-        for slot in of_token.flat_map(|(_, slots)| slots) {
+        // Whether the answer is what the slot holds.
+        let answers = |slot: H256, marker: u64| {
+            let marker = U256::from(marker);
             let changed = StateOverride {
                 storage_mode: StorageMode::Diff(BTreeMap::from([(slot, marker)])),
                 ..StateOverride::default()
             };
             let mut vm = self.vm(Overrides::from([(token, changed)]));
             let done = vm.simulate_tx_from_generic(&tx, &self.next, ExecutionGasCap::Lifted);
-            if let Ok(ExecutionResult::Success { output, .. }) = done
-                && output.len() == 32
-                && U256::from_big_endian(&output) == marker
-            {
-                if slots.len() >= MAX_SLOTS {
-                    slots.clear();
-                }
-                slots.insert(key, slot);
-                return Ok(slot);
-            }
+            matches!(done, Ok(ExecutionResult::Success { output, .. })
+                if output.len() == 32 && U256::from_big_endian(&output) == marker)
+        };
+        // Two, as one could be the answer whatever the slot holds.
+        let decides = |slot| answers(slot, 0x5e11_e2f0_0d5e) && answers(slot, 0x5e11_e2f0_0d5f);
+        let known = slots().get(&key).copied();
+        // The transactions ahead can have changed the token's code.
+        if let Some(slot) = known.filter(|slot| !self.ahead || decides(*slot)) {
+            return Ok(slot);
         }
-        Err(odd())
+        let odd = || SwapError::OddToken(token);
+        let read = self
+            .vm(Overrides::new())
+            .create_access_list(&tx, &self.next)
+            .map_err(|_| odd())?;
+        let of_token = read.1.into_iter().filter(|(address, _)| *address == token);
+        let slot = of_token
+            .flat_map(|(_, slots)| slots)
+            .take(MOST_READ)
+            .find(|slot| decides(*slot))
+            .ok_or_else(odd)?;
+        // Transactions that never land must not decide where to look later.
+        if !self.ahead {
+            let mut slots = slots();
+            if slots.len() >= MAX_SLOTS {
+                slots.clear();
+            }
+            slots.insert(key, slot);
+        }
+        Ok(slot)
     }
 
-    /// What `sender` really has.
     /// What a token answers to a question about a number.
     fn ask(&self, vm: &mut Evm, token: Address, input: Bytes) -> Option<U256> {
         let tx = GenericTransaction {
             to: TxKind::Call(token),
             input,
-            gas: Some(GAS),
+            gas: Some(ANSWER_GAS),
             ..Default::default()
         };
         match vm.simulate_tx_from_generic(&tx, &self.next, ExecutionGasCap::Lifted) {
@@ -717,7 +871,14 @@ impl<'a> Bench<'a> {
         loans.into_values().flat_map(|(_, legs)| legs).collect()
     }
 
-    fn lacks(&self, token: Address, amount: u128, sender: Address) -> Result<Lacks, SwapError> {
+    /// What `sender` really has, and has let `spender` take.
+    pub fn lacks(
+        &self,
+        token: Address,
+        amount: u128,
+        sender: Address,
+        spender: Address,
+    ) -> Result<Lacks, SwapError> {
         if token.is_zero() {
             let state = self.state.get_account_state(sender);
             let has = state.ok().flatten().map(|account| account.balance);
@@ -734,7 +895,7 @@ impl<'a> Bench<'a> {
         };
         Ok(Lacks {
             balance: !enough(question("balanceOf(address)", &[sender]))?,
-            approval: !enough(question("allowance(address,address)", &[sender, router()]))?,
+            approval: !enough(question("allowance(address,address)", &[sender, spender]))?,
         })
     }
 
@@ -825,6 +986,7 @@ fn swap_alone(pool: &Pool, zero_for_one: bool, amount: u128) -> Option<(Address,
         recipient: None,
         slippage: 0,
         deadline: None,
+        tip: 0,
     };
     Some((sold, call(&order, 1, SOMEONE, u64::MAX, &legs)))
 }

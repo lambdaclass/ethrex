@@ -2,12 +2,17 @@
 //!
 //! With balances `x` scaled to a common unit and `n` tokens, a pool keeps this true for a fixed
 //! `D`: `a * sum(x) + D = a * D + D^(n+1) / (n^n * prod(x))`. The contracts solve it in integers
-//! by Newton's method, so equal quotes need the same steps in the same order.
+//! by Newton's method, so equal quotes need the same steps in the same order, or a proof that those
+//! steps end where a shorter way does: see [`balance_at_once`] and [`invariant_at_once`].
 
-use crate::{route::Trade, wire};
+use crate::{
+    math::{div, mul},
+    route::Trade,
+    wire,
+};
 use ruint::aliases::U256;
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
+use std::{cmp::Ordering, sync::OnceLock};
 
 const FEE_UNIT: u64 = 10_000_000_000;
 const RATE_UNIT: u64 = 1_000_000_000_000_000_000;
@@ -37,22 +42,41 @@ pub struct StableState {
     pub legacy: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct StablePool {
     state: StableState,
     /// Balances in the common unit.
     scaled: Vec<U256>,
     d: U256,
-    // The rest is in floating point, for the search. Balances are shares of `D` there.
+    /// Worked out when asked for: a pool that came out of a swap is seldom searched.
+    search: OnceLock<Box<Search>>,
+}
+
+/// A pool in floating point, for the search. Balances are shares of `D` there.
+#[derive(Clone, Debug)]
+struct Search {
     /// Amount of each token worth `D`.
     whole: Vec<f64>,
-    /// How each token turns into each other one, by `from * n + to`.
-    curves: Vec<Curve>,
+    /// How each token turns into each other one, by `from * n + to`, once asked for.
+    curves: Vec<OnceLock<Curve>>,
+    shares: Vec<f64>,
+}
+
+/// The rest follows from the state.
+impl std::fmt::Debug for StablePool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("StablePool").field(&self.state).finish()
+    }
 }
 
 impl StablePool {
     /// `None` if the pool is empty or its numbers make no sense.
     pub fn new(state: StableState) -> Option<Self> {
+        Self::close_to(state, None)
+    }
+
+    /// As [`Self::new`], with a guess at `D` that makes it faster if it is close.
+    fn close_to(state: StableState, guess: Option<U256>) -> Option<Self> {
         let n = state.balances.len();
         if !(2..=8).contains(&n)
             || state.rates.len() != n
@@ -65,25 +89,29 @@ impl StablePool {
             .balances
             .iter()
             .zip(&state.rates)
-            .map(|(balance, rate)| Some(U256::from(*balance).checked_mul(*rate)? / unit()))
+            .map(|(balance, rate)| div(mul(U256::from(*balance), *rate)?, unit()))
             .collect::<Option<_>>()?;
         if scaled.iter().any(|x| x.is_zero()) {
             return None;
         }
-        let d = invariant(&state, &scaled)?;
-        let size = f64::from(d);
-        let shares: Vec<f64> = scaled.iter().map(|x| f64::from(*x) / size).collect();
-        let sides = (0..n * n).map(|i| Curve::new(&state, &shares, i / n, i % n));
+        let d = invariant(&state, &scaled, guess)?;
         Some(Self {
-            curves: sides.collect(),
-            whole: state
-                .rates
-                .iter()
-                .map(|rate| size * RATE_UNIT as f64 / f64::from(*rate))
-                .collect(),
             state,
             scaled,
             d,
+            search: OnceLock::new(),
+        })
+    }
+
+    fn search(&self) -> &Search {
+        self.search.get_or_init(|| {
+            let (n, size) = (self.scaled.len(), f64::from(self.d));
+            let worth = |rate: &U256| size * RATE_UNIT as f64 / f64::from(*rate);
+            Box::new(Search {
+                whole: self.state.rates.iter().map(worth).collect(),
+                curves: vec![OnceLock::new(); n * n],
+                shares: self.scaled.iter().map(|x| f64::from(*x) / size).collect(),
+            })
         })
     }
 
@@ -109,7 +137,8 @@ impl StablePool {
         let mut state = self.state.clone();
         state.balances[from] = state.balances[from].checked_add(amount_in)?;
         state.balances[to] = state.balances[to].checked_sub(out)?.checked_sub(kept)?;
-        Some((out, Self::new(state)?))
+        // Only the fee that stays changes `D`.
+        Some((out, Self::close_to(state, Some(self.d))?))
     }
 
     /// The output, and the fee that leaves the balance for Curve.
@@ -119,7 +148,7 @@ impl StablePool {
             return None;
         }
         let rate = self.state.rates[to];
-        let added = U256::from(amount_in).checked_mul(self.state.rates[from])? / unit();
+        let added = div(mul(U256::from(amount_in), self.state.rates[from])?, unit())?;
         let before = self.scaled[from];
         let after = before.checked_add(added)?;
         let left = self.balance_after(from, to, after)?;
@@ -128,10 +157,11 @@ impl StablePool {
             .checked_sub(U256::from(1u8))?;
         let half = |a: U256, b: U256| Some(a.checked_add(b)? >> 1);
         let fee = self.fee(half(before, after)?, half(self.scaled[to], left)?)?;
-        let taken = gross.checked_mul(fee)? / U256::from(FEE_UNIT);
-        let out = gross.checked_sub(taken)?.checked_mul(unit())? / rate;
-        let kept = taken.checked_mul(U256::from(self.state.admin_fee))? / U256::from(FEE_UNIT);
-        let kept = kept.checked_mul(unit())? / rate;
+        let share = |of: U256, part: U256| div(mul(of, part)?, U256::from(FEE_UNIT));
+        let taken = share(gross, fee)?;
+        let out = div(mul(gross.checked_sub(taken)?, unit())?, rate)?;
+        let kept = share(taken, U256::from(self.state.admin_fee))?;
+        let kept = div(mul(kept, unit())?, rate)?;
         Some((u128::try_from(out).ok()?, u128::try_from(kept).ok()?))
     }
 
@@ -141,14 +171,11 @@ impl StablePool {
         if self.state.offpeg <= FEE_UNIT {
             return Some(base);
         }
-        let grown = U256::from(self.state.offpeg).checked_mul(base)?;
+        let grown = mul(U256::from(self.state.offpeg), base)?;
         let sum = x.checked_add(y)?;
-        let even = U256::from(self.state.offpeg - FEE_UNIT)
-            .checked_mul(U256::from(4u8))?
-            .checked_mul(x)?
-            .checked_mul(y)?
-            / sum.checked_mul(sum)?;
-        Some(grown / even.checked_add(U256::from(FEE_UNIT))?)
+        let even = mul(U256::from(self.state.offpeg - FEE_UNIT), U256::from(4u8))?;
+        let even = div(mul(mul(even, x)?, y)?, mul(sum, sum)?)?;
+        div(grown, even.checked_add(U256::from(FEE_UNIT))?)
     }
 
     /// Balance of `to` that keeps `D` once `from` holds `after`.
@@ -162,34 +189,27 @@ impl StablePool {
             }
             let x = if i == from { after } else { *balance };
             sum = sum.checked_add(x)?;
-            c = c.checked_mul(d)? / x.checked_mul(n)?;
+            c = div(mul(c, d)?, mul(x, n)?)?;
         }
-        let c = c.checked_mul(d)?.checked_mul(a_unit)? / a.checked_mul(n)?;
-        let b = sum.checked_add(d.checked_mul(a_unit)? / a)?;
-        let mut y = d;
-        for _ in 0..MAX_STEPS {
-            let last = y;
-            let below = (y << 1usize).checked_add(b)?.checked_sub(d)?;
-            y = y.checked_mul(y)?.checked_add(c)?.checked_div(below)?;
-            if y.abs_diff(last) <= U256::from(1u8) {
-                return Some(y);
-            }
-        }
-        None
+        let c = div(mul(mul(c, d)?, a_unit)?, mul(a, n)?)?;
+        let b = sum.checked_add(div(mul(d, a_unit)?, a)?)?;
+        balance_at_once(b, c, d).or_else(|| balance_by_steps(b, c, d))
     }
 
     /// Approximate output per unit of input for the first unit, after the fee.
     pub(crate) fn rate(&self, from: usize, to: usize) -> f64 {
-        self.curve(from, to).start.rate * self.whole[to] / self.whole[from]
+        let whole = &self.search().whole;
+        self.curve(from, to).start.rate * whole[to] / whole[from]
     }
 
     /// Approximate trade that brings that rate down to `rate`, which must not be above it.
     /// `near` is an input to start looking from. A close one saves most of the work.
     pub(crate) fn trade_to(&self, rate: f64, from: usize, to: usize, near: f64) -> Trade {
         let curve = self.curve(from, to);
-        let target = rate * self.whole[from] / self.whole[to];
+        let whole = &self.search().whole;
+        let target = rate * whole[from] / whole[to];
         let (mut low, mut high) = (0.0, f64::INFINITY);
-        let mut input = near / self.whole[from];
+        let mut input = near / whole[from];
         let mut point = if input > 0.0 {
             curve.at(input)
         } else {
@@ -228,15 +248,17 @@ impl StablePool {
             }
         }
         Trade {
-            input: input * self.whole[from],
-            output: point.output * self.whole[to],
-            slope: self.whole[from] / point.fall,
+            input: input * whole[from],
+            output: point.output * whole[to],
+            slope: whole[from] / point.fall,
             gas: 0,
         }
     }
 
     fn curve(&self, from: usize, to: usize) -> &Curve {
-        &self.curves[from * self.whole.len() + to]
+        let search = self.search();
+        search.curves[from * search.whole.len() + to]
+            .get_or_init(|| Curve::new(&self.state, &search.shares, from, to))
     }
 }
 
@@ -341,15 +363,200 @@ fn amplification(state: &StableState) -> (U256, U256) {
     (a, U256::from(if state.legacy { 1u8 } else { 100 }))
 }
 
-/// The contract's `D`.
-fn invariant(state: &StableState, scaled: &[U256]) -> Option<U256> {
+/// The contract's loop for a balance.
+fn balance_by_steps(b: U256, c: U256, d: U256) -> Option<U256> {
+    let mut y = d;
+    for _ in 0..MAX_STEPS {
+        let last = y;
+        let below = (y << 1usize).checked_add(b)?.checked_sub(d)?;
+        y = y.checked_mul(y)?.checked_add(c)?.checked_div(below)?;
+        if y.abs_diff(last) <= U256::from(1u8) {
+            return Some(y);
+        }
+    }
+    None
+}
+
+/// Tries at coming close enough for a proof. The second makes up for what floating point lacks.
+const TRIES: usize = 3;
+
+/// Where the contract's loop for a balance ends, without the loop. `None` if it cannot be told.
+///
+/// The loop goes from `y = d` to `floor(h(y))` until that moves it by one at most, where
+/// `h(y) = (y^2 + c) / (2y + b - d)`. With `R` the positive root of `y^2 + (b - d) * y = c`,
+/// `e = y - R` and `S = 2R + b - d`:
+///
+/// - `h(y) = R + e^2 / (S + 2e)`, so no step ends below `floor(R)`.
+/// - `h(y) - y = -e * (S + e) / (S + 2e)`. That is at least `|e| / 2` in size, and at least `|e|`
+///   below `R`. So the loop ends only from a `y` with `|e| <= 2`, and there `h(y) <= R + 4 / (S - 4)`.
+///
+/// So it ends on `floor(R)` if `R` is not within `4 / (S - 4)` of the next whole number. One step
+/// from a close `y` tells `R` well enough to see that: `e` is at most twice what the step moves.
+fn balance_at_once(b: U256, c: U256, d: U256) -> Option<U256> {
+    // Nothing on the way overflows: no step goes above `d + c / (d + b)`, which is below 2^127. From
+    // there each at least halves `e`, so the contract's limit on steps is far away too.
+    if d.bit_len() > 125 || b.bit_len() > 125 || c.bit_len() > 250 || c >> 125 >= d + b {
+        return None;
+    }
+    let slope = if b >= d {
+        f64::from(b - d)
+    } else {
+        -f64::from(d - b)
+    };
+    let product = f64::from(c);
+    let root = slope.mul_add(slope, 4.0 * product).sqrt();
+    // Without taking a number from one close to it.
+    let close = if slope > 0.0 {
+        2.0 * product / (slope + root)
+    } else {
+        (root - slope) / 2.0
+    };
+    let mut y = U256::from(close as u128);
+    for _ in 0..TRIES {
+        if y.bit_len() > 127 {
+            return None;
+        }
+        let below = ((y << 1usize) + b).checked_sub(d)?;
+        if below.is_zero() {
+            return None;
+        }
+        let above = mul(y, y)? + c;
+        let next = div(above, below)?;
+        let left = above - mul(next, below)?;
+        let off = (y.abs_diff(next) + U256::ONE) << 1usize;
+        if off.bit_len() <= 120
+            && mul(off, off)? <= left
+            && left + U256::from(9u8) <= below
+            && (off << 2usize) + U256::from(16u8) <= below
+        {
+            return Some(next);
+        }
+        y = next;
+    }
+    None
+}
+
+/// Where the contract's loop for `D` ends, without the loop. `None` if it cannot be told.
+///
+/// The loop goes from `sum` to `floor(h(d))` until that moves it by one at most. But for rounding,
+/// `h` is Newton's step `N` for `F(d) = (A - 1) * d + P(d) - level`, where `P(d)` is `d^(n+1)` over
+/// `n^n` and all balances. `F` rises ever faster, so with `D` its root and `e = d - D`:
+///
+/// - `N(d) = D + k * e^2` with `k` from zero to `n / d`, for any `d` here: they are within 2%.
+/// - `|N(d) - d| >= |e| / (n + 1)`.
+/// - Rounding makes `P` too small by up to some `lost`, and `(A - 1) * d` by up to one. So `h - N` is
+///   between `-u` and `t + u`, with `t = d * (1 + lost) / below` and `u` that part of `|N - d|` which
+///   `1 + (n + 1) * lost` is of `below`, the divisor in `h`.
+///
+/// The loop starts above `D` and ends from a `d` that `h` moves by less than two. So `e` is at most
+/// `last = (n + 1) * (2 + t + u)` there, and it ends within `t + u + k * last^2` of `D`. One step from a
+/// close `d` tells `D` as well, by the same bounds. If no whole number is that near, all steps that
+/// could be the last end on the same one.
+fn invariant_at_once(
+    state: &StableState,
+    scaled: &[U256],
+    [sum, level, less]: [U256; 3],
+    guess: Option<U256>,
+) -> Option<U256> {
+    let (_, a_unit) = amplification(state);
+    let n = scaled.len();
+    let (count, tokens) = (U256::from(n), n as f64);
+    // Steps from above only: the first is at the sum, which is close to `D` in any pool that is not
+    // nearly empty of a token.
+    let near = |d: U256| f64::from(sum) <= f64::from(d) * 1.01;
+    if sum.bit_len() > 120 || less.is_zero() {
+        return None;
+    }
+    let mut close = f64::from(guess.unwrap_or(sum));
+    let (steep, goal) = (f64::from(less) / f64::from(a_unit), f64::from(level));
+    for _ in 0..8 {
+        let part = |p: f64, x: &U256| p * close / (f64::from(*x) * tokens);
+        let p = scaled.iter().fold(close, part);
+        let next = (goal + tokens * p) * close / (steep * close + (tokens + 1.0) * p);
+        let moved = (next - close).abs();
+        close = next;
+        if moved <= close * 1e-9 {
+            break;
+        }
+    }
+    // Not a number fails too.
+    if !(close >= 1.0 && close <= 2f64.powi(120)) {
+        return None;
+    }
+    let mut d = U256::from(close as u128);
+    // Room for the contract's own numbers, which are at most a tenth larger on the way.
+    let fits = |x: U256, y: U256| x.bit_len() + y.bit_len() <= 250;
+    for _ in 0..TRIES {
+        let size = f64::from(d);
+        let (mut p, mut lost) = (d, 0.0);
+        for x in scaled {
+            let below = if state.legacy { mul(*x, count)? } else { *x };
+            if !fits(p, d) {
+                return None;
+            }
+            p = div(mul(p, d)?, below)?;
+            lost = lost * size / f64::from(below) + 1.0;
+        }
+        if !state.legacy {
+            p = div(p, count.pow(count))?;
+            lost = lost / tokens.powi(n as i32) + 1.0;
+        }
+        let above = level.checked_add(mul(p, count)?)?;
+        if !fits(above, d) || !fits(less, d) || p.is_zero() {
+            return None;
+        }
+        let below = div(mul(less, d)?, a_unit)?.checked_add(mul(p, count + U256::ONE)?)?;
+        let above = mul(above, d)?;
+        let next = div(above, below)?;
+        let left = above - mul(next, below)?;
+        let whole = f64::from(below);
+        let rounding = (1.0 + (tokens + 1.0) * lost) / whole;
+        if rounding > 1e-3 {
+            return None;
+        }
+        let moved = f64::from(d.abs_diff(next)) + 1.0;
+        let t = size * (1.0 + lost) / whole;
+        let off = (tokens + 1.0) * (moved + t) * 1.01;
+        let last = (tokens + 1.0) * (2.0 + 2.0 * t) * 1.01;
+        // Twice what the bounds ask for, as they are for a `d` a little away from this one.
+        let margin = 2.0 * tokens / size * (off * off + last * last)
+            + 4.0 * t
+            + 4.0 * rounding * (off + last)
+            + 1e-9;
+        let part = f64::from(left) / whole;
+        if off < size / 200.0 && part >= margin && part <= 1.0 - margin && near(next) {
+            return Some(next);
+        }
+        d = next;
+    }
+    None
+}
+
+/// The contract's `D`. `guess` can be anything: it only makes a close one faster to find.
+fn invariant(state: &StableState, scaled: &[U256], guess: Option<U256>) -> Option<U256> {
+    let start = start(state, scaled)?;
+    invariant_at_once(state, scaled, start, guess)
+        .or_else(|| invariant_by_steps(state, scaled, start))
+}
+
+/// The sum of the balances, and what of `a` the loop for `D` needs: `a * sum` and `a - 1`.
+fn start(state: &StableState, scaled: &[U256]) -> Option<[U256; 3]> {
     let (a, a_unit) = amplification(state);
-    let n = U256::from(scaled.len());
     let sum = scaled
         .iter()
         .try_fold(U256::ZERO, |s, x| s.checked_add(*x))?;
-    let level = a.checked_mul(sum)? / a_unit;
-    let less = a.checked_sub(a_unit)?;
+    let level = div(mul(a, sum)?, a_unit)?;
+    Some([sum, level, a.checked_sub(a_unit)?])
+}
+
+/// The contract's loop for `D`.
+fn invariant_by_steps(
+    state: &StableState,
+    scaled: &[U256],
+    [sum, level, less]: [U256; 3],
+) -> Option<U256> {
+    let (_, a_unit) = amplification(state);
+    let n = U256::from(scaled.len());
     let mut d = sum;
     for _ in 0..MAX_STEPS {
         let mut p = d;
@@ -469,6 +676,152 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Roots just below, on and above whole numbers, where one unit decides.
+    #[test]
+    fn balances_next_to_whole_numbers_are_the_loops_own() {
+        let u = |n: u128| U256::from(n);
+        let odd = 276_153_990_377_032u128;
+        let c = "892967142221630483407928".parse::<U256>().unwrap();
+        let slow = balance_by_steps(u(odd), c, u(odd)).unwrap();
+        assert!(balance_at_once(u(odd), c, u(odd)).is_none_or(|y| y == slow));
+        let (mut seed, mut told) = (9u64, 0);
+        for i in 0..200_000u32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let d = u128::from(seed) << (i % 40) | 1 << 20;
+            let root = d / u128::from(1 + seed % 9) + 1;
+            let b = d / u128::from(1 + seed % 5) + u128::from(seed % 1_000);
+            // `root^2 + (b - d) * root`, less or more by a little.
+            let Some(whole) = (u(root) * (u(root) + u(b))).checked_sub(u(root) * u(d)) else {
+                continue;
+            };
+            for off in 0..12u8 {
+                let near = U256::from(off);
+                for c in [whole.saturating_sub(near), whole + near] {
+                    let fast = balance_at_once(u(b), c, u(d));
+                    let slow = balance_by_steps(u(b), c, u(d));
+                    assert!(
+                        fast.is_none() || fast == slow,
+                        "{b} {c} {d}: {fast:?} {slow:?}"
+                    );
+                    told += usize::from(fast.is_some());
+                }
+            }
+        }
+        assert!(told > 100_000, "{told}");
+    }
+
+    /// The short ways and the contract's loops, on pools of every size and balance. More rounds with
+    /// `QUOTE_ROUNDS`.
+    #[test]
+    fn short_ways_end_where_the_loops_do() {
+        let rounds = std::env::var("QUOTE_ROUNDS").ok();
+        let rounds: u64 = rounds.and_then(|n| n.parse().ok()).unwrap_or(20_000);
+        let mut seed = 7u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Of any size up to so many bits.
+        let mut sized = move |bits: u64| {
+            let bits = 1 + random() % bits;
+            let n = u128::from(random()) << 64 | u128::from(random());
+            U256::from((n | 1 << 127) >> (128 - bits))
+        };
+        let (mut at_once, mut all) = ([0; 2], [0; 2]);
+        for round in 0..rounds {
+            let n = 2 + (round % 7) as usize;
+            let amp = 1 + sized(24).to::<u64>();
+            let legacy = round % 3 == 0;
+            // Close to balance, as real pools are, or anything.
+            let size = sized(120);
+            let scaled: Vec<U256> = (0..n)
+                .map(|_| match round % 5 {
+                    0 => sized(110) + U256::ONE,
+                    1 => size + sized(size.bit_len().max(1) as u64),
+                    2 => (size >> (sized(5).to::<usize>() % 12)) + U256::ONE,
+                    _ => size + (sized(100) % (size / U256::from(3u8) + U256::ONE)),
+                })
+                .collect();
+            let state = StableState {
+                balances: vec![1; n],
+                rates: vec![unit(); n],
+                amp,
+                fee: 0,
+                offpeg: 0,
+                admin_fee: 0,
+                legacy,
+            };
+            let Some(from) = start(&state, &scaled) else {
+                continue;
+            };
+            let slow = invariant_by_steps(&state, &scaled, from);
+            let guess = slow.map(|d| d + sized(60));
+            for guess in [None, guess, Some(sized(120))] {
+                let fast = invariant_at_once(&state, &scaled, from, guess);
+                assert!(
+                    fast.is_none() || fast == slow,
+                    "{fast:?} {slow:?} {state:?} {scaled:?}"
+                );
+                all[0] += 1;
+                at_once[0] += usize::from(fast.is_some());
+            }
+            let Some(d) = slow.filter(|d| !d.is_zero()) else {
+                continue;
+            };
+            let mut pool = StablePool {
+                state,
+                scaled,
+                d,
+                search: OnceLock::new(),
+            };
+            pool.d = d;
+            for after in [
+                pool.scaled[0] + sized(110),
+                pool.scaled[0] + U256::ONE,
+                pool.scaled[0] * U256::from(3u8),
+            ] {
+                let (a, a_unit) = amplification(&pool.state);
+                let many = U256::from(n);
+                let (mut sum, mut c) = (after, d);
+                let mut odd = false;
+                for (i, x) in pool.scaled.iter().enumerate().filter(|(i, _)| *i != 1) {
+                    let x = if i == 0 { after } else { *x };
+                    if i != 0 {
+                        sum += x;
+                    }
+                    match c.checked_mul(d) {
+                        Some(product) => c = product / (x * many),
+                        None => odd = true,
+                    }
+                }
+                let Some(c) = c.checked_mul(d).and_then(|c| c.checked_mul(a_unit)) else {
+                    continue;
+                };
+                if odd {
+                    continue;
+                }
+                let (b, c) = (sum + d * a_unit / a, c / (a * many));
+                let (fast, slow) = (balance_at_once(b, c, d), balance_by_steps(b, c, d));
+                assert!(
+                    fast.is_none() || fast == slow,
+                    "{fast:?} {slow:?} {b} {c} {d}"
+                );
+                assert_eq!(pool.balance_after(0, 1, after), slow);
+                all[1] += 1;
+                at_once[1] += usize::from(fast.is_some());
+            }
+        }
+        println!("at once: {at_once:?} of {all:?}");
+        assert!(
+            at_once[0] * 4 > all[0] && at_once[1] * 4 > all[1] * 3,
+            "{at_once:?} of {all:?}"
+        );
     }
 
     #[test]

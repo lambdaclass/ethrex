@@ -15,11 +15,11 @@ const BEND: f64 = 1e-7;
 #[derive(Clone, Debug, Default)]
 struct Curve {
     /// Inputs in rising order, and the output of each.
-    points: Vec<(u128, u128)>,
+    points: Box<[(u128, u128)]>,
     /// Marginal rate at the start, and at each point.
-    rates: Vec<f64>,
+    rates: Box<[f64]>,
     /// Inputs in rising order, and the gas each took. May be empty.
-    gas: Vec<(u128, u32)>,
+    gas: Box<[(u128, u32)]>,
 }
 
 /// What a pool gave when it was tried, selling token0 and then token1.
@@ -61,8 +61,8 @@ impl SampledPool {
     pub fn samples(&self) -> Samples {
         let each = [&self.curves[0], &self.curves[1]];
         Samples {
-            points: each.map(|curve| curve.points.clone()),
-            gas: each.map(|curve| curve.gas.clone()),
+            points: each.map(|curve| curve.points.to_vec()),
+            gas: each.map(|curve| curve.gas.to_vec()),
             owner: self.owner,
         }
     }
@@ -107,7 +107,7 @@ impl SampledPool {
                 }
                 kept.push(sample);
             }
-            curve.gas = kept;
+            curve.gas = kept.into();
         }
         self
     }
@@ -206,9 +206,9 @@ impl Curve {
             rates[i] = rates[i].min(rates[i - 1] * (1.0 - BEND));
         }
         Self {
-            points,
-            rates,
-            gas: Vec::new(),
+            points: points.into(),
+            rates: rates.into(),
+            gas: Box::default(),
         }
     }
 }

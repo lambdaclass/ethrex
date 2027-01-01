@@ -3153,6 +3153,19 @@ mod tests {
             advance_calldata(Bytes::from(inputs[index].clone()), l1_messages).unwrap()
         };
 
+        // Old states go with a checkpoint, on a thread of its own that can be late.
+        let sealed = u64::try_from(blocks.len() - DB_COMMIT_THRESHOLD).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while store
+                .inline_merkle_v2_durable_head_block()
+                .is_none_or(|(number, _, _)| number < sealed)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a checkpoint of the blocks past the window");
+
         let l1 = MockL1::start(L1State::default()).await;
         execute_input(&producer.blockchain, &blocks[0])
             .await

@@ -564,11 +564,13 @@ async fn a_failed_body_fetch_never_starts_a_sync_and_the_next_update_fetches_aga
     }
 }
 
-/// Chain A canonical on `store`, and a branch off block 1 whose third block claims a wrong state
-/// root. `stashed` says whether its blocks came as payloads that were accepted without being
-/// executed. Returns the branch's blocks.
-async fn bad_branch_on_a_store_with_chain_a(
+/// A branch off block 1 whose third block claims a wrong state root. With `chain_a`, chain A is
+/// canonical on `store`, so that only a deep reorg gets there; without, block 1 is its head.
+/// `stashed` says whether the branch came as payloads that were accepted without being executed.
+/// Returns its blocks.
+async fn bad_branch_off_block_1(
     store: &Store,
+    chain_a: bool,
     stashed: bool,
 ) -> Vec<ethrex_common::types::Block> {
     let builder = setup_store().await;
@@ -577,7 +579,19 @@ async fn bad_branch_on_a_store_with_chain_a(
     let block1 = extend_fork(&builder, &builder_chain, &genesis_header, PIVOT, 12).await;
     let good = extend_fork(&builder, &builder_chain, &block1[0], PIVOT + 5, 13).await;
     let blockchain = Blockchain::default_with_store(store.clone());
-    chain_a_with_evicted_pivot(store, &blockchain).await;
+    if chain_a {
+        chain_a_with_evicted_pivot(store, &blockchain).await;
+    } else {
+        extend_fork(store, &blockchain, &genesis_header, PIVOT, 12).await;
+        apply_fork_choice_with_deep_reorg(
+            &blockchain,
+            block1[0].hash(),
+            H256::zero(),
+            H256::zero(),
+        )
+        .await
+        .expect("block 1 becomes the head");
+    }
 
     let mut branch: Vec<ethrex_common::types::Block> = Vec::new();
     for (index, header) in good.iter().enumerate() {
@@ -612,8 +626,18 @@ async fn bad_branch_on_a_store_with_chain_a(
 /// answered from the record, without another reorg.
 #[tokio::test]
 async fn an_invalid_block_found_by_a_deep_reorg_is_recorded_with_its_descendants() {
+    an_invalid_block_is_recorded_with_its_descendants(true).await;
+}
+
+/// The same where the branch starts at the head and is replayed directly.
+#[tokio::test]
+async fn an_invalid_block_found_by_a_direct_replay_is_recorded_with_its_descendants() {
+    an_invalid_block_is_recorded_with_its_descendants(false).await;
+}
+
+async fn an_invalid_block_is_recorded_with_its_descendants(deep: bool) {
     let store = setup_store().await;
-    let branch = bad_branch_on_a_store_with_chain_a(&store, true).await;
+    let branch = bad_branch_off_block_1(&store, deep, true).await;
     let head_a = store.get_latest_block_header().hash();
     let context = ethrex_rpc::test_utils::default_context_with_storage(store.clone()).await;
     let latest_valid = branch[1].hash();
@@ -644,7 +668,7 @@ async fn an_invalid_block_found_by_a_deep_reorg_is_recorded_with_its_descendants
 #[tokio::test]
 async fn a_block_held_as_executed_is_not_recorded_as_invalid_by_a_reorg() {
     let store = setup_store().await;
-    let branch = bad_branch_on_a_store_with_chain_a(&store, false).await;
+    let branch = bad_branch_off_block_1(&store, true, false).await;
     let context = ethrex_rpc::test_utils::default_context_with_storage(store.clone()).await;
 
     let status = forkchoice_updated(&context, branch.last().unwrap().hash()).await;
@@ -664,7 +688,7 @@ async fn a_damaged_stored_header_does_not_make_a_branch_invalid() {
     // that. Only the damaged one after the bad block says nothing about it.
     for damaged in ["bad", "valid", "pivot", "genesis", "last"] {
         let store = setup_store().await;
-        let branch = bad_branch_on_a_store_with_chain_a(&store, true).await;
+        let branch = bad_branch_off_block_1(&store, true, true).await;
         let mut header = match damaged {
             "bad" => branch[2].header.clone(),
             "valid" => branch[0].header.clone(),

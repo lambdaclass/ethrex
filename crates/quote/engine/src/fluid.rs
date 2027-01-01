@@ -6,10 +6,11 @@
 
 use crate::{
     Kind, Pool, QuoteError, State,
-    ask::NextBlock,
+    ask::{Heard, More, NextBlock},
     asked::Pairs,
     hex,
     load::{View, index, low, mapping, read},
+    many::each,
 };
 use ethrex_common::{Address, H160, H256, U256};
 use ethrex_quote::{
@@ -49,8 +50,8 @@ const FULL: u64 = 10_000;
 
 /// What never changes about a pool.
 #[derive(Clone, Debug)]
-struct Source {
-    address: Address,
+pub(crate) struct Source {
+    pub address: Address,
     tokens: [Address; 2],
     scale: [(u128, u128); 2],
     /// Slots of the lender: what the pool supplied and borrowed of each token, and the state of
@@ -61,7 +62,7 @@ struct Source {
 }
 
 /// Pools followed so far.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Known {
     sources: Vec<Source>,
     /// Those that trade no pair followed so far.
@@ -119,13 +120,39 @@ impl Known {
         self.others.extend(self.sources.extract_if(.., lost));
     }
 
+    pub fn addresses(&self) -> impl Iterator<Item = Address> {
+        self.sources.iter().map(|source| source.address)
+    }
+
+    /// Follows some pools no more.
+    pub fn forget(&mut self, which: impl Fn(Address) -> bool) {
+        self.sources.retain(|source| !which(source.address));
+    }
+
+    pub fn sources(&self) -> impl Iterator<Item = &Source> {
+        self.sources.iter()
+    }
+
     /// The pools as of the head, without those that cannot trade.
-    pub fn load(&self, next: &mut NextBlock, view: &View) -> Result<Vec<Pool>, QuoteError> {
-        let mut pools = Vec::with_capacity(self.sources.len());
-        for source in &self.sources {
-            pools.extend(source.load(next, view)?);
-        }
-        Ok(pools)
+    pub fn load(
+        &self,
+        next: &mut NextBlock,
+        view: &View,
+        more: Option<More>,
+    ) -> Result<Vec<Pool>, QuoteError> {
+        let pools = match more {
+            Some(more) => {
+                let sources = self.sources.iter().collect();
+                each(sources, more, |next, source: &Source| {
+                    source.load(next, view)
+                })?
+            }
+            None => {
+                let pools = self.sources.iter().map(|source| source.load(next, view));
+                pools.collect::<Result<_, _>>()?
+            }
+        };
+        Ok(pools.into_iter().flatten().collect())
     }
 }
 
@@ -142,7 +169,8 @@ impl Source {
             Some(if token == ETH { Address::zero() } else { token })
         };
         let scale = |i: usize| {
-            let part = |i: usize| u128::try_from(*scales.get(i)?).ok();
+            // Amounts are divided by both.
+            let part = |i: usize| u128::try_from(*scales.get(i)?).ok().filter(|n| *n > 0);
             Some((part(i)?, part(i + 1)?))
         };
         Some(Self {
@@ -153,6 +181,26 @@ impl Source {
             borrowed: [slot(12)?, slot(14)?],
             markets: [slot(15)?, slot(16)?],
         })
+    }
+
+    /// The storage that the pool goes by.
+    pub fn learn(&self, next: &mut NextBlock, view: &View) -> Result<Heard, QuoteError> {
+        next.listen();
+        self.load(next, view)?;
+        Ok(next.heard().map(|mut slots| {
+            slots.extend(self.reads().map(|(account, slot)| (account, Some(slot))));
+            slots
+        }))
+    }
+
+    /// What [`Self::load`] reads by itself.
+    fn reads(&self) -> impl Iterator<Item = (Address, H256)> {
+        let tokens = self.tokens.map(named);
+        let totals = tokens.map(|token| mapping(token, index(TOTALS)));
+        let settings = tokens.map(|token| mapping(token, index(SETTINGS)));
+        let lender = [self.supplied, self.borrowed, self.markets, totals, settings];
+        let lender = lender.into_iter().flatten().map(|slot| (LENDER, slot));
+        lender.chain([(self.address, index(1))])
     }
 
     /// `None` if the pool cannot trade now.
@@ -246,8 +294,7 @@ impl Source {
         let Some(least) = least_amount(market) else {
             return Ok(None);
         };
-        let token = Some(self.tokens[i]).filter(|token| !token.is_zero());
-        let token = H256::from(token.unwrap_or(ETH));
+        let token = named(self.tokens[i]);
         let totals = read(view, LENDER, mapping(token, index(TOTALS)))?;
         let mut most = most.min(FULL);
         if market.bit(249) {
@@ -291,6 +338,11 @@ impl Source {
             least,
         }))
     }
+}
+
+/// A token as the lender names it.
+fn named(token: Address) -> H256 {
+    H256::from(if token.is_zero() { ETH } else { token })
 }
 
 /// How much of a user's supply may leave. The part that may grows with time since the last

@@ -1,10 +1,14 @@
 //! Finding Uniswap V4 pools.
 
 use crate::{
-    Kind, Pool, QuoteError, State, TIERS, V4_MANAGER, WETH, asked::Pairs, hex, load, load::View,
+    Kind, Pool, QuoteError, State, TIERS, V4_MANAGER, WETH,
+    asked::Pairs,
+    crowd::{Going, Keys, Rank},
+    hex, load,
+    load::View,
 };
 use ethrex_common::{Address, H160, H256, U256, types::Log, utils::keccak};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashMap;
 
 /// `keccak("Initialize(bytes32,address,address,uint24,int24,address,uint160,int24)")`
 const INITIALIZE: H256 = H256(hex(
@@ -23,6 +27,9 @@ const SWAP_HOOKS: u8 = 1 << 7 | 1 << 6 | 1 << 3 | 1 << 2;
 /// Fees at or above 100%: the value that marks a fee set by a hook, or one nothing gets past.
 const FEE_LIMIT: u32 = 1_000_000;
 
+/// Plain pools followed for one pair.
+pub(crate) const MOST_OF_A_PAIR: usize = 100;
+
 /// What defines a pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Key {
@@ -36,16 +43,33 @@ pub(crate) struct Key {
 #[derive(Default)]
 pub(crate) struct Known {
     /// The settings of every pool seen, whatever its tokens.
-    pub keys: BTreeMap<H256, Key>,
-    /// Every id looked up, ours or not.
-    pub seen: HashSet<H256>,
+    pub keys: Keys<Key>,
+    /// How often each other id was looked up.
+    looked: HashMap<H256, u8>,
+}
+
+/// Looks for the settings of an id. The position manager can get to know a pool later.
+const MOST_LOOKS: u8 = 5;
+/// Ids to count that for.
+const MOST_LOOKED: usize = 200_000;
+
+/// The pool id in a log, if it is about a V4 pool.
+pub(crate) fn pool_in(log: &Log) -> Option<H256> {
+    log.topics
+        .get(1)
+        .filter(|_| log.address == V4_MANAGER)
+        .copied()
 }
 
 impl Known {
-    /// The pool id in a log, if it is a V4 pool never seen before.
-    pub fn new_id(&mut self, log: &Log) -> Option<H256> {
-        let id = log.topics.get(1).filter(|_| log.address == V4_MANAGER)?;
-        self.seen.insert(*id).then_some(*id)
+    /// Whether it is worth asking the position manager for a pool that a log does not describe.
+    pub fn worth_a_look(&mut self, id: H256) -> bool {
+        if self.looked.len() >= MOST_LOOKED && !self.looked.contains_key(&id) {
+            self.looked.clear();
+        }
+        let looked = self.looked.entry(id).or_default();
+        *looked = looked.saturating_add(1);
+        *looked <= MOST_LOOKS
     }
 }
 
@@ -124,6 +148,45 @@ impl Key {
     /// Whether swaps follow V4's own rules only.
     pub fn plain(&self) -> bool {
         self.hooks.0[19] & SWAP_HOOKS == 0 && self.fee < FEE_LIMIT
+    }
+
+    /// The settings of a pool that is followed.
+    pub fn of(pool: &Pool) -> Option<Self> {
+        let Kind::V4 {
+            fee,
+            spacing,
+            hooks,
+            ..
+        } = pool.kind
+        else {
+            return None;
+        };
+        Some(Self {
+            token0: pool.token0,
+            token1: pool.token1,
+            fee,
+            spacing,
+            hooks,
+        })
+    }
+
+    /// What decides which pools of a pair are followed, as anybody can make more: usual settings,
+    /// and then the liquidity, for what it is at its price.
+    pub fn rank(&self, view: &View, going: &Going) -> Result<Rank, QuoteError> {
+        let (_, _, kind) = self.describe();
+        let price = load::price(view, &load::Place::new(V4_MANAGER, kind))?;
+        let there = !price.sqrt_price.is_zero();
+        let usual = self.hooks.is_zero() && TIERS.contains(&(self.fee, self.spacing));
+        let sqrt_price = f64::from(price.sqrt_price) / 2f64.powi(96);
+        let depth = match there {
+            true => going.depth(self.tokens(), sqrt_price, price.liquidity),
+            false => 0,
+        };
+        Ok((there && usual, depth, self.id()))
+    }
+
+    pub fn tokens(&self) -> (Address, Address) {
+        (self.token0, self.token1)
     }
 
     /// The pool without its state.

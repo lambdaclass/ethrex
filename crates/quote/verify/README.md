@@ -36,6 +36,8 @@ Tokens, wrappers, pools, WETH and the V4 manager are one hostile contract (`Acto
 
 **Not covered**
 
+- **Legs of kind 12 and 13, Ekubo's pools.** The router got them after these proofs. `check_unknown` expects that all kinds above 11 fail, so it does not hold for this router any more.
+
 - That a route is a good one, or that the router sells as much as planned. Only `minOut` protects the caller.
 - That the node writes the legs the caller meant (`engine/src/swap.rs`).
 - Whole swaps of several legs in one symbolic run. Two V2 legs did not finish in 25 minutes.
@@ -87,3 +89,10 @@ The proofs found three faults, all fixed since. The planted bugs `saturated`, `n
 ## Can they fail?
 
 `./run.sh mutants` plants the bugs in `mutants.txt` one at a time. Each must be rejected by the proof named there. The logs in `target/bug-*/` end with the calls that broke it. `Reach` in `Router.t.sol` checks that a swap and each kind of leg can succeed, and `kani::cover` does so in Rust. `V2.lean` ends with changed claims that are false.
+
+## Before it is deployed
+
+The router needs a security review of its own. Known so far:
+
+- `allow` lets the pool of a leg take any amount of a token from the router, for good, and anybody can name any contract as a pool. The router holds nothing between transactions. But a contract that is called in the middle of somebody's swap, such as a hook or a token, could take what is there at that moment. The swap still pays `minOut` or fails, so what is at stake is what is above that. Allow the exact amount, or take the allowance back.
+- `minOut` is checked against what the router holds, not what the recipient gets. A token that takes a fee on transfers delivers less.

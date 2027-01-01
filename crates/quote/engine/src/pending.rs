@@ -4,27 +4,37 @@
 //! of the head, and moves the pools by their logs, as it does with a new block. The real block
 //! can still differ: builders see transactions that never reach the mempool, and order as they
 //! like.
+//!
+//! When the node builds a block itself, that block has been run already: see
+//! [`QuoteEngine::after_block`].
 
 use crate::{
-    Block, Look, QuoteEngine, QuoteError, Snapshot,
+    Block, Known, Look, Pool, QuoteEngine, QuoteError, Snapshot,
     ask::{NextBlock, next_header},
-    view_with,
+    building::quietly,
+    load::View,
+    pinned, pinned_apart,
+    probe::{Source, sample_again},
+    still,
+    swap::Bench,
 };
 use ethrex_blockchain::{
     mempool::{Mempool, PendingTxFilter},
+    payload::PayloadBuildResult,
     vm::{ReplayedVmDatabase, StoreVmDatabase},
 };
 use ethrex_common::{
-    Bloom, BloomInput, H256, U256,
+    Address, Bloom, BloomInput, H256, U256,
     types::{
-        AccountUpdate, BlockHeader, ELASTICITY_MULTIPLIER, MempoolTransaction,
-        calculate_base_fee_per_gas,
+        AccountInfo, AccountUpdate, BlockHeader, ELASTICITY_MULTIPLIER, Log, MempoolTransaction,
+        Transaction, calculate_base_fee_per_gas,
     },
 };
 use ethrex_crypto::NativeCrypto;
-use ethrex_vm::Evm;
+use ethrex_storage::StateView;
+use ethrex_vm::{Evm, VmDatabase, check_2d_gas_allowance};
 use std::{
-    collections::{BinaryHeap, HashSet},
+    collections::{BTreeMap, BinaryHeap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -33,6 +43,10 @@ use std::{
 const FRESH: Duration = Duration::from_millis(250);
 /// Most time to spend running transactions. Those that pay most have run by then.
 const PATIENCE: Duration = Duration::from_millis(300);
+/// How long transactions that were named may run.
+const LONGEST: Duration = Duration::from_secs(2);
+/// Withdrawals are counted in these.
+const GWEI: u64 = 1_000_000_000;
 
 /// The pools after some transactions that are in no block yet.
 pub struct Ahead {
@@ -43,6 +57,11 @@ pub struct Ahead {
     pub(crate) changes: Vec<AccountUpdate>,
     /// The time of the next block, if it is known.
     pub(crate) time: Option<u64>,
+    /// The block they are in, if the node has built it. What is tried on top must not show
+    /// outside then.
+    pub(crate) built: Option<BlockHeader>,
+    /// Pools known by trying them that the transactions touched. Left out of the snapshot.
+    pub(crate) lost: Vec<Source>,
     /// The same pools without market makers, if this has any.
     pub(crate) without_makers: Option<Arc<Snapshot>>,
 }
@@ -55,8 +74,44 @@ pub enum AheadError {
     NotReady,
     #[error("transaction {0:#x} cannot run now: {1}")]
     CannotRun(H256, String),
+    #[error("the transactions take too long")]
+    TooLong,
     #[error("these prices are for block {0}, not the next one")]
     OtherBlock(u64),
+    #[error("block {0} is not built on the block of the quotes")]
+    OtherParent(u64),
+}
+
+/// The gas left in a block, counted as the builder does. From Amsterdam on, gas for new state has a
+/// limit of its own, and refunds do not make room.
+struct Room {
+    amsterdam: bool,
+    limit: u64,
+    regular: u64,
+    state: u64,
+}
+
+impl Room {
+    /// Whether a transaction may use all it asks for.
+    fn fits(&self, transaction: &Transaction) -> bool {
+        if self.amsterdam {
+            check_2d_gas_allowance(transaction, self.regular, self.state, self.limit).is_ok()
+        } else {
+            let used = self.regular + self.state;
+            transaction.gas_limit() <= self.limit.saturating_sub(used)
+        }
+    }
+
+    /// Counts what one used, `state` of it for new state. Tells if there was room.
+    fn take(&mut self, used: u64, state: u64) -> bool {
+        let regular = self.regular.saturating_add(used.saturating_sub(state));
+        let state = self.state.saturating_add(state);
+        if self.amsterdam && regular.max(state) > self.limit {
+            return false;
+        }
+        (self.regular, self.state) = (regular, state);
+        true
+    }
 }
 
 impl QuoteEngine {
@@ -71,6 +126,8 @@ impl QuoteEngine {
         {
             return Ok(Arc::clone(&look.ahead));
         }
+        // There can be another head by now. What follows goes by one only.
+        let (known, head) = self.trial_now()?;
         let header = self.header(&head)?;
         let base_fee = next_with_fee(&header).base_fee_per_gas;
         let filter = PendingTxFilter {
@@ -82,7 +139,7 @@ impl QuoteEngine {
             .filter_transactions(&filter)
             .map_err(QuoteError::from)?;
         let ordered = Ordered::new(waiting.into_values(), base_fee);
-        let ahead = Arc::new(self.run_ahead(ordered, false)?);
+        let ahead = Arc::new(self.run_ahead((known, Arc::clone(&head)), ordered, false)?);
         *last = Some(Look {
             at: Instant::now(),
             base: head,
@@ -94,30 +151,149 @@ impl QuoteEngine {
     /// After these transactions, in this order. Fails if one of them cannot run. One that runs
     /// and reverts is fine.
     pub fn after(&self, transactions: Vec<MempoolTransaction>) -> Result<Ahead, AheadError> {
-        self.run_ahead(transactions.into_iter(), true)
+        self.run_ahead(self.trial_now()?, transactions.into_iter(), true)
+    }
+
+    /// The snapshot, and a copy of what is known that is in step with it. The lock is held for no
+    /// longer: updates and those who ask for quotes need it while transactions run.
+    fn trial_now(&self) -> Result<(Known, Arc<Snapshot>), AheadError> {
+        let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        let old = self.snapshot().ok_or(AheadError::NotReady)?;
+        Ok((known.for_trial_on(&old), old))
+    }
+
+    /// After a block that the node has built on the head and nobody has proposed yet, as if a swap
+    /// were added at its end. Runs none of its transactions: the builder kept their logs and what
+    /// they changed.
+    ///
+    /// It tells what is in the block, so it must not be served outside the node, and it logs
+    /// nothing. See [`Self::with_all_pools`] for what it leaves out. Code that wants it all the time has [`crate::BuildingQuotes`].
+    pub fn after_block(&self, built: &PayloadBuildResult) -> Result<Ahead, AheadError> {
+        self.ahead_of_block(built).map(|(_, ahead)| ahead)
+    }
+
+    /// The same with the pools that are known by trying them and that the block touched, which
+    /// [`Self::after_block`] leaves out: trying them again can take many times as long as all the
+    /// rest. `None` if there are none. Fails if there is another head by now.
+    pub fn with_all_pools(&self, ahead: &Ahead) -> Result<Option<Ahead>, AheadError> {
+        let base = self.snapshot().ok_or(AheadError::NotReady)?;
+        if base.hash != ahead.snapshot.hash {
+            return Err(AheadError::OtherParent(ahead.snapshot.number));
+        }
+        self.try_lost(&base, ahead, || true)
+    }
+
+    /// As [`Self::with_all_pools`], until `go_on` says no.
+    pub(crate) fn try_lost(
+        &self,
+        base: &Snapshot,
+        ahead: &Ahead,
+        go_on: impl Fn() -> bool + Sync,
+    ) -> Result<Option<Ahead>, AheadError> {
+        let Some(built) = ahead.built.as_ref().filter(|_| !ahead.lost.is_empty()) else {
+            return Ok(None);
+        };
+        // The work may have waited for its turn.
+        if !go_on() {
+            return Ok(None);
+        }
+        quietly(|| {
+            let head = self.header(base)?;
+            let bench = Bench::in_block(self, &head, ahead, built)?;
+            let view = self.store.unshared_state_view(head.state_root);
+            let view = view.map_err(QuoteError::from)?;
+            let view = view.ok_or(QuoteError::StateUnavailable(head.number))?;
+            let view = View::new(view, &ahead.changes);
+            let old = &ahead.snapshot;
+            let found = sample_again(ahead.lost.clone(), &bench, &view, old, go_on)?;
+            Ok(found.map(|found| {
+                let mut pools = old.pools.clone();
+                pools.extend(found);
+                Ahead {
+                    snapshot: Arc::new(Snapshot::new(old.number, old.hash, pools, &self.core)),
+                    transactions: ahead.transactions,
+                    changes: ahead.changes.clone(),
+                    time: ahead.time,
+                    built: ahead.built.clone(),
+                    lost: Vec::new(),
+                    without_makers: None,
+                }
+            }))
+        })
+    }
+
+    /// [`Self::after_block`], and the snapshot it started from.
+    pub(crate) fn ahead_of_block(
+        &self,
+        built: &PayloadBuildResult,
+    ) -> Result<(Arc<Snapshot>, Ahead), AheadError> {
+        quietly(|| self.try_block(built))
+    }
+
+    fn try_block(&self, built: &PayloadBuildResult) -> Result<(Arc<Snapshot>, Ahead), AheadError> {
+        // Held to copy and no longer: updates and those who ask for quotes need it too.
+        let block = &built.payload.header;
+        let old = self.snapshot().ok_or(AheadError::NotReady)?;
+        let ready = self.trial.load_full();
+        let ready =
+            ready.filter(|ready| block.parent_hash == old.hash && Arc::ptr_eq(&ready.0, &old));
+        let (known, old, head) = if let Some(ready) = ready {
+            let head = self.header(&old)?;
+            (ready.1.for_trial(), old, head)
+        } else {
+            let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+            let old = self.snapshot().ok_or(AheadError::NotReady)?;
+            if block.parent_hash != old.hash {
+                return Err(AheadError::OtherParent(block.number));
+            }
+            let head = self.header(&old)?;
+            // Only about the confirmed state.
+            self.learn(&head, &old, &mut known)?;
+            (known.for_trial_on(&old), old, head)
+        };
+        let state = pinned_apart(&self.store, &head)?;
+        let view = self.store.unshared_state_view(head.state_root);
+        let view = view.map_err(QuoteError::from)?;
+        let view = view.ok_or(QuoteError::StateUnavailable(head.number))?;
+        let logs = built.receipts.iter().flat_map(|receipt| &receipt.logs);
+        let ran = Ran {
+            logs: logs.cloned().collect(),
+            transactions: built.payload.body.transactions.len(),
+            changes: before_withdrawals(built, &state)?,
+            built: Some(block.clone()),
+        };
+        let ahead = self.settle(&old, &head, state, view, ran, known)?;
+        Ok((old, ahead))
     }
 
     fn run_ahead(
         &self,
+        (known, old): (Known, Arc<Snapshot>),
         transactions: impl Iterator<Item = MempoolTransaction>,
         all: bool,
     ) -> Result<Ahead, AheadError> {
+        // Only now, so that waiting for others does not cost transactions.
         let started = Instant::now();
-        // Keeps the pools that are known in step with the snapshot.
-        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
-        let old = self.snapshot().ok_or(AheadError::NotReady)?;
         let head = self.header(&old)?;
         let next = next_with_fee(&head);
-        let state = StoreVmDatabase::new(self.store.clone(), head.clone())
-            .map_err(|_| QuoteError::StateUnavailable(head.number))?;
+        let state = pinned(&self.store, &head)?;
         let mut vm = Evm::new_for_l1(state.clone(), Arc::new(NativeCrypto));
         let mut logs = Vec::new();
         let mut gas = 0;
+        let mut room = Room {
+            amsterdam: self
+                .store
+                .get_chain_config()
+                .is_amsterdam_activated(next.timestamp),
+            limit: next.gas_limit,
+            regular: 0,
+            state: 0,
+        };
         let mut ran = 0;
         let mut stuck = HashSet::new();
         for pending in transactions {
             let (transaction, sender) = (pending.transaction(), pending.sender());
-            let full = gas + transaction.gas_limit() > next.gas_limit;
+            let full = !room.fits(transaction);
             if !all {
                 if started.elapsed() > PATIENCE {
                     break;
@@ -127,6 +303,8 @@ impl QuoteEngine {
                     stuck.insert(sender);
                     continue;
                 }
+            } else if started.elapsed() > LONGEST {
+                return Err(AheadError::TooLong);
             } else if full {
                 let reason = "the block is full".to_owned();
                 return Err(AheadError::CannotRun(
@@ -135,6 +313,17 @@ impl QuoteEngine {
                 ));
             }
             match vm.execute_tx(transaction, &next, &mut gas, sender) {
+                // It took more than there is, which only shows afterwards.
+                Ok((_, report)) if !room.take(report.gas_used, report.state_gas_used) => {
+                    vm.undo_last_tx()
+                        .map_err(|error| QuoteError::Vm(error.to_string()))?;
+                    if all {
+                        let reason = "the block is full".to_owned();
+                        let hash = transaction.hash(&NativeCrypto);
+                        return Err(AheadError::CannotRun(hash, reason));
+                    }
+                    stuck.insert(sender);
+                }
                 Ok((receipt, _)) => {
                     logs.extend(receipt.logs);
                     ran += 1;
@@ -154,31 +343,125 @@ impl QuoteEngine {
         let changes = vm
             .get_state_transitions()
             .map_err(|error| QuoteError::Vm(error.to_string()))?;
-        let mut bloom = Bloom::zero();
-        for log in &logs {
-            bloom.accrue(BloomInput::Raw(log.address.as_bytes()));
-            for topic in &log.topics {
-                bloom.accrue(BloomInput::Raw(&topic.0));
-            }
-        }
-        let blocks = [Block {
-            hash: old.hash,
-            bloom,
-            logs: Some(logs),
-        }];
-        let view = view_with(&self.store, &head, &changes)?;
-        let state = ReplayedVmDatabase::new(state, changes.clone());
-        let mut asked = NextBlock::over(state, &head);
-        let followed = self.follow(&old.pools, &blocks, &view, &mut asked, &mut known);
-        let (pools, _) = followed?;
-        Ok(Ahead {
-            snapshot: Arc::new(Snapshot::new(old.number, old.hash, pools, &self.core)),
+        let ran = Ran {
+            logs,
             transactions: ran,
             changes,
+            built: None,
+        };
+        let view = self.store.state_view(head.state_root);
+        let view = view.map_err(QuoteError::from)?;
+        let view = view.ok_or(QuoteError::StateUnavailable(head.number))?;
+        self.settle(&old, &head, state, view, ran, known)
+    }
+
+    /// The pools once transactions have run on the state of `head`, the block of `old`.
+    fn settle(
+        &self,
+        old: &Snapshot,
+        head: &BlockHeader,
+        state: StoreVmDatabase,
+        view: StateView,
+        ran: Ran,
+        mut known: Known,
+    ) -> Result<Ahead, AheadError> {
+        let Ran {
+            logs,
+            transactions,
+            changes,
+            built,
+        } = ran;
+        let view = View::new(view, &changes);
+        let state = ReplayedVmDatabase::new(state, changes.clone());
+        let mut asked = NextBlock::over(state, head);
+        if let Some(built) = &built {
+            asked = asked.in_block(built);
+        }
+        let mut follow = |pools: &[Pool], bloom, logs, known: &mut Known| {
+            let blocks = [Block {
+                hash: old.hash,
+                bloom,
+                logs: Some(logs),
+            }];
+            let followed = self.follow(pools, &blocks, &view, &mut asked, None, known);
+            followed.map(|(pools, _)| pools)
+        };
+        let pools = if let Some(built) = &built {
+            let on_time = built.timestamp == next_header(head).timestamp;
+            let (still, moved) = still::split(old, &logs, &view, on_time, &mut known);
+            // Whatever is left has to be looked at.
+            let any = Bloom::repeat_byte(0xff);
+            still::join(old, still, follow(&moved, any, logs, &mut known)?)
+        } else {
+            let mut bloom = Bloom::zero();
+            for log in &logs {
+                bloom.accrue(BloomInput::Raw(log.address.as_bytes()));
+                for topic in &log.topics {
+                    bloom.accrue(BloomInput::Raw(&topic.0));
+                }
+            }
+            follow(&old.pools, bloom, logs, &mut known)?
+        };
+        Ok(Ahead {
+            snapshot: Arc::new(Snapshot::new(old.number, old.hash, pools, &self.core)),
+            transactions,
+            changes,
             time: None,
+            built,
+            lost: std::mem::take(&mut known.probed.lost),
             without_makers: None,
         })
     }
+}
+
+/// What the transactions of a block changed. Withdrawals are paid after the last one, so a swap at
+/// the end of the block cannot spend them. The system contracts called after that stay as they
+/// are then: no pool asks them.
+fn before_withdrawals(
+    built: &PayloadBuildResult,
+    parent: &StoreVmDatabase,
+) -> Result<Vec<AccountUpdate>, QuoteError> {
+    let mut paid: BTreeMap<Address, U256> = BTreeMap::new();
+    for withdrawal in built.payload.body.withdrawals.iter().flatten() {
+        *paid.entry(withdrawal.address).or_default() +=
+            U256::from(withdrawal.amount) * U256::from(GWEI);
+    }
+    let mut changes = built.account_updates.clone();
+    for (address, paid) in paid {
+        let place = changes
+            .iter()
+            .position(|account| account.address == address)
+            .unwrap_or_else(|| {
+                changes.push(AccountUpdate::new(address));
+                changes.len() - 1
+            });
+        let Some(account) = changes.get_mut(place) else {
+            continue;
+        };
+        // An account that got back exactly what it had spent has not changed.
+        if account.info.is_none() {
+            let before = parent.get_account_state(address);
+            let before = before.map_err(|error| QuoteError::Vm(error.to_string()))?;
+            account.info = before.map(|state| AccountInfo {
+                code_hash: state.code_hash,
+                balance: state.balance,
+                nonce: state.nonce,
+            });
+        }
+        if let Some(info) = &mut account.info {
+            info.balance = info.balance.saturating_sub(paid);
+        }
+    }
+    Ok(changes)
+}
+
+/// What transactions did, wherever they ran.
+struct Ran {
+    logs: Vec<Log>,
+    transactions: usize,
+    changes: Vec<AccountUpdate>,
+    /// The header of their block, if the node has built it.
+    built: Option<BlockHeader>,
 }
 
 fn next_with_fee(head: &BlockHeader) -> BlockHeader {
@@ -268,5 +551,34 @@ mod tests {
             .map(|t| (t.sender().0[0], t.transaction().nonce()))
             .collect();
         assert_eq!(order, [(2, 7), (1, 0), (1, 1), (2, 8)]);
+    }
+
+    #[test]
+    fn room_is_counted_as_the_builder_does() {
+        let asks = |gas_limit| {
+            Transaction::EIP1559Transaction(EIP1559Transaction {
+                gas_limit,
+                ..Default::default()
+            })
+        };
+        let mut before = Room {
+            amsterdam: false,
+            limit: 100,
+            regular: 0,
+            state: 0,
+        };
+        assert!(before.take(60, 0));
+        assert!(before.fits(&asks(40)) && !before.fits(&asks(41)));
+        // New state has as much room again, but what a transaction asks for has to fit in both.
+        let mut room = Room {
+            amsterdam: true,
+            ..before
+        };
+        (room.regular, room.state) = (0, 0);
+        assert!(room.take(90, 70));
+        assert_eq!((room.regular, room.state), (20, 70));
+        assert!(room.fits(&asks(30)) && !room.fits(&asks(31)));
+        assert!(!room.take(31, 31));
+        assert_eq!((room.regular, room.state), (20, 70));
     }
 }
