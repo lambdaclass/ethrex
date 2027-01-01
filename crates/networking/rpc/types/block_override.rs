@@ -41,10 +41,11 @@ use crate::utils::RpcErr;
 /// `deny_unknown_fields` mirrors [`StateOverrideSet`](super::state_override::StateOverrideSet):
 /// an override this client cannot honor must be an error rather than a silent drop, which
 /// would return a plausible-looking but wrong result. `block_hash` is declared for exactly
-/// that reason — see [`BlockOverrideSet::apply_to`]. `withdrawals` and `beacon_root` are
-/// the fields whose support depends on the caller: `eth_simulateV1` builds a block and runs
-/// its system calls, so it honors both, while the `eth_call` family has no block to attach
-/// withdrawals to and runs no system contracts, and refuses them.
+/// that reason — see [`BlockOverrideSet::apply_to`]. `withdrawals`, `beacon_root` and
+/// `difficulty` are the fields whose support depends on the caller. `eth_simulateV1` builds
+/// a block and runs its system calls, so it honors the first two, while the `eth_call`
+/// family has no block to attach withdrawals to and runs no system contracts, and refuses
+/// them.
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BlockOverrideSet {
@@ -96,6 +97,10 @@ pub struct BlockOverrideSet {
         deserialize_with = "deser_u256_hex_opt"
     )]
     pub blob_base_fee_per_gas: Option<U256>,
+    /// Refused by [`BlockOverrideSet::apply_to`]: the shared `BlockOverrides` schema says a
+    /// client that supports this key "MUST reject it with error code -32602 for a block
+    /// after the merge". Other callers read the field themselves, such as `eth_callBundle`,
+    /// where `difficulty` is part of the bundle format.
     #[serde(default, alias = "Difficulty", deserialize_with = "deser_u256_hex_opt")]
     pub difficulty: Option<U256>,
     /// geth's `BeaconRoot`. Support depends on the caller, like `withdrawals`:
@@ -168,8 +173,9 @@ impl BlockOverrideSet {
     /// `header`. The `chain_config` is consulted to resolve the blob-fee update
     /// fraction for the active fork when inverting `blobBaseFeePerGas`.
     ///
-    /// Fails only for `blobBaseFeePerGas` on a fork with no blob schedule, where there is
-    /// no update fraction to invert against and honoring the request is impossible.
+    /// Fails for `blobBaseFeePerGas` on a fork with no blob schedule, where there is no
+    /// update fraction to invert against, and for the fields this path cannot honor
+    /// (`difficulty`, `beaconRoot`, `withdrawals`, `blockHash`).
     pub fn apply_to(
         &self,
         mut header: BlockHeader,
@@ -193,8 +199,11 @@ impl BlockOverrideSet {
         if let Some(bf) = self.base_fee_per_gas {
             header.base_fee_per_gas = Some(bf);
         }
-        if let Some(d) = self.difficulty {
-            header.difficulty = d;
+        // `ChainConfig::get_fork` is never below Paris: every call runs under post-merge rules.
+        if self.difficulty.is_some() {
+            return Err(RpcErr::BadParams(
+                "difficulty is not supported after the merge".to_string(),
+            ));
         }
         // geth's `BlockOverrides.Apply` refuses these two, and for the same reason: the
         // block's system contracts would have to run for either to mean anything, and no
@@ -471,6 +480,18 @@ mod tests {
             format!("{err}").contains("blobBaseFeePerGas"),
             "error should name the field, got: {err}"
         );
+    }
+
+    /// Every call runs under post-merge rules, where the shared `BlockOverrides` schema, used
+    /// by `debug_traceCall`, says a `difficulty` override MUST be rejected with -32602.
+    #[test]
+    fn difficulty_is_rejected_after_the_merge() {
+        let set: BlockOverrideSet = serde_json::from_value(json!({ "difficulty": "0x1" })).unwrap();
+        let err = set
+            .apply_to(BlockHeader::default(), &ChainConfig::default())
+            .expect_err("a post-merge difficulty override must be rejected");
+        assert!(format!("{err}").contains("difficulty"), "got: {err}");
+        assert_eq!(crate::utils::RpcErrorMetadata::from(err).code, -32602);
     }
 
     #[test]
