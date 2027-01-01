@@ -575,6 +575,8 @@ pub trait PeerTableServerProtocol: Send + Sync {
     // Send (cast) methods
     fn new_contacts(&self, nodes: Vec<Node>, protocol: DiscoveryProtocol)
     -> Result<(), ActorError>;
+    /// Dials these nodes, which are contacts already, once before any other contact.
+    fn dial_first(&self, nodes: Vec<Node>) -> Result<(), ActorError>;
     /// Adds or updates the contacts of the records whose signature verifies.
     fn new_contact_records(&self, node_records: Vec<NodeRecord>) -> Result<(), ActorError>;
     /// [`Self::new_contact_records`] for records verified before they are sent here.
@@ -784,6 +786,11 @@ pub struct PeerTableServer {
     /// FIFO priority queue of fork-valid ENRs advertising the `snap` capability so
     /// outbound dialing connects to productive snap peers first during bootstrap.
     snap_priority_pool: VecDeque<H256>,
+    /// The bootnodes, among them the peers of the last run, which most likely take the node back.
+    /// Dialed once before the other contacts: the pool is drawn at random, and DNS discovery fills
+    /// it with more than a thousand nodes at once, while a node that restarts may need one peer to
+    /// fetch the blocks it missed.
+    first_dials: VecDeque<H256>,
     /// O(1) membership index mirroring [`Self::snap_priority_pool`] to avoid duplicate entries.
     snap_priority_set: FxHashSet<H256>,
     /// Bounded index of known fork-valid snap-capable node IDs so DNS wraparound can re-queue
@@ -858,6 +865,7 @@ impl PeerTableServer {
             connection_pool: IndexMap::with_capacity(MAX_CONNECTION_POOL_SIZE),
             connection_pool_seqs: FxHashMap::default(),
             snap_priority_pool: VecDeque::new(),
+            first_dials: VecDeque::new(),
             snap_priority_set: FxHashSet::default(),
             known_snap_candidates: IndexMap::new(),
             next_broadcaster_session_id: 0,
@@ -885,6 +893,16 @@ impl PeerTableServer {
         _ctx: &Context<Self>,
     ) {
         self.do_new_contacts(msg.nodes, msg.protocol).await;
+    }
+
+    #[send_handler]
+    async fn handle_dial_first(
+        &mut self,
+        msg: peer_table_server_protocol::DialFirst,
+        _ctx: &Context<Self>,
+    ) {
+        self.first_dials
+            .extend(msg.nodes.iter().map(|node| node.node_id()));
     }
 
     #[send_handler]
@@ -2080,6 +2098,29 @@ impl PeerTableServer {
         None
     }
 
+    /// The next of [`Self::first_dials`] that can be dialed.
+    fn pop_first_dial(&mut self) -> Option<Contact> {
+        while let Some(node_id) = self.first_dials.pop_front() {
+            if self.peers.contains_key(&node_id) || self.already_tried_peers.contains(&node_id) {
+                continue;
+            }
+            // A node whose bucket is full is in the pool only.
+            let contact = match self.get_contact_or_replacement(&node_id) {
+                Some(contact) => contact.clone(),
+                None => match self.connection_pool.get(&node_id) {
+                    Some(node) => Contact::new(node.clone(), DiscoveryProtocol::Discv4),
+                    None => continue,
+                },
+            };
+            if !contact.knows_us || contact.unwanted || contact.passes_filter == Some(false) {
+                continue;
+            }
+            self.already_tried_peers.insert(node_id);
+            return Some(contact);
+        }
+        None
+    }
+
     #[allow(clippy::arithmetic_side_effects)]
     fn pick_connection_pool_contact(&mut self, skip_snap_priority: bool) -> Option<Contact> {
         // Draw from the flat connection pool using O(1) random index probing.
@@ -2175,6 +2216,9 @@ impl PeerTableServer {
 
     #[allow(clippy::arithmetic_side_effects)]
     fn do_get_contact_to_initiate(&mut self) -> Option<Contact> {
+        if let Some(contact) = self.pop_first_dial() {
+            return Some(contact);
+        }
         let reserved_for_snap = self.reserved_snap_slots_remaining();
         let remaining_slots = self.target_peers.saturating_sub(self.peers.len());
         let allow_general_interleave =
@@ -2838,6 +2882,39 @@ mod tests {
         let node_id = node.node_id();
         let contact = Contact::new(node, DiscoveryProtocol::Discv4);
         (node_id, contact)
+    }
+
+    /// The peers of the last run come before the contacts that DNS discovery found, once each.
+    #[tokio::test]
+    async fn first_dials_come_before_the_pool() {
+        let mut table = PeerTableServer::new(H256::zero(), 100, Box::new(FixedAnswer(true)));
+        let contacts: Vec<_> = (1..=200).map(dummy_contact).collect();
+        let nodes = contacts.iter().map(|(_, contact)| contact.node.clone());
+        table
+            .do_new_contacts(nodes.collect(), DiscoveryProtocol::Discv4)
+            .await;
+        let known: Vec<_> = [150, 20, 0, 199, 3].map(|i: usize| contacts[i].0).to_vec();
+        table.first_dials.extend(&known);
+        // Given twice, as the bootnodes of both discovery versions could be.
+        table.first_dials.extend(&known);
+        // One of them is connected already, one is not wanted any more.
+        let connected = contacts[20].1.node.clone();
+        table
+            .peers
+            .insert(known[1], PeerData::new(connected, None, None, vec![], None));
+        table
+            .get_contact_or_replacement_mut(&known[2])
+            .expect("contact")
+            .unwanted = true;
+
+        let picks: Vec<_> = (0..198)
+            .filter_map(|_| table.do_get_contact_to_initiate())
+            .map(|contact| contact.node.node_id())
+            .collect();
+        assert_eq!(picks[..3], [known[0], known[3], known[4]]);
+        // The rest of the pool follows, and nobody is dialed twice.
+        assert_eq!(picks.len(), 198);
+        assert_eq!(picks.iter().collect::<FxHashSet<_>>().len(), 198);
     }
 
     /// Helper: register a peer that advertises `advertised` and settled on
