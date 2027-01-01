@@ -110,10 +110,10 @@ pub fn repack_datadir(src: &Path, dst: &Path, fill: PageFill) -> Result<RepackRe
     let (Some(parent), Some(name)) = (src.parent(), src.file_name()) else {
         return refuse(format!("{} has no name", src.display()));
     };
-    let source_parent = File::open(parent)?;
+    let source_parent = open_dir(parent)?;
     let shown = src;
     let src = &path_of(&source_parent)?.join(name);
-    let source_dir = File::open(src)?;
+    let source_dir = open_dir(src)?;
     let files = &path_of(&source_dir)?;
     let changed = dir_change_time(&source_dir)?;
     // Shared locks on the datadir, its state and bytecode, so that no node starts on the source. The
@@ -298,7 +298,7 @@ impl Output {
             return refuse(format!("{} has no name", dst.display()));
         };
         crate::store::create_dir_all_and_fsync_ancestors(parent)?;
-        let (shown, parent) = (dst.to_owned(), File::open(parent)?);
+        let (shown, parent) = (dst.to_owned(), open_dir(parent)?);
         let outer_path = path_of(&parent)?.join(outer_name(name));
         create_private_dir(&outer_path).map_err(|error| match error {
             StoreError::IoError(e) if e.kind() == ErrorKind::AlreadyExists => custom(format!(
@@ -307,10 +307,10 @@ impl Output {
             )),
             error => error,
         })?;
-        let outer = File::open(&outer_path)?;
+        let outer = open_dir(&outer_path)?;
         let files = path_of(&outer)?.join(UNFINISHED_DIR);
         create_private_dir(&files)?;
-        let dir = File::open(&files)?;
+        let dir = open_dir(&files)?;
         write_metadata_version_in(&dir, UNFINISHED_VERSION)?;
         outer.sync_all()?;
         let name = name.to_owned();
@@ -362,11 +362,20 @@ fn outer_name(name: &OsStr) -> OsString {
     outer
 }
 
+/// Opens a directory, and no symlink to one.
+fn open_dir(path: &Path) -> Result<File, StoreError> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = openat(CWD, path, flags, Mode::empty()).map_err(std::io::Error::from)?;
+    Ok(dir.into())
+}
+
 /// A path to what is in `dir` that does not depend on where `dir` is.
 fn path_of(dir: &File) -> Result<PathBuf, StoreError> {
     let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-    match is_same_dir(&path, dir) {
-        Ok(true) => Ok(path),
+    // The path itself is a symlink to `dir`.
+    match std::fs::metadata(&path) {
+        Ok(found) if id(&found) == id(&dir.metadata()?) => Ok(path),
         _ => refuse("it needs /proc".into()),
     }
 }
@@ -391,10 +400,13 @@ fn rename_new(from: &Path, to: &Path) -> Result<(), StoreError> {
     Ok(std::fs::rename(from, to)?)
 }
 
-/// Whether `path` still leads to the directory that is open as `dir`.
+fn id(metadata: &std::fs::Metadata) -> (u64, u64) {
+    (metadata.dev(), metadata.ino())
+}
+
+/// Whether `path` is still the directory that is open as `dir`, and not a symlink to it.
 fn is_same_dir(path: &Path, dir: &File) -> Result<bool, StoreError> {
-    let (by_path, open) = (std::fs::metadata(path)?, dir.metadata()?);
-    Ok((by_path.dev(), by_path.ino()) == (open.dev(), open.ino()))
+    Ok(id(&path.symlink_metadata()?) == id(&dir.metadata()?))
 }
 
 /// Moves the headers of the canonical blocks of `history` to a compact file, except the newest ones.
@@ -732,6 +744,14 @@ mod output_tests {
             std::fs::rename(&moved, path).unwrap();
         }
 
+        // Not a symlink to it either.
+        let db = outer.join("db");
+        std::fs::rename(&db, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &db).unwrap();
+        assert!(out.finish().is_err() && dst.symlink_metadata().is_err());
+        std::fs::remove_file(&db).unwrap();
+        std::fs::rename(&moved, &db).unwrap();
+
         create_private_dir(&dst).unwrap();
         assert!(out.finish().is_err(), "someone made it meanwhile");
         std::fs::remove_dir(&dst).unwrap();
@@ -805,5 +825,11 @@ mod output_tests {
         std::fs::rename(&away, &src).unwrap();
         assert!(is_same_dir(&src, &dir).unwrap());
         assert_ne!(dir_change_time(&dir).unwrap(), changed);
+
+        // A symlink could lead to another one for a while without a change of ours.
+        std::fs::rename(&src, &away).unwrap();
+        std::os::unix::fs::symlink(&away, &src).unwrap();
+        assert!(!is_same_dir(&src, &dir).unwrap());
+        assert!(open_dir(&src).is_err());
     }
 }

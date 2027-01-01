@@ -10335,6 +10335,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         // What comes last is dropped first if this fails: the session, the guard that removes its file,
         // and then the descriptor that the file's path needs.
         let EthrexDbShardedBulkSession {
+            #[cfg(unix)]
             origin_dir_fd,
             staging_guard,
             staging_path,

@@ -826,6 +826,6 @@ pub(super) fn write(
     Ok((metas, identity))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ethrexdb"))]
 #[allow(clippy::unwrap_used)]
 mod tests;
