@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-0bc1b8c1.js";
+            window.path_to_searchindex_js = "searchindex-c5e13b1f.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-6d9fa405.js"></script>
@@ -4771,7 +4771,7 @@ another review. The tests in
 <p>The version is stored in <code>metadata.json</code> inside the datadir and compared with the version of the selected backend before the database is opened:</p>
 <ul>
 <li><strong>Same version</strong>: the node starts normally.</li>
-<li><strong>Database newer than the binary</strong>: the node refuses to start with an <code>Incompatible DB Version</code> error and leaves the database untouched. There is no downgrade path, but nothing needs to be erased: start an ethrex build that supports the database’s schema version (the one that wrote it, or newer) and the node resumes where it left off. <code>ethrex removedb</code> is only needed if you intend to abandon the database and resync from scratch.</li>
+<li><strong>Database newer than the binary</strong>: the node refuses to start with an <code>Incompatible DB Version</code> error and leaves the database untouched. There is no downgrade path, but nothing needs to be erased: start an ethrex build that supports the database’s schema version (the one that wrote it, or newer) and the node resumes where it left off. To stay on the older binary, use a backup from before the upgrade or sync again in an empty datadir. The error says so. <code>ethrex removedb</code> is only needed if you intend to abandon the database and resync from scratch.</li>
 <li><strong>No version file next to an existing database</strong>: the database predates versioning and cannot be migrated; a resync (<code>ethrex removedb</code>) is required.</li>
 </ul>
 <p>The newer-database case is easy to reach when the same datadir is shared by binaries built from different branches (for example, an image built from <code>main</code> and one built from a devnet branch): the first newer binary that opens the datadir stamps its own version, and the older one then refuses to open it.</p>
