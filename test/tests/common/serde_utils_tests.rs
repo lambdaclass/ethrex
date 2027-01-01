@@ -199,3 +199,15 @@ fn parse_duration_rejects_durations_that_do_not_fit() {
         Some(Duration::from_nanos(7))
     );
 }
+
+/// A number without a unit, or an empty string, used to parse as a zero duration, so a trace
+/// with such a `timeout` stopped at once. Go's `time.ParseDuration` rejects both: an unsigned
+/// number without a unit is accepted only if it is `0`.
+#[test]
+fn parse_duration_rejects_missing_unit_and_empty_input() {
+    for input in ["", "5", "1.5", "1s5", "00", "s"] {
+        assert_eq!(parse_duration(input.to_string()), None, "{input:?}");
+    }
+    assert_eq!(parse_duration("0".to_string()), Some(Duration::ZERO));
+    assert_eq!(parse_duration("0s".to_string()), Some(Duration::ZERO));
+}

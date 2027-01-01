@@ -1082,12 +1082,16 @@ pub mod duration {
 /// The units accepted are: Hours(h), Minutes(m), Senconds(s), Milliseconds(ms), Microseconds (us|µs) and Nanoseconds(ns)
 /// For example, a duration such as "1h30m" or "1.6m" will be accepted but "-1s" or "30mh" will not
 /// Each value is converted exactly and rounded to whole nanoseconds
-/// If the format is incorrect, or the duration does not fit a `Duration`, this function
-/// returns None
+/// As in Go's `time.ParseDuration`, a lone "0" is accepted without a unit
+/// If the format is incorrect, a number lacks its unit, or the duration does not fit a
+/// `Duration`, this function returns None
 pub fn parse_duration(input: String) -> Option<Duration> {
     const NANOS_PER_MICRO: u128 = 1_000;
     const NANOS_PER_MILLI: u128 = 1_000_000;
     const NANOS_PER_SEC: u128 = 1_000_000_000;
+    if input == "0" {
+        return Some(Duration::ZERO);
+    }
     let mut res = Duration::ZERO;
     let mut integer_buffer = String::new();
     let mut chars = input.chars().peekable();
@@ -1134,6 +1138,10 @@ pub fn parse_duration(input: String) -> Option<Duration> {
                 integer_buffer.clear();
             }
         }
+    }
+    // Reject empty input and a trailing number without a unit
+    if input.is_empty() || !integer_buffer.is_empty() {
+        return None;
     }
     Some(res)
 }
