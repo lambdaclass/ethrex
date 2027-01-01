@@ -522,9 +522,10 @@ impl Command {
                     || !crate::utils::is_memory_datadir(&store_path)
                 {
                     init_datadir(&store_path);
-                    Some(crate::labs_self_heal::DatadirLock::try_acquire(
-                        &store_path,
-                    )?)
+                    let lock = crate::labs_self_heal::DatadirLock::try_acquire(&store_path)?;
+                    // Another process can have upgraded the database since the check above.
+                    crate::cli::validate_l2_datadir_layout(&store_path, "L2")?;
+                    Some(lock)
                 } else {
                     None
                 };
@@ -689,12 +690,7 @@ impl Command {
                     "L2",
                 )?;
                 init_datadir(&datadir);
-                let _datadir_lock =
-                    if cfg!(feature = "l2-sql") || !crate::utils::is_memory_datadir(&datadir) {
-                        Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
-                    } else {
-                        None
-                    };
+                let _datadir_lock = crate::l2::initializers::lock_l2_datadir(&datadir)?;
                 if Store::has_pending_l2_rewind_on_disk(&datadir)? {
                     return Err(eyre::eyre!(
                         "unfinished L2 rewind: restart the node to complete recovery before revert-batch"

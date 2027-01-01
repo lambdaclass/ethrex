@@ -2343,6 +2343,7 @@ impl ForkEngine {
                     "nonce": format!("0x{:x}", pt.tx.nonce()),
                     "gas": format!("0x{:x}", pt.tx.gas_limit()),
                     "value": format!("{:#x}", pt.tx.value()),
+                    "blockTimestamp": Value::Null,
                 }),
             );
         }
@@ -3460,6 +3461,7 @@ fn mine_one_block_locked(
             Arc::new(ForkTxLocation {
                 block_number: next_number,
                 block_hash,
+                block_timestamp: header.timestamp,
                 tx_index: tx_idx,
                 tx,
                 sender,

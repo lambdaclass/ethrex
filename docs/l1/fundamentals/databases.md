@@ -11,7 +11,7 @@ Databases with RocksDB files cannot be opened. That includes those of earlier re
 The version is stored in `metadata.json` inside the datadir and compared with the version of the selected backend before the database is opened:
 
 - **Same version**: the node starts normally.
-- **Database newer than the binary**: the node refuses to start with an `Incompatible DB Version` error and leaves the database untouched. There is no downgrade path, but nothing needs to be erased: start an ethrex build that supports the database's schema version (the one that wrote it, or newer) and the node resumes where it left off. `ethrex removedb` is only needed if you intend to abandon the database and resync from scratch.
+- **Database newer than the binary**: the node refuses to start with an `Incompatible DB Version` error and leaves the database untouched. There is no downgrade path, but nothing needs to be erased: start an ethrex build that supports the database's schema version (the one that wrote it, or newer) and the node resumes where it left off. To stay on the older binary, use a backup from before the upgrade or sync again in an empty datadir. The error says so. `ethrex removedb` is only needed if you intend to abandon the database and resync from scratch.
 - **No version file next to an existing database**: the database predates versioning and cannot be migrated; a resync (`ethrex removedb`) is required.
 
 The newer-database case is easy to reach when the same datadir is shared by binaries built from different branches (for example, an image built from `main` and one built from a devnet branch): the first newer binary that opens the datadir stamps its own version, and the older one then refuses to open it.

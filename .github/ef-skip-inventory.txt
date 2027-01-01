@@ -50,7 +50,7 @@ ef-state-v2:IGNORED_TESTS legacy-state-v2 dynamicAccountOverwriteEmpty_Paris.jso
 ef-state-v2:IGNORED_TESTS slow-passes loopMul.json | Passes; skipped from fast PR loop for runtime only
 ef-state-v2:IGNORED_TESTS slow-passes static_Call50000_sha256.json | Passes; skipped from fast PR loop for runtime only
 
-# --- .github/scripts/check-hive-results.sh :: KNOWN_EXCLUDED_TESTS (10 entries; all documented in docs/known_issues.md) ---
+# --- .github/scripts/check-hive-results.sh :: KNOWN_EXCLUDED_TESTS (25 entries; all documented in docs/known_issues.md) ---
 hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getBlockReceipts/get-block-receipts-latest | Pinned execution-apis d08382ae predates log blockTimestamp (docs/known_issues.md)
 hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getLogs/contract-addr | Pinned execution-apis d08382ae predates log blockTimestamp (docs/known_issues.md)
 hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getLogs/no-topics | Pinned execution-apis d08382ae predates log blockTimestamp (docs/known_issues.md)
@@ -61,6 +61,21 @@ hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getStorageAt/get-sto
 hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getTransactionReceipt/get-access-list | Pinned execution-apis d08382ae predates log blockTimestamp (docs/known_issues.md)
 hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getTransactionReceipt/get-blob-tx | Pinned execution-apis d08382ae predates log blockTimestamp (docs/known_issues.md)
 hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getTransactionReceipt/get-dynamic-fee | Pinned execution-apis d08382ae predates log blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getBlockByHash/get-block-by-hash | Pinned execution-apis d08382ae predates transaction blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getBlockByNumber/get-block-eip7685-requests | Pinned execution-apis d08382ae predates transaction blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getBlockByNumber/get-block-n | Pinned execution-apis d08382ae predates transaction blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getBlockByNumber/get-finalized | Pinned execution-apis d08382ae predates transaction blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getBlockByNumber/get-latest | Pinned execution-apis d08382ae predates transaction blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getBlockByNumber/get-safe | Pinned execution-apis d08382ae predates transaction blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getTransactionByBlockHashAndIndex/get-block-n | Pinned execution-apis d08382ae predates transaction blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getTransactionByBlockNumberAndIndex/get-block-n | Pinned execution-apis d08382ae predates transaction blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getTransactionByHash/get-access-list | Pinned execution-apis d08382ae predates transaction blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getTransactionByHash/get-blob-tx | Pinned execution-apis d08382ae predates transaction blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getTransactionByHash/get-dynamic-fee | Pinned execution-apis d08382ae predates transaction blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getTransactionByHash/get-legacy-create | Pinned execution-apis d08382ae predates transaction blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getTransactionByHash/get-legacy-input | Pinned execution-apis d08382ae predates transaction blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getTransactionByHash/get-legacy-tx | Pinned execution-apis d08382ae predates transaction blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getTransactionByHash/get-setcode-tx | Pinned execution-apis d08382ae predates transaction blockTimestamp (docs/known_issues.md)
 
 # --- #[ignore] functions across tooling/ef_tests/ and crates/vm/levm/ (1 entry; 0 in crates/vm/levm/) ---
 rust-ignore:ef-tests-and-levm timing-guard tooling/ef_tests/engine/src/harness.rs::bench_backends_100 | Release-mode latency benchmark guard (not a consensus test)

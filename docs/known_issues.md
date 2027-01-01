@@ -33,6 +33,28 @@ marks these cases `speconly` so they are type-checked instead of compared byte-f
 
 ---
 
+### rpc-compat cases with full transactions excluded
+
+**Where:** `KNOWN_EXCLUDED_TESTS` in `.github/scripts/check-hive-results.sh` counts out 15 hive
+`rpc-compat` cases: all of `eth_getTransactionByHash`, `eth_getTransactionByBlockHashAndIndex`
+and `eth_getTransactionByBlockNumberAndIndex` that find a transaction, and the
+`eth_getBlockByHash` and `eth_getBlockByNumber` cases with full transactions.
+`daily_hive_report.yaml` runs the same pin without that list, so they show as failures there.
+
+**Why:** ethrex gives `blockTimestamp` on transaction objects, which execution-apis now
+requires. The pinned recordings predate it, and an extra key is a mismatch, as in the section
+above.
+
+**Coverage:** `transactions_serialize_as_with_the_transaction_flattened` in
+`crates/networking/rpc/types/transaction.rs` compares every field of every transaction type, and
+`transactions_have_the_timestamp_of_their_block` in `crates/networking/rpc/eth/transaction.rs`
+asks each method. No other test compares these answers with those of another client.
+
+**Removal:** delete the entries once CI runs a corpus that has the field. The current one works
+on a chain that is generated again without its pre-merge blocks.
+
+---
+
 ### rpc-compat malformed storage key cases excluded
 
 **Where:** `KNOWN_EXCLUDED_TESTS` in `.github/scripts/check-hive-results.sh` counts out

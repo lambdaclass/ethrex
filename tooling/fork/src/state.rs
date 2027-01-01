@@ -354,6 +354,7 @@ pub struct ForkBlockRecord {
 pub struct ForkTxLocation {
     pub block_number: u64,
     pub block_hash: H256,
+    pub block_timestamp: u64,
     pub tx_index: usize,
     pub tx: Transaction,
     pub sender: Address,

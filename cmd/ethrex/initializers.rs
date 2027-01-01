@@ -1762,6 +1762,18 @@ async fn set_sync_block(store: &Store) {
     }
 }
 
+/// An L1 node can also replace a database of a newer release by a new sync.
+pub fn advise_on_newer_l1_database(err: eyre::Report) -> eyre::Report {
+    match err.downcast_ref::<StoreError>() {
+        Some(StoreError::IncompatibleDBVersion { found, expected }) if found > expected => {
+            eyre::eyre!(
+                "{err}. To stay on this version without a backup, sync again in an empty datadir (`ethrex removedb` erases this one)"
+            )
+        }
+        _ => err,
+    }
+}
+
 #[allow(clippy::type_complexity)]
 pub async fn init_l1(
     mut opts: Options,
@@ -2341,17 +2353,9 @@ pub async fn init_l1(
     }
     let mut store = match store_result {
         Ok(store) => store,
-        // Written by a newer ethrex. The data is intact and needs no resync; the
-        // fix is the binary, not the database. `removedb` is only mentioned as the
-        // deliberate way to abandon it.
-        Err(StoreError::IncompatibleDBVersion { found, expected }) if found > expected => {
-            return Err(eyre::eyre!(
-                "The database at {} was written by a newer ethrex (schema v{found}) than this binary supports (schema v{expected}). \
-                 Downgrading a database is not supported and it has not been modified. \
-                 Start an ethrex build that supports schema v{found} or later and the node will resume without resyncing. \
-                 Only if you intend to abandon this database, erase it with `ethrex removedb` and resync from scratch.",
-                datadir.display()
-            ));
+        // Written by a newer ethrex. The error says what to do, and the data is intact.
+        Err(err @ StoreError::IncompatibleDBVersion { found, expected }) if found > expected => {
+            return Err(err.into());
         }
         Err(err @ StoreError::IncompatibleDBVersion { .. })
         | Err(err @ StoreError::NotFoundDBVersion) => {
