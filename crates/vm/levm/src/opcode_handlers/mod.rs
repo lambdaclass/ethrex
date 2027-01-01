@@ -29,7 +29,10 @@ impl OpcodeHandler for OpStopHandler {
 
 pub struct OpInvalidHandler;
 impl OpcodeHandler for OpInvalidHandler {
-    fn eval(_vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
+    fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
+        if vm.opcode_tracer.active {
+            vm.opcode_tracer.undefined_opcode = true;
+        }
         Err(ExceptionalHalt::InvalidOpcode.into())
     }
 }

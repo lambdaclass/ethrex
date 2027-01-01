@@ -16,7 +16,7 @@
 
 use super::test_db::TestDatabase;
 use bytes::Bytes;
-use ethrex_common::tracing::{StructLoggerEmit, StructLoggerResult};
+use ethrex_common::tracing::{Eip3155Step, StructLoggerEmit, StructLoggerResult};
 use ethrex_common::{
     Address, U256,
     types::{Account, BlockHeader, Code, EIP1559Transaction, Transaction, TxKind},
@@ -210,12 +210,8 @@ fn opcode_tracer_sstore_storage_emission() {
 
 /// Prefills slot 0x01 with value 0x42, then runs `PUSH1 0 PUSH1 1 SSTORE STOP`
 /// which clears that slot. The clearing triggers a refund (post-London: 4800 gas
-/// per EIP-3529), which under geth's structLogger timing must appear on the
-/// SSTORE step itself rather than only on the subsequent STOP.
-///
-/// Regression for #6672: previously LEVM's `pre_step_capture` snapshotted the
-/// refund counter before the SSTORE handler applied the credit, so the refund
-/// showed up one step late vs geth.
+/// per EIP-3529). `debug_trace*` gives the counter before each step, so it shows on
+/// the STOP; EIP-3155 traces give it after the step, on the SSTORE itself (#6672).
 #[test]
 fn opcode_tracer_sstore_refund_on_clearing_step() {
     // Bytecode: PUSH1 0 PUSH1 1 SSTORE STOP
@@ -280,18 +276,14 @@ fn opcode_tracer_sstore_refund_on_clearing_step() {
     assert_eq!(steps[0]["refund"].as_u64(), Some(0));
     assert_eq!(steps[1]["refund"].as_u64(), Some(0));
 
-    // Step 2: the SSTORE itself MUST carry the refund credit, not step 3.
+    // Step 2: the SSTORE has the counter before it.
     assert_eq!(steps[2]["op"].as_str(), Some("SSTORE"));
-    let sstore_refund = steps[2]["refund"]
-        .as_u64()
-        .expect("SSTORE refund must be present");
-    assert!(
-        sstore_refund > 0,
-        "SSTORE step must show the refund credit from clearing slot 1 (got {sstore_refund})"
-    );
+    assert_eq!(steps[2]["refund"].as_u64(), Some(0));
+    assert_eq!(steps[3]["refund"].as_u64(), Some(4800));
 
-    // Step 3: STOP must see the same refund (no further mutation).
-    assert_eq!(steps[3]["refund"].as_u64(), Some(sstore_refund));
+    let refund_after = |step| serde_json::to_value(Eip3155Step(step)).unwrap()["refund"].as_u64();
+    let after: Vec<_> = result.steps.iter().map(refund_after).collect();
+    assert_eq!(after, [Some(0), Some(0), Some(4800), Some(4800)]);
 }
 
 /// `PUSH1 0x2a PUSH1 0x01 SSTORE PUSH1 0xab PUSH1 0x02 SSTORE STOP`
@@ -402,11 +394,10 @@ fn opcode_tracer_return_data_capture_when_enabled() {
 
 /// `PUSH1 0x01 PUSH1 0x02 ADD STOP` with `disableStack=true`
 ///
-/// On the structLogger code path, disabled stack capture serializes as JSON `null`
-/// (matching geth's RPC behavior). The strict-EIP-3155 path (`Eip3155Step`) emits
+/// On the structLogger code path, a disabled stack is left out. The strict-EIP-3155 path (`Eip3155Step`) emits
 /// `[]` instead; that's covered by a separate test against the EIP-3155 wrapper.
 #[test]
-fn opcode_tracer_stack_disabled_is_null() {
+fn opcode_tracer_stack_disabled_is_left_out() {
     let bytecode = vec![0x60, 0x01, 0x60, 0x02, 0x01, 0x00];
     let cfg = OpcodeTracerConfig {
         disable_stack: true,
@@ -416,11 +407,7 @@ fn opcode_tracer_stack_disabled_is_null() {
     let steps = j["structLogs"].as_array().expect("structLogs");
 
     for step in steps {
-        assert_eq!(
-            step["stack"],
-            Value::Null,
-            "structLogger: stack must serialize as JSON null when disabled",
-        );
+        assert!(step.get("stack").is_none(), "{step}");
     }
 }
 
@@ -509,7 +496,7 @@ fn opcode_tracer_jumpdest_synthesized_when_its_charge_runs_out_of_gas() {
     assert_eq!(steps[2]["op"].as_str(), Some("JUMPDEST"));
     assert_eq!(steps[2]["pc"].as_u64(), Some(3));
     assert_eq!(steps[2]["gas"].as_u64(), Some(0));
-    assert_eq!(steps[2]["gasCost"].as_u64(), Some(1));
+    assert_eq!(steps[2]["gasCost"].as_u64(), Some(0));
     assert_eq!(steps[2]["depth"].as_u64(), Some(1));
     assert!(
         steps[2]["error"].is_string(),
@@ -545,7 +532,7 @@ fn opcode_tracer_jumpdest_synthesized_when_jumpi_charge_runs_out_of_gas() {
     assert_eq!(steps[3]["op"].as_str(), Some("JUMPDEST"));
     assert_eq!(steps[3]["pc"].as_u64(), Some(5));
     assert_eq!(steps[3]["gas"].as_u64(), Some(0));
-    assert_eq!(steps[3]["gasCost"].as_u64(), Some(1));
+    assert_eq!(steps[3]["gasCost"].as_u64(), Some(0));
     assert!(steps[3]["error"].is_string());
 }
 
@@ -644,4 +631,50 @@ fn opcode_tracer_call_into_empty_code_traces_no_callee_step() {
     );
     // geth's CALL cost: the cold access charge plus the gas forwarded to the callee.
     assert_eq!(steps[7]["gasCost"].as_u64(), Some(2600 + 0xffff));
+}
+
+/// Every step has exactly the fields that execution-apis asks for: an opcode that halts its frame
+/// has an error and costs 0, a REVERT that completes has neither, and what is empty is left out.
+#[test]
+fn opcode_tracer_steps_that_end_a_frame() {
+    let all = OpcodeTracerConfig {
+        enable_memory: true,
+        enable_return_data: true,
+        ..Default::default()
+    };
+    let last = |code: Vec<u8>| {
+        let trace = trace_to_json(code, all.clone());
+        assert_eq!(trace["failed"], Value::Bool(true));
+        trace["structLogs"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone()
+    };
+    let halted = |step: &Value, op: &str| {
+        assert_eq!(step["op"], op);
+        assert_eq!(step["gasCost"], 0, "{step}");
+        assert!(
+            step["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty())
+        );
+        for field in ["storage", "memory", "returnData", "refund"] {
+            assert!(step.get(field).is_none(), "{field}: {step}");
+        }
+    };
+
+    // PUSH1 0, PUSH1 0, REVERT
+    let revert = last(vec![0x60, 0, 0x60, 0, 0xfd]);
+    assert_eq!(revert["op"], "REVERT");
+    assert!(revert.get("error").is_none(), "{revert}");
+
+    // An ADD on an empty stack, INVALID, a byte that is no opcode, a jump to a PUSH1.
+    halted(&last(vec![0x01]), "ADD");
+    halted(&last(vec![0xfe]), "INVALID");
+    halted(&last(vec![0x0c]), "opcode 0xc not defined");
+    halted(&last(vec![0x60, 0, 0x56]), "JUMP");
+    // An SSTORE without a value. Its key is on the stack, but it accesses no slot.
+    halted(&last(vec![0x60, 1, 0x55]), "SSTORE");
 }
