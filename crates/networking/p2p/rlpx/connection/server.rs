@@ -39,7 +39,7 @@ use crate::{
         message::{EthCapVersion, SnapCapVersion},
         p2p::{
             self, Capability, DisconnectMessage, DisconnectReason, PingMessage, PongMessage,
-            SUPPORTED_ETH_CAPABILITIES, advertised_snap_capabilities_for_store,
+            SUPPORTED_ETH_CAPABILITIES, advertised_snap_capabilities,
         },
         serving_limiter::{BlockingRunError, BlockingServingLimiter},
         snap::{Snap2BlockAccessLists, Snap2GetBlockAccessLists, TrieNodes},
@@ -120,6 +120,10 @@ const MAX_MISSED_PONGS: u8 = 3;
 /// the socket; if a peer can't keep up the queue fills and the peer is dropped, so outbound
 /// buffering per connection is bounded to this many messages instead of growing unbounded.
 const OUTBOUND_QUEUE_CAP: usize = 1024;
+/// Snap replies a connection may have built but not sent. The queue above counts messages, and
+/// these take up to 512 KiB each, or 2 MiB for block access lists. Once a peer has this many to
+/// take, its next request waits, and with it what the peer sends after that.
+pub(crate) const MAX_UNSENT_SNAP_REPLIES: usize = 4;
 /// How often to flush buffered transaction hash requests into a single
 /// batched GetPooledTransactions message.
 const TX_REQUEST_BATCH_INTERVAL: Duration = Duration::from_millis(50);
@@ -512,6 +516,8 @@ pub(crate) struct OutboundItem {
     /// before the writer task encodes this item so abandoned requests are never encoded or
     /// reactivated in `AwaitedResponses` (P2-2).
     pub(crate) cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Held until the message is sent or dropped. See [`MAX_UNSENT_SNAP_REPLIES`].
+    pub(crate) reply_slot: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 #[derive(Debug)]
@@ -531,6 +537,8 @@ pub struct Established {
     /// Shared node-wide FIFO limiter and shutdown drainer bounding concurrent snap serving
     /// blocking jobs across all inbound and outbound connections.
     pub(crate) snap_serving_limiter: SnapServingLimiter,
+    /// One permit per snap reply that is not sent yet. See [`MAX_UNSENT_SNAP_REPLIES`].
+    pub(crate) snap_reply_slots: Arc<tokio::sync::Semaphore>,
     /// Shared node-wide FIFO limiter and shutdown drainer bounding concurrent expensive
     /// ETH/68–71 serving blocking jobs (`GetBlockHeaders`, `GetBlockBodies`,
     /// `GetReceipts68/69/70`, `GetBlockAccessLists`).
@@ -1751,11 +1759,8 @@ where
     let offer_eth72 = state.blockchain.mempool.blob_sampling_enabled;
     // This allow is because in l2 we mut the capabilities
     // to include the l2 cap
-    let snap_capabilities = advertised_snap_capabilities_for_store(
-        state.blockchain.is_state_sync_active(),
-        state.blockchain.state_sync_needs_trie_nodes(),
-        state.storage.is_inline_merkle_v2(),
-    );
+    let snap_capabilities =
+        advertised_snap_capabilities(state.blockchain.state_sync_needs_trie_nodes());
     #[allow(unused_mut)]
     let mut supported_capabilities: Vec<Capability> = SUPPORTED_ETH_CAPABILITIES
         .iter()
@@ -1866,7 +1871,28 @@ async fn send_with_ack(
     message: Message,
     flushed_tx: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<(), PeerConnectionError> {
-    send_with_options(state, message, flushed_tx, None).await
+    send_with_options(state, message, flushed_tx, None, None).await
+}
+
+/// Sends a snap reply, which takes `slot` until it is on its way.
+async fn send_snap_reply(
+    state: &mut Established,
+    message: Message,
+    slot: tokio::sync::OwnedSemaphorePermit,
+) -> Result<(), PeerConnectionError> {
+    send_with_options(state, message, None, None, Some(slot)).await
+}
+
+/// Waits until the peer has taken enough of the snap replies that it asked for.
+async fn snap_reply_slot(
+    state: &Established,
+) -> Result<tokio::sync::OwnedSemaphorePermit, PeerConnectionError> {
+    let slots = Arc::clone(&state.snap_reply_slots);
+    tokio::select! {
+        biased;
+        _ = state.connection_closed.cancelled() => Err(PeerConnectionError::Disconnected),
+        slot = slots.acquire_owned() => slot.map_err(|_| PeerConnectionError::Disconnected),
+    }
 }
 
 async fn send_with_options(
@@ -1874,6 +1900,7 @@ async fn send_with_options(
     message: Message,
     flushed_tx: Option<tokio::sync::oneshot::Sender<()>>,
     cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+    reply_slot: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<(), PeerConnectionError> {
     if state.connection_closed.is_cancelled() {
         return Err(PeerConnectionError::Disconnected);
@@ -1897,6 +1924,7 @@ async fn send_with_options(
         message,
         flushed_tx,
         cancelled,
+        reply_slot,
     }) {
         Ok(()) => Ok(()),
         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
@@ -2132,6 +2160,8 @@ where
                 message,
                 flushed_tx,
                 cancelled,
+                // Until this item is sent.
+                reply_slot: _reply_slot,
             } = item;
             if cancelled
                 .as_ref()
@@ -2314,7 +2344,11 @@ async fn handle_incoming_message(
         METRICS_P2P.inc_incoming_message(message.metric_label());
     }
 
-    // Rate-limit incoming data-serving requests to prevent resource exhaustion.
+    // Rate-limit incoming data-serving requests to prevent resource exhaustion. Snap requests do
+    // not count: a peer that syncs its state sends as many as it gets answers, more than this
+    // limit allows, and it is the useful kind of peer. What they can use is bounded: a
+    // connection answers one at a time, and none while `MAX_UNSENT_SNAP_REPLIES` wait to be sent,
+    // all of them share `snap_serving_limiter`, and each waits while a payload is executed.
     let is_data_request = matches!(
         message,
         Message::GetBlockHeaders(_)
@@ -2323,12 +2357,7 @@ async fn handle_incoming_message(
             | Message::GetReceipts69(_)
             | Message::GetReceipts70(_)
             | Message::GetPooledTransactions(_)
-            | Message::GetAccountRange(_)
-            | Message::GetStorageRanges(_)
-            | Message::GetByteCodes(_)
-            | Message::GetTrieNodes(_)
             | Message::GetBlockAccessLists(_)
-            | Message::Snap2GetBlockAccessLists(_)
             | Message::GetCells(_)
     );
     if is_data_request && !state.serve_requests.hit(1, MAX_SERVE_REQUESTS_PER_WINDOW) {
@@ -2428,6 +2457,7 @@ async fn handle_incoming_message(
             };
         }
         Message::GetAccountRange(req) => {
+            let slot = snap_reply_slot(state).await?;
             let response = process_account_range_request_bounded(
                 req,
                 state.storage.clone(),
@@ -2444,7 +2474,7 @@ async fn handle_incoming_message(
                 crate::snap::test_faults::spoil_accounts(&state.blockchain, &mut response);
                 response
             };
-            send(state, Message::AccountRange(response)).await?
+            send_snap_reply(state, Message::AccountRange(response), slot).await?
         }
         Message::Transactions(txs) if peer_supports_eth => {
             // https://github.com/ethereum/devp2p/blob/master/caps/eth.md#transactions-0x02
@@ -3418,6 +3448,7 @@ async fn handle_incoming_message(
             }
         }
         Message::GetStorageRanges(req) => {
+            let slot = snap_reply_slot(state).await?;
             let response = process_storage_ranges_request_bounded(
                 req,
                 state.storage.clone(),
@@ -3434,9 +3465,10 @@ async fn handle_incoming_message(
                 crate::snap::test_faults::spoil_storage(&state.blockchain, &mut response);
                 response
             };
-            send(state, Message::StorageRanges(response)).await?
+            send_snap_reply(state, Message::StorageRanges(response), slot).await?
         }
         Message::GetByteCodes(req) => {
+            let slot = snap_reply_slot(state).await?;
             let storage_clone = state.storage.clone();
             let response = process_byte_codes_request_bounded(
                 req,
@@ -3455,9 +3487,10 @@ async fn handle_incoming_message(
             if state.connection_closed.is_cancelled() {
                 return Err(PeerConnectionError::Disconnected);
             }
-            send(state, Message::ByteCodes(response)).await?
+            send_snap_reply(state, Message::ByteCodes(response), slot).await?
         }
         Message::GetTrieNodes(req) => {
+            let slot = snap_reply_slot(state).await?;
             let id = req.id;
             match process_trie_nodes_request_bounded(
                 req,
@@ -3471,13 +3504,20 @@ async fn handle_incoming_message(
                     if state.connection_closed.is_cancelled() {
                         return Err(PeerConnectionError::Disconnected);
                     }
-                    send(state, Message::TrieNodes(response)).await?
+                    send_snap_reply(state, Message::TrieNodes(response), slot).await?
                 }
                 Err(SnapError::Cancelled) => return Err(PeerConnectionError::Disconnected),
                 Err(_) if state.connection_closed.is_cancelled() => {
                     return Err(PeerConnectionError::Disconnected);
                 }
-                Err(_) => send(state, Message::TrieNodes(TrieNodes { id, nodes: vec![] })).await?,
+                Err(_) => {
+                    send_snap_reply(
+                        state,
+                        Message::TrieNodes(TrieNodes { id, nodes: vec![] }),
+                        slot,
+                    )
+                    .await?
+                }
             }
         }
         Message::Snap2GetBlockAccessLists(req) => {
@@ -3492,6 +3532,7 @@ async fn handle_incoming_message(
                     DisconnectReason::ProtocolError,
                 ));
             }
+            let slot = snap_reply_slot(state).await?;
             // Acquire a shared snap-serving permit after capability validation and move it
             // into the blocking closure so it stays held until storage reads complete and is
             // released before outbound socket writes.
@@ -3505,7 +3546,7 @@ async fn handle_incoming_message(
             if state.connection_closed.is_cancelled() {
                 return Err(PeerConnectionError::Disconnected);
             }
-            send(state, Message::Snap2BlockAccessLists(response)).await?
+            send_snap_reply(state, Message::Snap2BlockAccessLists(response), slot).await?
         }
         #[cfg(feature = "l2")]
         Message::L2(req) if peer_supports_l2 => {
@@ -3948,7 +3989,7 @@ async fn handle_outgoing_request(
         %message,
         "Sending request"
     );
-    send_with_options(state, message, None, Some(cancelled)).await?;
+    send_with_options(state, message, None, Some(cancelled), None).await?;
     Ok(())
 }
 
@@ -4668,6 +4709,7 @@ pub(crate) mod tx_announcement_tests {
             outbound_writer_timed_out: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             awaited_responses: Arc::new(std::sync::Mutex::new(AwaitedResponses::default())),
             snap_serving_limiter: SnapServingLimiter::new(2),
+            snap_reply_slots: Arc::new(tokio::sync::Semaphore::new(MAX_UNSENT_SNAP_REPLIES)),
             eth_serving_limiter: BlockingServingLimiter::new(2),
             cells_serving_limiter: BlockingServingLimiter::new(1),
             tx_admission_limiter: TxAdmissionLimiter::for_cpus(6),
@@ -6166,6 +6208,96 @@ pub(crate) mod tx_announcement_tests {
         }
     }
 
+    /// A peer that syncs its state asks for far more than the limit on other requests allows, and
+    /// SHALL be answered every time. The limit still holds for those others.
+    #[tokio::test]
+    async fn a_syncing_peer_is_served_past_the_limit_on_other_requests() {
+        let (mut state, mut outbound) = session(71);
+        tokio::spawn(async move { while outbound.recv().await.is_some() {} });
+        let request = || {
+            Message::GetByteCodes(crate::rlpx::snap::GetByteCodes {
+                id: 1,
+                hashes: vec![],
+                bytes: 1024,
+            })
+        };
+        for _ in 0..=MAX_SERVE_REQUESTS_PER_WINDOW {
+            handle_incoming_message(&mut state, request())
+                .await
+                .expect("snap requests are not limited");
+        }
+        assert_eq!(state.serve_requests.count(), 0);
+
+        state
+            .serve_requests
+            .hit(MAX_SERVE_REQUESTS_PER_WINDOW, u64::MAX);
+        let headers = Message::GetBlockHeaders(crate::rlpx::eth::blocks::GetBlockHeaders {
+            id: 1,
+            startblock: crate::rlpx::eth::blocks::HashOrNumber::Number(0),
+            limit: 1,
+            skip: 0,
+            reverse: false,
+        });
+        let result = handle_incoming_message(&mut state, headers).await;
+        assert!(matches!(
+            result,
+            Err(PeerConnectionError::DisconnectSent(
+                DisconnectReason::UselessPeer
+            ))
+        ));
+    }
+
+    /// A peer that asks without taking the replies SHALL NOT make them pile up here: the next
+    /// request waits until one of them is sent, and closing the connection ends the wait.
+    #[tokio::test]
+    async fn a_peer_that_does_not_take_its_snap_replies_waits() {
+        let (mut state, mut outbound) = session(71);
+        let request = || {
+            Message::GetByteCodes(crate::rlpx::snap::GetByteCodes {
+                id: 1,
+                hashes: vec![],
+                bytes: 1024,
+            })
+        };
+        for _ in 0..MAX_UNSENT_SNAP_REPLIES {
+            handle_incoming_message(&mut state, request())
+                .await
+                .unwrap();
+        }
+        let soon = Duration::from_millis(200);
+        let next = tokio::time::timeout(soon, handle_incoming_message(&mut state, request()));
+        assert!(next.await.is_err(), "one reply too many was built");
+        // Requests that are not for snap need no slot. On a live connection they still wait behind
+        // one that does, as its messages are handled one at a time; here it was dropped.
+        let headers = Message::GetBlockHeaders(crate::rlpx::eth::blocks::GetBlockHeaders {
+            id: 2,
+            startblock: crate::rlpx::eth::blocks::HashOrNumber::Number(0),
+            limit: 1,
+            skip: 0,
+            reverse: false,
+        });
+        handle_incoming_message(&mut state, headers).await.unwrap();
+
+        drop(outbound.recv().await.expect("the first reply"));
+        handle_incoming_message(&mut state, request())
+            .await
+            .unwrap();
+
+        let closed = state.connection_closed.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            closed.cancel();
+        });
+        let next = tokio::time::timeout(
+            Duration::from_secs(10),
+            handle_incoming_message(&mut state, request()),
+        );
+        assert!(matches!(
+            next.await,
+            Ok(Err(PeerConnectionError::Disconnected))
+        ));
+    }
+
     #[tokio::test]
     async fn snap2_bal_rejects_unnegotiated_peer_before_acquiring_permit() {
         let (mut state, _outbound) = session(72);
@@ -6319,6 +6451,7 @@ pub(crate) mod tx_announcement_tests {
             }),
             flushed_tx: None,
             cancelled: None,
+            reply_slot: None,
         });
 
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -6402,6 +6535,7 @@ pub(crate) mod tx_announcement_tests {
             }),
             flushed_tx: None,
             cancelled: None,
+            reply_slot: None,
         })
         .expect("enqueue reply");
         tokio::time::timeout(Duration::from_secs(2), flush_entered.notified())
@@ -6602,6 +6736,7 @@ pub(crate) mod tx_announcement_tests {
             }),
             flushed_tx: None,
             cancelled: Some(cancelled),
+            reply_slot: None,
         })
         .expect("enqueue cancelled request");
 
@@ -6610,6 +6745,7 @@ pub(crate) mod tx_announcement_tests {
             message: Message::Ping(PingMessage {}),
             flushed_tx: Some(ack_tx),
             cancelled: None,
+            reply_slot: None,
         })
         .expect("enqueue live ping");
         tokio::time::timeout(Duration::from_secs(2), ack_rx)

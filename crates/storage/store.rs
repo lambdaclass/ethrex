@@ -42,6 +42,7 @@ use crate::{
     witness_cache::WitnessCache,
 };
 
+use crate::api::InlineMerkleV2Proof;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use ethrex_common::{
     Address, Bytes, H256, U256,
@@ -22338,6 +22339,64 @@ fn trie_range_proof(
     Ok(proof)
 }
 
+/// Nibbles of the path of an account or slot.
+const KEY_NIBBLES: usize = 64;
+
+/// The nibbles of a compact-encoded node path, or `None` if no node can be there.
+fn decode_node_path(compact_path: &[u8]) -> Option<Nibbles> {
+    if compact_path.is_empty() {
+        return Some(Nibbles::default());
+    }
+    // Longer than any path. Not decoded, so that its length costs nothing.
+    if compact_path.len() > KEY_NIBBLES / 2 + 1 {
+        return None;
+    }
+    let path = Nibbles::try_decode_compact(compact_path).ok()?;
+    // The flag of a leaf says nothing about where the node is.
+    let path = if path.is_leaf() {
+        path.slice(0, path.len() - 1)
+    } else {
+        path
+    };
+    (path.len() <= KEY_NIBBLES).then_some(path)
+}
+
+/// [`decode_node_path`], and a key below that path.
+fn node_path_and_key(compact_path: &[u8]) -> Option<(Nibbles, H256)> {
+    let path = decode_node_path(compact_path)?;
+    let mut key = H256::zero();
+    for (i, nibble) in path.as_ref().iter().enumerate() {
+        key.0[i / 2] |= if i % 2 == 0 { nibble << 4 } else { *nibble };
+    }
+    Some((path, key))
+}
+
+fn node_at_compact_path(trie: &Trie, compact_path: &[u8]) -> Result<Vec<u8>, StoreError> {
+    if decode_node_path(compact_path).is_none() {
+        return Ok(vec![]);
+    }
+    Ok(trie.get_node_by_compact_path(compact_path)?)
+}
+
+/// The node `depth` nibbles below the root on the way that `proof` takes, empty if that way has
+/// none there. A node that its parent embeds is not in a proof, and no peer asks for one, as it
+/// has no hash.
+fn node_in_proof(proof: Vec<Vec<u8>>, depth: usize) -> Result<Vec<u8>, StoreError> {
+    let mut at = 0;
+    for encoded in proof {
+        if at >= depth {
+            return Ok(if at == depth { encoded } else { vec![] });
+        }
+        // A proof goes on below a node only where the key does.
+        at += match Node::decode(&encoded)? {
+            Node::Branch(_) => 1,
+            Node::Extension(extension) => extension.prefix.len(),
+            Node::Leaf(_) => break,
+        };
+    }
+    Ok(vec![])
+}
+
 /// Outcome of [`Store::warm_account_code_speculative`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpeculativeCodeWarm {
@@ -22664,11 +22723,42 @@ impl TrieReadContext {
         Ok(Some(AccountState::decode(&rlp)?))
     }
 
-    pub fn iter_accounts_from(
+    /// Whether this context reads an inline-Merkle state, which has no stored trie nodes.
+    fn is_inline(&self) -> bool {
+        self.state_root != EMPTY_TRIE_HASH && self.read_view.is_inline_merkle_v2()
+    }
+
+    /// Gives `visit` the accounts from `start` on, in the order of their hashed addresses, until
+    /// it returns `false`.
+    pub fn visit_accounts_from(
         &self,
         start: H256,
-    ) -> Result<impl Iterator<Item = (H256, AccountState)>, StoreError> {
-        iter_trie_content_from(self.open_state_trie()?, start)
+        visit: &mut dyn FnMut(H256, AccountState) -> bool,
+    ) -> Result<(), StoreError> {
+        if self.is_inline() {
+            return self
+                .read_view
+                .visit_inline_merkle_v2_accounts_from(start, visit);
+        }
+        for (hash, account) in iter_trie_content_from(self.open_state_trie()?, start)? {
+            if !visit(hash, account) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The proof of the account `hashed_address` and of `slots` of it, against this state.
+    fn inline_proof(
+        &self,
+        hashed_address: H256,
+        slots: &[H256],
+    ) -> Result<InlineMerkleV2Proof, StoreError> {
+        self.read_view
+            .inline_merkle_v2_hashed_proof(self.state_root, hashed_address, slots)?
+            .ok_or_else(|| {
+                StoreError::state_unavailable(self.state_root, "the view reads another state")
+            })
     }
 
     pub fn get_account_range_proof(
@@ -22676,6 +22766,13 @@ impl TrieReadContext {
         start: H256,
         last: Option<H256>,
     ) -> Result<Vec<Vec<u8>>, StoreError> {
+        if self.is_inline() {
+            let mut proof = self.inline_proof(start, &[])?.account_proof;
+            if let Some(last) = last {
+                proof.extend(self.inline_proof(last, &[])?.account_proof);
+            }
+            return Ok(proof);
+        }
         trie_range_proof(&self.open_state_trie()?, start, last)
     }
 
@@ -22690,14 +22787,28 @@ impl TrieReadContext {
         Ok(Some(self.open_storage_trie(hashed_address, storage_root)?))
     }
 
-    pub fn iter_storage_from(
+    /// Gives `visit` the slots of an account from `start` on, in the order of their hashed keys,
+    /// until it returns `false`. Visits nothing if there is no such account.
+    pub fn visit_storage_from(
         &self,
         hashed_address: H256,
         start: H256,
-    ) -> Result<Option<impl Iterator<Item = (H256, U256)>>, StoreError> {
-        self.open_storage_trie_for_account(hashed_address)?
-            .map(|trie| iter_trie_content_from(trie, start))
-            .transpose()
+        visit: &mut dyn FnMut(H256, U256) -> bool,
+    ) -> Result<(), StoreError> {
+        if self.is_inline() {
+            self.read_view
+                .visit_inline_merkle_v2_storage_from(hashed_address, start, visit)?;
+            return Ok(());
+        }
+        let Some(trie) = self.open_storage_trie_for_account(hashed_address)? else {
+            return Ok(());
+        };
+        for (hash, value) in iter_trie_content_from(trie, start)? {
+            if !visit(hash, value) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub fn get_storage_range_proof(
@@ -22706,9 +22817,72 @@ impl TrieReadContext {
         start: H256,
         last: Option<H256>,
     ) -> Result<Option<Vec<Vec<u8>>>, StoreError> {
+        if self.is_inline() {
+            let slots: Vec<H256> = std::iter::once(start).chain(last).collect();
+            let proof = self.inline_proof(hashed_address, &slots)?;
+            return Ok(proof.account.is_some().then(|| {
+                let of_slots = proof.storage_proofs.into_iter();
+                of_slots.flat_map(|(_, _, nodes)| nodes).collect()
+            }));
+        }
         self.open_storage_trie_for_account(hashed_address)?
             .map(|trie| trie_range_proof(&trie, start, last))
             .transpose()
+    }
+
+    /// The encoded node of the state trie at `compact_path`, empty if there is none or no node can
+    /// be at such a path.
+    pub fn get_state_trie_node(&self, compact_path: &[u8]) -> Result<Vec<u8>, StoreError> {
+        if !self.is_inline() {
+            return node_at_compact_path(&self.open_state_trie()?, compact_path);
+        }
+        let Some((path, key)) = node_path_and_key(compact_path) else {
+            return Ok(vec![]);
+        };
+        node_in_proof(self.inline_proof(key, &[])?.account_proof, path.len())
+    }
+
+    /// The encoded nodes of an account's storage trie at `compact_paths`, in order, each as
+    /// [`Self::get_state_trie_node`] gives those of the state trie. `None` if there is no such
+    /// account.
+    pub fn get_storage_trie_nodes(
+        &self,
+        hashed_address: H256,
+        compact_paths: &[impl AsRef<[u8]>],
+    ) -> Result<Option<Vec<Vec<u8>>>, StoreError> {
+        if !self.is_inline() {
+            let Some(trie) = self.open_storage_trie_for_account(hashed_address)? else {
+                return Ok(None);
+            };
+            return compact_paths
+                .iter()
+                .map(|path| node_at_compact_path(&trie, path.as_ref()))
+                .collect::<Result<_, _>>()
+                .map(Some);
+        }
+        let paths: Vec<_> = compact_paths
+            .iter()
+            .map(|path| node_path_and_key(path.as_ref()))
+            .collect();
+        let keys: Vec<H256> = paths.iter().flatten().map(|(_, key)| *key).collect();
+        let proof = self.inline_proof(hashed_address, &keys)?;
+        if proof.account.is_none() {
+            return Ok(None);
+        }
+        let mut proofs = proof.storage_proofs.into_iter();
+        paths
+            .into_iter()
+            .map(|path| match path {
+                Some((path, _)) => {
+                    let (_, _, nodes) = proofs.next().ok_or_else(|| {
+                        StoreError::Custom("a storage proof is missing".to_string())
+                    })?;
+                    node_in_proof(nodes, path.len())
+                }
+                None => Ok(vec![]),
+            })
+            .collect::<Result<_, _>>()
+            .map(Some)
     }
 
     /// Returns `true` iff this context reads directly through disk (`live_reads_safe`), no trie
@@ -40318,11 +40492,17 @@ mod flat_batch_read_tests {
             .get_account_range_proof(root, H256::zero(), Some(hashed_address))
             .unwrap();
         let context = store.open_snap_range_read_context(root).unwrap();
-        let iter = context.iter_accounts_from(H256::zero()).unwrap();
 
         let updated_root = write_accounts(&store, root, &[(address, account(2))]);
         assert_ne!(root, updated_root);
-        assert_eq!(iter.collect::<Vec<_>>(), vec![(hashed_address, account(1))]);
+        let mut visited = Vec::new();
+        context
+            .visit_accounts_from(H256::zero(), &mut |hash, account| {
+                visited.push((hash, account));
+                true
+            })
+            .unwrap();
+        assert_eq!(visited, vec![(hashed_address, account(1))]);
         assert_eq!(
             context
                 .get_account_range_proof(H256::zero(), Some(hashed_address))
