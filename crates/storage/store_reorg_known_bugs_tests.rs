@@ -291,7 +291,13 @@ async fn reorg_known_bugs_u1_side_fork_below_disk_layer_does_not_read_canonical_
         Err(StoreError::StateUnavailable(err)) if err.state_root == b1.state_root
     ));
     let snap_ctx = reopened.open_snap_range_read_context(a2_root).unwrap();
-    let snap_accounts: Vec<_> = snap_ctx.iter_accounts_from(H256::zero()).unwrap().collect();
+    let mut snap_accounts = Vec::new();
+    snap_ctx
+        .visit_accounts_from(H256::zero(), &mut |hash, account| {
+            snap_accounts.push((hash, account));
+            true
+        })
+        .unwrap();
     assert!(
         snap_accounts
             .iter()

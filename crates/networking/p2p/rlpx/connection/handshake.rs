@@ -233,6 +233,9 @@ pub(crate) async fn perform(
             outbound_writer_timed_out,
             awaited_responses,
             snap_serving_limiter: context.snap_serving_limiter.clone(),
+            snap_reply_slots: Arc::new(tokio::sync::Semaphore::new(
+                crate::rlpx::connection::server::MAX_UNSENT_SNAP_REPLIES,
+            )),
             eth_serving_limiter: context.eth_serving_limiter.clone(),
             cells_serving_limiter: context.cells_serving_limiter.clone(),
             tx_admission_limiter: context.tx_admission_limiter.clone(),
