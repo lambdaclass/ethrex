@@ -295,6 +295,9 @@ fn sample_all(
     // Counting both would count the same money twice.
     let all: Vec<_> = stale.iter_mut().collect();
     each(all, nothing, |(), source| {
+        if !go_on() {
+            return Ok(());
+        }
         let decimals = source.decimals.unwrap_or([18; 2]);
         source.leans = source.leans_on(bench, others, decimals.map(|n| 10u128.saturating_pow(n)));
         Ok(())

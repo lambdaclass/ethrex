@@ -179,6 +179,10 @@ impl QuoteEngine {
         let Some(built) = ahead.built.as_ref().filter(|_| !ahead.lost.is_empty()) else {
             return Ok(None);
         };
+        // The work may have waited for its turn.
+        if !go_on() {
+            return Ok(None);
+        }
         quietly(|| {
             let head = self.header(base)?;
             let bench = Bench::in_block(self, &head, ahead, built)?;
