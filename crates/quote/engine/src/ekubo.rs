@@ -348,6 +348,11 @@ impl Key {
         (self.token0, self.token1)
     }
 
+    /// Whether swaps follow rules known here. If not, there is no point in reading its state.
+    pub fn plain(&self) -> bool {
+        kind(self.core, self.config).is_some()
+    }
+
     /// Whether the pool trades one of our pairs.
     pub fn wanted(&self, pairs: &Pairs) -> bool {
         pairs.has(self.token0, self.token1)
@@ -396,6 +401,10 @@ fn kind(core: Address, config: H256) -> Option<(Address, u64, i32)> {
     }
     let word = U256::from_big_endian(&config.0);
     let fee = (word >> 32).low_u64();
+    // The contract takes any fee, but what takes more than half cannot be quoted.
+    if fee > 1 << 63 {
+        return None;
+    }
     let spacing = match word.low_u32() {
         0 => 0,
         spacing if old => i32::try_from(spacing).ok()?,
@@ -505,9 +514,11 @@ mod tests {
         let mut seed = 1u32;
         let mut noise = || {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            0x80 + (seed >> 16) as u8 % 6
+            (seed >> 16) as u8 % 6
         };
-        let hostile: Vec<u8> = (0..16_384).map(|_| noise()).collect();
+        // The type has its first bit set, and a fee that can be quoted has not.
+        let hostile = (0..16_384).map(|i| noise() | if i / 8 % 2 == 1 { 0x80 } else { 0 });
+        let hostile: Vec<u8> = hostile.collect();
         let tokens: Vec<_> = (1..11).map(Address::from_low_u64_be).collect();
         let mut hashes = 5_000;
         assert!(Told::new(&hostile, &tokens, &mut hashes).0.len() <= 5_000);
@@ -569,6 +580,23 @@ mod tests {
         });
         assert!(none.is_some() && before.is_none() && positions.is_some());
         assert_eq!(kind(CORE, config(ORACLE, &[0; 12])), Some((ORACLE, 0, 0)));
+        // Any pool that is taken can be quoted, so none is read in vain.
+        let with_fee = |fee: u64| {
+            let mut settings = [0; 12];
+            settings[..8].copy_from_slice(&fee.to_be_bytes());
+            kind(CORE, config(Address::zero(), &settings))
+        };
+        for (fee, good) in [
+            (0, true),
+            (1 << 63, true),
+            ((1 << 63) + 1, false),
+            (u64::MAX, false),
+        ] {
+            assert_eq!(with_fee(fee).is_some(), good, "{fee}");
+            let price = ethrex_quote::ekubo::sqrt_price_at_tick(0).unwrap();
+            let state = EkuboState::over_all(price, 0, 1_000_000, fee).unwrap();
+            assert_eq!(EkuboPool::new(&state).is_some(), good, "{fee}");
+        }
         // Liquidity around one price.
         assert_eq!(
             kind(

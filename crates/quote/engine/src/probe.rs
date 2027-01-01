@@ -130,7 +130,11 @@ impl Known {
             let place = self.sources.iter().position(|s| {
                 useless(s) && (!open(&kind) || open(&s.pool.kind)) && (!crowded || rival(s))
             });
-            let last_vault = || self.sources.iter().rposition(|s| vault(&s.pool.kind));
+            let last_vault = || {
+                let of_no_use = |s: &Source| vault(&s.pool.kind) && useless(s);
+                let first = self.sources.iter().position(of_no_use);
+                first.or_else(|| self.sources.iter().rposition(|s| vault(&s.pool.kind)))
+            };
             let place = place.or_else(|| last_vault().filter(|_| spare && !crowded && !many));
             let Some(place) = place else {
                 debug!(pool = ?address, "No room for another pool that needs trying");
@@ -176,6 +180,16 @@ impl Known {
         let there: HashSet<_> = pools.iter().map(identity).collect();
         self.sources
             .retain(|source| there.contains(&identity(&source.pool)));
+    }
+
+    /// Whether a pool is followed here, if it is one of those that have to be tried. One in a snapshot
+    /// may have made room for another since.
+    pub fn has(&self, pool: &Pool) -> bool {
+        !matches!(pool.state, State::Sampled(_))
+            || self
+                .sources
+                .iter()
+                .any(|s| identity(&s.pool) == identity(pool))
     }
 
     /// Whether there are pools that there has been no occasion to sample yet.
@@ -986,12 +1000,21 @@ mod tests {
             known.add(Address::from_low_u64_be(n), [a, b], Kind::Vault);
         }
         assert_eq!(known.sources.len(), MAX_POOLS);
+        let last = known.sources.last().unwrap().pool.clone();
+        let curve = SampledPool::new([vec![(10, 9)], vec![(10, 9)]]).unwrap();
+        let last = Pool {
+            state: State::Sampled(Arc::new(curve)),
+            ..last
+        };
+        assert!(last.kind == Kind::Vault && known.has(&last));
         for n in 200..300 {
             known.add(Address::from_low_u64_be(n), [a, b], Kind::Maverick);
         }
         assert_eq!(known.sources.len(), MAX_POOLS);
         let vaults = known.sources.iter().filter(|s| s.pool.kind == Kind::Vault);
         assert_eq!(vaults.count(), MAX_POOLS / 8);
+        // A snapshot with one that made room has to let go of it.
+        assert!(!known.has(&last));
     }
 
     /// A pool that gives more further on: the points before that may not be above the line back

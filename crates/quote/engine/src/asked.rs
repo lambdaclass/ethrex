@@ -319,6 +319,10 @@ impl QuoteEngine {
                 added += 1;
             }
         }
+        // One that made room for these is not followed any more.
+        let before = pools.len();
+        pools.retain(|pool| known.probed.has(pool));
+        added += before - pools.len();
         // Held until the snapshot is out, so that nobody is told of pools that are not in it yet.
         let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
         for (entry, any) in looked {
@@ -335,7 +339,13 @@ impl QuoteEngine {
             }
         }
         if self.forget(&mut asked, known) {
-            pools.retain(|pool| known.pairs.has(pool.token0, pool.token1));
+            pools.retain(|pool| {
+                let stays = known.pairs.has(pool.token0, pool.token1);
+                if !stays {
+                    known.let_go(pool);
+                }
+                stays
+            });
         } else if added == 0 {
             return Ok(None);
         }

@@ -85,8 +85,6 @@ use tracing::{debug, warn};
 const MAX_CATCH_UP: usize = 32;
 /// Blocks searched for V4 pools at the start. Pools that trade less often turn up when they do.
 const FIRST_SEARCH: usize = 300;
-/// Settings of V4 pools remembered for tokens that somebody may ask for: some 20 MB.
-const MAX_KEYS: usize = 200_000;
 /// Blocks between looks at the factories of Curve and Fluid for new pools: about an hour.
 const NEXT_SEARCH: u64 = 300;
 
@@ -736,8 +734,6 @@ pub struct QuoteEngine {
     /// Whether other tokens are followed when asked for, and how many at a time.
     any: bool,
     max_asked: usize,
-    /// How many settings of pools to keep that are not followed.
-    max_keys: usize,
     asked: Mutex<Asked>,
     current: ArcSwapOption<Snapshot>,
     changes: watch::Sender<()>,
@@ -782,6 +778,17 @@ struct Known {
 }
 
 impl Known {
+    /// A pool that is not followed any more does not stay remembered past the bounds.
+    fn let_go(&mut self, pool: &Pool) {
+        let tokens = (pool.token0, pool.token1);
+        let wanted = self.pairs.has(tokens.0, tokens.1);
+        match (&pool.kind, pool.name()) {
+            (Kind::Ekubo { .. }, Some(name)) => self.ekubo.keys.let_go(&name, tokens, wanted),
+            (_, Some(name)) => self.v4.keys.let_go(&name, tokens, wanted),
+            _ => {}
+        }
+    }
+
     /// A copy to follow pools through blocks that may never land, without what that does not
     /// need. What it learns on the way is not known of the chain, so it must not come back.
     fn for_trial_on(&self, snapshot: &Snapshot) -> Self {
@@ -841,7 +848,8 @@ impl QuoteEngine {
 
     /// Keeps the settings of at most this many Ekubo pools that it does not follow.
     pub fn with_keys(mut self, keys: usize) -> Self {
-        self.max_keys = keys;
+        let known = self.known.get_mut().unwrap_or_else(|e| e.into_inner());
+        known.ekubo.keys.room = keys;
         self
     }
 
@@ -868,7 +876,6 @@ impl QuoteEngine {
             core,
             any: false,
             max_asked: asked::most(),
-            max_keys: MAX_KEYS,
             asked: Mutex::default(),
             current: ArcSwapOption::empty(),
             makers: ArcSwapOption::empty(),
@@ -1110,6 +1117,9 @@ impl QuoteEngine {
         set_limits(next, view, &mut pools)?;
         // Fluid and sampled pools come back below. Unknown now are those that cannot be used.
         pools.retain(|pool| {
+            if matches!(pool.state, State::Unknown) {
+                known.let_go(pool);
+            }
             !matches!(
                 pool.state,
                 State::Fluid(_) | State::Sampled(_) | State::Unknown
@@ -1250,13 +1260,13 @@ impl QuoteEngine {
                 }
             }
             for (id, key) in keys {
-                if !present.insert(id) {
+                if !key.plain() || !present.insert(id) {
                     continue;
                 }
                 let tokens = key.tokens();
                 if !key.wanted(&known.pairs) {
                     if self.any {
-                        known.ekubo.keys.note(id, key, tokens, self.max_keys);
+                        known.ekubo.keys.note(id, key, tokens, false);
                     }
                     continue;
                 }
@@ -1299,8 +1309,7 @@ impl QuoteEngine {
                 let (wanted, tokens) = (key.wanted(&known.pairs), key.tokens());
                 // Somebody may ask for its tokens later. Those of our pairs have room of their own.
                 if wanted || self.any {
-                    let room = if wanted { 2 * MAX_KEYS } else { MAX_KEYS };
-                    known.v4.keys.note(id, key, tokens, room);
+                    known.v4.keys.note(id, key, tokens, wanted);
                 }
                 if !wanted {
                     continue;
@@ -1342,7 +1351,7 @@ impl QuoteEngine {
                 found.push(pool);
             }
             for (id, tokens) in settled.out {
-                known.v4.keys.let_go(&id, tokens, 2 * MAX_KEYS);
+                known.v4.keys.let_go(&id, tokens, true);
                 dropped.insert(id);
             }
             let keys = &known.ekubo.keys;
@@ -1362,13 +1371,12 @@ impl QuoteEngine {
                 known.ekubo.keys.keep(key.name(), key, key.tokens());
                 found.push(pool);
             }
-            let room = 2 * self.max_keys;
             for (name, tokens) in settled.out {
-                known.ekubo.keys.let_go(&name, tokens, room);
+                known.ekubo.keys.let_go(&name, tokens, true);
                 dropped.insert(name);
             }
             for key in settled.left {
-                known.ekubo.keys.note(key.name(), key, key.tokens(), room);
+                known.ekubo.keys.note(key.name(), key, key.tokens(), true);
             }
         }
         let count = found.len();
@@ -1386,14 +1394,18 @@ impl QuoteEngine {
             sampled = fresh.len();
             found.extend(fresh);
         }
-        if found.is_empty() {
+        // Some may have made room for others.
+        let stay = snapshot.pools.iter().all(|pool| known.probed.has(pool));
+        if found.is_empty() && stay {
             snapshot.complete.store(true, Ordering::Release);
             self.changes.send_replace(());
         } else {
             let mut pools = snapshot.pools.clone();
             pools.extend(found);
             // Pools that made room.
-            pools.retain(|pool| pool.name().is_none_or(|name| !dropped.contains(&name)));
+            pools.retain(|pool| {
+                known.probed.has(pool) && pool.name().is_none_or(|name| !dropped.contains(&name))
+            });
             let snapshot = Snapshot::new(snapshot.number, snapshot.hash, pools, &self.core);
             snapshot.complete.store(true, Ordering::Release);
             self.publish(&Arc::new(snapshot));
@@ -1766,49 +1778,52 @@ fn uniswap(
     let (wanted, going) = (Pairs::new(pairs), Going::of(&pools));
     let seen = known.v4.keys.iter().filter(|(_, key)| key.wanted(&wanted));
     keys.extend(seen.map(|(id, key)| (*id, *key)));
-    // Anybody can make pools, so the best of each pair come first.
-    let mut ranked = Vec::with_capacity(keys.len());
-    for (id, key) in keys {
+    // Anybody can make pools, so only the best of each pair come.
+    let mut all: BTreeMap<_, Vec<v4::Key>> = BTreeMap::new();
+    for key in keys.into_values() {
         if key.plain() {
-            ranked.push((key.rank(view, &going)?, id, key));
+            all.entry(key.tokens()).or_default().push(key);
         } else {
             let (address, tokens, kind) = key.describe();
             known.probed.add(address, tokens, kind);
         }
     }
-    ranked.sort_unstable_by_key(|(rank, ..)| std::cmp::Reverse(*rank));
-    let mut there: HashMap<(Address, Address), usize> = HashMap::new();
-    for (_, id, key) in ranked {
-        let there = there.entry(key.tokens()).or_default();
-        if *there < v4::MOST_OF_A_PAIR
-            && let Some(pool) = usable(key.load(view))?.flatten()
-        {
-            *there += 1;
-            pools.push(pool);
-            known.v4.keys.keep(id, key, key.tokens());
-        }
+    let settled = settle(
+        all,
+        v4::MOST_OF_A_PAIR,
+        |_| Vec::new(),
+        |key| key.rank(view, &going),
+        |key| Ok(usable(key.load(view))?.flatten()),
+    )?;
+    for (key, pool) in settled.taken {
+        known.v4.keys.keep(key.id(), key, key.tokens());
+        pools.push(pool);
+    }
+    for key in settled.left {
+        known.v4.keys.let_go(&key.id(), key.tokens(), true);
     }
     let usual = pairs.iter().flat_map(ekubo::Key::usual);
     let mut keys: BTreeMap<H256, ekubo::Key> = usual.map(|key| (key.name(), key)).collect();
     let seen = known.ekubo.keys.iter();
     let seen = seen.filter(|(_, key)| key.wanted(&wanted));
-    keys.extend(seen.map(|(id, key)| (*id, *key)));
-    // Anybody can make pools, so the best of each pair come first.
-    let mut ranked = Vec::with_capacity(keys.len());
-    for (id, key) in keys {
-        ranked.push((key.rank(view, &going)?, id, key));
+    keys.extend(seen.map(|(name, key)| (*name, *key)));
+    let mut all: BTreeMap<_, Vec<ekubo::Key>> = BTreeMap::new();
+    for key in keys.into_values() {
+        all.entry(key.tokens()).or_default().push(key);
     }
-    ranked.sort_unstable_by_key(|(rank, ..)| std::cmp::Reverse(*rank));
-    let mut there: HashMap<(Address, Address), usize> = HashMap::new();
-    for (_, id, key) in ranked {
-        let there = there.entry(key.tokens()).or_default();
-        if *there < ekubo::MOST_OF_A_PAIR
-            && let Some(pool) = usable(key.load(view))?.flatten()
-        {
-            *there += 1;
-            pools.push(pool);
-            known.ekubo.keys.keep(id, key, key.tokens());
-        }
+    let settled = settle(
+        all,
+        ekubo::MOST_OF_A_PAIR,
+        |_| Vec::new(),
+        |key| key.rank(view, &going),
+        |key| Ok(usable(key.load(view))?.flatten()),
+    )?;
+    for (key, pool) in settled.taken {
+        known.ekubo.keys.keep(key.name(), key, key.tokens());
+        pools.push(pool);
+    }
+    for key in settled.left {
+        known.ekubo.keys.let_go(&key.name(), key.tokens(), true);
     }
     Ok(pools)
 }

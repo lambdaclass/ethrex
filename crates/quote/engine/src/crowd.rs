@@ -12,7 +12,10 @@ use std::{
 type Tokens = (Address, Address);
 /// Usual settings come first, and then depth. The id tells two apart that are as good.
 pub(crate) type Rank = (bool, u128, H256);
-/// Settings remembered of the pools of a pair that are not followed.
+/// Settings remembered at most of pools that are not followed, unless [`Keys::room`] is set: some
+/// 20 MB.
+const MAX_KEYS: usize = 200_000;
+/// And of those of one pair.
 const MOST_KEYS_OF_A_PAIR: usize = 2_000;
 
 /// Square roots of what pairs trade at on the older exchanges: of the second token for the first, as
@@ -139,6 +142,8 @@ pub(crate) fn settle<K>(
         }
         all.sort_unstable_by_key(|(rank, ..)| Reverse(*rank));
         let mut room = most;
+        // Reading a pool takes up to hundreds of slots, so those that are of no use end too.
+        let mut tries = 2 * most;
         for (rank, is_new, key) in all {
             if !is_new {
                 if room == 0 {
@@ -148,7 +153,9 @@ pub(crate) fn settle<K>(
                 continue;
             }
             // Only one that can be used takes the place of another.
-            match if room > 0 { load(&key)? } else { None } {
+            let may = room > 0 && tries > 0;
+            tries -= usize::from(may);
+            match if may { load(&key)? } else { None } {
                 Some(pool) => {
                     room -= 1;
                     settled.taken.push((key, pool));
@@ -165,6 +172,9 @@ pub(crate) fn settle<K>(
 pub(crate) struct Keys<K> {
     by_id: BTreeMap<H256, K>,
     count: HashMap<Tokens, usize>,
+    /// How many to remember at most of pools that are not followed. Those of pairs that are followed
+    /// have as much again for themselves.
+    pub room: usize,
 }
 
 impl<K> Default for Keys<K> {
@@ -172,6 +182,7 @@ impl<K> Default for Keys<K> {
         Self {
             by_id: BTreeMap::new(),
             count: HashMap::new(),
+            room: MAX_KEYS,
         }
     }
 }
@@ -197,7 +208,9 @@ impl<K: Copy> Keys<K> {
     }
 
     /// A pool that is not followed any more stays remembered only within the same bounds as others.
-    pub fn let_go(&mut self, id: &H256, tokens: Tokens, room: usize) {
+    /// `wanted` tells if its pair is followed.
+    pub fn let_go(&mut self, id: &H256, tokens: Tokens, wanted: bool) {
+        let room = self.room * (1 + usize::from(wanted));
         let Some(of_pair) = self.count.get_mut(&tokens) else {
             return;
         };
@@ -211,9 +224,10 @@ impl<K: Copy> Keys<K> {
         }
     }
 
-    /// Remembers one that may be worth it later, if there are fewer than `room`, and not too many
-    /// of its pair.
-    pub fn note(&mut self, id: H256, key: K, tokens: Tokens, room: usize) {
+    /// Remembers one that may be worth it later, if there is room, and there are not too many of its
+    /// pair.
+    pub fn note(&mut self, id: H256, key: K, tokens: Tokens, wanted: bool) {
+        let room = self.room * (1 + usize::from(wanted));
         let of_pair = self.count.get(&tokens).copied().unwrap_or_default();
         if self.by_id.len() < room && of_pair < MOST_KEYS_OF_A_PAIR {
             self.keep(id, key, tokens);
@@ -271,6 +285,23 @@ mod tests {
         // Nothing to go by.
         let other = (Address::zero(), Address::from_low_u64_be(8));
         assert_eq!(going.depth(other, 1e-18, 5), 5);
+    }
+
+    #[test]
+    fn useless_pools_are_not_all_read() {
+        let loads = std::cell::Cell::new(0);
+        let settled = settle(
+            BTreeMap::from([((Address::zero(), WETH), (0..1_000).collect())]),
+            100,
+            |_| vec![],
+            |n: &u64| Ok((false, 0, H256::from_low_u64_be(*n))),
+            |_| {
+                loads.set(loads.get() + 1);
+                Ok(None)
+            },
+        )
+        .unwrap();
+        assert_eq!((settled.left.len(), loads.get()), (1_000, 200));
     }
 
     /// Pools that nobody trades in cost little to make, even many of them.
@@ -341,25 +372,29 @@ mod tests {
     #[test]
     fn keys_of_one_pair_do_not_take_all_the_room() {
         let [one, two] = [1, 2].map(|n| (Address::zero(), Address::from_low_u64_be(n)));
-        let mut keys = Keys::default();
+        let mut keys = Keys {
+            room: 2_500,
+            ..Keys::default()
+        };
         for n in 0..10_000 {
-            keys.note(H256::from_low_u64_be(n), (), one, 5_000);
+            keys.note(H256::from_low_u64_be(n), (), one, true);
         }
-        keys.note(H256::from_low_u64_be(20_000), (), two, 5_000);
+        keys.note(H256::from_low_u64_be(20_000), (), two, true);
         assert_eq!(keys.iter().count(), MOST_KEYS_OF_A_PAIR + 1);
         keys.keep(H256::from_low_u64_be(30_000), (), one);
         assert!(keys.contains_key(&H256::from_low_u64_be(30_000)));
         // However many take each other's place, they do not pile up.
         for n in 30_000..40_000 {
             keys.keep(H256::from_low_u64_be(n + 1), (), one);
-            keys.let_go(&H256::from_low_u64_be(n), one, 5_000);
+            keys.let_go(&H256::from_low_u64_be(n), one, true);
         }
         // One past the bound was there before, and one is of the other pair.
         assert_eq!(keys.iter().count(), MOST_KEYS_OF_A_PAIR + 2);
         // Within bounds it may come back.
-        keys.let_go(&H256::from_low_u64_be(20_000), two, 5_000);
+        keys.let_go(&H256::from_low_u64_be(20_000), two, true);
         assert!(keys.contains_key(&H256::from_low_u64_be(20_000)));
-        keys.let_go(&H256::from_low_u64_be(20_000), two, 0);
+        keys.room = 0;
+        keys.let_go(&H256::from_low_u64_be(20_000), two, true);
         assert!(!keys.contains_key(&H256::from_low_u64_be(20_000)));
     }
 }
