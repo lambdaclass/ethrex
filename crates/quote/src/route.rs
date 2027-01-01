@@ -245,10 +245,15 @@ pub fn route_that_fits(
     start: &[f64],
 ) -> Option<Route> {
     let mut price = gas_price;
-    loop {
+    // It takes about seventeen from nothing to where it gives up.
+    for _ in 0..64 {
         let found = route(edges, token_in, token_out, amount_in, price, start)?;
         if found.gas <= MOST_GAS {
             return Some(found);
+        }
+        // No price on gas is too low for a route that gives nothing.
+        if found.amount_out == 0 {
+            return None;
         }
         // From a tenth of a basis point for all of that gas.
         let least = found.amount_out as f64 * 1e-5 / MOST_GAS as f64;
@@ -258,6 +263,7 @@ pub fn route_that_fits(
             return None;
         }
     }
+    None
 }
 
 /// The best route for `amount_in`. `gas_price` is what a unit of gas costs in output token, so
@@ -1019,8 +1025,12 @@ thread_local!(static ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::n
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v3::V3State;
+    use crate::{
+        math::sqrt_price_at_tick,
+        v3::{Ticks, V3State},
+    };
     use ruint::aliases::U256;
+    use std::sync::Arc;
 
     /// Most output token any route could pay, going by the prices a search ended with.
     fn best_possible(search: &Search) -> f64 {
@@ -1288,6 +1298,45 @@ mod tests {
             route(small, 0, 1, E18, 0.0, &[]),
             route_that_fits(small, 0, 1, E18, 0.0, &[])
         );
+    }
+
+    /// Anybody can open hundreds of pools whose token is worth next to nothing. A trade larger than
+    /// any of them holds takes them all, and each pays less than one unit.
+    #[test]
+    fn gives_up_on_a_large_route_that_gives_nothing() {
+        let tick = -400_020;
+        let pools: Vec<_> = (0..200)
+            .map(|_| {
+                let liquidity = 1_000_000;
+                let ticks = Ticks {
+                    spacing: 60,
+                    lo: tick - 15_360,
+                    hi: tick + 15_360,
+                    list: vec![(tick - 60, liquidity), (tick + 60, -liquidity)],
+                };
+                V3Pool::new(&V3State {
+                    sqrt_price: sqrt_price_at_tick(tick).unwrap(),
+                    tick,
+                    liquidity: liquidity as u128,
+                    fees: [3_000; 2],
+                    ticks: Arc::new(ticks),
+                })
+                .unwrap()
+            })
+            .collect();
+        let edges: Vec<_> = pools
+            .iter()
+            .map(|pool| Edge {
+                pool: AnyPool::V3(pool),
+                token0: 0,
+                token1: 1,
+                gas: 85_000,
+            })
+            .collect();
+        let amount = pools[0].max_in(true) * 190;
+        let all = route(&edges, 0, 1, amount, 0.0, &[]).unwrap();
+        assert!(all.amount_out == 0 && all.gas > MOST_GAS, "{all:?}");
+        assert_eq!(route_that_fits(&edges, 0, 1, amount, 0.0, &[]), None);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 use spawned_concurrency::error::ActorError;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::{Semaphore, mpsc::Sender};
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc::Sender};
 
 /// The gas that `legCost` is the cost of.
 const LEG_GAS: f64 = 120_000.0;
@@ -193,10 +193,17 @@ fn gas_cost(
             })?;
             Ok(wei * worth)
         }
-        (Some(_), Some(_)) => Err(RpcErr::BadParams(
-            "give legCost or gasPrice, not both".to_owned(),
-        )),
+        (Some(_), Some(_)) => one_cost(leg_cost, gas_price).map(|()| 0.0),
     }
+}
+
+/// Both tell the same.
+fn one_cost(leg_cost: Option<U256>, gas_price: Option<U256>) -> Result<(), RpcErr> {
+    if leg_cost.is_some() && gas_price.is_some() {
+        let reason = "give legCost or gasPrice, not both";
+        return Err(RpcErr::BadParams(reason.to_owned()));
+    }
+    Ok(())
 }
 
 /// Quote for the state after transactions that wait in the mempool, rather than the head's.
@@ -224,7 +231,14 @@ static LOOK_UP: Semaphore = Semaphore::const_new(1);
 /// Requests that ask a maker at once. They mostly wait for a network, and run a contract once or
 /// twice, so they take no slot of those that run contracts all along. Others do without.
 static ASK_MAKER: Semaphore = Semaphore::const_new(2);
-/// How long to wait for the turn to look up tokens.
+/// Requests that run pending transactions. They wait for their turn before they take a slot that
+/// requests of other kinds need too. One is enough for `pending`, as all of them share an answer.
+static RUN_PENDING: Semaphore = Semaphore::const_new(1);
+static RUN_THESE: Semaphore = Semaphore::const_new(2);
+/// Subscriptions that work out what to tell at once. There can be thousands, and each does after
+/// every block, on threads that the engine API needs too.
+static TELL: Semaphore = Semaphore::const_new(4);
+/// How long to wait for such a turn.
 const QUEUE: Duration = Duration::from_secs(10);
 
 /// Runs what is too long for an async thread, in one of the slots that all public requests share
@@ -236,23 +250,36 @@ async fn run_heavy<T: Send + 'static>(
     spawn_rpc_evm_blocking(permit, work).await
 }
 
-/// [`run_heavy`] with the turn to look up tokens. The work keeps its turn until it is done, also if
-/// the request is dropped before. It does nothing if all is `settled` once its turn comes.
-async fn look_up(
-    settled: impl FnOnce() -> bool,
-    work: impl FnOnce() -> Result<(), RpcErr> + Send + 'static,
-) -> Result<(), RpcErr> {
-    let turn = tokio::time::timeout(QUEUE, LOOK_UP.acquire()).await;
-    let turn = turn.map_err(|_| RpcErr::ServerError("too many new tokens asked for".to_owned()))?;
-    let turn = turn.map_err(|e| RpcErr::Internal(e.to_string()))?;
-    if settled() {
-        return Ok(());
-    }
+/// A turn among requests of one kind.
+async fn turn(of: &'static Semaphore, busy: &str) -> Result<SemaphorePermit<'static>, RpcErr> {
+    let turn = tokio::time::timeout(QUEUE, of.acquire()).await;
+    let turn = turn.map_err(|_| RpcErr::ServerError(busy.to_owned()))?;
+    turn.map_err(|e| RpcErr::Internal(e.to_string()))
+}
+
+/// [`run_heavy`] with such a turn. The work keeps it until it is done, also if the request is
+/// dropped before.
+async fn run_in_turn<T: Send + 'static>(
+    turn: SemaphorePermit<'static>,
+    work: impl FnOnce() -> Result<T, RpcErr> + Send + 'static,
+) -> Result<T, RpcErr> {
     run_heavy(move || {
         let _turn = turn;
         work()
     })
     .await
+}
+
+/// The turn to look up tokens. It does nothing if all is `settled` once its turn comes.
+async fn look_up(
+    settled: impl FnOnce() -> bool,
+    work: impl FnOnce() -> Result<(), RpcErr> + Send + 'static,
+) -> Result<(), RpcErr> {
+    let turn = turn(&LOOK_UP, "too many new tokens asked for").await?;
+    if settled() {
+        return Ok(());
+    }
+    run_in_turn(turn, work).await
 }
 
 impl After {
@@ -271,6 +298,11 @@ impl After {
         let engine = engine(context)?;
         let blockchain = Arc::clone(&context.blockchain);
         let after = self.clone();
+        let of = match self {
+            Self::Pending(_) => &RUN_PENDING,
+            Self::These(_) => &RUN_THESE,
+        };
+        let turn = turn(of, "too many requests run pending transactions").await?;
         let run = move || match after {
             Self::Pending(_) => engine
                 .after_mempool(&blockchain.mempool)
@@ -295,7 +327,7 @@ impl After {
                     .map_err(|e| RpcErr::ServerError(e.to_string()))
             }
         };
-        run_heavy(run).await
+        run_in_turn(turn, run).await
     }
 }
 
@@ -350,6 +382,9 @@ impl RpcHandler for RouteRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        // Before any work is done for it.
+        self.amount()?;
+        one_cost(self.leg_cost, self.gas_price)?;
         follow(&engine(&context)?, self.token_in, self.token_out).await?;
         let ahead = ahead(&context, self.after.as_ref(), self.makers).await?;
         let snapshot = match &ahead {
@@ -368,11 +403,15 @@ impl RpcHandler for RouteRequest {
 }
 
 impl RouteRequest {
-    fn find(&self, snapshot: &Snapshot) -> Result<Option<Route>, RpcErr> {
-        let amount = in_128_bits(self.amount_in, "amountIn")?;
-        if amount == 0 {
-            return Err(RpcErr::BadParams("amountIn is zero".to_owned()));
+    fn amount(&self) -> Result<u128, RpcErr> {
+        match in_128_bits(self.amount_in, "amountIn")? {
+            0 => Err(RpcErr::BadParams("amountIn is zero".to_owned())),
+            amount => Ok(amount),
         }
+    }
+
+    fn find(&self, snapshot: &Snapshot) -> Result<Option<Route>, RpcErr> {
+        let amount = self.amount()?;
         let gas_price = gas_cost(snapshot, self.token_out, self.leg_cost, self.gas_price)?;
         Ok(snapshot.route(self.token_in, self.token_out, amount, gas_price))
     }
@@ -453,8 +492,13 @@ pub(crate) async fn subscribe_route(
             let Some(snapshot) = engine.snapshot() else {
                 continue;
             };
+            let Ok(turn) = TELL.acquire().await else {
+                return;
+            };
             // Tenths of a millisecond: not worth another thread.
-            let Ok(route) = request.find(&snapshot) else {
+            let found = request.find(&snapshot);
+            drop(turn);
+            let Ok(route) = found else {
                 continue;
             };
             if told
@@ -557,8 +601,12 @@ async fn stream_pools(
             let Some(snapshot) = engine.snapshot() else {
                 break;
             };
+            let Ok(turn) = TELL.acquire().await else {
+                return;
+            };
             // Up to some milliseconds for hundreds of pools at once.
             let told = tokio::task::spawn_blocking(move || {
+                let _turn = turn;
                 let update = feed.next(&snapshot);
                 (update.map(|update| serde_json::to_string(&update)), feed)
             });
@@ -668,6 +716,10 @@ impl RpcHandler for SwapRequest {
         if amount_in == 0 {
             return Err(RpcErr::BadParams("amountIn is zero".to_owned()));
         }
+        // All of this before any work is done for it.
+        one_cost(self.leg_cost, self.gas_price)?;
+        let tip = u64::try_from(self.priority_fee)
+            .map_err(|_| RpcErr::BadParams("priorityFee is too large".to_owned()))?;
         follow(&engine(&context)?, self.token_in, self.token_out).await?;
         let ahead = ahead(&context, self.after.as_ref(), self.makers).await?;
         let current = match &ahead {
@@ -684,8 +736,7 @@ impl RpcHandler for SwapRequest {
             recipient: self.recipient,
             slippage: self.slippage_bps,
             deadline: self.deadline,
-            tip: u64::try_from(self.priority_fee)
-                .map_err(|_| RpcErr::BadParams("priorityFee is too large".to_owned()))?,
+            tip,
         };
         let engine = engine(&context)?;
         let transactions = ahead.as_ref().map(|ahead| ahead.transactions);

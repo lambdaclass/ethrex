@@ -24,7 +24,7 @@ With `--quote.any` the node quotes any token, with nothing to set up. It always 
 - The five are looked up against each other and followed always. To have routes go through more tokens, add them with `--quote.pairs`.
 - On mainnet (Ryzen 9 7950X3D, 26 December 2026) the first request for a token took 40 to 90 ms soon after the node started, and 8 to 40 ms later. After that a route takes about 1 ms over HTTP.
 - V4 pools with unusual settings are known by their events. They are only found if they had one in the last 300 blocks before the node started, or since.
-- Anybody can make a token. `quote_swap` runs the swap, so it catches those that take a fee or refuse to be sold. `quote_route` and `quote_exactInput` go by the pools alone.
+- Anybody can make a token. `quote_swap` runs the swap, so it catches those that refuse to be sold or take a fee on the way to the router. A token bought that takes a fee on transfers delivers less than `minAmountOut`: the router checks what it pays out, not what arrives. `quote_route` and `quote_exactInput` go by the pools alone.
 
 With `--quote.pairs 0xa0b8…eb48/0xc02a…6cc2,0xa0b8…eb48/0xdac1…1ec7` alone, the node follows those pairs only, and routes go through all of them.
 

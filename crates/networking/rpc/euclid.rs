@@ -94,7 +94,8 @@ impl Euclid {
             while let Some(part) = response.chunk().await? {
                 answer.extend_from_slice(&part);
                 if answer.len() > MAX_ANSWER {
-                    // Cut short, so that it does not parse.
+                    // Nothing, which does not parse.
+                    answer.clear();
                     break;
                 }
             }
@@ -132,6 +133,12 @@ impl Euclid {
 impl MakerByRequest for Euclid {
     fn name(&self) -> &'static str {
         "euclid"
+    }
+
+    fn trades(&self, request: &Request) -> bool {
+        self.pairs()
+            .iter()
+            .any(|pair| sells(pair, request).is_some())
     }
 
     fn about(&self, request: &Request, decimals: [u32; 2]) -> Option<u128> {
@@ -172,13 +179,18 @@ impl MakerByRequest for Euclid {
     }
 }
 
+/// Whether a trade sells the base token of a pair, or buys it. `None` if it is another pair.
+fn sells(pair: &Pair, request: &Request) -> Option<bool> {
+    match (request.sold, request.bought) {
+        ends if ends == (pair.base_address, pair.quote_address) => Some(true),
+        ends if ends == (pair.quote_address, pair.base_address) => Some(false),
+        _ => None,
+    }
+}
+
 /// What a pair's prices give for a trade. `None` if it is another pair, or too much for it.
 fn about(pair: &Pair, request: &Request, [sold, bought]: [u32; 2]) -> Option<u128> {
-    let sells = match (request.sold, request.bought) {
-        ends if ends == (pair.base_address, pair.quote_address) => true,
-        ends if ends == (pair.quote_address, pair.base_address) => false,
-        _ => return None,
-    };
+    let sells = sells(pair, request)?;
     let mut left = request.amount as f64 / 10f64.powi(sold as i32);
     let mut out = 0.0;
     for [price, size] in if sells { &pair.bids } else { &pair.asks } {
@@ -301,6 +313,30 @@ mod tests {
             sender: Address::from_low_u64_be(0x5e11e3),
             recipient: Address::from_low_u64_be(0x5e11e2),
         }
+    }
+
+    /// What is asked about can be any contract, so the service's list is looked at first.
+    #[test]
+    fn knows_which_tokens_are_traded() {
+        let pair = Pair {
+            base_address: WETH.parse().unwrap(),
+            quote_address: USDC.parse().unwrap(),
+            bids: Vec::new(),
+            asks: Vec::new(),
+        };
+        let (sold, bought) = (request().sold, request().bought);
+        assert_eq!(sells(&pair, &request()), Some(true));
+        let back = Request {
+            sold: bought,
+            bought: sold,
+            ..request()
+        };
+        assert_eq!(sells(&pair, &back), Some(false));
+        let other = Request {
+            sold: Address::repeat_byte(9),
+            ..request()
+        };
+        assert_eq!(sells(&pair, &other), None);
     }
 
     #[test]

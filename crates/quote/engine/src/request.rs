@@ -7,7 +7,7 @@
 use crate::{
     QuoteEngine, SwapError,
     ask::{NextBlock, next_header},
-    swap::{Bench, Order, PATIENCE, Swap},
+    swap::{Bench, GAS, Order, PATIENCE, Swap},
 };
 use bytes::Bytes;
 use ethrex_common::Address;
@@ -50,6 +50,9 @@ pub struct Filled {
 /// A maker to ask. Both calls can wait for a network.
 pub trait MakerByRequest: Send + Sync {
     fn name(&self) -> &'static str;
+    /// Whether it trades the two tokens at all. Asked before anything is asked of the tokens, which
+    /// can be contracts of anybody.
+    fn trades(&self, request: &Request) -> bool;
     /// About what it gives, from prices that it shows everybody. `decimals` are those of the token
     /// sold and of the one bought.
     fn about(&self, request: &Request, decimals: [u32; 2]) -> Option<u128>;
@@ -112,6 +115,9 @@ impl QuoteEngine {
         if latest < next_header(&header).timestamp {
             return Ok(None);
         }
+        if !maker.trades(&request) {
+            return Ok(None);
+        }
         let mut next = NextBlock::after(&self.store, &header)?;
         let decimals = [request.sold, request.bought].map(|token| next.decimals(token));
         let [Some(sold), Some(bought)] = decimals else {
@@ -143,7 +149,7 @@ impl QuoteEngine {
             min_out: signed.amount_out,
             amount_out,
             gas,
-            gas_limit: gas + gas / 2,
+            gas_limit: (gas + gas / 2).min(GAS),
             fallback: None,
             filled: Some(Filled {
                 maker: maker.name(),

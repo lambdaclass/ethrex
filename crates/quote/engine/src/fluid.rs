@@ -169,7 +169,8 @@ impl Source {
             Some(if token == ETH { Address::zero() } else { token })
         };
         let scale = |i: usize| {
-            let part = |i: usize| u128::try_from(*scales.get(i)?).ok();
+            // Amounts are divided by both.
+            let part = |i: usize| u128::try_from(*scales.get(i)?).ok().filter(|n| *n > 0);
             Some((part(i)?, part(i + 1)?))
         };
         Some(Self {

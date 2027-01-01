@@ -391,7 +391,7 @@ pub(crate) fn load(
     let odd = || QuoteError::Inconsistent(core);
     let (sqrt_price, tick, liquidity) = price(view, core, id)?;
     // Without a price, or sold out: then the tick is one past the last.
-    if sqrt_price.is_zero() || tick.abs() > MAX_TICK {
+    if sqrt_price.is_zero() || tick.unsigned_abs() > MAX_TICK.unsigned_abs() {
         return Ok(None);
     }
     if spacing == 0 {

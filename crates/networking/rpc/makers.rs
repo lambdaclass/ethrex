@@ -144,7 +144,8 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, reqwest::
     while let Some(part) = response.chunk().await? {
         answer.extend_from_slice(&part);
         if answer.len() > MAX_ANSWER {
-            // Cut short, so that it does not parse.
+            // Nothing, which does not parse.
+            answer.clear();
             break;
         }
     }

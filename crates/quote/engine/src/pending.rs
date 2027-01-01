@@ -43,6 +43,8 @@ use std::{
 const FRESH: Duration = Duration::from_millis(250);
 /// Most time to spend running transactions. Those that pay most have run by then.
 const PATIENCE: Duration = Duration::from_millis(300);
+/// How long transactions that were named may run.
+const LONGEST: Duration = Duration::from_secs(2);
 /// Withdrawals are counted in these.
 const GWEI: u64 = 1_000_000_000;
 
@@ -72,6 +74,8 @@ pub enum AheadError {
     NotReady,
     #[error("transaction {0:#x} cannot run now: {1}")]
     CannotRun(H256, String),
+    #[error("the transactions take too long")]
+    TooLong,
     #[error("these prices are for block {0}, not the next one")]
     OtherBlock(u64),
     #[error("block {0} is not built on the block of the quotes")]
@@ -257,11 +261,15 @@ impl QuoteEngine {
         transactions: impl Iterator<Item = MempoolTransaction>,
         all: bool,
     ) -> Result<Ahead, AheadError> {
-        // Keeps the pools that are known in step with the snapshot.
-        let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        // Held for a copy that is in step with the snapshot, and no longer: updates and those who
+        // ask for quotes need it while the transactions run.
+        let (known, old) = {
+            let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+            let old = self.snapshot().ok_or(AheadError::NotReady)?;
+            (known.for_trial(), old)
+        };
         // Only now, so that waiting for others does not cost transactions.
         let started = Instant::now();
-        let old = self.snapshot().ok_or(AheadError::NotReady)?;
         let head = self.header(&old)?;
         let next = next_with_fee(&head);
         let state = pinned(&self.store, &head)?;
@@ -291,6 +299,8 @@ impl QuoteEngine {
                     stuck.insert(sender);
                     continue;
                 }
+            } else if started.elapsed() > LONGEST {
+                return Err(AheadError::TooLong);
             } else if full {
                 let reason = "the block is full".to_owned();
                 return Err(AheadError::CannotRun(
@@ -338,7 +348,7 @@ impl QuoteEngine {
         let view = self.store.state_view(head.state_root);
         let view = view.map_err(QuoteError::from)?;
         let view = view.ok_or(QuoteError::StateUnavailable(head.number))?;
-        self.settle(&old, &head, state, view, ran, known.for_trial())
+        self.settle(&old, &head, state, view, ran, known)
     }
 
     /// The pools once transactions have run on the state of `head`, the block of `old`.

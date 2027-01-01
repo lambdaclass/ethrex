@@ -1953,6 +1953,10 @@ impl MakerByRequest for Signer {
         "signer"
     }
 
+    fn trades(&self, _: &Request) -> bool {
+        true
+    }
+
     fn about(&self, _: &Request, decimals: [u32; 2]) -> Option<u128> {
         assert_eq!(decimals, [18, 6]);
         Some(self.shows.load(Ordering::Relaxed).into())
@@ -4243,6 +4247,96 @@ async fn a_constant_answer_is_not_taken_for_a_balance() {
     assert!(
         matches!(odd, Err(ethrex_quote_engine::SwapError::OddToken(token)) if token == address(USDC))
     );
+}
+
+/// Anybody can write a token that reads thousands of slots and answers as if one of them decided.
+/// It must not take up the node, nor the turn of others, for longer than a moment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_that_reads_a_lot_is_given_up_soon() {
+    let mut genesis = genesis();
+    let token = genesis.alloc.get_mut(&address(USDC)).unwrap();
+    // Reads slots 7,000 to 0, and answers 0x5e11e2f00d5e.
+    token.code = hex::decode("611b585b8054506001900380600357655e11e2f00d5e5f5260205ff3")
+        .unwrap()
+        .into();
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis).await;
+    let pairs = [(address(WETH), address(USDC))];
+    let engine = QuoteEngine::new(chain.store.clone(), &pairs);
+    engine.update().unwrap();
+    let order = Order {
+        token_in: address(USDC),
+        token_out: address(WETH),
+        ..sell_weth(1_000_000_000)
+    };
+    let started = std::time::Instant::now();
+    let odd = engine.swap(&order);
+    assert!(matches!(
+        odd,
+        Err(ethrex_quote_engine::SwapError::OddToken(_))
+    ));
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+/// The vault's rate moves with time, so it is tried again in each block, but not within one:
+/// anybody can name tokens that do not exist, and that must not change what there is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn looking_up_nothing_leaves_the_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), probe_genesis(&probe_file())).await;
+    let engine = QuoteEngine::for_any_token(chain.store.clone(), &[(address(DAI), address(SDAI))]);
+    engine.update().unwrap();
+    let before = engine.snapshot().unwrap();
+    assert!(before.pools.iter().any(|pool| pool.kind == Kind::Vault));
+    engine
+        .follow_tokens(Address::repeat_byte(0x91), address(WETH))
+        .unwrap();
+    assert!(Arc::ptr_eq(&before, &engine.snapshot().unwrap()));
+}
+
+/// Transactions that run for somebody's question do not keep others from the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn others_need_not_wait_for_transactions_that_run_ahead() {
+    const BUSY: &str = "00000000000000000000000000000000000b0577";
+    let mut genesis = genesis();
+    // Loops until the gas is gone.
+    let busy = GenesisAccount {
+        code: hex::decode("5b5f56").unwrap().into(),
+        storage: BTreeMap::new(),
+        balance: U256::zero(),
+        nonce: 1,
+    };
+    genesis.alloc.insert(address(BUSY), busy);
+    genesis.gas_limit = 200_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis).await;
+    let engine = Arc::new(QuoteEngine::for_any_token(chain.store.clone(), &[]));
+    engine.update().unwrap();
+    let waiting: Vec<_> = (0..12)
+        .map(|nonce| chain.sign_with_gas(nonce, BUSY, "", 16_000_000))
+        .map(|transaction| MempoolTransaction::new(transaction, sender()))
+        .collect();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let runs = std::thread::spawn({
+        let (engine, done) = (Arc::clone(&engine), Arc::clone(&done));
+        move || {
+            let ahead = engine.after(waiting).map(|ahead| ahead.transactions);
+            done.store(true, Ordering::Release);
+            ahead
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    engine
+        .follow_tokens(Address::repeat_byte(0x91), address(WETH))
+        .unwrap();
+    assert!(!done.load(Ordering::Acquire), "waited for the transaction");
+    // All of them, or as many as the time was enough for.
+    let ran = runs.join().unwrap();
+    assert!(matches!(
+        ran,
+        Ok(12) | Err(ethrex_quote_engine::AheadError::TooLong)
+    ));
 }
 
 /// Keeps what is logged on one thread.

@@ -75,7 +75,12 @@ static ROUTER: LazyLock<(Address, (H256, Code))> = LazyLock::new(|| {
 /// Sends the test when the caller does not say who will send the swap.
 const SOMEONE: Address = H160(hex(b"00000000000000000000000000000000005e11e2"));
 /// The most a transaction may take.
-const GAS: u64 = POST_OSAKA_GAS_LIMIT_CAP;
+pub(crate) const GAS: u64 = POST_OSAKA_GAS_LIMIT_CAP;
+/// The most that a token may take to answer a question. A balance is a few reads.
+const ANSWER_GAS: u64 = 500_000;
+/// Slots that are tried for the one that an answer goes by. Anybody can write a token that reads
+/// thousands.
+const MOST_READ: usize = 32;
 /// What a swap takes whatever its route: the transaction, and moving the tokens in and out.
 /// Measured.
 pub const SWAP_GAS: u64 = 90_000;
@@ -235,6 +240,10 @@ impl QuoteEngine {
         let data = call(order, spare.min_out, to, deadline, &legs);
         // The first route may use up all it gets before it fails.
         let gas_limit = u64::from(most) + spare.gas_limit;
+        if gas_limit > GAS {
+            // No transaction may take that much.
+            return Ok(spare);
+        }
         let run = |changes| {
             let bench = Bench::after(self, &header, changes, ahead.time)?;
             let (token, amount) = (order.token_in, order.amount_in);
@@ -770,7 +779,7 @@ impl<'a> Bench<'a> {
         let tx = GenericTransaction {
             to: TxKind::Call(token),
             input: question,
-            gas: Some(GAS),
+            gas: Some(ANSWER_GAS),
             ..Default::default()
         };
         // Whether the answer is what the slot holds.
@@ -800,6 +809,7 @@ impl<'a> Bench<'a> {
         let of_token = read.1.into_iter().filter(|(address, _)| *address == token);
         let slot = of_token
             .flat_map(|(_, slots)| slots)
+            .take(MOST_READ)
             .find(|slot| decides(*slot))
             .ok_or_else(odd)?;
         // Transactions that never land must not decide where to look later.
@@ -818,7 +828,7 @@ impl<'a> Bench<'a> {
         let tx = GenericTransaction {
             to: TxKind::Call(token),
             input,
-            gas: Some(GAS),
+            gas: Some(ANSWER_GAS),
             ..Default::default()
         };
         match vm.simulate_tx_from_generic(&tx, &self.next, ExecutionGasCap::Lifted) {
