@@ -27,7 +27,7 @@ members = [
   "crates/quote/engine",
   "crates/vm",
   "crates/vm/levm",
-  "crates/vm/levm/runner",
+  "tooling/runner",
   "crates/common/config",
   "tooling/history_validator",
   "tooling/partial",
@@ -49,7 +49,7 @@ members = [
 exclude = [
   "fuzz",
   "crates/guest-program-v2",
-  "crates/vm/levm/bench/revm_comparison",
+  "tooling/revm_comparison",
   "tooling/lab/builder",
   "tooling/lab/builder/integration",
   "tooling/zkevm_bench",
