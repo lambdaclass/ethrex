@@ -276,6 +276,12 @@ impl SyncManager {
             .bind_snap_slot_reserve_check(SnapSlotReserveCheck(Arc::new(move || {
                 bc_for_reserve.is_state_sync_active()
             })));
+        let bc_for_snap1 = blockchain.clone();
+        let _ = peer_handler
+            .peer_table
+            .bind_needs_snap1_check(SnapSlotReserveCheck(Arc::new(move || {
+                bc_for_snap1.state_sync_needs_trie_nodes()
+            })));
         // P1-2 + P2-1: Startup GC of any superseded live `snap1_flat_staging` directory left
         // behind by a crash right after canonical pivot activation completed (before
         // `destroy_async` renamed it), independent of whether the operator restarted in

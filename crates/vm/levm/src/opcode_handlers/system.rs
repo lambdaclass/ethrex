@@ -1841,6 +1841,7 @@ impl<'a> VM<'a> {
                         cost,
                         self.vm.substate.refunded_gas,
                         Some("precompile panic"),
+                        true,
                     );
                 }
                 rollback_res.and(refund_res)

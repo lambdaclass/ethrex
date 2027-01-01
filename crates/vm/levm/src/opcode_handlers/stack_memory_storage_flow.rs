@@ -1202,7 +1202,7 @@ fn jump(vm: &mut VM<'_>, target: usize, parent_gas_cost: u64) -> Result<(), VMEr
                 // post-step hook patches the error onto it.
                 let refund = vm.substate.refunded_gas;
                 vm.opcode_tracer
-                    .finalize_step(parent_gas_cost, refund, None);
+                    .finalize_step(parent_gas_cost, refund, None, false);
                 if vm.opcode_tracer.synthesize_faulting_step(synth) {
                     vm.opcode_tracer.last_opcode_gas_cost = Some(gas_cost::JUMPDEST);
                 }

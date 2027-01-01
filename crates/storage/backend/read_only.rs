@@ -117,6 +117,25 @@ impl StorageReadView for ReadOnlyReadView {
             .inline_merkle_v2_hashed_proof(state_root, account_hash, slot_hashes)
     }
 
+    fn visit_inline_merkle_v2_accounts_from(
+        &self,
+        first: ethrex_common::H256,
+        visit: &mut dyn FnMut(ethrex_common::H256, ethrex_common::types::AccountState) -> bool,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .visit_inline_merkle_v2_accounts_from(first, visit)
+    }
+
+    fn visit_inline_merkle_v2_storage_from(
+        &self,
+        account_hash: ethrex_common::H256,
+        first: ethrex_common::H256,
+        visit: &mut dyn FnMut(ethrex_common::H256, ethrex_common::U256) -> bool,
+    ) -> Result<bool, StoreError> {
+        self.inner
+            .visit_inline_merkle_v2_storage_from(account_hash, first, visit)
+    }
+
     fn supports_ira_read_arena(&self) -> bool {
         self.inner.supports_ira_read_arena()
     }

@@ -17,9 +17,9 @@ use ethrex_p2p::snap::{
     MAX_SERVE_LOOKUPS, SnapError, process_account_range_request, process_byte_codes_request,
     process_storage_ranges_request, process_trie_nodes_request,
 };
-use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode, error::RLPDecodeError};
+use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::{EngineType, Store};
-use ethrex_trie::{EMPTY_TRIE_HASH, Nibbles, TrieError, verify_range};
+use ethrex_trie::{EMPTY_TRIE_HASH, Nibbles, verify_range};
 
 use lazy_static::lazy_static;
 
@@ -1192,10 +1192,11 @@ async fn trie_nodes_bounds_lookup_count() -> Result<(), SnapError> {
     Ok(())
 }
 
-/// A path longer than the 64 nibbles of a key names no node. It is refused by its length, for a
-/// state node and for a storage node, before it is expanded into nibbles.
+/// A path longer than the 64 nibbles of a key names no node, so its answer is an empty node, as
+/// for any other path without one, and the nodes asked for with it are still served. Its length
+/// alone decides that, for a state node and for a storage node.
 #[tokio::test]
-async fn trie_node_paths_longer_than_a_key_are_refused() -> Result<(), SnapError> {
+async fn trie_node_paths_longer_than_a_key_have_no_node() -> Result<(), SnapError> {
     let tries = setup_deep_tries()?;
     // Every valid first byte of a compact path: even and odd, without and with the leaf flag.
     for flags in [0x00, 0x15, 0x20, 0x35] {
@@ -1208,21 +1209,14 @@ async fn trie_node_paths_longer_than_a_key_are_refused() -> Result<(), SnapError
             paths: vec![pathset],
             bytes: MAX_RESPONSE_BYTES,
         };
-        for pathset in [
-            vec![path.clone()],
-            vec![tries.account.clone(), path.clone()],
-        ] {
-            let result = process_trie_nodes_request(request(pathset), tries.store.clone()).await;
-            assert!(
-                matches!(
-                    result,
-                    Err(SnapError::Trie(TrieError::RLPDecode(
-                        RLPDecodeError::InvalidLength
-                    )))
-                ),
-                "{flags:#x}: {result:?}"
-            );
-        }
+        let pathset = vec![path.clone()];
+        let response = process_trie_nodes_request(request(pathset), tries.store.clone()).await?;
+        assert_eq!(response.nodes, [Bytes::new()], "{flags:#x}");
+        let storage_path = tries.storage_paths[0].clone();
+        let pathset = vec![tries.account.clone(), path.clone(), storage_path];
+        let response = process_trie_nodes_request(request(pathset), tries.store.clone()).await?;
+        let expected = [Bytes::new(), tries.storage_nodes[0].clone()];
+        assert_eq!(response.nodes, expected, "{flags:#x}");
         // As the account of a storage pathset it is no account.
         let pathset = vec![path, Bytes::new()];
         let response = process_trie_nodes_request(request(pathset), tries.store.clone()).await?;
