@@ -326,6 +326,30 @@ async fn nothing_is_sent_to_l1_with_local_only() {
     }
 }
 
+/// Its batches stay, also in a directory called `memory`, where only the chain is not on disk.
+#[tokio::test]
+async fn a_newer_database_is_refused_and_keeps_its_batches() {
+    let base = tempfile::tempdir().expect("temporary directory");
+    let version = ethrex_storage::ETHREXDB_STORE_SCHEMA_VERSION + 1;
+    let newer = format!("{{\"schema_version\":{version}}}");
+    for name in ["l2", "memory"] {
+        let dir = base.path().join(name);
+        std::fs::create_dir(&dir).expect("directory");
+        create_batches(&dir).await;
+        std::fs::write(dir.join("metadata.json"), &newer).expect("write");
+        for args in [
+            &["--local-only", "1"][..],
+            &[&DELETE_BLOCKS[..], &["1"]].concat(),
+        ] {
+            let output = revert_batch(&dir, args, &[]);
+            assert!(failed_with(&output, "newer ethrex"), "{name}: {output:?}");
+            assert_eq!(last_batch(&dir).await, Some(3), "{name}: {output:?}");
+        }
+        let kept = std::fs::read_to_string(dir.join("metadata.json")).expect("read");
+        assert_eq!(kept, newer);
+    }
+}
+
 #[tokio::test]
 async fn the_options_that_need_l1_are_not_ignored() {
     let dir = tempfile::tempdir().expect("temporary directory");

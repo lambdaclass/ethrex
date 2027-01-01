@@ -1,9 +1,9 @@
 # Deep-reorg partition scenario for ethrex
 #
 # Purpose:
-#   Drive a deep reorg by partitioning the network into two halves for ~200
-#   slots. The minority side (ethrex) builds a fork that diverges more than
-#   128 blocks from the majority chain; on heal, ethrex must accept the longer
+#   Drive a deep reorg by partitioning the network into two halves for ~100
+#   slots, which stays below the 128 blocks that ethrex can revert. The minority
+#   side (ethrex) builds its own fork; on heal, ethrex must accept the longer
 #   chain without returning TooDeepReorg.
 #
 # Prerequisites:

@@ -164,7 +164,7 @@ Node options:
           [env: ETHREX_PRECOMPUTE_WITNESSES=]
 
       --max-reorg-depth <MAX_REORG_DEPTH>
-          Optional operator override for the maximum reorg depth. Omit for finality-bounded cap. Set to 0 to disable deep reorgs entirely. Set to d to reject reorgs of depth > d.
+          Optional operator override for the maximum reorg depth. By default the node goes as far back as it can, usually 128 blocks; this can only lower that. Set to 0 to reject every reorg. Set to d to reject reorgs of depth > d.
           
           [env: ETHREX_MAX_REORG_DEPTH=]
 

@@ -1404,7 +1404,7 @@ mod tests {
                         let mut stale = self.stale.iter().map(|e| (e.1.clone(), e.2));
                         if let Some((tx, _)) = stale.find(|stale| is_asked(stale)) {
                             return Ok(json!(
-                                RpcTransaction::build(tx, Some(1), None, Some(0)).unwrap()
+                                RpcTransaction::build(tx, Some(1), None, None, Some(0)).unwrap()
                             ));
                         }
                         let index = self.transactions.iter().position(is_asked).unwrap();
@@ -1412,7 +1412,7 @@ mod tests {
                             return Err("unavailable");
                         }
                         let (tx, _) = self.transactions.get(index).unwrap().clone();
-                        json!(RpcTransaction::build(tx, Some(1), None, Some(0)).unwrap())
+                        json!(RpcTransaction::build(tx, Some(1), None, None, Some(0)).unwrap())
                     }
                     method => unreachable!("unexpected request: {method}"),
                 },

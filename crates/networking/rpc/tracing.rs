@@ -14,7 +14,7 @@ use ethrex_common::{
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_vm::tracing::OpcodeTracerConfig;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IntoDeserializer};
 use serde_json::{Value, value::RawValue};
 
 use crate::{
@@ -102,8 +102,12 @@ struct TraceCallConfig {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct TraceConfig {
-    #[serde(default)]
-    tracer: TracerType,
+    #[serde(default, deserialize_with = "tracer_name")]
+    tracer: Option<TracerType>,
+    /// The options of the opcode tracer when no tracer is named. Named tracers have theirs in
+    /// `tracer_config`.
+    #[serde(flatten)]
+    opcode_config: OpcodeTracerConfig,
     // This differs for each different tracer so we will parse it afterwards when we know the type
     #[serde(default)]
     tracer_config: Option<Value>,
@@ -114,6 +118,20 @@ struct TraceConfig {
 }
 
 impl TraceConfig {
+    /// The tracer to run: the named one, or the opcode tracer.
+    fn tracer(&self) -> TracerType {
+        self.tracer.unwrap_or(TracerType::OpcodeTracer)
+    }
+
+    /// The options of the opcode tracer, from `tracerConfig` if it was asked for by name.
+    fn opcode_tracer_config(&self) -> Result<OpcodeTracerConfig, RpcErr> {
+        Ok(match (self.tracer, &self.tracer_config) {
+            (None, _) => self.opcode_config.clone(),
+            (Some(_), Some(config)) => serde_json::from_value(config.clone())?,
+            (Some(_), None) => OpcodeTracerConfig::default(),
+        })
+    }
+
     /// Rejects caller-supplied `reexec` values above [`MAX_TRACE_REEXEC`] and clamps
     /// `timeout` to [`MAX_TRACE_TIMEOUT`].
     fn validate_and_clamp(&mut self) -> Result<(), RpcErr> {
@@ -143,24 +161,29 @@ impl TraceConfig {
     }
 }
 
-/// The tracer variant to use for a debug trace request.
-///
-/// **Divergence from geth**: geth's default (when no `tracer` field is provided) is the
-/// per-opcode tracer. ethrex keeps `CallTracer` as the default for compatibility with
-/// Blockscout-style clients that rely on the no-tracer-specified → callTracer behaviour.
-#[derive(Default, Deserialize)]
+/// Parses a tracer's name. No name, `null` or an empty one is `None`.
+fn tracer_name<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<TracerType>, D::Error> {
+    let name = Option::<String>::deserialize(deserializer)?.filter(|name| !name.is_empty());
+    name.map(|name| TracerType::deserialize(name.into_deserializer()))
+        .transpose()
+}
+
+/// The tracers a debug trace request can name. Without a name it gets the opcode tracer, as
+/// execution-apis asks for and geth does.
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 // The wire-format names (`callTracer`, `prestateTracer`, `opcodeTracer`) are
 // fixed by client convention; variants must keep the `Tracer` suffix to
 // serialize correctly via `rename_all = "camelCase"`.
 #[allow(clippy::enum_variant_names)]
 enum TracerType {
-    #[default]
     CallTracer,
     PrestateTracer,
     /// Per-opcode tracer emitting EIP-3155 step content under the de-facto
     /// `structLogger` wrapper shape (`{failed, gas, returnValue, structLogs}`).
-    /// Selected via `"tracer": "opcodeTracer"`.
+    /// Selected by naming no tracer, or as `"opcodeTracer"`, a name only ethrex has.
     OpcodeTracer,
 }
 
@@ -220,7 +243,7 @@ impl RpcHandler for TraceTransactionRequest {
             return Err(RpcErr::BadParams("Expected 1 or 2 params".to_owned()));
         };
         let mut trace_config: TraceConfig = if params.len() == 2 {
-            serde_json::from_str(params[1].get())?
+            serde_json::from_str::<Option<_>>(params[1].get())?.unwrap_or_default()
         } else {
             TraceConfig::default()
         };
@@ -238,7 +261,7 @@ impl RpcHandler for TraceTransactionRequest {
     ) -> Result<serde_json::Value, crate::utils::RpcErr> {
         let reexec = self.trace_config.effective_reexec();
         let timeout = self.trace_config.effective_timeout();
-        match self.trace_config.tracer {
+        match self.trace_config.tracer() {
             TracerType::CallTracer => {
                 // Parse tracer config now that we know the type
                 let config = if let Some(value) = &self.trace_config.tracer_config {
@@ -292,13 +315,7 @@ impl RpcHandler for TraceTransactionRequest {
                 }
             }
             TracerType::OpcodeTracer => {
-                let cfg: OpcodeTracerConfig = self
-                    .trace_config
-                    .tracer_config
-                    .as_ref()
-                    .map(|v| serde_json::from_value(v.clone()))
-                    .transpose()?
-                    .unwrap_or_default();
+                let cfg = self.trace_config.opcode_tracer_config()?;
                 let emit = StructLoggerEmit {
                     mem_size: cfg.enable_memory,
                     return_data: cfg.enable_return_data,
@@ -475,7 +492,7 @@ impl RpcHandler for TraceBlockByNumberRequest {
             return Err(RpcErr::BadParams("Expected 1 or 2 params".to_owned()));
         };
         let mut trace_config: TraceConfig = if params.len() == 2 {
-            serde_json::from_str(params[1].get())?
+            serde_json::from_str::<Option<_>>(params[1].get())?.unwrap_or_default()
         } else {
             TraceConfig::default()
         };
@@ -544,7 +561,7 @@ impl RpcHandler for TraceBlockByHashRequest {
             return Err(RpcErr::BadParams("Expected 1 or 2 params".to_owned()));
         };
         let mut trace_config: TraceConfig = if params.len() == 2 {
-            serde_json::from_str(params[1].get())?
+            serde_json::from_str::<Option<_>>(params[1].get())?.unwrap_or_default()
         } else {
             TraceConfig::default()
         };
@@ -715,7 +732,7 @@ impl BlockTracer {
 
     /// The tracer `trace_config` selects, rejecting a configuration it cannot take.
     fn from_config(trace_config: &TraceConfig) -> Result<Self, RpcErr> {
-        Ok(match trace_config.tracer {
+        Ok(match trace_config.tracer() {
             TracerType::CallTracer => BlockTracer::Call(match &trace_config.tracer_config {
                 Some(value) => serde_json::from_value(value.clone())?,
                 None => CallTracerConfig::default(),
@@ -728,14 +745,7 @@ impl BlockTracer {
                 config.validate()?;
                 BlockTracer::Prestate(config)
             }
-            TracerType::OpcodeTracer => BlockTracer::Opcode(
-                trace_config
-                    .tracer_config
-                    .as_ref()
-                    .map(|value| serde_json::from_value(value.clone()))
-                    .transpose()?
-                    .unwrap_or_default(),
-            ),
+            TracerType::OpcodeTracer => BlockTracer::Opcode(trace_config.opcode_tracer_config()?),
         })
     }
 }
@@ -1360,7 +1370,7 @@ impl RpcHandler for TraceCallRequest {
             ));
         }
 
-        match self.trace_config.base.tracer {
+        match self.trace_config.base.tracer() {
             TracerType::CallTracer => {
                 // Parse tracer config now that we know the type
                 let config = if let Some(value) = &self.trace_config.base.tracer_config {
@@ -1419,14 +1429,7 @@ impl RpcHandler for TraceCallRequest {
                 }
             }
             TracerType::OpcodeTracer => {
-                let cfg: OpcodeTracerConfig = self
-                    .trace_config
-                    .base
-                    .tracer_config
-                    .as_ref()
-                    .map(|v| serde_json::from_value(v.clone()))
-                    .transpose()?
-                    .unwrap_or_default();
+                let cfg = self.trace_config.base.opcode_tracer_config()?;
                 let emit = StructLoggerEmit {
                     mem_size: cfg.enable_memory,
                     return_data: cfg.enable_return_data,
@@ -1476,6 +1479,68 @@ mod tests {
     use ethrex_storage::{EngineType, Store};
     use secp256k1::SecretKey;
     use serde_json::json;
+
+    /// Without a tracer the opcode tracer SHALL run, with the options that execution-apis has at
+    /// the top level. A named tracer SHALL get its options from `tracerConfig` alone.
+    #[test]
+    fn no_tracer_means_the_opcode_tracer() {
+        let parse = |config: Value| serde_json::from_value::<TraceConfig>(config);
+        let options = json!({"enableMemory": true, "disableStack": true, "disableStorage": true,
+            "enableReturnData": true, "limit": 7});
+        for name in [None, Some(Value::Null), Some(json!(""))] {
+            let mut config = options.clone();
+            if let Some(name) = name {
+                config["tracer"] = name;
+            }
+            // It belongs to a named tracer, so it changes nothing here.
+            config["tracerConfig"] = json!({"onlyTopCall": true, "limit": 1});
+            let config = parse(config).unwrap();
+            assert!(matches!(config.tracer(), TracerType::OpcodeTracer));
+            let config = config.opcode_tracer_config().unwrap();
+            assert!(config.enable_memory && config.disable_stack && config.disable_storage);
+            assert!(config.enable_return_data);
+            assert_eq!(config.limit, 7);
+        }
+        let default = parse(json!({})).unwrap();
+        assert!(matches!(default.tracer(), TracerType::OpcodeTracer));
+        assert!(!default.opcode_tracer_config().unwrap().enable_memory);
+
+        let named = json!({"tracer": "opcodeTracer", "tracerConfig": {"limit": 3}, "limit": 7});
+        assert_eq!(
+            parse(named).unwrap().opcode_tracer_config().unwrap().limit,
+            3
+        );
+        for config in [None, Some(Value::Null), Some(json!({}))] {
+            let mut named = options.clone();
+            named["tracer"] = json!("opcodeTracer");
+            if let Some(config) = config {
+                named["tracerConfig"] = config;
+            }
+            let config = parse(named).unwrap().opcode_tracer_config().unwrap();
+            assert!(!config.enable_memory && !config.disable_stack && config.limit == 0);
+        }
+        let call = parse(json!({"tracer": "callTracer", "enableMemory": true})).unwrap();
+        assert!(matches!(call.tracer(), TracerType::CallTracer));
+        assert!(parse(json!({"tracer": "noSuchTracer"})).is_err());
+
+        // No config, and one that is null, are the same.
+        let null = crate::test_utils::raw_params(&Some(vec![json!(H256::zero()), Value::Null]));
+        let config = TraceTransactionRequest::parse(&null).unwrap().trace_config;
+        assert!(matches!(config.tracer(), TracerType::OpcodeTracer));
+        let config = TraceBlockByHashRequest::parse(&null).unwrap().trace_config;
+        assert!(matches!(config.tracer(), TracerType::OpcodeTracer));
+        let null = crate::test_utils::raw_params(&Some(vec![json!("0x1"), Value::Null]));
+        let config = TraceBlockByNumberRequest::parse(&null)
+            .unwrap()
+            .trace_config;
+        assert!(matches!(config.tracer(), TracerType::OpcodeTracer));
+
+        // `debug_traceCall` takes the same options next to its own.
+        let call: TraceCallConfig =
+            serde_json::from_value(json!({"enableMemory": true, "txIndex": "0x2"})).unwrap();
+        assert!(call.base.opcode_tracer_config().unwrap().enable_memory);
+        assert_eq!(call.tx_index, Some(2));
+    }
 
     const CHAIN_ID: u64 = 9;
     /// With 64 bytes of calldata `SSTORE(calldata[0..32], calldata[32..64])`, otherwise
@@ -1663,7 +1728,7 @@ mod tests {
         let (store, first) = store().await;
         let context = context_without_p2p(store);
         let configs = [
-            json!({}),
+            json!({"tracer": "callTracer"}),
             json!({"tracer": "callTracer", "tracerConfig": {"withLog": true}}),
             json!({"tracer": "prestateTracer"}),
             json!({"tracer": "prestateTracer", "tracerConfig": {"diffMode": true}}),
@@ -1721,7 +1786,7 @@ mod tests {
         let context = context_without_p2p(store);
         let timeout = request(
             "debug_traceBlockByNumber",
-            json!(["0x2", {"timeout": "1ns"}]),
+            json!(["0x2", {"tracer": "callTracer", "timeout": "1ns"}]),
         );
         let error = dispatch_public_request(&timeout, &context)
             .await
@@ -1730,10 +1795,16 @@ mod tests {
             matches!(&error, RpcErr::Internal(message) if message == TRACING_TIMEOUT),
             "{error:?}"
         );
-        let no_reexec = request("debug_traceBlockByNumber", json!(["0x2", {"reexec": 0}]));
+        let no_reexec = request(
+            "debug_traceBlockByNumber",
+            json!(["0x2", {"tracer": "callTracer", "reexec": 0}]),
+        );
         assert!(dispatch_public_request(&no_reexec, &context).await.is_err());
 
-        let req = request("debug_traceBlockByNumber", json!(["0x2", {}]));
+        let req = request(
+            "debug_traceBlockByNumber",
+            json!(["0x2", {"tracer": "callTracer"}]),
+        );
         let RpcOutput::Raw(raw) = dispatch_public_request(&req, &context).await.unwrap() else {
             panic!("expected a serialized result");
         };
@@ -1801,7 +1872,7 @@ mod tests {
         let context = context_without_p2p(store.clone());
         let req = request(
             "debug_traceBlockByHash",
-            json!([format!("{:#x}", third.hash()), {}]),
+            json!([format!("{:#x}", third.hash()), {"tracer": "callTracer"}]),
         );
         let Ok(RpcOutput::Raw(raw)) = dispatch_public_request(&req, &context).await else {
             panic!("expected a serialized result");
@@ -1908,7 +1979,7 @@ mod tests {
         let (store, first) = store().await;
         let context = context_without_p2p(store);
         let configs = [
-            json!({}),
+            json!({"tracer": "callTracer"}),
             json!({"tracer": "callTracer", "tracerConfig": {"onlyTopCall": true}}),
             json!({"tracer": "callTracer", "tracerConfig": {"withLog": true}}),
             json!({"tracer": "prestateTracer"}),
@@ -1979,7 +2050,7 @@ mod tests {
     /// last one rejected.
     fn tracer_configs() -> Vec<Value> {
         vec![
-            json!({}),
+            json!({"tracer": "callTracer"}),
             json!({"tracer": "callTracer", "tracerConfig": {"withLog": true}}),
             json!({"tracer": "callTracer", "tracerConfig": {"onlyTopCall": true, "withLog": true}}),
             json!({"tracer": "prestateTracer"}),
@@ -2289,10 +2360,10 @@ mod tests {
         assert_eq!(keys.len(), configs.len() * hashes.len());
 
         // A timed-out trace is not kept; one that completes is.
-        let key = key_of(second.hash(), looping, &json!({}));
+        let key = key_of(second.hash(), looping, &json!({"tracer": "callTracer"}));
         let timed_out = request(
             "debug_traceTransaction",
-            json!([format!("{looping:#x}"), {"timeout": "1ns"}]),
+            json!([format!("{looping:#x}"), {"tracer": "callTracer", "timeout": "1ns"}]),
         );
         assert!(dispatch_public_request(&timed_out, &context).await.is_err());
         assert!(
@@ -2303,7 +2374,7 @@ mod tests {
         );
         let traced = request(
             "debug_traceTransaction",
-            json!([format!("{looping:#x}"), {}]),
+            json!([format!("{looping:#x}"), {"tracer": "callTracer"}]),
         );
         let Ok(RpcOutput::Raw(raw)) = dispatch_public_request(&traced, &context).await else {
             panic!("expected a serialized result");
