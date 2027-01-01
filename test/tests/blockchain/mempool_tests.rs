@@ -3632,3 +3632,68 @@ fn add_transaction_no_broadcast_marks_tx_as_private_for_p2p_filters() {
     // Hashes that were never in the pool are also not private.
     assert!(!mempool.is_private(H256::random()).unwrap());
 }
+
+// ---------------------------------------------------------------------------
+// Blob transaction admission order
+// ---------------------------------------------------------------------------
+
+/// A blob tx signed by `signer` whose bundle has correct commitments and versioned
+/// hashes but a proof that does not open its commitment, so only C-KZG proof
+/// verification rejects it.
+async fn blob_tx_with_wrong_proof(
+    signer: &ethrex_l2_rpc::signer::Signer,
+    chain_id: u64,
+) -> (EIP4844Transaction, BlobsBundle) {
+    use ethrex_l2_rpc::signer::Signable;
+
+    // Every 32-byte field element stays below the BLS12-381 modulus.
+    let mut blob = [0u8; BYTES_PER_BLOB];
+    for i in 0..4096usize {
+        blob[i * 32 + 31] = i as u8;
+    }
+    let mut bundle = BlobsBundle::create_from_blobs(&vec![blob], None).expect("blob bundle");
+    // The commitment is a valid G1 point, but not the proof of this blob.
+    bundle.proofs[0] = bundle.commitments[0];
+
+    let mut tx = EIP4844Transaction {
+        chain_id,
+        nonce: 0,
+        max_priority_fee_per_gas: U256::from(1u64),
+        max_fee_per_gas: U256::from(10_000_000_000u64),
+        gas: 21_000,
+        to: Address::from_low_u64_be(0xabcd),
+        max_fee_per_blob_gas: U256::from(1_000_000_000u64),
+        blob_versioned_hashes: vec![kzg_commitment_to_versioned_hash(&bundle.commitments[0])],
+        ..Default::default()
+    };
+    tx.sign_inplace(signer).await.expect("sign blob tx");
+    (tx, bundle)
+}
+
+#[tokio::test]
+async fn blob_tx_failing_sender_checks_is_rejected_before_kzg_verification() {
+    use ethrex_l2_rpc::signer::{LocalSigner, Signer};
+    use secp256k1::SecretKey;
+
+    let funded = LocalSigner::new(SecretKey::from_slice(&[0x22; 32]).unwrap());
+    let (store, chain_id) = setup_funded_store(funded.address).await;
+    let blockchain = Blockchain::default_with_store(store);
+
+    // A sender with no balance is rejected by the balance check: the wrong proof
+    // is never verified.
+    let unfunded: Signer = LocalSigner::new(SecretKey::from_slice(&[0x11; 32]).unwrap()).into();
+    let (tx, bundle) = blob_tx_with_wrong_proof(&unfunded, chain_id).await;
+    let result = blockchain.add_blob_transaction_to_pool(tx, bundle).await;
+    assert!(
+        matches!(result, Err(MempoolError::NotEnoughBalance)),
+        "expected NotEnoughBalance, got {result:?}"
+    );
+
+    // A funded sender passes those checks, and the wrong proof is still rejected.
+    let (tx, bundle) = blob_tx_with_wrong_proof(&funded.into(), chain_id).await;
+    let result = blockchain.add_blob_transaction_to_pool(tx, bundle).await;
+    assert!(
+        matches!(result, Err(MempoolError::BlobsBundleError(_))),
+        "expected BlobsBundleError, got {result:?}"
+    );
+}

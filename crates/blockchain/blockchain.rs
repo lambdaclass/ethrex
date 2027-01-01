@@ -11308,45 +11308,24 @@ impl Blockchain {
         }
 
         // Validate blobs bundle after checking if it's already added.
-        // Run cheap structural checks inline, then offload synchronous C-KZG proof verification
-        // (which can take 30–130 ms on Fulu/Osaka 128-cell proofs) to `spawn_blocking` under a
-        // bounded concurrency semaphore so Tokio workers never stall Auth-RPC or P2P tasks and a
-        // burst of blob txs cannot saturate all CPU cores.
-        let blobs_bundle = if let Transaction::EIP4844Transaction(transaction) = &transaction {
+        // Run cheap structural checks inline first. The C-KZG proof verification runs last, once
+        // the sender, nonce and balance checks have passed, so a transaction that fails them never
+        // takes a verification slot.
+        let verify_kzg = if let Transaction::EIP4844Transaction(transaction) = &transaction {
             // eth/72 elided bundles carry commitments + cell proofs but no blobs;
             // full KZG verification is deferred until cells are fetched via GetCells.
             if blobs_bundle.blobs.is_empty() && !blobs_bundle.commitments.is_empty() {
                 blobs_bundle.validate_elided(transaction, fork)?;
-                blobs_bundle
+                false
             } else {
                 blobs_bundle.validate_cheap(transaction, fork)?;
-                kzg_verify_limiter()
-                    .run_blocking(move || {
-                        blobs_bundle.verify_kzg_proofs()?;
-                        Ok::<_, ethrex_common::types::BlobsBundleError>(blobs_bundle)
-                    })
-                    .await
-                    .map_err(|err| match err {
-                        KzgVerifyRunError::Acquire(KzgVerifyAcquireError::Overloaded)
-                        | KzgVerifyRunError::SpawnFailed => MempoolError::KzgVerificationOverloaded,
-                        other => MempoolError::StoreError(StoreError::Custom(other.to_string())),
-                    })??
+                true
             }
         } else {
-            blobs_bundle
+            false
         };
 
         let sender = transaction.sender(&NativeCrypto)?;
-
-        // Re-check for a concurrent duplicate that landed while KZG verification was
-        // running off-thread, before `validate_transaction` counts the pooled copy
-        // against the sender's cumulative balance.
-        if self.mempool.contains_tx(hash)? {
-            if !broadcast {
-                warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
-            }
-            return Ok(hash);
-        }
 
         // Validate transaction. The returned `sender_admission` carries the
         // per-sender gate inputs, re-checked atomically inside `add_blob_transaction`,
@@ -11367,6 +11346,35 @@ impl Blockchain {
                 return Err(err);
             }
         };
+
+        // Offload synchronous C-KZG proof verification (which can take 30–130 ms on Fulu/Osaka
+        // 128-cell proofs) to `spawn_blocking` under a bounded concurrency semaphore so Tokio
+        // workers never stall Auth-RPC or P2P tasks and a burst of blob txs cannot saturate all
+        // CPU cores.
+        let blobs_bundle = if verify_kzg {
+            kzg_verify_limiter()
+                .run_blocking(move || {
+                    blobs_bundle.verify_kzg_proofs()?;
+                    Ok::<_, ethrex_common::types::BlobsBundleError>(blobs_bundle)
+                })
+                .await
+                .map_err(|err| match err {
+                    KzgVerifyRunError::Acquire(KzgVerifyAcquireError::Overloaded)
+                    | KzgVerifyRunError::SpawnFailed => MempoolError::KzgVerificationOverloaded,
+                    other => MempoolError::StoreError(StoreError::Custom(other.to_string())),
+                })??
+        } else {
+            blobs_bundle
+        };
+
+        // Re-check for a concurrent duplicate that landed while KZG verification was
+        // running off-thread.
+        if self.mempool.contains_tx(hash)? {
+            if !broadcast {
+                warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
+            }
+            return Ok(hash);
+        }
 
         let signer_promotion = transaction.prepare_global_signer_cache_promotion(&NativeCrypto);
         let mempool_tx = MempoolTransaction::new(transaction, sender);
