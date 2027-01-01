@@ -22,6 +22,9 @@ pub(crate) struct CallTracerCheckpoint {
     next_log_index: u64,
 }
 
+/// Default cap on the bytes a [`LevmCallTracer`] keeps for one transaction.
+pub const DEFAULT_MAX_TRACE_BYTES: usize = 256 * 1024 * 1024;
+
 /// Geth's callTracer (https://geth.ethereum.org/docs/developers/evm-tracing/built-in-tracers)
 /// Use `LevmCallTracer::disabled()` when tracing is not wanted.
 #[derive(Debug, Default)]
@@ -37,6 +40,10 @@ pub struct LevmCallTracer {
     /// Next block-absolute log index to assign (geth's `log.Index`). Seeded with the
     /// count of logs emitted by preceding txs in the block and bumped on each log.
     pub next_log_index: u64,
+    /// Bytes of frames, inputs, outputs and logs kept so far.
+    pub retained_bytes: usize,
+    /// Tracing fails once `retained_bytes` would pass this cap.
+    pub max_retained_bytes: usize,
 }
 
 impl LevmCallTracer {
@@ -50,6 +57,8 @@ impl LevmCallTracer {
             with_log,
             active: true,
             next_log_index: log_index_base,
+            retained_bytes: 0,
+            max_retained_bytes: DEFAULT_MAX_TRACE_BYTES,
         }
     }
 
@@ -98,6 +107,7 @@ impl LevmCallTracer {
             Some(value)
         };
 
+        self.retain(size_of::<CallTraceFrame>().saturating_add(input.len()))?;
         let callframe = CallTraceFrame {
             call_type,
             from,
@@ -121,6 +131,7 @@ impl LevmCallTracer {
         error: Option<String>,
         revert_reason: Option<String>,
     ) -> Result<(), InternalError> {
+        self.retain(output.len())?;
         let callframe = self.callframes.last_mut().ok_or(InternalError::CallFrame)?;
         process_output(callframe, gas_used, output, error, revert_reason);
 
@@ -248,6 +259,12 @@ impl LevmCallTracer {
     #[cold]
     #[inline(never)]
     fn log_slow(&mut self, log: &Log) -> Result<(), InternalError> {
+        let topics_len = log.topics.len().saturating_mul(32);
+        self.retain(
+            size_of::<CallLog>()
+                .saturating_add(topics_len)
+                .saturating_add(log.data.len()),
+        )?;
         let callframe = self.current_callframe_mut()?;
 
         let log = CallLog {
@@ -299,6 +316,17 @@ impl LevmCallTracer {
             parent.logs.truncate(checkpoint.parent_logs_len);
         }
         self.next_log_index = checkpoint.next_log_index;
+    }
+
+    /// Charges `bytes` to the retained-data budget, failing once it is exceeded.
+    fn retain(&mut self, bytes: usize) -> Result<(), InternalError> {
+        self.retained_bytes = self.retained_bytes.saturating_add(bytes);
+        if self.retained_bytes > self.max_retained_bytes {
+            return Err(InternalError::msg(
+                "callTracer exceeded its limit on retained trace data",
+            ));
+        }
+        Ok(())
     }
 
     fn current_callframe_mut(&mut self) -> Result<&mut CallTraceFrame, InternalError> {
@@ -461,5 +489,42 @@ impl<'a> VM<'a> {
             .callframes
             .pop()
             .ok_or(InternalError::CallFrame.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enter(tracer: &mut LevmCallTracer, input: &[u8]) -> Result<(), VMError> {
+        let input = CallData::Owned(Bytes::copy_from_slice(input));
+        let (zero, value) = (Address::zero(), U256::zero());
+        tracer.enter(CallType::CALL, zero, zero, value, 0, &input)
+    }
+
+    /// A trace whose frames together keep more input than the budget SHALL fail instead of
+    /// growing without bound.
+    #[test]
+    fn many_large_frames_exceed_the_trace_budget() {
+        let mut tracer = LevmCallTracer::new(false, false, 0);
+        tracer.max_retained_bytes = 8 * 1024 * 1024;
+        let input = vec![0u8; 1024 * 1024];
+        enter(&mut tracer, &[]).unwrap();
+        let result: Result<(), VMError> = (0..16).try_for_each(|_| {
+            enter(&mut tracer, &input)?;
+            Ok(tracer.exit(0, Bytes::new(), None, None)?)
+        });
+        assert!(result.is_err(), "kept {} bytes", tracer.retained_bytes);
+        assert!(tracer.callframes.first().unwrap().calls.len() < 8);
+    }
+
+    /// Output kept by a frame SHALL count toward the same budget as its input.
+    #[test]
+    fn large_output_exceeds_the_trace_budget() {
+        let mut tracer = LevmCallTracer::new(false, false, 0);
+        tracer.max_retained_bytes = 1024 * 1024;
+        enter(&mut tracer, &[]).unwrap();
+        let output = Bytes::from(vec![0u8; 2 * 1024 * 1024]);
+        assert!(tracer.exit(0, output, None, None).is_err());
     }
 }
