@@ -4,7 +4,7 @@
 //! database keeps next to the accounts and slots.
 use super::{
     BadSnapshot, Sidecar, Target,
-    arrivals::{Arrivals, ArrivingPages},
+    arrivals::{Arrivals, ArrivingPages, Part},
     bad, check_history_unless, check_logs,
     pool::Pool,
 };
@@ -98,7 +98,8 @@ fn prepare(dir: &Path, files: &[Sidecar], has_index: bool) -> Result<()> {
 }
 
 /// Make the index of the bytecode file, which a snapshot does not have. The file itself must stay as it was
-/// signed. Opening it to save an index would cut off what a crash left at its end, so that is refused first.
+/// signed. Opening it to save an index would cut off what a crash left at its end. This only reads it, and
+/// refuses one that is not in order up to its last byte.
 fn index_code(dir: &Path) -> Result<()> {
     let path = dir.join(ETHREXDB_CODE_FILENAME);
     let len = match fs::symlink_metadata(&path) {
@@ -109,16 +110,9 @@ fn index_code(dir: &Path) -> Result<()> {
     if len == 0 {
         return Ok(());
     }
-    let found = CodeSlab::open_read_only(&path, 0).context(UNSURE)?.stats();
+    let found = CodeSlab::build_index(&path).context(UNSURE)?;
     ensure!(
-        found.truncated_tail_bytes == 0 && found.data_bytes == len,
-        "the bytecode file does not end with a whole record. {UNSURE}"
-    );
-    let slab = CodeSlab::open_or_create(&path, 0).context(UNSURE)?;
-    slab.sync_and_save_index().context(UNSURE)?;
-    drop(slab);
-    ensure!(
-        fs::symlink_metadata(&path)?.len() == len,
+        found.bytes_verified == len && fs::symlink_metadata(&path)?.len() == len,
         "making its index has changed the bytecode file"
     );
     Ok(())
@@ -185,18 +179,23 @@ pub(super) fn check_early(
             let pages = ArrivingPages::open(&path, bytes, arrivals, pool.clone())?;
             check_state(Arc::new(pages), pool.as_ref(), target, arrivals.stopped())
         });
-        let history = scope.spawn(|| {
-            arrivals.wait_for_others(ETHREXDB_STATE_FILENAME)?;
+        let code = scope.spawn(move || {
+            arrivals.wait_for_all(&[Part::Code])?;
             // Without its index, everyone who opens the bytecode reads all of it first.
             timed("indexed bytecode", || index_code(dir))?;
             // Whoever waits for this may have given up.
             let _ = indexed.send(());
+            anyhow::Ok(())
+        });
+        let history = scope.spawn(|| {
+            arrivals.wait_for_all(&[Part::History])?;
             std::thread::scope(|scope| {
                 let files = scope.spawn(|| {
                     timed("checked history files", || {
                         verify_pure_rust_history_unless(dir, arrivals.stopped()).context(UNSURE)
                     })
                 });
+                code.join().map_err(|_| anyhow!("a check crashed"))??;
                 let blocks = timed("checked canonical headers, bodies and code slab", || {
                     let durable = (target.header.number, target.hash);
                     let slab = dir.join(ETHREXDB_CODE_FILENAME);

@@ -29,7 +29,7 @@ All checks refer to one block `B`, the snapshot block or the pivot.
    word of a publisher or a peer does not count.
 2. **State.** The state root is recomputed from accounts and slots alone and equals the one in the
    header. Every stored Merkle hash equals the recomputed one. A clone does this for `B` while it
-   downloads. If that has not ended when the files are complete, and after a snap sync, it happens in the
+   downloads, and ends only then. After a snap sync it happens in the
    background, for the newest state on disk, which was executed on that of `B`. That says as much about
    the state in use: its root is the one in the header of its own canonical block.
    The code is `ethrex_storage::state_walk`, the same as in a clone. The storage engine also has rules for where

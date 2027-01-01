@@ -204,24 +204,27 @@ With `--trusted-key` the client
    statement. Other failures of these checks can have local causes, so the download is kept,
 7. writes its own node record, syncs all files and renames the directory into place.
 
-Steps 4 and 5 begin while the files are still being downloaded. The history and the bytecode come first,
-and the state after them. A check that needs a chunk waits until it has arrived, and the download fetches
-that chunk next. Chunks of the history are written by then. Those of the state can still be in memory. Nothing
+Steps 4 and 5 begin while the files are still being downloaded. A check that needs a chunk waits until it has
+arrived, and the download fetches that chunk next. The check of the state asks for chunks all the time, while those
+of the bytecode and the history begin when their files are complete. So a third of the workers fetch these files
+first, the bytecode before the history, whatever the state needs. They are about a quarter of a Mainnet snapshot,
+so they are complete well before the state. Chunks of the history are written by then. Those of the state can still be in memory. Nothing
 is written that does not have the hash in the manifest. The bytecode that accounts have is collected on the way
 through the state.
 
-The client also makes the index of the bytecode file while the state is downloaded. Without it, everyone who opens
-the database reads the whole file first. This does not change the file: one that ends in the middle of a record is
-refused.
+The client also makes the index of the bytecode file as soon as that is complete. Without it, everyone who opens
+the database reads the whole file first. It takes one pass over the file, which is only read: several threads check
+the length, the checksum and the hash of every record, and the last one has to end where the file does. Otherwise the
+file is refused.
 
 If a check fails, it is done once more on the complete files. That is the same check, not a weaker one. The
 node's verification gate and `check-db --deep` use the same code for the state, `ethrex_storage::state_walk`, but the
 gate checks the use of pages by itself, since a running node changes it.
 
-`ethrex clone download` waits for all of them. A node that starts with `--syncmode auto` does not: it
-stops what is still running once the files are complete, belong to the trusted block, have a replay tail
-that it can execute, and are synced to disk. Then it does the rest behind the [verification
-gate](./verification_gate.md).
+`ethrex clone download` waits for all of them. A node that starts with `--syncmode auto` always waits for the check of
+the state, as it executes nothing on a state that was not checked. Once the files are also complete, belong to the
+trusted block, have a replay tail that it can execute, and are synced to disk, it gives the other checks 30
+more seconds. What is not done then it does behind the [verification gate](./verification_gate.md).
 
 `--deep-verify` also decodes everything stored next to the accounts and slots and checks its
 structure. It takes several minutes more.

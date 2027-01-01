@@ -76,6 +76,8 @@ pub(super) struct Pool {
     /// Complete chunks that are not checked and written yet.
     ready: Mutex<VecDeque<(usize, Vec<u8>)>>,
     held: AtomicU64,
+    /// The most that was ever held.
+    most: AtomicU64,
     limit: u64,
     /// So many chunks at the start of the file are always fetched with their hashes. Everyone needs the root
     /// pages there first, also those who only read what is complete.
@@ -154,6 +156,7 @@ impl Pool {
             chunks: (0..count).map(|_| Mutex::new(None)).collect(),
             ready: Mutex::default(),
             held: AtomicU64::new(0),
+            most: AtomicU64::new(0),
             limit,
             root_chunks: 1,
             closed: AtomicBool::new(false),
@@ -166,12 +169,16 @@ impl Pool {
     /// [give the room back](Self::release).
     pub(super) fn reserve(&self, number: usize) -> bool {
         let add = |held: u64| held.checked_add(ROOM).filter(|held| *held <= self.limit);
-        number >= self.first + self.root_chunks
-            && !self.is_closed()
-            && self
-                .held
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, add)
-                .is_ok()
+        if number < self.first + self.root_chunks || self.is_closed() {
+            return false;
+        }
+        let held = self
+            .held
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, add);
+        if let Ok(held) = held {
+            self.most.fetch_max(held + ROOM, Ordering::Relaxed);
+        }
+        held.is_ok()
     }
 
     /// [Closes](Self::close) the pool when this goes away, also in a panic.
@@ -230,6 +237,11 @@ impl Pool {
     /// Bytes for chunks that are being fetched for the pool, wait in it, or are not taken out yet.
     pub(super) fn held(&self) -> u64 {
         self.held.load(Ordering::Relaxed)
+    }
+
+    /// The most of [`Self::held`] so far.
+    pub(super) fn most(&self) -> u64 {
+        self.most.load(Ordering::Relaxed)
     }
 
     pub(super) fn is_empty(&self) -> bool {

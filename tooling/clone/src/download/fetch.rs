@@ -537,6 +537,12 @@ pub(super) fn download_with(
         seconds(&spent.decoding),
         seconds(&spent.writing)
     );
+    if let Some(pool) = pool {
+        eprintln!(
+            "clone: at most {:.1} GB waited for hashes",
+            pool.most() as f64 / 1e9
+        );
+    }
     Ok(())
 }
 

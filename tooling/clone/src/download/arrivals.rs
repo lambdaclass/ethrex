@@ -3,8 +3,11 @@
 //! A chunk arrives once its hash was right and it is written. Whoever needs one that has not arrived
 //! waits for it, and the download fetches those first. Since the whole file is needed in the end,
 //! that costs nothing.
+//!
+//! The check of the state asks for chunks all the time. So some workers are [reserved](Arrivals::reserving) for
+//! the bytecode and the history, whose checks can only begin once their files are complete.
 use super::{fetch::Chunk, pool::Pool};
-use ethrex_storage::state_walk::Pages;
+use ethrex_storage::{ETHREXDB_CODE_FILENAME, state_walk::Pages};
 use ethrexdb::{IoError, IoStatsSnapshot, PageId, PageStore, PosixFileStore, ReadBatch, WritePage};
 use std::{
     collections::{HashMap, VecDeque},
@@ -14,11 +17,26 @@ use std::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
+
+/// What becomes complete as one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Part {
+    Code,
+    /// All files but the bytecode and the state.
+    History,
+    State,
+}
 
 pub(super) struct Arrivals {
     /// Number of the first chunk of a file, and how many it has, by file name.
     files: HashMap<String, (usize, usize)>,
+    /// What each chunk belongs to.
+    parts: Vec<Part>,
+    /// So many workers fetch what is not the state, as long as any of that is missing.
+    reserved: usize,
+    started: Instant,
     state: Mutex<State>,
     changed: Condvar,
     /// Everything is there.
@@ -28,14 +46,19 @@ pub(super) struct Arrivals {
 }
 
 struct State {
-    /// In the order in which nobody waits for one.
-    order: VecDeque<usize>,
+    /// What the reserved workers fetch, and how many of these chunks are on their way.
+    early: VecDeque<usize>,
+    busy: usize,
     wanted: VecDeque<usize>,
+    /// For when nobody waits for one, and nothing early is left.
+    late: VecDeque<usize>,
     taken: Vec<bool>,
     present: Vec<bool>,
     /// Present, or waiting in the [pool](super::pool).
     readable: Vec<bool>,
     missing: usize,
+    /// The same for each [`Part`].
+    left: [usize; 3],
     /// No more will arrive.
     ended: bool,
 }
@@ -43,29 +66,46 @@ struct State {
 impl Arrivals {
     /// `last` is the file that is fetched after all others.
     pub(super) fn new(files: &[super::Sidecar], last: &str) -> Self {
+        Self::reserving(files, last, 0)
+    }
+
+    /// The same, but `reserved` workers fetch the other files even while someone waits for chunks of `last`. The
+    /// bytecode comes first, as the check of the history needs it too.
+    pub(super) fn reserving(files: &[super::Sidecar], last: &str, reserved: usize) -> Self {
         let mut ranges = HashMap::new();
-        let (mut first, mut late) = (VecDeque::new(), VecDeque::new());
+        let (mut code, mut early, mut late) = (VecDeque::new(), VecDeque::new(), VecDeque::new());
+        let (mut parts, mut left) = (Vec::new(), [0; 3]);
         let mut count = 0;
         for file in files {
             let chunks = count..count + file.chunks.len();
             ranges.insert(file.name.clone(), (count, file.chunks.len()));
             count = chunks.end;
-            if file.name == last {
-                late.extend(chunks);
-            } else {
-                first.extend(chunks);
-            }
+            let (part, order) = match file.name.as_str() {
+                name if name == last => (Part::State, &mut late),
+                ETHREXDB_CODE_FILENAME if reserved > 0 => (Part::Code, &mut code),
+                ETHREXDB_CODE_FILENAME => (Part::Code, &mut early),
+                _ => (Part::History, &mut early),
+            };
+            left[part as usize] += chunks.len();
+            parts.resize(count, part);
+            order.extend(chunks);
         }
-        first.append(&mut late);
+        code.append(&mut early);
         Self {
             files: ranges,
+            parts,
+            reserved,
+            started: Instant::now(),
             state: Mutex::new(State {
-                order: first,
+                early: code,
+                busy: 0,
                 wanted: VecDeque::new(),
+                late,
                 taken: vec![false; count],
                 present: vec![false; count],
                 readable: vec![false; count],
                 missing: count,
+                left,
                 ended: false,
             }),
             changed: Condvar::new(),
@@ -82,11 +122,18 @@ impl Arrivals {
     pub(super) fn next(&self) -> Option<usize> {
         let mut state = self.lock();
         loop {
-            let chunk = match state.wanted.pop_front() {
-                Some(chunk) => chunk,
-                None => state.order.pop_front()?,
+            let reserved = match state.busy < self.reserved {
+                true => state.early.pop_front(),
+                false => None,
             };
+            let chunk = reserved
+                .or_else(|| state.wanted.pop_front())
+                .or_else(|| state.early.pop_front())
+                .or_else(|| state.late.pop_front())?;
             if !std::mem::replace(&mut state.taken[chunk], true) {
+                if self.parts[chunk] != Part::State {
+                    state.busy += 1;
+                }
                 return Some(chunk);
             }
         }
@@ -94,8 +141,15 @@ impl Arrivals {
 
     pub(super) fn arrived(&self, chunk: usize) {
         let mut state = self.lock();
+        let part = self.parts[chunk];
+        let mut is_complete = false;
         if !std::mem::replace(&mut state.present[chunk], true) {
             state.missing -= 1;
+            state.left[part as usize] -= 1;
+            is_complete = state.left[part as usize] == 0;
+            if state.taken[chunk] && part != Part::State {
+                state.busy -= 1;
+            }
         }
         state.readable[chunk] = true;
         if state.missing == 0 {
@@ -103,6 +157,17 @@ impl Arrivals {
         }
         drop(state);
         self.changed.notify_all();
+        if is_complete && self.reserved > 0 {
+            let name = match part {
+                Part::Code => "bytecode",
+                Part::History => "history",
+                Part::State => "state",
+            };
+            eprintln!(
+                "clone: all of the {name} is there after {:.1?}",
+                self.started.elapsed()
+            );
+        }
     }
 
     /// A chunk that is not complete yet can be read from the [pool](super::pool).
@@ -131,12 +196,12 @@ impl Arrivals {
 
     /// Wait until a chunk is on disk or in the pool, and have it fetched next.
     pub(super) fn wait_readable(&self, chunk: usize) -> io::Result<()> {
-        self.wait_for(&[chunk], true, |state, chunk| state.readable[chunk])
+        self.wait_for(&[chunk], |state, chunk| state.readable[chunk])
     }
 
     /// Wait until a chunk is on disk.
     pub(super) fn wait_present(&self, chunk: usize) -> io::Result<()> {
-        self.wait_with(&[chunk], true)
+        self.wait(&[chunk])
     }
 
     /// Let every check that is still reading fail soon.
@@ -163,18 +228,30 @@ impl Arrivals {
 
     /// Wait for these, and have them fetched next.
     fn wait(&self, chunks: &[usize]) -> io::Result<()> {
-        self.wait_with(chunks, true)
-    }
-
-    fn wait_with(&self, chunks: &[usize], next: bool) -> io::Result<()> {
-        self.wait_for(chunks, next, |state, chunk| state.present[chunk])
+        self.wait_for(chunks, |state, chunk| state.present[chunk])
     }
 
     fn wait_for(
         &self,
         chunks: &[usize],
-        next: bool,
         is_there: impl Fn(&State, usize) -> bool,
+    ) -> io::Result<()> {
+        let want = |state: &mut State| {
+            for &chunk in chunks {
+                if !is_there(state, chunk) && !state.taken[chunk] {
+                    state.wanted.push_back(chunk);
+                }
+            }
+        };
+        self.wait_until(want, |state| {
+            chunks.iter().all(|&chunk| is_there(state, chunk))
+        })
+    }
+
+    fn wait_until(
+        &self,
+        before: impl FnOnce(&mut State),
+        is_done: impl Fn(&State) -> bool,
     ) -> io::Result<()> {
         let stopped = || io::Error::other("the check was stopped");
         if self.stopped.load(Ordering::Acquire) {
@@ -184,16 +261,12 @@ impl Arrivals {
             return Ok(());
         }
         let mut state = self.lock();
-        for &chunk in chunks {
-            if next && !is_there(&state, chunk) && !state.taken[chunk] {
-                state.wanted.push_back(chunk);
-            }
-        }
+        before(&mut state);
         loop {
             if self.stopped.load(Ordering::Acquire) {
                 return Err(stopped());
             }
-            if chunks.iter().all(|&chunk| is_there(&state, chunk)) {
+            if is_done(&state) {
                 return Ok(());
             }
             if state.ended {
@@ -206,14 +279,12 @@ impl Arrivals {
         }
     }
 
-    /// Wait for all files but this one.
-    pub(super) fn wait_for_others(&self, name: &str) -> io::Result<()> {
-        let others = self.files.iter().filter(|(file, _)| *file != name);
-        let chunks: Vec<usize> = others
-            .flat_map(|(_, (first, count))| *first..first + count)
-            .collect();
-        // They are first in line anyway. Whoever needs one chunk goes before them.
-        self.wait_with(&chunks, false)
+    /// Wait until everything of these is on disk. That does not change the order of the download.
+    pub(super) fn wait_for_all(&self, parts: &[Part]) -> io::Result<()> {
+        self.wait_until(
+            |_| (),
+            |state| parts.iter().all(|&part| state.left[part as usize] == 0),
+        )
     }
 }
 
@@ -316,7 +387,7 @@ mod tests {
     use std::time::Duration;
 
     fn files() -> Vec<Sidecar> {
-        [("state", 4), ("history", 2), ("code", 1)]
+        [("state", 4), ("history", 2), (ETHREXDB_CODE_FILENAME, 1)]
             .map(|(name, chunks)| Sidecar {
                 name: name.into(),
                 bytes: (chunks * CHUNK) as u64,
@@ -360,7 +431,7 @@ mod tests {
         );
 
         let (history, state) = (arrivals.clone(), waiting(vec![0]));
-        let history = std::thread::spawn(move || history.wait_for_others("state"));
+        let history = std::thread::spawn(move || history.wait_for_all(&[Part::History]));
         arrivals.arrived(5);
         arrivals.arrived(6);
         history.join().unwrap().unwrap();
@@ -373,7 +444,7 @@ mod tests {
         let busy = Arc::new(Arrivals::new(&files(), "state"));
         let whole = {
             let busy = busy.clone();
-            std::thread::spawn(move || busy.wait_for_others("state"))
+            std::thread::spawn(move || busy.wait_for_all(&[Part::Code, Part::History]))
         };
         let one = {
             let busy = busy.clone();
@@ -399,5 +470,43 @@ mod tests {
         assert!(waiting.join().unwrap().is_err());
         (0..7).for_each(|chunk| all.arrived(chunk));
         assert!(all.wait(&[0]).is_err());
+    }
+
+    /// Whoever waits for the state all the time does not hold up the other files, and the other way round.
+    #[test]
+    fn reserved_workers_fetch_the_bytecode_and_the_history() {
+        let arrivals = Arc::new(Arrivals::reserving(&files(), "state", 2));
+        arrivals.want(&[0, 1, 2, 3]);
+        let whole = |parts: &'static [Part]| {
+            let arrivals = arrivals.clone();
+            std::thread::spawn(move || arrivals.wait_for_all(parts))
+        };
+        let (code, history) = (whole(&[Part::Code]), whole(&[Part::History]));
+        // The bytecode first, then the history, and with two on their way the state.
+        assert_eq!([(); 3].map(|()| arrivals.next()), [6, 4, 0].map(Some));
+        arrivals.arrived(0);
+        assert_eq!(arrivals.next(), Some(1));
+        arrivals.arrived(6);
+        code.join().unwrap().unwrap();
+        assert_eq!([(); 2].map(|()| arrivals.next()), [5, 2].map(Some));
+        arrivals.arrived(4);
+        // Again, as in a download that goes on.
+        arrivals.arrived(4);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!history.is_finished());
+        assert_eq!(arrivals.next(), Some(3));
+        arrivals.arrived(5);
+        history.join().unwrap().unwrap();
+        assert_eq!(arrivals.next(), None);
+        assert_eq!(arrivals.lock().busy, 0);
+
+        // What was asked for by chunk counts as well.
+        let arrivals = Arrivals::reserving(&files(), "state", 1);
+        arrivals.want(&[5]);
+        let order = std::iter::from_fn(|| {
+            let next = arrivals.next();
+            next.inspect(|chunk| arrivals.arrived(*chunk))
+        });
+        assert_eq!(order.collect::<Vec<_>>(), [6, 4, 5, 0, 1, 2, 3]);
     }
 }

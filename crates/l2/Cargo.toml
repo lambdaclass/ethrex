@@ -65,7 +65,7 @@ vergen-git2 = { version = "9.1" }
 [dev-dependencies]
 ethrex-p2p = { workspace = true, features = ["l2"] }
 # Test-only one-shot partial-write and sync faults in the pinned journal.
-ethrexdb = { git = "https://github.com/lambdaclass/ethrexdb.git", rev = "638c29c68da839c751a332bd169a87edd9342d7e", features = ["soundness-test-hooks"] }
+ethrexdb = { git = "https://github.com/lambdaclass/ethrexdb.git", rev = "5222740c16bfe0821b49ea6a80576ab2d3cdb040", features = ["soundness-test-hooks"] }
 anyhow = "1.0.86"
 # The tests of the native rollup restart it with its databases on disk.
 ethrex-storage = { workspace = true, features = ["ethrexdb"] }

@@ -704,6 +704,16 @@ fn rebuilt_bytes(args: &Download, files: &[Sidecar]) -> u64 {
     }
 }
 
+/// Workers that fetch the bytecode and the history, whatever the check of the state asks for. These files are about
+/// a quarter of a Mainnet snapshot. So they are complete well before the state, and so are the checks that need
+/// them.
+fn reserved_workers(jobs: usize) -> usize {
+    jobs.div_ceil(3)
+}
+
+/// How long the start of a node waits for the last checks after that of the state.
+const PATIENCE: Duration = Duration::from_secs(30);
+
 /// Move a finished datadir to a place where there is nothing yet.
 fn publish_new(build: &Path, destination: &Path) -> Result<()> {
     renameat_with(CWD, build, CWD, destination, RenameFlags::NOREPLACE)
@@ -776,7 +786,10 @@ fn complete(
     let early = args.trusted_key.is_some() && !args.deep_verify;
     // The state comes last then, so that the checks of everything else can begin.
     let last = if early { ETHREXDB_STATE_FILENAME } else { "" };
-    let arrivals = Arc::new(Arrivals::new(files, last));
+    let arrivals = Arc::new(match early {
+        true => Arrivals::reserving(files, last, reserved_workers(args.jobs)),
+        false => Arrivals::new(files, last),
+    });
     if early {
         if staging.is_auto()? {
             bootstrap::check_contents(&archive)?;
@@ -836,7 +849,19 @@ fn complete(
                 import::seal_opened(&archive, &target)
             })
         });
-        if optimistic || !matches!(ready, Some(Ok(()))) {
+        if !matches!(ready, Some(Ok(()))) {
+            arrivals.stop();
+        } else if optimistic {
+            // A node executes nothing on a state that was not checked, so it does not start before. The pool is
+            // closed when that check ends. The others take seconds by now, and a node would begin them again.
+            let is_state_checked = || pool.is_none_or(|pool| pool.is_closed());
+            let mut until = None;
+            while !checks.is_finished() && until.is_none_or(|until| Instant::now() < until) {
+                if until.is_none() && is_state_checked() {
+                    until = Some(Instant::now() + PATIENCE);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
             arrivals.stop();
         }
         drop(mounted);
