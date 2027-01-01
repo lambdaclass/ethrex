@@ -737,6 +737,50 @@ fn an_error_while_files_go_loses_none() {
     scrub(dir.path());
 }
 
+/// A publication whose clean-up fails, while files from before wait: removing these does not make up for
+/// the search that did not happen.
+#[cfg(unix)]
+#[test]
+fn a_failed_search_for_dead_files_is_made_up_for() {
+    use rustix::fs::{FlockOperation, flock};
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut model = Model::default();
+    fill(&db, &mut model, 0..1_000);
+    db.flush().unwrap();
+    let reader = db.begin_snapshot_read().unwrap();
+    assert_eq!(archive(&db, 900), 900);
+    assert!(
+        db.remove_replaced_files().unwrap(),
+        "the first files wait for the reader"
+    );
+
+    fill(&db, &mut model, 1_000..2_000);
+    let wal = || {
+        let mut wals = files(dir.path());
+        wals.retain(|file| file.extension().is_some_and(|kind| kind == "log"));
+        wals
+    };
+    let old = wal().pop().unwrap();
+    let locked = std::fs::File::open(&old).unwrap();
+    flock(&locked, FlockOperation::NonBlockingLockExclusive).unwrap();
+    assert!(archive_result(&db, 1_900).is_err());
+    drop(reader);
+    // The first files can go now. The old log cannot.
+    assert!(db.remove_replaced_files().is_err());
+    assert!(old.exists());
+    drop(locked);
+    assert!(!db.remove_replaced_files().unwrap());
+    assert!(!old.exists());
+    assert_eq!(wal().len(), 1);
+    let there = files(dir.path());
+    let there = there
+        .iter()
+        .filter(|file| file.extension().is_some_and(|kind| kind == "sst"));
+    assert_eq!(there.count(), db.sst_files_in_use(), "nothing is left over");
+    model.check(db.begin_read().unwrap().as_ref(), "after");
+}
+
 /// Blocks wait for whoever holds the writer lock, so a flush leaves much work to the node's own task.
 #[test]
 fn a_flush_leaves_large_files_to_others() {

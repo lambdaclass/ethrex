@@ -2220,9 +2220,9 @@ struct WriterState {
     /// mutations exist). Must be `false` after any commit or WAL replay so `flush()` and
     /// `create_checkpoint()` never short-circuit past uncompacted WAL state.
     manifest_clean: bool,
-    /// `true` when dead sealed segment reclamation was deferred due to active snapshots so a
-    /// subsequent clean `flush()` retries reclamation once snapshots drop.
-    pending_segment_reclaim: bool,
+    /// Set when files may have become dead, or old logs may be left. Only a search that went well clears
+    /// it, and no removal of files that were found before.
+    search_for_dead: bool,
     dead: DeadBatches,
     next_seq: u64,
     /// Latched on any ambiguous durability/rollback failure so subsequent writes, `sync_wal()`,
@@ -2231,6 +2231,11 @@ struct WriterState {
 }
 
 impl WriterState {
+    /// Whether there are files to remove, or may be.
+    fn has_dead_files(&self) -> bool {
+        self.search_for_dead || self.dead.is_pending()
+    }
+
     fn check_not_poisoned(&self) -> Result<(), StoreError> {
         if let Some(ref reason) = self.poisoned {
             return Err(StoreError::Custom(format!(
@@ -3487,7 +3492,7 @@ impl EthrexDbChainHistory {
                     active_wal_len,
                     wal_dirty: false,
                     manifest_clean,
-                    pending_segment_reclaim: recovery.has_unreferenced_sealed_segments
+                    search_for_dead: recovery.has_unreferenced_sealed_segments
                         || recovery.has_unreferenced_ssts,
                     dead: DeadBatches::default(),
                     next_seq,
@@ -3983,7 +3988,7 @@ impl PureRustHistoryInner {
             ) {
                 return Err(writer.poison(err.to_string()));
             }
-            if writer.pending_segment_reclaim {
+            if writer.has_dead_files() {
                 self.reclaim_dead_files(&snapshot, writer)?;
                 self.history_dir.fsync_dir()?;
             }
@@ -4391,13 +4396,13 @@ impl PureRustHistoryInner {
         writer.last_durable_identity = durable_id;
         #[cfg(test)]
         if archived {
-            writer.pending_segment_reclaim = true;
+            writer.search_for_dead = true;
             self.archive_stage(ArchiveStage::Published)?;
         }
 
-        // 5. Mark `pending_segment_reclaim = true` BEFORE superseded-WAL or dead-segment/SST
+        // 5. Set `search_for_dead` BEFORE superseded-WAL or dead-segment/SST
         //    cleanup so any transient error retries ALL cleanups on the next clean `flush()`.
-        writer.pending_segment_reclaim = true;
+        writer.search_for_dead = true;
         for (wid, wname) in self.history_dir.list_wal_files()? {
             if wid <= old_wal_id {
                 let _ = self.history_dir.remove_owned_temp_file_if_present(&wname)?;
@@ -4773,12 +4778,12 @@ impl PureRustHistoryInner {
         let mut writer = self.lock_writer()?;
         writer.check_not_poisoned()?;
         // What a crash left behind, or an error. Otherwise the next flush looks for it.
-        if writer.pending_segment_reclaim && !writer.dead.is_pending() && writer.manifest_clean {
+        if writer.search_for_dead && writer.manifest_clean {
             let index = self.index.read();
             let index = index
                 .map_err(|_| StoreError::Custom("chain history read lock poisoned".to_string()))?
                 .clone();
-            self.find_dead_files(&index, &mut writer)?;
+            self.search_for_dead_files(&index, &mut writer)?;
         }
         while let Some(files) = self.take_removable(&mut writer, true) {
             let known = KnownFiles::of(&files, &writer);
@@ -4789,7 +4794,7 @@ impl PureRustHistoryInner {
             writer = self.lock_writer()?;
             self.finish_removal(files, removed, &mut writer)?;
         }
-        Ok(writer.pending_segment_reclaim)
+        Ok(writer.has_dead_files())
     }
 
     /// Finds the files that nothing names any more, and removes what no reader can use. The manifest on
@@ -4799,14 +4804,25 @@ impl PureRustHistoryInner {
         snapshot: &IndexState,
         writer: &mut WriterState,
     ) -> Result<(), StoreError> {
-        // If this fails, the next flush looks again.
-        writer.pending_segment_reclaim = true;
-        self.find_dead_files(snapshot, writer)?;
-        self.remove_old_wals(writer)?;
+        self.search_for_dead_files(snapshot, writer)?;
         while let Some(files) = self.take_removable(writer, !writer.dead.are_removed_elsewhere) {
             let removed = self.remove_files(&files, &KnownFiles::of(&files, writer));
             self.finish_removal(files, removed, writer)?;
         }
+        Ok(())
+    }
+
+    /// An error leaves it to the next flush, or to [`Self::remove_dead_files`], to search again. The
+    /// manifest on disk has to be the one of `snapshot`.
+    fn search_for_dead_files(
+        &self,
+        snapshot: &IndexState,
+        writer: &mut WriterState,
+    ) -> Result<(), StoreError> {
+        writer.search_for_dead = true;
+        self.find_dead_files(snapshot, writer)?;
+        self.remove_old_wals(writer)?;
+        writer.search_for_dead = false;
         Ok(())
     }
 
@@ -4852,7 +4868,6 @@ impl PureRustHistoryInner {
         drop(unpublished);
         // What was here before is dead still, so it is in what was found.
         writer.dead.next = found;
-        writer.pending_segment_reclaim = writer.dead.is_pending();
         Ok(())
     }
 
@@ -4917,7 +4932,6 @@ impl PureRustHistoryInner {
             // For the next call. Nothing took the place of this batch while it was going.
             Err(_) => writer.dead.first = files,
         }
-        writer.pending_segment_reclaim = writer.dead.is_pending();
         removed
     }
 

@@ -20753,8 +20753,10 @@ impl Store {
         }
         self.backend.create_checkpoint(path.as_ref())?;
         let schema_version = if self.backend.is_inline_merkle_v2() {
-            // The copy has the formats of this one.
-            read_store_schema_version(&self.db_path)?.unwrap_or(ETHREXDB_STORE_SCHEMA_VERSION)
+            // The copy has the formats of this one. The version never goes down, so what it is after
+            // the copying covers all of it. Without one, take the version that covers every format.
+            let version = self.backend.schema_version()?;
+            version.unwrap_or(ETHREXDB_STORE_SCHEMA_VERSION)
         } else {
             STORE_SCHEMA_VERSION
         };
@@ -37321,6 +37323,23 @@ mod ethrexdb_schema_version_tests {
             assert_holds_genesis(&Store::open_read_only(dir.path()).unwrap()).await;
             assert_eq!(version(dir.path()), known);
         }
+    }
+
+    /// A checkpoint copies the files of the open directory, whatever has its path by then.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_checkpoint_takes_no_version_from_another_datadir() {
+        let base = tempfile::tempdir().unwrap();
+        let (path, copy) = (base.path().join("db"), base.path().join("copy"));
+        let mut store = Store::new(&path, EngineType::EthrexDbPureRust).unwrap();
+        store.add_initial_state(genesis()).await.unwrap();
+        assert_eq!(version(&path), 6);
+        std::fs::rename(&path, base.path().join("moved")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        set_version(&path, 5);
+        store.create_checkpoint(&copy).unwrap();
+        assert_eq!(version(&copy), 6);
+        assert_holds_genesis(&open(&copy, EngineType::EthrexDbPureRust).await).await;
     }
 
     #[tokio::test]

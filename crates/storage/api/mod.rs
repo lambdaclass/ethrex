@@ -1287,6 +1287,12 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(0)
     }
 
+    /// The version in `metadata.json` of the directory that the backend has open, wherever it is by now.
+    /// `None` without one, and on backends that leave the version to the store.
+    fn schema_version(&self) -> Result<Option<u64>, StoreError> {
+        Ok(None)
+    }
+
     /// Remove history files that others have replaced, if whoever could read them is done. Returns
     /// whether some are left for a later call.
     fn remove_replaced_files(&self) -> Result<bool, StoreError> {

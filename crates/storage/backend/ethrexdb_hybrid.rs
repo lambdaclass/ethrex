@@ -7842,7 +7842,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             // eliminating BOTH the 0-byte `ethrexdb.dat` crash window AND any crash window where
             // `ethrexdb.dat` existed without `ethrexdb.code` (which would skip default CodeSlab
             // activation on restart)!
-            crate::migrations::mark_compact(&dir)?;
+            mark_compact(&*history, &dir)?;
             let init_nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
             let init_staging_path = init_dir.join(format!(
                 "{ETHREXDB_STATE_FILENAME}.staging.{}.{init_nonce}",
@@ -8073,7 +8073,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             // A file with something in it keeps its format, and may come from elsewhere. The empty one
             // that was made above becomes a compressed one.
             if pre_attach_len == 0 || is_compressed_code_slab(&pinned_code_file)? {
-                crate::migrations::mark_compact(&dir)?;
+                mark_compact(&*history, &dir)?;
             }
             let st = state_store
                 .attach_code_slab_compressed(&code_path, DEFAULT_CODE_SLAB_CACHE_BYTES)
@@ -9517,7 +9517,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                     }
                 };
 
-                crate::migrations::mark_compact(&self.dir)?;
+                mark_compact(&*self.history, &self.dir)?;
                 let build_res = Database::bulk_load_v6_streaming_bounded(
                     staging_store,
                     staging_cfg,
@@ -9590,7 +9590,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 // `V6ShardedBulkSession` path uses explicit 4+4 MiB/worker budgets up to 32
                 // workers (<= 256 MiB total).
                 let bulk_workers = compute_max_bulk_workers().min(16);
-                crate::migrations::mark_compact(&self.dir)?;
+                mark_compact(&*self.history, &self.dir)?;
                 let bulk_cfg = state_bulk_config().with_workers(bulk_workers);
                 let shard_ranges = source.shard_ranges();
 
@@ -10202,7 +10202,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             .auto_checkpoint(false);
 
         let max_bulk_workers = compute_max_bulk_workers();
-        crate::migrations::mark_compact(&self.dir)?;
+        mark_compact(&*self.history, &self.dir)?;
         let bulk_cfg = state_bulk_config().with_workers(max_bulk_workers);
         let is_confirmed_utility = crate::store::detected_memory_limit_bytes()
             .is_some_and(|limit| limit > 40 * 1024 * 1024 * 1024);
@@ -11883,6 +11883,32 @@ fn verify_code_slab_file_identity_and_extent(
         }
     }
     Ok(())
+}
+
+/// [`crate::migrations::mark_compact`] for the directory that `history` has open. The files go there, even
+/// if `dir` leads elsewhere by now.
+fn mark_compact<H: ChainHistoryStore>(history: &H, dir: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    if let Some(open) = history.pinned_datadir_fd() {
+        return crate::migrations::mark_compact_in(open, dir);
+    }
+    #[cfg(not(unix))]
+    let _ = history;
+    crate::migrations::mark_compact(dir)
+}
+
+/// The schema version of the directory that `history` has open.
+fn schema_version_of<H: ChainHistoryStore>(
+    history: &H,
+    dir: &Path,
+) -> Result<Option<u64>, StoreError> {
+    #[cfg(unix)]
+    if let Some(open) = history.pinned_datadir_fd() {
+        return crate::store::read_store_schema_version_in(open);
+    }
+    #[cfg(not(unix))]
+    let _ = history;
+    crate::store::read_store_schema_version(dir)
 }
 
 fn is_compressed_code_slab(file: &std::fs::File) -> Result<bool, StoreError> {
@@ -15400,7 +15426,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
     ) -> Result<usize, StoreError> {
         self.ensure_writable("archive_headers")?;
         // Without it the compact files would not be announced to older releases.
-        if crate::store::read_store_schema_version(&self.dir)?.is_none() {
+        if schema_version_of(&*self.history, &self.dir)?.is_none() {
             return Err(StoreError::Custom(format!(
                 "{} has no {}",
                 self.dir.display(),
@@ -15408,6 +15434,10 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             )));
         }
         self.history.archive_headers(end, stop)
+    }
+
+    fn schema_version(&self) -> Result<Option<u64>, StoreError> {
+        schema_version_of(&*self.history, &self.dir)
     }
 
     fn remove_replaced_files(&self) -> Result<bool, StoreError> {
@@ -19716,6 +19746,28 @@ mod tests {
             assert!(a.slot_bytes <= b.slot_bytes);
             assert!(a.account_bytes <= b.account_bytes);
         }
+    }
+
+    /// The files go to the directory that is open. Another one can have its path by then.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_version_is_that_of_the_open_directory() {
+        use crate::store::read_store_schema_version;
+        use crate::{ETHREXDB_FIRST_SCHEMA_VERSION as OLD, ETHREXDB_STORE_SCHEMA_VERSION as NEW};
+        let base = tempfile::tempdir().expect("tempdir");
+        let (path, moved) = (base.path().join("db"), base.path().join("moved"));
+        let backend = EthrexDbHybridBackend::open(&path, 16 * 1024 * 1024).expect("open");
+        let metadata = format!("{{\"schema_version\":{OLD}}}");
+        let name = crate::STORE_METADATA_FILENAME;
+        std::fs::write(path.join(name), &metadata).expect("write");
+        std::fs::rename(&path, &moved).expect("rename");
+        std::fs::create_dir(&path).expect("another directory");
+        std::fs::write(path.join(name), &metadata).expect("write");
+        let versions = || [&moved, &path].map(|dir| read_store_schema_version(dir).expect("read"));
+        assert_eq!(backend.schema_version().expect("version"), Some(OLD));
+        mark_compact(&*backend.history, &backend.dir).expect("mark");
+        assert_eq!(versions(), [Some(NEW), Some(OLD)]);
+        assert_eq!(backend.schema_version().expect("version"), Some(NEW));
     }
 
     /// Bytecode can move to a file of its own later than the datadir was made, and that file can be one
