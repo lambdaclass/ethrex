@@ -14,8 +14,8 @@ use crate::error::StoreError;
 use crate::store::read_store_schema_version;
 use crate::store::receipt_key;
 use crate::{
-    ETHREXDB_FIRST_SCHEMA_VERSION, ETHREXDB_STORE_SCHEMA_VERSION, STORE_METADATA_FILENAME,
-    STORE_SCHEMA_VERSION,
+    ETHREXDB_FIRST_SCHEMA_VERSION, ETHREXDB_RC_LEGACY_SCHEMA_VERSION,
+    ETHREXDB_STORE_SCHEMA_VERSION, STORE_METADATA_FILENAME, STORE_SCHEMA_VERSION,
 };
 
 use super::store::StoreMetadata;
@@ -189,7 +189,6 @@ pub(crate) fn mark_compact_in(
     dir: &impl rustix::fd::AsFd,
     db_path: &Path,
 ) -> Result<(), StoreError> {
-    use rustix::fs::{Mode, OFlags, fsync, openat, renameat};
     let _marking = MARKING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(version) = crate::store::read_store_schema_version_in(dir)? else {
         return Ok(());
@@ -197,19 +196,41 @@ pub(crate) fn mark_compact_in(
     if !is_older(version) {
         return Ok(());
     }
+    write_metadata_version_in(dir, ETHREXDB_STORE_SCHEMA_VERSION)?;
+    tell_marked(db_path);
+    Ok(())
+}
+
+/// Moves an EthrexDB datadir from the version that RocksDB-only releases gave it to the first one of its
+/// own. Returns whether it had that one. `dir` is the open directory.
+#[cfg(unix)]
+#[cfg_attr(not(feature = "ethrexdb"), allow(dead_code))]
+pub(crate) fn leave_legacy_version_in(dir: &impl rustix::fd::AsFd) -> Result<bool, StoreError> {
+    let _marking = MARKING.lock().unwrap_or_else(|e| e.into_inner());
+    let version = crate::store::read_store_schema_version_in(dir)?;
+    if version != Some(ETHREXDB_RC_LEGACY_SCHEMA_VERSION) {
+        return Ok(false);
+    }
+    write_metadata_version_in(dir, ETHREXDB_FIRST_SCHEMA_VERSION)?;
+    Ok(true)
+}
+
+/// [`write_metadata_version`] to the directory that is open as `dir`.
+#[cfg(unix)]
+#[cfg_attr(not(feature = "ethrexdb"), allow(dead_code))]
+fn write_metadata_version_in(dir: &impl rustix::fd::AsFd, version: u64) -> Result<(), StoreError> {
+    use rustix::fs::{Mode, OFlags, fsync, openat, renameat};
     let tmp = format!("{STORE_METADATA_FILENAME}.tmp");
-    let metadata = StoreMetadata::new(ETHREXDB_STORE_SCHEMA_VERSION);
     // As `File::create` does.
     let flags =
         OFlags::CREATE | OFlags::WRONLY | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let file =
         openat(dir, &tmp, flags, Mode::from_raw_mode(0o666)).map_err(std::io::Error::from)?;
     let mut file = std::fs::File::from(file);
-    file.write_all(serde_json::to_string_pretty(&metadata)?.as_bytes())?;
+    file.write_all(serde_json::to_string_pretty(&StoreMetadata::new(version))?.as_bytes())?;
     file.sync_all()?;
     renameat(dir, &tmp, dir, STORE_METADATA_FILENAME).map_err(std::io::Error::from)?;
     fsync(dir).map_err(std::io::Error::from)?;
-    tell_marked(db_path);
     Ok(())
 }
 

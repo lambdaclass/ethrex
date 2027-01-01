@@ -12176,8 +12176,12 @@ impl Store {
                 if let Some(lock) = exclusive_datadir_lock {
                     hybrid.set_exclusive_datadir_lock(lock);
                 }
-                if read_store_schema_version(&db_path)? == Some(ETHREXDB_RC_LEGACY_SCHEMA_VERSION) {
-                    crate::migrations::stamp_ethrexdb_schema_version(&db_path)?;
+                // The checks above went by the path. What counts is the directory that is open now.
+                match hybrid.schema_version()? {
+                    Some(version) => check_schema_version(true, version)?,
+                    None => return Err(StoreError::NotFoundDBVersion),
+                }
+                if hybrid.leave_legacy_version()? {
                     info!(
                         path = %db_path.display(),
                         schema_version = ETHREXDB_FIRST_SCHEMA_VERSION,
@@ -20752,15 +20756,15 @@ impl Store {
             self.drain_persist_worker_sync()?;
         }
         self.backend.create_checkpoint(path.as_ref())?;
-        let schema_version = if self.backend.is_inline_merkle_v2() {
-            // The copy has the formats of this one. The version never goes down, so what it is after
-            // the copying covers all of it. Without one, take the version that covers every format.
-            let version = self.backend.schema_version()?;
-            version.unwrap_or(ETHREXDB_STORE_SCHEMA_VERSION)
-        } else {
-            STORE_SCHEMA_VERSION
-        };
-        init_metadata_file(path.as_ref(), schema_version)?;
+        // A backend that knows its version has put it into the copy before that appeared.
+        if self.backend.schema_version()?.is_none() {
+            let version = if self.backend.is_inline_merkle_v2() {
+                ETHREXDB_STORE_SCHEMA_VERSION
+            } else {
+                STORE_SCHEMA_VERSION
+            };
+            init_metadata_file(path.as_ref(), version)?;
+        }
         Ok(())
     }
 
@@ -28098,7 +28102,10 @@ pub fn check_ethrexdb_schema_version(
     }
 }
 
-fn init_metadata_file(parent_path: &Path, schema_version: u64) -> Result<(), StoreError> {
+pub(crate) fn init_metadata_file(
+    parent_path: &Path,
+    schema_version: u64,
+) -> Result<(), StoreError> {
     create_dir_all_and_fsync_ancestors(parent_path)?;
 
     let metadata_path = parent_path.join(STORE_METADATA_FILENAME);

@@ -8536,6 +8536,21 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         })
     }
 
+    /// Moves a datadir with the version of RocksDB-only releases to the first one of EthrexDB. Returns
+    /// whether it had that one.
+    pub(crate) fn leave_legacy_version(&self) -> Result<bool, StoreError> {
+        #[cfg(unix)]
+        if let Some(open) = self.history.pinned_datadir_fd() {
+            return crate::migrations::leave_legacy_version_in(open);
+        }
+        let version = crate::store::read_store_schema_version(&self.dir)?;
+        let is_legacy = version == Some(crate::ETHREXDB_RC_LEGACY_SCHEMA_VERSION);
+        if is_legacy {
+            crate::migrations::stamp_ethrexdb_schema_version(&self.dir)?;
+        }
+        Ok(is_legacy)
+    }
+
     /// Returns the pinned operational datadir path (`op_dir`), re-verifying pathname identity
     /// against `locked_dir_identity` on Unix platforms that fell back to pathname resolution.
     fn verified_op_dir(&self) -> Result<&Path, StoreError> {
@@ -9682,52 +9697,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         // peak snap-sync RSS/I/O on memory-constrained nodes.
         let _sflt_pause = self.auto_sflt.pause_and_join();
         let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
-        // Duplicate the originating pinned datadir descriptor into `StagedEthrexDbPivot` so
-        // `/proc/self/fd/<fd>` staging paths and `StagingFileGuard` drop cleanup remain pinned and
-        // immune to fd-number reuse even if the originating backend drops before the staged handle!
-        #[cfg(unix)]
-        let origin_dir_fd = match self.history.pinned_datadir_fd() {
-            Some(fd) => Some(
-                rustix::fs::openat(
-                    fd,
-                    ".",
-                    rustix::fs::OFlags::RDONLY
-                        | rustix::fs::OFlags::DIRECTORY
-                        | rustix::fs::OFlags::CLOEXEC,
-                    rustix::fs::Mode::empty(),
-                )
-                .map_err(|e| {
-                    StoreError::Custom(format!(
-                        "failed duplicating pinned datadir fd for staged pivot: {e}"
-                    ))
-                })?,
-            ),
-            None => None,
-        };
-        let staging_base: PathBuf = {
-            #[cfg(target_os = "linux")]
-            {
-                if let Some(ref ofd) = origin_dir_fd {
-                    use std::os::fd::AsRawFd;
-                    use std::os::unix::fs::MetadataExt;
-                    let proc_path = PathBuf::from(format!("/proc/self/fd/{}", ofd.as_raw_fd()));
-                    if let (Ok(pm), Some(exp)) =
-                        (std::fs::metadata(&proc_path), self.locked_dir_identity)
-                        && (pm.dev(), pm.ino()) == exp
-                    {
-                        proc_path
-                    } else {
-                        self.verified_op_dir()?.to_path_buf()
-                    }
-                } else {
-                    self.verified_op_dir()?.to_path_buf()
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                self.verified_op_dir()?.to_path_buf()
-            }
-        };
+        let (origin_dir_fd, staging_base) = self.open_staging_base()?;
         let staging_path = staging_base.join(format!(
             "{ETHREXDB_STATE_FILENAME}.staging.{}.{nonce}",
             std::process::id()
@@ -10159,12 +10129,68 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         })
     }
 
+    /// The open datadir, to stage files in, and a descriptor that keeps the path valid (on Linux one under
+    /// `/proc/self/fd`), for whoever holds the staged files.
+    fn open_staging_base(&self) -> Result<(Option<StagingDirHold>, PathBuf), StoreError> {
+        // Duplicate the originating pinned datadir descriptor into `StagedEthrexDbPivot` so
+        // `/proc/self/fd/<fd>` staging paths and `StagingFileGuard` drop cleanup remain pinned and
+        // immune to fd-number reuse even if the originating backend drops before the staged handle!
+        #[cfg(unix)]
+        let origin_dir_fd = match self.history.pinned_datadir_fd() {
+            Some(fd) => Some(
+                rustix::fs::openat(
+                    fd,
+                    ".",
+                    rustix::fs::OFlags::RDONLY
+                        | rustix::fs::OFlags::DIRECTORY
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                )
+                .map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed duplicating pinned datadir fd for staged pivot: {e}"
+                    ))
+                })?,
+            ),
+            None => None,
+        };
+        let base: PathBuf = {
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(ref ofd) = origin_dir_fd {
+                    use std::os::fd::AsRawFd;
+                    use std::os::unix::fs::MetadataExt;
+                    let proc_path = PathBuf::from(format!("/proc/self/fd/{}", ofd.as_raw_fd()));
+                    if let (Ok(pm), Some(exp)) =
+                        (std::fs::metadata(&proc_path), self.locked_dir_identity)
+                        && (pm.dev(), pm.ino()) == exp
+                    {
+                        proc_path
+                    } else {
+                        self.verified_op_dir()?.to_path_buf()
+                    }
+                } else {
+                    self.verified_op_dir()?.to_path_buf()
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                self.verified_op_dir()?.to_path_buf()
+            }
+        };
+        #[cfg(not(unix))]
+        let origin_dir_fd = None;
+        Ok((origin_dir_fd, base))
+    }
+
     fn open_inline_merkle_v2_sharded_bulk_session_inner(
         &self,
         shard_ranges: &[(u8, u8)],
     ) -> Result<EthrexDbShardedBulkSession, StoreError> {
         let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
-        let staging_path = self.dir.join(format!(
+        // As for the other ways to load a state: the version is marked there, too.
+        let (origin_dir_fd, staging_base) = self.open_staging_base()?;
+        let staging_path = staging_base.join(format!(
             "{ETHREXDB_STATE_FILENAME}.staging.{}.{nonce}",
             std::process::id()
         ));
@@ -10240,6 +10266,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             staging_guard,
             max_bulk_workers,
             shard_ranges: shard_ranges.to_vec(),
+            origin_dir_fd,
             _datadir_lock: self._datadir_lock.clone(),
         })
     }
@@ -10265,6 +10292,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             session,
             staging_path,
             staging_guard,
+            origin_dir_fd,
             ..
         } = session_handle;
 
@@ -10425,7 +10453,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             #[cfg(unix)]
             staged_lidx_id,
             #[cfg(unix)]
-            _origin_dir_fd: None,
+            _origin_dir_fd: origin_dir_fd,
             staged_lidx_ready,
             block_number,
             block_hash,
@@ -11171,6 +11199,11 @@ fn compute_max_bulk_workers() -> usize {
         .clamp(1, cap)
 }
 
+#[cfg(unix)]
+type StagingDirHold = rustix::fd::OwnedFd;
+#[cfg(not(unix))]
+type StagingDirHold = std::convert::Infallible;
+
 struct EthrexDbShardedBulkSession {
     // Field drop order is load-bearing: `session` MUST drop BEFORE `staging_guard` so the
     // underlying `PageStore` and `StoreLease` are released before unlinking `staging_path`.
@@ -11181,6 +11214,8 @@ struct EthrexDbShardedBulkSession {
     staging_guard: StagingFileGuard,
     max_bulk_workers: usize,
     shard_ranges: Vec<(u8, u8)>,
+    // Keeps `staging_path` valid until `staging_guard` has unlinked it.
+    origin_dir_fd: Option<StagingDirHold>,
     // Declared LAST so `session` and `staging_guard` finish closing and unlinking BEFORE
     // releasing `.ethrex_datadir.lock` (`LOCK_EX`).
     _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -16629,6 +16664,35 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
                     require_exclusive_nlink: true,
                 });
 
+                // The version goes into the copy before that appears, so none is ever without. It never
+                // goes down, so what it is now covers the history and the state, which are copied. The
+                // bytecode file has had its format, and the version for it, since the database was opened.
+                if let Some(version) = schema_version_of(&*self.history, &self.dir)? {
+                    use std::io::Write as _;
+                    let name = crate::STORE_METADATA_FILENAME;
+                    let mut file = create_new_in_ckpt(name, &staging_ckpt.join(name))?;
+                    #[cfg(unix)]
+                    let id = {
+                        use std::os::unix::fs::MetadataExt;
+                        let meta = file.metadata()?;
+                        (meta.dev(), meta.ino())
+                    };
+                    #[cfg(unix)]
+                    staging_outer.register_owned_file_id(id);
+                    let metadata = crate::store::StoreMetadata::new(version);
+                    let metadata = serde_json::to_string_pretty(&metadata)?;
+                    file.write_all(metadata.as_bytes())?;
+                    file.sync_all()?;
+                    #[cfg(unix)]
+                    verified_published_files.push(crate::store::VerifiedPublishedFile {
+                        name: name.to_string(),
+                        _file: Some(file),
+                        id,
+                        len: metadata.len() as u64,
+                        require_exclusive_nlink: true,
+                    });
+                }
+
                 // 3. Flush active `CodeSlab` (after history capture), verify the attached live slab
                 //    identity & exact extent against `code_slab_ro_file`, copy directly from
                 //    `code_slab_ro_file` into `ckpt_fd`-created `O_RDWR` `ethrexdb.code`,
@@ -19765,8 +19829,39 @@ mod tests {
         std::fs::write(path.join(name), &metadata).expect("write");
         let versions = || [&moved, &path].map(|dir| read_store_schema_version(dir).expect("read"));
         assert_eq!(backend.schema_version().expect("version"), Some(OLD));
+        // The path has one of the legacy version now, and the open one is not.
+        let legacy = format!(
+            "{{\"schema_version\":{}}}",
+            crate::ETHREXDB_RC_LEGACY_SCHEMA_VERSION
+        );
+        std::fs::write(path.join(name), &legacy).expect("write");
+        assert!(!backend.leave_legacy_version().expect("legacy"));
+        std::fs::write(moved.join(name), &legacy).expect("write");
+        std::fs::write(path.join(name), &metadata).expect("write");
+        assert!(backend.leave_legacy_version().expect("legacy"));
+        assert_eq!(versions(), [Some(OLD), Some(OLD)]);
+
         mark_compact(&*backend.history, &backend.dir).expect("mark");
         assert_eq!(versions(), [Some(NEW), Some(OLD)]);
+        // The store has nothing left to write into a copy.
+        let copy = base.path().join("copy");
+        backend.create_checkpoint(&copy).expect("checkpoint");
+        assert_eq!(read_store_schema_version(&copy).expect("read"), Some(NEW));
+
+        // A state that is loaded in shards is staged in the open directory.
+        let session = backend
+            .open_inline_merkle_v2_sharded_bulk_session_inner(&[(0, 127), (128, 255)])
+            .expect("session");
+        let staged = |dir: &Path| {
+            let names = std::fs::read_dir(dir).expect("read_dir");
+            let names = names.map(|entry| entry.expect("entry").file_name());
+            names
+                .filter(|name| name.to_string_lossy().contains(".staging."))
+                .count()
+        };
+        assert_eq!((staged(&moved), staged(&path)), (1, 0));
+        drop(session);
+        assert_eq!(staged(&moved), 0);
         assert_eq!(backend.schema_version().expect("version"), Some(NEW));
     }
 

@@ -1288,7 +1288,8 @@ pub trait StorageBackend: Debug + Send + Sync {
     }
 
     /// The version in `metadata.json` of the directory that the backend has open, wherever it is by now.
-    /// `None` without one, and on backends that leave the version to the store.
+    /// `None` without one, and on backends that leave the version to the store. A backend that has one also
+    /// puts it into the copies that [`Self::create_checkpoint`] makes.
     fn schema_version(&self) -> Result<Option<u64>, StoreError> {
         Ok(None)
     }
