@@ -22491,7 +22491,7 @@ mod tests {
         let (bad, _) = check(&damaged, end, chunk);
         assert!(bad.is_err(), "{bad:?}");
         // The same record in a file that can be read is a bad record.
-        let mut damaged = intact.clone();
+        let mut damaged = intact;
         damaged[starts[5] as usize + 40] ^= 1;
         let (bad, records) = check(&damaged, end, chunk);
         assert!(bad.unwrap().is_some());
