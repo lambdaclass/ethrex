@@ -43,8 +43,8 @@ or with the estimate.
 5. **Download.** The checks of a signed snapshot run at the same time, see [Signed
    snapshots](./clone_download.md#signed-snapshots). Fetching is given up when snap sync would have
    been faster in total.
-6. **Start.** The node starts as soon as the files are complete and synced. What has not been checked by then
-   is checked behind the [verification gate](./verification_gate.md): until all checks have passed, the
+6. **Start.** The node starts as soon as the files are complete and synced and the state is checked. What else has
+   not been checked by then is checked behind the [verification gate](./verification_gate.md): until all checks have passed, the
    node answers `SYNCING` and builds nothing. If one fails, it stops, deletes the data and uses snap sync.
 
 `--instant-boot` is a separate, explicit choice and comes before all this.
@@ -55,6 +55,25 @@ constants were measured on Mainnet on one machine (32 threads, NVMe, 1 Gbit/s): 
 sync that its link limited. With compressed snapshots (108 GB), a clone of Mainnet wins at 1 Gbit/s. Snap sync
 gains from faster links. Small machines were not measured: they need longer to start and for the checks, and
 also for a snap sync. Set `--snapshot.snap-sync-seconds` if you have measured it.
+
+## Meanwhile
+
+The download takes minutes, and a start needs more than the database: a consensus client that is at the head, peers,
+and the blocks since the snapshot. None of that needs the state. So a small node in the same process prepares it
+(`cmd/ethrex/early_start.rs`). It has the node's key and ports, and in memory the genesis block, and it cannot sync,
+execute or build anything.
+
+- It opens the engine API, but not the public RPC ports. Every payload and every forkchoice update is answered with
+  `SYNCING`, as by any node that syncs. With that a consensus client can sync to the head.
+- It looks for peers, and keeps those that it found for the start.
+- It fetches the blocks between the snapshot and the head that the consensus client has named, and keeps the ones that
+  the consensus client sends: at most 8,192 blocks and 1 GiB, in memory. They follow from the hash of the head, so a
+  peer cannot send others.
+
+When the datadir is in place, the small node closes its P2P ports. Its engine API stays open until the node has opened
+the database and needs the address. Then the node gets the head and the blocks. It executes them like any others, and it vouches for
+nothing before the [verification gate](./verification_gate.md) opens. If the blocks do not reach down to the
+snapshot, it fetches the rest from peers. If anything of this fails, the start only takes longer.
 
 ## Finality
 
@@ -80,5 +99,4 @@ its lock ends before its threads do. So at any moment the datadir is either as i
 | Restarted with `--trustless`, another `--syncmode` or without a source | Leftovers are deleted |
 | A directory of that name was not made by `auto`, or holds anything unknown | It is left alone, and snap sync starts |
 
-The node opens its RPC and P2P ports after a clone, not during it. A consensus client keeps trying to
-connect. Health checks need enough time for the download.
+The node opens its public RPC ports after a clone, not during it. Health checks need enough time for the download.

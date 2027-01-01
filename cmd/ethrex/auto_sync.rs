@@ -68,11 +68,12 @@ pub struct SnapshotOptions {
 }
 
 #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
-pub use linux::bootstrap;
+pub(crate) use linux::bootstrap;
 
 #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
 mod linux {
     use super::*;
+    use crate::early_start::EarlyStart;
     use crate::{
         cli::Options,
         labs_self_heal::{
@@ -82,7 +83,7 @@ mod linux {
         },
     };
     use ethrex_clone::bootstrap::{self, Fresh, Outcome, Settings};
-    use ethrex_common::types::Genesis;
+    use ethrex_common::types::{BlockNumber, Genesis};
     use ethrex_p2p::sync::SyncMode;
     use ethrex_storage::{
         DATADIR_LOCK_FILENAME, configured_external_code_slab_paths_without_datadir,
@@ -153,18 +154,20 @@ mod linux {
 
     /// Fill a fresh datadir from a snapshot, if `auto` and everything speaks for it. Returns whether
     /// it may have changed. `assessment` is what the startup would do with it, and `lock` the
-    /// lock on it, which stays valid.
-    pub async fn bootstrap(
+    /// lock on it, which stays valid. `prepare` begins with what else the start needs once it is clear that
+    /// the snapshot of a block is used. What it made is returned if that worked.
+    pub(crate) async fn bootstrap(
         auto: bool,
         opts: &Options,
         datadir: &Path,
         genesis: &Genesis,
         assessment: Option<&DatadirTransitionAssessment>,
         lock: Option<&DatadirLock>,
-    ) -> eyre::Result<bool> {
+        prepare: impl AsyncFnOnce(BlockNumber) -> eyre::Result<EarlyStart>,
+    ) -> eyre::Result<(bool, Option<EarlyStart>)> {
         // Only a datadir on disk has one.
         let Some(lock) = lock else {
-            return Ok(false);
+            return Ok((false, None));
         };
         let reason = if !auto || opts.dev {
             None
@@ -172,7 +175,9 @@ mod linux {
             Some("the datadir holds a database already, or something else".to_owned())
         } else {
             match settings(opts) {
-                Ok(settings) => return clone(settings, opts, datadir, genesis, lock).await,
+                Ok(settings) => {
+                    return clone(settings, opts, datadir, genesis, lock, prepare).await;
+                }
                 Err(reason) => Some(reason),
             }
         };
@@ -184,7 +189,7 @@ mod linux {
             Ok(false) => {}
             Err(err) => warn!("Could not delete an interrupted snapshot download: {err:#}"),
         }
-        Ok(false)
+        Ok((false, None))
     }
 
     async fn clone(
@@ -193,7 +198,8 @@ mod linux {
         datadir: &Path,
         genesis: &Genesis,
         lock: &DatadirLock,
-    ) -> eyre::Result<bool> {
+        prepare: impl AsyncFnOnce(BlockNumber) -> eyre::Result<EarlyStart>,
+    ) -> eyre::Result<(bool, Option<EarlyStart>)> {
         let policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
             datadir,
             false,
@@ -211,7 +217,13 @@ mod linux {
             beacon_nodes = settings.beacon_urls.len(),
             "--syncmode auto: looking for a snapshot to start from"
         );
-        let (send, done) = tokio::sync::oneshot::channel();
+        let (send, mut done) = tokio::sync::oneshot::channel();
+        // The download begins when the preparations have: these put files into the datadir, which are copied when
+        // it is replaced.
+        let (decide, mut decided) = tokio::sync::oneshot::channel();
+        let decide = Mutex::new(Some(decide));
+        let (begun, has_begun) = std::sync::mpsc::channel::<()>();
+        let has_begun = Mutex::new(has_begun);
         let (target, genesis) = (datadir.to_owned(), genesis.clone());
         let exchange = Arc::new(Mutex::new(()));
         let turn = exchange.clone();
@@ -235,8 +247,15 @@ mod linux {
                         megabytes_per_second = estimate.bytes_per_second / 1e6,
                         clone_seconds = estimate.clone_seconds,
                         snap_sync_seconds = estimate.snap_sync_seconds,
-                        "--syncmode auto: starting from a snapshot. The node opens its ports afterwards"
+                        "--syncmode auto: starting from a snapshot"
                     );
+                    let decide = decide.lock().ok().and_then(|mut decide| decide.take());
+                    if decide.is_some_and(|decide| decide.send(estimate.block_number).is_ok())
+                        && let Ok(has_begun) = has_begun.lock()
+                    {
+                        // An error says that the other side is done with it.
+                        let _ = has_begun.recv();
+                    }
                 });
                 let _ = send.send(outcome);
             })?;
@@ -248,17 +267,37 @@ mod linux {
             std::mem::forget(exchange.lock());
             eyre::eyre!("stopped while starting from a snapshot")
         };
-        let outcome = tokio::select! {
-            outcome = done => outcome?,
-            // Stopping is safe at any point, and the next start continues.
-            _ = terminate.recv() => return Err(stopped()),
-            _ = tokio::signal::ctrl_c() => return Err(stopped()),
+        let (mut early, mut waiting) = (None, Some((prepare, begun)));
+        let outcome = loop {
+            tokio::select! {
+                biased;
+                // Stopping is safe at any point, and the next start continues.
+                _ = terminate.recv() => return Err(stopped()),
+                _ = tokio::signal::ctrl_c() => return Err(stopped()),
+                base = &mut decided, if waiting.is_some() => {
+                    if let (Ok(base), Some((prepare, _begun))) = (base, waiting.take()) {
+                        match prepare(base).await {
+                            Ok(started) => early = Some(started),
+                            Err(err) => warn!("Nothing is prepared during the download: {err:#}"),
+                        }
+                    }
+                }
+                outcome = &mut done => break outcome?,
+            }
         };
         match outcome {
             Outcome::Cloned(result) => info!(%result, "--syncmode auto: started from a snapshot"),
             Outcome::SnapSync(reason) => {
                 warn!(decision = "snap sync", %reason, "--syncmode auto");
+                // A snap sync needs the consensus client and the peers itself.
+                if let Some(mut early) = early.take() {
+                    early.stop_network(datadir).await;
+                    early.stop_engine().await;
+                }
             }
+        }
+        if let Some(early) = &mut early {
+            early.stop_network(datadir).await;
         }
         // Another directory may be in its place now, also after a late error.
         let (held, there) = (
@@ -269,7 +308,7 @@ mod linux {
             (held.dev(), held.ino()) == (there.dev(), there.ino()),
             "the lock of the datadir changed while starting from a snapshot"
         );
-        Ok(true)
+        Ok((true, early))
     }
 
     #[cfg(test)]

@@ -3,7 +3,8 @@ use crate::{
         ExchangeCapabilitiesRequest,
         fork_choice::{ForkChoiceUpdatedV3, ForkChoiceUpdatedV4},
         payload::{
-            GetPayloadV5Request, GetPayloadV6Request, NewPayloadV4Request, NewPayloadV5Request,
+            GetPayloadV5Request, GetPayloadV6Request, NewPayloadV3Request, NewPayloadV4Request,
+            NewPayloadV5Request,
         },
     },
     types::{
@@ -186,6 +187,34 @@ impl EngineClient {
                     error_response.error.message
                 };
                 Err(GetPayloadError::RPCError(error_message).into())
+            }
+        }
+    }
+
+    pub async fn engine_new_payload_v3(
+        &self,
+        execution_payload: ExecutionPayload,
+        expected_blob_versioned_hashes: Vec<H256>,
+        parent_beacon_block_root: H256,
+    ) -> Result<PayloadStatus, EngineClientError> {
+        let request = NewPayloadV3Request {
+            payload: execution_payload,
+            expected_blob_versioned_hashes,
+            parent_beacon_block_root,
+        }
+        .into();
+
+        match self.send_request(request).await? {
+            RpcResponse::Success(result) => serde_json::from_value(result.result)
+                .map_err(NewPayloadError::SerdeJSONError)
+                .map_err(EngineClientError::from),
+            RpcResponse::Error(error_response) => {
+                let error_message = if let Some(data) = error_response.error.data {
+                    format!("{}: {:?}", error_response.error.message, data)
+                } else {
+                    error_response.error.message
+                };
+                Err(NewPayloadError::RPCError(error_message).into())
             }
         }
     }

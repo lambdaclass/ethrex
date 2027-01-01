@@ -4,6 +4,8 @@ pub mod auto_sync;
 pub mod cli;
 pub mod config;
 pub mod doctor;
+#[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+mod early_start;
 #[cfg(feature = "fork")]
 pub mod fork;
 pub mod initializers;

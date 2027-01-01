@@ -1439,6 +1439,13 @@ impl PeerHandler {
         Ok(())
     }
 
+    /// The head to sync to, if there is one, and whether the consensus client has named it in a forkchoice
+    /// update. Before its first one, this is the last block that it sent.
+    pub fn sync_target(&self) -> Option<(H256, bool)> {
+        let target = **self.shared_sync_target.get()?.load();
+        (!target.head.is_zero()).then_some((target.head, target.is_explicit_fcu))
+    }
+
     /// Requests block headers from any suitable peer, starting from the `start` block hash towards either older or newer blocks depending on the order
     /// - No peer returned a valid response in the given time and retry limits
     ///   Since request_block_headers brought problems in cases of reorg seen in this pr https://github.com/lambdaclass/ethrex/pull/4028, we have this other function to request block headers only for full sync.

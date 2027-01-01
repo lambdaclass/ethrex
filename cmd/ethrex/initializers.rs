@@ -8,7 +8,10 @@ use crate::{
 };
 use ethrex_blockchain::{Blockchain, BlockchainOptions, BlockchainType};
 use ethrex_common::fd_limit::raise_fd_limit;
-use ethrex_common::types::{BlockNumber, Genesis};
+use ethrex_common::{
+    H256,
+    types::{BlockNumber, Genesis},
+};
 use ethrex_config::networks::Network;
 use ethrex_rpc::WebSocketConfig;
 
@@ -425,6 +428,7 @@ pub async fn init_rpc_api(
         tracker,
         log_filter_handler,
         None,
+        None,
     )
     .await?
     .0
@@ -443,6 +447,8 @@ async fn init_rpc_api_with_prebound(
     tracker: TaskTracker,
     log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
     prebound: Option<ethrex_rpc::PreboundRpcListeners>,
+    // The head that the consensus client has named before this start.
+    sync_target: Option<H256>,
 ) -> eyre::Result<(ethrex_rpc::AuthRpcShutdownHandle, SocketAddr)> {
     if !is_memory_datadir(datadir) {
         init_datadir(datadir);
@@ -485,6 +491,10 @@ async fn init_rpc_api_with_prebound(
         tracker.clone(),
     )
     .await;
+    if let Some(head) = sync_target {
+        let _guard = store.lock_fcu().await;
+        syncer.sync_to_fcu_head(head);
+    }
 
     #[cfg(not(feature = "quote"))]
     let quotes = Default::default();
@@ -881,7 +891,7 @@ pub fn get_local_p2p_node(opts: &Options, signer: &SecretKey) -> (Node, NetworkC
     get_local_p2p_node_with_endpoints(opts, signer, bind_addr, external_addr)
 }
 
-fn get_local_p2p_node_with_endpoints(
+pub(crate) fn get_local_p2p_node_with_endpoints(
     opts: &Options,
     signer: &SecretKey,
     bind_addr: IpAddr,
@@ -2244,7 +2254,15 @@ pub async fn init_l1(
     // Helper that binds and retains real listening RPC TCP + IPC listeners strictly BEFORE any
     // destructive datadir transition/wipe so occupied ports, dual-stack/P2P conflicts, or invalid
     // IPC socket paths always abort startup with zero data loss.
+    // What a small node prepares while this one downloads a snapshot. It has the engine API until this one needs
+    // the address.
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    let early = tokio::sync::OnceCell::<crate::early_start::EarlyStart>::new();
     let bind_prebound_rpc = || async {
+        #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+        if let Some(early) = early.get() {
+            early.stop_engine().await;
+        }
         let http = ethrex_rpc::bind_listener(ethrex_rpc::RpcRole::Http, http_socket).await?;
         let authrpc =
             ethrex_rpc::bind_listener(ethrex_rpc::RpcRole::AuthRpc, authrpc_socket).await?;
@@ -2341,16 +2359,33 @@ pub async fn init_l1(
 
     // All settings are valid and the ports are free, so nothing silly can fail after a download.
     #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
-    let (storage_policy, requested_epoch) = if crate::auto_sync::bootstrap(
+    let (may_have_changed, prepared) = crate::auto_sync::bootstrap(
         auto_sync,
         &opts,
         &datadir,
         &genesis,
         assessment.as_ref(),
         datadir_lock.as_ref(),
+        async |base| {
+            crate::early_start::EarlyStart::begin(
+                &opts,
+                &network,
+                &datadir,
+                genesis.clone(),
+                base,
+                (p2p_bind_addr, p2p_external_addr),
+                authrpc_socket,
+            )
+            .await
+        },
     )
-    .await?
-    {
+    .await?;
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    if let Some(prepared) = prepared {
+        let _ = early.set(prepared);
+    }
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    let (storage_policy, requested_epoch) = if may_have_changed {
         // What the datadir holds now decides over the data epoch.
         let policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
             &datadir,
@@ -2910,6 +2945,19 @@ pub async fn init_l1(
         prebound_rpc = Some(bind_prebound_rpc().await?);
     }
 
+    // The engine API of the early start is closed now, so nothing is added any more.
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+    let sync_target = match early.into_inner() {
+        Some(early) => {
+            let head = early.hand_over(&store).await?;
+            forget_held_blocks_later(&store, &tracker, cancel_token.clone());
+            head
+        }
+        None => None,
+    };
+    #[cfg(not(all(feature = "ethrexdb", target_os = "linux")))]
+    let sync_target = None;
+
     // Track Auth-RPC shutdown completion independently of public HTTP/WS servers so
     // `server_shutdown` waits for Auth-RPC connection/classifier drain without being
     // delayed by a stalled public HTTP client before flushing the database.
@@ -2924,6 +2972,7 @@ pub async fn init_l1(
         tracker.clone(),
         log_filter_handler,
         prebound_rpc,
+        sync_target,
     )
     .await?;
 
@@ -3025,6 +3074,31 @@ pub async fn init_l1(
         p2p_context,
         effective_backend_label,
     ))
+}
+
+/// Blocks that were fetched before the start take memory until the node has executed them, or for an hour if it
+/// does not get there.
+#[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+fn forget_held_blocks_later(store: &Store, tracker: &TaskTracker, cancel_token: CancellationToken) {
+    let Some(last) = store.last_held_block() else {
+        return;
+    };
+    let store = store.clone();
+    tracker.spawn(async move {
+        for _ in 0..360 {
+            tokio::select! {
+                _ = cancel_token.cancelled() => return,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
+            }
+            if store
+                .get_latest_block_number()
+                .is_ok_and(|head| head >= last)
+            {
+                break;
+            }
+        }
+        store.release_held_blocks();
+    });
 }
 
 /// Strictly read-only subset of `validate_existing_identity_files` + `--ipcpath` reserved-artifact

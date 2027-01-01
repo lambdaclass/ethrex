@@ -4929,6 +4929,8 @@ pub struct Store {
     /// and recovery flag teardown never race and a late failure cannot reassert the latch after
     /// an earlier retry succeeded.
     canonical_wal_finalize_lock: Arc<Mutex<()>>,
+    /// See [`Self::hold_blocks`].
+    held_blocks: Arc<RwLock<HashMap<BlockHash, Block>>>,
     /// Storage backend (InMemory or EthrexDB).
     pub(crate) backend: Arc<dyn StorageBackend>,
     /// `true` when `backend` may use copy-on-write in-memory snapshots (`EngineType::InMemory`),
@@ -7080,10 +7082,36 @@ impl Store {
         self.write(PENDING_BLOCKS, block_hash.as_bytes().to_vec(), block_value)
     }
 
+    /// Keep blocks that were fetched before this database was there, so that a sync finds them as pending ones.
+    /// They are only in memory, and nobody has executed them. [`Self::release_held_blocks`] forgets them.
+    pub fn hold_blocks(&self, blocks: impl IntoIterator<Item = Block>) {
+        let mut held = self.held_blocks.write().unwrap_or_else(|e| e.into_inner());
+        held.extend(blocks.into_iter().map(|block| (block.hash(), block)));
+    }
+
+    fn held_block(&self, hash: BlockHash) -> Option<Block> {
+        let held = self.held_blocks.read().unwrap_or_else(|e| e.into_inner());
+        held.get(&hash).cloned()
+    }
+
+    /// The highest number among them.
+    pub fn last_held_block(&self) -> Option<BlockNumber> {
+        let held = self.held_blocks.read().unwrap_or_else(|e| e.into_inner());
+        held.values().map(|block| block.header.number).max()
+    }
+
+    pub fn release_held_blocks(&self) {
+        let mut held = self.held_blocks.write().unwrap_or_else(|e| e.into_inner());
+        *held = Default::default();
+    }
+
     pub async fn get_pending_block(
         &self,
         block_hash: BlockHash,
     ) -> Result<Option<Block>, StoreError> {
+        if let Some(block) = self.held_block(block_hash) {
+            return Ok(Some(block));
+        }
         self.read_async(PENDING_BLOCKS, block_hash.as_bytes().to_vec())
             .await?
             .map(|bytes| BlockRLP::from_bytes(bytes).to())
@@ -12831,6 +12859,7 @@ impl Store {
             pending_canonical_wal_sync: Arc::new(AtomicBool::new(false)),
             pending_pivot_manifest: Arc::new(Mutex::new(None)),
             canonical_wal_finalize_lock: Arc::new(Mutex::new(())),
+            held_blocks: Arc::default(),
             backend,
             uses_cow_snapshots: true,
             read_only,

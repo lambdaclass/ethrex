@@ -890,10 +890,9 @@ impl SyncManager {
     }
 
     /// Keeps this manager from starting sync cycles for as long as the returned guard
-    /// lives, for the fuzz harness, which has no peers to sync from: a cycle would only
-    /// run through its retries and outlive the input that started it. `None` if a cycle
-    /// is running already.
-    #[cfg(feature = "fuzzing")]
+    /// lives: for a node that only collects what it will need, and for the fuzz harness,
+    /// which has no peers to sync from, so that a cycle would only run through its retries
+    /// and outlive the input that started it. `None` if a cycle is running already.
     pub fn hold_sync_cycles(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
         let guard = self.syncer.clone().try_lock_owned().ok()?;
         Some(Box::new(guard))

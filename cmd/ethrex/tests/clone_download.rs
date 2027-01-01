@@ -22,7 +22,10 @@ use ethrex_common::{
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_rpc::{
     EngineClient,
-    types::{fork_choice::ForkChoiceState, payload::PayloadValidationStatus},
+    types::{
+        fork_choice::ForkChoiceState,
+        payload::{ExecutionPayload, PayloadValidationStatus},
+    },
 };
 use ethrex_storage::{
     EngineType, Store, ethrexdb,
@@ -39,7 +42,7 @@ use std::{
     process::{Child, Command, Output, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -603,7 +606,18 @@ fn start_with_epoch(
     extra: &[String],
     epoch: Option<&str>,
 ) -> (Node, String) {
-    let (auth, http, p2p) = (free_port(), free_port(), free_port());
+    start_on(chain, datadir, extra, epoch, (free_port(), free_port()))
+}
+
+/// With the ports of its engine API and of its public one.
+fn start_on(
+    chain: &Fixture,
+    datadir: &str,
+    extra: &[String],
+    epoch: Option<&str>,
+    (auth, http): (u16, u16),
+) -> (Node, String) {
+    let p2p = free_port();
     let log = chain.path(&format!("{datadir}.log"));
     let file = fs::File::create(&log).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_ethrex"))
@@ -630,7 +644,8 @@ fn start_with_epoch(
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let text = fs::read_to_string(&log).unwrap();
-        if text.contains("Auth-RPC server listening on")
+        // While it downloads a snapshot, it only opens the engine API.
+        if text.contains(&format!("HTTP-RPC server listening on 127.0.0.1:{http}"))
             && let Some(at) = text.find("enode://")
         {
             let enode = text[at..].split_whitespace().next().unwrap();
@@ -2183,6 +2198,121 @@ async fn a_fresh_node_starts_from_a_snapshot_by_default() {
     assert!(found.contains("holds a database already"), "{found}");
     assert!(!found.contains("looking for a snapshot"), "{found}");
     assert!(stored_head(&chain, "node") >= SNAPSHOT as u64);
+}
+
+/// While a node downloads a snapshot, its consensus client can sync, and it finds peers and fetches the blocks since
+/// then. Nothing of that is executed before the snapshot is checked and in place. Then nobody is needed to
+/// get to the head.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_prepares_its_start_during_the_download() {
+    let chain = Fixture::recent(TIP).await;
+    chain.forge("honest", async |_| {}).await;
+    sign(&chain, "honest", 0);
+    let secret = Bytes::from(vec![5; 32]);
+    fs::write(chain.path("jwt.hex"), hex::encode(&secret)).unwrap();
+    let hash = |number: usize| chain.blocks[number - 1].hash();
+    let (peer, enode) = start(&chain, "peer", &["--syncmode=full".into()]);
+    let update = async |port: u16, head| {
+        let state = ForkChoiceState {
+            head_block_hash: head,
+            safe_block_hash: hash(SNAPSHOT),
+            finalized_block_hash: hash(SNAPSHOT),
+        };
+        let client = EngineClient::new(&format!("http://127.0.0.1:{port}"), secret.clone());
+        let answer = client.engine_forkchoice_updated_v3(state, None).await;
+        answer.map(|answer| answer.payload_status.status)
+    };
+    // The last blocks only come from the consensus client.
+    let last_of_peer = TIP - 2;
+    let valid = PayloadValidationStatus::Valid;
+    assert_eq!(update(peer.1, hash(last_of_peer)).await.unwrap(), valid);
+
+    // The snapshot's files arrive once the test allows it.
+    let (objects, log_file) = (chain.path("honest-objects"), chain.path("node.log"));
+    let allowed = Arc::new(AtomicBool::new(false));
+    let is_allowed = allowed.clone();
+    let server = respond(move |path| {
+        let has_begun = || {
+            let log = fs::read(&log_file).unwrap_or_default();
+            String::from_utf8_lossy(&log).contains("starting from a snapshot")
+        };
+        while has_begun() && !is_allowed.load(Relaxed) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        fs::read(objects.join(path.trim_start_matches('/'))).ok()
+    });
+    let (auth, http) = (free_port(), free_port());
+    let args = [auto(&server), vec![format!("--bootnodes={enode}")]].concat();
+    let until = async |what: &str, is_done: &dyn Fn(&str) -> bool| {
+        let started = Instant::now();
+        loop {
+            let found = match chain.path("node.log").exists() {
+                true => log(&chain, "node"),
+                false => String::new(),
+            };
+            if is_done(&found) {
+                return found;
+            }
+            assert!(started.elapsed().as_secs() < 90, "{what}:\n{found}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let node = std::thread::scope(|scope| {
+        let node = scope.spawn(|| start_on(&chain, "node", &args, None, (auth, http)));
+        let prepared = async {
+            until("no engine API", &|log| {
+                log.contains("Syncing the consensus client")
+            })
+            .await;
+            assert!(
+                TcpListener::bind(("127.0.0.1", http)).is_ok(),
+                "only the engine API is open"
+            );
+            let syncing = PayloadValidationStatus::Syncing;
+            assert_eq!(update(auth, hash(last_of_peer)).await.unwrap(), syncing);
+            until("no blocks", &|log| {
+                log.contains("All blocks since the snapshot are there")
+            })
+            .await;
+            let client = EngineClient::new(&format!("http://127.0.0.1:{auth}"), secret.clone());
+            for number in last_of_peer + 1..=TIP {
+                let block = chain.blocks[number - 1].clone();
+                let root = block.header.parent_beacon_block_root.unwrap();
+                let payload = ExecutionPayload::from_block(block, None);
+                let answer = client.engine_new_payload_v3(payload, vec![], root).await;
+                assert_eq!(answer.unwrap().status, syncing);
+            }
+            assert_eq!(update(auth, hash(TIP)).await.unwrap(), syncing);
+            let found = log(&chain, "node");
+            assert!(!found.contains("Executing"), "{found}");
+            assert!(!chain.path("node/chain-1729/ethrexdb.dat").exists());
+        };
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(prepared));
+        // Nobody else has the blocks any more.
+        drop(peer);
+        allowed.store(true, Relaxed);
+        node.join().unwrap().0
+    });
+    let found = until("the node does not get to the head", &|log| {
+        log.contains(&format!("Last block: {TIP} "))
+    })
+    .await;
+    let place = |what: &str| {
+        found
+            .find(what)
+            .unwrap_or_else(|| panic!("no {what}: {found}"))
+    };
+    assert!(place("started from a snapshot") < place("Blocks that were fetched meanwhile"));
+    assert!(place("Blocks that were fetched meanwhile") < place("Executing"));
+    assert!(found.contains("complete=true"), "{found}");
+    assert!(found.contains("no peer download needed"), "{found}");
+    assert!(!found.contains("the node has to do this check"), "{found}");
+    let started = Instant::now();
+    while update(auth, hash(TIP)).await.unwrap() != valid {
+        assert!(started.elapsed().as_secs() < 60, "{}", log(&chain, "node"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    drop(node);
 }
 
 /// A node starts on files that were not checked completely. What would stop its start for ever is found
