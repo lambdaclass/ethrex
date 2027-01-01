@@ -64,7 +64,8 @@ and the blocks since the snapshot. None of that needs the state. So a small node
 sync whose sync never begins, so it cannot execute, choose or build a block.
 
 - It opens the engine API, but not the public RPC ports. Well-formed payloads and forkchoice updates are answered with
-  `SYNCING`, as by any node in snap sync. With that a consensus client can sync to the head.
+  `SYNCING`, as by any node in snap sync. With that a consensus client can sync to the head. Of the `eth_`
+  methods on that port, only those that need no state are served. `eth_call`, simulations and the like are refused.
 - It looks for peers, and keeps those that it found for the start.
 - It fetches the blocks between the snapshot and the head that the consensus client has named, and keeps the ones that
   the consensus client sends: together at most 8,192 blocks and 1 GiB as RLP, in memory. What peers send follows from the

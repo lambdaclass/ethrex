@@ -7100,11 +7100,16 @@ impl Store {
         self.held_blocks_mut().limit = (max_blocks, max_bytes);
     }
 
+    /// Whether this store only collects blocks, see [`Self::collect_blocks`].
+    pub fn collects_blocks(&self) -> bool {
+        self.held_blocks_ref().limit.0 > 0
+    }
+
     /// Keep a block in memory, if this store [collects](Self::collect_blocks) them and has room. Returns whether
     /// it is there now.
     pub fn hold_block(&self, block: &Block) -> bool {
         // All but a node that starts from a snapshot end here.
-        if self.held_blocks_ref().limit.0 == 0 {
+        if !self.collects_blocks() {
             return false;
         }
         let (hash, bytes) = (block.hash(), block.length());

@@ -2200,6 +2200,27 @@ async fn a_fresh_node_starts_from_a_snapshot_by_default() {
     assert!(stored_head(&chain, "node") >= SNAPSHOT as u64);
 }
 
+/// For the engine API, signed with its secret.
+fn token(secret: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let encode = |data: &[u8]| -> String {
+        let digits = data.chunks(3).flat_map(|part| {
+            let bits = (0..3).fold(0, |bits, i| {
+                bits << 8 | u32::from(*part.get(i).unwrap_or(&0))
+            });
+            (0..=part.len()).map(move |i| DIGITS[(bits >> (18 - 6 * i) & 63) as usize] as char)
+        });
+        digits.collect()
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let claims = format!(r#"{{"iat":{}}}"#, now.unwrap().as_secs());
+    let header = encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+    let signed = format!("{header}.{}", encode(claims.as_bytes()));
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
+    let signature = encode(ring::hmac::sign(&key, signed.as_bytes()).as_ref());
+    format!("{signed}.{signature}")
+}
+
 /// While a node downloads a snapshot, its consensus client can sync, and it finds peers and fetches the blocks since
 /// then. Nothing of that is executed before the snapshot is checked and in place. Then nobody is needed to
 /// get to the head.
@@ -2302,6 +2323,51 @@ async fn a_node_prepares_its_start_during_the_download() {
             let answer = answer.unwrap();
             assert_eq!(answer.payload_status.status, syncing);
             assert!(answer.payload_id.is_none());
+            // The other methods of this port: what needs the state is refused, also in a batch.
+            let ask = async |body: serde_json::Value| {
+                let url = format!("http://127.0.0.1:{auth}");
+                let request = reqwest::Client::new().post(url).bearer_auth(token(&secret));
+                let answer = request.json(&body).send().await.unwrap();
+                answer.json::<serde_json::Value>().await.unwrap()
+            };
+            let call = serde_json::json!({"to": Address::repeat_byte(0x42), "data": "0x"});
+            let refused = [
+                ("eth_call", serde_json::json!([call, "latest"])),
+                ("eth_estimateGas", serde_json::json!([call])),
+                ("eth_createAccessList", serde_json::json!([call, "latest"])),
+                (
+                    "eth_simulateV1",
+                    serde_json::json!([{"blockStateCalls": [{"calls": [call]}]}, "latest"]),
+                ),
+                ("eth_callBundle", serde_json::json!([{}])),
+                ("eth_getBalance", serde_json::json!([sender(), "latest"])),
+                ("eth_sendRawTransaction", serde_json::json!(["0x00"])),
+            ];
+            let request = |id: usize, method: &str, params: &serde_json::Value| serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+            let mut batch = Vec::new();
+            for (id, (method, params)) in refused.iter().enumerate() {
+                let request = request(id, method, params);
+                let answer = ask(request.clone()).await;
+                assert!(
+                    answer["error"].to_string().contains("no state yet"),
+                    "{method}: {answer}"
+                );
+                batch.push(request);
+            }
+            let answers = ask(batch.into()).await;
+            let answers = answers.as_array().unwrap();
+            assert_eq!(answers.len(), refused.len());
+            assert!(
+                answers
+                    .iter()
+                    .all(|a| a["error"].to_string().contains("no state yet")),
+                "{answers:?}"
+            );
+            let none = serde_json::json!([]);
+            let answer = ask(request(1, "eth_chainId", &none)).await;
+            assert_eq!(answer["result"], "0x6c1");
+            let answer = ask(request(1, "eth_syncing", &none)).await;
+            assert!(answer["result"].is_object(), "{answer}");
 
             assert_eq!(update(auth, hash(last_of_peer)).await.unwrap(), syncing);
             until("no blocks", &|log| {

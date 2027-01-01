@@ -4897,6 +4897,16 @@ async fn dispatch_authrpc_request_with_ingress(
     }
 }
 
+/// `eth_` methods that read neither accounts nor slots, and execute nothing.
+const NEEDS_NO_STATE: [&str; 6] = [
+    "eth_blockNumber",
+    "eth_chainId",
+    "eth_getBlockByHash",
+    "eth_getBlockByNumber",
+    "eth_getLogs",
+    "eth_syncing",
+];
+
 /// Handle requests from consensus client
 pub async fn map_authrpc_requests(
     req: &RpcRequest,
@@ -4913,6 +4923,17 @@ async fn map_authrpc_requests_with_ingress(
     match req.namespace() {
         Ok(RpcNamespace::Engine) => {
             map_engine_requests_with_ingress(req, context, ingress_at).await
+        }
+        // A node that prepares its start only has the genesis state. Nothing is executed on it, and nobody is told
+        // that it is the state of the chain. These are what a consensus client asks for.
+        Ok(RpcNamespace::Eth)
+            if context.storage.collects_blocks()
+                && !NEEDS_NO_STATE.contains(&req.method.as_str()) =>
+        {
+            Err(RpcErr::MethodNotServedHere {
+                method: req.method.clone(),
+                reason: "the node has no state yet: it downloads a snapshot".to_string(),
+            })
         }
         Ok(RpcNamespace::Eth) => map_eth_requests(req, context).await,
         // A known namespace that this port does not serve is not the same as an

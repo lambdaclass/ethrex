@@ -330,12 +330,15 @@ impl EarlyStart {
 }
 
 /// The first block that is missing on the way from `hash` down to `base`, if there is one. Also counts the ones
-/// that are there.
+/// above `base` that are there: none if the consensus client is behind the snapshot.
 fn first_missing(store: &Store, mut hash: H256, base: BlockNumber) -> (Option<H256>, usize) {
     let mut count = 0;
     while let Some((number, parent)) = store.held_link(hash) {
+        if number <= base {
+            return (None, count);
+        }
         count += 1;
-        if number <= base.saturating_add(1) {
+        if number == base.saturating_add(1) {
             return (None, count);
         }
         hash = parent;
@@ -355,9 +358,13 @@ async fn fetch_blocks(store: Store, mut peers: PeerHandler, base: BlockNumber) {
         };
         let (missing, count) = first_missing(&store, head, base);
         let Some(missing) = missing else {
-            if !is_announced {
+            if count > 0 && !is_announced {
                 is_announced = true;
-                info!(blocks = count, "All blocks since the snapshot are there");
+                info!(
+                    ?head,
+                    blocks = count,
+                    "All blocks since the snapshot are there"
+                );
             }
             continue;
         };
