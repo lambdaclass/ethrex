@@ -1613,6 +1613,10 @@ const AUTO_SFLT_OVERFLOW_COOLDOWN_MULT: u64 = 4;
 const AUTO_SFLT_WEAR_CHECK_BLOCKS: u64 = 256;
 const AUTO_SFLT_MAX_WEAR: f64 = 0.1;
 const AUTO_SFLT_MIN_HEADROOM_BYTES: usize = 1024 * 1024 * 1024;
+/// The live blocks that start a build must take at least this long each. A node that catches up
+/// commits many blocks per second: they would overflow the delta of a build that takes minutes, and
+/// [`MAX_AUTO_SFLT_ATTEMPTS`] such builds would leave the node without a filter until its restart.
+const AUTO_SFLT_MIN_BLOCK_TIME: std::time::Duration = std::time::Duration::from_millis(500);
 
 const AUTO_SFLT_OUTCOME_RUNNING: u8 = 0;
 const AUTO_SFLT_OUTCOME_DONE: u8 = 1;
@@ -1658,12 +1662,27 @@ fn is_snapshot_delta_overflow_error(msg: &str) -> bool {
     lower.contains("delta capacity exceeded") || lower.contains("overflow")
 }
 
+/// Page cache in a cgroup, which its usage includes and the kernel takes back when a process needs
+/// memory. Without it, a node that has read its database once looks full. `prefix` is `total_` for
+/// cgroup v1, whose plain values leave out the child groups.
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_page_cache(dir: &Path, prefix: &str) -> usize {
+    std::fs::read_to_string(dir.join("memory.stat")).map_or(0, |stat| {
+        stat.lines()
+            .filter_map(|line| line.strip_prefix(prefix)?.split_once(' '))
+            .filter(|(key, _)| matches!(*key, "inactive_file" | "active_file"))
+            .filter_map(|(_, bytes)| bytes.trim().parse::<usize>().ok())
+            .fold(0, usize::saturating_add)
+    })
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn cgroup_headroom_up_to_root(
     mount: &Path,
     relative: &str,
     limit_file: &str,
     usage_file: &str,
+    stat_prefix: &str,
 ) -> Option<usize> {
     let mut dir = mount.join(relative.trim_start_matches('/'));
     let mut min_headroom: Option<usize> = None;
@@ -1675,7 +1694,8 @@ fn cgroup_headroom_up_to_root(
                 .ok()
                 .and_then(|s| s.trim().parse::<usize>().ok())
         {
-            let rem = limit.saturating_sub(usage);
+            let used = usage.saturating_sub(cgroup_page_cache(&dir, stat_prefix));
+            let rem = limit.saturating_sub(used);
             min_headroom = Some(min_headroom.map_or(rem, |cur| cur.min(rem)));
         }
         if dir == mount || !dir.pop() {
@@ -1707,6 +1727,7 @@ fn has_auto_sflt_memory_headroom() -> bool {
                                 relative,
                                 "memory.max",
                                 "memory.current",
+                                "",
                             )
                         });
                     v2.or_else(|| {
@@ -1724,6 +1745,7 @@ fn has_auto_sflt_memory_headroom() -> bool {
                             relative,
                             "memory.limit_in_bytes",
                             "memory.usage_in_bytes",
+                            "total_",
                         )
                     })
                 });
@@ -1790,6 +1812,8 @@ struct AutoSfltInner {
     config: AutoSfltConfig,
     generation: u64,
     live_commits: u64,
+    /// When the first of `live_commits` came, see [`AUTO_SFLT_MIN_BLOCK_TIME`].
+    window_start: std::time::Instant,
     next_trigger_blocks: u64,
     paused: usize,
     shutting_down: bool,
@@ -1797,11 +1821,44 @@ struct AutoSfltInner {
     completed: bool,
     failures: u32,
     cancellations: u32,
+    /// A build skipped for lack of memory is logged once.
+    memory_skip_logged: bool,
     job: Option<ActiveAutoSfltJob>,
     #[cfg(test)]
     test_hook: Option<Arc<AutoSfltTestHook>>,
     #[cfg(test)]
     headroom_override: Option<bool>,
+    #[cfg(test)]
+    min_block_time_override: Option<std::time::Duration>,
+}
+
+impl AutoSfltInner {
+    fn min_block_time(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if let Some(time) = self.min_block_time_override {
+            return time;
+        }
+        AUTO_SFLT_MIN_BLOCK_TIME
+    }
+
+    /// Counts a commit. True if enough of them came, at the speed of a node that follows the chain.
+    fn count_live_commit(&mut self, now: std::time::Instant) -> bool {
+        if self.live_commits == 0 {
+            self.window_start = now;
+        }
+        self.live_commits = self.live_commits.saturating_add(1);
+        if self.live_commits < self.next_trigger_blocks {
+            return false;
+        }
+        let intervals = u32::try_from(self.live_commits - 1).unwrap_or(u32::MAX);
+        if now.saturating_duration_since(self.window_start)
+            < self.min_block_time().saturating_mul(intervals)
+        {
+            self.live_commits = 0;
+            return false;
+        }
+        true
+    }
 }
 
 /// Coordinates automatic, non-blocking, snapshot-based background `l3hot64m` `.sflt` construction
@@ -1920,17 +1977,21 @@ impl AutoSfltCoordinator {
                 config,
                 generation: initial_gen,
                 live_commits: 0,
+                window_start: std::time::Instant::now(),
                 paused: 0,
                 shutting_down: false,
                 triggered: already_attached,
                 completed: already_attached,
                 failures: 0,
                 cancellations: 0,
+                memory_skip_logged: false,
                 job: None,
                 #[cfg(test)]
                 test_hook: None,
                 #[cfg(test)]
                 headroom_override: None,
+                #[cfg(test)]
+                min_block_time_override: None,
             }),
             join_lock: Mutex::new(()),
         }
@@ -2035,6 +2096,8 @@ impl AutoSfltCoordinator {
         // Decouple integration tests from host memory availability while keeping the real Linux
         // headroom parser unit-tested separately.
         st.headroom_override = Some(true);
+        // Tests commit without the pause between live blocks.
+        st.min_block_time_override = Some(std::time::Duration::ZERO);
         self.enabled.store(cfg.enabled, Ordering::Release);
         self.fast_done_gen.store(
             if already_attached { cur_gen } else { u64::MAX },
@@ -2135,9 +2198,6 @@ impl AutoSfltCoordinator {
         }
     }
 
-    /// Non-blocking live-commit admission hook invoked strictly AFTER dropping `pub_fence`.
-    /// Callers may hold `v2_branch_lock`; `state` is held ONLY for pure in-memory bookkeeping
-    /// (never across `pub_fence`, `handle.join()`, `/proc`/cgroup I/O, or `thread::spawn()`).
     /// Every new slot takes a little of the filter's strength, in this run and in the ones before it,
     /// because the sidecar keeps it. A filter that lets more than `max_wear` of the empty reads
     /// through is dropped here, which starts the same training and build as on a node without one.
@@ -2174,6 +2234,9 @@ impl AutoSfltCoordinator {
         );
     }
 
+    /// Non-blocking live-commit admission hook invoked strictly AFTER dropping `pub_fence`.
+    /// Callers may hold `v2_branch_lock`; `state` is held ONLY for pure in-memory bookkeeping
+    /// (never across `pub_fence`, `handle.join()`, `/proc`/cgroup I/O, or `thread::spawn()`).
     fn on_live_commit(&self, store: &Arc<EthrexStateStore>, commit_gen: u64) {
         if !self.enabled.load(Ordering::Relaxed)
             || self.shutting_down.load(Ordering::Acquire)
@@ -2234,8 +2297,7 @@ impl AutoSfltCoordinator {
             {
                 return;
             }
-            st.live_commits = st.live_commits.saturating_add(1);
-            if st.live_commits < st.next_trigger_blocks {
+            if !st.count_live_commit(std::time::Instant::now()) {
                 return;
             }
             #[cfg(test)]
@@ -2270,6 +2332,12 @@ impl AutoSfltCoordinator {
                 && !st.triggered
             {
                 st.live_commits = 0;
+                if !std::mem::replace(&mut st.memory_skip_logged, true) {
+                    info!(
+                        needed_mib = AUTO_SFLT_MIN_HEADROOM_BYTES >> 20,
+                        "Too little free memory to build the ethrexdb .sflt storage filter; trying again later"
+                    );
+                }
             }
             return;
         }
@@ -20390,12 +20458,35 @@ mod tests {
             "/system.slice/ethrex.service",
             "memory.max",
             "memory.current",
+            "",
         );
         assert_eq!(rem, Some(512 * 1024 * 1024));
         assert!(!memory_headroom_sufficient(
             Some(8 * AUTO_SFLT_MIN_HEADROOM_BYTES),
             rem,
         ));
+        // Page cache is not used memory; anonymous memory is, and so is shared memory, which
+        // `file` includes.
+        std::fs::write(
+            parent_slice.join("memory.stat"),
+            format!(
+                "anon 1000\nfile {0}\nshmem {0}\ninactive_file {1}\nactive_file {1}\n",
+                3usize * 1024 * 1024 * 1024,
+                1024 * 1024 * 1024,
+            ),
+        )
+        .expect("write parent stat");
+        let headroom = |prefix| {
+            cgroup_headroom_up_to_root(
+                cg_root.path(),
+                "/system.slice/ethrex.service",
+                "memory.max",
+                "memory.current",
+                prefix,
+            )
+        };
+        assert_eq!(headroom(""), Some(2560 * 1024 * 1024));
+        assert_eq!(headroom("total_"), Some(512 * 1024 * 1024));
 
         // Exact pinned ethrexdb 8d96299 overflow error string must classify as overflow and apply
         // 4x cooldown (128 blocks for default 32).
@@ -20435,6 +20526,33 @@ mod tests {
             assert_eq!(st.failures, MAX_AUTO_SFLT_ATTEMPTS);
             assert!(st.triggered);
         }
+    }
+
+    #[test]
+    fn auto_sflt_counts_only_blocks_at_live_speed() {
+        let coord = AutoSfltCoordinator::new(
+            Arc::new(PublicationFence::new()),
+            AutoSfltConfig {
+                enabled: true,
+                budget_bytes: 64 * 1024 * 1024,
+                trigger_blocks: 32,
+                max_workers: 1,
+            },
+            false,
+        );
+        let mut st = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut now = std::time::Instant::now();
+        // Catching up, 50 blocks per second: never.
+        for _ in 0..1000 {
+            now += std::time::Duration::from_millis(20);
+            assert!(!st.count_live_commit(now));
+        }
+        // At the head, a block every 12 s: within two windows, as the first may have begun before.
+        let blocks = (1..=64).find(|_| {
+            now += std::time::Duration::from_secs(12);
+            st.count_live_commit(now)
+        });
+        assert!(blocks.is_some_and(|n| n <= 32), "{blocks:?}");
     }
 
     #[test]
