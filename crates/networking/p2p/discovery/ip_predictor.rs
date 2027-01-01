@@ -42,14 +42,14 @@ impl IpPredictor {
             self.ip_vote_period_start = Some(now);
         }
 
-        self.ip_votes
-            .entry(reported_ip)
-            .or_default()
-            .insert(voter_id);
+        let voters = self.ip_votes.entry(reported_ip).or_default();
+        voters.insert(voter_id);
+        let agreeing_votes = voters.len();
 
-        let total_votes: usize = self.ip_votes.values().map(|v| v.len()).sum();
+        // The fast first round ends as soon as one IP has enough agreeing votes.
+        // Only the IP just voted for can have newly reached the threshold.
         let round_ended = if !self.first_ip_vote_round_completed {
-            total_votes >= IP_VOTE_THRESHOLD
+            agreeing_votes >= IP_VOTE_THRESHOLD
         } else {
             self.ip_vote_period_start
                 .is_some_and(|start| now.duration_since(start) >= IP_VOTE_WINDOW)
