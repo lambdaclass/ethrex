@@ -3888,12 +3888,16 @@ async fn sequential_snap(
     .await?;
     // Recovery committed and kept the offer, so dropping it withdraws nothing.
     drop(snap2_offer);
-    // Synced EthrexDB nodes withhold snap capabilities during normal operation; rotate existing
-    // non-snap peers once snap-recovery escalation commits so slots open immediately for fresh
-    // snap-negotiated connections even if the peer table is full, unless the snap/2 peer wait
-    // already did.
+    // Rotate the peers that cannot serve what comes next once snap-recovery escalation commits, so
+    // slots open for others even if the peer table is full, unless the snap/2 peer wait already
+    // did. Healing the trie takes snap/1, and a node that was synced may have negotiated snap/2
+    // with every peer it has.
     if store.is_inline_merkle_v2() && uncommitted_escalation && !peers_rotated_for_snap {
-        let _ = peers.peer_table.disconnect_non_snap_peers();
+        let _ = if desired_needs_trie_nodes {
+            peers.peer_table.disconnect_non_snap1_peers()
+        } else {
+            peers.peer_table.disconnect_non_snap_peers()
+        };
     }
 
     let single_pivot_hash = deferred_single_pivot_header.as_ref().map(|h| h.hash());
@@ -10537,12 +10541,10 @@ fn enter_snap_recovery_on_commit(
     })
 }
 
-/// snap/1 and snap/2 offered to the peers that connect while a node that withholds snap waits for
-/// a snap/2 peer.
+/// The state-sync mode of a node that follows the chain and waits for a snap/2 peer.
 ///
-/// A synced EthrexDB node offers no snap while it follows the chain, so none of its peers
-/// negotiated snap/2. Dropping the offer withdraws it, unless snap recovery committed first: the
-/// node then state-syncs and keeps offering snap.
+/// In that mode the peer table keeps slots free for snap peers. Dropping the offer leaves the mode,
+/// unless snap recovery committed first: the node then state-syncs and stays in it.
 struct Snap2Offer {
     blockchain: Arc<Blockchain>,
     /// Whether snap recovery committed. Its commit callback runs in a blocking task that can
@@ -10629,8 +10631,8 @@ enum Snap2Preflight {
 /// sync still follows the chain with. Without a snap/2 peer the cycle would fail right after
 /// that, so it waits for one first, and a node that finds none keeps what it had.
 ///
-/// A node that withholds snap while it follows the chain (`withholds_snap`) has no peer that
-/// negotiated snap/2, so for the wait it offers snap to new peers. The offer is withdrawn when
+/// With `reserve_slots`, a node that does not state-sync yet enters state-sync mode for the wait, so
+/// that the peer table keeps slots free for snap peers. The offer is withdrawn when
 /// the wait ends without a peer, and handed back otherwise, to keep until snap recovery commits.
 ///
 /// `snap2_peer_connected` is asked every 500ms. When the first answer finds no snap/2 peer, the
@@ -10643,7 +10645,7 @@ enum Snap2Preflight {
 /// target once the wait is over. Neither a new target nor a slow answer moves the deadline.
 async fn preflight_snap2_recovery<R, P, Fut>(
     blockchain: &Arc<Blockchain>,
-    withholds_snap: bool,
+    reserve_slots: bool,
     rotate_peers: R,
     mut snap2_peer_connected: P,
     store: &Store,
@@ -10657,7 +10659,7 @@ where
 {
     const POLL: Duration = Duration::from_millis(500);
 
-    let offer = if withholds_snap {
+    let offer = if reserve_slots {
         Snap2Offer::raise(blockchain)
     } else {
         None
@@ -13576,14 +13578,14 @@ mod snap_version_tests {
     /// Pinned to snap/2 past Amsterdam with no snap/2 peer, a cycle SHALL fail
     /// once the wait runs out, before snap recovery drops anything: the journal
     /// stays and no recovery marker is written. Either node rotates the peers
-    /// without snap/2 once. A node that withholds snap offers snap/1 and snap/2
-    /// to new peers throughout the wait and withdraws the offer when the wait
-    /// fails; any other node keeps its flags.
+    /// without snap/2 once. A node that reserves slots for snap peers is in
+    /// state-sync mode throughout the wait and leaves it when the wait fails;
+    /// any other node keeps its flags.
     #[tokio::test(start_paused = true)]
     async fn without_a_snap2_peer_the_cycle_fails_before_dropping_the_journal() {
-        use crate::rlpx::p2p::{Capability, advertised_snap_capabilities_for_store};
+        use crate::rlpx::p2p::{Capability, advertised_snap_capabilities};
 
-        for withholds_snap in [true, false] {
+        for reserve_slots in [true, false] {
             let store = store_with_journal().await;
             let blockchain = Arc::new(blockchain());
             let (target, _latest) = approved_target(&store);
@@ -13593,7 +13595,7 @@ mod snap_version_tests {
 
             let preflight = preflight_snap2_recovery(
                 &blockchain,
-                withholds_snap,
+                reserve_slots,
                 || {
                     rotations.fetch_add(1, Ordering::Relaxed);
                 },
@@ -13610,7 +13612,7 @@ mod snap_version_tests {
             )
             .await;
 
-            let case = format!("withholds snap: {withholds_snap}");
+            let case = format!("reserves slots: {reserve_slots}");
             let err = match preflight {
                 Ok(_) => panic!("{case}: no snap/2 peer must fail the cycle"),
                 Err(err) => err,
@@ -13628,29 +13630,23 @@ mod snap_version_tests {
             assert!(
                 flags_while_waiting
                     .iter()
-                    .all(|&flags| flags == (withholds_snap, false)),
+                    .all(|&flags| flags == (reserve_slots, false)),
                 "{case}: {flags_while_waiting:?}"
             );
             assert_eq!(rotations.into_inner(), 1, "{case}");
             assert_eq!(state_sync_flags(&blockchain), (false, false), "{case}");
 
-            // What an EthrexDB node offers in `Hello` with those flags: snap/2
-            // during the wait only if it raised the offer, and nothing after.
-            let offers = |(active, needs_trie_nodes): (bool, bool)| {
-                advertised_snap_capabilities_for_store(active, needs_trie_nodes, true)
-            };
-            assert_eq!(
-                offers((withholds_snap, false)).contains(&Capability::snap(2)),
-                withholds_snap,
-                "{case}"
-            );
-            assert!(offers(state_sync_flags(&blockchain)).is_empty(), "{case}");
+            // The node offers snap/2 in `Hello` during the wait and after it.
+            for (_, needs_trie_nodes) in [(reserve_slots, false), state_sync_flags(&blockchain)] {
+                let offered = advertised_snap_capabilities(needs_trie_nodes);
+                assert!(offered.contains(&Capability::snap(2)), "{case}");
+            }
         }
     }
 
     /// With a snap/2 peer connected, the cycle SHALL enter snap recovery at
-    /// once, dropping the journal, without rotating any peer, and a node that
-    /// withholds snap SHALL keep offering it, since it now state-syncs.
+    /// once, dropping the journal, without rotating any peer, and SHALL stay
+    /// in the state-sync mode it entered for the wait.
     #[tokio::test(start_paused = true)]
     async fn a_snap2_peer_lets_snap_recovery_drop_the_journal() {
         let store = store_with_journal().await;

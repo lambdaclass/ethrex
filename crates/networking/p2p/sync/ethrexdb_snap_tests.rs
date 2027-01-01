@@ -4456,8 +4456,8 @@ async fn a_restart_without_the_headers_keeps_the_state() {
 ///    converges cleanly on a multi-block loopback chain with exact `0..=pivot.number` headers,
 ///    exact EthrexDB v6 `state_root`, `verify_inline_merkle_v2()`, and cleaned staging.
 /// 2. When header download fails (unlinked / mismatched target head), overlapped sync aborts
-///    promptly, NEVER activates state (`get_latest_block_number() == 0`), and cleans up
-///    `snap1_flat_staging` with zero leaked tasks or partial staging remnants.
+///    promptly, NEVER activates state (`get_latest_block_number() == 0`), and leaks
+///    no tasks. It keeps `snap1_flat_staging`, which is complete here, for the next cycle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn overlapped_anchored_headers_and_flat_accounts_converge_and_cancel_cleanly() {
     use super::flat_staging::FLAT_STAGING_DIR_NAME;
@@ -4607,8 +4607,8 @@ async fn overlapped_anchored_headers_and_flat_accounts_converge_and_cancel_clean
         assert_eq!(client_store.inline_merkle_v2_head_root(), Some(state_root));
     }
 
-    // Part B: Unlinked/forged target header fails anchored header validation -> cancels account
-    // download cleanly, NEVER activates state, and destroys flat staging.
+    // Part B: Unlinked/forged target header fails anchored header validation -> the cycle fails,
+    // NEVER activates state, and leaves only staging that a later cycle can resume from.
     {
         let mut forged_head = pivot.header.clone();
         forged_head.extra_data = Bytes::from_static(b"forged-unlinked-head");
@@ -4659,9 +4659,14 @@ async fn overlapped_anchored_headers_and_flat_accounts_converge_and_cancel_clean
             0,
             "failed overlapped sync must NEVER activate state"
         );
+        // The accounts were complete before the headers failed. Staging with a committed manifest
+        // is kept for the next cycle, which checks the state root before it activates anything.
         assert!(
-            !client_dir.join(FLAT_STAGING_DIR_NAME).exists(),
-            "failed overlapped sync must clean up partial flat staging"
+            client_dir
+                .join(FLAT_STAGING_DIR_NAME)
+                .join("manifest.bin")
+                .exists(),
+            "failed overlapped sync must keep only staging that a cycle can resume from"
         );
     }
 
