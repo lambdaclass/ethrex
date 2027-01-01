@@ -240,6 +240,8 @@ impl DiscoveryServer {
             None
         };
 
+        peer_table.dial_first(bootnodes.clone())?;
+
         let ip_override_locked = config.nat_extip_set;
         let mut server = Self {
             local_node,
