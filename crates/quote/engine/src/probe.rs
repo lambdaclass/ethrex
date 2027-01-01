@@ -117,12 +117,11 @@ impl Known {
         let all = MAX_POOLS + self.extra;
         let among =
             |which: &dyn Fn(&Source) -> bool| self.sources.iter().filter(|s| which(s)).count();
-        // A vault can be anybody's too, where any token is followed. There are few that matter.
+        // A vault can be anybody's too, where any token is followed. There are few that matter, so
+        // those past their share are there as long as nothing else needs the room.
         let vault = |kind: &Kind| matches!(kind, Kind::Vault);
-        if vault(&kind) && among(&|s| vault(&s.pool.kind)) >= all / 8 {
-            debug!(pool = ?address, "No room for another vault");
-            return;
-        }
+        let vaults = among(&|s| vault(&s.pool.kind));
+        let spare = !vault(&kind) && vaults > all / 8;
         let crowded = open(&kind) && among(&rival) >= MOST_OPEN;
         let many = open(&kind) && among(&|s| open(&s.pool.kind)) >= all / 4 * 3;
         if crowded || many || self.sources.len() >= all {
@@ -131,6 +130,8 @@ impl Known {
             let place = self.sources.iter().position(|s| {
                 useless(s) && (!open(&kind) || open(&s.pool.kind)) && (!crowded || rival(s))
             });
+            let last_vault = || self.sources.iter().rposition(|s| vault(&s.pool.kind));
+            let place = place.or_else(|| last_vault().filter(|_| spare && !crowded && !many));
             let Some(place) = place else {
                 debug!(pool = ?address, "No room for another pool that needs trying");
                 return;
@@ -175,6 +176,11 @@ impl Known {
         let there: HashSet<_> = pools.iter().map(identity).collect();
         self.sources
             .retain(|source| there.contains(&identity(&source.pool)));
+    }
+
+    /// Whether there are pools that there has been no occasion to sample yet.
+    pub fn untried(&self) -> bool {
+        self.sources.iter().any(Source::untried)
     }
 
     /// Whether there is anything to refresh.
@@ -277,7 +283,7 @@ impl Known {
         let mut stale = Vec::new();
         let mut roots = Roots::default();
         for source in &mut self.sources {
-            if new && (source.sampled_at.is_some() || source.missed > 0) {
+            if new && !source.untried() {
                 continue;
             }
             let holds = match source.sampled_at {
@@ -418,6 +424,10 @@ fn sample_all(
 }
 
 impl Source {
+    fn untried(&self) -> bool {
+        self.sampled_at.is_none() && self.missed == 0
+    }
+
     /// Whether what is watched still holds what it did. `at` as for [`Known::settled`]: one block
     /// is looked at once.
     fn unchanged(
@@ -971,15 +981,17 @@ mod tests {
             known.add(a, [a, Address::from_low_u64_be(token)], hooked(10_000 + n));
         }
         assert_eq!(known.sources.len(), MAX_POOLS / 4 * 3 + 1);
-        // Nor do vaults take all of that.
+        // Vaults may take the rest, until others need it.
         for n in 100..200 {
             known.add(Address::from_low_u64_be(n), [a, b], Kind::Vault);
         }
-        assert_eq!(known.sources.len(), MAX_POOLS / 4 * 3 + MAX_POOLS / 8);
+        assert_eq!(known.sources.len(), MAX_POOLS);
         for n in 200..300 {
             known.add(Address::from_low_u64_be(n), [a, b], Kind::Maverick);
         }
         assert_eq!(known.sources.len(), MAX_POOLS);
+        let vaults = known.sources.iter().filter(|s| s.pool.kind == Kind::Vault);
+        assert_eq!(vaults.count(), MAX_POOLS / 8);
     }
 
     /// A pool that gives more further on: the points before that may not be above the line back

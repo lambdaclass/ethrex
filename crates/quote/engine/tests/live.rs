@@ -2867,6 +2867,21 @@ async fn follows_any_token_once_asked() {
     // No number is used again.
     let all: BTreeSet<_> = numbers.iter().flatten().collect();
     assert_eq!(all.len(), 12);
+
+    // What a subscription is on stays, whatever else is asked for. There is not room for two.
+    let small = Arc::new(small);
+    let held = small.hold(&[(address(one), address(USDC))]).unwrap();
+    let again = small.hold(&[(address(USDC), address(one))]);
+    assert!(again.is_some() && small.hold(&[(address(two), address(USDC))]).is_none());
+    for token in [one, two, one, two] {
+        small.follow_tokens(address(token), address(USDC)).unwrap();
+        assert!(small.follows(address(one), address(USDC)));
+        assert!(!small.follows(address(two), address(USDC)));
+    }
+    drop(held);
+    assert!(small.hold(&[(address(two), address(USDC))]).is_none());
+    drop(again);
+    assert!(small.hold(&[(address(two), address(USDC))]).is_some());
 }
 
 /// Pools of Curve and Fluid are listed by exchange rather than looked up by token. Those of a
@@ -3992,8 +4007,8 @@ async fn pools_to_try_again_follow_the_first_quotes() {
     ));
     engine.update().unwrap();
     let target: &'static str = hex::encode(router()).leak();
-    let id = file["pools"][1]["id"].as_str().unwrap();
-    let call = probe_call(&file, id, USDC, 100_000_000);
+    let pool = file["pools"][1]["id"].as_str().unwrap();
+    let call = probe_call(&file, pool, USDC, 100_000_000);
     // A swap gives the pool away.
     let head = chain.block(&head, &[(target, call.clone())]).await;
     chain.commit(&head).await;
@@ -4012,8 +4027,8 @@ async fn pools_to_try_again_follow_the_first_quotes() {
     let latest = eventually("all pools", || {
         let latest = building.latest().filter(|b| b.ahead.transactions == 1)?;
         let pools = latest.ahead.snapshot.pools.len();
-        assert_eq!(pools, usize::from(latest.complete));
-        latest.complete.then_some(latest)
+        assert_eq!(pools, usize::from(latest.complete()));
+        latest.complete().then_some(latest)
     })
     .await;
     // The swap in the block moved the price.
@@ -4024,6 +4039,34 @@ async fn pools_to_try_again_follow_the_first_quotes() {
     let [before, after] = [&engine.snapshot().unwrap(), &latest.ahead.snapshot].map(|s| quote(s));
     assert!(before.is_some() && after.is_some(), "{before:?} {after:?}");
     assert_ne!(before, after);
+
+    // A confirmed block that moved it leaves it out for a moment as well. A block built on that one
+    // does not touch it, and still has no more than its parent.
+    let mut next = head;
+    for id in 2..6 {
+        let call = probe_call(&file, pool, USDC, 100_000_000);
+        next = chain.block(&next, &[(target, call)]).await;
+        chain.commit(&next).await;
+        Arc::clone(&chain.blockchain)
+            .initiate_payload_build(chain.template(&next, id), id)
+            .await
+            .unwrap();
+        let updated = {
+            let engine = Arc::clone(&engine);
+            tokio::task::spawn_blocking(move || engine.update().unwrap())
+        };
+        eventually("all pools again", || {
+            let latest = building.latest()?;
+            // Asked first: it can become true at any time.
+            let complete = latest.complete();
+            let pools = latest.ahead.snapshot.pools.len();
+            let ours = latest.ahead.snapshot.hash == next.hash();
+            assert!(!complete || pools == 1);
+            (ours && complete).then_some(())
+        })
+        .await;
+        updated.await.unwrap();
+    }
     stop.cancel();
     following.await.unwrap();
     assert!(building.latest().is_none());

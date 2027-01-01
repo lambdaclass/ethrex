@@ -17,7 +17,7 @@ ethrex --http.api eth,quote --ws.enabled --quote.any
 
 ## Any token, or some pairs
 
-With `--quote.any` the node quotes any token, with nothing to set up. It always follows WETH, USDC, USDT, WBTC and DAI. The first request that names another token looks up its pools with those five, and with the other token of the request, in the node's own state. From then on they are followed block by block like the rest.
+With `--quote.any` the node quotes any token, with nothing to set up. It always follows WETH, USDC, USDT, WBTC and DAI. The first request that names another token looks up its pools with those five, and with the other token of the request, in the node's own state. From then on they are followed block by block like the rest. There is room for 1,000 tokens, and pairs of tokens outside those five, and past that the ones asked for longest ago go. Those of subscriptions stay, up to half of the room: then the node refuses subscriptions to more.
 
 - A route goes through those five tokens and the two of the request, never through a token that somebody else asked for.
 - The node follows the 1,000 tokens asked for last, counting two tokens outside the five that are asked for together as one more. A token asked for again after an hour gets its new pools looked up too. What had no pool is looked up again after ten blocks.

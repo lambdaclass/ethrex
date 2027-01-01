@@ -118,9 +118,13 @@ pub(crate) struct Known {
 }
 
 impl Known {
-    /// The pool id in a log, if its settings are not known and worth looking for.
+    /// The [`name`] of the pool in a log, if its settings are not known and worth looking for.
     pub fn new_id(&mut self, log: &Log) -> Option<H256> {
-        let id = pool_in(log).filter(|id| !self.keys.contains_key(id))?;
+        let id = named_in(log).filter(|id| !self.keys.contains_key(id))?;
+        // This one has the settings in it.
+        if log.topics.first() == Some(&INITIALIZED) {
+            return Some(id);
+        }
         if self.looked.len() >= MOST_LOOKED && !self.looked.contains_key(&id) {
             self.looked.clear();
         }
@@ -130,7 +134,20 @@ impl Known {
     }
 }
 
-/// The pools whose settings a transaction has in its calldata, by id: somebody has to tell the
+/// What tells a pool from all others: the same settings have the same id in both contracts.
+pub(crate) fn name(core: Address, id: H256) -> H256 {
+    if core == CORE_V2 {
+        return H256(id.0.map(|byte| !byte));
+    }
+    id
+}
+
+/// The [`name`] of the pool that a log of the core contract is about.
+pub(crate) fn named_in(log: &Log) -> Option<H256> {
+    pool_in(log).map(|id| name(log.address, id))
+}
+
+/// The pools whose settings a transaction has in its calldata, by [`name`]: somebody has to tell the
 /// contract. Most of what comes out is no pool at all.
 pub(crate) struct Told(HashMap<H256, Key>);
 
@@ -172,7 +189,7 @@ impl Told {
                             token1: *token1,
                             config,
                         };
-                        told.insert(key.id(), key);
+                        told.insert(key.name(), key);
                     }
                 }
             }
@@ -180,8 +197,8 @@ impl Told {
         Self(told)
     }
 
-    pub fn get(&self, core: Address, id: H256) -> Option<Key> {
-        self.0.get(&id).filter(|key| key.core == core).copied()
+    pub fn get(&self, name: H256) -> Option<Key> {
+        self.0.get(&name).copied()
     }
 }
 
@@ -311,17 +328,20 @@ impl Key {
         keccak(words.map(|word: H256| word.0).concat())
     }
 
+    pub fn name(&self) -> H256 {
+        name(self.core, self.id())
+    }
+
     /// Which pools to rather follow where there are too many: those with usual settings, and then
     /// those with the most liquidity, for what it is at their price.
     pub fn rank(&self, view: &View, going: &Going) -> Result<Rank, QuoteError> {
-        let id = self.id();
-        let (price, _, liquidity) = price(view, self.core, id)?;
+        let (price, _, liquidity) = price(view, self.core, self.id())?;
         let there = !price.is_zero();
         let depth = match there {
             true => going.depth(self.tokens(), f64::from(price) / 2f64.powi(128), liquidity),
             false => 0,
         };
-        Ok((there && self.is_usual(), depth, id))
+        Ok((there && self.is_usual(), depth, self.name()))
     }
 
     pub fn tokens(&self) -> (Address, Address) {
@@ -475,7 +495,7 @@ mod tests {
         data.extend([3; 9]);
         let tokens = [WETH, USDC];
         let find = |data: &[u8], tokens: &[Address], mut hashes| {
-            Told::new(data, tokens, &mut hashes).get(key.core, key.id())
+            Told::new(data, tokens, &mut hashes).get(key.name())
         };
         assert_eq!(find(&data, &tokens, 1_000), Some(key));
         assert_eq!(find(&data, &[WETH], 1_000), None);
@@ -511,6 +531,32 @@ mod tests {
             known.new_id(&log);
         }
         assert!(known.looked.len() <= MOST_LOOKED);
+        // A log with the settings in it is always looked at, however often others were not enough.
+        log.data = vec![7; SWAP_EVENT].into();
+        while known.new_id(&log).is_some() {}
+        log.topics = vec![INITIALIZED];
+        log.data = vec![7; 128].into();
+        assert!(known.new_id(&log).is_some());
+    }
+
+    /// A pool over all prices has the same id in both contracts.
+    #[test]
+    fn tells_the_same_settings_in_both_contracts_apart() {
+        let tokens = [WETH, Address::from_low_u64_be(7)];
+        let mut settings = [0; 12];
+        settings[7] = 1;
+        let config = config(Address::zero(), &settings);
+        let told = Told::new(&config.0, &tokens, &mut 1_000);
+        for core in [CORE, CORE_V2] {
+            let (token0, token1) = (tokens[1], tokens[0]);
+            let key = Key {
+                core,
+                token0,
+                token1,
+                config,
+            };
+            assert_eq!(told.get(name(core, key.id())), Some(key));
+        }
     }
 
     #[test]

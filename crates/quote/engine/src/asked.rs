@@ -99,6 +99,28 @@ pub(crate) struct Asked {
     /// What had no pool, and the block at which it was looked up. Anybody can name tokens that do
     /// not exist, and two that do often have no pool of their own.
     barren: HashMap<Entry, u64>,
+    /// What lasting subscriptions are on, and how many of them. These are not dropped.
+    held: HashMap<Entry, usize>,
+}
+
+/// Keeps tokens followed until it is dropped. See [`QuoteEngine::hold`].
+pub struct Held {
+    engine: Arc<QuoteEngine>,
+    entries: HashSet<Entry>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut asked = self.engine.asked.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in &self.entries {
+            if let Some(times) = asked.held.get_mut(entry) {
+                *times -= 1;
+                if *times == 0 {
+                    asked.held.remove(entry);
+                }
+            }
+        }
+    }
 }
 
 impl Asked {
@@ -174,6 +196,28 @@ impl QuoteEngine {
         all
     }
 
+    /// Keeps the tokens of some pairs from being dropped once they are followed. `None` if too many
+    /// are held already: half of the room stays for what is asked for once. Without that, more
+    /// subscriptions than there is room for would push out each other's tokens over and over.
+    pub fn hold(self: &Arc<Self>, pairs: &[(Address, Address)]) -> Option<Held> {
+        let pairs = pairs.iter().filter(|_| self.any);
+        let entries: HashSet<_> = pairs.flat_map(|(a, b)| self.entries(*a, *b)).collect();
+        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        let new = entries.iter().filter(|e| !asked.held.contains_key(e));
+        let new = new.count();
+        if new > 0 && asked.held.len() + new > self.max_asked.div_ceil(2) {
+            return None;
+        }
+        for entry in &entries {
+            *asked.held.entry(*entry).or_default() += 1;
+        }
+        drop(asked);
+        Some(Held {
+            engine: Arc::clone(self),
+            entries,
+        })
+    }
+
     /// Looks up the pools of two tokens that are not followed yet, or not looked up for an hour,
     /// and adds them to the snapshot. It waits for an update that is under way.
     pub fn follow_tokens(&self, a: Address, b: Address) -> Result<(), QuoteError> {
@@ -231,7 +275,7 @@ impl QuoteEngine {
             // That chose anew among the pools that anybody can make. Others of these pairs have to
             // go, or there would be more than the most.
             let id = |pool: &Pool| match (&pool.kind, &pool.state) {
-                (Kind::V4 { id, .. }, State::V3(_)) | (Kind::Ekubo { id, .. }, _) => Some(*id),
+                (Kind::V4 { .. }, State::V3(_)) | (Kind::Ekubo { .. }, _) => pool.name(),
                 _ => None,
             };
             let (ours, chosen) = (Pairs::new(&pairs), found.iter().filter_map(id));
@@ -263,15 +307,17 @@ impl QuoteEngine {
             }
             looked.push((entry, any));
         }
-        let bench = Bench::new(self, &header)?;
-        let now = Snapshot::new(snapshot.number, snapshot.hash, pools, &self.core);
         // Only those that came with these tokens. Others have had their time in this block.
-        let fresh = known.probed.refresh(&bench, &mut next, &view, &now, true)?;
-        let mut pools = now.pools;
-        for pool in fresh {
-            pools.retain(|old| identity(old) != identity(&pool));
-            pools.push(pool);
-            added += 1;
+        if known.probed.untried() {
+            let bench = Bench::new(self, &header)?;
+            let now = Snapshot::new(snapshot.number, snapshot.hash, pools, &self.core);
+            let fresh = known.probed.refresh(&bench, &mut next, &view, &now, true)?;
+            pools = now.pools;
+            for pool in fresh {
+                pools.retain(|old| identity(old) != identity(&pool));
+                pools.push(pool);
+                added += 1;
+            }
         }
         // Held until the snapshot is out, so that nobody is told of pools that are not in it yet.
         let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
@@ -306,13 +352,12 @@ impl QuoteEngine {
         if asked.followed.len() <= self.max_asked {
             return false;
         }
-        let mut by_age: Vec<(Instant, Entry)> = asked
-            .followed
-            .iter()
-            .map(|(e, times)| (times.asked, *e))
-            .collect();
+        let excess = asked.followed.len() - self.max_asked;
+        let free = asked.followed.iter();
+        let free = free.filter(|(entry, _)| !asked.held.contains_key(entry));
+        let mut by_age: Vec<(Instant, Entry)> = free.map(|(e, times)| (times.asked, *e)).collect();
         by_age.sort_unstable();
-        for (_, entry) in &by_age[..by_age.len() - self.max_asked] {
+        for (_, entry) in by_age.iter().take(excess) {
             asked.followed.remove(entry);
             known.pairs.drop(&self.pairs_of(*entry));
         }

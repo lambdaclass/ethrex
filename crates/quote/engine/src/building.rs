@@ -20,14 +20,22 @@ pub struct Building {
     pub block: H256,
     /// Routes and swaps can be asked of it as of any other. See [`QuoteEngine::swap_after`].
     pub ahead: Arc<Ahead>,
-    /// Whether all pools are there. Quotes come first without those that are known by trying swaps
-    /// and that the block touched, and again once they have been tried.
-    pub complete: bool,
+    /// Whether those known by trying swaps, and that the block touched, have been tried again.
+    tried: bool,
     built: Arc<BuiltBlock>,
     /// The confirmed pools it started from.
     base: Arc<Snapshot>,
     /// Tells the follower to stop.
     stop: CancellationToken,
+}
+
+impl Building {
+    /// Whether all pools are there. Quotes come first without those that are known by trying swaps
+    /// and that the block touched, and again once they have been tried. The confirmed pools it
+    /// started from can lack some for a moment too, and this tells as soon as they do not.
+    pub fn complete(&self) -> bool {
+        self.tried && self.base.complete()
+    }
 }
 
 /// Follows the blocks that the node builds. It works on a thread of its own, after the builder
@@ -84,7 +92,7 @@ impl BuildingQuotes {
         Some(Building {
             block: building.block,
             ahead: Arc::new(ahead),
-            complete: true,
+            tried: true,
             built: Arc::clone(&building.built),
             base: Arc::clone(&building.base),
             stop: building.stop.clone(),
@@ -158,7 +166,7 @@ impl BuildingQuotes {
                 }
                 let (base, ahead) = engine.ahead_of_block(&block.result)?;
                 Ok::<_, AheadError>(Some(Building {
-                    complete: ahead.lost.is_empty(),
+                    tried: ahead.lost.is_empty(),
                     block: block.result.payload.header.hash(),
                     ahead: Arc::new(ahead),
                     built: block,
@@ -173,7 +181,7 @@ impl BuildingQuotes {
                     let building = Arc::new(building);
                     self.latest.store(Some(Arc::clone(&building)));
                     rest = None;
-                    if !building.complete
+                    if !building.tried
                         && let Some(work) = blocks.begin_work().await
                     {
                         let quotes = Arc::clone(&self);

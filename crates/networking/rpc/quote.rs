@@ -6,7 +6,7 @@ use crate::{RpcApiContext, RpcErr, RpcHandler};
 use ethrex_common::{Address, H256, U256, types::MempoolTransaction};
 use ethrex_crypto::NativeCrypto;
 use ethrex_quote_engine::{
-    Ahead, Exchange, Feed, Kind, MAKERS, Order, Pool, QuoteEngine, Route, SWAP_GAS, Snapshot,
+    Ahead, Exchange, Feed, Held, Kind, MAKERS, Order, Pool, QuoteEngine, Route, SWAP_GAS, Snapshot,
     State, SwapError,
 };
 use serde::{Deserialize, de::DeserializeOwned};
@@ -311,6 +311,12 @@ async fn run_in_turn<T: Send + 'static>(
     .await
 }
 
+/// Keeps the tokens of a subscription followed for as long as it lasts.
+fn hold(engine: &Arc<QuoteEngine>, pairs: &[(Address, Address)]) -> Result<Held, RpcErr> {
+    let held = engine.hold(pairs);
+    held.ok_or_else(|| RpcErr::ServerError("subscriptions are on too many tokens".to_owned()))
+}
+
 /// The turn to look up tokens. It does nothing if all is `settled` once its turn comes.
 async fn look_up(
     settled: impl FnOnce() -> bool,
@@ -522,6 +528,7 @@ pub(crate) async fn subscribe_route(
     // Bad requests fail here rather than in silence later.
     request.amount()?;
     one_cost(request.leg_cost, request.gas_price)?;
+    let held = hold(&engine(context)?, &[(request.token_in, request.token_out)])?;
     follow(&engine(context)?, request.token_in, request.token_out).await?;
     let turn = SEARCH.next().await?;
     request.find_apart(turn, &snapshot(context)?).await?;
@@ -536,6 +543,7 @@ pub(crate) async fn subscribe_route(
     };
     let subscription = id.clone();
     tokio::spawn(async move {
+        let _held = held;
         tokio::select! {
             () = stop.cancelled() => {}
             () = sender.closed() => {}
@@ -622,6 +630,7 @@ pub(crate) async fn subscribe_pools(
         return Err(RpcErr::BadParams(reason));
     }
     let engine = engine(context)?;
+    let held = hold(&engine, &request.pairs)?;
     for (a, b) in &request.pairs {
         follow(&engine, *a, *b).await?;
     }
@@ -636,6 +645,7 @@ pub(crate) async fn subscribe_pools(
     };
     let subscription = id.clone();
     tokio::spawn(async move {
+        let _held = held;
         tokio::select! {
             () = stop.cancelled() => {}
             () = sender.closed() => {}

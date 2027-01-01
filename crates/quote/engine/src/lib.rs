@@ -44,11 +44,12 @@ mod v4;
 use arc_swap::ArcSwapOption;
 use ask::{More, NextBlock, next_header};
 pub use asked::CORE;
+pub use asked::Held;
 use asked::{Asked, Pairs};
 pub use building::{Building, BuildingQuotes};
 use bytes::Bytes;
 pub use convert::Converter;
-use crowd::{Crowd, Going};
+use crowd::{Going, settle};
 use ethrex_blockchain::vm::StoreVmDatabase;
 use ethrex_common::{
     Address, Bloom, BloomInput, H256,
@@ -67,7 +68,6 @@ use many::each;
 pub use pending::{Ahead, AheadError};
 pub use request::{Filled, MakerByRequest, Request, Signed};
 use std::{
-    cell::LazyCell,
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc, Mutex, OnceLock,
@@ -360,6 +360,15 @@ pub struct Pool {
 }
 
 impl Pool {
+    /// What tells a pool of V4 or Ekubo from all others of these. Each has one contract for many.
+    pub(crate) fn name(&self) -> Option<H256> {
+        match self.kind {
+            Kind::V4 { id, .. } => Some(id),
+            Kind::Ekubo { id, .. } => Some(ekubo::name(self.address, id)),
+            _ => None,
+        }
+    }
+
     /// Whose design it is, as the RPC names it.
     pub fn protocol(&self) -> &'static str {
         match self.kind {
@@ -1201,13 +1210,10 @@ impl QuoteEngine {
     ) -> Result<(usize, usize), QuoteError> {
         let mut found: Vec<Pool> = Vec::new();
         let mut dropped = HashSet::new();
-        let ids = snapshot.pools.iter().filter_map(|pool| match pool.kind {
-            Kind::V4 { id, .. } | Kind::Ekubo { id, .. } => Some(id),
-            _ => None,
-        });
+        let ids = snapshot.pools.iter().filter_map(Pool::name);
         let mut present: HashSet<H256> = ids.collect();
-        let (mut v4_crowd, mut ekubo_crowd) = (Crowd::default(), Crowd::default());
-        let going = LazyCell::new(|| Going::of(&snapshot.pools));
+        let mut new_v4: BTreeMap<_, Vec<v4::Key>> = BTreeMap::new();
+        let mut new_ekubo: BTreeMap<_, Vec<ekubo::Key>> = BTreeMap::new();
         let mut view = None;
         let since = |searched: u64| snapshot.number.abs_diff(searched);
         if known.searched.is_none_or(|n| since(n) >= NEXT_SEARCH) {
@@ -1234,7 +1240,7 @@ impl QuoteEngine {
             for id in receipts
                 .iter()
                 .flat_map(|r| &r.logs)
-                .filter_map(ekubo::pool_in)
+                .filter_map(ekubo::named_in)
             {
                 if !present.contains(&id)
                     && let Some(key) = known.ekubo.keys.get(&id)
@@ -1254,39 +1260,7 @@ impl QuoteEngine {
                     }
                     continue;
                 }
-                let view = match &view {
-                    Some(view) => view,
-                    None => {
-                        let header = self.header(snapshot)?;
-                        view.insert(view_at(&self.store, &header)?)
-                    }
-                };
-                // With too many of a pair, it takes the place of a lesser one or none.
-                let rank = key.rank(view, &going)?;
-                let keys = &known.ekubo.keys;
-                let least = ekubo_crowd.place(tokens, rank, ekubo::MOST_OF_A_PAIR, || {
-                    let there = snapshot.pools.iter().filter_map(|pool| match pool.kind {
-                        Kind::Ekubo { id, .. } if (pool.token0, pool.token1) == tokens => {
-                            keys.get(&id)
-                        }
-                        _ => None,
-                    });
-                    there.map(|key| key.rank(view, &going)).collect()
-                })?;
-                let pool = match least {
-                    Some(_) => usable(key.load(view))?.flatten(),
-                    None => None,
-                };
-                let (Some(least), Some(pool)) = (least, pool) else {
-                    known.ekubo.keys.note(id, key, tokens, self.max_keys);
-                    continue;
-                };
-                // Only for one that can be used.
-                ekubo_crowd.take(tokens, rank, least);
-                dropped.extend(least.map(|(.., id)| id));
-                // Whatever the room: a pool without one could be taken twice, and counts nowhere.
-                known.ekubo.keys.keep(id, key, tokens);
-                found.push(pool);
+                new_ekubo.entry(tokens).or_default().push(key);
             }
             for log in receipts.iter().flat_map(|receipt| &receipt.logs) {
                 if let Some((pool, tokens, kind)) = known
@@ -1338,28 +1312,63 @@ impl QuoteEngine {
                 }
                 // All logs are looked at on the same state, so once is enough.
                 present.insert(id);
-                // With too many of a pair, it takes the place of a lesser one or none.
-                let rank = key.rank(view, &going)?;
-                let least = v4_crowd.place(tokens, rank, v4::MOST_OF_A_PAIR, || {
-                    let plain = |pool: &&Pool| {
-                        matches!(pool.state, State::V3(_)) && (pool.token0, pool.token1) == tokens
-                    };
-                    let there = snapshot.pools.iter().filter(plain);
-                    there
-                        .filter_map(v4::Key::of)
-                        .map(|key| key.rank(view, &going))
+                new_v4.entry(tokens).or_default().push(key);
+            }
+        }
+        // With too many of a pair, they take the place of lesser ones or none.
+        if !new_v4.is_empty() || !new_ekubo.is_empty() {
+            let view = match &view {
+                Some(view) => view,
+                None => view.insert(view_at(&self.store, &self.header(snapshot)?)?),
+            };
+            let going = Going::of(&snapshot.pools);
+            let of = |tokens| {
+                let pools = snapshot.pools.iter();
+                pools.filter(move |pool| (pool.token0, pool.token1) == tokens)
+            };
+            let settled = settle(
+                new_v4,
+                v4::MOST_OF_A_PAIR,
+                |tokens| {
+                    let plain = of(tokens).filter(|pool| matches!(pool.state, State::V3(_)));
+                    plain.filter_map(v4::Key::of).collect()
+                },
+                |key| key.rank(view, &going),
+                |key| Ok(usable(key.load(view))?.flatten()),
+            )?;
+            for (key, pool) in settled.taken {
+                // Whatever the room: without them it would be gone after a reload.
+                known.v4.keys.keep(key.id(), key, key.tokens());
+                found.push(pool);
+            }
+            for (id, tokens) in settled.out {
+                known.v4.keys.let_go(&id, tokens, 2 * MAX_KEYS);
+                dropped.insert(id);
+            }
+            let keys = &known.ekubo.keys;
+            let settled = settle(
+                new_ekubo,
+                ekubo::MOST_OF_A_PAIR,
+                |tokens| {
+                    let ours = of(tokens).filter(|pool| matches!(pool.kind, Kind::Ekubo { .. }));
+                    ours.filter_map(|pool| keys.get(&pool.name()?).copied())
                         .collect()
-                })?;
-                if let Some(least) = least
-                    && let Some(pool) = usable(key.load(view))?.flatten()
-                {
-                    // Only for one that can be used.
-                    v4_crowd.take(tokens, rank, least);
-                    dropped.extend(least.map(|(.., id)| id));
-                    // Whatever the room: without them it would be gone after a reload.
-                    known.v4.keys.keep(id, key, tokens);
-                    found.push(pool);
-                }
+                },
+                |key| key.rank(view, &going),
+                |key| Ok(usable(key.load(view))?.flatten()),
+            )?;
+            for (key, pool) in settled.taken {
+                // Whatever the room: a pool without one could be taken twice, and counts nowhere.
+                known.ekubo.keys.keep(key.name(), key, key.tokens());
+                found.push(pool);
+            }
+            let room = 2 * self.max_keys;
+            for (name, tokens) in settled.out {
+                known.ekubo.keys.let_go(&name, tokens, room);
+                dropped.insert(name);
+            }
+            for key in settled.left {
+                known.ekubo.keys.note(key.name(), key, key.tokens(), room);
             }
         }
         let count = found.len();
@@ -1384,10 +1393,7 @@ impl QuoteEngine {
             let mut pools = snapshot.pools.clone();
             pools.extend(found);
             // Pools that made room.
-            pools.retain(|pool| match pool.kind {
-                Kind::V4 { id, .. } | Kind::Ekubo { id, .. } => !dropped.contains(&id),
-                _ => true,
-            });
+            pools.retain(|pool| pool.name().is_none_or(|name| !dropped.contains(&name)));
             let snapshot = Snapshot::new(snapshot.number, snapshot.hash, pools, &self.core);
             snapshot.complete.store(true, Ordering::Release);
             self.publish(&Arc::new(snapshot));
@@ -1428,7 +1434,7 @@ impl QuoteEngine {
                     let data = transaction.map(|t| t.data().as_ref()).unwrap_or_default();
                     told = Some(ekubo::Told::new(data, &tokens, &mut hashes));
                 }
-                let key = told.as_ref().and_then(|told| told.get(log.address, id));
+                let key = told.as_ref().and_then(|told| told.get(id));
                 keys.extend(key.map(|key| (id, key)));
             }
         }
@@ -1783,7 +1789,7 @@ fn uniswap(
         }
     }
     let usual = pairs.iter().flat_map(ekubo::Key::usual);
-    let mut keys: BTreeMap<H256, ekubo::Key> = usual.map(|key| (key.id(), key)).collect();
+    let mut keys: BTreeMap<H256, ekubo::Key> = usual.map(|key| (key.name(), key)).collect();
     let seen = known.ekubo.keys.iter();
     let seen = seen.filter(|(_, key)| key.wanted(&wanted));
     keys.extend(seen.map(|(id, key)| (*id, *key)));
