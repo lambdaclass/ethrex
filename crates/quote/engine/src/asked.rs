@@ -6,8 +6,8 @@
 //! one person asks for never plays a part in the routes of another.
 
 use crate::{
-    Kind, NEXT_SEARCH, Pool, QuoteEngine, QuoteError, Snapshot, WETH, as_erc20, ask::NextBlock,
-    hex, next_header, swap::Bench, uniswap, view_at,
+    Kind, NEXT_SEARCH, Pool, QuoteEngine, QuoteError, Snapshot, State, WETH, as_erc20,
+    ask::NextBlock, hex, next_header, swap::Bench, uniswap, view_at,
 };
 use ethrex_common::{Address, H160, H256};
 use std::{
@@ -91,7 +91,7 @@ struct Times {
 /// Blocks for which what has no pool is not looked up again. A new pool shows a little late.
 const BARREN: u64 = 10;
 /// Remembered at most.
-const MAX_BARREN: usize = 4_096;
+const MAX_BARREN: usize = 65_536;
 
 #[derive(Default)]
 pub(crate) struct Asked {
@@ -228,6 +228,24 @@ impl QuoteEngine {
         for entry in entries {
             let pairs = self.pairs_of(entry);
             let mut found = uniswap(&view, &mut next, &pairs, known)?;
+            // That chose anew among the pools that anybody can make. Others of these pairs have to
+            // go, or there would be more than the most.
+            let id = |pool: &Pool| match (&pool.kind, &pool.state) {
+                (Kind::V4 { id, .. }, State::V3(_)) | (Kind::Ekubo { id, .. }, _) => Some(*id),
+                _ => None,
+            };
+            let (ours, chosen) = (Pairs::new(&pairs), found.iter().filter_map(id));
+            let chosen: HashSet<H256> = chosen.collect();
+            let before = pools.len();
+            pools.retain(|pool| {
+                let stays = id(pool).is_none_or(|id| chosen.contains(&id))
+                    || !ours.has(pool.token0, pool.token1);
+                if !stays {
+                    have.remove(&identity(pool));
+                }
+                stays
+            });
+            added += before - pools.len();
             found.extend(known.curve.listed(&view, time, &pairs, &pools)?);
             found.extend(known.curve.search(&view, time, &pairs, &pools)?);
             found.extend(known.fluid.listed(&mut next, &view, &pairs)?);
@@ -247,7 +265,8 @@ impl QuoteEngine {
         }
         let bench = Bench::new(self, &header)?;
         let now = Snapshot::new(snapshot.number, snapshot.hash, pools, &self.core);
-        let fresh = known.probed.refresh(&bench, &mut next, &view, &now)?;
+        // Only those that came with these tokens. Others have had their time in this block.
+        let fresh = known.probed.refresh(&bench, &mut next, &view, &now, true)?;
         let mut pools = now.pools;
         for pool in fresh {
             pools.retain(|old| identity(old) != identity(&pool));

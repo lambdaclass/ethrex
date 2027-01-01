@@ -11,6 +11,7 @@
 use crate::{
     Kind, Pool, QuoteError, State, WETH,
     asked::Pairs,
+    crowd::{Going, Keys, Rank},
     hex,
     load::{View, index, low, mapping, read},
 };
@@ -20,7 +21,7 @@ use ethrex_quote::{
     v3::Ticks,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap},
     sync::Arc,
 };
 
@@ -111,7 +112,7 @@ pub(crate) struct Key {
 #[derive(Default)]
 pub(crate) struct Known {
     /// The settings of every pool that can be quoted, whatever its tokens.
-    pub keys: BTreeMap<H256, Key>,
+    pub keys: Keys<Key>,
     /// How often each other id was looked up.
     looked: HashMap<H256, u8>,
 }
@@ -311,11 +312,16 @@ impl Key {
     }
 
     /// Which pools to rather follow where there are too many: those with usual settings, and then
-    /// those with the most liquidity.
-    pub fn rank(&self, view: &View) -> Result<(bool, u128), QuoteError> {
-        let (price, _, liquidity) = price(view, self.core, self.id())?;
+    /// those with the most liquidity, for what it is at their price.
+    pub fn rank(&self, view: &View, going: &Going) -> Result<Rank, QuoteError> {
+        let id = self.id();
+        let (price, _, liquidity) = price(view, self.core, id)?;
         let there = !price.is_zero();
-        Ok((there && self.is_usual(), if there { liquidity } else { 0 }))
+        let depth = match there {
+            true => going.depth(self.tokens(), f64::from(price) / 2f64.powi(128), liquidity),
+            false => 0,
+        };
+        Ok((there && self.is_usual(), depth, id))
     }
 
     pub fn tokens(&self) -> (Address, Address) {

@@ -1,10 +1,14 @@
 //! Finding Uniswap V4 pools.
 
 use crate::{
-    Kind, Pool, QuoteError, State, TIERS, V4_MANAGER, WETH, asked::Pairs, hex, load, load::View,
+    Kind, Pool, QuoteError, State, TIERS, V4_MANAGER, WETH,
+    asked::Pairs,
+    crowd::{Going, Keys, Rank},
+    hex, load,
+    load::View,
 };
 use ethrex_common::{Address, H160, H256, U256, types::Log, utils::keccak};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 /// `keccak("Initialize(bytes32,address,address,uint24,int24,address,uint160,int24)")`
 const INITIALIZE: H256 = H256(hex(
@@ -39,7 +43,7 @@ pub(crate) struct Key {
 #[derive(Default)]
 pub(crate) struct Known {
     /// The settings of every pool seen, whatever its tokens.
-    pub keys: BTreeMap<H256, Key>,
+    pub keys: Keys<Key>,
     /// How often each other id was looked up.
     looked: HashMap<H256, u8>,
 }
@@ -167,13 +171,18 @@ impl Key {
     }
 
     /// What decides which pools of a pair are followed, as anybody can make more: usual settings,
-    /// and then the liquidity.
-    pub fn rank(&self, view: &View) -> Result<(bool, u128), QuoteError> {
+    /// and then the liquidity, for what it is at its price.
+    pub fn rank(&self, view: &View, going: &Going) -> Result<Rank, QuoteError> {
         let (_, _, kind) = self.describe();
         let price = load::price(view, &load::Place::new(V4_MANAGER, kind))?;
         let there = !price.sqrt_price.is_zero();
         let usual = self.hooks.is_zero() && TIERS.contains(&(self.fee, self.spacing));
-        Ok((there && usual, if there { price.liquidity } else { 0 }))
+        let sqrt_price = f64::from(price.sqrt_price) / 2f64.powi(96);
+        let depth = match there {
+            true => going.depth(self.tokens(), sqrt_price, price.liquidity),
+            false => 0,
+        };
+        Ok((there && usual, depth, self.id()))
     }
 
     pub fn tokens(&self) -> (Address, Address) {

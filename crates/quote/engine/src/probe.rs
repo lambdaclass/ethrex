@@ -117,6 +117,12 @@ impl Known {
         let all = MAX_POOLS + self.extra;
         let among =
             |which: &dyn Fn(&Source) -> bool| self.sources.iter().filter(|s| which(s)).count();
+        // A vault can be anybody's too, where any token is followed. There are few that matter.
+        let vault = |kind: &Kind| matches!(kind, Kind::Vault);
+        if vault(&kind) && among(&|s| vault(&s.pool.kind)) >= all / 8 {
+            debug!(pool = ?address, "No room for another vault");
+            return;
+        }
         let crowded = open(&kind) && among(&rival) >= MOST_OPEN;
         let many = open(&kind) && among(&|s| open(&s.pool.kind)) >= all / 4 * 3;
         if crowded || many || self.sources.len() >= all {
@@ -256,19 +262,24 @@ impl Known {
         held
     }
 
-    /// Samples the other pools again, and gives those that work.
+    /// Samples the other pools again, and gives those that work. With `new`, only pools that there
+    /// has been no occasion to sample yet.
     pub fn refresh(
         &mut self,
         bench: &Bench,
         next: &mut NextBlock,
         view: &View,
         snapshot: &Snapshot,
+        new: bool,
     ) -> Result<Vec<Pool>, QuoteError> {
         let number = snapshot.number;
         let others = &Others::new(snapshot);
         let mut stale = Vec::new();
         let mut roots = Roots::default();
         for source in &mut self.sources {
+            if new && (source.sampled_at.is_some() || source.missed > 0) {
+                continue;
+            }
             let holds = match source.sampled_at {
                 None => false,
                 // This does not change with the pools it goes through.
@@ -289,7 +300,7 @@ impl Known {
                 source.decimals = Some(tokens.map(|token| next.decimals(token).unwrap_or(18)));
             }
         }
-        sample_all(&mut stale, bench, view, others, Some(LONGEST), || true)?;
+        sample_all(&mut stale, bench, view, others, LONGEST, || true)?;
         for source in &mut stale {
             source.sampled_at = (source.missed == 0).then_some(number);
             source.sampled_in = snapshot.hash;
@@ -300,7 +311,7 @@ impl Known {
 }
 
 /// Samples these pools as they are on the state of `bench`, which is that of `view`, and gives those
-/// that work. `None` if `go_on` said no before the end.
+/// that work. `None` if `go_on` said no before the end, or if there was no time for all.
 pub(crate) fn sample_again(
     mut sources: Vec<Source>,
     bench: &Bench,
@@ -309,44 +320,47 @@ pub(crate) fn sample_again(
     go_on: impl Fn() -> bool + Sync,
 ) -> Result<Option<Vec<Pool>>, QuoteError> {
     let mut all: Vec<_> = sources.iter_mut().collect();
-    sample_all(&mut all, bench, view, &Others::new(snapshot), None, &go_on)?;
-    if !go_on() {
+    let others = Others::new(snapshot);
+    sample_all(&mut all, bench, view, &others, LONGEST, &go_on)?;
+    if !go_on() || sources.iter().any(|source| source.missed > 0) {
         return Ok(None);
     }
     let working = sources.into_iter().filter(|source| source.works);
     Ok(Some(working.map(|source| source.pool).collect()))
 }
 
-/// The two ways through each pool that leans on no other, apart. First those that have waited
-/// longest, and of these the ways that took the most tries last time.
+/// The two ways through each pool that leans on no other. First those that have waited longest, and of
+/// these the ones that took the most tries last time. The ways of a pool stay together, as one
+/// without the other is of no use.
 fn ways(sources: &[&mut Source]) -> Vec<(usize, bool)> {
-    let mut ways: Vec<_> = sources
+    let mut pools: Vec<_> = sources
         .iter()
         .enumerate()
         .filter(|(_, source)| !source.leans)
-        .flat_map(|(i, source)| {
-            [true, false].map(|way| {
-                let tries = source.tries[usize::from(!way)];
-                (source.missed, tries, i, way)
-            })
+        .map(|(i, source)| {
+            let [zero, one] = source.tries;
+            (source.missed, zero.max(one), i, zero >= one)
         })
         .collect();
-    ways.sort_unstable_by(|a, b| b.cmp(a));
-    ways.into_iter().map(|(_, _, i, way)| (i, way)).collect()
+    pools.sort_unstable_by(|a, b| b.cmp(a));
+    let ways = pools
+        .into_iter()
+        .flat_map(|(_, _, i, first)| [(i, first), (i, !first)]);
+    ways.collect()
 }
 
-/// Samples pools until `go_on` says no, which leaves them as they were. With `longest`, those that
-/// it has no time for are left out, and told by `missed`.
+/// Samples pools until `go_on` says no, which leaves them as they were. Those that it has no time for
+/// are left out, and told by `missed`.
 fn sample_all(
     stale: &mut [&mut Source],
     bench: &Bench,
     view: &View,
     others: &Others,
-    longest: Option<Duration>,
+    longest: Duration,
     go_on: impl Fn() -> bool + Sync,
 ) -> Result<(), QuoteError> {
     let started = Instant::now();
-    let in_time = |since: Instant| longest.is_none_or(|longest| since.elapsed() < longest);
+    let in_time = |since: Instant| since.elapsed() < longest;
     let nothing = || Ok(());
     // Some hooks hold nothing, and send each swap on through pools that routes use anyway.
     // Counting both would count the same money twice.
@@ -888,11 +902,15 @@ mod tests {
         let [a, b] = [1, 2].map(Address::from_low_u64_be);
         let mut known = Known::default();
         for n in 10..50 {
-            known.add(Address::from_low_u64_be(n), [a, b], Kind::Vault);
+            known.add(Address::from_low_u64_be(n), [a, b], Kind::Maverick);
         }
-        // One takes few tries, the others as many as they can.
+        // One takes few tries, the others as many as they can, and some of them only one way.
         for (i, source) in known.sources.iter_mut().enumerate() {
-            source.tries = if i == 20 { [3; 2] } else { [1_000; 2] };
+            source.tries = match i {
+                20 => [3; 2],
+                _ if i % 3 == 0 => [160, 3],
+                _ => [160; 2],
+            };
         }
         let mut turns = vec![0; known.sources.len()];
         for _ in 0..100 {
@@ -953,8 +971,13 @@ mod tests {
             known.add(a, [a, Address::from_low_u64_be(token)], hooked(10_000 + n));
         }
         assert_eq!(known.sources.len(), MAX_POOLS / 4 * 3 + 1);
+        // Nor do vaults take all of that.
         for n in 100..200 {
             known.add(Address::from_low_u64_be(n), [a, b], Kind::Vault);
+        }
+        assert_eq!(known.sources.len(), MAX_POOLS / 4 * 3 + MAX_POOLS / 8);
+        for n in 200..300 {
+            known.add(Address::from_low_u64_be(n), [a, b], Kind::Maverick);
         }
         assert_eq!(known.sources.len(), MAX_POOLS);
     }

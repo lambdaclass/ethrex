@@ -48,6 +48,8 @@ const MOST: usize = 6;
 /// A pool this many times smaller than the largest of its pair is not worth following.
 const TOO_SMALL: f64 = 1_000.0;
 const MAX_COINS: usize = 8;
+/// Pools whose balances a token may not tell before no more are asked about.
+const MOST_SILENT: usize = 8;
 /// Maverick pools listed per pair.
 const MAX_LISTED: u64 = 100;
 
@@ -60,16 +62,30 @@ pub(crate) struct Traded(BTreeSet<(Address, Address, Address)>);
 impl Traded {
     /// Takes note of a swap in Balancer's vault. Gives the pool if it was not known to trade the
     /// two tokens.
-    pub fn note(&mut self, log: &Log) -> Option<Found> {
+    pub fn note(
+        &mut self,
+        log: &Log,
+        any: bool,
+        wanted: impl Fn(Address, Address) -> bool,
+    ) -> Option<Found> {
         let [event, id, sold, bought] = log.topics[..] else {
             return None;
         };
-        if log.address != BALANCER || event != BALANCER_SWAP || self.0.len() >= MAX_SEEN {
+        if log.address != BALANCER || event != BALANCER_SWAP {
             return None;
         }
         let pool = Address::from_slice(&id.0[..20]);
         let (sold, bought) = (Address::from(sold), Address::from(bought));
         let tokens = [sold.min(bought), sold.max(bought)];
+        // Somebody may ask for its tokens later. Those of our pairs have room of their own.
+        let room = match wanted(tokens[0], tokens[1]) {
+            true => 2 * MAX_SEEN,
+            false if any => MAX_SEEN,
+            false => 0,
+        };
+        if self.0.len() >= room {
+            return None;
+        }
         let new = self.0.insert((tokens[0], tokens[1], pool));
         new.then_some((pool, tokens, Kind::Balancer))
     }
@@ -157,6 +173,7 @@ fn balancer(next: &mut NextBlock, pair: (Address, Address)) -> Vec<Found> {
 /// The pools that hold most of the pair's tokens.
 fn largest(next: &mut NextBlock, pools: Vec<Address>, pair: (Address, Address)) -> Vec<Address> {
     let mut sizes: Vec<(f64, Address)> = Vec::new();
+    let mut silent = 0;
     for pool in pools {
         let mut held = |token| {
             let tokens = next.balance(token, pool)? as f64;
@@ -164,9 +181,13 @@ fn largest(next: &mut NextBlock, pools: Vec<Address>, pair: (Address, Address)) 
             let ether = (token == WETH).then(|| next.ether(pool)).flatten();
             Some(tokens + ether.unwrap_or_default() as f64)
         };
-        // A token that does not tell one balance tells none, and may take long not to.
         let (Some(one), Some(other)) = (held(pair.0), held(pair.1)) else {
-            return Vec::new();
+            // Some balances are more than we count. But a token that tells none may take long not to.
+            silent += 1;
+            if silent == MOST_SILENT {
+                break;
+            }
+            continue;
         };
         // As in a pool of the two alone. Tokens have different units, which this leaves in all.
         let size = (one * other).sqrt();
@@ -233,12 +254,17 @@ mod tests {
             topics: vec![BALANCER_SWAP, id, token(sold).into(), token(bought).into()],
             data: Bytes::new(),
         };
+        let note = |traded: &mut Traded, log: &Log| traded.note(log, false, |a, _| a == token(1));
         let mut traded = Traded::default();
         let pool = (token(9), [token(1), token(2)], Kind::Balancer);
-        assert_eq!(traded.note(&swap(token(5), 2, 1)), None);
-        assert_eq!(traded.note(&swap(BALANCER, 2, 1)), Some(pool));
-        assert_eq!(traded.note(&swap(BALANCER, 1, 2)), None);
-        assert!(traded.note(&swap(BALANCER, 1, 3)).is_some());
+        assert_eq!(note(&mut traded, &swap(token(5), 2, 1)), None);
+        assert_eq!(note(&mut traded, &swap(BALANCER, 2, 1)), Some(pool));
+        assert_eq!(note(&mut traded, &swap(BALANCER, 1, 2)), None);
+        assert!(note(&mut traded, &swap(BALANCER, 1, 3)).is_some());
+        // Others only where any token may be asked for.
+        let other = swap(BALANCER, 4, 3);
+        assert_eq!(note(&mut traded, &other), None);
+        assert!(traded.note(&other, true, |_, _| false).is_some());
         let between = |a, b| traded.between(token(a), token(b)).collect::<Vec<_>>();
         assert_eq!(between(2, 1), [pool]);
         assert_eq!(between(2, 3), []);
