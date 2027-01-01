@@ -372,15 +372,22 @@ fn transaction(node: &Node, hash: H256) -> Result<Value, RpcErr> {
     let Some(submitted) = node.transaction(hash) else {
         return Ok(Value::Null);
     };
-    let (block_number, block_hash, index) = match &submitted {
-        SubmittedTx::Pending(_) => (None, None, None),
+    let (block_number, block_hash, block_timestamp, index) = match &submitted {
+        SubmittedTx::Pending(_) => (None, None, None, None),
         SubmittedTx::Located(located) => (
             Some(located.block.number),
             Some(located.block.hash),
+            Some(located.block_timestamp),
             usize::try_from(located.index).ok(),
         ),
     };
-    let rpc = RpcTransaction::build(submitted.tx().clone(), block_number, block_hash, index)?;
+    let rpc = RpcTransaction::build(
+        submitted.tx().clone(),
+        block_number,
+        block_hash,
+        block_timestamp,
+        index,
+    )?;
     serde_json::to_value(rpc).map_err(|e| RpcErr::Internal(e.to_string()))
 }
 

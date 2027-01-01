@@ -1112,6 +1112,7 @@ fn dispatch_method(
                     hash,
                     Some(loc.block_number),
                     Some(loc.block_hash),
+                    Some(loc.block_timestamp),
                     Some(loc.tx_index as u64),
                 )),
                 None => Ok(Value::Null),
@@ -1132,6 +1133,7 @@ fn dispatch_method(
                         hashes[idx],
                         Some(block.header.number),
                         Some(bhash),
+                        Some(block.header.timestamp),
                         Some(idx as u64),
                     ))
                 }
@@ -1153,6 +1155,7 @@ fn dispatch_method(
                         hashes[idx],
                         Some(block.header.number),
                         Some(bh),
+                        Some(block.header.timestamp),
                         Some(idx as u64),
                     ))
                 }
@@ -2038,6 +2041,7 @@ pub fn format_rpc_block(
                         .unwrap_or_else(|| tx.hash(&NativeCrypto)),
                     Some(h.number),
                     Some(hash),
+                    Some(h.timestamp),
                     Some(i as u64),
                 )
             })
@@ -2104,6 +2108,7 @@ fn format_rpc_tx(
     tx_hash: H256,
     block_number: Option<u64>,
     block_hash: Option<H256>,
+    block_timestamp: Option<u64>,
     tx_index: Option<u64>,
 ) -> Value {
     let to_val = match tx.to() {
@@ -2115,6 +2120,7 @@ fn format_rpc_tx(
         "nonce": format!("0x{:x}", tx.nonce()),
         "blockHash": block_hash.map(|h| format!("{h:#x}")),
         "blockNumber": block_number.map(|n| format!("0x{n:x}")),
+        "blockTimestamp": block_timestamp.map(|t| format!("0x{t:x}")),
         "transactionIndex": tx_index.map(|i| format!("0x{i:x}")),
         "from": format!("{sender:#x}"),
         "to": to_val,
