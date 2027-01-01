@@ -75,7 +75,7 @@ See [`soundness/CHANGELOG.md`](./soundness/CHANGELOG.md) for the full detailed s
 
 ### 2027-01-01
 
-- A restart takes about 3 seconds less (from 11.8 to 8.8 on a 16-core Mainnet server). The bytecode file, 18 GB that are checked before the node answers, is read on all cores while the part before is hashed, with the same checks as before. The shutdown no longer waits a second at its end, in which nothing ran.
+- A restart takes about 3 seconds less (from 11.8 to 8.8 on a 16-core Mainnet server). The bytecode file, 18 GB that are checked before the node answers, is read on all cores while the part before is hashed, with the same checks as before. The shutdown no longer waits a second after it has stored the configuration, the last thing it does ([#8154](https://github.com/lambdaclass/ethrex/pull/8154)).
 
 ### 2026-12-31
 

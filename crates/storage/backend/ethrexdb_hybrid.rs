@@ -11882,11 +11882,12 @@ impl CodeRecords {
                 || self.check_records(&chunk, &found.records),
                 || read(found.end, found.next_record_bytes, &mut ahead),
             );
-            // A bad record comes before whatever is wrong with the bytes behind it.
+            // The error first: a caller may cut the file off at a bad record, which it must not do
+            // to a file that cannot be read.
+            next?;
             if bad.is_some() {
                 return Ok(bad);
             }
-            next?;
             std::mem::swap(&mut chunk, &mut ahead);
         }
         Ok(None)
@@ -22482,6 +22483,43 @@ mod tests {
                 assert!(bad.is_err());
             }
         }
+        // A bad record does not hide that the bytes read ahead of it cannot be read, or the caller
+        // would cut off a file that it cannot read.
+        let chunk = (starts[10] - 64) as usize;
+        let mut damaged = intact[..starts[11] as usize].to_vec();
+        damaged[starts[5] as usize + 40] ^= 1;
+        let (bad, _) = check(&damaged, end, chunk);
+        assert!(bad.is_err(), "{bad:?}");
+        // The same record in a file that can be read is a bad record.
+        let mut damaged = intact.clone();
+        damaged[starts[5] as usize + 40] ^= 1;
+        let (bad, records) = check(&damaged, end, chunk);
+        assert!(bad.unwrap().is_some());
+        assert_eq!(records.offset, starts[5]);
+    }
+
+    /// Chunks of more than one part, which several threads read.
+    #[test]
+    #[cfg(unix)]
+    fn a_bytecode_file_of_many_parts_is_read_in_order() {
+        use std::os::unix::fs::FileExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create_new(dir.path().join("code")).unwrap();
+        let bytes: Vec<u8> = (0..9 * 1024 * 1024u32 / 4)
+            .flat_map(|i| i.wrapping_mul(0x9E37_79B9).to_le_bytes())
+            .collect();
+        file.write_all_at(&bytes, 0).unwrap();
+        let file = std::fs::File::open(dir.path().join("code")).unwrap();
+        let end = bytes.len() as u64;
+        let mut buffer = Vec::new();
+        for (offset, length) in [(0, 9 << 20), (64, 5 << 20), (1_234_567, 64 << 20)] {
+            read_code_chunk(&file, offset, end, length, &mut buffer).unwrap();
+            let from = offset as usize;
+            let to = (from + length).min(bytes.len());
+            assert!(buffer == bytes[from..to], "{length} bytes at {offset}");
+        }
+        assert!(read_code_chunk(&file, 0, end + 1, 64 << 20, &mut buffer).is_err());
     }
 
     #[test]
