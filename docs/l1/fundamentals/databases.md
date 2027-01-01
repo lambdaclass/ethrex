@@ -16,7 +16,7 @@ Version 6 marks a compact database. It holds the same data as one of version 5 i
 | --- | --- |
 | New, or synced again | It is compact from the start. |
 | From an earlier release (version 5) | It opens as it is. A few minutes after the start the node moves the old headers to compact files, and block processing goes on meanwhile. The state and bytecode files keep their format. This saves about 7 GiB on Mainnet. |
-| From an earlier release, all of the savings | Stop the node and run `ethrex repack-db <NEW_DATADIR>`, which writes a compact copy, or sync again. |
+| From an earlier release, all of the savings | Stop the node and run `ethrex repack-db <NEW_DATADIR>`, which writes a compact copy (Linux only), or sync again. |
 
 > [!WARNING]
 > **There is no way back to an earlier release once a database is compact, and an upgraded node makes its database compact within minutes.** An earlier release then refuses to start with an error and changes nothing in it. Recent ones say `Incompatible DB Version: found v6, expected v5`, v35.0.0 says `invalid persisted storage backend`. To go back, use a backup of the datadir from before the upgrade, or sync again in an empty datadir. If you may want to go back, make that backup before you upgrade.

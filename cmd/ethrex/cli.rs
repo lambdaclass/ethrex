@@ -1441,7 +1441,7 @@ If a block of a file fails, the head usually stays where it was. A file that ext
         long_about = "Write a smaller copy of the database to a new directory: denser state pages, \
                       compressed bytecode and compact headers. The database is only read. Its node must have stopped \
                       cleanly. Check the copy with `check-db`, then use it as the datadir. L2 nodes \
-                      are not supported."
+                      are not supported. Linux only."
     )]
     RepackDb {
         #[arg(
@@ -2823,14 +2823,15 @@ async fn repack_db(datadir: &Path, output: PathBuf, leaf_fill: f64) -> eyre::Res
     if is_memory_datadir(datadir) || !has_valid_db(datadir) {
         return Err(eyre::eyre!("no ethrex database found at {datadir:?}"));
     }
-    #[cfg(not(feature = "ethrexdb"))]
+    #[cfg(not(all(feature = "ethrexdb", target_os = "linux")))]
     {
         let _ = (output, leaf_fill);
         Err(eyre::eyre!(
-            "repack-db needs a binary built with the `ethrexdb` feature"
+            "repack-db needs Linux and a binary built with the `ethrexdb` feature. A new sync makes a \
+             compact database too"
         ))
     }
-    #[cfg(feature = "ethrexdb")]
+    #[cfg(all(feature = "ethrexdb", target_os = "linux"))]
     {
         let source = datadir.to_path_buf();
         let fill = ethrex_storage::repack::PageFill {

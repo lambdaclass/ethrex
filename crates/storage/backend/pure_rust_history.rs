@@ -7536,6 +7536,7 @@ pub(crate) type ViewWithArchives = (Arc<dyn StorageReadView>, u64);
 
 /// The view and [`EthrexDbChainHistory::headers_archived_to`] of a history that no node writes to.
 #[cfg(feature = "ethrexdb")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // Only for `repack-db`.
 pub(crate) fn open_read_only_with_archived_end(
     datadir: &Path,
 ) -> Result<Option<ViewWithArchives>, StoreError> {

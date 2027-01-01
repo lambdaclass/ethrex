@@ -1428,7 +1428,7 @@ fn bench_mainnet_publication() {
 
 /// After a repack all but the newest headers are in one compact file. The node reads the chain,
 /// a second repack keeps the file, and a start can move the head to before all of its blocks.
-#[cfg(feature = "ethrexdb")]
+#[cfg(all(feature = "ethrexdb", target_os = "linux"))]
 #[tokio::test]
 async fn a_repacked_chain_has_compact_headers() {
     use crate::integrity::{IntegrityOptions, check_history_read_only};

@@ -1,5 +1,5 @@
 //! `repack_datadir` writes a datadir that a node opens, extends and checks like the original.
-#![cfg(feature = "ethrexdb")]
+#![cfg(all(feature = "ethrexdb", target_os = "linux"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;

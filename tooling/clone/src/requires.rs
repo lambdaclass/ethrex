@@ -4,18 +4,19 @@
 //! such change that its files need. A client that does not know a name can then say so before it
 //! downloads anything. Clients from before this field refuse any manifest that has it, for the same
 //! effect. Files that every client can read need nothing, and their manifests are as before.
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use ethrex_storage::{
     CHAIN_HISTORY_SUBDIR, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME,
     store::read_store_schema_version,
 };
 use ethrexdb::{
+    AnchorDensity,
     code_slab::Encoding,
-    page::{PAGE_SIZE, ROOT_FEATURE_V6_SPARSE_ANCHORS},
+    page::{AlignedPage, RootPage},
 };
 use std::{
     fs::File,
-    io::{ErrorKind, Read, Seek, SeekFrom},
+    io::{ErrorKind, Read},
     path::Path,
 };
 
@@ -64,24 +65,28 @@ pub(crate) fn of_files(dir: &Path) -> Result<Vec<String>> {
     Ok(needs)
 }
 
-/// Whether one of the two root pages says so. A file that was just created may have only the first.
+/// Whether a valid one of the two root pages says so. A crash can leave the other one torn, and a file that
+/// was just created may have only the first.
 fn has_sparse_anchors(path: &Path) -> Result<bool> {
     let mut file = match File::open(path) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
         file => file?,
     };
-    for page in 0..2 {
-        // The features of a root page follow its checksum.
-        file.seek(SeekFrom::Start(page * PAGE_SIZE as u64 + 20))?;
-        let mut features = [0; 4];
-        match file.read_exact(&mut features) {
+    let mut valid = false;
+    for slot in 0..2 {
+        let mut page = AlignedPage::zeroed();
+        match file.read_exact(&mut page.0) {
             Err(err) if err.kind() == ErrorKind::UnexpectedEof => break,
             read => read?,
         }
-        if u32::from_le_bytes(features) & ROOT_FEATURE_V6_SPARSE_ANCHORS != 0 {
-            return Ok(true);
+        if RootPage::decode_with_major(&page, slot).is_ok() {
+            valid = true;
+            if RootPage::anchor_density(&page) != AnchorDensity::Dense {
+                return Ok(true);
+            }
         }
     }
+    ensure!(valid, "{} has no valid root page", path.display());
     Ok(false)
 }
 
@@ -191,6 +196,16 @@ mod tests {
             let needs = of_files(dir.path())?;
             assert_eq!(needs, expected);
             check(&needs)?;
+            // A crash in the middle of a commit can leave anything in the other root page.
+            let page = ethrexdb::page::PAGE_SIZE;
+            let mut bytes = std::fs::read(&path)?;
+            bytes.resize(bytes.len().max(2 * page), 0);
+            bytes[page..2 * page].fill(0xff);
+            std::fs::write(&path, &bytes)?;
+            assert_eq!(of_files(dir.path())?, expected);
+            bytes[..page].fill(0xff);
+            std::fs::write(&path, &bytes)?;
+            assert!(of_files(dir.path()).is_err());
         }
         Ok(())
     }

@@ -156,7 +156,8 @@ pub(crate) fn mark_compact(db_path: &Path) -> Result<(), StoreError> {
     #[cfg(not(unix))]
     {
         let _marking = MARKING.lock().unwrap_or_else(|e| e.into_inner());
-        if read_store_schema_version(db_path)?.is_some_and(is_older) {
+        if let Some(version) = read_store_schema_version(db_path)?.filter(|v| is_older(*v)) {
+            crate::store::check_schema_version(true, version)?;
             write_metadata_version(db_path, ETHREXDB_STORE_SCHEMA_VERSION)?;
             tell_marked(db_path);
         }

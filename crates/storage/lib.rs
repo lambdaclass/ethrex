@@ -98,7 +98,8 @@ pub mod migrations;
 pub mod offline_import;
 mod recent_headers;
 pub mod reorg_marker;
-#[cfg(feature = "ethrexdb")]
+/// Needs the paths of open directories that `/proc` gives.
+#[cfg(all(feature = "ethrexdb", target_os = "linux"))]
 pub mod repack;
 pub mod rlp;
 pub mod slot_hashes;

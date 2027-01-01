@@ -10,6 +10,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read};
+use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -26,6 +27,7 @@ use crate::backend::pure_rust_history::{
     ArchiveOptions, EthrexDbChainHistory, open_read_only_with_archived_end,
 };
 use crate::error::StoreError;
+use crate::migrations::write_metadata_version_in;
 use crate::store::{
     HEADERS_PER_ARCHIVE, RECENT_HEADERS, chain_data_key, decode_block_number,
     read_store_schema_version,
@@ -86,9 +88,12 @@ pub struct RepackReport {
 
 /// Write the datadir `src` to `dst`, which must not exist and not lie inside `src`.
 ///
-/// It is made next to `dst` as `.NAME.repacking` and gets its name once it is complete and the state's
-/// root matched the source's. What a failed run leaves there no node opens, and it has to be removed by
-/// hand before the next run.
+/// It is made in a directory `.NAME.repacking` next to `dst` and moves to `dst` once it is complete and the
+/// state's root matched the source's. What a failed run leaves there no node opens, and it has to be
+/// removed by hand before the next run.
+///
+/// Every path starts at an open directory. So it does not matter if a directory further up is renamed
+/// meanwhile, and another one gets its path. If `src` itself is renamed or changed, the run fails.
 pub fn repack_datadir(src: &Path, dst: &Path, fill: PageFill) -> Result<RepackReport, StoreError> {
     let bulk = BulkConfig {
         target_leaf_fill: fill.leaf,
@@ -102,9 +107,14 @@ pub fn repack_datadir(src: &Path, dst: &Path, fill: PageFill) -> Result<RepackRe
         return refuse(format!("{} overlaps {}", dst.display(), src.display()));
     }
 
-    // Everything is read from this directory, even if `src` leads elsewhere for a while.
+    let (Some(parent), Some(name)) = (src.parent(), src.file_name()) else {
+        return refuse(format!("{} has no name", src.display()));
+    };
+    let source_parent = File::open(parent)?;
+    let shown = src;
+    let src = &path_of(&source_parent)?.join(name);
     let source_dir = File::open(src)?;
-    let files = &path_of(&source_dir, src);
+    let files = &path_of(&source_dir)?;
     let changed = dir_change_time(&source_dir)?;
     // Shared locks on the datadir, its state and bytecode, so that no node starts on the source. The
     // mount also refuses unfinished sync and an unknown schema, and writes nothing.
@@ -113,14 +123,18 @@ pub fn repack_datadir(src: &Path, dst: &Path, fill: PageFill) -> Result<RepackRe
     if !version.is_some_and(|version| {
         (ETHREXDB_FIRST_SCHEMA_VERSION..=ETHREXDB_STORE_SCHEMA_VERSION).contains(&version)
     }) {
-        return refuse(format!("{} has no supported schema version", src.display()));
+        return refuse(format!(
+            "{} has no supported schema version; start the node once if it is from a release candidate \
+             of v35",
+            shown.display()
+        ));
     }
     // The mount reads the history without a lock of its own. This is the one its writers take, and
     // taking it would make the file.
     if !src.join(HISTORY_LOCK).try_exists()? {
         return refuse(format!(
             "{} has no {HISTORY_LOCK} file, as a fresh clone; start and stop the node once",
-            src.display()
+            shown.display()
         ));
     }
     let _history = crate::acquire_history_lock_guard(src)?;
@@ -189,12 +203,15 @@ pub fn repack_datadir(src: &Path, dst: &Path, fill: PageFill) -> Result<RepackRe
     let state = source.migrate_to_v6(&state_path, bulk).map_err(custom)?;
     let source_filter = filter_path(&files.join(STATE));
     build_filter(&source, &source_filter, &state_path, FILTER_BYTES)?;
-    // A rename changes the time as well. So the locks and checks above, which go by path, were those of
-    // this directory, also if it was moved away and back.
+    // A rename changes the time as well. So the locks and checks above, which go by the name in the
+    // parent, were those of this directory, also if it was moved away and back.
     if !is_same_dir(src, &source_dir)? || dir_change_time(&source_dir)? != changed {
-        return refuse(format!("{} was moved or changed meanwhile", src.display()));
+        return refuse(format!(
+            "{} was moved or changed meanwhile",
+            shown.display()
+        ));
     }
-    out.finish(dst)?;
+    out.finish()?;
     let report = RepackReport {
         state: (state.source_bytes, state.target_bytes),
         code: (source_code.stats().data_bytes, stats.data_bytes),
@@ -256,137 +273,117 @@ pub fn what_is_not_compact(datadir: &Path) -> Result<Vec<&'static str>, StoreErr
     Ok(found)
 }
 
-/// The new datadir while it is made. Everything goes to the directory that was made, even if that is renamed
-/// meanwhile and its path leads elsewhere.
+/// The new datadir while it is made. It is the directory `db` in one of its own, which is open and where nobody
+/// else has anything to do. So it does not matter if that one is renamed, and another gets its path.
 ///
-/// One gap is left: EthrexDB saves the index of the bytecode by path. If this directory is moved while the
-/// bytecode is written and another one takes its place, that one gets an `ethrexdb.code.cidx`. The run
-/// then fails, as its own index is missing or old. So the directory has a name that nothing else uses.
+/// One gap is left: EthrexDB saves the index of the bytecode by the path that it found when it made the file.
+/// If another `.NAME.repacking` with a `db` in it takes the place of this one while the bytecode is written,
+/// it gets an `ethrexdb.code.cidx`. The run fails if its own index is then missing or old.
 struct Output {
-    path: PathBuf,
-    /// Where to make files. On Linux by the descriptor of `dir`.
-    files: PathBuf,
+    /// Of the new datadir.
+    parent: File,
+    name: OsString,
+    /// `.NAME.repacking` in `parent`.
+    outer: File,
     dir: File,
+    /// `dir`, by the descriptor of `outer`.
+    files: PathBuf,
+    shown: PathBuf,
 }
 
 impl Output {
     /// Fails if another run is making `dst`, or left something.
     fn new(dst: &Path) -> Result<Self, StoreError> {
-        let Some(name) = dst.file_name() else {
+        let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) else {
             return refuse(format!("{} has no name", dst.display()));
         };
-        let mut unfinished = OsString::from(".");
-        unfinished.push(name);
-        unfinished.push(".repacking");
-        let path = dst.with_file_name(unfinished);
-        create_private_dir(&path).map_err(|error| match error {
+        crate::store::create_dir_all_and_fsync_ancestors(parent)?;
+        let (shown, parent) = (dst.to_owned(), File::open(parent)?);
+        let outer_path = path_of(&parent)?.join(outer_name(name));
+        create_private_dir(&outer_path).map_err(|error| match error {
             StoreError::IoError(e) if e.kind() == ErrorKind::AlreadyExists => custom(format!(
                 "cannot repack: {} is what another run is writing or left; remove it if none runs",
-                path.display()
+                shown.with_file_name(outer_name(name)).display()
             )),
             error => error,
         })?;
-        let dir = File::open(&path)?;
-        let files = path_of(&dir, &path);
-        if std::fs::read_dir(&files)?.next().is_some() {
-            return refuse(format!("{} is not empty", path.display()));
+        let outer = File::open(&outer_path)?;
+        let files = path_of(&outer)?.join(UNFINISHED_DIR);
+        create_private_dir(&files)?;
+        let dir = File::open(&files)?;
+        write_metadata_version_in(&dir, UNFINISHED_VERSION)?;
+        outer.sync_all()?;
+        let name = name.to_owned();
+        Ok(Self {
+            parent,
+            name,
+            outer,
+            dir,
+            files,
+            shown,
+        })
+    }
+
+    /// Makes it a datadir that a node opens, and moves it to where it belongs.
+    fn finish(&self) -> Result<(), StoreError> {
+        write_metadata_version_in(&self.dir, ETHREXDB_STORE_SCHEMA_VERSION)?;
+        if !is_same_dir(&self.files, &self.dir)? {
+            return refuse(format!("the output for {} was moved", self.shown.display()));
         }
-        let out = Self { path, files, dir };
-        out.write_version(UNFINISHED_VERSION)?;
-        Ok(out)
-    }
-
-    fn write_version(&self, version: u64) -> Result<(), StoreError> {
-        #[cfg(unix)]
-        return crate::migrations::write_metadata_version_in(&self.dir, version);
-        #[cfg(not(unix))]
-        return crate::migrations::write_metadata_version(&self.path, version);
-    }
-
-    /// Makes it a datadir that a node opens, and gives it its name.
-    fn finish(&self, dst: &Path) -> Result<(), StoreError> {
-        self.check_path()?;
-        self.write_version(ETHREXDB_STORE_SCHEMA_VERSION)?;
-        rename_new(&self.path, dst)?;
-        if !is_same_dir(dst, &self.dir)? {
-            return refuse(format!("{} was moved meanwhile", self.path.display()));
+        let parent = path_of(&self.parent)?;
+        rename_new(&self.files, &parent.join(&self.name)).map_err(|error| {
+            custom(format!(
+                "the copy is complete, but cannot move from {}/{UNFINISHED_DIR} to {}: {error}",
+                self.shown.with_file_name(outer_name(&self.name)).display(),
+                self.shown.display()
+            ))
+        })?;
+        self.parent.sync_all()?;
+        self.outer.sync_all()?;
+        // Empty now. If not, it is not what this run made.
+        if let Err(error) = std::fs::remove_dir(parent.join(outer_name(&self.name))) {
+            tracing::warn!(%error, "Could not remove the directory of the unfinished copy");
         }
-        dst.parent().map_or(Ok(()), sync_dir)
+        Ok(())
     }
 
-    fn check_path(&self) -> Result<(), StoreError> {
-        match is_same_dir(&self.path, &self.dir)? {
-            true => Ok(()),
-            false => refuse(format!("{} was moved meanwhile", self.path.display())),
-        }
-    }
-
-    /// The history keeps to the directory that it opens, so that has to be this one.
     fn history(&self) -> Result<EthrexDbChainHistory, StoreError> {
-        self.check_path()?;
-        let history = EthrexDbChainHistory::open(&self.path, 0)?;
-        #[cfg(unix)]
-        {
-            use crate::backend::chain_history::ChainHistoryStore;
-            use std::os::unix::fs::MetadataExt;
-            let open = history.pinned_datadir_fd().map(rustix::fs::fstat);
-            let ours = self.dir.metadata()?;
-            #[allow(clippy::unnecessary_cast)] // Other systems have other types.
-            let is_ours = |stat: rustix::fs::Stat| {
-                (stat.st_dev as u64, stat.st_ino as u64) == (ours.dev(), ours.ino())
-            };
-            if !open
-                .transpose()
-                .map_err(std::io::Error::from)?
-                .is_some_and(is_ours)
-            {
-                return refuse(format!("{} was moved meanwhile", self.path.display()));
-            }
-        }
-        Ok(history)
+        EthrexDbChainHistory::open(&self.files, 0)
     }
 }
 
-/// A path to what is in `dir`, which was opened as `path`. On Linux it goes by the descriptor.
-fn path_of(dir: &File, path: &Path) -> PathBuf {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        let by_descriptor = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-        // Not in a container without /proc.
-        if is_same_dir(&by_descriptor, dir).unwrap_or(false) {
-            return by_descriptor;
-        }
+/// The new datadir in the directory of the run.
+const UNFINISHED_DIR: &str = "db";
+
+fn outer_name(name: &OsStr) -> OsString {
+    let mut outer = OsString::from(".");
+    outer.push(name);
+    outer.push(".repacking");
+    outer
+}
+
+/// A path to what is in `dir` that does not depend on where `dir` is.
+fn path_of(dir: &File) -> Result<PathBuf, StoreError> {
+    let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    match is_same_dir(&path, dir) {
+        Ok(true) => Ok(path),
+        _ => refuse("it needs /proc".into()),
     }
-    let _ = dir;
-    path.to_owned()
 }
 
 /// When `dir` was last renamed, or an entry of it made, renamed or removed.
 fn dir_change_time(dir: &File) -> Result<(i64, i64), StoreError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = dir.metadata()?;
-        Ok((metadata.ctime(), metadata.ctime_nsec()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok((0, 0))
-    }
+    let metadata = dir.metadata()?;
+    Ok((metadata.ctime(), metadata.ctime_nsec()))
 }
 
-/// Renames `from` to `to`, which must not exist.
+/// Renames the directory `from` to `to`, which must not exist.
 fn rename_new(from: &Path, to: &Path) -> Result<(), StoreError> {
-    #[cfg(target_os = "linux")]
-    {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
-            // Not every file system has it.
-            Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS) => {}
-            result => return Ok(result.map_err(std::io::Error::from)?),
-        }
+    use rustix::{fs, io::Errno};
+    match fs::renameat_with(fs::CWD, from, fs::CWD, to, fs::RenameFlags::NOREPLACE) {
+        // Not every file system has it. The plain one replaces nothing but an empty directory.
+        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {}
+        result => return Ok(result.map_err(std::io::Error::from)?),
     }
     if to.symlink_metadata().is_ok() {
         return refuse(format!("{} exists", to.display()));
@@ -396,17 +393,8 @@ fn rename_new(from: &Path, to: &Path) -> Result<(), StoreError> {
 
 /// Whether `path` still leads to the directory that is open as `dir`.
 fn is_same_dir(path: &Path, dir: &File) -> Result<bool, StoreError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let (by_path, open) = (std::fs::metadata(path)?, dir.metadata()?);
-        Ok((by_path.dev(), by_path.ino()) == (open.dev(), open.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, dir);
-        Ok(true)
-    }
+    let (by_path, open) = (std::fs::metadata(path)?, dir.metadata()?);
+    Ok((by_path.dev(), by_path.ino()) == (open.dev(), open.ino()))
 }
 
 /// Moves the headers of the canonical blocks of `history` to a compact file, except the newest ones.
@@ -539,7 +527,6 @@ fn is_taint(name: &OsStr) -> bool {
 fn create_file(path: &Path) -> Result<std::fs::File, StoreError> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
-    #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     Ok(options.open(path)?)
 }
@@ -548,7 +535,6 @@ fn create_file(path: &Path) -> Result<std::fs::File, StoreError> {
 fn copy_file(src: &Path, dst: &Path) -> Result<(), StoreError> {
     let mut options = OpenOptions::new();
     options.read(true);
-    #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(
         &mut options,
         rustix::fs::OFlags::NOFOLLOW.bits() as i32,
@@ -559,24 +545,16 @@ fn copy_file(src: &Path, dst: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Create `dir`, which must not exist, for the owner only. Its parents get the usual mode.
+/// Create `dir`, which must not exist, for the owner only.
 fn create_private_dir(dir: &Path) -> Result<(), StoreError> {
-    if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let mut builder = DirBuilder::new();
-    #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(dir)?;
     Ok(())
 }
 
 fn sync_dir(dir: &Path) -> Result<(), StoreError> {
-    #[cfg(unix)]
-    File::open(dir)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
+    Ok(File::open(dir)?.sync_all()?)
 }
 
 /// The `.sflt` next to a state file.
@@ -716,42 +694,67 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod output_tests {
     use super::*;
+
+    fn version(dir: &Path) -> Option<u64> {
+        read_store_schema_version(dir).unwrap()
+    }
+
+    fn opens(dir: &Path) -> bool {
+        Store::new(dir, crate::EngineType::EthrexDbPureRust).is_ok()
+    }
 
     /// Everything goes to the directory that the run made, and no node opens that before the end.
     #[test]
     fn the_output_is_the_directory_that_was_made() {
         let base = tempfile::tempdir().unwrap();
-        let (dst, moved) = (base.path().join("new"), base.path().join("moved"));
+        let (up, moved) = (base.path().join("a/b"), base.path().join("moved"));
+        let dst = up.join("new");
         let out = Output::new(&dst).unwrap();
-        let path = out.path.clone();
+        let outer = up.join(".new.repacking");
         assert!(Output::new(&dst).is_err(), "another run");
-        let version = |dir: &Path| read_store_schema_version(dir).unwrap();
-        let opens = |dir: &Path| Store::new(dir, crate::EngineType::EthrexDbPureRust).is_ok();
-        assert_eq!(version(&path), Some(UNFINISHED_VERSION));
-        assert!(!opens(&path));
-        drop(out.history().unwrap());
-        assert_eq!(version(&path), Some(UNFINISHED_VERSION));
+        assert!(!opens(&outer.join("db")) && !dst.exists());
 
-        std::fs::rename(&path, &moved).unwrap();
-        create_private_dir(&path).unwrap();
-        create_file(&out.files.join(CODE)).unwrap();
-        assert!(moved.join(CODE).exists() && !path.join(CODE).exists());
-        assert!(out.history().is_err());
-        assert!(out.finish(&dst).is_err());
-        assert!(!opens(&moved) && !dst.exists());
+        // Another directory has the path of the run's own, and then of the one above it.
+        for (path, db) in [(&outer, "db"), (&up, ".new.repacking/db")] {
+            std::fs::rename(path, &moved).unwrap();
+            std::fs::create_dir_all(path.join(db)).unwrap();
+            drop(out.history().unwrap());
+            let name = format!("{}.txt", db.len());
+            create_file(&out.files.join(&name)).unwrap();
+            assert!(moved.join(db).join(&name).exists());
+            assert_eq!(std::fs::read_dir(path.join(db)).unwrap().count(), 0);
+            assert_eq!(version(&moved.join(db)), Some(UNFINISHED_VERSION));
+            std::fs::remove_dir_all(path).unwrap();
+            std::fs::rename(&moved, path).unwrap();
+        }
 
-        std::fs::remove_dir(&path).unwrap();
-        std::fs::rename(&moved, &path).unwrap();
         create_private_dir(&dst).unwrap();
-        assert!(out.finish(&dst).is_err(), "someone made it meanwhile");
+        assert!(out.finish().is_err(), "someone made it meanwhile");
         std::fs::remove_dir(&dst).unwrap();
-        out.finish(&dst).unwrap();
+        out.finish().unwrap();
         assert_eq!(version(&dst), Some(ETHREXDB_STORE_SCHEMA_VERSION));
-        assert!(!path.exists());
+        assert!(!outer.exists());
+    }
+
+    /// It does not matter if a directory above the source leads elsewhere during the run.
+    #[test]
+    fn the_source_is_locked_and_read_where_it_was_opened() {
+        let base = tempfile::tempdir().unwrap();
+        let (up, moved) = (base.path().join("up"), base.path().join("moved"));
+        std::fs::create_dir_all(up.join("src")).unwrap();
+        let parent = File::open(&up).unwrap();
+        let src = path_of(&parent).unwrap().join("src");
+        std::fs::rename(&up, &moved).unwrap();
+        std::fs::create_dir_all(up.join("src")).unwrap();
+        create_file(&src.join(HISTORY_LOCK)).unwrap();
+        let held = crate::acquire_history_lock_guard(&src).unwrap();
+        assert!(crate::acquire_history_lock_guard(&moved.join("src")).is_err());
+        assert!(!up.join("src").join(HISTORY_LOCK).exists());
+        drop(held);
     }
 
     /// The index of the bytecode is saved by path. A run whose index went elsewhere fails, also if the
@@ -760,21 +763,19 @@ mod output_tests {
     fn an_index_that_went_elsewhere_is_noticed() {
         let base = tempfile::tempdir().unwrap();
         let out = Output::new(&base.path().join("new")).unwrap();
+        let outer = base.path().join(".new.repacking");
         let away = base.path().join("away");
         let code_path = out.files.join(CODE);
         let code = CodeSlab::open_or_create_compressed(&code_path, 0).unwrap();
-        std::fs::rename(&out.path, &away).unwrap();
-        create_private_dir(&out.path).unwrap();
+        std::fs::rename(&outer, &away).unwrap();
+        std::fs::create_dir_all(outer.join("db")).unwrap();
         let bytes = vec![7; 1000];
-        let one = [Ok::<_, ethrexdb::DbError>((
-            ethrexdb::key::keccak256(&bytes),
-            bytes,
-        ))];
-        code.bulk_load(one).unwrap();
+        let hash = ethrexdb::key::keccak256(&bytes);
+        code.bulk_load([Ok::<_, ethrexdb::DbError>((hash, bytes))])
+            .unwrap();
         drop(code);
-        std::fs::remove_dir_all(&out.path).unwrap();
-        std::fs::rename(&away, &out.path).unwrap();
-        out.check_path().unwrap();
+        std::fs::remove_dir_all(&outer).unwrap();
+        std::fs::rename(&away, &outer).unwrap();
         let history = out.history().unwrap();
         assert!(bind_repacked_code_slab(&history, &code_path).is_err());
         // With its index it is accepted.
@@ -790,7 +791,7 @@ mod output_tests {
         create_private_dir(&src).unwrap();
         std::fs::write(src.join(CODE), b"ours").unwrap();
         let dir = File::open(&src).unwrap();
-        let (files, changed) = (path_of(&dir, &src), dir_change_time(&dir).unwrap());
+        let (files, changed) = (path_of(&dir).unwrap(), dir_change_time(&dir).unwrap());
         // The time of a file system moves on in steps of some milliseconds.
         std::thread::sleep(std::time::Duration::from_millis(50));
         std::fs::read(files.join(CODE)).unwrap();

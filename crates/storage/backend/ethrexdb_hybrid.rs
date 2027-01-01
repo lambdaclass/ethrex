@@ -3518,6 +3518,7 @@ fn decode_code_slab_floor(raw: &[u8]) -> Result<(u64, u64, Option<[u8; 32]>), St
 
 /// Bind the history of `datadir` to its own bytecode file `code_path`, which an offline tool wrote
 /// and synced, and record the file as durable. A node only opens a file that matches the record.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // Only for `repack-db`.
 pub(crate) fn bind_repacked_code_slab(
     history: &EthrexDbChainHistory,
     code_path: &Path,
@@ -3551,6 +3552,7 @@ pub(crate) fn bind_repacked_code_slab(
 
 /// Check every record of `code_path` that the history of `datadir` says is durable, and return how
 /// many bytecodes there are at least. Without such a record nothing tells a file that lost some.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // Only for `repack-db`.
 pub(crate) fn verify_code_slab_floor_readonly(
     datadir: &Path,
     code_path: &Path,
@@ -7117,8 +7119,8 @@ impl EthrexDbHybridBackend<EthrexDbChainHistory> {
         Self::open_with_history_and_config(path, block_cache_size, ethrexdb_cfg)
     }
 
-    /// [`Self::open_with_config`] of a datadir that has this schema version. An error, before anything of a
-    /// database is made there, if the directory that it opens has another one: the version was read by
+    /// [`Self::open_with_config`] of a datadir that has this schema version. An error, before a state or
+    /// bytecode file is made there, if the directory that it opens has another one: the version was read by
     /// the path, and that can lead elsewhere by now.
     pub(crate) fn open_with_version(
         path: impl AsRef<Path>,
