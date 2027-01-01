@@ -41,7 +41,7 @@ pub struct Update {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed: Vec<Changed>,
     /// Pools that cannot be used now, or are no longer followed. One that comes back is in
-    /// `added` again, under the same number.
+    /// `added` again, under another number.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<u32>,
 }

@@ -5,9 +5,9 @@
 //! storage those swaps read is watched, and only when some of it changes are they run again.
 
 use crate::{
-    Kind, Pool, QuoteError, Snapshot, State,
+    Kind, Pool, QuoteError, Snapshot, State, as_erc20,
     ask::NextBlock,
-    asked::{Identity, Pairs, identity},
+    asked::{Identity, Pairs, identity, ordered},
     convert, ekubo, find,
     load::{Place, View, read},
     many::each,
@@ -16,6 +16,7 @@ use crate::{
 use ethrex_common::{Address, H256, U256, seeded_hash::SeededHashMap};
 use ethrex_quote::SampledPool;
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, HashSet, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
@@ -53,10 +54,12 @@ const MAX_FILLED: usize = 100;
 const MAX_SAMPLES: usize = 160;
 /// Blocks until a pool that refused every swap is tried again, if nothing changes before.
 const REST: u64 = 300;
-/// V4 pools with hooks that are followed for one pair.
-const MOST_HOOKED: usize = 32;
-/// How long all pools of a block may be tried, as anybody can make some that take long on purpose.
-const LONGEST: Duration = Duration::from_secs(1);
+/// Pools of a kind that anybody can open, that are followed for one pair.
+const MOST_OPEN: usize = 32;
+/// How long all pools of a block may be looked at for what they lean on. They may be tried for as
+/// long again, and for as long be looked at for what they read. Anybody can make some that take long on purpose. Seventeen real ones took 70 ms, and
+/// twenty times that without optimization.
+const LONGEST: Duration = Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 1 });
 
 #[derive(Clone, Debug)]
 pub(crate) struct Source {
@@ -78,8 +81,9 @@ pub(crate) struct Source {
     sampled_at: Option<u64>,
     /// The block it was last sampled in.
     sampled_in: H256,
-    /// There was no time to sample it, so it comes first the next time.
-    late: bool,
+    /// How many times in a row there was no time to sample it. Those that have waited longest come
+    /// first.
+    missed: u32,
     decimals: Option<[u32; 2]>,
 }
 
@@ -103,21 +107,24 @@ impl Known {
         if self.sources.iter().any(known) {
             return;
         }
-        // Anybody can open V4 pools with hooks of their own, for any pair. They must not fill the
-        // room of all others.
-        let hooked = |s: &Source| {
-            matches!(s.pool.kind, Kind::V4 { .. })
-                && (s.pool.token0, s.pool.token1) == (token0, token1)
+        // Anybody can open V4 pools with hooks of their own, and pools in Balancer's vault, for any
+        // pair. They must not fill the room of all others.
+        let open = |kind: &Kind| matches!(kind, Kind::V4 { .. } | Kind::Balancer);
+        let pair = |a, b| ordered(as_erc20(a), as_erc20(b));
+        let rival = |s: &Source| {
+            open(&s.pool.kind) && pair(s.pool.token0, s.pool.token1) == pair(token0, token1)
         };
-        let crowded = matches!(kind, Kind::V4 { .. })
-            && self.sources.iter().filter(|s| hooked(s)).count() >= MOST_HOOKED;
-        if crowded || self.sources.len() >= MAX_POOLS + self.extra {
-            // One that was tried and refuses every swap makes room.
-            let dead = |s: &Source| s.sampled_at.is_some() && !s.works && !s.leans;
-            let place = self
-                .sources
-                .iter()
-                .position(|s| dead(s) && (!crowded || hooked(s)));
+        let all = MAX_POOLS + self.extra;
+        let among =
+            |which: &dyn Fn(&Source) -> bool| self.sources.iter().filter(|s| which(s)).count();
+        let crowded = open(&kind) && among(&rival) >= MOST_OPEN;
+        let many = open(&kind) && among(&|s| open(&s.pool.kind)) >= all / 4 * 3;
+        if crowded || many || self.sources.len() >= all {
+            // One that was tried and is of no use makes room: for an open kind, one of those.
+            let useless = |s: &Source| s.sampled_at.is_some() && !s.works;
+            let place = self.sources.iter().position(|s| {
+                useless(s) && (!open(&kind) || open(&s.pool.kind)) && (!crowded || rival(s))
+            });
             let Some(place) = place else {
                 debug!(pool = ?address, "No room for another pool that needs trying");
                 return;
@@ -141,7 +148,7 @@ impl Known {
             tries: [usize::MAX; 2],
             sampled_at: None,
             sampled_in: H256::zero(),
-            late: false,
+            missed: 0,
             decimals: None,
         });
     }
@@ -282,10 +289,9 @@ impl Known {
                 source.decimals = Some(tokens.map(|token| next.decimals(token).unwrap_or(18)));
             }
         }
-        let until = Instant::now() + LONGEST;
-        sample_all(&mut stale, bench, view, others, Some(until), || true)?;
+        sample_all(&mut stale, bench, view, others, Some(LONGEST), || true)?;
         for source in &mut stale {
-            source.sampled_at = (!source.late).then_some(number);
+            source.sampled_at = (source.missed == 0).then_some(number);
             source.sampled_in = snapshot.hash;
         }
         let working = stale.iter().filter(|source| source.works);
@@ -311,47 +317,57 @@ pub(crate) fn sample_again(
     Ok(Some(working.map(|source| source.pool).collect()))
 }
 
-/// Samples pools until `go_on` says no, which leaves them as they were. Those that it has no time
-/// for before `until` are left out, and marked as late.
+/// The two ways through each pool that leans on no other, apart. First those that have waited
+/// longest, and of these the ways that took the most tries last time.
+fn ways(sources: &[&mut Source]) -> Vec<(usize, bool)> {
+    let mut ways: Vec<_> = sources
+        .iter()
+        .enumerate()
+        .filter(|(_, source)| !source.leans)
+        .flat_map(|(i, source)| {
+            [true, false].map(|way| {
+                let tries = source.tries[usize::from(!way)];
+                (source.missed, tries, i, way)
+            })
+        })
+        .collect();
+    ways.sort_unstable_by(|a, b| b.cmp(a));
+    ways.into_iter().map(|(_, _, i, way)| (i, way)).collect()
+}
+
+/// Samples pools until `go_on` says no, which leaves them as they were. With `longest`, those that
+/// it has no time for are left out, and told by `missed`.
 fn sample_all(
     stale: &mut [&mut Source],
     bench: &Bench,
     view: &View,
     others: &Others,
-    until: Option<Instant>,
+    longest: Option<Duration>,
     go_on: impl Fn() -> bool + Sync,
 ) -> Result<(), QuoteError> {
     let started = Instant::now();
-    let in_time = || until.is_none_or(|until| Instant::now() < until);
+    let in_time = |since: Instant| longest.is_none_or(|longest| since.elapsed() < longest);
     let nothing = || Ok(());
     // Some hooks hold nothing, and send each swap on through pools that routes use anyway.
     // Counting both would count the same money twice.
+    stale.sort_by_key(|source| Reverse(source.missed));
     let all: Vec<_> = stale.iter_mut().collect();
-    each(all, nothing, |(), source| {
-        if !go_on() || !in_time() {
-            return Ok(());
+    let looked = each(all, nothing, |(), source| {
+        // Others need no look.
+        let hooked = matches!(source.pool.kind, Kind::V4 { .. });
+        if !go_on() || hooked && !in_time(started) {
+            return Ok(false);
         }
         let decimals = source.decimals.unwrap_or([18; 2]);
         source.leans = source.leans_on(bench, others, decimals.map(|n| 10u128.saturating_pow(n)));
-        Ok(())
+        Ok(true)
     })?;
-    // The two ways apart, those first that took the most tries last time, after those that had no
-    // turn then.
-    let mut sides: Vec<_> = stale
-        .iter()
-        .enumerate()
-        .filter(|(_, source)| !source.leans)
-        .flat_map(|(i, source)| {
-            [true, false].map(|side| {
-                let tries = source.tries[usize::from(!side)];
-                ((source.late, tries), i, side)
-            })
-        })
-        .collect();
-    sides.sort_unstable_by(|a, b| b.cmp(a));
+    // The time for this starts now, so that it cannot be gone already.
+    let since = Instant::now();
     let sampled = &*stale;
-    let sides = each(sides, nothing, |(), (_, i, zero_for_one)| {
-        let source = sampled.get(i).filter(|_| go_on() && in_time());
+    let sides = each(ways(sampled), nothing, |(), (i, zero_for_one)| {
+        let ready = looked.get(i).is_some_and(|looked| *looked) && go_on() && in_time(since);
+        let source = sampled.get(i).filter(|_| ready);
         let side = source.map(|source| {
             let decimals = source.decimals.unwrap_or([18; 2]);
             Side::try_all(bench, &source.pool, zero_for_one, decimals)
@@ -367,16 +383,17 @@ fn sample_all(
             both[usize::from(!zero_for_one)] = side;
         }
     }
-    let all: Vec<_> = stale.iter_mut().zip(both).collect();
-    each(all, nothing, |(), (source, sides)| {
-        source.late = false;
+    let all: Vec<_> = stale.iter_mut().zip(both).zip(looked).collect();
+    let since = Instant::now();
+    each(all, nothing, |(), ((source, sides), looked)| {
+        let missed = std::mem::take(&mut source.missed);
         match sides {
-            [Some(zero), Some(one)] => source.take_in(bench, view, [zero, one]),
-            _ if source.leans => source.take_in(bench, view, Default::default()),
+            [Some(zero), Some(one)] if in_time(since) => source.take_in(bench, view, [zero, one]),
+            _ if looked && source.leans => source.take_in(bench, view, Default::default()),
             // Half of a pool is none, and what it was a block ago may not be so any more.
             _ => {
                 source.forget();
-                source.late = true;
+                source.missed = missed.saturating_add(1);
                 Ok(())
             }
         }
@@ -851,7 +868,7 @@ fn explore(mut give: impl FnMut(u128) -> Option<u128>, decimals: u32) -> (Sample
 impl NextBlock {
     /// A contract's answer of one word.
     fn word(&mut self, to: Address, question: [u8; 4]) -> Option<U256> {
-        let answer = self.call(to, question.to_vec())?.ok()?;
+        let answer = self.ask(to, question.to_vec())?;
         (answer.len() == 32).then(|| U256::from_big_endian(&answer))
     }
 
@@ -864,6 +881,36 @@ impl NextBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// However many pools take all the time there is, each gets its turn before long.
+    #[test]
+    fn those_that_wait_longest_come_first() {
+        let [a, b] = [1, 2].map(Address::from_low_u64_be);
+        let mut known = Known::default();
+        for n in 10..50 {
+            known.add(Address::from_low_u64_be(n), [a, b], Kind::Vault);
+        }
+        // One takes few tries, the others as many as they can.
+        for (i, source) in known.sources.iter_mut().enumerate() {
+            source.tries = if i == 20 { [3; 2] } else { [1_000; 2] };
+        }
+        let mut turns = vec![0; known.sources.len()];
+        for _ in 0..100 {
+            let mut all: Vec<_> = known.sources.iter_mut().collect();
+            // No more than eight ways in each block.
+            let ways = ways(&all);
+            let given = &ways[..8];
+            for (i, source) in all.iter_mut().enumerate() {
+                if [true, false].iter().all(|way| given.contains(&(i, *way))) {
+                    (source.missed, turns[i]) = (0, turns[i] + 1);
+                } else {
+                    source.missed += 1;
+                }
+            }
+        }
+        // Four of forty at a time.
+        assert!(turns.iter().all(|turns| *turns >= 9), "{turns:?}");
+    }
 
     /// Whoever opens pools with hooks for one pair leaves room for those of others, and for good
     /// ones of the same pair that come later, as long as theirs refuse to trade.
@@ -881,7 +928,10 @@ mod tests {
         for n in 0..1_000 {
             known.add(a, [a, b], hooked(n));
         }
-        assert_eq!(known.sources.len(), MOST_HOOKED);
+        assert_eq!(known.sources.len(), MOST_OPEN);
+        // The same pair again, as ETH and WETH are one, and another kind that anybody can open.
+        known.add(b, [a, b], Kind::Balancer);
+        assert!(!has(&known, Kind::Balancer));
         // Another pair, and another kind of pool.
         known.add(a, [a, c], hooked(5_000));
         known.add(b, [a, b], Kind::Vault);
@@ -897,7 +947,16 @@ mod tests {
         assert!(has(&known, hooked(7_000)) && !has(&known, hooked(3)));
         known.add(a, [a, b], hooked(8_000));
         assert!(!has(&known, hooked(8_000)));
-        assert_eq!(known.sources.len(), MOST_HOOKED + 2);
+        assert_eq!(known.sources.len(), MOST_OPEN + 2);
+        // Those of many pairs leave a quarter of the room.
+        for (n, token) in (0..1_000).zip((10..18).cycle()) {
+            known.add(a, [a, Address::from_low_u64_be(token)], hooked(10_000 + n));
+        }
+        assert_eq!(known.sources.len(), MAX_POOLS / 4 * 3 + 1);
+        for n in 100..200 {
+            known.add(Address::from_low_u64_be(n), [a, b], Kind::Vault);
+        }
+        assert_eq!(known.sources.len(), MAX_POOLS);
     }
 
     /// A pool that gives more further on: the points before that may not be above the line back

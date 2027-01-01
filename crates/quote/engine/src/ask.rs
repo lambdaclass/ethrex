@@ -8,7 +8,7 @@
 //! 2026). The questions here come without a tip, so quotes would leave such a tax out. Fluid pools move with the interest on
 //! what they lend and borrow, and with a price range that can shift over time.
 
-use crate::{QuoteError, pinned};
+use crate::{QuoteError, pinned, swap::ANSWER_GAS};
 use bytes::Bytes;
 use ethrex_common::{
     Address, H256, U256,
@@ -98,10 +98,19 @@ impl NextBlock {
 
     /// What a contract answers, or else what it reverts with. `None` if it does neither.
     pub fn call(&mut self, to: Address, input: Vec<u8>) -> Option<Result<Bytes, Bytes>> {
+        self.call_with(to, input, GAS)
+    }
+
+    /// The same of a token, which can be anybody's.
+    pub fn ask(&mut self, token: Address, input: Vec<u8>) -> Option<Bytes> {
+        self.call_with(token, input, ANSWER_GAS)?.ok()
+    }
+
+    fn call_with(&mut self, to: Address, input: Vec<u8>, gas: u64) -> Option<Result<Bytes, Bytes>> {
         let call = GenericTransaction {
             to: TxKind::Call(to),
             input: input.into(),
-            gas: Some(GAS),
+            gas: Some(gas),
             ..Default::default()
         };
         if let Some(heard) = &mut self.heard {
@@ -128,7 +137,7 @@ impl NextBlock {
     /// What someone has of a token. `None` if the token does not say.
     pub fn balance(&mut self, token: Address, owner: Address) -> Option<u128> {
         let question = [&BALANCE[..], &[0; 12], owner.as_bytes()].concat();
-        let answer = self.call(token, question)?.ok()?;
+        let answer = self.ask(token, question)?;
         (answer.len() == 32)
             .then(|| u128::try_from(U256::from_big_endian(&answer)).ok())
             .flatten()

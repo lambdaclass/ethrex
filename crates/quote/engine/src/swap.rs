@@ -30,6 +30,7 @@ use ethrex_vm::{DynVmDatabase, Evm, ExecutionResult, VmDatabase, backends::Execu
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, LazyLock},
+    time::{Duration, Instant},
 };
 
 /// Built by `contracts/build.sh`.
@@ -76,8 +77,11 @@ static ROUTER: LazyLock<(Address, (H256, Code))> = LazyLock::new(|| {
 const SOMEONE: Address = H160(hex(b"00000000000000000000000000000000005e11e2"));
 /// The most a transaction may take.
 pub(crate) const GAS: u64 = POST_OSAKA_GAS_LIMIT_CAP;
+/// How long the search for a swap that works may go on. Pools and tokens that fail are tried one by
+/// one, and anybody can make hundreds that take all the gas they get. Mostly the first one works.
+const LONGEST: Duration = Duration::from_secs(if cfg!(debug_assertions) { 60 } else { 3 });
 /// The most that a token may take to answer a question. A balance is a few reads.
-const ANSWER_GAS: u64 = 500_000;
+pub(crate) const ANSWER_GAS: u64 = 500_000;
 /// Slots that are tried for the one that an answer goes by. Anybody can write a token that reads
 /// thousands.
 const MOST_READ: usize = 32;
@@ -303,7 +307,8 @@ impl QuoteEngine {
         let mut left_out = Vec::new();
         let mut reason = String::new();
         let mut tries = 0;
-        while tries < TRIES {
+        let started = Instant::now();
+        while tries < TRIES && started.elapsed() < LONGEST {
             let route = snapshot
                 .route_without(
                     order.token_in,
@@ -367,6 +372,9 @@ impl QuoteEngine {
             // Find the pools to blame: those that fail alone too.
             let before = left_out.len();
             for leg in &route.legs {
+                if started.elapsed() >= LONGEST {
+                    return Err(SwapError::Failed(reason));
+                }
                 let pool = &snapshot.pools[leg.pool];
                 let (sold, bought) = sides(pool, leg.zero_for_one);
                 let (sold, bought) = (as_erc20(sold), as_erc20(bought));
@@ -752,9 +760,11 @@ impl<'a> Bench<'a> {
     /// The storage that a swap in one pool goes by, whether or not it succeeds, without what
     /// only the test needs.
     pub fn reads(&self, pool: &Pool, zero_for_one: bool, amount: u128) -> Vec<(Address, H256)> {
-        let Ok((overrides, tx)) = self.alone(pool, zero_for_one, amount) else {
+        let Ok((overrides, mut tx)) = self.alone(pool, zero_for_one, amount) else {
             return Vec::new();
         };
+        // As for the samples themselves.
+        tx.gas = Some(SWAP_GAS + SAMPLE_GAS);
         let lent = overrides.clone();
         let Ok((_, list, _)) = self.vm(overrides).create_access_list(&tx, &self.next) else {
             return Vec::new();

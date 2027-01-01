@@ -35,7 +35,7 @@ pub(crate) const EXTRA_TRIED: usize = 900;
 type Pair = (Address, Address);
 
 /// The two tokens in the order of [`Pairs`].
-fn ordered(a: Address, b: Address) -> Pair {
+pub(crate) fn ordered(a: Address, b: Address) -> Pair {
     let (a, b) = (as_erc20(a), as_erc20(b));
     (a.min(b), a.max(b))
 }

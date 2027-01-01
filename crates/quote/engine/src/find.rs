@@ -159,13 +159,17 @@ fn largest(next: &mut NextBlock, pools: Vec<Address>, pair: (Address, Address)) 
     let mut sizes: Vec<(f64, Address)> = Vec::new();
     for pool in pools {
         let mut held = |token| {
-            let tokens = next.balance(token, pool).unwrap_or_default() as f64;
+            let tokens = next.balance(token, pool)? as f64;
             // Some pools wrap their ETH only when they pay it out.
             let ether = (token == WETH).then(|| next.ether(pool)).flatten();
-            tokens + ether.unwrap_or_default() as f64
+            Some(tokens + ether.unwrap_or_default() as f64)
+        };
+        // A token that does not tell one balance tells none, and may take long not to.
+        let (Some(one), Some(other)) = (held(pair.0), held(pair.1)) else {
+            return Vec::new();
         };
         // As in a pool of the two alone. Tokens have different units, which this leaves in all.
-        let size = (held(pair.0) * held(pair.1)).sqrt();
+        let size = (one * other).sqrt();
         if size > 0.0 {
             sizes.push((size, pool));
         }

@@ -67,7 +67,7 @@ With `--quote.pairs 0xa0b8…eb48/0xc02a…6cc2,0xa0b8…eb48/0xdac1…1ec7` alo
  "changed": [{"pool": 3, "state": {"v3": {"sqrtPrice": "0x…", "tick": 201234, "liquidity": "0x…", "fees": [500, 500]}}}]}
 ```
 
-- `added` pools come with their protocol, address, tokens and state, and get a number for the rest of the subscription. `changed` ones come with their new state, and `removed` is a list of numbers.
+- `added` pools come with their protocol, address, tokens and state, and get a number, which is theirs until they are `removed`. `changed` ones come with their new state, and `removed` is a list of numbers.
 - The state is one of `v2`, `v3` (V4 too), `ekubo`, `curve`, `fluid` and `sampled`. A `v3` or `ekubo` state without `ticks` has the ones it had before. Its fields are documented in `ethrex_quote::stream`.
 - A message holds the difference to the last one sent, whatever happened in between. After a reorg, or when the client was too slow for some blocks, there is nothing to undo and nothing to ask again.
 - `complete` marks the last message of a block. Until then, pools that the node knows by trying swaps in them can be missing.

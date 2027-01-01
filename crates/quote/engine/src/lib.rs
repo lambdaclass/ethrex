@@ -772,6 +772,13 @@ struct Known {
 impl Known {
     /// A copy to follow pools through blocks that may never land, without what that does not
     /// need. What it learns on the way is not known of the chain, so it must not come back.
+    fn for_trial_on(&self, snapshot: &Snapshot) -> Self {
+        let mut trial = self.for_trial();
+        // The curves of the others are of an earlier block until they have been tried again.
+        trial.probed.keep_only(&snapshot.pools);
+        trial
+    }
+
     fn for_trial(&self) -> Self {
         Self {
             pairs: self.pairs.clone(),
@@ -910,9 +917,7 @@ impl QuoteEngine {
         }
         let header = self.header(snapshot)?;
         self.learn(&header, snapshot, known)?;
-        let mut trial = known.for_trial();
-        // The curves of the others are of an earlier block until they have been tried again.
-        trial.probed.keep_only(&snapshot.pools);
+        let trial = known.for_trial_on(snapshot);
         self.trial
             .store(Some(Arc::new((Arc::clone(snapshot), trial))));
         Ok(())
@@ -1318,8 +1323,9 @@ impl QuoteEngine {
                     continue;
                 };
                 let wanted = key.wanted(&known.pairs);
-                // Somebody may ask for its tokens later.
-                if wanted || self.any && known.v4.keys.len() < MAX_KEYS {
+                // Somebody may ask for its tokens later. Those of our pairs have room of their own.
+                let room = if wanted { 2 * MAX_KEYS } else { MAX_KEYS };
+                if (wanted || self.any) && known.v4.keys.len() < room {
                     known.v4.keys.insert(id, key);
                 }
                 if !wanted {
@@ -1328,8 +1334,32 @@ impl QuoteEngine {
                 if !key.plain() {
                     let (address, tokens, kind) = key.describe();
                     known.probed.add(address, tokens, kind);
-                } else if let Some(pool) = usable(key.load(view))?.flatten() {
-                    present.insert(id);
+                    continue;
+                }
+                // All logs are looked at on the same state, so once is enough.
+                present.insert(id);
+                // With too many of a pair, it takes the place of a lesser one or none.
+                let same = |pool: &&Pool| {
+                    let gone = matches!(pool.kind, Kind::V4 { id, .. } if dropped.contains(&id));
+                    !gone
+                        && matches!(pool.state, State::V3(_))
+                        && (pool.token0, pool.token1) == key.tokens()
+                };
+                let there = snapshot.pools.iter().chain(&found).filter(same);
+                let there: Vec<_> = there.filter_map(v4::Key::of).collect();
+                let mut least = None;
+                if there.len() >= v4::MOST_OF_A_PAIR {
+                    for other in &there {
+                        let other = (other.rank(view)?, other.id());
+                        least = Some(least.map_or(other, |least| other.min(least)));
+                    }
+                }
+                if least.is_some_and(|(least, _)| key.rank(view).is_ok_and(|rank| least >= rank)) {
+                    continue;
+                }
+                if let Some(pool) = usable(key.load(view))?.flatten() {
+                    // Only for one that can be used.
+                    dropped.extend(least.map(|(_, id)| id));
                     found.push(pool);
                 }
             }
@@ -1356,9 +1386,10 @@ impl QuoteEngine {
             let mut pools = snapshot.pools.clone();
             pools.extend(found);
             // Pools that made room.
-            pools.retain(
-                |pool| !matches!(pool.kind, Kind::Ekubo { id, .. } if dropped.contains(&id)),
-            );
+            pools.retain(|pool| match pool.kind {
+                Kind::V4 { id, .. } | Kind::Ekubo { id, .. } => !dropped.contains(&id),
+                _ => true,
+            });
             let snapshot = Snapshot::new(snapshot.number, snapshot.hash, pools, &self.core);
             snapshot.complete.store(true, Ordering::Release);
             self.publish(&Arc::new(snapshot));
@@ -1731,11 +1762,24 @@ fn uniswap(
     let wanted = Pairs::new(pairs);
     let seen = known.v4.keys.iter().filter(|(_, key)| key.wanted(&wanted));
     keys.extend(seen.map(|(id, key)| (*id, *key)));
+    // Anybody can make pools, so the best of each pair come first.
+    let mut ranked = Vec::with_capacity(keys.len());
     for (id, key) in keys {
-        if !key.plain() {
+        if key.plain() {
+            ranked.push((key.rank(view)?, id, key));
+        } else {
             let (address, tokens, kind) = key.describe();
             known.probed.add(address, tokens, kind);
-        } else if let Some(pool) = usable(key.load(view))?.flatten() {
+        }
+    }
+    ranked.sort_unstable_by_key(|(rank, id, _)| std::cmp::Reverse((*rank, *id)));
+    let mut there: HashMap<(Address, Address), usize> = HashMap::new();
+    for (_, id, key) in ranked {
+        let there = there.entry(key.tokens()).or_default();
+        if *there < v4::MOST_OF_A_PAIR
+            && let Some(pool) = usable(key.load(view))?.flatten()
+        {
+            *there += 1;
             pools.push(pool);
             known.v4.keys.insert(id, key);
         }

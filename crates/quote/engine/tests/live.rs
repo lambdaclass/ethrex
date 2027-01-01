@@ -2864,8 +2864,9 @@ async fn follows_any_token_once_asked() {
     }
     assert!(!small.follows(address(one), address(USDC)));
     assert!(route(&small, one, USDC, M).is_none());
-    // A pool that comes back has its old number.
-    assert!(numbers[0] == numbers[2] && numbers[1] == numbers[3] && numbers[0] != numbers[1]);
+    // No number is used again.
+    let all: BTreeSet<_> = numbers.iter().flatten().collect();
+    assert_eq!(all.len(), 12);
 }
 
 /// Pools of Curve and Fluid are listed by exchange rather than looked up by token. Those of a
@@ -4831,6 +4832,49 @@ async fn ekubo_quotes_follow_the_chain() {
         }
         println!("{settings}: {swaps} swaps");
         assert!(swaps > 400, "{swaps}");
+    }
+}
+
+/// The same for V4, whose usual pools of a pair stay however many others there are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn empty_v4_pools_do_not_push_out_real_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis()).await;
+    let mut head = chain.store.get_block_header(0).unwrap().unwrap();
+    let pairs = [(address(WETH), address(USDC))];
+    let engine = QuoteEngine::new(chain.store.clone(), &pairs);
+    engine.update().unwrap();
+    let v4 = |engine: &QuoteEngine| -> Vec<_> {
+        let snapshot = engine.snapshot().unwrap();
+        let pools = snapshot.pools.iter();
+        let all = pools.filter_map(|pool| match (&pool.kind, &pool.state) {
+            (Kind::V4 { id, .. }, State::V3(state)) => {
+                Some((*id, pool.token0.is_zero(), state.liquidity()))
+            }
+            _ => None,
+        });
+        all.collect()
+    };
+    let real = v4(&engine);
+    assert!(real.iter().any(|(.., liquidity)| *liquidity > Some(0)));
+    let price = U256::one() << 96;
+    for block in 0..4 {
+        let make = |i: u32| {
+            let key = v4_key(1_000 + 40 * block + i, 17);
+            (V4_MANAGER, format!("6276cbbe{key}{price:064x}"))
+        };
+        let calls: Vec<_> = (0..40).map(make).collect();
+        head = chain.block(&head, &calls).await;
+        chain.commit(&head).await;
+        engine.update().unwrap();
+    }
+    let late = QuoteEngine::new(chain.store.clone(), &pairs);
+    late.update().unwrap();
+    for engine in [&engine, &late] {
+        let now = v4(engine);
+        // All of them trade ETH, which counts apart from WETH.
+        assert_eq!(now.iter().filter(|(_, ether, _)| *ether).count(), 100);
+        assert!(real.iter().all(|pool| now.contains(pool)));
     }
 }
 

@@ -23,6 +23,9 @@ const SWAP_HOOKS: u8 = 1 << 7 | 1 << 6 | 1 << 3 | 1 << 2;
 /// Fees at or above 100%: the value that marks a fee set by a hook, or one nothing gets past.
 const FEE_LIMIT: u32 = 1_000_000;
 
+/// Plain pools followed for one pair.
+pub(crate) const MOST_OF_A_PAIR: usize = 100;
+
 /// What defines a pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Key {
@@ -141,6 +144,40 @@ impl Key {
     /// Whether swaps follow V4's own rules only.
     pub fn plain(&self) -> bool {
         self.hooks.0[19] & SWAP_HOOKS == 0 && self.fee < FEE_LIMIT
+    }
+
+    /// The settings of a pool that is followed.
+    pub fn of(pool: &Pool) -> Option<Self> {
+        let Kind::V4 {
+            fee,
+            spacing,
+            hooks,
+            ..
+        } = pool.kind
+        else {
+            return None;
+        };
+        Some(Self {
+            token0: pool.token0,
+            token1: pool.token1,
+            fee,
+            spacing,
+            hooks,
+        })
+    }
+
+    /// What decides which pools of a pair are followed, as anybody can make more: usual settings,
+    /// and then the liquidity.
+    pub fn rank(&self, view: &View) -> Result<(bool, u128), QuoteError> {
+        let (_, _, kind) = self.describe();
+        let price = load::price(view, &load::Place::new(V4_MANAGER, kind))?;
+        let there = !price.sqrt_price.is_zero();
+        let usual = self.hooks.is_zero() && TIERS.contains(&(self.fee, self.spacing));
+        Ok((there && usual, if there { price.liquidity } else { 0 }))
+    }
+
+    pub fn tokens(&self) -> (Address, Address) {
+        (self.token0, self.token1)
     }
 
     /// The pool without its state.

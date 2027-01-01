@@ -126,6 +126,8 @@ impl QuoteEngine {
         {
             return Ok(Arc::clone(&look.ahead));
         }
+        // There can be another head by now. What follows goes by one only.
+        let (known, head) = self.trial_now()?;
         let header = self.header(&head)?;
         let base_fee = next_with_fee(&header).base_fee_per_gas;
         let filter = PendingTxFilter {
@@ -137,7 +139,7 @@ impl QuoteEngine {
             .filter_transactions(&filter)
             .map_err(QuoteError::from)?;
         let ordered = Ordered::new(waiting.into_values(), base_fee);
-        let ahead = Arc::new(self.run_ahead(ordered, false)?);
+        let ahead = Arc::new(self.run_ahead((known, Arc::clone(&head)), ordered, false)?);
         *last = Some(Look {
             at: Instant::now(),
             base: head,
@@ -149,7 +151,15 @@ impl QuoteEngine {
     /// After these transactions, in this order. Fails if one of them cannot run. One that runs
     /// and reverts is fine.
     pub fn after(&self, transactions: Vec<MempoolTransaction>) -> Result<Ahead, AheadError> {
-        self.run_ahead(transactions.into_iter(), true)
+        self.run_ahead(self.trial_now()?, transactions.into_iter(), true)
+    }
+
+    /// The snapshot, and a copy of what is known that is in step with it. The lock is held for no
+    /// longer: updates and those who ask for quotes need it while transactions run.
+    fn trial_now(&self) -> Result<(Known, Arc<Snapshot>), AheadError> {
+        let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        let old = self.snapshot().ok_or(AheadError::NotReady)?;
+        Ok((known.for_trial_on(&old), old))
     }
 
     /// After a block that the node has built on the head and nobody has proposed yet, as if a swap
@@ -239,7 +249,7 @@ impl QuoteEngine {
             let head = self.header(&old)?;
             // Only about the confirmed state.
             self.learn(&head, &old, &mut known)?;
-            (known.for_trial(), old, head)
+            (known.for_trial_on(&old), old, head)
         };
         let state = pinned_apart(&self.store, &head)?;
         let view = self.store.unshared_state_view(head.state_root);
@@ -258,16 +268,10 @@ impl QuoteEngine {
 
     fn run_ahead(
         &self,
+        (known, old): (Known, Arc<Snapshot>),
         transactions: impl Iterator<Item = MempoolTransaction>,
         all: bool,
     ) -> Result<Ahead, AheadError> {
-        // Held for a copy that is in step with the snapshot, and no longer: updates and those who
-        // ask for quotes need it while the transactions run.
-        let (known, old) = {
-            let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
-            let old = self.snapshot().ok_or(AheadError::NotReady)?;
-            (known.for_trial(), old)
-        };
         // Only now, so that waiting for others does not cost transactions.
         let started = Instant::now();
         let head = self.header(&old)?;
