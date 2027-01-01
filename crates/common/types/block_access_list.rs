@@ -808,6 +808,111 @@ impl BlockAccessList {
             slot_idx_by_account,
         }
     }
+
+    /// The list with, in each account, only the changes at a block access index of at
+    /// most `index`.
+    ///
+    /// EIP-7928 numbers the positions of a block body: `0` for the system calls before
+    /// the transactions, `1..=n` for its `n` transactions, and `n + 1` for the withdrawals
+    /// and the system calls after them. Cut at `i`, the list holds the changes of the
+    /// system calls and of the first `i` transactions, so the `*_after` reads on it give
+    /// the state after that position.
+    ///
+    /// Every account, every written slot and every read stays, even when the cut leaves
+    /// it with no change. The result is therefore not canonical: read it with the
+    /// `*_after` methods, never encode or hash it.
+    pub fn up_to(&self, index: u32) -> BlockAccessList {
+        let inner = self
+            .inner
+            .iter()
+            .map(|account| AccountChanges {
+                address: account.address,
+                storage_changes: account
+                    .storage_changes
+                    .iter()
+                    .map(|slot_change| SlotChange {
+                        slot: slot_change.slot,
+                        slot_changes: slot_change
+                            .slot_changes
+                            .iter()
+                            .filter(|change| change.block_access_index <= index)
+                            .cloned()
+                            .collect(),
+                    })
+                    .collect(),
+                storage_reads: account.storage_reads.clone(),
+                balance_changes: account
+                    .balance_changes
+                    .iter()
+                    .filter(|change| change.block_access_index <= index)
+                    .cloned()
+                    .collect(),
+                nonce_changes: account
+                    .nonce_changes
+                    .iter()
+                    .filter(|change| change.block_access_index <= index)
+                    .cloned()
+                    .collect(),
+                code_changes: account
+                    .code_changes
+                    .iter()
+                    .filter(|change| change.block_access_index <= index)
+                    .cloned()
+                    .collect(),
+            })
+            .collect();
+        Self { inner }
+    }
+
+    /// The first entry of `address` in the list, in list order.
+    ///
+    /// On a list that passes [`Self::validate_ordering`] an address has one entry, and
+    /// each of its change lists ascends by block access index, so the last change of a
+    /// field in list order is its change at the greatest index. The `*_after` reads
+    /// below rely on that order and do not sort.
+    fn first_entry(&self, address: Address) -> Option<&AccountChanges> {
+        self.inner.iter().find(|account| account.address == address)
+    }
+
+    /// The balance of `address` after the changes of the list: its last balance change,
+    /// or `base`, its balance before the block, when it has none.
+    pub fn balance_after(&self, address: Address, base: U256) -> U256 {
+        self.first_entry(address)
+            .and_then(|account| account.balance_changes.last())
+            .map_or(base, |change| change.post_balance)
+    }
+
+    /// The nonce of `address` after the changes of the list: its last nonce change, or
+    /// `base`, its nonce before the block, when it has none.
+    pub fn nonce_after(&self, address: Address, base: u64) -> u64 {
+        self.first_entry(address)
+            .and_then(|account| account.nonce_changes.last())
+            .map_or(base, |change| change.post_nonce)
+    }
+
+    /// The code hash of `address` after the changes of the list: the Keccak-256 hash of
+    /// the code of its last code change, or `base`, its code hash before the block, when
+    /// it has none.
+    pub fn code_hash_after(&self, address: Address, base: H256) -> H256 {
+        self.first_entry(address)
+            .and_then(|account| account.code_changes.last())
+            .map_or(base, |change| keccak(&change.new_code))
+    }
+
+    /// The value of the storage slot `slot` of `address` after the changes of the list:
+    /// the last change of that slot, or `base`, its value before the block, when the list
+    /// writes no value to it.
+    pub fn storage_after(&self, address: Address, slot: U256, base: U256) -> U256 {
+        self.first_entry(address)
+            .and_then(|account| {
+                account
+                    .storage_changes
+                    .iter()
+                    .find(|slot_change| slot_change.slot == slot)
+            })
+            .and_then(|slot_change| slot_change.slot_changes.last())
+            .map_or(base, |change| change.post_value)
+    }
 }
 
 /// Pre-computed index for fast per-tx BAL validation lookups.
@@ -3348,5 +3453,253 @@ mod canonical_encoding_hash {
                 BlockAccessList::hash_of_canonical_encoding(&bal.encode_to_vec(), &crypto),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod prefix_rebuild_tests {
+    use super::*;
+    use crate::constants::EMPTY_KECCAK_HASH;
+
+    const ACCOUNT: Address = Address::repeat_byte(0xaa);
+    const OTHER: Address = Address::repeat_byte(0xbb);
+    const MISSING: Address = Address::repeat_byte(0xcc);
+    const WRITTEN_SLOT: U256 = U256([1, 0, 0, 0]);
+    const LATE_SLOT: U256 = U256([2, 0, 0, 0]);
+    const READ_SLOT: U256 = U256([3, 0, 0, 0]);
+
+    /// One account with changes spread over indices 0 to 5, plus a second account
+    /// written only after the transactions, at index 5.
+    fn spread_list() -> BlockAccessList {
+        BlockAccessList::from_accounts(vec![
+            AccountChanges::new(ACCOUNT)
+                .with_storage_changes(vec![
+                    SlotChange::with_changes(
+                        WRITTEN_SLOT,
+                        vec![
+                            StorageChange::new(1, U256::from(10)),
+                            StorageChange::new(3, U256::from(30)),
+                            StorageChange::new(4, U256::zero()),
+                        ],
+                    ),
+                    SlotChange::with_changes(
+                        LATE_SLOT,
+                        vec![StorageChange::new(5, U256::from(50))],
+                    ),
+                ])
+                .with_storage_reads(vec![READ_SLOT])
+                .with_balance_changes(vec![
+                    BalanceChange::new(0, U256::from(100)),
+                    BalanceChange::new(2, U256::from(200)),
+                    BalanceChange::new(5, U256::from(500)),
+                ])
+                .with_nonce_changes(vec![NonceChange::new(1, 1), NonceChange::new(5, 2)])
+                .with_code_changes(vec![CodeChange::new(2, Bytes::from_static(&[0x60, 0x00]))]),
+            AccountChanges::new(OTHER).with_balance_changes(vec![BalanceChange::new(5, 7.into())]),
+        ])
+    }
+
+    #[test]
+    fn up_to_keeps_the_changes_at_or_below_the_index() {
+        let cut = spread_list().up_to(2);
+        let account = &cut.accounts()[0];
+        let balance: Vec<u32> = account
+            .balance_changes
+            .iter()
+            .map(|c| c.block_access_index)
+            .collect();
+        let nonce: Vec<u32> = account
+            .nonce_changes
+            .iter()
+            .map(|c| c.block_access_index)
+            .collect();
+        let code: Vec<u32> = account
+            .code_changes
+            .iter()
+            .map(|c| c.block_access_index)
+            .collect();
+        let storage: Vec<u32> = account.storage_changes[0]
+            .slot_changes
+            .iter()
+            .map(|c| c.block_access_index)
+            .collect();
+        assert_eq!(balance, vec![0, 2]);
+        assert_eq!(nonce, vec![1]);
+        assert_eq!(code, vec![2]);
+        assert_eq!(storage, vec![1]);
+    }
+
+    #[test]
+    fn up_to_keeps_accounts_slots_and_reads_left_without_changes() {
+        let cut = spread_list().up_to(1);
+        let addresses: Vec<Address> = cut.accounts().iter().map(|a| a.address).collect();
+        assert_eq!(addresses, vec![ACCOUNT, OTHER]);
+        let account = &cut.accounts()[0];
+        assert_eq!(account.storage_changes.len(), 2);
+        assert_eq!(account.storage_changes[1].slot, LATE_SLOT);
+        assert!(account.storage_changes[1].slot_changes.is_empty());
+        assert_eq!(account.storage_reads, vec![READ_SLOT]);
+        assert!(cut.accounts()[1].balance_changes.is_empty());
+    }
+
+    #[test]
+    fn up_to_the_last_index_is_the_whole_list() {
+        let list = spread_list();
+        assert_eq!(list.up_to(5), list);
+        assert_eq!(list.up_to(u32::MAX), list);
+    }
+
+    #[test]
+    fn after_reads_give_the_last_change_of_each_cut() {
+        let list = spread_list();
+        let base_balance = U256::from(1);
+        let base_nonce = 0;
+        let base_code_hash = *EMPTY_KECCAK_HASH;
+        let base_slot = U256::from(9);
+        let code_hash = keccak([0x60, 0x00]);
+        // (index, balance, nonce, code hash, written slot, late slot)
+        let expected = [
+            (0, 100, 0, base_code_hash, base_slot, base_slot),
+            (1, 100, 1, base_code_hash, U256::from(10), base_slot),
+            (2, 200, 1, code_hash, U256::from(10), base_slot),
+            (3, 200, 1, code_hash, U256::from(30), base_slot),
+            (4, 200, 1, code_hash, U256::zero(), base_slot),
+            (5, 500, 2, code_hash, U256::zero(), U256::from(50)),
+        ];
+        for (index, balance, nonce, code, written, late) in expected {
+            let cut = list.up_to(index);
+            assert_eq!(cut.balance_after(ACCOUNT, base_balance), balance.into());
+            assert_eq!(cut.nonce_after(ACCOUNT, base_nonce), nonce);
+            assert_eq!(cut.code_hash_after(ACCOUNT, base_code_hash), code);
+            assert_eq!(cut.storage_after(ACCOUNT, WRITTEN_SLOT, base_slot), written);
+            assert_eq!(cut.storage_after(ACCOUNT, LATE_SLOT, base_slot), late);
+        }
+        assert_eq!(list.up_to(4).balance_after(OTHER, 3.into()), 3.into());
+        assert_eq!(list.balance_after(OTHER, 3.into()), 7.into());
+    }
+
+    #[test]
+    fn after_reads_fall_back_to_the_base() {
+        let list = spread_list();
+        let base_hash = H256::repeat_byte(0x42);
+        assert_eq!(list.balance_after(MISSING, 4.into()), 4.into());
+        assert_eq!(list.nonce_after(MISSING, 4), 4);
+        assert_eq!(list.code_hash_after(MISSING, base_hash), base_hash);
+        assert_eq!(
+            list.storage_after(MISSING, WRITTEN_SLOT, 4.into()),
+            4.into()
+        );
+        // A field that the entry does not change, a read slot and an unknown slot.
+        assert_eq!(list.nonce_after(OTHER, 4), 4);
+        assert_eq!(list.code_hash_after(OTHER, base_hash), base_hash);
+        assert_eq!(list.storage_after(ACCOUNT, READ_SLOT, 4.into()), 4.into());
+        assert_eq!(
+            list.storage_after(ACCOUNT, U256::from(99), 4.into()),
+            4.into()
+        );
+    }
+
+    #[test]
+    fn code_hash_after_hashes_the_code_of_the_last_change() {
+        let delegation = Bytes::from_static(&[0xef, 0x01, 0x00, 0x11, 0x22]);
+        let list =
+            BlockAccessList::from_accounts(vec![AccountChanges::new(ACCOUNT).with_code_changes(
+                vec![
+                    CodeChange::new(1, delegation.clone()),
+                    CodeChange::new(2, Bytes::new()),
+                ],
+            )]);
+        let base = H256::repeat_byte(0x42);
+        assert_eq!(list.up_to(0).code_hash_after(ACCOUNT, base), base);
+        assert_eq!(
+            list.up_to(1).code_hash_after(ACCOUNT, base),
+            keccak(&delegation)
+        );
+        // Clearing the code gives the hash of the empty code, not the base.
+        assert_eq!(list.code_hash_after(ACCOUNT, base), *EMPTY_KECCAK_HASH);
+    }
+
+    /// The reads follow list order, as the EIP-7928 rebuild does: the first entry of an
+    /// address and the last change in that entry. Canonical lists make these the only
+    /// entry and the greatest index; this pins the reads on a list that is not canonical.
+    #[test]
+    fn after_reads_follow_list_order() {
+        let list = BlockAccessList::from_accounts(vec![
+            AccountChanges::new(ACCOUNT).with_balance_changes(vec![
+                BalanceChange::new(5, U256::from(500)),
+                BalanceChange::new(2, U256::from(200)),
+            ]),
+            AccountChanges::new(ACCOUNT)
+                .with_balance_changes(vec![BalanceChange::new(9, U256::from(900))]),
+        ]);
+        assert_eq!(list.balance_after(ACCOUNT, U256::one()), U256::from(200));
+        assert_eq!(
+            list.up_to(4).balance_after(ACCOUNT, U256::one()),
+            U256::from(200)
+        );
+    }
+
+    /// A slot with two entries in one account reads from the first entry only, even
+    /// when the cut leaves that entry with no change and the second one with a change.
+    #[test]
+    fn storage_after_reads_the_first_entry_of_a_slot() {
+        let list = BlockAccessList::from_accounts(vec![
+            AccountChanges::new(ACCOUNT).with_storage_changes(vec![
+                SlotChange::with_changes(WRITTEN_SLOT, vec![StorageChange::new(3, U256::from(30))]),
+                SlotChange::with_changes(
+                    WRITTEN_SLOT,
+                    vec![
+                        StorageChange::new(1, U256::from(10)),
+                        StorageChange::new(5, U256::from(50)),
+                    ],
+                ),
+            ]),
+        ]);
+        let base = U256::from(9);
+        assert_eq!(list.storage_after(ACCOUNT, WRITTEN_SLOT, base), 30.into());
+        assert_eq!(
+            list.up_to(3).storage_after(ACCOUNT, WRITTEN_SLOT, base),
+            30.into()
+        );
+        assert_eq!(
+            list.up_to(2).storage_after(ACCOUNT, WRITTEN_SLOT, base),
+            base
+        );
+        let cut = list.up_to(2);
+        assert_eq!(cut.accounts()[0].storage_changes.len(), 2);
+        assert_eq!(cut.accounts()[0].storage_changes[1].slot_changes.len(), 1);
+    }
+
+    #[test]
+    fn up_to_keeps_a_change_at_the_greatest_index() {
+        let list = BlockAccessList::from_accounts(vec![
+            AccountChanges::new(ACCOUNT).with_balance_changes(vec![
+                BalanceChange::new(1, U256::from(10)),
+                BalanceChange::new(u32::MAX, U256::from(20)),
+            ]),
+        ]);
+        let base = U256::from(9);
+        assert_eq!(list.up_to(u32::MAX), list);
+        assert_eq!(list.up_to(u32::MAX).balance_after(ACCOUNT, base), 20.into());
+        let below = list.up_to(u32::MAX - 1);
+        assert_eq!(below.accounts()[0].balance_changes.len(), 1);
+        assert_eq!(below.balance_after(ACCOUNT, base), 10.into());
+        assert_eq!(list.up_to(0).balance_after(ACCOUNT, base), base);
+    }
+
+    #[test]
+    fn nonce_after_keeps_every_bit_of_the_nonce() {
+        let high_bit = 1u64 << 63;
+        let list =
+            BlockAccessList::from_accounts(vec![AccountChanges::new(ACCOUNT).with_nonce_changes(
+                vec![NonceChange::new(1, high_bit), NonceChange::new(2, u64::MAX)],
+            )]);
+        assert_eq!(
+            list.up_to(0).nonce_after(ACCOUNT, high_bit - 1),
+            high_bit - 1
+        );
+        assert_eq!(list.up_to(1).nonce_after(ACCOUNT, 0), high_bit);
+        assert_eq!(list.nonce_after(ACCOUNT, 0), u64::MAX);
+        assert_eq!(list.nonce_after(MISSING, u64::MAX), u64::MAX);
     }
 }
