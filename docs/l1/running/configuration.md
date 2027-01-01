@@ -77,6 +77,13 @@ For snap sync, use `--snap-version auto` or `1`. Persistent nodes select snap/1 
 staging currently holds the download in memory. Inline nodes can serve bytecode and block access
 lists. They return empty account ranges, storage ranges and trie node responses to snap peers.
 
+### Upgrading to a release with compact databases
+
+The node opens the existing database and moves its old headers to compact files within minutes of the start.
+**After that an earlier release refuses the datadir.** Going back then needs a backup of the datadir from
+before the upgrade, or a new sync in an empty datadir. See
+[Compact databases](../fundamentals/databases.md#compact-databases).
+
 ### Upgrading from v34
 
 This release has no RocksDB, so it can neither open nor convert a database that used it. That includes

@@ -11,7 +11,7 @@ use super::{
 use crate::{
     Manifest,
     bundle::{Anchor, Bundle},
-    read_object, sign, timed,
+    read_object, requires, sign, timed,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::Args;
@@ -242,6 +242,7 @@ fn objects_of(
 ) -> Result<BTreeMap<String, u64>> {
     let raw = read(manifest)?;
     let bundle: Bundle = parse_json(&raw, "directory manifest")?;
+    requires::check(&bundle.requires)?;
     let raw_state = read(&bundle.state_manifest)?;
     let state: Manifest = parse_json(&raw_state, "state manifest")?;
     let mut all = BTreeMap::from([
@@ -329,6 +330,7 @@ fn check_chain(bucket: &Bucket, listed: &Index, anchor: &Anchor) -> Result<()> {
             answer => answer.with_context(|| format!("read listed snapshot {id}"))?,
         };
         let other: Bundle = parse_json(&raw, "directory manifest")?;
+        requires::check(&other.requires).with_context(|| format!("listed snapshot {id}"))?;
         ensure!(
             other.anchor.is_same_chain(anchor),
             "the address holds snapshots of another chain"

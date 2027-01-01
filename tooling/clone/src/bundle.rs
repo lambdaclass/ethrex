@@ -6,11 +6,12 @@ use crate::{
     sign::{Signer, Statement},
 };
 use ethrex_storage::{
-    CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME,
-    ETHREXDB_STORE_SCHEMA_VERSION, HISTORY_TAINT_FILENAME, STORAGE_META_FILENAME,
-    STORE_METADATA_FILENAME, Store, StoreConfig, configured_external_code_slab_paths,
-    is_pure_rust_history_snapshot_file, store::read_store_schema_version,
-    validate_pure_rust_history_dir_readonly, verify_pure_rust_history_readonly,
+    CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_CODE_FILENAME,
+    ETHREXDB_FIRST_SCHEMA_VERSION, ETHREXDB_STATE_FILENAME, ETHREXDB_STORE_SCHEMA_VERSION,
+    HISTORY_TAINT_FILENAME, STORAGE_META_FILENAME, STORE_METADATA_FILENAME, Store, StoreConfig,
+    configured_external_code_slab_paths, is_pure_rust_history_snapshot_file,
+    store::read_store_schema_version, validate_pure_rust_history_dir_readonly,
+    verify_pure_rust_history_readonly,
 };
 use rayon::prelude::*;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -99,6 +100,9 @@ pub(crate) struct Bundle {
     pub(crate) anchor: Anchor,
     pub(crate) state_manifest: String,
     pub(crate) files: Vec<Sidecar>,
+    /// What the files need, see [`requires`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) requires: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -173,6 +177,25 @@ fn copy_file(source: &Path, target: &Path) -> Result<()> {
 // either side can hold the database without the node's record, or the reverse.
 const MIGRATION_MARKER: &str = ".ethrex_migration_in_progress";
 
+/// Databases of the first version stay as they are until something compact is written to them. Older
+/// releases tell by the version alone that they cannot read compact files, so it has to be right.
+fn check_schema(dir: &Path) -> Result<()> {
+    let version = read_store_schema_version(dir)?;
+    ensure!(
+        version.is_some_and(|version| {
+            (ETHREXDB_FIRST_SCHEMA_VERSION..=ETHREXDB_STORE_SCHEMA_VERSION).contains(&version)
+        }),
+        "incompatible database schema"
+    );
+    let needs = requires::of_files(dir)?;
+    ensure!(
+        needs.is_empty() || version == Some(ETHREXDB_STORE_SCHEMA_VERSION),
+        "the database has compact files ({}), but {STORE_METADATA_FILENAME} does not say so",
+        needs.join(", ")
+    );
+    Ok(())
+}
+
 pub(crate) fn check_layout(dir: &Path) -> Result<()> {
     let resolved = dir.canonicalize()?;
     if let Some(base) = resolved.parent() {
@@ -236,10 +259,7 @@ pub(crate) fn check_layout(dir: &Path) -> Result<()> {
             .try_exists()?,
         "the history lost writes after a disk error ({HISTORY_TAINT_FILENAME}), see the node's log"
     );
-    ensure!(
-        read_store_schema_version(dir)? == Some(ETHREXDB_STORE_SCHEMA_VERSION),
-        "incompatible database schema"
-    );
+    check_schema(dir)?;
     ensure!(
         configured_external_code_slab_paths(dir)?.is_empty(),
         "external code slab is not portable"
@@ -508,6 +528,7 @@ pub(super) fn pack_dir(
         anchor,
         state_manifest,
         files,
+        requires: requires::of_datadir(source)?,
     })?;
     ensure!(
         data.len() as u64 <= MAX_MANIFEST,
@@ -555,6 +576,7 @@ fn read_bundle(objects: &Path, id: &str, expected: &Trust) -> Result<Bundle> {
         bundle.version == BUNDLE_VERSION && bundle.anchor == expected.anchor,
         "wrong bundle version or trusted checkpoint"
     );
+    requires::check(&bundle.requires)?;
     let mut names = BTreeSet::new();
     for f in &bundle.files {
         ensure!(
@@ -835,6 +857,7 @@ mod tests {
             anchor: anchor(),
             state_manifest: "missing".into(),
             files: vec![],
+            requires: vec![],
         };
         let id = publish(tmp.path(), &serde_json::to_vec(&legacy)?)?;
         let error = restore_dir(tmp.path(), &id, &target, &trust()).unwrap_err();
@@ -883,6 +906,7 @@ mod tests {
                         chunks: vec![],
                     })
                     .collect(),
+                requires: vec![],
             };
             let id = publish(tmp.path(), &serde_json::to_vec(&bundle)?)?;
             let err = restore_dir(tmp.path(), &id, &target, &trust()).unwrap_err();

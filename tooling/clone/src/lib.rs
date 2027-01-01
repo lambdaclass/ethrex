@@ -368,6 +368,8 @@ mod bundle;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
 mod download;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
+mod requires;
+#[cfg(all(feature = "datadir", target_os = "linux"))]
 mod sign;
 #[cfg(all(feature = "datadir", target_os = "linux"))]
 pub use download::Host;

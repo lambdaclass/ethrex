@@ -4,8 +4,8 @@ use crate::backend::pure_rust_history::{
     CHAIN_HISTORY_SUBDIR, open_pure_rust_history_read_only_view,
 };
 use crate::{
-    ETHREXDB_RC_LEGACY_SCHEMA_VERSION, ETHREXDB_STORE_SCHEMA_VERSION, STORE_METADATA_FILENAME,
-    STORE_SCHEMA_VERSION,
+    ETHREXDB_FIRST_SCHEMA_VERSION, ETHREXDB_RC_LEGACY_SCHEMA_VERSION,
+    ETHREXDB_STORE_SCHEMA_VERSION, STORE_METADATA_FILENAME, STORE_SCHEMA_VERSION,
     api::{
         BulkAccountIter, BulkSlotIter, CanonicalCheckpointOutcome, CanonicalCheckpointRequest,
         FlatStateSlotOpener, InlineMerkleV2PreviewBranch, InlineMerkleV2Session,
@@ -90,6 +90,11 @@ use tracing::{debug, error, info, warn};
 
 /// Maximum number of execution witnesses to keep in the database
 pub const MAX_WITNESSES: u64 = 128;
+/// The newest blocks, whose headers stay in the tables. They are the ones read most, and the only ones
+/// that a reorganisation replaces.
+pub(crate) const RECENT_HEADERS: u64 = 1024;
+/// So many old headers, a good day of them, are worth a new compact file.
+pub const HEADERS_PER_ARCHIVE: u64 = 8192;
 
 // We use one constant for in-memory and another for on-disk backends.
 // This is due to tests requiring state older than 128 blocks.
@@ -5659,6 +5664,42 @@ pub fn tx_locations_merge(
 }
 
 impl Store {
+    /// The end of the finalized headers that are old enough for [`Self::archive_headers`], if there are
+    /// enough of them that no compact file has.
+    pub fn old_headers_end(&self) -> Result<Option<BlockNumber>, StoreError> {
+        // A sync replaces the chain, and says itself when it is done.
+        if self.is_snap_sync_active()
+            || self.is_fcu_state_indeterminate()
+            || self.trie_commits.is_indeterminate()
+            || self.is_snap_recovery_in_progress()?
+        {
+            return Ok(None);
+        }
+        let Some(finalized) = self.get_finalized_block_number_sync()? else {
+            return Ok(None);
+        };
+        let recent = (self.get_latest_block_number()? + 1).saturating_sub(RECENT_HEADERS);
+        let end = recent.min(finalized + 1);
+        let archived = self.backend.archived_headers_end()?;
+        Ok((end >= archived.saturating_add(HEADERS_PER_ARCHIVE)).then_some(end))
+    }
+
+    /// Move the headers of canonical blocks below `end` to compact files, while blocks go on. Returns
+    /// how many blocks went into new files. `stop` ends it early, without a change.
+    pub fn archive_headers(
+        &self,
+        end: BlockNumber,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<usize, StoreError> {
+        self.backend.archive_headers(end, stop)
+    }
+
+    /// Remove history files that others have replaced, if whoever could read them is done. Returns
+    /// whether some are left for a later call.
+    pub fn remove_replaced_files(&self) -> Result<bool, StoreError> {
+        self.backend.remove_replaced_files()
+    }
+
     /// Block until the persist worker has fully processed all previously-sent
     /// `Block` messages (staged, trie-layer built, flushed, evicted).
     ///
@@ -12072,6 +12113,8 @@ impl Store {
 
         #[cfg(feature = "ethrexdb")]
         let mut exclusive_datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>> = None;
+        #[cfg(feature = "ethrexdb")]
+        let mut checked_version = engine_schema_version;
 
         if engine_type != EngineType::InMemory {
             // Pre-lock fail-fast validation (never creates `.ethrex_datadir.lock` on rejected dirs).
@@ -12096,6 +12139,10 @@ impl Store {
             let version = read_store_schema_version(&db_path)?;
             if let Some(v) = version {
                 check_schema_version(engine_type.is_ethrexdb(), v)?;
+                #[cfg(feature = "ethrexdb")]
+                {
+                    checked_version = v;
+                }
             }
             match version {
                 None if layout.has_existing_db_artifacts() => {
@@ -12128,19 +12175,20 @@ impl Store {
         match engine_type {
             #[cfg(feature = "ethrexdb")]
             EngineType::EthrexDbHybrid | EngineType::EthrexDbPureRust => {
-                let mut hybrid = EthrexDbHybridBackend::open_with_config(
+                // The checks above went by the path. What counts is the directory that this opens.
+                let mut hybrid = EthrexDbHybridBackend::open_with_version(
                     &path,
                     config.history_cache_size,
                     &config.ethrexdb,
+                    checked_version,
                 )?;
                 if let Some(lock) = exclusive_datadir_lock {
                     hybrid.set_exclusive_datadir_lock(lock);
                 }
-                if read_store_schema_version(&db_path)? == Some(ETHREXDB_RC_LEGACY_SCHEMA_VERSION) {
-                    crate::migrations::stamp_ethrexdb_schema_version(&db_path)?;
+                if hybrid.leave_legacy_version()? {
                     info!(
                         path = %db_path.display(),
-                        schema_version = engine_schema_version,
+                        schema_version = ETHREXDB_FIRST_SCHEMA_VERSION,
                         "Moved EthrexDB datadir to its own schema version; earlier RocksDB-only releases now refuse to open it"
                     );
                 }
@@ -20712,12 +20760,15 @@ impl Store {
             self.drain_persist_worker_sync()?;
         }
         self.backend.create_checkpoint(path.as_ref())?;
-        let schema_version = if self.backend.is_inline_merkle_v2() {
-            ETHREXDB_STORE_SCHEMA_VERSION
-        } else {
-            STORE_SCHEMA_VERSION
-        };
-        init_metadata_file(path.as_ref(), schema_version)?;
+        // A backend that knows its version has put it into the copy before that appeared.
+        if self.backend.schema_version()?.is_none() {
+            let version = if self.backend.is_inline_merkle_v2() {
+                ETHREXDB_STORE_SCHEMA_VERSION
+            } else {
+                STORE_SCHEMA_VERSION
+            };
+            init_metadata_file(path.as_ref(), version)?;
+        }
         Ok(())
     }
 
@@ -28045,11 +28096,39 @@ impl StoreMetadata {
 
 const MAX_STORE_METADATA_BYTES: u64 = 1024 * 1024;
 
+#[cfg(unix)]
+fn read_opened_store_metadata(file: std::fs::File) -> Result<String, StoreError> {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt;
+    let fmeta = file.metadata()?;
+    let file = park_fd_if_active_process_lock_inode((fmeta.dev(), fmeta.ino()), file)?;
+    if !fmeta.file_type().is_file() {
+        return Err(StoreError::Custom(
+            "store schema path exists but is not a file".to_string(),
+        ));
+    }
+    if fmeta.len() > MAX_STORE_METADATA_BYTES {
+        return Err(StoreError::Custom(
+            "store metadata file exceeds maximum size".to_string(),
+        ));
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_STORE_METADATA_BYTES + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_STORE_METADATA_BYTES {
+        return Err(StoreError::Custom(
+            "store metadata file grew past maximum size".to_string(),
+        ));
+    }
+    let s = String::from_utf8(raw)
+        .map_err(|e| StoreError::Custom(format!("store metadata file is not valid UTF-8: {e}")))?;
+    Ok(s)
+}
+
 /// Reads `<datadir>/metadata.json` safely without following symlinks and (on Unix) without
 /// closing any descriptor that aliases an active same-process datadir `LOCK` inode (which would
 /// silently release this process's POSIX `fcntl` lock on that `LOCK` inode).
 fn read_store_metadata_file_safe(metadata_path: &Path) -> Result<Option<String>, StoreError> {
-    use std::io::Read as _;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -28078,33 +28157,11 @@ fn read_store_metadata_file_safe(metadata_path: &Path) -> Result<Option<String>,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err.into()),
         };
-        let fmeta = file.metadata()?;
-        let file = park_fd_if_active_process_lock_inode((fmeta.dev(), fmeta.ino()), file)?;
-        if !fmeta.file_type().is_file() {
-            return Err(StoreError::Custom(
-                "store schema path exists but is not a file".to_string(),
-            ));
-        }
-        if fmeta.len() > MAX_STORE_METADATA_BYTES {
-            return Err(StoreError::Custom(
-                "store metadata file exceeds maximum size".to_string(),
-            ));
-        }
-        let mut raw = Vec::new();
-        file.take(MAX_STORE_METADATA_BYTES + 1)
-            .read_to_end(&mut raw)?;
-        if raw.len() as u64 > MAX_STORE_METADATA_BYTES {
-            return Err(StoreError::Custom(
-                "store metadata file grew past maximum size".to_string(),
-            ));
-        }
-        let s = String::from_utf8(raw).map_err(|e| {
-            StoreError::Custom(format!("store metadata file is not valid UTF-8: {e}"))
-        })?;
-        Ok(Some(s))
+        read_opened_store_metadata(file).map(Some)
     }
     #[cfg(not(unix))]
     {
+        use std::io::Read as _;
         let meta = match std::fs::symlink_metadata(metadata_path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -28149,6 +28206,22 @@ pub fn read_store_schema_version(path: &Path) -> Result<Option<u64>, StoreError>
     Ok(Some(metadata.schema_version))
 }
 
+/// [`read_store_schema_version`] of the directory that is open as `dir`.
+#[cfg(unix)]
+pub(crate) fn read_store_schema_version_in(
+    dir: &impl rustix::fd::AsFd,
+) -> Result<Option<u64>, StoreError> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match openat(dir, STORE_METADATA_FILENAME, flags, Mode::empty()) {
+        Ok(file) => file,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(err) => return Err(std::io::Error::from(err).into()),
+    };
+    let metadata: StoreMetadata = serde_json::from_str(&read_opened_store_metadata(file.into())?)?;
+    Ok(Some(metadata.schema_version))
+}
+
 /// Refuses a datadir whose schema version the selected backend cannot open.
 ///
 /// RocksDB opens any version up to [`STORE_SCHEMA_VERSION`] and migrates the older ones. The two
@@ -28161,7 +28234,10 @@ pub fn check_schema_version(is_ethrexdb: bool, found: u64) -> Result<(), StoreEr
         check_ethrexdb_schema_version(
             found,
             ETHREXDB_STORE_SCHEMA_VERSION,
-            ETHREXDB_RC_LEGACY_SCHEMA_VERSION,
+            &[
+                ETHREXDB_FIRST_SCHEMA_VERSION,
+                ETHREXDB_RC_LEGACY_SCHEMA_VERSION,
+            ],
         )
     } else if (1..=STORE_SCHEMA_VERSION).contains(&found) {
         Ok(())
@@ -28175,7 +28251,7 @@ pub fn check_schema_version(is_ethrexdb: bool, found: u64) -> Result<(), StoreEr
     }
 }
 
-/// [`check_schema_version`] for EthrexDB: only `current` and `rc_legacy` open. The versions are
+/// [`check_schema_version`] for EthrexDB: only `current` and the `older` ones open. The versions are
 /// parameters so that tests can cover the next one.
 ///
 /// An older version is a `Custom` error on purpose. `IncompatibleDBVersion` with `found` below
@@ -28183,16 +28259,16 @@ pub fn check_schema_version(is_ethrexdb: bool, found: u64) -> Result<(), StoreEr
 pub fn check_ethrexdb_schema_version(
     found: u64,
     current: u64,
-    rc_legacy: u64,
+    older: &[u64],
 ) -> Result<(), StoreError> {
-    if found == current || found == rc_legacy {
+    if found == current || older.contains(&found) {
         Ok(())
     } else if found == 0 || found > current {
         Err(StoreError::IncompatibleDBVersion {
             found,
             expected: current,
         })
-    } else if found < rc_legacy {
+    } else if older.iter().all(|older| found < *older) {
         Err(StoreError::Custom(format!(
             "cannot migrate legacy RocksDB schema v{found} directly into EthrexDB hybrid backend; start with a fresh EthrexDB datadir"
         )))
@@ -28203,7 +28279,10 @@ pub fn check_ethrexdb_schema_version(
     }
 }
 
-fn init_metadata_file(parent_path: &Path, schema_version: u64) -> Result<(), StoreError> {
+pub(crate) fn init_metadata_file(
+    parent_path: &Path,
+    schema_version: u64,
+) -> Result<(), StoreError> {
     create_dir_all_and_fsync_ancestors(parent_path)?;
 
     let metadata_path = parent_path.join(STORE_METADATA_FILENAME);
@@ -32538,7 +32617,7 @@ pub fn verify_pgo_seed_db_read_only(
         )));
     }
     match read_store_schema_version(path)? {
-        Some(version) if version == ETHREXDB_STORE_SCHEMA_VERSION => {}
+        Some(version) if check_schema_version(true, version).is_ok() => {}
         other => {
             return Err(StoreError::Custom(format!(
                 "PGO seed DB schema version {other:?} != expected {ETHREXDB_STORE_SCHEMA_VERSION}"
@@ -37170,21 +37249,20 @@ mod schema_version_guard_tests {
     }
 
     #[test]
-    fn ethrexdb_opens_only_its_own_version_and_the_release_candidate_one() {
-        // (found, current, opens). The release candidates stamped 4, now and after any bump.
+    fn ethrexdb_opens_only_the_versions_it_knows() {
+        // (found, current, opens). Version 5 and the 4 of the release candidates stay readable.
         for (found, current, opens) in [
-            (0, 5, false),
-            (3, 5, false),
-            (4, 5, true),
-            (5, 5, true),
-            (6, 5, false),
-            // After a bump, version 5 needs a migration: it must not open as if it were 6.
+            (0, 6, false),
+            (3, 6, false),
             (4, 6, true),
-            (5, 6, false),
+            (5, 6, true),
             (6, 6, true),
             (7, 6, false),
+            // After a bump, version 6 needs a place in the list: it must not open as if it were 7.
+            (6, 7, false),
+            (7, 7, true),
         ] {
-            let result = check_ethrexdb_schema_version(found, current, 4);
+            let result = check_ethrexdb_schema_version(found, current, &[5, 4]);
             assert_eq!(result.is_ok(), opens, "v{found} with current v{current}");
             // An intact older datadir must not look like one that is safe to reset.
             if let Err(StoreError::IncompatibleDBVersion { found, expected }) = result {
@@ -37306,6 +37384,12 @@ mod ethrexdb_schema_version_tests {
         genesis
     }
 
+    /// As before version 6. Opening a compressed bytecode file makes a datadir one of version 6.
+    async fn create_with_plain_bytecode(dir: &Path) {
+        drop(ethrexdb::CodeSlab::open_or_create(&dir.join("ethrexdb.code"), 0).unwrap());
+        create(dir, EngineType::EthrexDbHybrid).await;
+    }
+
     async fn create(dir: &Path, engine: EngineType) {
         let mut store = Store::new(dir, engine).unwrap();
         store.add_initial_state(genesis()).await.unwrap();
@@ -37355,20 +37439,20 @@ mod ethrexdb_schema_version_tests {
     async fn new_datadirs_get_the_version_of_their_backend() {
         let dir = tempfile::tempdir().unwrap();
         create(dir.path(), EngineType::EthrexDbHybrid).await;
-        assert_eq!(version(dir.path()), 5);
+        assert_eq!(version(dir.path()), 6);
         let store = open(dir.path(), EngineType::EthrexDbHybrid).await;
         assert_holds_genesis(&store).await;
-        assert_eq!(version(dir.path()), 5);
+        assert_eq!(version(dir.path()), 6);
 
         let dir = tempfile::tempdir().unwrap();
         create(dir.path(), EngineType::EthrexDbPureRust).await;
-        assert_eq!(version(dir.path()), 5);
+        assert_eq!(version(dir.path()), 6);
     }
 
     #[tokio::test]
     async fn an_ethrexdb_datadir_at_version_4_moves_to_5_with_its_data() {
         let dir = tempfile::tempdir().unwrap();
-        create(dir.path(), EngineType::EthrexDbHybrid).await;
+        create_with_plain_bytecode(dir.path()).await;
         set_version(dir.path(), 4);
 
         // A read-only mount leaves the marker alone.
@@ -37396,8 +37480,8 @@ mod ethrexdb_schema_version_tests {
     #[tokio::test]
     async fn ethrexdb_refuses_unknown_versions() {
         let dir = tempfile::tempdir().unwrap();
-        create(dir.path(), EngineType::EthrexDbHybrid).await;
-        for unknown in [0, 3, 6] {
+        create_with_plain_bytecode(dir.path()).await;
+        for unknown in [0, 3, 7] {
             set_version(dir.path(), unknown);
             let expected = check_schema_version(true, unknown).unwrap_err().to_string();
             for result in [
@@ -37411,23 +37495,48 @@ mod ethrexdb_schema_version_tests {
             }
             assert_eq!(version(dir.path()), unknown, "the version was rewritten");
         }
-        assert_refused_as_newer(Store::new(dir.path(), EngineType::EthrexDbHybrid), 6, 5);
+        assert_refused_as_newer(Store::new(dir.path(), EngineType::EthrexDbHybrid), 7, 6);
 
-        // Control: the refusals changed nothing.
-        set_version(dir.path(), 5);
-        let store = open(dir.path(), EngineType::EthrexDbHybrid).await;
-        assert_holds_genesis(&store).await;
+        // Control: the refusals changed nothing, and both versions open. Neither becomes the other: 5 also
+        // means that older releases can open it.
+        for known in [6, 5] {
+            set_version(dir.path(), known);
+            let store = open(dir.path(), EngineType::EthrexDbHybrid).await;
+            assert_holds_genesis(&store).await;
+            drop(store);
+            assert_holds_genesis(&Store::open_read_only(dir.path()).unwrap()).await;
+            assert_eq!(version(dir.path()), known);
+        }
+    }
+
+    /// A checkpoint copies the files of the open directory, whatever has its path by then.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_checkpoint_takes_no_version_from_another_datadir() {
+        let base = tempfile::tempdir().unwrap();
+        let (path, copy) = (base.path().join("db"), base.path().join("copy"));
+        let mut store = Store::new(&path, EngineType::EthrexDbPureRust).unwrap();
+        store.add_initial_state(genesis()).await.unwrap();
+        assert_eq!(version(&path), 6);
+        std::fs::rename(&path, base.path().join("moved")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        set_version(&path, 5);
+        store.create_checkpoint(&copy).unwrap();
+        assert_eq!(version(&copy), 6);
+        assert_holds_genesis(&open(&copy, EngineType::EthrexDbPureRust).await).await;
     }
 
     #[tokio::test]
-    async fn checkpoints_carry_the_version_of_their_backend() {
+    async fn checkpoints_carry_the_version_of_their_source() {
         for (engine, expected) in [
-            (EngineType::EthrexDbHybrid, 5),
+            (EngineType::EthrexDbHybrid, 6),
+            (EngineType::EthrexDbPureRust, 6),
             (EngineType::EthrexDbPureRust, 5),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let mut store = Store::new(dir.path().join("db"), engine).unwrap();
             store.add_initial_state(genesis()).await.unwrap();
+            set_version(&dir.path().join("db"), expected);
             let copy = dir.path().join("copy");
             store.create_checkpoint(&copy).unwrap();
             assert_eq!(version(&copy), expected);

@@ -605,6 +605,7 @@ fn inconsistent_runs_are_refused() {
             footer_crc32c: 0,
             entry_count: 1,
             has_tombstones: false,
+            is_archive: false,
             min_key: min.into(),
             max_key: max.into(),
         })

@@ -98,6 +98,9 @@ pub mod migrations;
 pub mod offline_import;
 mod recent_headers;
 pub mod reorg_marker;
+/// Needs the paths of open directories that `/proc` gives.
+#[cfg(all(feature = "ethrexdb", target_os = "linux"))]
+pub mod repack;
 pub mod rlp;
 pub mod slot_hashes;
 pub mod speculative_block;
@@ -127,11 +130,11 @@ pub use store::{
     CONSTRAINED_MEMORY_MAX_BYTES, CapacityReliefOutcome, DATADIR_LOCK_FILENAME,
     DB_COMMIT_THRESHOLD, DEFAULT_HISTORY_CACHE_BYTES, DatadirLayout, DatadirLock, DbIdentity,
     EngineType, EthrexDbConfig, EthrexDbIoBackend, FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES,
-    FLAT_STATE_CACHE_MIN_MEMORY_BYTES, FlatStateCacheBudget, HistoryLockGuard, HostMemoryInfo,
-    InlineMerkleV2CapacityRelief, LockedManagedSlab, MAX_TRIE_NODE_RLP_BYTES, MigratingDbState,
-    PersistStats, PersistStatsSnapshot, PersistTelemetryHooks, STORAGE_META_FILENAME,
-    SpeculativeCodeWarm, SpeculativeCodeWarmOutcome, StateView, Store, StoreConfig,
-    TrieReadContext, TryStateViewOutcome, UpdateBatch, V2StartupReconcileOutcome,
+    FLAT_STATE_CACHE_MIN_MEMORY_BYTES, FlatStateCacheBudget, HEADERS_PER_ARCHIVE, HistoryLockGuard,
+    HostMemoryInfo, InlineMerkleV2CapacityRelief, LockedManagedSlab, MAX_TRIE_NODE_RLP_BYTES,
+    MigratingDbState, PersistStats, PersistStatsSnapshot, PersistTelemetryHooks,
+    STORAGE_META_FILENAME, SpeculativeCodeWarm, SpeculativeCodeWarmOutcome, StateView, Store,
+    StoreConfig, TrieReadContext, TryStateViewOutcome, UpdateBatch, V2StartupReconcileOutcome,
     VerifiedAccountBatchItem, VerifiedAccountLookup, VerifiedBatchOutcome, VerifiedNodeCache,
     VerifiedSlotBatchItem, VerifiedSlotLookup, VerifiedStorageOwner, acquire_history_lock_guard,
     code_cache_size_for, detected_memory_limit_bytes, encode_code,
@@ -840,24 +843,27 @@ pub fn is_ethrexdb_presence_filename(name: &str) -> bool {
 /// [`ETHREXDB_STORE_SCHEMA_VERSION`] instead.
 pub const STORE_SCHEMA_VERSION: u64 = 4;
 
-/// Schema version of EthrexDB hybrid datadirs, and the newest version this binary knows.
+/// Schema version of compact EthrexDB datadirs, and the newest version this binary knows.
 ///
-/// Their RocksDB companion holds no state trie, so a binary that only knows RocksDB must not
-/// open it. Releases before v35 compare `metadata.json` with their own [`STORE_SCHEMA_VERSION`]
-/// and refuse a newer one with `IncompatibleDBVersion`, so this version must stay above every
-/// RocksDB one.
+/// A compact datadir may have a state file with sparse Merkle anchors, a compressed bytecode file, and
+/// headers in compact files. Releases that do not know these formats compare `metadata.json` with
+/// their own newest version and refuse a newer one with `IncompatibleDBVersion`: they say that a newer
+/// ethrex wrote the database and leave it as it is. So the version has to be on disk before anything
+/// in a new format is (`migrations::mark_compact`), and there is no way back.
+///
+/// New datadirs have it from the start. One of [`ETHREXDB_FIRST_SCHEMA_VERSION`] opens as it is, keeps
+/// its version and stays usable for older releases until something in it becomes compact.
 ///
 /// # Raising it
 ///
-/// The hybrid backend opens this version and [`ETHREXDB_RC_LEGACY_SCHEMA_VERSION`], nothing else.
-/// Raising this constant alone makes it refuse the datadirs of the previous version: nothing
-/// migrates them, and nothing stamps the new version on data in the old format. Raise it when:
-/// - the hybrid format changes. Migrate the previous version and the release-candidate one, which
-///   holds the same data, before the new version is stamped.
-/// - `STORE_SCHEMA_VERSION` reaches it. The two are separate sequences that share `metadata.json`,
-///   so a number means a different format in each. Code that accepts a version must know the
-///   backend first: a RocksDB datadir is only valid up to `STORE_SCHEMA_VERSION`.
-pub const ETHREXDB_STORE_SCHEMA_VERSION: u64 = 5;
+/// - Every older version that still opens has to stay in `store::check_ethrexdb_schema_version`.
+/// - `STORE_SCHEMA_VERSION` is a separate sequence that shares `metadata.json`, so a number means a
+///   different format in each. Code that accepts a version must know the backend first: a RocksDB
+///   datadir is only valid up to `STORE_SCHEMA_VERSION`.
+pub const ETHREXDB_STORE_SCHEMA_VERSION: u64 = 6;
+
+/// Version of the EthrexDB datadirs before the compact ones, from v35.0.0 on.
+pub const ETHREXDB_FIRST_SCHEMA_VERSION: u64 = 5;
 
 /// Version the v35.0.0 release candidates stamped on hybrid datadirs, which was the RocksDB one.
 ///
@@ -866,13 +872,8 @@ pub const ETHREXDB_STORE_SCHEMA_VERSION: u64 = 5;
 pub const ETHREXDB_RC_LEGACY_SCHEMA_VERSION: u64 = 4;
 
 const _: () = assert!(
-    ETHREXDB_STORE_SCHEMA_VERSION > STORE_SCHEMA_VERSION,
+    ETHREXDB_FIRST_SCHEMA_VERSION > STORE_SCHEMA_VERSION,
     "a RocksDB-only binary must see an EthrexDB datadir as newer than itself"
-);
-
-const _: () = assert!(
-    ETHREXDB_STORE_SCHEMA_VERSION == 5,
-    "release-candidate datadirs hold version 5 data: migrate them and version 5 before stamping a newer version"
 );
 
 /// Name of the file storing the metadata about the database.

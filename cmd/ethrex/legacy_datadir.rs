@@ -806,7 +806,9 @@ mod tests {
         write(tmp.path(), &["rollup_store"]);
         assert!(!is_legacy(tmp.path()).unwrap());
         let tmp = fixture(HYBRID, None);
-        fs::write(tmp.path().join("metadata.json"), r#"{"schema_version":6}"#).unwrap();
+        let newer = ethrex_storage::ETHREXDB_STORE_SCHEMA_VERSION + 1;
+        let metadata = format!(r#"{{"schema_version":{newer}}}"#);
+        fs::write(tmp.path().join("metadata.json"), metadata).unwrap();
         assert!(!is_legacy(tmp.path()).unwrap());
         // An empty datadir, also one with only the files of the operator.
         assert!(!is_legacy(fixture(&[], None).path()).unwrap());

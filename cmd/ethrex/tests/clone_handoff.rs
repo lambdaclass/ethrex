@@ -85,6 +85,133 @@ fn protect(dir: &Path, on: bool) {
     }
 }
 
+/// Turn a stopped datadir into one as releases before the compact formats leave it.
+fn make_old(dir: &Path) {
+    use ethrex_storage::ethrexdb::{BulkConfig, CodeSlab, Config, Database, PosixFileStore};
+    let (state, dense) = (dir.join("ethrexdb.dat"), dir.join("dense"));
+    let config = Config::default().async_checkpoint(false);
+    let source = Arc::new(PosixFileStore::open_read_only(&state).unwrap());
+    let source = Database::open_read_only(source, config).unwrap();
+    source.migrate_to_v6(&dense, BulkConfig::default()).unwrap();
+    drop(source);
+    fs::rename(&dense, &state).unwrap();
+    for name in ["lidx", "sflt", "hotpages"] {
+        let _ = fs::remove_file(dir.join(format!("ethrexdb.dat.{name}")));
+    }
+    assert!(
+        !CodeSlab::open_read_only(&dir.join("ethrexdb.code"), 0)
+            .unwrap()
+            .is_compressed()
+    );
+    fs::write(dir.join("metadata.json"), r#"{"schema_version":5}"#).unwrap();
+}
+
+/// Databases from before the compact formats keep version 5, and their clones do, too.
+#[tokio::test]
+async fn databases_of_both_versions_are_cloned() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    let genesis_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/genesis/perf-ci.json");
+    let genesis_path = genesis_path.canonicalize().unwrap();
+    let genesis = Network::GenesisPath(genesis_path.clone())
+        .get_genesis()
+        .unwrap();
+    let block = genesis.get_block();
+    let [chain, hash, root] = [
+        genesis.config.chain_id.to_string(),
+        format!("{:#x}", block.hash()),
+        format!("{:#x}", block.header.state_root),
+    ];
+    let anchor = [
+        "--chain-id",
+        &chain,
+        "--genesis-hash",
+        &hash,
+        "--block-number",
+        "0",
+        "--block-hash",
+        &hash,
+        "--state-root",
+        &root,
+        "--genesis-file",
+        genesis_path.to_str().unwrap(),
+    ];
+    let version =
+        |dir: &str| ethrex_storage::store::read_store_schema_version(&cwd.join(dir)).unwrap();
+    for (source, expected, needs) in [
+        ("old", 5, serde_json::Value::Null),
+        (
+            "new",
+            6,
+            serde_json::json!(["code-slab-3", "sparse-anchors", "schema-6"]),
+        ),
+    ] {
+        let dir = cwd.join(source);
+        fs::create_dir(&dir).unwrap();
+        if expected == 5 {
+            let code = dir.join("ethrexdb.code");
+            drop(ethrex_storage::ethrexdb::CodeSlab::open_or_create(&code, 0).unwrap());
+        }
+        let mut store = Store::new(&dir, EngineType::EthrexDbPureRust).unwrap();
+        store.add_initial_state(genesis.clone()).await.unwrap();
+        store.shutdown().await.unwrap();
+        drop(store);
+        if expected == 5 {
+            make_old(&dir);
+        }
+        assert_eq!(version(source), Some(expected));
+
+        let [direct, objects, restored] =
+            ["direct", "objects", "restored"].map(|to| format!("{source}-{to}"));
+        cli(
+            cwd,
+            &[&["clone", "local", source, &direct][..], &anchor].concat(),
+        );
+        let id = cli(cwd, &["clone", "pack-dir", source, &objects]);
+        let bundle = fs::read(cwd.join(&objects).join(&id)).unwrap();
+        let bundle: serde_json::Value = serde_json::from_slice(&bundle).unwrap();
+        assert_eq!(bundle["requires"], needs);
+        cli(
+            cwd,
+            &[
+                &["clone", "restore-dir", &objects, &id, &restored][..],
+                &anchor,
+            ]
+            .concat(),
+        );
+        for copy in [&direct, &restored] {
+            cli(cwd, &[&["clone", "verify-dir", copy][..], &anchor].concat());
+            assert_eq!(version(copy), Some(expected), "{copy}");
+            // The node opens it, and it stays what it was.
+            let mut store = Store::new(cwd.join(copy), EngineType::EthrexDbPureRust).unwrap();
+            store.add_initial_state(genesis.clone()).await.unwrap();
+            store.shutdown().await.unwrap();
+            assert_eq!(version(copy), Some(expected), "{copy}");
+        }
+    }
+
+    // An older release would take the version's word for it, and then fail on the files.
+    let metadata = cwd.join("new/metadata.json");
+    for (content, reason) in [
+        (
+            r#"{"schema_version":5}"#,
+            "has compact files (code-slab-3, sparse-anchors)",
+        ),
+        (r#"{"schema_version":4}"#, "incompatible database schema"),
+        (r#"{"schema_version":7}"#, "incompatible database schema"),
+    ] {
+        fs::write(&metadata, content).unwrap();
+        rejected(cwd, &["clone", "pack-dir", "new", "refused"], reason);
+        rejected(
+            cwd,
+            &[&["clone", "local", "new", "refused"][..], &anchor].concat(),
+            reason,
+        );
+        assert!(!cwd.join("refused").exists());
+    }
+}
+
 async fn handoff(seal: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path();
@@ -296,24 +423,22 @@ async fn handoff(seal: bool) {
     {
         use ethrex_storage::ethrexdb::{CodeSlab, H256 as DbHash};
         let other = cwd.join("other.code");
-        let mut bytes = genesis
-            .alloc
-            .values()
-            .find(|a| !a.code.is_empty())
-            .unwrap()
-            .code
-            .to_vec();
-        bytes[0] ^= 1;
-        let replacement = CodeSlab::open_or_create(&other, 4096).unwrap();
-        replacement
-            .put(DbHash(ethrex_common::utils::keccak(&bytes).0), &bytes)
-            .unwrap();
-        replacement.sync_and_save_index().unwrap();
-        drop(replacement);
-        assert_eq!(
-            fs::metadata(&other).unwrap().len(),
-            fs::metadata(&slab).unwrap().len()
-        );
+        let code = genesis.alloc.values().find(|a| !a.code.is_empty()).unwrap();
+        // The file holds the bytecode compressed, so not every change keeps its size.
+        let same_size = (0..code.code.len()).any(|at| {
+            let mut bytes = code.code.to_vec();
+            bytes[at] ^= 1;
+            for file in [&other, &cwd.join("other.code.cidx")] {
+                let _ = fs::remove_file(file);
+            }
+            let replacement = CodeSlab::open_or_create_compressed(&other, 4096).unwrap();
+            replacement
+                .put(DbHash(ethrex_common::utils::keccak(&bytes).0), &bytes)
+                .unwrap();
+            replacement.sync_and_save_index().unwrap();
+            fs::metadata(&other).unwrap().len() == fs::metadata(&slab).unwrap().len()
+        });
+        assert!(same_size);
         let saved = cwd.join("saved.code");
         fs::rename(&slab, &saved).unwrap();
         fs::rename(other, &slab).unwrap();

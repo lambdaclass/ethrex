@@ -10,7 +10,8 @@ ethrex --network mainnet --datadir ./data --authrpc.jwtsecret jwt.hex
 ```
 
 It builds on the formats in `tooling/clone` (see its README): 8 MiB chunks named by SHA-256, the
-version 1 state manifest and the version 3 directory manifest. Those formats do not change.
+version 1 state manifest and the version 3 directory manifest. Those formats do not change, except for the
+field [`requires`](#what-the-files-of-a-snapshot-need).
 
 ## Decisions
 
@@ -240,6 +241,23 @@ and 64 entries. `bytes` is shown to the user and never relied on.
 The client orders entries by header number, newest first, and takes the first one that the
 anchor source confirms. An entry that is not yet finalized is skipped. An entry on a
 different chain is reported and skipped. `--manifest` selects one entry.
+
+### What the files of a snapshot need
+
+Database files have formats of their own, which change without a new manifest version. A directory
+manifest names in `requires` what a client has to know to use its files:
+
+| Name | Files that need it |
+|---|---|
+| `sparse-anchors` | A state file with fewer stored Merkle hashes |
+| `code-slab-3` | A bytecode file with compressed bytecode |
+| `history-5` | A chain history with old headers in compact files |
+| `schema-6` | Any database of schema version 6 |
+
+A client stops at a name that it does not know, before it downloads anything else, and says that it
+has to be updated. Releases from before this field refuse a manifest that has it. A snapshot whose
+files need nothing has no such field, so they can still use it. A database with any of these files
+has schema version 6. `pack-dir` and the other commands refuse one that is marked with an older one.
 
 ### Publishing
 

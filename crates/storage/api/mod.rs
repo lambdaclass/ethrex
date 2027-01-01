@@ -1272,6 +1272,34 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(None)
     }
 
+    /// The number after the one of the last block whose header is in a compact file, 0 without one.
+    fn archived_headers_end(&self) -> Result<u64, StoreError> {
+        Ok(0)
+    }
+
+    /// Move the headers of canonical blocks below `end` to compact files, while reads and writes go
+    /// on. Returns how many blocks that are. `stop` ends it early, without a change.
+    fn archive_headers(
+        &self,
+        _end: u64,
+        _stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<usize, StoreError> {
+        Ok(0)
+    }
+
+    /// The version in `metadata.json` of the directory that the backend has open, wherever it is by now.
+    /// `None` without one, and on backends that leave the version to the store. A backend that has one also
+    /// puts it into the copies that [`Self::create_checkpoint`] makes.
+    fn schema_version(&self) -> Result<Option<u64>, StoreError> {
+        Ok(None)
+    }
+
+    /// Remove history files that others have replaced, if whoever could read them is done. Returns
+    /// whether some are left for a later call.
+    fn remove_replaced_files(&self) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
     /// Offline-only scan for contracts referring to unavailable bytecode.
     fn verify_live_account_code(&self) -> Result<(), StoreError> {
         Ok(())

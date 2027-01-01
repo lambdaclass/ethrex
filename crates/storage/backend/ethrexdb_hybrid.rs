@@ -49,12 +49,13 @@ use crate::utils::ChainDataIndex;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
+use ethrexdb::code_slab::Encoding as CodeEncoding;
 use ethrexdb::codec::{FlatAccountRow, rlp_decode_u256, rlp_encode_u256_stack};
 use ethrexdb::{
-    AccountHash, AccountState, At, BlockId, BranchError, BranchLimits, BulkConfig, BulkError,
-    CodeSlab, Config, Database, EMPTY_TRIE_HASH, EthrexSessionPrefetchHandle, EthrexStateStore,
-    FlatBlockUpdate, H256, IoError, KeyTag, LeafDirStats, NibblePath, NodeKey, PageStore,
-    PathUpdate, PosixFileStore, ReadSnapshot, RingError, SimArenaLimits, SimChainError,
+    AccountHash, AccountState, AnchorDensity, At, BlockId, BranchError, BranchLimits, BulkConfig,
+    BulkError, CodeSlab, Config, Database, EMPTY_TRIE_HASH, EthrexSessionPrefetchHandle,
+    EthrexStateStore, FlatBlockUpdate, H256, IoError, KeyTag, LeafDirStats, NibblePath, NodeKey,
+    PageStore, PathUpdate, PosixFileStore, ReadSnapshot, RingError, SimArenaLimits, SimChainError,
     SimChainStep, SimStepRoots, SimulationMerkleArena, SlotHash, StateBranch, StateDiff,
     StorageFilterStats, TranslatedEthrexKey, U256 as DbU256, V2BlockCommitSession,
     V6ShardedBulkSession, default_lidx_path, hash_address, hash_slot, keccak256,
@@ -3515,6 +3516,60 @@ fn decode_code_slab_floor(raw: &[u8]) -> Result<(u64, u64, Option<[u8; 32]>), St
     Ok((data_bytes, num_codes, digest))
 }
 
+/// Bind the history of `datadir` to its own bytecode file `code_path`, which an offline tool wrote
+/// and synced, and record the file as durable. A node only opens a file that matches the record.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // Only for `repack-db`.
+pub(crate) fn bind_repacked_code_slab(
+    history: &EthrexDbChainHistory,
+    code_path: &Path,
+) -> Result<(), StoreError> {
+    let stats = CodeSlab::open_read_only(code_path, 0)
+        .map_err(map_db_err)?
+        .stats();
+    // EthrexDB saves the index by path, so it went elsewhere if the directory was moved.
+    if stats.recovered_from_scan {
+        return Err(StoreError::Custom(format!(
+            "the index of {} was not saved next to it; was the directory moved?",
+            code_path.display()
+        )));
+    }
+    let file = std::fs::File::open(code_path)?;
+    let digest = advance_code_slab_digest_from_fd(&file, code_path, 0, [0; 32], stats.data_bytes)?;
+    let mut tx = history.begin_write()?;
+    tx.put(
+        MISC_VALUES,
+        CODE_SLAB_PATH_META_KEY,
+        MANAGED_CODE_SLAB_SENTINEL.as_bytes(),
+    )?;
+    tx.put(
+        MISC_VALUES,
+        CODE_SLAB_FLOOR_META_KEY,
+        &encode_code_slab_floor(stats.data_bytes, stats.num_codes, digest),
+    )?;
+    tx.commit()?;
+    history.flush()
+}
+
+/// Check every record of `code_path` that the history of `datadir` says is durable, and return how
+/// many bytecodes there are at least. Without such a record nothing tells a file that lost some.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // Only for `repack-db`.
+pub(crate) fn verify_code_slab_floor_readonly(
+    datadir: &Path,
+    code_path: &Path,
+) -> Result<u64, StoreError> {
+    let floor =
+        read_history_metadata_value_readonly(datadir, MISC_VALUES, CODE_SLAB_FLOOR_META_KEY)?
+            .ok_or_else(|| {
+                StoreError::Custom(format!(
+                    "the history of {} has no record of its bytecode file; start the node once",
+                    datadir.display()
+                ))
+            })?;
+    let (bytes, codes, digest) = decode_code_slab_floor(&floor)?;
+    verify_code_slab_durable_prefix_readonly(code_path, bytes, codes, digest)?;
+    Ok(codes)
+}
+
 /// Incrementally advances `digest` over newly appended CodeSlab records in `from_offset..target_bytes`
 /// using positional reads on `pinned_fd` (zero seek-cursor mutation, reading only 40-byte headers).
 fn advance_code_slab_digest_from_fd(
@@ -3526,7 +3581,6 @@ fn advance_code_slab_digest_from_fd(
 ) -> Result<[u8; 32], StoreError> {
     const CODE_HEADER_LEN: u64 = 64;
     const CODE_REC_HEADER_LEN: u64 = 40;
-    const MAX_CODE_LEN: u64 = 16 * 1024 * 1024;
     let mut offset = from_offset.max(CODE_HEADER_LEN);
     if target_bytes < offset {
         return Err(StoreError::Custom(format!(
@@ -3534,14 +3588,7 @@ fn advance_code_slab_digest_from_fd(
             code_path.display()
         )));
     }
-    while offset < target_bytes {
-        let remaining = target_bytes - offset;
-        if remaining < CODE_REC_HEADER_LEN {
-            return Err(StoreError::Custom(format!(
-                "CodeSlab {} truncated record header at offset {offset} while advancing floor digest",
-                code_path.display()
-            )));
-        }
+    let read_forty = |offset: u64| -> Result<[u8; 40], StoreError> {
         let mut rec_hdr = [0u8; 40];
         #[cfg(unix)]
         {
@@ -3575,11 +3622,36 @@ fn advance_code_slab_digest_from_fd(
                 ))
             })?;
         }
+        Ok(rec_hdr)
+    };
+    let mut encoding = None;
+    while offset < target_bytes {
+        let remaining = target_bytes - offset;
+        if remaining < CODE_REC_HEADER_LEN {
+            return Err(StoreError::Custom(format!(
+                "CodeSlab {} truncated record header at offset {offset} while advancing floor digest",
+                code_path.display()
+            )));
+        }
+        let rec_hdr = read_forty(offset)?;
         let mut hash_bytes = [0u8; 32];
         hash_bytes.copy_from_slice(&rec_hdr[0..32]);
         let len = u32::from_le_bytes([rec_hdr[32], rec_hdr[33], rec_hdr[34], rec_hdr[35]]);
         let rec_total = CODE_REC_HEADER_LEN + len as u64;
-        if len == 0 || (len as u64) > MAX_CODE_LEN || rec_total > remaining {
+        let encoding = match encoding {
+            Some(encoding) => encoding,
+            None => {
+                let header = read_forty(0)?;
+                let version = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+                *encoding.insert(CodeEncoding::from_version(version).ok_or_else(|| {
+                    StoreError::Custom(format!(
+                        "CodeSlab {} has the unsupported version {version}",
+                        code_path.display()
+                    ))
+                })?)
+            }
+        };
+        if len == 0 || len as usize > encoding.max_payload_len() || rec_total > remaining {
             return Err(StoreError::Custom(format!(
                 "CodeSlab {} invalid record length (len={len}) at offset {offset} while advancing floor digest",
                 code_path.display()
@@ -3808,7 +3880,7 @@ fn validate_code_slab_header_readonly(slab_path: &Path, len: u64) -> Result<(), 
         )));
     }
     let ver = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-    if ver != 1 {
+    if CodeEncoding::from_version(ver).is_none() {
         return Err(StoreError::Custom(format!(
             "CodeSlab {} has unsupported CodeSlab version {ver}",
             slab_path.display()
@@ -4597,7 +4669,7 @@ pub(crate) fn probe_ethrexdb_io_capabilities_with_config_opts(
                             )));
                         }
                         let ver = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-                        if ver != 1 {
+                        if CodeEncoding::from_version(ver).is_none() {
                             return Err(StoreError::Custom(format!(
                                 "ETHREXDB_CODE_SLAB_PATH {} has unsupported CodeSlab version {ver}",
                                 normalized.display()
@@ -7047,6 +7119,18 @@ impl EthrexDbHybridBackend<EthrexDbChainHistory> {
         Self::open_with_history_and_config(path, block_cache_size, ethrexdb_cfg)
     }
 
+    /// [`Self::open_with_config`] of a datadir that has this schema version. An error, before a state or
+    /// bytecode file is made there, if the directory that it opens has another one: the version was read by
+    /// the path, and that can lead elsewhere by now.
+    pub(crate) fn open_with_version(
+        path: impl AsRef<Path>,
+        block_cache_size: usize,
+        ethrexdb_cfg: &crate::store::EthrexDbConfig,
+        version: u64,
+    ) -> Result<Self, StoreError> {
+        Self::open_checked(path, block_cache_size, ethrexdb_cfg, Some(version))
+    }
+
     /// Opens a backend whose unsealed window and overlay budget are small enough for a test to
     /// exhaust.
     #[cfg(any(test, feature = "testing"))]
@@ -7088,6 +7172,7 @@ impl EthrexDbHybridBackend<EthrexDbChainHistory> {
             code_slab_env,
             env_code_slab_path_raw,
             &crate::store::EthrexDbConfig::default(),
+            None,
         )
     }
 }
@@ -7163,6 +7248,15 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         block_cache_size: usize,
         ethrexdb_cfg: &crate::store::EthrexDbConfig,
     ) -> Result<Self, StoreError> {
+        Self::open_checked(path, block_cache_size, ethrexdb_cfg, None)
+    }
+
+    fn open_checked(
+        path: impl AsRef<Path>,
+        block_cache_size: usize,
+        ethrexdb_cfg: &crate::store::EthrexDbConfig,
+        version: Option<u64>,
+    ) -> Result<Self, StoreError> {
         let code_slab_env = std::env::var("ETHREXDB_CODE_SLAB")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -7188,6 +7282,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             code_slab_env,
             env_code_slab_path_raw,
             ethrexdb_cfg,
+            version,
         )
     }
 
@@ -7197,10 +7292,20 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         code_slab_env: Option<String>,
         env_code_slab_path_raw: Option<String>,
         ethrexdb_cfg: &crate::store::EthrexDbConfig,
+        version: Option<u64>,
     ) -> Result<Self, StoreError> {
         // The sidecar sizes its own block caches within `block_cache_size` (see
         // `archival_sidecar_block_cache_bytes`).
         let history = Arc::new(H::open_archival_sidecar(path, block_cache_size)?);
+        if let Some(version) = version {
+            let found = schema_version_of(&*history, path)?;
+            if found != Some(version) {
+                return Err(StoreError::Custom(format!(
+                    "{} changed while it was opened: its schema version was {version} and is {found:?}",
+                    path.display()
+                )));
+            }
+        }
         Self::open_with_owned_history_and_code_slab_env(
             path,
             history,
@@ -7781,6 +7886,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             // eliminating BOTH the 0-byte `ethrexdb.dat` crash window AND any crash window where
             // `ethrexdb.dat` existed without `ethrexdb.code` (which would skip default CodeSlab
             // activation on restart)!
+            mark_compact(&*history, &dir)?;
             let init_nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
             let init_staging_path = init_dir.join(format!(
                 "{ETHREXDB_STATE_FILENAME}.staging.{}.{init_nonce}",
@@ -7806,7 +7912,10 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 hash: H256::ZERO,
                 state_root: EMPTY_TRIE_HASH,
             };
-            let db = Arc::new(Database::create_v6(page_store, cfg, genesis).map_err(map_db_err)?);
+            let db = Arc::new(
+                Database::create_v6_with_anchor_density(page_store, cfg, genesis, STATE_ANCHORS)
+                    .map_err(map_db_err)?,
+            );
             pending_fresh_state_publish = Some((init_staging_path, created_state_id));
             (Arc::new(EthrexStateStore::new(db)), effective_mode)
         };
@@ -8005,8 +8114,13 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 let checked_stamp = code_stamp.zip(index_stamp);
                 (f, pre_len, pre_extent, pre_digest, checked_stamp)
             };
+            // A file with something in it keeps its format, and may come from elsewhere. The empty one
+            // that was made above becomes a compressed one.
+            if pre_attach_len == 0 || is_compressed_code_slab(&pinned_code_file)? {
+                mark_compact(&*history, &dir)?;
+            }
             let st = state_store
-                .attach_code_slab(&code_path, DEFAULT_CODE_SLAB_CACHE_BYTES)
+                .attach_code_slab_compressed(&code_path, DEFAULT_CODE_SLAB_CACHE_BYTES)
                 .map_err(map_db_err)?;
             // Prove the attached slab matches the EXACT verified `(data_bytes, num_codes)` from
             // `prepare_verified_code_slab_index_before_attach` so an external append between unlock
@@ -8057,8 +8171,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                     Some((_, codes)) if unchanged => {
                         let missing = codes
                             .par_iter()
-                            .find_any(|(hash, (_, len))| {
-                                attached_slab.get_len(H256(**hash)) != Some(*len)
+                            .find_any(|(hash, entry)| {
+                                attached_slab.get_len(H256(**hash)) != Some(entry.code_len)
                             })
                             .map(|(hash, _)| ethrex_common::H256(*hash));
                         if let Some(hash) = missing {
@@ -8464,6 +8578,21 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             _datadir_lock: None,
             last_journaled: Mutex::new(None),
         })
+    }
+
+    /// Moves a datadir with the version of RocksDB-only releases to the first one of EthrexDB. Returns
+    /// whether it had that one.
+    pub(crate) fn leave_legacy_version(&self) -> Result<bool, StoreError> {
+        #[cfg(unix)]
+        if let Some(open) = self.history.pinned_datadir_fd() {
+            return crate::migrations::leave_legacy_version_in(open);
+        }
+        let version = crate::store::read_store_schema_version(&self.dir)?;
+        let is_legacy = version == Some(crate::ETHREXDB_RC_LEGACY_SCHEMA_VERSION);
+        if is_legacy {
+            crate::migrations::stamp_ethrexdb_schema_version(&self.dir)?;
+        }
+        Ok(is_legacy)
     }
 
     /// Returns the pinned operational datadir path (`op_dir`), re-verifying pathname identity
@@ -9447,13 +9576,14 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                     }
                 };
 
+                mark_compact(&*self.history, &self.dir)?;
                 let build_res = Database::bulk_load_v6_streaming_bounded(
                     staging_store,
                     staging_cfg,
                     block_number,
                     H256(block_hash.0),
                     expected_db_root,
-                    BulkConfig::default(),
+                    state_bulk_config(),
                     accounts_iter,
                     open_slots,
                 );
@@ -9519,7 +9649,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 // `V6ShardedBulkSession` path uses explicit 4+4 MiB/worker budgets up to 32
                 // workers (<= 256 MiB total).
                 let bulk_workers = compute_max_bulk_workers().min(16);
-                let bulk_cfg = BulkConfig::default().with_workers(bulk_workers);
+                mark_compact(&*self.history, &self.dir)?;
+                let bulk_cfg = state_bulk_config().with_workers(bulk_workers);
                 let shard_ranges = source.shard_ranges();
 
                 let build_res = Database::bulk_load_v6_sharded_parallel(
@@ -9610,52 +9741,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         // peak snap-sync RSS/I/O on memory-constrained nodes.
         let _sflt_pause = self.auto_sflt.pause_and_join();
         let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
-        // Duplicate the originating pinned datadir descriptor into `StagedEthrexDbPivot` so
-        // `/proc/self/fd/<fd>` staging paths and `StagingFileGuard` drop cleanup remain pinned and
-        // immune to fd-number reuse even if the originating backend drops before the staged handle!
-        #[cfg(unix)]
-        let origin_dir_fd = match self.history.pinned_datadir_fd() {
-            Some(fd) => Some(
-                rustix::fs::openat(
-                    fd,
-                    ".",
-                    rustix::fs::OFlags::RDONLY
-                        | rustix::fs::OFlags::DIRECTORY
-                        | rustix::fs::OFlags::CLOEXEC,
-                    rustix::fs::Mode::empty(),
-                )
-                .map_err(|e| {
-                    StoreError::Custom(format!(
-                        "failed duplicating pinned datadir fd for staged pivot: {e}"
-                    ))
-                })?,
-            ),
-            None => None,
-        };
-        let staging_base: PathBuf = {
-            #[cfg(target_os = "linux")]
-            {
-                if let Some(ref ofd) = origin_dir_fd {
-                    use std::os::fd::AsRawFd;
-                    use std::os::unix::fs::MetadataExt;
-                    let proc_path = PathBuf::from(format!("/proc/self/fd/{}", ofd.as_raw_fd()));
-                    if let (Ok(pm), Some(exp)) =
-                        (std::fs::metadata(&proc_path), self.locked_dir_identity)
-                        && (pm.dev(), pm.ino()) == exp
-                    {
-                        proc_path
-                    } else {
-                        self.verified_op_dir()?.to_path_buf()
-                    }
-                } else {
-                    self.verified_op_dir()?.to_path_buf()
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                self.verified_op_dir()?.to_path_buf()
-            }
-        };
+        let (origin_dir_fd, staging_base) = self.open_staging_base()?;
         let staging_path = staging_base.join(format!(
             "{ETHREXDB_STATE_FILENAME}.staging.{}.{nonce}",
             std::process::id()
@@ -10087,12 +10173,68 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         })
     }
 
+    /// The open datadir, to stage files in, and a descriptor that keeps the path valid (on Linux one under
+    /// `/proc/self/fd`), for whoever holds the staged files.
+    fn open_staging_base(&self) -> Result<(Option<StagingDirHold>, PathBuf), StoreError> {
+        // Duplicate the originating pinned datadir descriptor into `StagedEthrexDbPivot` so
+        // `/proc/self/fd/<fd>` staging paths and `StagingFileGuard` drop cleanup remain pinned and
+        // immune to fd-number reuse even if the originating backend drops before the staged handle!
+        #[cfg(unix)]
+        let origin_dir_fd = match self.history.pinned_datadir_fd() {
+            Some(fd) => Some(
+                rustix::fs::openat(
+                    fd,
+                    ".",
+                    rustix::fs::OFlags::RDONLY
+                        | rustix::fs::OFlags::DIRECTORY
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                )
+                .map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed duplicating pinned datadir fd for staged pivot: {e}"
+                    ))
+                })?,
+            ),
+            None => None,
+        };
+        let base: PathBuf = {
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(ref ofd) = origin_dir_fd {
+                    use std::os::fd::AsRawFd;
+                    use std::os::unix::fs::MetadataExt;
+                    let proc_path = PathBuf::from(format!("/proc/self/fd/{}", ofd.as_raw_fd()));
+                    if let (Ok(pm), Some(exp)) =
+                        (std::fs::metadata(&proc_path), self.locked_dir_identity)
+                        && (pm.dev(), pm.ino()) == exp
+                    {
+                        proc_path
+                    } else {
+                        self.verified_op_dir()?.to_path_buf()
+                    }
+                } else {
+                    self.verified_op_dir()?.to_path_buf()
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                self.verified_op_dir()?.to_path_buf()
+            }
+        };
+        #[cfg(not(unix))]
+        let origin_dir_fd = None;
+        Ok((origin_dir_fd, base))
+    }
+
     fn open_inline_merkle_v2_sharded_bulk_session_inner(
         &self,
         shard_ranges: &[(u8, u8)],
     ) -> Result<EthrexDbShardedBulkSession, StoreError> {
         let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
-        let staging_path = self.dir.join(format!(
+        // As for the other ways to load a state: the version is marked there, too.
+        let (origin_dir_fd, staging_base) = self.open_staging_base()?;
+        let staging_path = staging_base.join(format!(
             "{ETHREXDB_STATE_FILENAME}.staging.{}.{nonce}",
             std::process::id()
         ));
@@ -10130,7 +10272,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             .auto_checkpoint(false);
 
         let max_bulk_workers = compute_max_bulk_workers();
-        let bulk_cfg = BulkConfig::default().with_workers(max_bulk_workers);
+        mark_compact(&*self.history, &self.dir)?;
+        let bulk_cfg = state_bulk_config().with_workers(max_bulk_workers);
         let is_confirmed_utility = crate::store::detected_memory_limit_bytes()
             .is_some_and(|limit| limit > 40 * 1024 * 1024 * 1024);
         // Bound EthrexDB anchor + bucket-account scratch explicitly per worker regardless of host
@@ -10167,6 +10310,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             staging_guard,
             max_bulk_workers,
             shard_ranges: shard_ranges.to_vec(),
+            origin_dir_fd,
             _datadir_lock: self._datadir_lock.clone(),
         })
     }
@@ -10188,10 +10332,14 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 self.dir.display()
             )));
         }
+        // What comes last is dropped first if this fails: the session, the guard that removes its file,
+        // and then the descriptor that the file's path needs.
         let EthrexDbShardedBulkSession {
-            session,
-            staging_path,
+            #[cfg(unix)]
+            origin_dir_fd,
             staging_guard,
+            staging_path,
+            session,
             ..
         } = session_handle;
 
@@ -10352,7 +10500,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             #[cfg(unix)]
             staged_lidx_id,
             #[cfg(unix)]
-            _origin_dir_fd: None,
+            _origin_dir_fd: origin_dir_fd,
             staged_lidx_ready,
             block_number,
             block_hash,
@@ -11066,6 +11214,24 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
     }
 }
 
+/// Merkle anchors of the state files that this node creates. A file keeps the density it was created
+/// with, so older files stay as they are.
+const STATE_ANCHORS: AnchorDensity = AnchorDensity::Sparse;
+
+/// How full a new state file's leaves and branches are: room for about four new rows in a leaf.
+pub(crate) const STATE_PAGE_FILL: (f64, f64) = (0.95, 0.97);
+
+/// How this node writes a whole state at once: in a snap sync, from a snapshot, or in `repack-db`.
+pub(crate) fn state_bulk_config() -> BulkConfig {
+    let (target_leaf_fill, target_branch_fill) = STATE_PAGE_FILL;
+    BulkConfig {
+        target_leaf_fill,
+        target_branch_fill,
+        ..BulkConfig::default()
+    }
+    .with_anchor_density(STATE_ANCHORS)
+}
+
 /// Compute bounded Format v6 bulk-load worker concurrency: up to `32` when available memory is
 /// positively confirmed `> 40 GiB` (UTILITY hosts), and conservatively capped at `8` on `<= 40 GiB`
 /// SIGMA hosts or when memory detection is unavailable.
@@ -11080,6 +11246,11 @@ fn compute_max_bulk_workers() -> usize {
         .clamp(1, cap)
 }
 
+#[cfg(unix)]
+type StagingDirHold = rustix::fd::OwnedFd;
+#[cfg(not(unix))]
+type StagingDirHold = std::convert::Infallible;
+
 struct EthrexDbShardedBulkSession {
     // Field drop order is load-bearing: `session` MUST drop BEFORE `staging_guard` so the
     // underlying `PageStore` and `StoreLease` are released before unlinking `staging_path`.
@@ -11090,6 +11261,8 @@ struct EthrexDbShardedBulkSession {
     staging_guard: StagingFileGuard,
     max_bulk_workers: usize,
     shard_ranges: Vec<(u8, u8)>,
+    // Keeps `staging_path` valid until `staging_guard` has unlinked it.
+    origin_dir_fd: Option<StagingDirHold>,
     // Declared LAST so `session` and `staging_guard` finish closing and unlinking BEFORE
     // releasing `.ethrex_datadir.lock` (`LOCK_EX`).
     _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -11794,6 +11967,40 @@ fn verify_code_slab_file_identity_and_extent(
     Ok(())
 }
 
+/// [`crate::migrations::mark_compact`] for the directory that `history` has open. The files go there, even
+/// if `dir` leads elsewhere by now.
+fn mark_compact<H: ChainHistoryStore>(history: &H, dir: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    if let Some(open) = history.pinned_datadir_fd() {
+        return crate::migrations::mark_compact_in(open, dir);
+    }
+    #[cfg(not(unix))]
+    let _ = history;
+    crate::migrations::mark_compact(dir)
+}
+
+/// The schema version of the directory that `history` has open.
+fn schema_version_of<H: ChainHistoryStore>(
+    history: &H,
+    dir: &Path,
+) -> Result<Option<u64>, StoreError> {
+    #[cfg(unix)]
+    if let Some(open) = history.pinned_datadir_fd() {
+        return crate::store::read_store_schema_version_in(open);
+    }
+    #[cfg(not(unix))]
+    let _ = history;
+    crate::store::read_store_schema_version(dir)
+}
+
+fn is_compressed_code_slab(file: &std::fs::File) -> Result<bool, StoreError> {
+    let mut header = [0; 12];
+    crate::backend::pure_rust_history::pread_exact_at(file, 0, &mut header)?;
+    let [.., a, b, c, d] = header;
+    let encoding = ethrexdb::code_slab::Encoding::from_version(u32::from_le_bytes([a, b, c, d]));
+    Ok(encoding == Some(ethrexdb::code_slab::Encoding::Tagged))
+}
+
 /// Authenticate a managed slab against history in the locked offline snapshot.
 /// Return true if every byte is already covered by the verified durable prefix.
 pub(crate) fn verify_snapshot_code_floor(
@@ -11816,11 +12023,21 @@ pub(crate) fn verify_snapshot_code_floor(
 /// Bytes read ahead while a bytecode file is checked.
 const CODE_READ_BYTES: usize = 1024 * 1024;
 
-/// `(offset, length)` by code hash.
-type CodeEntries = FxHashMap<[u8; 32], (u64, u32)>;
+/// Where a bytecode is.
+#[derive(Clone, Copy)]
+struct CodeEntry {
+    offset: u64,
+    /// Of the record's payload, which is what the record header and the digest cover.
+    len: u32,
+    code_len: u32,
+}
+
+/// By code hash.
+type CodeEntries = FxHashMap<[u8; 32], CodeEntry>;
 
 /// The records of a bytecode file up to `offset`, all checked.
 struct CodeRecords {
+    encoding: CodeEncoding,
     offset: u64,
     /// [`code_slab_digest_step`] over them.
     digest: [u8; 32],
@@ -11828,8 +12045,9 @@ struct CodeRecords {
 }
 
 impl CodeRecords {
-    fn new(offset: u64, expected_codes: u64) -> Self {
+    fn new(encoding: CodeEncoding, offset: u64, expected_codes: u64) -> Self {
         Self {
+            encoding,
             offset,
             digest: [0; 32],
             entries: CodeEntries::with_capacity_and_hasher(
@@ -11851,7 +12069,6 @@ impl CodeRecords {
         end: u64,
     ) -> Result<Option<&'static str>, StoreError> {
         const REC_HEADER_LEN: usize = 40;
-        const MAX_CODE_LEN: usize = 16 * 1024 * 1024;
         const BATCH_BYTES: usize = 64 * 1024 * 1024;
         struct Record {
             hash: [u8; 32],
@@ -11888,7 +12105,7 @@ impl CodeRecords {
                 let crc = u32::from_le_bytes([header[36], header[37], header[38], header[39]]);
                 let bytes = len as usize;
                 if bytes == 0
-                    || bytes > MAX_CODE_LEN
+                    || bytes > self.encoding.max_payload_len()
                     || REC_HEADER_LEN as u64 + u64::from(len) > remaining
                 {
                     bad_header = Some("corrupt record length");
@@ -11911,10 +12128,10 @@ impl CodeRecords {
                 });
                 next += REC_HEADER_LEN as u64 + u64::from(len);
             }
-            let bad = batch
+            let encoding = self.encoding;
+            let checked: Vec<Result<u32, &'static str>> = batch
                 .par_iter()
-                .enumerate()
-                .filter_map(|(index, record)| {
+                .map(|record| {
                     let payload = &payloads[record.start..record.start + record.len as usize];
                     let crc = crate::backend::pure_rust_history::crc32c(&record.hash);
                     let crc = crate::backend::pure_rust_history::crc32c_update(
@@ -11923,22 +12140,31 @@ impl CodeRecords {
                     );
                     if crate::backend::pure_rust_history::crc32c_update(crc, payload) != record.crc
                     {
-                        return Some((index, "corrupt record CRC32C"));
+                        return Err("corrupt record CRC32C");
                     }
-                    (ethrex_common::utils::keccak(payload).0 != record.hash)
-                        .then_some((index, "corrupt record keccak256"))
+                    let code = encoding
+                        .decode(payload)
+                        .filter(|code| !code.is_empty())
+                        .ok_or("undecodable record")?;
+                    if ethrex_common::utils::keccak(&code).0 != record.hash {
+                        return Err("corrupt record keccak256");
+                    }
+                    u32::try_from(code.len()).map_err(|_| "corrupt bytecode length")
                 })
-                .min_by_key(|(index, _)| *index);
-            for record in &batch[..bad.map_or(batch.len(), |(index, _)| index)] {
-                self.entries
-                    .entry(record.hash)
-                    .or_insert((self.offset, record.len));
+                .collect();
+            for (record, checked) in batch.iter().zip(checked) {
+                let code_len = match checked {
+                    Ok(code_len) => code_len,
+                    Err(what) => return Ok(Some(what)),
+                };
+                self.entries.entry(record.hash).or_insert(CodeEntry {
+                    offset: self.offset,
+                    len: record.len,
+                    code_len,
+                });
                 self.digest =
                     code_slab_digest_step(self.digest, self.offset, record.hash, record.len);
                 self.offset += REC_HEADER_LEN as u64 + u64::from(record.len);
-            }
-            if let Some((_, what)) = bad {
-                return Ok(Some(what));
             }
         }
         Ok(bad_header)
@@ -12021,7 +12247,6 @@ fn verify_code_slab_durable_prefix_readonly(
 ) -> Result<[u8; 32], StoreError> {
     use std::io::{BufReader, Read};
     const CODE_MAGIC: &[u8; 8] = b"EDBCODE1";
-    const CODE_VERSION: u32 = 1;
     const CODE_HEADER_LEN: usize = 64;
 
     if floor_bytes == 0 && floor_codes == 0 {
@@ -12106,12 +12331,12 @@ fn verify_code_slab_durable_prefix_readonly(
                 )));
             }
             let ver = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-            if ver != CODE_VERSION {
+            let Some(encoding) = CodeEncoding::from_version(ver) else {
                 return Err(StoreError::Custom(format!(
                     "persisted CodeSlab {} unsupported version {ver}",
                     code_path.display()
                 )));
-            }
+            };
             let stored_hdr_crc = u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]);
             let actual_hdr_crc = crate::backend::pure_rust_history::crc32c(&hdr[0..60]);
             if stored_hdr_crc != actual_hdr_crc {
@@ -12120,7 +12345,7 @@ fn verify_code_slab_durable_prefix_readonly(
                     code_path.display()
                 )));
             }
-            let mut records = CodeRecords::new(CODE_HEADER_LEN as u64, floor_codes);
+            let mut records = CodeRecords::new(encoding, CODE_HEADER_LEN as u64, floor_codes);
             if let Some(bad) = records.check_up_to(&mut br, code_path, floor_bytes)? {
                 return Err(StoreError::Custom(format!(
                     "persisted CodeSlab {} {bad} inside durable floor at offset {}; refusing destructive open",
@@ -12172,7 +12397,7 @@ fn verify_code_slab_durable_prefix_readonly(
 /// Cryptographically verifies `pinned_code_file` (`0..pre_len`) BEFORE `CodeSlab::open_or_create`,
 /// propagating EVERY `io::Error` (zero truncation on transient `EIO`!), verifying the persisted
 /// durable floor `(floor_bytes, floor_codes, expected_digest)`, truncating ONLY a proven torn tail
-/// strictly beyond `floor_bytes`, and atomically writing an exact `EDBCIDX1` v1 `.cidx` file so
+/// strictly beyond `floor_bytes`, and atomically writing an exact `EDBCIDX1` `.cidx` file so
 /// `CodeSlab::open_or_create` loads `.cidx` directly and NEVER enters its internal scan/truncate
 /// fallback!
 fn prepare_verified_code_slab_index_before_attach(
@@ -12183,12 +12408,9 @@ fn prepare_verified_code_slab_index_before_attach(
 ) -> Result<(u64, CodeEntries, [u8; 32], Option<CodeSlabStamp>), StoreError> {
     use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
     const CODE_MAGIC: &[u8; 8] = b"EDBCODE1";
-    const CODE_VERSION: u32 = 1;
     const CODE_HEADER_LEN: usize = 64;
     const IDX_MAGIC: &[u8; 8] = b"EDBCIDX1";
-    const IDX_VERSION: u32 = 1;
     const IDX_HEADER_LEN: usize = 32;
-    const IDX_ENTRY_LEN: usize = 44;
 
     let (floor_bytes, floor_codes, expected_digest) = floor.unwrap_or((0, 0, None));
     if floor_bytes > 0 && floor_bytes < CODE_HEADER_LEN as u64 {
@@ -12225,12 +12447,12 @@ fn prepare_verified_code_slab_index_before_attach(
         )));
     }
     let ver = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-    if ver != CODE_VERSION {
+    let Some(encoding) = CodeEncoding::from_version(ver) else {
         return Err(StoreError::Custom(format!(
             "CodeSlab {} unsupported version {ver}",
             code_path.display()
         )));
-    }
+    };
     let stored_hdr_crc = u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]);
     let actual_hdr_crc = crate::backend::pure_rust_history::crc32c(&hdr[0..60]);
     if stored_hdr_crc != actual_hdr_crc {
@@ -12260,12 +12482,13 @@ fn prepare_verified_code_slab_index_before_attach(
     let mut records = match CheckedCodeSlab::lock().take() {
         Some(known) if Some(known.stamp) == stamp && known.end == strict_prefix_end => {
             CodeRecords {
+                encoding,
                 offset: known.end,
                 digest: known.digest,
                 entries: known.entries,
             }
         }
-        _ => CodeRecords::new(CODE_HEADER_LEN as u64, floor_codes),
+        _ => CodeRecords::new(encoding, CODE_HEADER_LEN as u64, floor_codes),
     };
     let mut reader = &*pinned_code_file;
     reader.seek(SeekFrom::Start(records.offset)).map_err(|e| {
@@ -12307,6 +12530,7 @@ fn prepare_verified_code_slab_index_before_attach(
         offset,
         digest,
         entries,
+        ..
     } = records;
 
     if (entries.len() as u64) < floor_codes {
@@ -12373,7 +12597,7 @@ fn prepare_verified_code_slab_index_before_attach(
         })?;
     }
 
-    // Atomically write the exact `EDBCIDX1` v1 index matching `valid_end` so `attach_code_slab`
+    // Atomically write the exact `EDBCIDX1` index matching `valid_end` so `attach_code_slab`
     // loads `.cidx` directly without ever invoking `scan_and_recover_data_file_sharded` / `set_len`.
     verify_code_slab_aux_paths_safe(code_path)?;
     let index_path = ethrexdb::CodeSlab::index_path_for(code_path);
@@ -12401,7 +12625,7 @@ fn prepare_verified_code_slab_index_before_attach(
     let total_entries = entries.len() as u64;
     let mut idx_hdr = [0u8; IDX_HEADER_LEN];
     idx_hdr[0..8].copy_from_slice(IDX_MAGIC);
-    idx_hdr[8..12].copy_from_slice(&IDX_VERSION.to_le_bytes());
+    idx_hdr[8..12].copy_from_slice(&encoding.version().to_le_bytes());
     idx_hdr[16..24].copy_from_slice(&valid_end.to_le_bytes());
     idx_hdr[24..32].copy_from_slice(&total_entries.to_le_bytes());
     let mut idx_crc = crate::backend::pure_rust_history::crc32c(&idx_hdr);
@@ -12413,11 +12637,16 @@ fn prepare_verified_code_slab_index_before_attach(
                 tmp_path.display()
             ))
         })?;
-        let mut entry_buf = [0u8; IDX_ENTRY_LEN];
-        for (h, &(rec_off, rec_len)) in &entries {
-            entry_buf[0..32].copy_from_slice(h);
-            entry_buf[32..40].copy_from_slice(&rec_off.to_le_bytes());
-            entry_buf[40..44].copy_from_slice(&rec_len.to_le_bytes());
+        let mut entry_buf = Vec::new();
+        for (h, entry) in &entries {
+            entry_buf.clear();
+            encoding.push_index_entry(
+                &mut entry_buf,
+                H256(*h),
+                entry.offset,
+                entry.len,
+                entry.code_len,
+            );
             idx_crc = crate::backend::pure_rust_history::crc32c_update(idx_crc, &entry_buf);
             bw.write_all(&entry_buf).map_err(|e| {
                 StoreError::Custom(format!(
@@ -12479,10 +12708,8 @@ fn verify_checkpoint_code_slab_matches_live_file(
 ) -> Result<(u64, u64, [u8; 32]), StoreError> {
     use std::io::{BufReader, Read, Seek, SeekFrom};
     const CODE_MAGIC: &[u8; 8] = b"EDBCODE1";
-    const CODE_VERSION: u32 = 1;
     const CODE_HEADER_LEN: usize = 64;
     const CODE_REC_HEADER_LEN: usize = 40;
-    const MAX_CODE_LEN: usize = 16 * 1024 * 1024;
 
     let live_stats = live_slab.stats();
     let meta = file.metadata().map_err(|e| {
@@ -12527,12 +12754,12 @@ fn verify_checkpoint_code_slab_matches_live_file(
         )));
     }
     let ver = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-    if ver != CODE_VERSION {
+    let Some(encoding) = CodeEncoding::from_version(ver) else {
         return Err(StoreError::Custom(format!(
             "staged CodeSlab {} unsupported version {ver}",
             dst_code.display()
         )));
-    }
+    };
     let stored_hdr_crc = u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]);
     let actual_hdr_crc = crate::backend::pure_rust_history::crc32c(&hdr[0..60]);
     if stored_hdr_crc != actual_hdr_crc {
@@ -12568,7 +12795,7 @@ fn verify_checkpoint_code_slab_matches_live_file(
         let stored_crc = u32::from_le_bytes([rec_hdr[36], rec_hdr[37], rec_hdr[38], rec_hdr[39]]);
         let len_usize = len as usize;
         if len_usize == 0
-            || len_usize > MAX_CODE_LEN
+            || len_usize > encoding.max_payload_len()
             || (CODE_REC_HEADER_LEN as u64 + len as u64) > remaining
         {
             return Err(StoreError::Custom(format!(
@@ -12598,7 +12825,13 @@ fn verify_checkpoint_code_slab_matches_live_file(
                 dst_code.display()
             )));
         }
-        let actual_hash = ethrex_common::utils::keccak(&payload).0;
+        let code = encoding.decode(&payload).ok_or_else(|| {
+            StoreError::Custom(format!(
+                "staged CodeSlab {} undecodable record at offset {offset}",
+                dst_code.display()
+            ))
+        })?;
+        let actual_hash = ethrex_common::utils::keccak(&code).0;
         if actual_hash != hash_bytes {
             return Err(StoreError::Custom(format!(
                 "staged CodeSlab {} keccak256 mismatch at offset {offset}",
@@ -12606,7 +12839,7 @@ fn verify_checkpoint_code_slab_matches_live_file(
             )));
         }
         let h = H256(hash_bytes);
-        if live_slab.get_len(h) != Some(len) {
+        if live_slab.get_len(h) != u32::try_from(code.len()).ok() {
             return Err(StoreError::Custom(format!(
                 "staged CodeSlab {} contains record {h:?} not matching live attached CodeSlab",
                 dst_code.display()
@@ -14131,6 +14364,7 @@ impl EthrexDbHybridWriteBatch {
         if caller_pre_hook.is_none() && self.append_unconfirmed_codes()? {
             return Ok(());
         }
+        let mut encoded_codes = Vec::new();
         let mut expected_post_slab_floor: Option<(u64, u64, [u8; 32])> = None;
         if let Some(ref slab) = self.code_slab {
             if !self.staged_codes.is_empty() {
@@ -14174,7 +14408,15 @@ impl EthrexDbHybridWriteBatch {
                 let mut next_digest = pre_digest;
                 let mut added_bytes = 0u64;
                 let mut added_codes = 0u64;
-                for (expected_hash, raw_code) in &self.staged_codes {
+                let items: Vec<(H256, &[u8])> = self
+                    .staged_codes
+                    .iter()
+                    .map(|(hash, code)| (*hash, code.as_slice()))
+                    .collect();
+                encoded_codes = slab.encode_missing(&items).map_err(map_db_err)?;
+                for ((expected_hash, raw_code), encoded) in
+                    self.staged_codes.iter().zip(&encoded_codes)
+                {
                     let actual_hash = keccak256(raw_code);
                     if actual_hash != *expected_hash {
                         return Err(StoreError::Custom(format!(
@@ -14186,7 +14428,11 @@ impl EthrexDbHybridWriteBatch {
                         && !slab.contains(*expected_hash)
                         && seen_new.insert(*expected_hash)
                     {
-                        let rec_len = u32::try_from(raw_code.len()).map_err(|_| {
+                        let payload_len = encoded.as_ref().map(|code| code.payload_len());
+                        let rec_len = u32::try_from(payload_len.ok_or_else(|| {
+                            StoreError::Custom("CodeSlab changed under its write lock".to_string())
+                        })?)
+                        .map_err(|_| {
                             StoreError::Custom("CodeSlab bytecode length overflow".to_string())
                         })?;
                         next_digest = code_slab_digest_step(
@@ -14195,7 +14441,7 @@ impl EthrexDbHybridWriteBatch {
                             expected_hash.0,
                             rec_len,
                         );
-                        let rec_bytes = 40u64.saturating_add(raw_code.len() as u64);
+                        let rec_bytes = 40u64.saturating_add(u64::from(rec_len));
                         cur_offset = cur_offset.checked_add(rec_bytes).ok_or_else(|| {
                             StoreError::Custom("CodeSlab byte extent overflow".to_string())
                         })?;
@@ -14300,7 +14546,9 @@ impl EthrexDbHybridWriteBatch {
                     .iter()
                     .map(|(h, b)| (*h, b.as_slice()))
                     .collect();
-                slab.put_batch(&items).map_err(map_db_err)?;
+                // Exactly what the floor in this transaction was computed from.
+                slab.put_encoded(&items, std::mem::take(&mut encoded_codes))
+                    .map_err(map_db_err)?;
                 unconfirmed.store(0, Ordering::Release);
                 state_store.flush_code_slab().map_err(map_db_err)?;
                 let post_stats = slab.stats();
@@ -15282,6 +15530,36 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             slots: audit.slots,
             anchors: audit.anchors,
         }))
+    }
+
+    fn archived_headers_end(&self) -> Result<u64, StoreError> {
+        self.history.archived_headers_end()
+    }
+
+    fn archive_headers(
+        &self,
+        end: u64,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<usize, StoreError> {
+        self.ensure_writable("archive_headers")?;
+        // Without it the compact files would not be announced to older releases.
+        if schema_version_of(&*self.history, &self.dir)?.is_none() {
+            return Err(StoreError::Custom(format!(
+                "{} has no {}",
+                self.dir.display(),
+                crate::STORE_METADATA_FILENAME
+            )));
+        }
+        self.history.archive_headers(end, stop)
+    }
+
+    fn schema_version(&self) -> Result<Option<u64>, StoreError> {
+        schema_version_of(&*self.history, &self.dir)
+    }
+
+    fn remove_replaced_files(&self) -> Result<bool, StoreError> {
+        self.ensure_writable("remove_replaced_files")?;
+        self.history.remove_replaced_files()
     }
 
     fn verify_live_account_code(&self) -> Result<(), StoreError> {
@@ -16467,6 +16745,35 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
                     len: dst_state_len,
                     require_exclusive_nlink: true,
                 });
+
+                // The version goes into the copy before that appears, so none is ever without. It never
+                // goes down, so what it is now covers the history and the state, which are copied. The
+                // bytecode file has had its format, and the version for it, since the database was opened.
+                if let Some(version) = schema_version_of(&*self.history, &self.dir)? {
+                    use std::io::Write as _;
+                    let name = crate::STORE_METADATA_FILENAME;
+                    let mut file = create_new_in_ckpt(name, &staging_ckpt.join(name))?;
+                    #[cfg(unix)]
+                    let id = {
+                        use std::os::unix::fs::MetadataExt;
+                        let meta = file.metadata()?;
+                        (meta.dev(), meta.ino())
+                    };
+                    #[cfg(unix)]
+                    staging_outer.register_owned_file_id(id);
+                    let metadata = crate::store::StoreMetadata::new(version);
+                    let metadata = serde_json::to_string_pretty(&metadata)?;
+                    file.write_all(metadata.as_bytes())?;
+                    file.sync_all()?;
+                    #[cfg(unix)]
+                    verified_published_files.push(crate::store::VerifiedPublishedFile {
+                        name: name.to_string(),
+                        _file: Some(file),
+                        id,
+                        len: metadata.len() as u64,
+                        require_exclusive_nlink: true,
+                    });
+                }
 
                 // 3. Flush active `CodeSlab` (after history capture), verify the attached live slab
                 //    identity & exact extent against `code_slab_ro_file`, copy directly from
@@ -19587,6 +19894,124 @@ mod tests {
         }
     }
 
+    /// The path can lead to another directory than the one whose version was checked.
+    #[test]
+    fn a_directory_without_the_checked_version_gets_no_database() {
+        use crate::{ETHREXDB_FIRST_SCHEMA_VERSION as OLD, ETHREXDB_STORE_SCHEMA_VERSION as NEW};
+        for found in [None, Some(3), Some(OLD)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let metadata = dir.path().join(crate::STORE_METADATA_FILENAME);
+            let content = found.map(|version| format!("{{\"schema_version\":{version}}}"));
+            if let Some(content) = &content {
+                std::fs::write(&metadata, content).expect("write");
+            }
+            let config = crate::store::EthrexDbConfig::default();
+            let opened =
+                EthrexDbHybridBackend::open_with_version(dir.path(), 1 << 24, &config, NEW);
+            assert!(opened.is_err(), "{found:?}");
+            for file in [ETHREXDB_STATE_FILENAME, ETHREXDB_CODE_FILENAME] {
+                assert!(!dir.path().join(file).exists(), "{found:?}: {file}");
+            }
+            assert_eq!(std::fs::read_to_string(&metadata).ok(), content);
+        }
+    }
+
+    /// The files go to the directory that is open. Another one can have its path by then.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_version_is_that_of_the_open_directory() {
+        use crate::store::read_store_schema_version;
+        use crate::{ETHREXDB_FIRST_SCHEMA_VERSION as OLD, ETHREXDB_STORE_SCHEMA_VERSION as NEW};
+        let base = tempfile::tempdir().expect("tempdir");
+        let (path, moved) = (base.path().join("db"), base.path().join("moved"));
+        let backend = EthrexDbHybridBackend::open(&path, 16 * 1024 * 1024).expect("open");
+        let metadata = format!("{{\"schema_version\":{OLD}}}");
+        let name = crate::STORE_METADATA_FILENAME;
+        std::fs::write(path.join(name), &metadata).expect("write");
+        std::fs::rename(&path, &moved).expect("rename");
+        std::fs::create_dir(&path).expect("another directory");
+        std::fs::write(path.join(name), &metadata).expect("write");
+        let versions = || [&moved, &path].map(|dir| read_store_schema_version(dir).expect("read"));
+        assert_eq!(backend.schema_version().expect("version"), Some(OLD));
+        // The path has one of the legacy version now, and the open one is not.
+        let legacy = format!(
+            "{{\"schema_version\":{}}}",
+            crate::ETHREXDB_RC_LEGACY_SCHEMA_VERSION
+        );
+        std::fs::write(path.join(name), &legacy).expect("write");
+        assert!(!backend.leave_legacy_version().expect("legacy"));
+        std::fs::write(moved.join(name), &legacy).expect("write");
+        std::fs::write(path.join(name), &metadata).expect("write");
+        assert!(backend.leave_legacy_version().expect("legacy"));
+        assert_eq!(versions(), [Some(OLD), Some(OLD)]);
+
+        mark_compact(&*backend.history, &backend.dir).expect("mark");
+        assert_eq!(versions(), [Some(NEW), Some(OLD)]);
+        // The store has nothing left to write into a copy.
+        let copy = base.path().join("copy");
+        backend.create_checkpoint(&copy).expect("checkpoint");
+        assert_eq!(read_store_schema_version(&copy).expect("read"), Some(NEW));
+
+        // A state that is loaded in shards is staged in the open directory.
+        let session = backend
+            .open_inline_merkle_v2_sharded_bulk_session_inner(&[(0, 127), (128, 255)])
+            .expect("session");
+        let staged = |dir: &Path| {
+            let names = std::fs::read_dir(dir).expect("read_dir");
+            let names = names.map(|entry| entry.expect("entry").file_name());
+            names
+                .filter(|name| name.to_string_lossy().contains(".staging."))
+                .count()
+        };
+        assert_eq!((staged(&moved), staged(&path)), (1, 0));
+        drop(session);
+        assert_eq!(staged(&moved), 0);
+        assert_eq!(backend.schema_version().expect("version"), Some(NEW));
+    }
+
+    /// Bytecode can move to a file of its own later than the datadir was made, and that file can be one
+    /// from elsewhere. Older releases go by the version alone.
+    #[test]
+    fn a_compressed_code_slab_marks_an_old_datadir() {
+        use crate::store::read_store_schema_version;
+        use crate::{ETHREXDB_FIRST_SCHEMA_VERSION as OLD, ETHREXDB_STORE_SCHEMA_VERSION as NEW};
+        for (existing, expected) in [(None, NEW), (Some(true), NEW), (Some(false), OLD)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let open = |slab: &str| {
+                EthrexDbHybridBackend::open_with_code_slab_env(
+                    dir.path(),
+                    16 * 1024 * 1024,
+                    Some(slab.to_string()),
+                    None,
+                )
+                .map(drop)
+            };
+            open("0").expect("open without a code slab");
+            let metadata = format!("{{\"schema_version\":{OLD}}}");
+            std::fs::write(dir.path().join(crate::STORE_METADATA_FILENAME), metadata)
+                .expect("write");
+            open("0").expect("open again");
+            assert_eq!(
+                read_store_schema_version(dir.path()).expect("read"),
+                Some(OLD)
+            );
+            let code = dir.path().join(ETHREXDB_CODE_FILENAME);
+            match existing {
+                Some(true) => drop(CodeSlab::open_or_create_compressed(&code, 0).expect("slab")),
+                Some(false) => drop(CodeSlab::open_or_create(&code, 0).expect("slab")),
+                None => {}
+            }
+            open("1").expect("open with a code slab");
+            assert_eq!(
+                read_store_schema_version(dir.path()).expect("read"),
+                Some(expected),
+                "{existing:?}"
+            );
+            let slab = CodeSlab::open_read_only(&code, 0).expect("slab");
+            assert_eq!(slab.is_compressed(), expected == NEW);
+        }
+    }
+
     #[test]
     fn code_slab_serves_account_code_metadata_with_rocksdb_fallback() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -21717,6 +22142,7 @@ mod tests {
             None,
             None,
             &crate::store::EthrexDbConfig::default(),
+            None,
         )
         .expect("open EthrexDbPureRustBackend");
         assert!(
@@ -21733,6 +22159,7 @@ mod tests {
                 Some("0".to_string()),
                 None,
                 &crate::store::EthrexDbConfig::default(),
+                None,
             )
             .expect("open disabled pure-Rust backend");
             assert!(!disabled_backend.code_slab_enabled);
@@ -21744,6 +22171,7 @@ mod tests {
                 None,
                 None,
                 &crate::store::EthrexDbConfig::default(),
+                None,
             )
             .expect("reopen disabled pure-Rust backend");
             assert!(
@@ -21967,6 +22395,7 @@ mod tests {
                 None,
                 None,
                 &crate::store::EthrexDbConfig::default(),
+                None,
             )
             .expect("cold reopen EthrexDbPureRustBackend");
             assert_eq!(
@@ -22246,6 +22675,17 @@ mod tests {
     /// The checks at startup read the bytecode file once, but never miss a write in between.
     #[test]
     fn a_bytecode_file_changed_between_checks_is_checked_again() {
+        changed_bytecode_file_is_checked_again(CodeSlab::open_or_create);
+    }
+
+    #[test]
+    fn a_compressed_bytecode_file_changed_between_checks_is_checked_again() {
+        changed_bytecode_file_is_checked_again(CodeSlab::open_or_create_compressed);
+    }
+
+    fn changed_bytecode_file_is_checked_again(
+        create: fn(&Path, usize) -> ethrexdb::db::Result<CodeSlab>,
+    ) {
         use std::os::unix::fs::FileExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ethrexdb.code");
@@ -22253,7 +22693,7 @@ mod tests {
             .map(|i| i.to_le_bytes().repeat(1 + i as usize % 40))
             .collect();
         let stats = {
-            let slab = CodeSlab::open_or_create(&path, 0).unwrap();
+            let slab = create(&path, 0).unwrap();
             for code in &codes {
                 slab.put(H256(ethrex_common::utils::keccak(code).0), code)
                     .unwrap();
@@ -22309,9 +22749,9 @@ mod tests {
             );
             assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes);
             for code in &codes {
-                let (offset, len) = entries[&ethrex_common::utils::keccak(code).0];
-                assert_eq!(len as usize, code.len());
-                assert!(offset < bytes);
+                let entry = entries[&ethrex_common::utils::keccak(code).0];
+                assert_eq!(entry.code_len as usize, code.len());
+                assert!(entry.offset < bytes);
             }
         }
         std::thread::sleep(Duration::from_secs(3));
@@ -22909,7 +23349,6 @@ mod tests {
     #[tokio::test]
     async fn deferred_code_flush_claims_nothing_early() {
         use crate::Store;
-        use ethrex_common::Bytes;
         use ethrex_common::types::Code;
 
         fn copy_dir(from: &Path) -> tempfile::TempDir {
@@ -22946,8 +23385,12 @@ mod tests {
                 .expect("cut");
         };
         let code = |i: u32, words: usize| {
-            let raw = Bytes::from(i.to_be_bytes().repeat(words));
-            let code = Code::from_bytecode(raw, &ethrex_crypto::NativeCrypto);
+            // The sizes below count on bytecode that does not compress.
+            let mut raw: Vec<u8> = (0..words as u32)
+                .flat_map(|n| keccak256(&[i.to_be_bytes(), n.to_be_bytes()].concat()).0)
+                .collect();
+            raw.truncate(4 * words);
+            let code = Code::from_bytecode(raw.into(), &ethrex_crypto::NativeCrypto);
             (code.hash, code)
         };
         let batch = |from: u32| (from..from + 10).map(|i| code(i, 50)).collect::<Vec<_>>();
@@ -24168,7 +24611,7 @@ mod tests {
         let state_path = dir.path().join(ETHREXDB_STATE_FILENAME);
         let hints_path = ethrexdb::default_hot_pages_path(&state_path);
 
-        // Populate enough storage slots across 16 accounts (16 × 600 = 9,600 slots) so the
+        // Populate enough storage slots across 16 accounts (16 × 900 = 14,400 slots) so the
         // persisted `.hotpages` file genuinely spans > 128 pages (> 1 `WARM_BATCH_PAGES` batch).
         let saved_hints = {
             let backend =
@@ -24180,8 +24623,8 @@ mod tests {
             for i in 1u8..=16 {
                 let addr = Address::from_slice(&[i; 20]);
                 let acct_hash = ethrex_common::H256::from(hash_address(&addr.0).0.0);
-                let mut acct_slots = Vec::with_capacity(600);
-                for s in 0u32..600 {
+                let mut acct_slots = Vec::with_capacity(900);
+                for s in 0u32..900 {
                     let mut raw = [0u8; 32];
                     raw[0] = i;
                     raw[28..32].copy_from_slice(&s.to_be_bytes());

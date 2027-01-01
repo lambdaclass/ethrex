@@ -2686,6 +2686,10 @@ pub async fn init_l1(
     let tracker = TaskTracker::new();
 
     let cancel_token = tokio_util::sync::CancellationToken::new();
+    #[cfg(feature = "ethrexdb")]
+    if !is_memory_datadir(&datadir) {
+        tracker.spawn(crate::old_headers::run(store.clone(), cancel_token.clone()));
+    }
 
     let p2p_context = P2PContext::new(
         local_p2p_node.clone(),

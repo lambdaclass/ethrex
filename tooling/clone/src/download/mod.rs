@@ -13,7 +13,7 @@ mod tests;
 use crate::{
     CHUNK, MAX_MANIFEST, Manifest,
     bundle::{self, Bundle, Sidecar},
-    object,
+    object, requires,
     sign::{self, TrustedKey},
     timed,
 };
@@ -912,6 +912,7 @@ fn manifests(
         fetch::get_hashed(source, id, MAX_MANIFEST, None, &AtomicBool::new(false))
     };
     let bundle: Bundle = parse_json(&fetch(&chosen.manifest)?, "directory manifest")?;
+    requires::check(&bundle.requires)?;
     let anchor = bundle::Anchor::new(
         target.genesis.config.chain_id,
         target.genesis.get_block().hash(),
