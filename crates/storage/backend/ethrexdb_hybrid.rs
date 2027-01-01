@@ -1602,7 +1602,7 @@ fn try_load_sflt_from_path(db: &Database, sflt_path: &Path, explicit_env: bool) 
     }
 }
 
-const DEFAULT_AUTO_SFLT_BUDGET_MIB: usize = 64;
+const DEFAULT_AUTO_SFLT_BUDGET_MIB: usize = 256;
 const DEFAULT_AUTO_SFLT_FP_BITS: u8 = 7;
 const DEFAULT_AUTO_SFLT_TRIGGER_BLOCKS: u64 = 32;
 const MAX_AUTO_SFLT_ATTEMPTS: u32 = 2;
@@ -1800,7 +1800,7 @@ struct AutoSfltInner {
     headroom_override: Option<bool>,
 }
 
-/// Coordinates automatic, non-blocking, snapshot-based background `l3hot64m` `.sflt` construction
+/// Coordinates automatic, non-blocking, snapshot-based background `l3hot` `.sflt` construction
 /// after live blocks have trained `Database`'s `EmptySloadTracker`.
 ///
 /// Strict concurrency & persistence invariants:
@@ -7826,7 +7826,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
 
         // Automatically load any bound `.sflt` sidecar if present (zero startup delay if missing;
         // fail-closed on stale/corrupt/legacy-unkeyed sidecars). When absent, `AutoSfltCoordinator`
-        // builds a non-blocking snapshot-based L3-hot 64 MiB Ribbon filter in the background after
+        // builds a non-blocking snapshot-based L3-hot 256 MiB Ribbon filter in the background after
         // live blocks train `EmptySloadTracker` (disable with `ETHREXDB_AUTO_SFLT=0`).
         let sflt_loaded = try_load_bound_storage_filter(
             state_store.database(),
@@ -20284,16 +20284,16 @@ mod tests {
         assert_eq!(default_auto_sflt_workers_for(16), 2);
         assert_eq!(default_auto_sflt_workers_for(32), 2);
 
-        // Default ON, 64 MiB cap, 32-block warmup, 1 worker on 6c SIGMA, 2 workers on 16c UTILITY.
+        // Default ON, 256 MiB cap, 32-block warmup, 1 worker on 6c SIGMA, 2 workers on 16c UTILITY.
         let sigma = AutoSfltConfig::from_env_values(None, 6);
         assert!(sigma.enabled);
-        assert_eq!(sigma.budget_bytes, 64 * 1024 * 1024);
+        assert_eq!(sigma.budget_bytes, 256 * 1024 * 1024);
         assert_eq!(sigma.trigger_blocks, 32);
         assert_eq!(sigma.max_workers, 1);
 
         let utility = AutoSfltConfig::from_env_values(None, 16);
         assert!(utility.enabled);
-        assert_eq!(utility.budget_bytes, 64 * 1024 * 1024);
+        assert_eq!(utility.budget_bytes, 256 * 1024 * 1024);
         assert_eq!(utility.trigger_blocks, 32);
         assert_eq!(utility.max_workers, 2);
 
