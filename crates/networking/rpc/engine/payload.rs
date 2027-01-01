@@ -6553,6 +6553,58 @@ mod tests {
         assert_eq!(bad_blocks[0].hash(), invalid_hash);
     }
 
+    /// A payload rejected for a transaction with an invalid signature is recorded as a bad
+    /// block, and `debug_getBadBlocks` serves it although that sender cannot be recovered.
+    #[tokio::test]
+    async fn payload_rejected_for_an_invalid_signature_is_served_as_a_bad_block() {
+        use crate::debug::bad_blocks::GetBadBlocksRequest;
+        use ethrex_common::Address;
+        use ethrex_common::types::{
+            EIP1559Transaction, Transaction, TxKind, compute_transactions_root,
+        };
+
+        let (block, store) = prague_block_and_store().await;
+        let ctx = default_context_with_storage(store).await;
+        // The signature is all zeros.
+        let transactions = vec![Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: ctx.storage.get_chain_config().chain_id,
+            max_fee_per_gas: U256::MAX,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::repeat_byte(0x11)),
+            ..Default::default()
+        })];
+        let invalid = Block {
+            header: BlockHeader {
+                hash: Default::default(),
+                transactions_root: compute_transactions_root(&transactions, &NativeCrypto),
+                gas_used: 21_000,
+                ..block.header.clone()
+            },
+            body: BlockBody {
+                transactions,
+                ..block.body.clone()
+            },
+        };
+        let invalid_hash = invalid.hash();
+
+        let response = try_new_payload_v4(&ctx, &ExecutionPayload::from_block(invalid, None))
+            .await
+            .expect("an invalid payload is answered, not an error");
+        assert_eq!(response["status"], "INVALID", "{response:?}");
+        let error = response["validationError"].as_str().unwrap();
+        assert!(error.contains("recover"), "{error}");
+
+        let bad_blocks = GetBadBlocksRequest
+            .handle(ctx.clone())
+            .await
+            .expect("bad blocks are listed");
+        assert_eq!(bad_blocks[0]["hash"], serde_json::json!(invalid_hash));
+        assert_eq!(
+            bad_blocks[0]["block"]["transactions"][0]["from"],
+            serde_json::json!(Address::zero())
+        );
+    }
+
     /// The `engine_newPayload` versions Auth-RPC serves from a zero-copy fast path.
     #[derive(Clone, Copy, Debug)]
     enum Version {
