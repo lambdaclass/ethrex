@@ -633,6 +633,9 @@ pub trait PeerTableServerProtocol: Send + Sync {
     /// 25% (min 1) snap-peer slot reserve so the reserve tracks the exact same condition as RLPx
     /// `Hello` snap capability advertisement with zero mode-transition lag or drift.
     fn bind_snap_slot_reserve_check(&self, check: SnapSlotReserveCheck) -> Result<(), ActorError>;
+    /// Binds a live predicate (`|| blockchain.state_sync_needs_trie_nodes()`) that says whether the
+    /// running sync takes snap/1. While it does, a peer that negotiated snap/2 is not registered.
+    fn bind_needs_snap1_check(&self, check: SnapSlotReserveCheck) -> Result<(), ActorError>;
     /// Disconnects every connected peer that did not negotiate snap/2, including peers that
     /// negotiated only snap/1, so a sync that needs snap/2 can fill their slots.
     fn disconnect_non_snap2_peers(&self) -> Result<(), ActorError>;
@@ -797,6 +800,11 @@ pub struct PeerTableServer {
     /// reserve is active iff this node currently advertises `snap` in RLPx `Hello`. `None`
     /// disables the reserve (default for standalone tests and Full-mode nodes).
     snap_slot_reserve_check: Option<SnapSlotReserveCheck>,
+    /// Live predicate bound to `blockchain.state_sync_needs_trie_nodes()`. Recovery with snap/1 sets
+    /// it before it asks for [`Self::handle_disconnect_non_snap1_peers`], and this actor handles
+    /// one message at a time. So a connection that agreed on snap/2 before that is either
+    /// registered when the rotation runs and disconnected by it, or refused afterwards.
+    needs_snap1_check: Option<SnapSlotReserveCheck>,
 }
 
 // Hand-written because `Box<dyn PeerFilter>` is not `Debug`, and requiring that
@@ -855,6 +863,7 @@ impl PeerTableServer {
             next_broadcaster_session_id: 0,
             dial_pick_counter: 0,
             snap_slot_reserve_check: None,
+            needs_snap1_check: None,
         }
     }
 
@@ -943,6 +952,11 @@ impl PeerTableServer {
             return RegisterPeerOutcome::AlreadyConnected;
         }
         if self.peers.len() >= self.target_peers {
+            return RegisterPeerOutcome::TooManyPeers;
+        }
+        if self.negotiated_too_late(&msg.negotiated_capabilities) {
+            // It can be dialled again, and then negotiates snap/1.
+            self.already_tried_peers.remove(&new_peer_id);
             return RegisterPeerOutcome::TooManyPeers;
         }
         // Atomically enforce the snap-slot reserve at peer registration so concurrent outbound
@@ -1047,6 +1061,15 @@ impl PeerTableServer {
         _ctx: &Context<Self>,
     ) {
         self.snap_slot_reserve_check = Some(msg.check);
+    }
+
+    #[send_handler]
+    async fn handle_bind_needs_snap1_check(
+        &mut self,
+        msg: peer_table_server_protocol::BindNeedsSnap1Check,
+        _ctx: &Context<Self>,
+    ) {
+        self.needs_snap1_check = Some(msg.check);
     }
 
     #[send_handler]
@@ -2109,6 +2132,15 @@ impl PeerTableServer {
             .count()
     }
 
+    /// Whether a peer agreed on snap/2 before this node began to sync with snap/1. It would take a
+    /// slot, and count as a snap peer, without being of use. See [`Self::needs_snap1_check`].
+    fn negotiated_too_late(&self, negotiated: &[Capability]) -> bool {
+        let needs_snap1 = self.needs_snap1_check.as_ref();
+        needs_snap1.is_some_and(|check| (check.0)())
+            && negotiated_snap(negotiated)
+            && !negotiated_snap1(negotiated)
+    }
+
     /// Number of additional snap-capable peer slots still reserved out of `target_peers`
     /// (at least 25% of `target_peers` via `div_ceil(4)`, minimum 1) whenever this node is
     /// actively advertising/running Snap sync (`snap_slot_reserve_check()`) and snap candidates
@@ -3001,6 +3033,65 @@ mod tests {
         assert!(rotated.iter().all(|(id, _)| *id != snap1));
         // They can be dialled again, and then negotiate snap/1.
         assert_eq!(table.already_tried_peers.len(), 1);
+    }
+
+    /// A connection that agreed on snap/2 before recovery with snap/1 began, and registers after the
+    /// rotation, SHALL NOT take a slot. Nor SHALL it stay if it registers just before.
+    #[tokio::test]
+    async fn a_snap2_handshake_in_progress_does_not_escape_the_snap1_rotation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let table = PeerTableServer::spawn_with_filter(H256::zero(), 3, FixedAnswer(true));
+        let needs_snap1 = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&needs_snap1);
+        table
+            .bind_needs_snap1_check(SnapSlotReserveCheck(Arc::new(move || {
+                flag.load(Ordering::Acquire)
+            })))
+            .unwrap();
+        let register = async |seed, snap: u8| {
+            let (_, contact) = dummy_contact(seed);
+            let negotiated = vec![Capability::eth(71), Capability::snap(snap)];
+            table
+                .try_register_connected_peer(
+                    contact.node,
+                    PeerConnection::unestablished(),
+                    ConnectionId::next(),
+                    vec![Capability::snap(1), Capability::snap(2)],
+                    negotiated,
+                    Some(Capability::eth(71)),
+                    false,
+                )
+                .await
+                .unwrap()
+        };
+        assert!(matches!(
+            register(1, 2).await,
+            RegisterPeerOutcome::Registered(_)
+        ));
+
+        // As `enter_snap_recovery_on_commit` and the rotation after it do.
+        needs_snap1.store(true, Ordering::Release);
+        table.disconnect_non_snap1_peers().unwrap();
+        assert!(matches!(
+            register(2, 2).await,
+            RegisterPeerOutcome::TooManyPeers
+        ));
+        assert_eq!(
+            table.peer_count().await.unwrap(),
+            1,
+            "only the one to disconnect"
+        );
+        assert!(matches!(
+            register(3, 1).await,
+            RegisterPeerOutcome::Registered(_)
+        ));
+
+        // Once the sync is over, snap/2 peers are welcome again.
+        needs_snap1.store(false, Ordering::Release);
+        assert!(matches!(
+            register(4, 2).await,
+            RegisterPeerOutcome::Registered(_)
+        ));
     }
 
     /// Measure the Spawned call, selection and permit return together. The

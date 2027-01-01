@@ -6267,7 +6267,8 @@ pub(crate) mod tx_announcement_tests {
         let soon = Duration::from_millis(200);
         let next = tokio::time::timeout(soon, handle_incoming_message(&mut state, request()));
         assert!(next.await.is_err(), "one reply too many was built");
-        // Other requests are not held up by that.
+        // Requests that are not for snap need no slot. On a live connection they still wait behind
+        // one that does, as its messages are handled one at a time; here it was dropped.
         let headers = Message::GetBlockHeaders(crate::rlpx::eth::blocks::GetBlockHeaders {
             id: 2,
             startblock: crate::rlpx::eth::blocks::HashOrNumber::Number(0),
