@@ -77,9 +77,18 @@ pub struct HardwareInfo {
     pub storage_engine: String,
     pub parallel_bal_enabled: bool,
     pub crate_nightly_tco_feature: bool,
+    #[serde(default)]
+    pub crate_jemalloc_feature: bool,
+    /// `MALLOC_CONF` of the process, which jemalloc reads at startup.
+    #[serde(default)]
+    pub malloc_conf: Option<String>,
     /// Corpus generation runs in-process and populates ethrex's process-wide ECDSA signer cache,
     /// mirroring mempool-warmed live blocks. Timed runs therefore reflect warm-sender execution.
     pub sender_cache_mode: String,
+    /// FIFO barrier for the block-data persistence worker before execution.
+    /// Does not wait for the separate flat-cache or checkpoint workers.
+    #[serde(default)]
+    pub exec_persistence_isolated: bool,
 }
 
 /// Explicit per-pass consensus and persistence verification summary.
@@ -93,9 +102,40 @@ pub struct VerificationSummary {
     pub sequential_parity_verified: Option<bool>,
 }
 
+/// Diagnostic import pass only. These overlapping timings are not additive.
+#[cfg(feature = "bench-profile")]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ImportProfile {
+    pub vm_ms: f64,
+    pub read_worker_ms: f64,
+    pub trie_ms: f64,
+    pub trie_drain_ms: f64,
+    pub store_enqueue_ms: f64,
+    pub persist_wait_ms: f64,
+    pub persist_worker_ms: Option<f64>,
+}
+
+#[cfg(feature = "bench-profile")]
+impl ImportProfile {
+    fn take() -> Self {
+        use ethrex_common::bench_profile::*;
+        Self {
+            vm_ms: VM.take_ms(),
+            read_worker_ms: READ.take_ms(),
+            trie_ms: TRIE.take_ms(),
+            trie_drain_ms: DRAIN.take_ms(),
+            store_enqueue_ms: STORE.take_ms(),
+            persist_wait_ms: 0.0,
+            persist_worker_ms: None,
+        }
+    }
+}
+
 /// Per-block verified timing & consensus-root metrics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockMetrics {
+    #[cfg(feature = "bench-profile")]
+    pub profile: ImportProfile,
     pub block_number: u64,
     pub tx_count: usize,
     pub unique_senders: usize,
@@ -206,7 +246,10 @@ pub fn detect_hardware(threads_requested: usize) -> HardwareInfo {
         storage_engine: active_storage_engine_name().to_string(),
         parallel_bal_enabled: cfg!(feature = "rayon"),
         crate_nightly_tco_feature: cfg!(feature = "nightly-tco"),
+        crate_jemalloc_feature: cfg!(feature = "jemalloc"),
+        malloc_conf: std::env::var("MALLOC_CONF").ok(),
         sender_cache_mode: "warm-in-process".to_string(),
+        exec_persistence_isolated: true,
     }
 }
 
@@ -293,7 +336,7 @@ fn open_bench_store(config: &BenchConfig, pass_label: &str) -> Result<OpenedStor
     }
 }
 
-fn open_store_at(path: &Path, config: &BenchConfig) -> Result<Store> {
+pub(crate) fn open_store_at(path: &Path, config: &BenchConfig) -> Result<Store> {
     #[cfg(feature = "ethrexdb")]
     {
         let mut store_cfg = StoreConfig::with_history_cache_size(32 * 1024 * 1024);
@@ -359,6 +402,8 @@ async fn init_store(
 }
 
 struct E2ePassResult {
+    #[cfg(feature = "bench-profile")]
+    profiles: Vec<ImportProfile>,
     pipeline_ms: Vec<f64>,
     fcu_ms: Vec<f64>,
     persistence_drain_ms: f64,
@@ -380,13 +425,20 @@ async fn run_e2e_pass(
     parallel: bool,
     pass_label: &str,
 ) -> Result<E2ePassResult> {
-    let effective_parallel = parallel && cfg!(feature = "rayon");
+    let effective_parallel = parallel && cfg!(feature = "rayon") && !config.workload.osaka();
     let (opened, genesis_hash) = init_store(config, genesis, pass_label).await?;
     let opts = if effective_parallel {
         parallel_blockchain_options()
     } else {
         sequential_blockchain_options()
     };
+    #[cfg(feature = "bench-profile")]
+    let opts = BlockchainOptions {
+        perf_logs_enabled: true,
+        ..opts
+    };
+    #[cfg(feature = "bench-profile")]
+    let mut profiles = Vec::with_capacity(config.blocks);
     let blockchain = Blockchain::new(opened.store.clone(), opts);
 
     let mut parent_hash = genesis_hash;
@@ -395,6 +447,8 @@ async fn run_e2e_pass(
     let mut state_roots = Vec::with_capacity(config.blocks);
     let mut receipts_roots = Vec::with_capacity(config.blocks);
     let mut persist_epoch_before_measured = opened.store.persistence_error_epoch();
+    #[cfg(feature = "cpu-profile")]
+    let mut profiler = None;
 
     for (idx, item) in blocks.iter().enumerate() {
         if idx == config.warmup_blocks {
@@ -410,16 +464,30 @@ async fn run_e2e_pass(
                 .flush_all_cfs()
                 .with_context(|| format!("warmup durable checkpoint failed in `{pass_label}`"))?;
             persist_epoch_before_measured = opened.store.persistence_error_epoch();
+            #[cfg(feature = "cpu-profile")]
+            if pass_label == "par-e2e" && std::env::var_os("GIGAGAS_FOLDED").is_some() {
+                profiler = Some(
+                    pprof::ProfilerGuardBuilder::default()
+                        .frequency(499)
+                        .blocklist(&["libc", "libgcc", "libpthread", "linux-vdso"])
+                        .build()?,
+                );
+            }
         }
 
         let blk = &item.block;
-        let bal = Arc::clone(&item.bal);
+        let bal = item.bal.clone();
         // Clone owned input block BEFORE starting the timer so measurement excludes harness cloning.
         let blk_owned = blk.clone();
 
+        #[cfg(feature = "bench-profile")]
+        let before = {
+            ImportProfile::take();
+            blockchain.try_persist_stats_snapshot()
+        };
         let t0 = Instant::now();
         let ret = blockchain
-            .add_block_pipeline_bal(blk_owned, Some(Arc::clone(&bal)))
+            .add_block_pipeline_bal(blk_owned, bal.clone())
             .with_context(|| {
                 format!(
                     "pass `{pass_label}` add_block_pipeline_bal failed at block {}",
@@ -428,10 +496,10 @@ async fn run_e2e_pass(
             })?;
         let elapsed_pipeline_ms = t0.elapsed().as_secs_f64() * 1_000.0;
 
-        if effective_parallel {
+        if effective_parallel || config.workload.osaka() {
             ensure!(
                 ret.is_none(),
-                "block {} silently fell back to sequential execution during parallel BAL pass",
+                "unexpected rebuilt BAL during import of block {}",
                 blk.header.number
             );
         } else {
@@ -442,7 +510,7 @@ async fn run_e2e_pass(
                 )
             })?;
             ensure!(
-                rebuilt_bal == *bal,
+                Some(&rebuilt_bal) == bal.as_deref(),
                 "sequential rebuilt BAL diverged from expected BAL at block {}",
                 blk.header.number
             );
@@ -461,6 +529,22 @@ async fn run_e2e_pass(
         parent_hash = blk.hash();
 
         if idx >= config.warmup_blocks {
+            #[cfg(feature = "bench-profile")]
+            {
+                let mut profile = ImportProfile::take();
+                let wait = Instant::now();
+                opened
+                    .store
+                    .wait_for_persistence_idle_since(persist_epoch_before_measured)
+                    .await?;
+                profile.persist_wait_ms = wait.elapsed().as_secs_f64() * 1000.0;
+                if let (Some(old), Some(new)) = (before, blockchain.try_persist_stats_snapshot())
+                    && new.completed_blocks == old.completed_blocks + 1
+                {
+                    profile.persist_worker_ms = Some(new.last_block_persist.as_secs_f64() * 1000.0);
+                }
+                profiles.push(profile);
+            }
             pipeline_ms.push(elapsed_pipeline_ms);
             fcu_ms.push(elapsed_fcu_ms);
         }
@@ -474,15 +558,36 @@ async fn run_e2e_pass(
         .await
         .with_context(|| format!("persistence drain failed in pass `{pass_label}`"))?;
     let persistence_drain_ms = t_drain.elapsed().as_secs_f64() * 1_000.0;
+    #[cfg(feature = "bench-profile")]
+    let persistence_drain_ms =
+        persistence_drain_ms + profiles.iter().map(|p| p.persist_wait_ms).sum::<f64>();
 
     // Force a durable on-disk EthrexDB state checkpoint + column-family flush so durable state
-    // write cost is measured explicitly even when `blocks < FCU checkpoint lag (16)`.
+    // write cost is measured explicitly even for runs shorter than the configured FCU checkpoint lag.
     let t_ckpt = Instant::now();
     opened
         .store
         .flush_all_cfs()
         .with_context(|| format!("durable checkpoint flush failed in pass `{pass_label}`"))?;
     let durable_checkpoint_ms = t_ckpt.elapsed().as_secs_f64() * 1_000.0;
+
+    #[cfg(feature = "cpu-profile")]
+    if let Some(guard) = profiler {
+        use std::io::Write;
+        let report = guard.report().build()?;
+        drop(guard);
+        ensure!(!report.data.is_empty(), "no CPU samples");
+        let path = std::env::var_os("GIGAGAS_FOLDED").context("missing profile path")?;
+        let mut file = std::io::BufWriter::new(std::fs::File::create_new(path)?);
+        for (stack, count) in report.data {
+            write!(file, "{}", stack.thread_name_or_id().replace(';', "_"))?;
+            for symbol in stack.frames.iter().rev().flat_map(|f| f.iter().rev()) {
+                write!(file, ";{}", symbol.name().replace(';', "_"))?;
+            }
+            writeln!(file, " {count}")?;
+        }
+        file.flush()?;
+    }
 
     let durable_checkpoint_verified = if opened.store.is_inline_merkle_v2() {
         let last_blk = &blocks
@@ -504,7 +609,9 @@ async fn run_e2e_pass(
         false
     };
 
-    // Verify stored headers and recompute receipt root + logs bloom from stored receipts AFTER
+    // The importer validates the computed trie root and execution gas against the
+    // generated header. Reading the header back checks persistence only. We also
+    // recompute the receipt root and logs bloom from stored receipts after
     // persistence drain and durable checkpointing.
     for item in &blocks[config.warmup_blocks..] {
         let blk = &item.block;
@@ -564,6 +671,8 @@ async fn run_e2e_pass(
     }
 
     Ok(E2ePassResult {
+        #[cfg(feature = "bench-profile")]
+        profiles,
         pipeline_ms,
         fcu_ms,
         persistence_drain_ms,
@@ -585,7 +694,7 @@ async fn run_exec_only_pass(
     parallel: bool,
     pass_label: &str,
 ) -> Result<Vec<f64>> {
-    let effective_parallel = parallel && cfg!(feature = "rayon");
+    let effective_parallel = parallel && cfg!(feature = "rayon") && !config.workload.osaka();
     let (opened, genesis_hash) = init_store(config, genesis, pass_label).await?;
     let advance_opts = if effective_parallel {
         parallel_blockchain_options()
@@ -606,7 +715,18 @@ async fn run_exec_only_pass(
 
     for (idx, item) in blocks.iter().enumerate() {
         let blk = &item.block;
-        let bal = Arc::clone(&item.bal);
+        let bal = item.bal.clone();
+
+        // The previous advance enqueues persistence asynchronously. Drain it before
+        // opening the next parent view, including at the warmup boundary. The full
+        // import pass intentionally retains its normal execution/persistence overlap.
+        if idx != 0 {
+            opened
+                .store
+                .wait_for_persistence_idle_since(persist_epoch)
+                .await
+                .with_context(|| format!("drain before executing block {}", blk.header.number))?;
+        }
 
         // Exercise the exact selected exec-only path during BOTH warmup and measured blocks,
         // discarding warmup timings so caches and worker pools warm identically.
@@ -625,7 +745,7 @@ async fn run_exec_only_pass(
 
         let t0 = Instant::now();
         let (res, ret_bal) = if effective_parallel {
-            evm.execute_block_pipeline(blk, None, &queue_len, Some(Arc::clone(&bal)), true, None)
+            evm.execute_block_pipeline(blk, None, &queue_len, bal.clone(), true, None)
         } else {
             evm.execute_block(blk)
         }
@@ -637,10 +757,10 @@ async fn run_exec_only_pass(
         })?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
 
-        if effective_parallel {
+        if effective_parallel || config.workload.osaka() {
             ensure!(
                 ret_bal.is_none(),
-                "exec-only block {} fell back to sequential execution",
+                "unexpected rebuilt BAL during execution of block {}",
                 blk.header.number
             );
         } else {
@@ -651,7 +771,7 @@ async fn run_exec_only_pass(
                 )
             })?;
             ensure!(
-                rebuilt_bal == *bal,
+                Some(&rebuilt_bal) == bal.as_deref(),
                 "sequential exec-only BAL diverged at block {}",
                 blk.header.number
             );
@@ -678,7 +798,7 @@ async fn run_exec_only_pass(
         // Advance the backing store to block N outside the exec-only timer so block N+1 reads
         // committed parent state from the same storage engine.
         blockchain
-            .add_block_pipeline_bal(blk.clone(), Some(bal))
+            .add_block_pipeline_bal(blk.clone(), bal)
             .with_context(|| {
                 format!(
                     "advance backing store at block {} in pass `{pass_label}`",
@@ -752,12 +872,16 @@ fn ratio_opt(numer: f64, denom: f64) -> Option<f64> {
 }
 
 /// Run the full benchmark for one workload:
-/// 1. Generate deterministic, cryptographically valid Amsterdam blocks + EIP-7928 BALs.
+/// 1. Generate deterministic, cryptographically valid blocks with fork-appropriate headers.
 /// 2. Measure isolated end-to-end block import pipeline + FCU + persistence drain + durable checkpoint.
 /// 3. Measure isolated exec-only execution against committed parent state.
 /// 4. Optionally run a forced-sequential baseline (`--compare-sequential`) verifying 100%
 ///    bit-identical state roots, receipts roots, gas used, and BALs on every block.
 pub async fn run_workload(config: BenchConfig) -> Result<WorkloadReport> {
+    ensure!(
+        !config.compare_sequential || !config.workload.osaka(),
+        "--compare-sequential is unavailable for Osaka because execution already runs sequentially"
+    );
     ensure!(config.blocks >= 1, "--blocks must be >= 1");
     ensure!(config.threads >= 1, "--threads must be >= 1");
     let max_txs = config.workload.max_txs_per_block();
@@ -855,6 +979,8 @@ pub async fn run_workload(config: BenchConfig) -> Result<WorkloadReport> {
         let b_pipeline_ms = e2e.pipeline_ms[i];
         let b_fcu_ms = e2e.fcu_ms[i];
         block_metrics.push(BlockMetrics {
+            #[cfg(feature = "bench-profile")]
+            profile: e2e.profiles[i],
             block_number: item.block.header.number,
             tx_count,
             unique_senders: item.stats.unique_senders,
@@ -889,7 +1015,7 @@ pub async fn run_workload(config: BenchConfig) -> Result<WorkloadReport> {
         + e2e.persistence_drain_ms
         + e2e.durable_checkpoint_ms;
 
-    let report_speedups = cfg!(feature = "rayon");
+    let report_speedups = cfg!(feature = "rayon") && !config.workload.osaka();
     let sequential = match (seq_e2e_opt, seq_exec_opt) {
         (Some(se), Some(sx)) => {
             let (total_seq_exec_ms, mean_seq_exec_ms, _, _, _) = summarize_ms(&sx);
@@ -948,7 +1074,10 @@ pub async fn run_workload(config: BenchConfig) -> Result<WorkloadReport> {
 
     Ok(WorkloadReport {
         workload: config.workload,
-        hardware: detect_hardware(config.threads),
+        hardware: HardwareInfo {
+            parallel_bal_enabled: report_speedups,
+            ..detect_hardware(config.threads)
+        },
         verification,
         config,
         total_measured_blocks: measured.len(),
@@ -982,4 +1111,33 @@ pub async fn run_workload(config: BenchConfig) -> Result<WorkloadReport> {
         sequential,
         blocks: block_metrics,
     })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn osaka_pipeline_rejects_incorrect_state_root() -> Result<()> {
+    use ethrex_blockchain::error::{ChainError, InvalidBlockError};
+
+    let mut cfg = crate::tests::small_config(WorkloadKind::OsakaCold, 0.0);
+    cfg.warmup_blocks = 0;
+    cfg.blocks = 1;
+    cfg.compare_sequential = false;
+    let mut corpus = generate_corpus(cfg.workload, 1, 4, 16, 0.0, cfg.seed).await?;
+    let header = &mut corpus.blocks[0].block.header;
+    header.state_root.0[0] ^= 1;
+    header.hash.take();
+    let err = run_e2e_pass(&cfg, &corpus.genesis, &corpus.blocks, true, "wrong-root")
+        .await
+        .err()
+        .expect("import must reject a forged state root");
+    assert!(
+        matches!(
+            err.downcast_ref::<ChainError>(),
+            Some(ChainError::InvalidBlock(
+                InvalidBlockError::StateRootMismatch
+            ))
+        ),
+        "unexpected import failure: {err:#}"
+    );
+    Ok(())
 }

@@ -11,6 +11,10 @@ use ethrex_gigagas_bench::{
 };
 use serde::Serialize;
 
+#[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliWorkload {
     #[value(name = "eth-transfers")]
@@ -19,6 +23,19 @@ enum CliWorkload {
     Erc20Transfers,
     #[value(name = "mixed-defi")]
     MixedDefi,
+    #[value(name = "sha256")]
+    Sha256,
+    OsakaMixed,
+    OsakaCold,
+    OsakaChurn,
+    OsakaJumpStatic,
+    OsakaJumpComputed,
+    OsakaDirty,
+    OsakaDelegateOnce,
+    OsakaDelegated,
+    OsakaCalls,
+    OsakaNested,
+
     #[value(name = "all")]
     All,
 }
@@ -29,12 +46,23 @@ impl CliWorkload {
             CliWorkload::EthTransfers => vec![WorkloadKind::EthTransfers],
             CliWorkload::Erc20Transfers => vec![WorkloadKind::Erc20Transfers],
             CliWorkload::MixedDefi => vec![WorkloadKind::MixedDefi],
+            CliWorkload::Sha256 => vec![WorkloadKind::Sha256],
+            CliWorkload::OsakaMixed => vec![WorkloadKind::OsakaMixed],
+            CliWorkload::OsakaChurn => vec![WorkloadKind::OsakaChurn],
+            CliWorkload::OsakaCold => vec![WorkloadKind::OsakaCold],
+            CliWorkload::OsakaJumpStatic => vec![WorkloadKind::OsakaJumpStatic],
+            CliWorkload::OsakaJumpComputed => vec![WorkloadKind::OsakaJumpComputed],
+            CliWorkload::OsakaDirty => vec![WorkloadKind::OsakaDirty],
+            CliWorkload::OsakaDelegateOnce => vec![WorkloadKind::OsakaDelegateOnce],
+            CliWorkload::OsakaDelegated => vec![WorkloadKind::OsakaDelegated],
+            CliWorkload::OsakaCalls => vec![WorkloadKind::OsakaCalls],
+            CliWorkload::OsakaNested => vec![WorkloadKind::OsakaNested],
             CliWorkload::All => WorkloadKind::ALL.to_vec(),
         }
     }
 }
 
-/// Reproducible multi-core EIP-7928 BAL Gigagas/s benchmark for ethrex + EthrexDB v6.
+/// Reproducible Osaka and Amsterdam Gigagas/s benchmark for ethrex + EthrexDB v6.
 #[derive(Debug, Parser)]
 #[command(name = "ethrex-gigagas-bench", version, about)]
 struct Cli {
@@ -50,9 +78,10 @@ struct Cli {
     #[arg(long, default_value_t = 1)]
     warmup_blocks: usize,
 
-    /// Number of signed EIP-1559 transactions per Amsterdam block.
-    #[arg(long, default_value_t = 4_000)]
-    txs_per_block: usize,
+    /// Number of signed EIP-1559 transactions per block (defaults to 4000, or to what a block of the
+    /// workload holds if that is less).
+    #[arg(long)]
+    txs_per_block: Option<usize>,
 
     /// Total funded benchmark accounts (defaults to max(2 * txs_per_block + 1, 1024) for disjoint pairs + treasury).
     #[arg(long)]
@@ -66,7 +95,7 @@ struct Cli {
     #[arg(long)]
     threads: Option<usize>,
 
-    /// Also run a forced-sequential baseline and verify bit-identical state roots + report speedup.
+    /// Amsterdam only. Also run a forced-sequential baseline and verify bit-identical state roots + report speedup.
     #[arg(long, default_value_t = false)]
     compare_sequential: bool,
 
@@ -99,7 +128,7 @@ struct JsonOutput {
 fn fmt_speedup(speedup: Option<f64>) -> String {
     match speedup {
         Some(s) => format!("{s:.2}x speedup"),
-        None => "n/a (no-rayon)".to_string(),
+        None => "n/a (sequential)".to_string(),
     }
 }
 
@@ -108,7 +137,7 @@ fn print_report(report: &WorkloadReport) {
     let mode_prefix = if hw.parallel_bal_enabled {
         "BAL Parallel"
     } else {
-        "Seq (no-rayon)"
+        "Sequential"
     };
     println!();
     println!(
@@ -228,8 +257,14 @@ async fn main() -> Result<()> {
         total_blocks <= MAX_TOTAL_BLOCKS,
         "--warmup-blocks + --blocks ({total_blocks}) exceeds maximum {MAX_TOTAL_BLOCKS}"
     );
+    let workloads = cli.workload.expand();
+    let txs_of = |workload: WorkloadKind| {
+        let default = workload.max_txs_per_block().min(4_000);
+        cli.txs_per_block.unwrap_or(default)
+    };
+    let most_txs = workloads.iter().map(|w| txs_of(*w)).max().unwrap_or(1);
     let total_corpus_txs = total_blocks
-        .checked_mul(cli.txs_per_block)
+        .checked_mul(most_txs)
         .context("total_blocks * --txs-per-block overflowed usize")?;
     ensure!(
         total_corpus_txs <= MAX_TOTAL_TXS,
@@ -248,8 +283,7 @@ async fn main() -> Result<()> {
         .build_global()
         .context("initialize global Rayon thread pool")?;
 
-    let default_accounts = cli
-        .txs_per_block
+    let default_accounts = most_txs
         .checked_mul(2)
         .and_then(|v| v.checked_add(1))
         .unwrap_or(MAX_ACCOUNTS)
@@ -261,10 +295,11 @@ async fn main() -> Result<()> {
     );
 
     let mut reports = Vec::new();
-    for workload in cli.workload.expand() {
+    for workload in workloads {
+        let txs_per_block = txs_of(workload);
         let max_txs = workload.max_txs_per_block();
         ensure!(
-            (1..=max_txs).contains(&cli.txs_per_block),
+            (1..=max_txs).contains(&txs_per_block),
             "--txs-per-block for {} must be in 1..={max_txs}",
             workload.as_str()
         );
@@ -275,7 +310,7 @@ async fn main() -> Result<()> {
             workload,
             blocks: cli.blocks,
             warmup_blocks: cli.warmup_blocks,
-            txs_per_block: cli.txs_per_block,
+            txs_per_block,
             accounts,
             conflict_ratio,
             threads,
