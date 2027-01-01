@@ -225,7 +225,6 @@ async fn server_shutdown(
         info!("Storing config at {:?}...", node_config_path);
         let config = NodeConfigFile::new(peer_table, &shared_local_node).await;
         store_node_config_file(config, node_config_path);
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
     info!("Server shutting down!");
     store_shutdown_ok
