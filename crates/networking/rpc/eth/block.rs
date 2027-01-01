@@ -401,6 +401,10 @@ impl RawRpcHandler for GetBlockReceiptsRequest {
         debug!("Requested receipts for block: {}", self.block);
         let kept_hash = match &self.block {
             BlockIdentifierOrHash::Hash(hash) => Some(*hash),
+            // Checked before the cache, which keeps receipts of non-canonical blocks too.
+            BlockIdentifierOrHash::CanonicalHash(_) => {
+                block_hash_of(&context.storage, &self.block).await?
+            }
             BlockIdentifierOrHash::Identifier(id) => match id.number_in_memory(&context.storage) {
                 Some(number) => context.storage.get_canonical_block_hash(number).await?,
                 None => None,
@@ -658,14 +662,17 @@ pub(crate) async fn canonical_hash_at(
     Ok(None)
 }
 
-/// The hash of the block `block` names: a hash names its own block, canonical or not, and a
-/// number or tag the canonical block at that height (see [`canonical_hash_at`]).
+/// The hash of the block `block` names: a hash names its own block, canonical or not unless it
+/// is required to be, and a number or tag the canonical block at that height (see [`canonical_hash_at`]).
 async fn block_hash_of(
     storage: &Store,
     block: &BlockIdentifierOrHash,
 ) -> Result<Option<BlockHash>, RpcErr> {
     match block {
         BlockIdentifierOrHash::Hash(hash) => Ok(Some(*hash)),
+        BlockIdentifierOrHash::CanonicalHash(hash) => {
+            Ok(block.resolve_block_number(storage).await?.map(|_| *hash))
+        }
         BlockIdentifierOrHash::Identifier(id) => {
             canonical_hash_at(storage, id.resolve_block_number(storage).await?).await
         }

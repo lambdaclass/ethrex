@@ -306,7 +306,10 @@ fn block_sel(raw: &serde_json::value::RawValue, index: usize) -> Result<BlockSel
     let arg_index = u64::try_from(index).unwrap_or(0);
     let id = BlockIdentifierOrHash::parse_param(raw, arg_index)?;
     Ok(match id {
-        BlockIdentifierOrHash::Hash(hash) => BlockSel::Hash(hash),
+        // `requireCanonical: true` is not enforced here: a held block is served either way.
+        BlockIdentifierOrHash::Hash(hash) | BlockIdentifierOrHash::CanonicalHash(hash) => {
+            BlockSel::Hash(hash)
+        }
         BlockIdentifierOrHash::Identifier(BlockIdentifier::Number(number)) => {
             BlockSel::Number(number)
         }

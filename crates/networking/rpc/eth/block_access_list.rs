@@ -91,16 +91,7 @@ async fn resolve_bal(
         return Ok(ResolvedBal::UnknownBlock);
     }
 
-    let header = match block {
-        BlockIdentifierOrHash::Hash(hash) => context.storage.get_block_header_by_hash(*hash)?,
-        BlockIdentifierOrHash::Identifier(id) => {
-            match id.resolve_block_number(&context.storage).await? {
-                Some(block_number) => context.storage.get_block_header(block_number)?,
-                None => None,
-            }
-        }
-    };
-    let Some(header) = header else {
+    let Some(header) = block.resolve_block_header(&context.storage).await? else {
         return Ok(ResolvedBal::UnknownBlock);
     };
 

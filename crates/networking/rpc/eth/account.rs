@@ -44,7 +44,10 @@ pub(crate) fn resolve_witness_head_db(
         BlockIdentifierOrHash::Identifier(BlockIdentifier::Number(num)) => {
             *num == snap.block_number()
         }
-        BlockIdentifierOrHash::Hash(hash) => *hash == snap.block_hash(),
+        // The witness head is canonical, even while local storage is behind it.
+        BlockIdentifierOrHash::Hash(hash) | BlockIdentifierOrHash::CanonicalHash(hash) => {
+            *hash == snap.block_hash()
+        }
         _ => false,
     };
     matches.then(|| snap.vm_db())
@@ -261,11 +264,7 @@ async fn resolve_state_root(
             storage.try_get_latest_block_header()?,
         ));
     }
-    let header = match block {
-        BlockIdentifierOrHash::Hash(hash) => storage.get_block_header_by_hash(*hash)?,
-        BlockIdentifierOrHash::Identifier(id) => id.resolve_block_header(storage).await?,
-    };
-    let Some(header) = header else {
+    let Some(header) = block.resolve_block_header(storage).await? else {
         return Err(block.not_found());
     };
     Ok(ResolvedStateTarget::Header(Box::new(header)))
@@ -1727,6 +1726,87 @@ mod tests {
                 assert!(answer.contains("\"result\""), "{label}: {answer}");
                 assert_eq!(answer, String::from_utf8(expected).unwrap(), "{label}");
             }
+        }
+    }
+
+    /// A block hash without `requireCanonical: true` SHALL read from the database exactly what
+    /// the bare hash reads, and never the canonical chain.
+    #[tokio::test]
+    async fn only_require_canonical_true_reads_the_canonical_chain() {
+        use ethrex_common::types::{Block, BlockBody, Genesis};
+
+        let backend = ReadThreadsBackend::open();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::from_backend_for_test(backend.clone(), dir.path()).unwrap();
+        let genesis: Genesis = serde_json::from_str(crate::test_utils::TEST_GENESIS).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        let genesis = store.get_block_header(0).unwrap().unwrap();
+        let hash = genesis.hash();
+        let head = BlockHeader {
+            hash: Default::default(),
+            parent_hash: hash,
+            number: 1,
+            ..genesis
+        };
+        store
+            .add_block(Block::new(head.clone(), BlockBody::default()))
+            .await
+            .unwrap();
+        store
+            .forkchoice_update(vec![], 1, head.hash(), None, None)
+            .await
+            .unwrap();
+        store.wait_for_persistence_idle().await.unwrap();
+        drop(store);
+
+        let account = "0x0000000000000000000000000000000000000000";
+        for (method, params) in [
+            ("eth_getBalance", vec![json!(account)]),
+            ("eth_getStorageAt", vec![json!(account), json!("0x0")]),
+            ("eth_getTransactionCount", vec![json!(account)]),
+            ("eth_getCode", vec![json!(account)]),
+            ("eth_call", vec![json!({"to": account})]),
+            ("eth_getProof", vec![json!(account), json!([])]),
+        ] {
+            let mut tables_read = Vec::new();
+            for block in [
+                json!(hash),
+                json!({"blockHash": hash}),
+                json!({"blockHash": hash, "requireCanonical": false}),
+                json!({"blockHash": hash, "requireCanonical": null}),
+                json!({"blockHash": hash, "requireCanonical": true}),
+            ] {
+                // A store opened anew holds no canonical hash but the head's in memory.
+                let store = Store::from_backend_for_test(backend.clone(), dir.path()).unwrap();
+                store.load_initial_state().await.unwrap();
+                let context = crate::test_utils::context_without_p2p(store);
+                let request = rpc_request(1, method, [params.clone(), vec![block]].concat().into());
+                backend.log.take();
+                let answer = crate::rpc::serve_public_request(&request, &context)
+                    .await
+                    .into_vec();
+                let reads = backend.log.take();
+                let answer = String::from_utf8(answer).unwrap();
+                assert!(answer.contains("\"result\""), "{method}: {answer}");
+                tables_read.push(
+                    reads
+                        .into_iter()
+                        .filter_map(|(table, _)| table)
+                        .collect::<Vec<_>>(),
+                );
+            }
+            let canonical_reads = |tables: &[&str]| {
+                tables
+                    .iter()
+                    .filter(|table| **table == CANONICAL_BLOCK_HASHES)
+                    .count()
+            };
+            let required = tables_read.pop().unwrap();
+            for tables in &tables_read {
+                assert_eq!(tables, &tables_read[0], "{method}");
+                assert_eq!(canonical_reads(tables), 0, "{method}");
+            }
+            assert_eq!(canonical_reads(&required), 1, "{method}");
         }
     }
 
