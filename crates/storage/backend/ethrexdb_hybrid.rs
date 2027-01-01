@@ -1608,6 +1608,10 @@ const DEFAULT_AUTO_SFLT_TRIGGER_BLOCKS: u64 = 32;
 const MAX_AUTO_SFLT_ATTEMPTS: u32 = 2;
 const MAX_AUTO_SFLT_CANCELLATIONS: u32 = 2;
 const AUTO_SFLT_OVERFLOW_COOLDOWN_MULT: u64 = 4;
+/// How often the wear of the filter is looked at (about every 50 minutes), and the share of reads of
+/// empty slots it may let through to the disk before a new one is built.
+const AUTO_SFLT_WEAR_CHECK_BLOCKS: u64 = 256;
+const AUTO_SFLT_MAX_WEAR: f64 = 0.1;
 const AUTO_SFLT_MIN_HEADROOM_BYTES: usize = 1024 * 1024 * 1024;
 
 const AUTO_SFLT_OUTCOME_RUNNING: u8 = 0;
@@ -1832,6 +1836,8 @@ struct AutoSfltCoordinator {
     /// Generation for which auto-sflt is already attached/terminal (read-only 1-ns fast path;
     /// `u64::MAX` means not terminal for the active generation).
     fast_done_gen: AtomicU64,
+    /// Live commits since this coordinator has nothing to build, for the wear check.
+    commits_with_filter: AtomicU64,
     /// Lock-free pointer to the currently active worker's cancellation token so `signal_shutdown()`
     /// never blocks on any mutex before the authoritative durability flush.
     active_cancel: ArcSwapOption<std::sync::atomic::AtomicBool>,
@@ -1906,6 +1912,7 @@ impl AutoSfltCoordinator {
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             paused: std::sync::atomic::AtomicUsize::new(0),
             fast_done_gen: AtomicU64::new(fast_done),
+            commits_with_filter: AtomicU64::new(0),
             active_cancel: ArcSwapOption::from(None),
             pub_fence,
             state: Mutex::new(AutoSfltInner {
@@ -2131,12 +2138,54 @@ impl AutoSfltCoordinator {
     /// Non-blocking live-commit admission hook invoked strictly AFTER dropping `pub_fence`.
     /// Callers may hold `v2_branch_lock`; `state` is held ONLY for pure in-memory bookkeeping
     /// (never across `pub_fence`, `handle.join()`, `/proc`/cgroup I/O, or `thread::spawn()`).
+    /// Every new slot takes a little of the filter's strength, in this run and in the ones before it,
+    /// because the sidecar keeps it. A filter that lets more than `max_wear` of the empty reads
+    /// through is dropped here, which starts the same training and build as on a node without one.
+    /// Until the new one is there, reads are authoritative.
+    fn drop_worn_filter(&self, store: &Arc<EthrexStateStore>, commit_gen: u64, max_wear: f64) {
+        let db = store.database();
+        let Some(wear) = db.storage_filter_wear().filter(|&w| w > max_wear) else {
+            return;
+        };
+        let Ok(mut st) = self.state.try_lock() else {
+            return;
+        };
+        if !st.completed
+            || st.shutting_down
+            || st.paused > 0
+            || st.generation != commit_gen
+            || st.job.is_some()
+        {
+            return;
+        }
+        st.completed = false;
+        st.triggered = false;
+        st.live_commits = 0;
+        st.next_trigger_blocks = st.config.trigger_blocks;
+        st.failures = 0;
+        st.cancellations = 0;
+        // The tracker counts only while there is no filter, so what it holds is from the last build.
+        db.reset_empty_sload_tracker();
+        db.clear_storage_filter();
+        self.fast_done_gen.store(u64::MAX, Ordering::Release);
+        info!(
+            empty_reads_let_through = format_args!("{wear:.2}"),
+            "Dropped a worn ethrexdb .sflt storage filter; a new one is built in the background"
+        );
+    }
+
     fn on_live_commit(&self, store: &Arc<EthrexStateStore>, commit_gen: u64) {
         if !self.enabled.load(Ordering::Relaxed)
             || self.shutting_down.load(Ordering::Acquire)
             || self.paused.load(Ordering::Acquire) > 0
-            || self.fast_done_gen.load(Ordering::Acquire) == commit_gen
         {
+            return;
+        }
+        if self.fast_done_gen.load(Ordering::Acquire) == commit_gen {
+            let commits = self.commits_with_filter.fetch_add(1, Ordering::Relaxed);
+            if commits.is_multiple_of(AUTO_SFLT_WEAR_CHECK_BLOCKS) {
+                self.drop_worn_filter(store, commit_gen, AUTO_SFLT_MAX_WEAR);
+            }
             return;
         }
         // Check `pub_fence` generation strictly OUTSIDE `state`.
@@ -20545,6 +20594,37 @@ mod tests {
             100,
             "durable head must still be at pivot 100 before flush_for_shutdown"
         );
+
+        // A filter within the limit stays. A worn one goes, and the next live block that finds the
+        // trigger reached builds another one.
+        let commit_gen = backend.auto_sflt.pub_fence.current_generation();
+        let store = backend.state_store();
+        backend
+            .auto_sflt
+            .drop_worn_filter(&store, commit_gen, AUTO_SFLT_MAX_WEAR);
+        assert!(backend.storage_filter_stats().is_some());
+        backend.auto_sflt.drop_worn_filter(&store, commit_gen, -1.0);
+        assert!(backend.storage_filter_stats().is_none());
+        let view = backend.begin_read().expect("begin_read without filter");
+        for i in 0u8..8 {
+            let slot_hash = ethrexdb::keccak256(&[0xD0 + i; 32]).0;
+            let val = view
+                .get_flat_storage_typed(&acct_hash_a, &slot_hash)
+                .expect("flat storage supported")
+                .expect("read missing slot");
+            assert!(val.is_none());
+        }
+        drop(view);
+        for _ in 0..3 {
+            assert!(backend.storage_filter_stats().is_none());
+            backend.auto_sflt.on_live_commit(&store, commit_gen);
+            backend.auto_sflt.wait_for_idle_for_test();
+        }
+        assert!(
+            backend.storage_filter_stats().is_some_and(|s| s.is_ribbon),
+            "a dropped filter must be built again"
+        );
+        drop(store);
 
         // Graceful shutdown advances durability to 101 and binds `.sflt` to durable block 101.
         backend.flush_for_shutdown().expect("flush_for_shutdown");
