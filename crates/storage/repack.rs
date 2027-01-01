@@ -257,8 +257,11 @@ pub fn what_is_not_compact(datadir: &Path) -> Result<Vec<&'static str>, StoreErr
 }
 
 /// The new datadir while it is made. Everything goes to the directory that was made, even if that is renamed
-/// meanwhile and its path leads elsewhere. Only EthrexDB finds the index of the bytecode by path, so the
-/// directory has a name that nothing else uses.
+/// meanwhile and its path leads elsewhere.
+///
+/// One gap is left: EthrexDB saves the index of the bytecode by path. If this directory is moved while the
+/// bytecode is written and another one takes its place, that one gets an `ethrexdb.code.cidx`. The run
+/// then fails, as its own index is missing or old. So the directory has a name that nothing else uses.
 struct Output {
     path: PathBuf,
     /// Where to make files. On Linux by the descriptor of `dir`.
@@ -749,6 +752,34 @@ mod output_tests {
         out.finish(&dst).unwrap();
         assert_eq!(version(&dst), Some(ETHREXDB_STORE_SCHEMA_VERSION));
         assert!(!path.exists());
+    }
+
+    /// The index of the bytecode is saved by path. A run whose index went elsewhere fails, also if the
+    /// directory is back in its place.
+    #[test]
+    fn an_index_that_went_elsewhere_is_noticed() {
+        let base = tempfile::tempdir().unwrap();
+        let out = Output::new(&base.path().join("new")).unwrap();
+        let away = base.path().join("away");
+        let code_path = out.files.join(CODE);
+        let code = CodeSlab::open_or_create_compressed(&code_path, 0).unwrap();
+        std::fs::rename(&out.path, &away).unwrap();
+        create_private_dir(&out.path).unwrap();
+        let bytes = vec![7; 1000];
+        let one = [Ok::<_, ethrexdb::DbError>((
+            ethrexdb::key::keccak256(&bytes),
+            bytes,
+        ))];
+        code.bulk_load(one).unwrap();
+        drop(code);
+        std::fs::remove_dir_all(&out.path).unwrap();
+        std::fs::rename(&away, &out.path).unwrap();
+        out.check_path().unwrap();
+        let history = out.history().unwrap();
+        assert!(bind_repacked_code_slab(&history, &code_path).is_err());
+        // With its index it is accepted.
+        drop(CodeSlab::open_or_create_compressed(&code_path, 0).unwrap());
+        bind_repacked_code_slab(&history, &code_path).unwrap();
     }
 
     /// A move of the source is seen, also if it is back, and does not change what is read.

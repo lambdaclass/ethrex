@@ -3525,6 +3525,13 @@ pub(crate) fn bind_repacked_code_slab(
     let stats = CodeSlab::open_read_only(code_path, 0)
         .map_err(map_db_err)?
         .stats();
+    // EthrexDB saves the index by path, so it went elsewhere if the directory was moved.
+    if stats.recovered_from_scan {
+        return Err(StoreError::Custom(format!(
+            "the index of {} was not saved next to it; was the directory moved?",
+            code_path.display()
+        )));
+    }
     let file = std::fs::File::open(code_path)?;
     let digest = advance_code_slab_digest_from_fd(&file, code_path, 0, [0; 32], stats.data_bytes)?;
     let mut tx = history.begin_write()?;
