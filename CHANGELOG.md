@@ -73,6 +73,10 @@ See [`soundness/CHANGELOG.md`](./soundness/CHANGELOG.md) for the full detailed s
 
 ## Perf
 
+### 2027-01-02
+
+- The filter that answers reads of empty storage slots without the disk stays useful. New slots wore it out within about a day, and nothing built it again. It now lasts longer, and a new one is built when new slots make it let an estimated 10% of these reads through. On two nodes that follow Mainnet, a new filter against one aged by 24 hours took 0.9 ms off the median of `engine_newPayload` (95% interval 0.4 to 1.4 ms, 1,162 blocks, 12 node starts). Page cache no longer counts as used memory when a node decides whether it can build the filter, and a build waits until the node follows the chain.
+
 ### 2026-12-31
 
 - **Blocks run about 2% faster on Mainnet ([#8117](https://github.com/lambdaclass/ethrex/pull/8117)):** the hash of a storage slot is worked out once for its reads and the state root, contracts that are called again (also through an EIP-7702 delegation) share their code without a counter that all threads write, and history checksums take eight bytes at a time. On a node that follows Mainnet, `engine_newPayload` took 2.2% less time (95% interval 0.1% to 4.2%, 2,323 blocks, 36 node starts).

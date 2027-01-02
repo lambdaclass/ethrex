@@ -1608,7 +1608,17 @@ const DEFAULT_AUTO_SFLT_TRIGGER_BLOCKS: u64 = 32;
 const MAX_AUTO_SFLT_ATTEMPTS: u32 = 2;
 const MAX_AUTO_SFLT_CANCELLATIONS: u32 = 2;
 const AUTO_SFLT_OVERFLOW_COOLDOWN_MULT: u64 = 4;
+/// How often the wear of the filter is looked at (about every 50 minutes), and the share of reads of
+/// empty slots that new slots may make it let through, as `StorageSlotFilter::wear` estimates it,
+/// before a new one is built.
+const AUTO_SFLT_WEAR_CHECK_BLOCKS: u64 = 256;
+const AUTO_SFLT_MAX_WEAR: f64 = 0.1;
 const AUTO_SFLT_MIN_HEADROOM_BYTES: usize = 1024 * 1024 * 1024;
+/// The live blocks that start a build must each come at least this long after the one before, without
+/// an exception. A node that catches up commits many blocks per second: they would overflow the delta
+/// of a build that takes minutes, and [`MAX_AUTO_SFLT_ATTEMPTS`] such builds would leave the node
+/// without a filter until its restart.
+const AUTO_SFLT_MIN_BLOCK_TIME: std::time::Duration = std::time::Duration::from_millis(500);
 
 const AUTO_SFLT_OUTCOME_RUNNING: u8 = 0;
 const AUTO_SFLT_OUTCOME_DONE: u8 = 1;
@@ -1654,12 +1664,27 @@ fn is_snapshot_delta_overflow_error(msg: &str) -> bool {
     lower.contains("delta capacity exceeded") || lower.contains("overflow")
 }
 
+/// Page cache in a cgroup, which its usage includes and the kernel takes back when a process needs
+/// memory. Without it, a node that has read its database once looks full. `prefix` is `total_` for
+/// cgroup v1, whose plain values leave out the child groups.
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_page_cache(dir: &Path, prefix: &str) -> usize {
+    std::fs::read_to_string(dir.join("memory.stat")).map_or(0, |stat| {
+        stat.lines()
+            .filter_map(|line| line.strip_prefix(prefix)?.split_once(' '))
+            .filter(|(key, _)| matches!(*key, "inactive_file" | "active_file"))
+            .filter_map(|(_, bytes)| bytes.trim().parse::<usize>().ok())
+            .fold(0, usize::saturating_add)
+    })
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn cgroup_headroom_up_to_root(
     mount: &Path,
     relative: &str,
     limit_file: &str,
     usage_file: &str,
+    stat_prefix: &str,
 ) -> Option<usize> {
     let mut dir = mount.join(relative.trim_start_matches('/'));
     let mut min_headroom: Option<usize> = None;
@@ -1671,7 +1696,8 @@ fn cgroup_headroom_up_to_root(
                 .ok()
                 .and_then(|s| s.trim().parse::<usize>().ok())
         {
-            let rem = limit.saturating_sub(usage);
+            let used = usage.saturating_sub(cgroup_page_cache(&dir, stat_prefix));
+            let rem = limit.saturating_sub(used);
             min_headroom = Some(min_headroom.map_or(rem, |cur| cur.min(rem)));
         }
         if dir == mount || !dir.pop() {
@@ -1703,6 +1729,7 @@ fn has_auto_sflt_memory_headroom() -> bool {
                                 relative,
                                 "memory.max",
                                 "memory.current",
+                                "",
                             )
                         });
                     v2.or_else(|| {
@@ -1720,6 +1747,7 @@ fn has_auto_sflt_memory_headroom() -> bool {
                             relative,
                             "memory.limit_in_bytes",
                             "memory.usage_in_bytes",
+                            "total_",
                         )
                     })
                 });
@@ -1786,6 +1814,8 @@ struct AutoSfltInner {
     config: AutoSfltConfig,
     generation: u64,
     live_commits: u64,
+    /// When the last commit that was counted or refused came, see [`AUTO_SFLT_MIN_BLOCK_TIME`].
+    last_commit: Option<std::time::Instant>,
     next_trigger_blocks: u64,
     paused: usize,
     shutting_down: bool,
@@ -1793,11 +1823,37 @@ struct AutoSfltInner {
     completed: bool,
     failures: u32,
     cancellations: u32,
+    /// A build skipped for lack of memory is logged once.
+    memory_skip_logged: bool,
     job: Option<ActiveAutoSfltJob>,
     #[cfg(test)]
     test_hook: Option<Arc<AutoSfltTestHook>>,
     #[cfg(test)]
     headroom_override: Option<bool>,
+    #[cfg(test)]
+    min_block_time_override: Option<std::time::Duration>,
+}
+
+impl AutoSfltInner {
+    fn min_block_time(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if let Some(time) = self.min_block_time_override {
+            return time;
+        }
+        AUTO_SFLT_MIN_BLOCK_TIME
+    }
+
+    /// Counts a commit. True if enough of them came in a row at the speed of a node that follows the
+    /// chain. One that comes sooner starts the count again, so a pause in a catch-up changes nothing.
+    fn count_live_commit(&mut self, now: std::time::Instant) -> bool {
+        let previous = self.last_commit.replace(now);
+        if previous.is_some_and(|t| now.saturating_duration_since(t) < self.min_block_time()) {
+            self.live_commits = 0;
+            return false;
+        }
+        self.live_commits = self.live_commits.saturating_add(1);
+        self.live_commits >= self.next_trigger_blocks
+    }
 }
 
 /// Coordinates automatic, non-blocking, snapshot-based background `l3hot64m` `.sflt` construction
@@ -1832,6 +1888,8 @@ struct AutoSfltCoordinator {
     /// Generation for which auto-sflt is already attached/terminal (read-only 1-ns fast path;
     /// `u64::MAX` means not terminal for the active generation).
     fast_done_gen: AtomicU64,
+    /// Live commits since this coordinator has nothing to build, for the wear check.
+    commits_with_filter: AtomicU64,
     /// Lock-free pointer to the currently active worker's cancellation token so `signal_shutdown()`
     /// never blocks on any mutex before the authoritative durability flush.
     active_cancel: ArcSwapOption<std::sync::atomic::AtomicBool>,
@@ -1906,6 +1964,7 @@ impl AutoSfltCoordinator {
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             paused: std::sync::atomic::AtomicUsize::new(0),
             fast_done_gen: AtomicU64::new(fast_done),
+            commits_with_filter: AtomicU64::new(0),
             active_cancel: ArcSwapOption::from(None),
             pub_fence,
             state: Mutex::new(AutoSfltInner {
@@ -1913,17 +1972,21 @@ impl AutoSfltCoordinator {
                 config,
                 generation: initial_gen,
                 live_commits: 0,
+                last_commit: None,
                 paused: 0,
                 shutting_down: false,
                 triggered: already_attached,
                 completed: already_attached,
                 failures: 0,
                 cancellations: 0,
+                memory_skip_logged: false,
                 job: None,
                 #[cfg(test)]
                 test_hook: None,
                 #[cfg(test)]
                 headroom_override: None,
+                #[cfg(test)]
+                min_block_time_override: None,
             }),
             join_lock: Mutex::new(()),
         }
@@ -2028,6 +2091,8 @@ impl AutoSfltCoordinator {
         // Decouple integration tests from host memory availability while keeping the real Linux
         // headroom parser unit-tested separately.
         st.headroom_override = Some(true);
+        // Tests commit without the pause between live blocks.
+        st.min_block_time_override = Some(std::time::Duration::ZERO);
         self.enabled.store(cfg.enabled, Ordering::Release);
         self.fast_done_gen.store(
             if already_attached { cur_gen } else { u64::MAX },
@@ -2128,6 +2193,42 @@ impl AutoSfltCoordinator {
         }
     }
 
+    /// Every new slot takes a little of the filter's strength, in this run and in the ones before it,
+    /// because the sidecar keeps it. A filter that lets more than `max_wear` of the empty reads
+    /// through is dropped here, which starts the same training and build as on a node without one.
+    /// Until the new one is there, reads are authoritative.
+    fn drop_worn_filter(&self, store: &Arc<EthrexStateStore>, commit_gen: u64, max_wear: f64) {
+        let db = store.database();
+        let Some(wear) = db.storage_filter_wear().filter(|&w| w > max_wear) else {
+            return;
+        };
+        let Ok(mut st) = self.state.try_lock() else {
+            return;
+        };
+        if !st.completed
+            || st.shutting_down
+            || st.paused > 0
+            || st.generation != commit_gen
+            || st.job.is_some()
+        {
+            return;
+        }
+        st.completed = false;
+        st.triggered = false;
+        st.live_commits = 0;
+        st.next_trigger_blocks = st.config.trigger_blocks;
+        st.failures = 0;
+        st.cancellations = 0;
+        // The tracker counts only while there is no filter, so what it holds is from the last build.
+        db.reset_empty_sload_tracker();
+        db.clear_storage_filter();
+        self.fast_done_gen.store(u64::MAX, Ordering::Release);
+        info!(
+            empty_reads_let_through = format_args!("{wear:.2}"),
+            "Dropped a worn ethrexdb .sflt storage filter; a new one is built in the background"
+        );
+    }
+
     /// Non-blocking live-commit admission hook invoked strictly AFTER dropping `pub_fence`.
     /// Callers may hold `v2_branch_lock`; `state` is held ONLY for pure in-memory bookkeeping
     /// (never across `pub_fence`, `handle.join()`, `/proc`/cgroup I/O, or `thread::spawn()`).
@@ -2135,8 +2236,14 @@ impl AutoSfltCoordinator {
         if !self.enabled.load(Ordering::Relaxed)
             || self.shutting_down.load(Ordering::Acquire)
             || self.paused.load(Ordering::Acquire) > 0
-            || self.fast_done_gen.load(Ordering::Acquire) == commit_gen
         {
+            return;
+        }
+        if self.fast_done_gen.load(Ordering::Acquire) == commit_gen {
+            let commits = self.commits_with_filter.fetch_add(1, Ordering::Relaxed);
+            if commits.is_multiple_of(AUTO_SFLT_WEAR_CHECK_BLOCKS) {
+                self.drop_worn_filter(store, commit_gen, AUTO_SFLT_MAX_WEAR);
+            }
             return;
         }
         // Check `pub_fence` generation strictly OUTSIDE `state`.
@@ -2185,8 +2292,7 @@ impl AutoSfltCoordinator {
             {
                 return;
             }
-            st.live_commits = st.live_commits.saturating_add(1);
-            if st.live_commits < st.next_trigger_blocks {
+            if !st.count_live_commit(std::time::Instant::now()) {
                 return;
             }
             #[cfg(test)]
@@ -2221,6 +2327,12 @@ impl AutoSfltCoordinator {
                 && !st.triggered
             {
                 st.live_commits = 0;
+                if !std::mem::replace(&mut st.memory_skip_logged, true) {
+                    info!(
+                        needed_mib = AUTO_SFLT_MIN_HEADROOM_BYTES >> 20,
+                        "Too little free memory to build the ethrexdb .sflt storage filter; trying again later"
+                    );
+                }
             }
             return;
         }
@@ -20376,12 +20488,35 @@ mod tests {
             "/system.slice/ethrex.service",
             "memory.max",
             "memory.current",
+            "",
         );
         assert_eq!(rem, Some(512 * 1024 * 1024));
         assert!(!memory_headroom_sufficient(
             Some(8 * AUTO_SFLT_MIN_HEADROOM_BYTES),
             rem,
         ));
+        // Page cache is not used memory; anonymous memory is, and so is shared memory, which
+        // `file` includes.
+        std::fs::write(
+            parent_slice.join("memory.stat"),
+            format!(
+                "anon 1000\nfile {0}\nshmem {0}\ninactive_file {1}\nactive_file {1}\n",
+                3usize * 1024 * 1024 * 1024,
+                1024 * 1024 * 1024,
+            ),
+        )
+        .expect("write parent stat");
+        let headroom = |prefix| {
+            cgroup_headroom_up_to_root(
+                cg_root.path(),
+                "/system.slice/ethrex.service",
+                "memory.max",
+                "memory.current",
+                prefix,
+            )
+        };
+        assert_eq!(headroom(""), Some(2560 * 1024 * 1024));
+        assert_eq!(headroom("total_"), Some(512 * 1024 * 1024));
 
         // Exact pinned ethrexdb 8d96299 overflow error string must classify as overflow and apply
         // 4x cooldown (128 blocks for default 32).
@@ -20421,6 +20556,42 @@ mod tests {
             assert_eq!(st.failures, MAX_AUTO_SFLT_ATTEMPTS);
             assert!(st.triggered);
         }
+    }
+
+    #[test]
+    fn auto_sflt_counts_only_blocks_at_live_speed() {
+        let coord = AutoSfltCoordinator::new(
+            Arc::new(PublicationFence::new()),
+            AutoSfltConfig {
+                enabled: true,
+                budget_bytes: 64 * 1024 * 1024,
+                trigger_blocks: 32,
+                max_workers: 1,
+            },
+            false,
+        );
+        let mut st = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut now = std::time::Instant::now();
+        // Catching up, 50 blocks per second: never, also with a long pause now and then.
+        for n in 0..1000 {
+            let pause = if n % 20 == 19 { 64_000 } else { 20 };
+            now += std::time::Duration::from_millis(pause);
+            assert!(!st.count_live_commit(now));
+        }
+        // At the head, a block every 12 s: within one window.
+        let blocks = (1..=64).find(|_| {
+            now += std::time::Duration::from_secs(12);
+            st.count_live_commit(now)
+        });
+        assert!(blocks.is_some_and(|n| n <= 32), "{blocks:?}");
+        // Two blocks at once, then live speed again: a full window after them.
+        now += std::time::Duration::from_millis(20);
+        assert!(!st.count_live_commit(now));
+        let blocks = (1..=64).find(|_| {
+            now += std::time::Duration::from_secs(12);
+            st.count_live_commit(now)
+        });
+        assert_eq!(blocks, Some(32));
     }
 
     #[test]
@@ -20580,6 +20751,37 @@ mod tests {
             100,
             "durable head must still be at pivot 100 before flush_for_shutdown"
         );
+
+        // A filter within the limit stays. A worn one goes, and the next live block that finds the
+        // trigger reached builds another one.
+        let commit_gen = backend.auto_sflt.pub_fence.current_generation();
+        let store = backend.state_store();
+        backend
+            .auto_sflt
+            .drop_worn_filter(&store, commit_gen, AUTO_SFLT_MAX_WEAR);
+        assert!(backend.storage_filter_stats().is_some());
+        backend.auto_sflt.drop_worn_filter(&store, commit_gen, -1.0);
+        assert!(backend.storage_filter_stats().is_none());
+        let view = backend.begin_read().expect("begin_read without filter");
+        for i in 0u8..8 {
+            let slot_hash = ethrexdb::keccak256(&[0xD0 + i; 32]).0;
+            let val = view
+                .get_flat_storage_typed(&acct_hash_a, &slot_hash)
+                .expect("flat storage supported")
+                .expect("read missing slot");
+            assert!(val.is_none());
+        }
+        drop(view);
+        for _ in 0..3 {
+            assert!(backend.storage_filter_stats().is_none());
+            backend.auto_sflt.on_live_commit(&store, commit_gen);
+            backend.auto_sflt.wait_for_idle_for_test();
+        }
+        assert!(
+            backend.storage_filter_stats().is_some_and(|s| s.is_ribbon),
+            "a dropped filter must be built again"
+        );
+        drop(store);
 
         // Graceful shutdown advances durability to 101 and binds `.sflt` to durable block 101.
         backend.flush_for_shutdown().expect("flush_for_shutdown");
