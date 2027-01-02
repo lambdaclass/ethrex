@@ -14,7 +14,10 @@ use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_rlp::error::RLPDecodeError;
 use ethrex_rlp::structs::{Decoder, Encoder};
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
-use ethrex_trie::{EMPTY_TRIE_HASH, FxHashMap, Nibbles, Node, NodeHash, NodeRef, Trie, TrieError};
+use ethrex_trie::{
+    EMPTY_TRIE_HASH, EmbeddedNodeCache, FxHashMap, Nibbles, Node, NodeHash, NodeRef, Trie,
+    TrieError,
+};
 use rkyv::with::{Identity, MapKV};
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
@@ -495,12 +498,17 @@ where
     // `_committed` pre-seeds each node's hash slot, so later hashing of the subtree
     // reuses the known value instead of re-encoding and re-hashing the whole trie.
     // Sound here because `nodes` is keyed by the hash of the very bytes it decodes.
+    // Shared by the state trie and every storage trie, so that a node is embedded
+    // once however many of them name it. Without it, accounts that all name one
+    // storage root would each embed their own copy of that trie.
+    let mut cache = EmbeddedNodeCache::default();
     let state_trie_root = if let NodeRef::Node(state_trie_root, _) =
-        Trie::get_embedded_root_committed(
+        Trie::get_embedded_root_committed_cached(
             &nodes,
             initial_state_root,
             crypto,
             SECURED_TRIE_KEY_NIBBLES,
+            &mut cache,
         )? {
         Some((*state_trie_root).clone())
     } else {
@@ -517,11 +525,12 @@ where
             if storage_root_hash == EMPTY_TRIE_HASH || !nodes.contains_key(&storage_root_hash) {
                 continue;
             }
-            let node = Trie::get_embedded_root_committed(
+            let node = Trie::get_embedded_root_committed_cached(
                 &nodes,
                 storage_root_hash,
                 crypto,
                 SECURED_TRIE_KEY_NIBBLES,
+                &mut cache,
             )?;
             let NodeRef::Node(node, _) = node else {
                 return Err(GuestProgramStateError::Custom(
@@ -1936,6 +1945,73 @@ mod secured_trie_path_tests {
         let below = add(&mut nodes, account_leaf(63));
         let root = add_root(&mut nodes, extension(1, below));
         assert_malformed(rebuild(root, nodes), "extension child is not a branch");
+    }
+
+    /// 64 branches, each with the next one in all 16 slots, are 65 witness entries
+    /// that stand for 16^64 accounts.
+    #[test]
+    fn rejects_exponential_node_sharing() {
+        let mut nodes = BTreeSet::new();
+        let mut node = account_leaf(0);
+        for _ in 0..64 {
+            let child = add(&mut nodes, node);
+            node = branch((0..16).map(|i| (i, child.clone())).collect(), vec![]);
+        }
+        let root = add_root(&mut nodes, node);
+        assert_malformed(rebuild(root, nodes), "node is shared between key positions");
+    }
+
+    /// Accounts that name one storage root share its embedded trie, so the
+    /// memory and work don't grow with the number of accounts.
+    #[test]
+    fn accounts_with_one_storage_root_share_its_trie() {
+        let slot = |i: u8| NativeCrypto.keccak256(&[i]).to_vec();
+        let mut storage = Trie::new_temp();
+        for i in 0u8..32 {
+            storage
+                .insert(slot(i), vec![i.wrapping_add(1); 33])
+                .expect("insert");
+        }
+        let mut nodes = BTreeSet::new();
+        for i in 0u8..32 {
+            nodes.extend(storage.get_proof(&slot(i)).expect("proof"));
+        }
+        let account = AccountState {
+            storage_root: storage.hash_no_commit(&NativeCrypto),
+            ..Default::default()
+        }
+        .encode_to_vec();
+
+        let keys: Vec<Vec<u8>> = (0u8..64)
+            .map(|i| NativeCrypto.keccak256(&[0xaa, i]).to_vec())
+            .collect();
+        let mut state = Trie::new_temp();
+        for key in &keys {
+            state.insert(key.clone(), account.clone()).expect("insert");
+        }
+        for key in &keys {
+            nodes.extend(state.get_proof(key).expect("proof"));
+        }
+        let root = state.hash_no_commit(&NativeCrypto);
+
+        let (_, storage_tries) =
+            rebuild_state_and_storage_tries(nodes, root, &NativeCrypto).expect("rebuild");
+        assert_eq!(storage_tries.len(), keys.len());
+        let children = |node: &Node| match node {
+            Node::Branch(branch) => branch.choices.clone(),
+            _ => panic!("the storage root must be a branch"),
+        };
+        let first = children(storage_tries.values().next().expect("has tries"));
+        let mut shared = 0;
+        for trie in storage_tries.values() {
+            for (a, b) in first.iter().zip(children(trie).iter()) {
+                if let (NodeRef::Node(a, _), NodeRef::Node(b, _)) = (a, b) {
+                    assert!(std::sync::Arc::ptr_eq(a, b));
+                    shared += 1;
+                }
+            }
+        }
+        assert!(shared > 0, "the storage trie's children must be embedded");
     }
 
     #[test]
