@@ -4351,7 +4351,9 @@ impl<'a> VM<'a> {
         match (self.opcode_tracer.active, self.validation_observer.active) {
             // Only `run_dispatch` keeps what each opcode names for an access list, so the fast
             // loops have no such step.
-            (false, false) if self.substate.kept_accesses.is_some() => {
+            (false, false)
+                if cfg!(feature = "perf_pc_profile") || self.substate.kept_accesses.is_some() =>
+            {
                 self.run_dispatch::<false, false>()
             }
             #[cfg(all(
@@ -5341,6 +5343,13 @@ impl<'a> VM<'a> {
             let pc_of_current_op = self.current_call_frame.pc;
             let opcode = self.current_call_frame.next_opcode();
             self.advance_pc();
+
+            #[cfg(feature = "perf_pc_profile")]
+            crate::pc_profile::count(
+                self.current_call_frame.bytecode.hash,
+                self.current_call_frame.bytecode.code(),
+                pc_of_current_op,
+            );
 
             // EIP-8141 mempool validation-trace observer (single branch on the
             // fast path when inactive). Enforces the banned-opcode set and the

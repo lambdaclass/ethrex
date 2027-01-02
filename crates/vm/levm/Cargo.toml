@@ -32,6 +32,7 @@ ethereum_foundation_tests = []
 debug = []
 openvm = ["ethrex-common/openvm"]
 perf_opcode_timings = []
+perf_pc_profile = []
 nightly-tco = []
 # zkVM feature stubs — implementations have moved to ethrex-crypto's NativeCrypto/ZkVMCrypto
 sp1 = []

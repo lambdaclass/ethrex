@@ -118,6 +118,8 @@ pub use environment::*;
 pub mod account;
 pub mod execute_precompile;
 pub(crate) mod hash_memo;
+#[cfg(feature = "perf_pc_profile")]
+pub mod pc_profile;
 #[cfg(all(
     feature = "nightly-tco",
     not(feature = "perf_opcode_timings"),

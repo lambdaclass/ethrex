@@ -147,6 +147,7 @@ gpu = ["ethrex-l2-prover/gpu"]
 risc0 = ["ethrex-l2-prover/risc0", "ethrex-l2/risc0"]
 
 perf_opcode_timings = ["ethrex-vm/perf_opcode_timings"]
+perf_pc_profile = ["ethrex-vm/perf_pc_profile"]
 nightly-tco = ["ethrex-vm/nightly-tco", "ethrex-blockchain/nightly-tco"]
 cpu_profiling = ["dep:pprof"]
 
