@@ -1985,6 +1985,11 @@ async fn p0g4_sigkill_child_worker() {
                 apply_fork_choice_with_deep_reorg(&bc, blk.hash(), genesis_hash, genesis_hash)
                     .await
                     .unwrap_or_else(|e| panic!("sflt clean FCU {}: {e}", blk.header.number));
+                if blk.header.number == 10 {
+                    // The builder waits until 32 blocks took at least half a second each, which
+                    // tells a node that follows the chain from one that catches up.
+                    tokio::time::sleep(Duration::from_secs(17)).await;
+                }
             }
             // Positive control: wait (bounded 15s) until `AutoSfltCoordinator` actually attaches
             // the in-memory Ribbon filter before `flush_for_shutdown()` persists it to disk!
