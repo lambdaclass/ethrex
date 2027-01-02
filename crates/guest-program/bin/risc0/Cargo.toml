@@ -8,11 +8,11 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 c-kzg = { version = "2.1.1", features = ["eip-7594"] }
-risc0-zkvm = { version = "=3.0.3", default-features = false, features = [
+risc0-zkvm = { version = "=3.2.0", default-features = false, features = [
     "std",
     "getrandom",
 ] }
-risc0-zkvm-platform = { version = "=2.2.1", default-features = false, features = [
+risc0-zkvm-platform = { version = "=2.2.3", default-features = false, features = [
     "sys-getenv",
 ] }
 ethrex-guest-program = { path = "../../", default-features = false, features = [

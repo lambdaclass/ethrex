@@ -139,7 +139,7 @@ Each subdirectory in `bin/` contains a guest implementation for a specific zkVM.
 - **ELF output**: `bin/sp1/out/riscv32im-succinct-zkvm-elf`
 - **Patches**: Optimized crypto libraries for SHA2, SHA3, K256, etc.
 
-### RISC0 v3.0.3
+### RISC0 v3.2.0
 - **Architecture**: RISC-V 32-bit
 - **ELF output**: `bin/risc0/out/riscv32im-risc0-elf`
 - **VK output**: `bin/risc0/out/riscv32im-risc0-vk`
