@@ -575,7 +575,8 @@ pub trait PeerTableServerProtocol: Send + Sync {
     // Send (cast) methods
     fn new_contacts(&self, nodes: Vec<Node>, protocol: DiscoveryProtocol)
     -> Result<(), ActorError>;
-    /// Dials these nodes, which are contacts already, once before any other contact.
+    /// Dials these nodes, which are contacts already, once before any other contact. Replaces the
+    /// nodes of an earlier call that were not dialed yet.
     fn dial_first(&self, nodes: Vec<Node>) -> Result<(), ActorError>;
     /// Adds or updates the contacts of the records whose signature verifies.
     fn new_contact_records(&self, node_records: Vec<NodeRecord>) -> Result<(), ActorError>;
@@ -901,8 +902,7 @@ impl PeerTableServer {
         msg: peer_table_server_protocol::DialFirst,
         _ctx: &Context<Self>,
     ) {
-        self.first_dials
-            .extend(msg.nodes.iter().map(|node| node.node_id()));
+        self.do_dial_first(&msg.nodes);
     }
 
     #[send_handler]
@@ -2098,6 +2098,11 @@ impl PeerTableServer {
         None
     }
 
+    /// Replaces what an earlier start of the discovery, which may have failed, left.
+    fn do_dial_first(&mut self, nodes: &[Node]) {
+        self.first_dials = nodes.iter().map(Node::node_id).collect();
+    }
+
     /// The next of [`Self::first_dials`] that can be dialed.
     fn pop_first_dial(&mut self) -> Option<Contact> {
         while let Some(node_id) = self.first_dials.pop_front() {
@@ -2894,9 +2899,12 @@ mod tests {
             .do_new_contacts(nodes.collect(), DiscoveryProtocol::Discv4)
             .await;
         let known: Vec<_> = [150, 20, 0, 199, 3].map(|i: usize| contacts[i].0).to_vec();
-        table.first_dials.extend(&known);
-        // Given twice, as the bootnodes of both discovery versions could be.
-        table.first_dials.extend(&known);
+        // A start that failed: its nodes are forgotten.
+        table.do_dial_first(&[contacts[77].1.node.clone()]);
+        // Each given twice, as a stored peer can also be a bootnode.
+        let nodes = [150, 20, 0, 199, 3].map(|i: usize| contacts[i].1.node.clone());
+        table.do_dial_first(&[nodes.clone(), nodes].concat());
+        assert_eq!(table.first_dials.len(), 10);
         // One of them is connected already, one is not wanted any more.
         let connected = contacts[20].1.node.clone();
         table
