@@ -7,16 +7,17 @@ use ethrex_common::{
     H256,
     types::{BlockNumber, MempoolTransaction},
 };
-use ethrex_storage::Store;
+use ethrex_storage::{Store, error::StoreError};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::rpc::{FILTER_DURATION, RpcHandler};
 use crate::{
+    subscription_manager::MAX_LOGS_ROUTE_BLOCKS,
     types::{
         block_identifier::{BlockIdentifier, BlockTag},
         transaction::RpcTransaction,
@@ -98,7 +99,11 @@ pub enum FilterKind {
     /// `eth_newFilter`: logs matching the filter over the polled range.
     Logs(LogsFilter),
     /// `eth_newBlockFilter`: the hashes of blocks added since the last poll.
-    Blocks,
+    Blocks {
+        /// Hash of the block at `last_block_number` when the filter was last polled or
+        /// created, which tells whether that block was reorged out since.
+        last_block_hash: H256,
+    },
     /// `eth_newPendingTransactionFilter`: the transactions added to the mempool
     /// since the last poll, buffered by the mempool's broadcast channel.
     PendingTransactions {
@@ -197,12 +202,14 @@ impl NewBlockFilterRequest {
     ) -> Result<serde_json::Value, crate::utils::RpcErr> {
         // Anchor at the current head so the first poll reports only blocks that
         // arrive after registration, matching the log filters and other clients.
-        let last_block_number = storage.get_latest_block_number()?;
+        let head = storage.try_get_latest_block_header()?;
         let id = insert_active_filter(
             &filters,
             PollableFilter {
-                last_block_number,
-                kind: FilterKind::Blocks,
+                last_block_number: head.number,
+                kind: FilterKind::Blocks {
+                    last_block_hash: head.hash(),
+                },
             },
             FILTER_DURATION,
         )?;
@@ -396,6 +403,30 @@ impl DeleteFilterRequest {
     }
 }
 
+/// The number of the newest canonical block among `block` (a number and hash) and its
+/// ancestors: `block`'s own unless it was reorged out. `None` if that takes going back over
+/// more than [`MAX_LOGS_ROUTE_BLOCKS`] blocks, or over one whose header is not stored.
+async fn last_canonical_ancestor(
+    storage: &Store,
+    block: (BlockNumber, H256),
+) -> Result<Option<BlockNumber>, StoreError> {
+    let (mut number, mut hash) = block;
+    for _ in 0..MAX_LOGS_ROUTE_BLOCKS {
+        if storage.get_canonical_block_hash(number).await? == Some(hash) {
+            return Ok(Some(number));
+        }
+        let Some(header) = storage.get_block_header_by_hash(hash)? else {
+            return Ok(None);
+        };
+        let Some(parent_number) = number.checked_sub(1) else {
+            return Ok(None);
+        };
+        (number, hash) = (parent_number, header.parent_hash);
+    }
+    let is_canonical = storage.get_canonical_block_hash(number).await? == Some(hash);
+    Ok(is_canonical.then_some(number))
+}
+
 pub struct FilterChangesRequest {
     pub id: u64,
 }
@@ -443,22 +474,12 @@ impl FilterChangesRequest {
             }
             // A block filter has no range to validate: it always reports whatever
             // blocks arrived since the last poll.
-            if matches!(filter.kind, FilterKind::Blocks) {
-                let from = filter.last_block_number.saturating_add(1);
-                filter.last_block_number = latest_block_num;
+            if let FilterKind::Blocks { last_block_hash } = filter.kind {
+                let last_reported = (filter.last_block_number, last_block_hash);
                 drop(active_filters_guard);
-                let mut hashes = Vec::new();
-                for number in from..=latest_block_num {
-                    // A number with no canonical hash means the chain reorged out
-                    // from under us mid-scan; skip rather than fail the poll.
-                    if let Some(hash) = storage.get_canonical_block_hash(number).await? {
-                        hashes.push(format!("{hash:#x}"));
-                    }
-                }
-                return serde_json::to_value(hashes).map_err(|error| {
-                    tracing::error!("Block filter request failed with: {error}");
-                    RpcErr::Internal("Failed to collect block hashes".to_string())
-                });
+                return self
+                    .poll_block_filter(last_reported, &storage, &filters)
+                    .await;
             }
             let FilterKind::Logs(filter_data) = &filter.kind else {
                 unreachable!("block and pending transaction filters are handled above")
@@ -516,6 +537,61 @@ impl FilterChangesRequest {
             ))
         }
     }
+
+    /// The hashes of the blocks added since `last_reported`, the number and hash of the
+    /// head at the previous poll, oldest first. Moves the filter to the current head once
+    /// they are in hand, so a poll that fails leaves its blocks for the next one.
+    async fn poll_block_filter(
+        &self,
+        last_reported: (BlockNumber, H256),
+        storage: &Store,
+        filters: &ActiveFilters,
+    ) -> Result<Value, RpcErr> {
+        // The filter moves to this head even if the chain reorgs during the scan: the next
+        // poll then finds it reorged out and reports the blocks that replaced it.
+        let head = storage.try_get_latest_block_header()?;
+        let mut hashes = Vec::new();
+        match last_canonical_ancestor(storage, last_reported).await? {
+            Some(ancestor) => {
+                for number in ancestor.saturating_add(1)..=head.number {
+                    // A number with no canonical hash means the chain reorged out
+                    // from under us mid-scan; skip rather than fail the poll.
+                    if let Some(hash) = storage.get_canonical_block_hash(number).await? {
+                        hashes.push(format!("{hash:#x}"));
+                    }
+                }
+            }
+            // As for `logs` subscriptions, only a head not below the previous one is new.
+            None => {
+                warn!(
+                    previous = last_reported.0,
+                    head = head.number,
+                    "No common ancestor found for a block filter, reporting at most the new head"
+                );
+                if head.number >= last_reported.0 {
+                    hashes.push(format!("{:#x}", head.hash()));
+                }
+            }
+        }
+        let mut active_filters_guard = filters.lock().unwrap_or_else(|mut poisoned_guard| {
+            error!("THREAD CRASHED WITH MUTEX TAKEN; SYSTEM MIGHT BE UNSTABLE");
+            **poisoned_guard.get_mut() = HashMap::new();
+            filters.clear_poison();
+            poisoned_guard.into_inner()
+        });
+        // Two polls of the same filter running at once can both report the same blocks; the
+        // first to finish moves the filter.
+        if let Some((_, filter)) = active_filters_guard.get_mut(&self.id)
+            && let FilterKind::Blocks { last_block_hash } = &mut filter.kind
+            && (filter.last_block_number, *last_block_hash) == last_reported
+        {
+            filter.last_block_number = head.number;
+            *last_block_hash = head.hash();
+        }
+        drop(active_filters_guard);
+        Ok(json!(hashes))
+    }
+
     pub async fn stateful_call(
         req: &RpcRequest,
         storage: ethrex_storage::Store,
@@ -595,6 +671,7 @@ mod tests {
     };
 
     use super::{ActiveFilters, FilterKind, MAX_ACTIVE_FILTERS};
+    use crate::subscription_manager::MAX_LOGS_ROUTE_BLOCKS;
     use crate::{
         eth::{
             filter::PollableFilter,
@@ -607,8 +684,9 @@ mod tests {
         types::block_identifier::BlockIdentifier,
         utils::{RpcErr, RpcRequest},
     };
-    use ethrex_common::types::Genesis;
-    use ethrex_storage::{EngineType, Store};
+    use ethrex_common::types::{Block, BlockBody, BlockHeader, Genesis};
+    use ethrex_rlp::encode::RLPEncode;
+    use ethrex_storage::{EngineType, Store, api::tables::CANONICAL_BLOCK_HASHES};
 
     use serde_json::{Value, json};
 
@@ -617,7 +695,7 @@ mod tests {
     fn logs_filter(filter: &PollableFilter) -> &LogsFilter {
         match &filter.kind {
             crate::eth::filter::FilterKind::Logs(data) => data,
-            crate::eth::filter::FilterKind::Blocks
+            crate::eth::filter::FilterKind::Blocks { .. }
             | crate::eth::filter::FilterKind::PendingTransactions { .. } => {
                 panic!("test filter should be a log filter")
             }
@@ -1438,7 +1516,9 @@ mod tests {
                         now,
                         PollableFilter {
                             last_block_number: 0,
-                            kind: FilterKind::Blocks,
+                            kind: FilterKind::Blocks {
+                                last_block_hash: Default::default(),
+                            },
                         },
                     ),
                 );
@@ -1482,5 +1562,273 @@ mod tests {
             !guard.contains_key(&0),
             "expired entry 0 must have been pruned"
         );
+    }
+
+    /// Makes `count` new blocks on top of `parent` the canonical chain, dropping any
+    /// canonical block above `parent`, and returns their headers, oldest first. Blocks with
+    /// the same parent and different `fork`s differ.
+    async fn extend_chain(
+        storage: &Store,
+        parent: &BlockHeader,
+        count: usize,
+        fork: u8,
+    ) -> Vec<BlockHeader> {
+        let mut headers: Vec<BlockHeader> = Vec::new();
+        for _ in 0..count {
+            let parent = headers.last().unwrap_or(parent);
+            let header = BlockHeader {
+                number: parent.number + 1,
+                parent_hash: parent.hash(),
+                extra_data: vec![fork].into(),
+                ..Default::default()
+            };
+            storage
+                .add_block(Block::new(header.clone(), BlockBody::empty()))
+                .await
+                .unwrap();
+            headers.push(header);
+        }
+        let canonical = headers.iter().map(|h| (h.number, h.hash())).collect();
+        let head = headers.last().unwrap();
+        storage
+            .forkchoice_update(canonical, head.number, head.hash(), None, None)
+            .await
+            .unwrap();
+        headers
+    }
+
+    /// A store whose canonical chain is a genesis block and `count` blocks on top of it, and
+    /// the headers of them all, by number.
+    async fn chain_of(count: usize) -> (Store, Vec<BlockHeader>) {
+        let storage = Store::new("in-mem", EngineType::InMemory).unwrap();
+        let genesis = BlockHeader::default();
+        add_head_without_receipts(&storage, Block::new(genesis.clone(), BlockBody::empty())).await;
+        let mut headers = vec![genesis];
+        if count > 0 {
+            headers.extend(extend_chain(&storage, &headers[0], count, 0).await);
+        }
+        (storage, headers)
+    }
+
+    async fn new_block_filter(context: &crate::rpc::RpcApiContext) -> Value {
+        map_http_requests(&rpc_call("eth_newBlockFilter", json!([])), context.clone())
+            .await
+            .unwrap()
+    }
+
+    async fn poll_blocks(context: &crate::rpc::RpcApiContext, id: &Value) -> Result<Value, RpcErr> {
+        map_http_requests(
+            &rpc_call("eth_getFilterChanges", json!([id])),
+            context.clone(),
+        )
+        .await
+    }
+
+    fn block_hashes(headers: &[BlockHeader]) -> Value {
+        headers
+            .iter()
+            .map(|header| json!(format!("{:#x}", header.hash())))
+            .collect()
+    }
+
+    /// A reorg to another block of the same height reports that block, once.
+    #[tokio::test]
+    async fn block_filter_reports_a_reorg_at_the_same_height() {
+        let (storage, chain) = chain_of(3).await;
+        let context = default_context_with_storage(storage.clone()).await;
+        let id = new_block_filter(&context).await;
+
+        let new = extend_chain(&storage, &chain[2], 1, 1).await;
+        assert_eq!(
+            poll_blocks(&context, &id).await.unwrap(),
+            block_hashes(&new)
+        );
+        assert_eq!(poll_blocks(&context, &id).await.unwrap(), json!([]));
+    }
+
+    /// A reorg to a chain with a lower head reports that chain's new blocks, and the blocks
+    /// added to it later.
+    #[tokio::test]
+    async fn block_filter_reports_a_reorg_to_a_lower_height() {
+        let (storage, chain) = chain_of(5).await;
+        let context = default_context_with_storage(storage.clone()).await;
+        let id = new_block_filter(&context).await;
+
+        let new = extend_chain(&storage, &chain[2], 1, 1).await;
+        assert_eq!(
+            poll_blocks(&context, &id).await.unwrap(),
+            block_hashes(&new)
+        );
+        assert_eq!(poll_blocks(&context, &id).await.unwrap(), json!([]));
+        let later = extend_chain(&storage, &new[0], 3, 1).await;
+        assert_eq!(
+            poll_blocks(&context, &id).await.unwrap(),
+            block_hashes(&later)
+        );
+    }
+
+    /// A reorg several blocks deep reports every block after the common ancestor, oldest
+    /// first, those at heights already reported included.
+    #[tokio::test]
+    async fn block_filter_reports_a_deep_reorg_from_the_common_ancestor() {
+        let (storage, chain) = chain_of(6).await;
+        let context = default_context_with_storage(storage.clone()).await;
+        let id = new_block_filter(&context).await;
+
+        let new = extend_chain(&storage, &chain[2], 6, 1).await;
+        assert_eq!(
+            poll_blocks(&context, &id).await.unwrap(),
+            block_hashes(&new)
+        );
+        assert_eq!(poll_blocks(&context, &id).await.unwrap(), json!([]));
+    }
+
+    /// A head moved back to an ancestor of the last reported block adds no block.
+    #[tokio::test]
+    async fn block_filter_reports_nothing_when_the_head_moves_back() {
+        let (storage, chain) = chain_of(5).await;
+        let context = default_context_with_storage(storage.clone()).await;
+        let id = new_block_filter(&context).await;
+
+        storage
+            .forkchoice_update(vec![], 3, chain[3].hash(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(poll_blocks(&context, &id).await.unwrap(), json!([]));
+        let new = extend_chain(&storage, &chain[3], 1, 1).await;
+        assert_eq!(
+            poll_blocks(&context, &id).await.unwrap(),
+            block_hashes(&new)
+        );
+    }
+
+    /// With no new block since the last poll, a poll reports nothing.
+    #[tokio::test]
+    async fn block_filter_reports_each_new_block_once() {
+        let (storage, chain) = chain_of(1).await;
+        let context = default_context_with_storage(storage.clone()).await;
+        let id = new_block_filter(&context).await;
+
+        assert_eq!(poll_blocks(&context, &id).await.unwrap(), json!([]));
+        let new = extend_chain(&storage, &chain[1], 2, 0).await;
+        assert_eq!(
+            poll_blocks(&context, &id).await.unwrap(),
+            block_hashes(&new)
+        );
+        assert_eq!(poll_blocks(&context, &id).await.unwrap(), json!([]));
+    }
+
+    /// The reorg walk's limit does not cap how many new blocks a poll reports, with no
+    /// reorg or after a short one.
+    #[tokio::test]
+    async fn block_filter_reports_more_new_blocks_than_the_reorg_limit() {
+        let (storage, chain) = chain_of(1).await;
+        let context = default_context_with_storage(storage.clone()).await;
+        let id = new_block_filter(&context).await;
+
+        let new = extend_chain(&storage, &chain[1], MAX_LOGS_ROUTE_BLOCKS + 72, 0).await;
+        assert_eq!(
+            poll_blocks(&context, &id).await.unwrap(),
+            block_hashes(&new)
+        );
+        assert_eq!(poll_blocks(&context, &id).await.unwrap(), json!([]));
+    }
+
+    /// After a one-block reorg, every new block is reported however many there are.
+    #[tokio::test]
+    async fn block_filter_reports_a_short_reorg_with_many_new_blocks() {
+        let (storage, chain) = chain_of(3).await;
+        let context = default_context_with_storage(storage.clone()).await;
+        let id = new_block_filter(&context).await;
+
+        let new = extend_chain(&storage, &chain[2], MAX_LOGS_ROUTE_BLOCKS + 72, 1).await;
+        assert_eq!(
+            poll_blocks(&context, &id).await.unwrap(),
+            block_hashes(&new)
+        );
+    }
+
+    /// A reorg of exactly the walk's limit is reported whole. One block deeper, only the
+    /// new head is, and nothing if it is below the last reported block, as for `logs`
+    /// subscriptions. The filter then goes on from the new head.
+    #[tokio::test]
+    async fn block_filter_reorg_walk_is_bounded() {
+        let limit = MAX_LOGS_ROUTE_BLOCKS;
+        for (depth, added, reported) in [
+            (limit, limit, limit),
+            (limit + 1, limit + 1, 1),
+            (limit + 1, limit, 0),
+        ] {
+            let (storage, chain) = chain_of(depth + 1).await;
+            let context = default_context_with_storage(storage.clone()).await;
+            let id = new_block_filter(&context).await;
+
+            let new = extend_chain(&storage, &chain[1], added, 1).await;
+            assert_eq!(
+                poll_blocks(&context, &id).await.unwrap(),
+                block_hashes(&new[added - reported..]),
+                "{depth} blocks replaced by {added}"
+            );
+            let later = extend_chain(&storage, new.last().unwrap(), 1, 1).await;
+            assert_eq!(
+                poll_blocks(&context, &id).await.unwrap(),
+                block_hashes(&later)
+            );
+        }
+    }
+
+    /// When a header on the way to the common ancestor is not stored, only a new head not
+    /// below the last reported block is reported.
+    #[tokio::test]
+    async fn block_filter_reports_the_head_when_an_ancestor_is_missing() {
+        for (added, reported) in [(3, 1), (2, 0)] {
+            let (storage, chain) = chain_of(1).await;
+            // Block 4, whose parent is not stored, is the head the filter starts from.
+            let unknown_parent = BlockHeader {
+                number: 3,
+                ..Default::default()
+            };
+            extend_chain(&storage, &unknown_parent, 1, 0).await;
+            let context = default_context_with_storage(storage.clone()).await;
+            let id = new_block_filter(&context).await;
+
+            let new = extend_chain(&storage, &chain[1], added, 1).await;
+            assert_eq!(
+                poll_blocks(&context, &id).await.unwrap(),
+                block_hashes(&new[added - reported..]),
+                "{added} blocks added"
+            );
+            assert_eq!(poll_blocks(&context, &id).await.unwrap(), json!([]));
+        }
+    }
+
+    /// A poll that fails leaves its blocks for the next poll instead of skipping them.
+    #[tokio::test]
+    async fn failed_block_filter_poll_does_not_advance_the_filter() {
+        let (storage, _) = chain_of(0).await;
+        let context = default_context_with_storage(storage.clone()).await;
+        let id = new_block_filter(&context).await;
+
+        // Block 2 is the head while block 1's canonical hash cannot be decoded.
+        let write_canonical = |value: Vec<u8>| {
+            storage
+                .write(CANONICAL_BLOCK_HASHES, 1u64.to_le_bytes().to_vec(), value)
+                .unwrap()
+        };
+        write_canonical(vec![0xff]);
+        let first = BlockHeader {
+            number: 1,
+            ..Default::default()
+        };
+        let second = extend_chain(&storage, &first, 1, 0).await;
+        let failed = poll_blocks(&context, &id).await;
+        assert!(failed.is_err(), "the poll should fail: {failed:?}");
+
+        write_canonical(first.hash().encode_to_vec());
+        assert_eq!(
+            poll_blocks(&context, &id).await.unwrap(),
+            block_hashes(&[first, second[0].clone()])
+        );
+        assert_eq!(poll_blocks(&context, &id).await.unwrap(), json!([]));
     }
 }
