@@ -75,7 +75,7 @@ See [`soundness/CHANGELOG.md`](./soundness/CHANGELOG.md) for the full detailed s
 
 ### 2027-01-02
 
-- The filter that answers reads of empty storage slots without the disk stays useful. New slots wore it out within about a day, and nothing built it again. It now lasts longer, and a new one is built when it lets more than 10% of these reads through. On two nodes that follow Mainnet, a new filter against one aged by 24 hours took 0.9 ms off the median of `engine_newPayload` (95% interval 0.4 to 1.4 ms, 1,162 blocks, 12 node starts). Page cache no longer counts as used memory when a node decides whether it can build the filter, and a build waits until the node follows the chain.
+- The filter that answers reads of empty storage slots without the disk stays useful. New slots wore it out within about a day, and nothing built it again. It now lasts longer, and a new one is built when new slots make it let an estimated 10% of these reads through. On two nodes that follow Mainnet, a new filter against one aged by 24 hours took 0.9 ms off the median of `engine_newPayload` (95% interval 0.4 to 1.4 ms, 1,162 blocks, 12 node starts). Page cache no longer counts as used memory when a node decides whether it can build the filter, and a build waits until the node follows the chain.
 
 ### 2026-12-31
 

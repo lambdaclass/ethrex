@@ -1609,13 +1609,15 @@ const MAX_AUTO_SFLT_ATTEMPTS: u32 = 2;
 const MAX_AUTO_SFLT_CANCELLATIONS: u32 = 2;
 const AUTO_SFLT_OVERFLOW_COOLDOWN_MULT: u64 = 4;
 /// How often the wear of the filter is looked at (about every 50 minutes), and the share of reads of
-/// empty slots it may let through to the disk before a new one is built.
+/// empty slots that new slots may make it let through, as `StorageSlotFilter::wear` estimates it,
+/// before a new one is built.
 const AUTO_SFLT_WEAR_CHECK_BLOCKS: u64 = 256;
 const AUTO_SFLT_MAX_WEAR: f64 = 0.1;
 const AUTO_SFLT_MIN_HEADROOM_BYTES: usize = 1024 * 1024 * 1024;
-/// The live blocks that start a build must take at least this long each. A node that catches up
-/// commits many blocks per second: they would overflow the delta of a build that takes minutes, and
-/// [`MAX_AUTO_SFLT_ATTEMPTS`] such builds would leave the node without a filter until its restart.
+/// The live blocks that start a build must each come at least this long after the one before, without
+/// an exception. A node that catches up commits many blocks per second: they would overflow the delta
+/// of a build that takes minutes, and [`MAX_AUTO_SFLT_ATTEMPTS`] such builds would leave the node
+/// without a filter until its restart.
 const AUTO_SFLT_MIN_BLOCK_TIME: std::time::Duration = std::time::Duration::from_millis(500);
 
 const AUTO_SFLT_OUTCOME_RUNNING: u8 = 0;
@@ -1812,8 +1814,8 @@ struct AutoSfltInner {
     config: AutoSfltConfig,
     generation: u64,
     live_commits: u64,
-    /// When the first of `live_commits` came, see [`AUTO_SFLT_MIN_BLOCK_TIME`].
-    window_start: std::time::Instant,
+    /// When the last commit that was counted or refused came, see [`AUTO_SFLT_MIN_BLOCK_TIME`].
+    last_commit: Option<std::time::Instant>,
     next_trigger_blocks: u64,
     paused: usize,
     shutting_down: bool,
@@ -1841,23 +1843,16 @@ impl AutoSfltInner {
         AUTO_SFLT_MIN_BLOCK_TIME
     }
 
-    /// Counts a commit. True if enough of them came, at the speed of a node that follows the chain.
+    /// Counts a commit. True if enough of them came in a row at the speed of a node that follows the
+    /// chain. One that comes sooner starts the count again, so a pause in a catch-up changes nothing.
     fn count_live_commit(&mut self, now: std::time::Instant) -> bool {
-        if self.live_commits == 0 {
-            self.window_start = now;
-        }
-        self.live_commits = self.live_commits.saturating_add(1);
-        if self.live_commits < self.next_trigger_blocks {
-            return false;
-        }
-        let intervals = u32::try_from(self.live_commits - 1).unwrap_or(u32::MAX);
-        if now.saturating_duration_since(self.window_start)
-            < self.min_block_time().saturating_mul(intervals)
-        {
+        let previous = self.last_commit.replace(now);
+        if previous.is_some_and(|t| now.saturating_duration_since(t) < self.min_block_time()) {
             self.live_commits = 0;
             return false;
         }
-        true
+        self.live_commits = self.live_commits.saturating_add(1);
+        self.live_commits >= self.next_trigger_blocks
     }
 }
 
@@ -1977,7 +1972,7 @@ impl AutoSfltCoordinator {
                 config,
                 generation: initial_gen,
                 live_commits: 0,
-                window_start: std::time::Instant::now(),
+                last_commit: None,
                 paused: 0,
                 shutting_down: false,
                 triggered: already_attached,
@@ -20577,9 +20572,10 @@ mod tests {
         );
         let mut st = coord.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut now = std::time::Instant::now();
-        // Catching up, 50 blocks per second: never.
-        for _ in 0..1000 {
-            now += std::time::Duration::from_millis(20);
+        // Catching up, 50 blocks per second: never, also with a long pause now and then.
+        for n in 0..1000 {
+            let pause = if n % 20 == 19 { 64_000 } else { 20 };
+            now += std::time::Duration::from_millis(pause);
             assert!(!st.count_live_commit(now));
         }
         // At the head, a block every 12 s: within one window.
@@ -20588,6 +20584,14 @@ mod tests {
             st.count_live_commit(now)
         });
         assert!(blocks.is_some_and(|n| n <= 32), "{blocks:?}");
+        // Two blocks at once, then live speed again: a full window after them.
+        now += std::time::Duration::from_millis(20);
+        assert!(!st.count_live_commit(now));
+        let blocks = (1..=64).find(|_| {
+            now += std::time::Duration::from_secs(12);
+            st.count_live_commit(now)
+        });
+        assert_eq!(blocks, Some(32));
     }
 
     #[test]

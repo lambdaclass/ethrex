@@ -828,7 +828,8 @@ fn spawn_and_expect_clean_exit(scenario: &str, datadir: &Path, fixture_path: &Pa
         let _ = err_tx.send(drain_pipe_bounded(stderr, None));
     });
 
-    let status = match guard.wait_bounded(Duration::from_secs(30)) {
+    // `sflt_clean_shutdown_at_b34` takes 17 s for its blocks and up to 15 s for its filter.
+    let status = match guard.wait_bounded(Duration::from_secs(60)) {
         Ok(s) => s,
         Err(timeout_err) => {
             let _ = guard.kill_and_reap_bounded(Duration::from_secs(5));
@@ -1980,16 +1981,14 @@ async fn p0g4_sigkill_child_worker() {
                 None
             );
             for blk in &blocks[1..34] {
+                // The builder waits for 32 blocks in a row with at least half a second between
+                // them, which tells a node that follows the chain from one that catches up.
+                tokio::time::sleep(Duration::from_millis(510)).await;
                 bc.add_block_pipeline(blk.clone(), None)
                     .unwrap_or_else(|e| panic!("sflt clean import {}: {e}", blk.header.number));
                 apply_fork_choice_with_deep_reorg(&bc, blk.hash(), genesis_hash, genesis_hash)
                     .await
                     .unwrap_or_else(|e| panic!("sflt clean FCU {}: {e}", blk.header.number));
-                if blk.header.number == 10 {
-                    // The builder waits until 32 blocks took at least half a second each, which
-                    // tells a node that follows the chain from one that catches up.
-                    tokio::time::sleep(Duration::from_secs(17)).await;
-                }
             }
             // Positive control: wait (bounded 15s) until `AutoSfltCoordinator` actually attaches
             // the in-memory Ribbon filter before `flush_for_shutdown()` persists it to disk!
