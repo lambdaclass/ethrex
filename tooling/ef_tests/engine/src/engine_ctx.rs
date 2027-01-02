@@ -92,6 +92,7 @@ pub async fn engine_only_context(storage: Store, opts: &RunOptions) -> RpcApiCon
         },
         gas_tip_estimator: Arc::new(TokioMutex::new(GasTipEstimator::new())),
         log_filter_handler: None,
+        mip16: None,
         gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
         rpc_gas_cap: DEFAULT_RPC_GAS_CAP,
         block_worker_channel,

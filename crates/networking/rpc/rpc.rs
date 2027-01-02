@@ -987,6 +987,8 @@ pub struct RpcApiContext {
     pub result_cache: Arc<crate::RpcResultCache>,
     /// Pool engine behind `quote_*` (`None` unless `--quote.pairs` is set).
     pub quotes: Quotes,
+    /// Optional standalone HIST0003/LVWL0003 index for MIP-16 `eth_query*` methods.
+    pub mip16: Option<Arc<crate::mip16::Mip16Indexer>>,
 }
 
 /// The pool engine behind `quote_*`, if `--quote.pairs` is set.
@@ -1344,6 +1346,7 @@ fn get_error_kind(err: &RpcErr) -> &'static str {
         RpcErr::ResourceNotFound(_) => "ResourceNotFound",
         RpcErr::PrunedHistoryUnavailable(_) => "PrunedHistoryUnavailable",
         RpcErr::LimitExceeded(_) => "LimitExceeded",
+        RpcErr::ResourceUnavailable(_) => "ResourceUnavailable",
     }
 }
 
@@ -1799,6 +1802,15 @@ async fn bind_api_inner(
     let (block_worker_channel, _executor) = start_block_executor(blockchain.clone());
     let authrpc_classifier_gate = block_worker_channel.classifier_gate().clone();
     let authrpc_log_drain = block_worker_channel.log_drain().clone();
+    let mip16 = crate::mip16::configured_mip16_dir().and_then(|dir| {
+        match crate::mip16::Mip16Indexer::open(&dir, &storage) {
+            Ok(idx) => Some(Arc::new(idx)),
+            Err(e) => {
+                warn!(dir = %dir.display(), "Failed to open MIP-16 index: {e}");
+                None
+            }
+        }
+    });
     let service_context = RpcApiContext {
         storage,
         blockchain,
@@ -1821,7 +1833,29 @@ async fn bind_api_inner(
         log_query_limits,
         result_cache: Default::default(),
         quotes,
+        mip16: mip16.clone(),
     };
+
+    if let Some(idx) = mip16 {
+        let idx_store = service_context.storage.clone();
+        let idx_bc = service_context.blockchain.clone();
+        let idx_cancel = cancel_token.clone();
+        tokio::task::spawn(async move {
+            idx.sync_to_head(&idx_store, &idx_bc).await;
+            let mut interval = tokio::time::interval(Duration::from_millis(500));
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        idx.sync_to_head(&idx_store, &idx_bc).await;
+                    }
+                    _ = idx_cancel.cancelled() => {
+                        idx.mark_clean_async().await;
+                        break;
+                    }
+                }
+            }
+        });
+    }
 
     // Periodically clean up the active filters for the filters endpoints.
     let filter_cancel = cancel_token.clone();
@@ -3687,6 +3721,8 @@ fn runs_evm(method: &str) -> bool {
             | "debug_traceBlockByHash"
             | "debug_executionWitness"
             | "debug_executionWitnessByBlockHash"
+            | "eth_queryTraces"
+            | "eth_queryTransfers"
     )
 }
 
@@ -4985,6 +5021,11 @@ pub async fn map_eth_requests(req: &RpcRequest, context: RpcApiContext) -> Resul
         "eth_feeHistory" => FeeHistoryRequest::call(req, context).await,
         "eth_estimateGas" => EstimateGasRequest::call(req, context).await,
         "eth_getLogs" => LogsFilter::call(req, context).await,
+        "eth_queryBlocks" => crate::mip16::query_blocks(&req.params, context).await,
+        "eth_queryTransactions" => crate::mip16::query_transactions(&req.params, context).await,
+        "eth_queryLogs" => crate::mip16::query_logs(&req.params, context).await,
+        "eth_queryTraces" => crate::mip16::query_traces(&req.params, context).await,
+        "eth_queryTransfers" => crate::mip16::query_transfers(&req.params, context).await,
         "eth_newFilter" => {
             NewFilterRequest::stateful_call(
                 req,

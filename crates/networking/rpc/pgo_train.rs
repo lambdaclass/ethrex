@@ -123,6 +123,7 @@ pub async fn run_engine_api_pgo_training(
         log_query_limits: Default::default(),
         result_cache: Default::default(),
         quotes: Default::default(),
+        mip16: None,
     };
 
     let (consensus_liveness, _liveness_rx) = tokio::sync::watch::channel(());

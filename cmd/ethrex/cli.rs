@@ -853,6 +853,22 @@ pub struct Options {
     )]
     pub rpc_gas_cap: u64,
     #[arg(
+        long = "mip16",
+        default_value = "false",
+        help = "Enable the standalone HIST0003/LVWL0003 index for MIP-16 eth_query* RPCs.",
+        help_heading = "RPC options",
+        env = "ETHREX_MIP16"
+    )]
+    pub mip16: bool,
+    #[arg(
+        long = "mip16.dir",
+        value_name = "DIR",
+        help = "Directory for the MIP-16 index (default: <datadir>/mip16index).",
+        help_heading = "RPC options",
+        env = "ETHREX_MIP16_DIR"
+    )]
+    pub mip16_dir: Option<PathBuf>,
+    #[arg(
         long = "ws.enabled",
         default_value = "false",
         help = "Enable websocket rpc server. Disabled by default.",
@@ -1176,6 +1192,8 @@ impl Default for Options {
             #[cfg(feature = "quote")]
             quote_makers: None,
             rpc_gas_cap: ethrex_rpc::DEFAULT_RPC_GAS_CAP,
+            mip16: false,
+            mip16_dir: None,
             ws_enabled: false,
             ws_addr: Default::default(),
             ws_port: Default::default(),
