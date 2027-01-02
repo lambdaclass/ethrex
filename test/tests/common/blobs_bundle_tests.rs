@@ -162,3 +162,103 @@ fn validate_cheap_rejects_noncanonical_wrapper_version_on_osaka() {
         "wrapper version 2 must be rejected on Osaka (only version 1 is valid)"
     );
 }
+
+/// A one-blob version-1 bundle in its eth/72 elided form (commitments and cell proofs, no
+/// blobs) with a transaction committing to it.
+fn elided_v1_bundle_and_tx() -> (BlobsBundle, ethrex_common::types::EIP4844Transaction) {
+    let full = BlobsBundle::create_from_blobs(&vec![[0u8; BYTES_PER_BLOB]], Some(1)).unwrap();
+    let tx = ethrex_common::types::EIP4844Transaction {
+        blob_versioned_hashes: full.generate_versioned_hashes(),
+        ..Default::default()
+    };
+    let elided = BlobsBundle {
+        blobs: Vec::new(),
+        ..full
+    };
+    (elided, tx)
+}
+
+#[test]
+fn validate_elided_accepts_a_v1_bundle_on_osaka() {
+    let (bundle, tx) = elided_v1_bundle_and_tx();
+    assert!(bundle.validate_elided(&tx, Fork::Osaka).is_ok());
+}
+
+/// The elided form only exists with the EIP-7594 cell-proof wrapper, version 1: version 0
+/// and every version above 1 are rejected, not only version 0.
+#[test]
+fn validate_elided_rejects_every_wrapper_version_but_1() {
+    for version in [0, 2, 255] {
+        let (mut bundle, tx) = elided_v1_bundle_and_tx();
+        bundle.version = version;
+        assert!(
+            matches!(
+                bundle.validate_elided(&tx, Fork::Osaka),
+                Err(BlobsBundleError::InvalidBlobVersionForFork)
+            ),
+            "wrapper version {version} must be rejected"
+        );
+    }
+}
+
+/// eth/72 (and so the elided form) starts at Osaka.
+#[test]
+fn validate_elided_rejects_a_fork_before_osaka() {
+    let (bundle, tx) = elided_v1_bundle_and_tx();
+    assert!(matches!(
+        bundle.validate_elided(&tx, Fork::Prague),
+        Err(BlobsBundleError::InvalidBlobVersionForFork)
+    ));
+}
+
+/// A bundle that carries its blobs is not elided: checking it without its KZG proofs would
+/// admit blobs nobody verified.
+#[test]
+fn validate_elided_rejects_a_bundle_with_blobs() {
+    let full = BlobsBundle::create_from_blobs(&vec![[0u8; BYTES_PER_BLOB]], Some(1)).unwrap();
+    let tx = ethrex_common::types::EIP4844Transaction {
+        blob_versioned_hashes: full.generate_versioned_hashes(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        full.validate_elided(&tx, Fork::Osaka),
+        Err(BlobsBundleError::UnexpectedBlobs)
+    ));
+}
+
+/// The one-blob elided bundle repeated `count` times, with a transaction committing to every
+/// copy, so each commitment still hashes to its versioned hash.
+fn elided_v1_bundle_and_tx_of(
+    count: usize,
+) -> (BlobsBundle, ethrex_common::types::EIP4844Transaction) {
+    let (one, tx) = elided_v1_bundle_and_tx();
+    let bundle = BlobsBundle {
+        commitments: one.commitments.repeat(count),
+        proofs: one.proofs.repeat(count),
+        ..one
+    };
+    let tx = ethrex_common::types::EIP4844Transaction {
+        blob_versioned_hashes: tx.blob_versioned_hashes.repeat(count),
+        ..tx
+    };
+    (bundle, tx)
+}
+
+/// From Osaka a transaction carries at most 6 blobs (EIP-7594), so an elided bundle of 6 is
+/// accepted.
+#[test]
+fn validate_elided_accepts_six_blobs_on_osaka() {
+    let (bundle, tx) = elided_v1_bundle_and_tx_of(6);
+    assert!(bundle.validate_elided(&tx, Fork::Osaka).is_ok());
+}
+
+/// Seven blobs fit the per-block limit of 9 but break the per-transaction cap of 6 from
+/// Osaka (EIP-7594), which holds for the elided form as for the full one.
+#[test]
+fn validate_elided_rejects_seven_blobs_on_osaka() {
+    let (bundle, tx) = elided_v1_bundle_and_tx_of(7);
+    assert!(matches!(
+        bundle.validate_elided(&tx, Fork::Osaka),
+        Err(BlobsBundleError::MaxBlobsExceeded)
+    ));
+}

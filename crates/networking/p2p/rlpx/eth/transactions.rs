@@ -634,6 +634,7 @@ impl PooledTransactions {
             blockchain,
             is_l2_mode,
             is_requested,
+            false,
             limiter,
             cancel,
         )
@@ -664,16 +665,23 @@ pub struct PooledHandleOutcome {
 /// Processes a `PooledTransactions` / `PooledTransactions72` list in exact wire order:
 /// - Consecutive regular transactions are batched through `limiter` on Tokio's blocking pool
 ///   in bounded quanta, releasing the regular permit and queue reservation BEFORE any blob
-///   transaction enters `add_blob_transaction_to_pool` (keeping KZG verification independent).
+///   transaction enters blob admission (keeping KZG verification independent).
 /// - Exact `TryInto<Transaction>` conversion error position (e.g. `FeeTokenTransaction`) and
 ///   same-nonce / cumulative-balance ordering across categories are preserved.
-#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+/// - `blobs_elided` is set for eth/72 (EIP-8070), whose blob transactions must come without
+///   their blobs; every earlier version must deliver them, verified in full.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    clippy::too_many_arguments
+)]
 pub(crate) async fn handle_pooled_transactions_bounded(
     mut pooled_transactions: Vec<P2PTransaction>,
     node: &Node,
     blockchain: &Arc<Blockchain>,
     is_l2_mode: bool,
     is_requested: bool,
+    blobs_elided: bool,
     limiter: &TxAdmissionLimiter,
     cancel: &CancellationToken,
 ) -> Result<PooledHandleOutcome, MempoolError> {
@@ -778,10 +786,16 @@ pub(crate) async fn handle_pooled_transactions_bounded(
             }
             let tx_hash = is_requested
                 .then(|| Transaction::EIP4844Transaction(itx.tx.clone()).hash(&NativeCrypto));
-            if let Err(e) = blockchain
-                .add_blob_transaction_to_pool(itx.tx, itx.blobs_bundle)
-                .await
-            {
+            let admitted = if blobs_elided {
+                blockchain
+                    .add_elided_blob_transaction_to_pool(itx.tx, itx.blobs_bundle)
+                    .await
+            } else {
+                blockchain
+                    .add_blob_transaction_to_pool(itx.tx, itx.blobs_bundle)
+                    .await
+            };
+            if let Err(e) = admitted {
                 if matches!(e, MempoolError::BlobsBundleError(_)) {
                     return Err(e);
                 }
