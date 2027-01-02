@@ -357,6 +357,11 @@ type AccountRead = Result<Option<AccountState>, RpcErr>;
 /// on its own: the same result, or the same error, as the state resolved for the block,
 /// which is also the one state they all read, even for a tag such as `latest` that a new
 /// block can move. A request this holds nothing for is served on its own.
+///
+/// Blocks served from the verified witness head are never held, as the state read here is
+/// local storage's, which is behind it. Requests for them are served on their own, each from
+/// the head at that moment: during witness sync, those of one batch naming `latest` may
+/// answer from different blocks if the head moves between them.
 #[derive(Default)]
 pub(crate) struct BatchAccountReads {
     accounts: HashMap<(BlockIdentifierOrHash, Address), AccountRead>,
@@ -390,7 +395,7 @@ impl BatchAccountReads {
             ..Self::default()
         };
         for (block, mut addresses) in by_block {
-            if addresses.len() < 2 {
+            if addresses.len() < 2 || resolve_witness_head_db(context, &block).is_some() {
                 continue;
             }
             addresses.sort_unstable();
@@ -423,6 +428,10 @@ impl BatchAccountReads {
                 },
             )
             .await;
+            // The witness head may have become this block while the reads waited for their turn.
+            if resolve_witness_head_db(context, &block).is_some() {
+                continue;
+            }
             for (address, account) in accounts {
                 reads.accounts.insert((block.clone(), address), account);
             }
@@ -1265,6 +1274,326 @@ mod tests {
         };
         assert_eq!(text(balance), r#""0x33b2e3c9fd0803ce8000000""#);
         assert_eq!(text(nonce), r#""0x1""#);
+    }
+
+    /// A node syncing with witnesses: its own storage is at genesis, and `apply_head` makes
+    /// block 1, in which `sender` paid `recipient`, its verified witness head.
+    struct WitnessNode {
+        context: TestContext,
+        witness_sync: Arc<ethrex_blockchain::witness_sync::WitnessSyncCoordinator>,
+        head: ethrex_common::types::Block,
+        witness: ethrex_common::types::block_execution_witness::ExecutionWitness,
+        sender: Address,
+        recipient: Address,
+    }
+
+    impl WitnessNode {
+        async fn new() -> Self {
+            use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
+            use ethrex_blockchain::witness_sync::{WitnessSyncConfig, WitnessSyncCoordinator};
+            use ethrex_common::types::{
+                DEFAULT_BUILDER_GAS_CEIL, EIP1559Transaction, ELASTICITY_MULTIPLIER, Genesis,
+                GenesisAccount, Transaction, TxKind,
+            };
+            use ethrex_common::utils::keccak;
+            use ethrex_storage::EngineType;
+
+            let key = secp256k1::SecretKey::from_byte_array(&[0x33; 32]).unwrap();
+            let public = key.public_key(secp256k1::SECP256K1);
+            let sender = Address::from(keccak(&public.serialize_uncompressed()[1..]));
+            let recipient = Address::repeat_byte(0x88);
+            let mut genesis: Genesis =
+                serde_json::from_str(crate::test_utils::TEST_GENESIS).unwrap();
+            genesis.alloc.insert(
+                sender,
+                GenesisAccount {
+                    code: Bytes::new(),
+                    storage: Default::default(),
+                    balance: U256::exp10(20),
+                    nonce: 0,
+                },
+            );
+            let mut producer = Store::new("", EngineType::InMemory).unwrap();
+            producer.add_initial_state(genesis.clone()).await.unwrap();
+            let mut store = Store::new("", EngineType::InMemory).unwrap();
+            store.add_initial_state(genesis).await.unwrap();
+
+            let mut payment = EIP1559Transaction {
+                chain_id: store.get_chain_config().chain_id,
+                max_priority_fee_per_gas: U256::one(),
+                max_fee_per_gas: U256::exp10(12),
+                gas_limit: 21_000,
+                to: TxKind::Call(recipient),
+                value: U256::from(77_777),
+                ..Default::default()
+            };
+            let (payload, _) = Transaction::EIP1559Transaction(payment.clone())
+                .signing_payload()
+                .unwrap()
+                .unwrap();
+            let message = secp256k1::Message::from_digest(keccak(payload).0);
+            let (recovery_id, signature) = secp256k1::SECP256K1
+                .sign_ecdsa_recoverable(&message, &key)
+                .serialize_compact();
+            payment.signature_r = U256::from_big_endian(&signature[..32]);
+            payment.signature_s = U256::from_big_endian(&signature[32..]);
+            payment.signature_y_parity = U256::from(i32::from(recovery_id));
+
+            let parent = producer.get_block_header(0).unwrap().unwrap();
+            let args = BuildPayloadArgs {
+                parent: parent.hash(),
+                timestamp: parent.timestamp + 12,
+                fee_recipient: Address::repeat_byte(0x01),
+                random: H256::zero(),
+                withdrawals: Some(Vec::new()),
+                beacon_root: Some(H256::zero()),
+                slot_number: None,
+                version: 3,
+                elasticity_multiplier: ELASTICITY_MULTIPLIER,
+                gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+            };
+            let template = create_payload(&args, &producer, Bytes::new()).unwrap();
+            let producer = Blockchain::default_with_store(producer);
+            let head = producer
+                .build_payload_with_transactions(
+                    template,
+                    vec![Transaction::EIP1559Transaction(payment)],
+                )
+                .unwrap()
+                .payload;
+            assert_eq!(head.body.transactions.len(), 1);
+            producer.add_block(head.clone()).unwrap();
+            let witness = producer
+                .generate_witness_for_blocks(std::slice::from_ref(&head))
+                .await
+                .unwrap();
+
+            let witness_sync = Arc::new(WitnessSyncCoordinator::new(
+                store.get_chain_config(),
+                WitnessSyncConfig::default(),
+            ));
+            let context = crate::test_utils::context_without_p2p(store);
+            context
+                .blockchain
+                .enable_witness_sync(Arc::clone(&witness_sync))
+                .unwrap();
+            Self {
+                context,
+                witness_sync,
+                head,
+                witness,
+                sender,
+                recipient,
+            }
+        }
+
+        async fn at_head() -> Self {
+            let node = Self::new().await;
+            node.apply_head();
+            node
+        }
+
+        fn apply_head(&self) {
+            self.witness_sync
+                .validate_and_apply_witness_block(
+                    &self.head,
+                    self.witness.clone(),
+                    ethrex_crypto::native_crypto_arc(),
+                )
+                .unwrap();
+        }
+
+        /// Every way to name the witness head that a batch may share reads for.
+        fn head_names(&self) -> Vec<Value> {
+            let hash = self.head.hash();
+            vec![
+                json!("latest"),
+                json!("0x1"),
+                json!({"blockNumber": "0x1"}),
+                json!(hash),
+                json!({"blockHash": hash}),
+            ]
+        }
+
+        /// Each request SHALL get in one batch the result it gets on its own. The results.
+        async fn assert_batch_answers_as_alone(&self, requests: &[(&str, Value)]) -> Vec<Value> {
+            let mut batch = Vec::new();
+            let mut alone = Vec::new();
+            for (method, params) in requests {
+                let request =
+                    json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+                let answer = crate::test_utils::call_http(&self.context, request.to_string()).await;
+                assert!(answer.get("result").is_some(), "{request}: {answer}");
+                batch.push(request);
+                alone.push(answer);
+            }
+            let batch = Value::from(batch);
+            let answers = crate::test_utils::call_http(&self.context, batch.to_string()).await;
+            assert_eq!(answers, Value::from(alone.clone()), "{batch}");
+            alone
+                .into_iter()
+                .map(|answer| answer["result"].clone())
+                .collect()
+        }
+    }
+
+    /// A batch asking for balances at the verified witness head, however it is named, SHALL
+    /// answer from it, as each request alone does, not from local storage, which is behind.
+    #[tokio::test]
+    async fn batched_balances_at_the_witness_head_answer_as_alone() {
+        let node = WitnessNode::at_head().await;
+        assert_eq!(node.context.storage.get_latest_block_number().unwrap(), 0);
+        for block in node.head_names() {
+            let results = node
+                .assert_batch_answers_as_alone(&[
+                    ("eth_getBalance", json!([node.recipient, block])),
+                    ("eth_getBalance", json!([node.sender, block])),
+                ])
+                .await;
+            assert_eq!(results[0], "0x12fd1", "{block}");
+        }
+        // The block left out is `latest`.
+        let balance = ("eth_getBalance", json!([node.recipient]));
+        node.assert_batch_answers_as_alone(&[balance.clone(), balance])
+            .await;
+    }
+
+    #[tokio::test]
+    async fn batched_nonces_at_the_witness_head_answer_as_alone() {
+        let node = WitnessNode::at_head().await;
+        for block in node.head_names() {
+            let nonce = |address| ("eth_getTransactionCount", json!([address, block]));
+            let results = node
+                .assert_batch_answers_as_alone(&[nonce(node.sender), nonce(node.recipient)])
+                .await;
+            assert_eq!(results, ["0x1", "0x0"], "{block}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_batches_at_the_witness_head_answer_as_alone() {
+        let node = WitnessNode::at_head().await;
+        for block in node.head_names() {
+            let results = node
+                .assert_batch_answers_as_alone(&[
+                    ("eth_getBalance", json!([node.recipient, block])),
+                    ("eth_getTransactionCount", json!([node.sender, block])),
+                    // A block below the head, in the same batch.
+                    ("eth_getBalance", json!([node.recipient, "0x0"])),
+                    ("eth_getTransactionCount", json!([node.sender, "0x0"])),
+                ])
+                .await;
+            assert_eq!(results, ["0x12fd1", "0x1", "0x0", "0x0"], "{block}");
+        }
+    }
+
+    /// Blocks below the witness head are in local storage: their reads SHALL stay shared.
+    #[tokio::test]
+    async fn batches_below_the_witness_head_share_their_reads() {
+        let node = WitnessNode::at_head().await;
+        let genesis = node.context.storage.get_block_header(0).unwrap().unwrap();
+        for block in [json!("0x0"), json!("earliest"), json!(genesis.hash())] {
+            let requests = [
+                rpc_request(1, "eth_getBalance", json!([node.sender, block])),
+                rpc_request(2, "eth_getTransactionCount", json!([node.sender, block])),
+            ];
+            let reads = BatchAccountReads::read(&requests, &node.context).await;
+            assert_eq!(reads.accounts.len(), 1, "{block}");
+            for request in &requests {
+                let (answer, _) = reads.answer(request).expect("the read is shared");
+                let answer = crate::response::response_parts(&request.id, answer).into_vec();
+                let alone = crate::rpc::serve_public_request(request, &node.context)
+                    .await
+                    .into_vec();
+                assert_eq!(answer, alone, "{block}");
+            }
+        }
+    }
+
+    /// When the block a batch names becomes the witness head while its reads wait for a build
+    /// permit, they SHALL not be answered from local storage, which does not hold it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn batch_account_reads_see_a_witness_head_that_arrives_while_they_wait() {
+        for block in WitnessNode::new().await.head_names() {
+            let node = WitnessNode::new().await;
+            let requests = [
+                rpc_request(1, "eth_getBalance", json!([node.recipient, block])),
+                rpc_request(2, "eth_getTransactionCount", json!([node.sender, block])),
+            ];
+            let all_permits = node.context.result_cache.take_all_build_permits();
+            let reads = tokio::spawn({
+                let context = (*node.context).clone();
+                let requests = requests.clone();
+                async move { BatchAccountReads::read(&requests, &context).await }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(!reads.is_finished(), "the reads wait for a permit");
+            node.apply_head();
+            drop(all_permits);
+            let reads = reads.await.unwrap();
+            for request in &requests {
+                assert!(
+                    reads.answer(request).is_none(),
+                    "{block}: served on its own"
+                );
+            }
+        }
+    }
+
+    /// Without witness sync, a batch's shared reads SHALL read from the database what one
+    /// resolution of the block and one read of each account do, and nothing else.
+    #[tokio::test]
+    async fn batches_without_witness_sync_read_each_account_once() {
+        let backend = ReadThreadsBackend::open();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::from_backend_for_test(backend.clone(), dir.path()).unwrap();
+        store
+            .add_initial_state(serde_json::from_str(crate::test_utils::TEST_GENESIS).unwrap())
+            .await
+            .unwrap();
+        let hash = store.get_block_header(0).unwrap().unwrap().hash();
+        store.wait_for_persistence_idle().await.unwrap();
+        drop(store);
+        let accounts = [Address::zero(), Address::repeat_byte(0xaa)];
+        let tables = |reads: Vec<(Option<&'static str>, ThreadId)>| -> Vec<_> {
+            reads.into_iter().map(|(table, _)| table).collect()
+        };
+        for block in [json!("latest"), json!("0x0"), json!(hash)] {
+            // A store opened anew has cached nothing yet.
+            let open = async || {
+                let store = Store::from_backend_for_test(backend.clone(), dir.path()).unwrap();
+                store.load_initial_state().await.unwrap();
+                let context = crate::test_utils::context_without_p2p(store);
+                backend.log.take();
+                context
+            };
+            let context = open().await;
+            assert!(context.blockchain.active_witness_sync().is_none());
+            let named = BlockIdentifierOrHash::parse(block.clone(), 1).unwrap();
+            let state = resolve_state(&context.storage, &context.blockchain, &named).unwrap();
+            for account in accounts {
+                state.account_state(account).unwrap();
+            }
+            let once = tables(backend.log.take());
+            assert!(!once.is_empty());
+
+            let context = open().await;
+            let requests: Vec<_> = accounts
+                .iter()
+                .flat_map(|account| {
+                    ["eth_getBalance", "eth_getTransactionCount"]
+                        .map(|method| rpc_request(1, method, json!([account, block])))
+                })
+                .collect();
+            let reads = BatchAccountReads::read(&requests, &context).await;
+            assert_eq!(tables(backend.log.take()), once, "{block}");
+            assert_eq!(reads.accounts.len(), accounts.len());
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| reads.answer(request).is_some())
+            );
+        }
     }
 
     /// A batch's shared account reads SHALL wait for a build permit before they resolve a
