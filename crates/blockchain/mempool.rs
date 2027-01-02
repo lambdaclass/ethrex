@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, VecDeque, hash_map::Entry},
     sync::RwLock,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use rustc_hash::FxHashMap;
@@ -104,6 +104,12 @@ pub const MAX_ANNOUNCED_HASHES_PER_PEER: usize = 4096;
 /// allows, so this lets the requester tell that apart from a peer withholding what it
 /// announced. It covers a request's 30-second timeout and one retry on another announcer.
 pub const RECENTLY_INCLUDED_TTL: Duration = Duration::from_secs(60);
+
+/// How long a blob transaction admitted without its blobs (an eth/72 elided sidecar) may stay
+/// pooled without any verified cell. Such a transaction can never be included or served, so
+/// once this passes it is dropped, as EIP-8070 "Sampler eviction" allows. It covers a cells
+/// request's 30-second timeout and one retry on another announcer.
+pub const ELIDED_CELLS_TTL: Duration = Duration::from_secs(60);
 
 /// Maximum number of blob (EIP-4844) transactions retained in the mempool,
 /// independent of `max_mempool_size`. Blob txs live in a dedicated sub-pool so a
@@ -2641,6 +2647,54 @@ impl Mempool {
         Ok(())
     }
 
+    /// Drop blob transactions that were admitted without their blobs and still hold no
+    /// verified cell `max_age` after admission. Returns the hashes dropped.
+    pub fn evict_elided_without_cells(&self, max_age: Duration) -> Result<Vec<H256>, StoreError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros();
+        let is_stale = |inner: &MempoolInner, hash: &H256, bundle: &BlobsBundle| {
+            bundle.blobs.is_empty()
+                && !bundle.commitments.is_empty()
+                && inner
+                    .cells
+                    .get(hash)
+                    .is_none_or(|tx_cells| tx_cells.cells.is_empty())
+                && inner
+                    .transaction_pool
+                    .get(hash)
+                    .is_some_and(|tx| now.saturating_sub(tx.time()) >= max_age.as_micros())
+        };
+        // Scan under the read lock so the common case, nothing to drop, never blocks writers.
+        let stale: Vec<H256> = {
+            let inner = self.read()?;
+            inner
+                .blobs_bundle_pool
+                .iter()
+                .filter(|(hash, bundle)| is_stale(&inner, hash, bundle))
+                .map(|(hash, _)| *hash)
+                .collect()
+        };
+        if stale.is_empty() {
+            return Ok(stale);
+        }
+        let mut inner = self.write()?;
+        let mut evicted = Vec::with_capacity(stale.len());
+        for hash in stale {
+            // Cells may have arrived between the two locks.
+            let still_stale = inner
+                .blobs_bundle_pool
+                .get(&hash)
+                .is_some_and(|bundle| is_stale(&inner, &hash, bundle));
+            if still_stale {
+                inner.remove_transaction_with_lock(&hash)?;
+                evicted.push(hash);
+            }
+        }
+        Ok(evicted)
+    }
+
     /// Number of distinct peers that have announced provider availability for `tx_hash`.
     pub fn provider_announcer_count(&self, tx_hash: H256) -> Result<usize, StoreError> {
         Ok(self
@@ -4529,6 +4583,79 @@ mod tests {
             .unwrap()
             .expect("blobs bundle must remain attached after duplicate submission");
         assert_eq!(stored_bundle.commitments, vec![commitment]);
+    }
+
+    /// Adds a one-blob transaction from `sender`, elided (no blobs) or with its blob.
+    fn add_one_blob_tx(pool: &Mempool, sender: Address, elided: bool) -> H256 {
+        let commitment = [sender.0[19]; 48];
+        let blob_tx = Transaction::EIP4844Transaction(ethrex_common::types::EIP4844Transaction {
+            max_fee_per_gas: U256::from(1_000u64),
+            max_fee_per_blob_gas: U256::from(100u64),
+            gas: 21_000,
+            blob_versioned_hashes: vec![kzg_commitment_to_versioned_hash(&commitment)],
+            ..Default::default()
+        });
+        let hash = blob_tx.hash(&NativeCrypto);
+        let bundle = BlobsBundle {
+            blobs: if elided {
+                vec![]
+            } else {
+                vec![[0u8; ethrex_common::types::BYTES_PER_BLOB]]
+            },
+            commitments: vec![commitment],
+            proofs: vec![[0u8; 48]; CELLS_PER_EXT_BLOB],
+            version: 1,
+        };
+        pool.add_blob_transaction(
+            hash,
+            sender,
+            MempoolTransaction::new(blob_tx, sender),
+            bundle,
+            None,
+            None,
+        )
+        .unwrap();
+        hash
+    }
+
+    #[test]
+    fn elided_blob_tx_without_cells_is_evicted_after_the_ttl() {
+        let pool = Mempool::new(64);
+        let elided = add_one_blob_tx(&pool, Address::from_low_u64_be(1), true);
+        let full = add_one_blob_tx(&pool, Address::from_low_u64_be(2), false);
+
+        // Within the TTL nothing is dropped.
+        assert!(
+            pool.evict_elided_without_cells(ELIDED_CELLS_TTL)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(pool.contains_tx(elided).unwrap());
+
+        // Past it, the elided tx goes with its bundle; the tx holding its blob stays.
+        assert_eq!(
+            pool.evict_elided_without_cells(Duration::ZERO).unwrap(),
+            vec![elided]
+        );
+        assert!(!pool.contains_tx(elided).unwrap());
+        assert!(pool.get_blobs_bundle(elided).unwrap().is_none());
+        assert!(pool.contains_tx(full).unwrap());
+    }
+
+    #[test]
+    fn elided_blob_tx_with_cells_is_kept() {
+        let pool = Mempool::new(64);
+        let elided = add_one_blob_tx(&pool, Address::from_low_u64_be(1), true);
+        pool.store_cells(elided, 1, vec![(0, 0, Box::new([0u8; BYTES_PER_CELL]))])
+            .unwrap();
+
+        assert!(
+            pool.evict_elided_without_cells(Duration::ZERO)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(pool.contains_tx(elided).unwrap());
+        assert!(pool.get_blobs_bundle(elided).unwrap().is_some());
     }
 
     /// The proofs are those of the stored sidecar, whether the pool holds its blobs or not.

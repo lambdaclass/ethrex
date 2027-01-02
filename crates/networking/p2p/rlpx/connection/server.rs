@@ -59,6 +59,7 @@ use crate::{
 };
 use ethrex_blockchain::{
     Blockchain,
+    mempool::ELIDED_CELLS_TTL,
     sampling::{is_provider_role, pick_random_extra_column},
 };
 use ethrex_common::H256;
@@ -1167,6 +1168,22 @@ impl PeerConnectionServer {
             // EIP-8070: prune cell entries for txs that left the pool.
             if let Err(e) = state.blockchain.mempool.prune_cells() {
                 warn!(error = %e, "prune_cells failed during sweep");
+            }
+            // EIP-8070: drop elided blob txs whose cells never arrived; they can
+            // never be included or served, so they would otherwise stay pooled.
+            match state
+                .blockchain
+                .mempool
+                .evict_elided_without_cells(ELIDED_CELLS_TTL)
+            {
+                Ok(evicted) if !evicted.is_empty() => {
+                    debug!(
+                        count = evicted.len(),
+                        "Evicted elided blob txs without cells"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => warn!(error = %e, "evict_elided_without_cells failed during sweep"),
             }
             if let Err(e) = state
                 .blockchain
