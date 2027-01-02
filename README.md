@@ -80,7 +80,7 @@ If you build an indexer, MEV bot, or wallet backend, you normally face a bad cho
 **Ethrex Streams** is designed to avoid both. It is in development ([#8029](https://github.com/lambdaclass/ethrex/pull/8029)) and not part of a release yet. ethrex will open a local Unix socket that streams every new canonical block — including **headers, receipts, logs, exact account/storage state diffs, and explicit reorg events**:
 
 - **Write consumers in any language** (Python, Go, TypeScript, Rust) and restart them independently with zero node recompilation.
-- **Built-in reorg & replay support:** Clear `chain_committed` and `chain_reorged` events, plus `from_block` replay from an in-memory buffer.
+- **Built-in reorg & replay support:** Clear `chain_committed` and `chain_reorged` events, plus `fromBlock` replay from an in-memory buffer.
 - **Zero risk to block validation:** Zero overhead when disabled, and slow or hung consumers are cleanly disconnected instead of stalling your node.
 
 ---
