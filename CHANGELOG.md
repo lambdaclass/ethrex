@@ -73,6 +73,10 @@ See [`soundness/CHANGELOG.md`](./soundness/CHANGELOG.md) for the full detailed s
 
 ## Perf
 
+### 2027-01-02
+
+- A node that restarts dials the peers of its last run before the ones that DNS discovery finds. It needs a peer to fetch the blocks it missed, and until then it answers the consensus client with `SYNCING`. On a node that follows Mainnet, stopped for 12 s, the first valid answer came 39 s after the stop instead of 62 s (medians of 6 and 8 restarts).
+
 ### 2026-12-31
 
 - **Blocks run about 2% faster on Mainnet ([#8117](https://github.com/lambdaclass/ethrex/pull/8117)):** the hash of a storage slot is worked out once for its reads and the state root, contracts that are called again (also through an EIP-7702 delegation) share their code without a counter that all threads write, and history checksums take eight bytes at a time. On a node that follows Mainnet, `engine_newPayload` took 2.2% less time (95% interval 0.1% to 4.2%, 2,323 blocks, 36 node starts).
