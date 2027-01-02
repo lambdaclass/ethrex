@@ -3,6 +3,7 @@ members = [
   "benches",
   "cmd/ethrex",
   "cmd/ethrex-replay",
+  "cmd/ethrex-solver",
   "crates/blockchain",
   "crates/blockchain/dev",
   "crates/builder",
@@ -25,6 +26,7 @@ members = [
   "crates/storage",
   "crates/quote",
   "crates/quote/engine",
+  "crates/solver",
   "crates/vm",
   "crates/vm/levm",
   "crates/vm/levm/runner",
@@ -108,6 +110,7 @@ ethrex-levm = { path = "./crates/vm/levm", version = "35.0.0", default-features 
 ethrex-trie = { path = "./crates/common/trie", version = "35.0.0" }
 ethrex-rlp = { path = "./crates/common/rlp", version = "35.0.0" }
 ethrex-quote = { path = "./crates/quote", version = "35.0.0", default-features = false }
+ethrex-solver-core = { path = "./crates/solver", version = "35.0.0", default-features = false }
 ethrex-quote-engine = { path = "./crates/quote/engine", version = "35.0.0", default-features = false }
 ethrex-crypto = { path = "./crates/common/crypto", version = "35.0.0", default-features = false }
 ethrex-metrics = { path = "./crates/blockchain/metrics", version = "35.0.0" }

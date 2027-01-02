@@ -4589,6 +4589,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethrex-solver"
+version = "35.0.0"
+dependencies = [
+ "axum 0.8.9",
+ "chrono",
+ "clap",
+ "ethereum-types",
+ "ethrex-solver-core",
+ "eyre",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber 0.3.23",
+]
+
+[[package]]
+name = "ethrex-solver-core"
+version = "35.0.0"
+dependencies = [
+ "ethereum-types",
+ "futures",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ethrex-storage"
 version = "35.0.0"
 dependencies = [

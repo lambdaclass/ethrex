@@ -1,0 +1,21 @@
+[package]
+name = "ethrex-solver-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+documentation.workspace = true
+license.workspace = true
+description = "Fills signed orders with the best route the node knows"
+
+[dependencies]
+ethereum-types.workspace = true
+futures.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
