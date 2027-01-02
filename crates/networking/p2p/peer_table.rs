@@ -716,6 +716,7 @@ pub trait PeerTableServerProtocol: Send + Sync {
     fn get_best_n_peers(
         &self,
         capabilities: Vec<Capability>,
+        excluded: Vec<H256>,
         n: usize,
     ) -> Response<Vec<(H256, PeerConnection, RequestPermit)>>;
     /// Selects the highest-ranked eligible snap peer using [`SnapPeerScheduler`],
@@ -1429,7 +1430,7 @@ impl PeerTableServer {
         msg: peer_table_server_protocol::GetBestNPeers,
         ctx: &Context<Self>,
     ) -> Vec<(H256, PeerConnection, RequestPermit)> {
-        let picks = self.do_get_best_n_peers(&msg.capabilities, msg.n);
+        let picks = self.do_get_best_n_peers(&msg.capabilities, &msg.excluded, msg.n);
         let mut out = Vec::with_capacity(picks.len());
         for (peer_id, conn) in picks {
             self.peers
@@ -1986,7 +1987,7 @@ impl PeerTableServer {
     }
 
     /// Returns up to `n` best peers with capability overlap, sorted by weight
-    /// descending. Excludes peers at capacity. Does NOT mutate state — caller
+    /// descending. Excludes peers at capacity and those in `excluded`. Does NOT mutate state — caller
     /// is responsible for incrementing `requests` on each returned peer. The
     /// sort uses a pre-increment snapshot: later picks don't see earlier
     /// picks' bumps, which is fine for small `n`.
@@ -1994,13 +1995,15 @@ impl PeerTableServer {
     fn do_get_best_n_peers(
         &self,
         capabilities: &[Capability],
+        excluded: &[H256],
         n: usize,
     ) -> Vec<(H256, PeerConnection)> {
         let mut candidates: Vec<_> = self
             .peers
             .iter()
             .filter_map(|(id, peer_data)| {
-                if !self.can_try_more_requests(&peer_data.score, &peer_data.requests)
+                if excluded.contains(id)
+                    || !self.can_try_more_requests(&peer_data.score, &peer_data.requests)
                     || !capabilities
                         .iter()
                         .any(|cap| peer_data.negotiated_capabilities.contains(cap))
@@ -2947,11 +2950,17 @@ mod tests {
                 .is_none()
         );
         let ranked = table
-            .do_get_best_n_peers(&caps, 4)
+            .do_get_best_n_peers(&caps, &[], 4)
             .into_iter()
             .map(|p| p.0)
             .collect::<Vec<_>>();
         assert_eq!(ranked, [first, second]);
+        let ranked = table
+            .do_get_best_n_peers(&caps, &[first], 4)
+            .into_iter()
+            .map(|p| p.0)
+            .collect::<Vec<_>>();
+        assert_eq!(ranked, [second]);
     }
 
     /// A sync that needs snap/2 SHALL rotate out every connected peer that

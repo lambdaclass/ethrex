@@ -299,7 +299,11 @@ impl Peers for P2pPeers {
     async fn broadcast(&self, tx: Transaction) -> Result<usize, NetError> {
         let peers = self
             .peer_table
-            .get_best_n_peers(SUPPORTED_ETH_CAPABILITIES.to_vec(), BROADCAST_PEERS)
+            .get_best_n_peers(
+                SUPPORTED_ETH_CAPABILITIES.to_vec(),
+                Vec::new(),
+                BROADCAST_PEERS,
+            )
             .await
             .map_err(|e| NetError::Rejected(e.to_string()))?;
         if peers.is_empty() {
