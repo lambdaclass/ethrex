@@ -1958,6 +1958,40 @@ mod integration_tests {
         assert_eq!(error_code(err), -38021);
     }
 
+    #[tokio::test]
+    async fn validated_amsterdam_call_can_use_the_block_budget_above_the_tx_limit() {
+        let storage = crate::test_utils::setup_store_amsterdam().await;
+        let mut context = default_context_with_storage(storage).await;
+        context.rpc_gas_cap = 0;
+        let request = |gas: &str| -> RpcRequest {
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "eth_simulateV1",
+                "params": [{
+                    "validation": true,
+                    "blockStateCalls": [{
+                        "blockOverrides": {"gasLimit": "0x100000000"},
+                        "calls": [{
+                            "from": RICH, "to": FRESH_B, "nonce": "0x0",
+                            "gas": gas, "maxFeePerGas": "0x77359400"
+                        }]
+                    }]
+                }, "latest"]
+            }))
+            .unwrap()
+        };
+
+        // One above the transaction limit, exactly at the block limit.
+        let result = map_http_requests(&request("0x100000000"), context.clone())
+            .await
+            .unwrap();
+        assert_eq!(result[0]["calls"][0]["status"], "0x1", "{result}");
+
+        let err = map_http_requests(&request("0x100000001"), context.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(err), -38015);
+    }
+
     /// Like geth, a call without `validation` may spend its whole gas limit on execution
     /// after Amsterdam, as `eth_call` may; with it, the EIP-8037 cap of 2^24 holds as for a
     /// real transaction. The callee returns the gas left at entry when that is at least

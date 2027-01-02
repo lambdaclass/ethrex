@@ -23488,6 +23488,12 @@ impl LEVM {
         // Amsterdam, as `eth_call` may; with it, the EIP-8037 cap holds as for a real
         // transaction. geth: `if !sim.validate { msg.SkipExecutionGasCapCheck() }`.
         env.disable_execution_gas_cap = !validate;
+        // Validated Amsterdam calls still use the execution cap above, but
+        // the total transaction cap does not apply. BlockGasTally already
+        // checks the block's execution and state gas budgets.
+        if validate && env.config.fork >= Fork::Amsterdam {
+            env.disable_gas_allowance_check = true;
+        }
         env.trace_eth_transfers = trace_eth_transfers;
         if !validate {
             adjust_disabled_base_fee(&mut env);
